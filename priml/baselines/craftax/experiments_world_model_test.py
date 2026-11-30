@@ -284,7 +284,7 @@ def test_exp002_swaps_only_the_feature_weights_for_a_seeded_init() -> None:
 def test_a_sole_feature_step_archives_the_features_its_actor_stored_for_branches() -> (
     None
 ):
-    """The sole-feature recipe on exact windows: width 8, 4 environments, the smoke model.
+    """The sole-feature recipe on exact windows: width 8, 2 environments, the smoke model.
 
     Every row of the boot rollout's slot is marked a branch, as practice marks
     a restored row, and the imitation archives the features the actor stored
@@ -393,7 +393,7 @@ def _sole_feature_recipe() -> CraftaxTrainLoop:
     return config
 
 
-# Width 8 in one layer; 4 environments in 2 buffers of 8 pool worlds, without practice,
+# Width 8 in one layer; 2 environments in 2 buffers of 2 pool worlds, without practice,
 # the stall cap or the previous action: the feature reads the rollout's own actions;
 # imitation of rows 0-1 into an archive of 2; windows of every agent over a horizon
 # of 2; the smoke world
@@ -404,12 +404,13 @@ def _tiny_sole_feature_step(config: CraftaxTrainLoop) -> CraftaxTrainStep.Config
     step = config.step
     step.parallelism.device = "cpu"
     env = step.env
-    env.num_envs = 4
+    env.num_envs = 2
     env.num_buffers = 2
     env.threads_per_buffer = 1
+    env.spin_seconds = 0.0
     pool = env.restart
     assert isinstance(pool, WorldPool.Config)
-    pool.num_worlds = 8
+    pool.num_worlds = 2
     env.practice = env.stall_cap = None
     env.rules.previous_action = False
     model = step.model
@@ -426,7 +427,7 @@ def _tiny_sole_feature_step(config: CraftaxTrainLoop) -> CraftaxTrainStep.Config
     windows = step.learner
     assert isinstance(windows, AgentWindows.Config)
     windows.objective = TorchPPO.Config().update(windows.objective, skip_missing=True)
-    windows.minibatch_size = 8
+    windows.minibatch_size = 4
     imitation = windows.auxiliary
     assert isinstance(imitation, BranchImitation.Config)
     imitation.rows = imitation.capacity = 2

@@ -252,7 +252,7 @@ def packed_observations(
 
 
 def tiny_env() -> CraftaxEnv.Config:
-    """Return 4 real environments in 2 buffers, one thread each, 8 pool worlds.
+    """Return 4 real environments in 2 buffers, one thread each, 8 pool worlds, no spin.
 
     Returns:
       config: The env config.
@@ -262,6 +262,8 @@ def tiny_env() -> CraftaxEnv.Config:
     config.num_envs = 4
     config.num_buffers = 2
     config.threads_per_buffer = 1
+    # One thread a buffer has no helper to spin, and no spin budget to measure.
+    config.spin_seconds = 0.0
     pool = config.restart = WorldPool.Config()
     pool.num_worlds = 8
     return config

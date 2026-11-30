@@ -257,8 +257,8 @@ def test_a_step_learning_from_trajectory_windows_resumes_exactly() -> None:
 
     The checkpoint holds the rollout's carry, so the resumed actor reads the
     memory the uninterrupted one did, and the learner replays it alike.
-    Rollouts of one window, learned in one minibatch, from a pool of one
-    world: the windows' carries, the passes and the minibatches are the tests'
+    Rollouts of one window of two environments, learned in one minibatch, from
+    a pool of one world: the windows' carries, the passes and the minibatches are the tests'
     above.
     """
     config = _tiny_step_config()
@@ -267,6 +267,7 @@ def test_a_step_learning_from_trajectory_windows_resumes_exactly() -> None:
     learner = config.learner
     assert isinstance(learner, TrajectoryWindows.Config)
     learner.num_passes = learner.num_minibatches = 1
+    config.env.num_envs = 2
     pool = config.env.restart
     assert isinstance(pool, WorldPool.Config)
     pool.num_worlds = 1

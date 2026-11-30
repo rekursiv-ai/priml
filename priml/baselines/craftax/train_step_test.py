@@ -353,13 +353,20 @@ def _train_step(config: CraftaxTrainStep.Config | None = None) -> CraftaxTrainSt
 
 
 # An epoch of the tiny pipeline at a horizon of 4 in two windows took 25 ms on x86;
-# here 15 ms. The windows' tiling is checked by its own tests.
+# here a one-step rollout is one window. The windows' tiling is checked by its own
+# tests. Two environments, one a buffer, from a pool of two worlds: each environment
+# step runs the game as Python.
 def _quick(
     config: CraftaxTrainStep.Config,
     *,
-    horizon: int = 2,
+    horizon: int = 1,
+    envs: int = 2,
 ) -> CraftaxTrainStep.Config:
-    """Learn each short rollout as one window of every agent."""
+    """Learn each short rollout of ``envs`` environments as one window of every agent."""
+    config.env.num_envs = envs
+    pool = config.env.restart
+    if isinstance(pool, WorldPool.Config):
+        pool.num_worlds = 2
     config.rollout.horizon = horizon
     windows = config.learner
     assert isinstance(windows, AgentWindows.Config)
@@ -397,7 +404,7 @@ def test_the_pipeline_boots_then_prefetches_one_rollout_ahead_of_the_learner(
         assert first["model"].shape == (len(TorchPPO.Config.LOSS_NAMES),)
         assert "metrics" in first
         assert "learning_rate" in first["metrics"]
-        assert first["metrics"]["agent_steps"] == 1 * 2 * 2
+        assert first["metrics"]["agent_steps"] == step.config.rollout.horizon * 2
         step.train_step()
         # Epoch 1 copied the epoch-0 update into the actor before its rollout.
         assert (step.global_step, step.ready, step.write) == (2, 0, 1)
@@ -1543,7 +1550,7 @@ class _FreshnessLearner:
         del config
         windows = AgentWindows.Config()
         windows.objective = TorchPPO.Config()
-        windows.minibatch_size = 8
+        windows.minibatch_size = 2
         self.windows = AgentWindows(windows)
         self.fresh: list[bool] = []
 
@@ -1670,7 +1677,7 @@ def test_a_joint_minibatch_refuses_a_window_it_cannot_learn_from() -> None:
 
 def test_the_first_window_adds_the_auxiliary_loss_and_reports_its_metrics() -> None:
     """The auxiliary ingests the rollout, and its loss joins window 0's backward alone."""
-    config = _quick(tiny_train_step())
+    config = _quick(tiny_train_step(), envs=4)
     windows = config.learner
     assert isinstance(windows, AgentWindows.Config)
     imitation = windows.auxiliary = BranchImitation.Config()
@@ -1845,7 +1852,7 @@ def test_the_tiny_steps_epoch_matches_its_golden(tmp_path: Path) -> None:
     rollouts the epochs after it learn from are ``rollout_test``'s golden, and
     a resume and a reload are the tests above and below.
     """
-    config = _quick(tiny_train_step())
+    config = _quick(tiny_train_step(), horizon=2)
     config.train_budget_steps = 1
     with host_agnostic_pipeline():
         lines = _train_out(_from_portable_masters(config, tmp_path))
@@ -2161,7 +2168,7 @@ def exp009_step() -> Generator[CraftaxTrainStep]:
     assert isinstance(model, MinGRUPolicy.Config)
     model.channels_hidden = 2
     model.num_layers = 1
-    config = _quick(config)
+    config = _quick(config, horizon=2)
     config.train_budget_steps = 1
     with host_agnostic_pipeline():
         step = _train_step(config)

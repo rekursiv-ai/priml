@@ -1,19 +1,19 @@
-update 0001 targets torch.float32 (2, 4) 1178cd0e71fd9edda8fcac3d2652d8236af8d344b9980e5e29da46cbaf0c0d2c
+update 0001 targets torch.float32 (2, 2) 4a9deceb03414569c308460f5de80960abe82bfb9d8a2ba64005be3745d9fb25
 update 0001 learning_rate 0x399d4952 0.0003000000142492354
 update 0001 epsilon 0x3f800000 1.0
-update 0001 loss 0x3ea15b03 0.3151474893093109
-final normalize.weight torch.float32 (8268,) 2073bb33bbb9d5a6d9a980bd43ab08eb18c791663d9297e1d9a772fdda8cf178
-final normalize.bias torch.float32 (8268,) 40110b7bdd5c3b0693195159a98a6c6899db7d82fc39928f1713c3b21d53589d
-final normalize.running_mean torch.float32 (8268,) 852d36e6a66b73c27f2a7faf060cd3985bf8e797a8d4a0bd604ee1305720b817
-final normalize.running_var torch.float32 (8268,) 468cd2096e4894c377441dd89bd31387d7e69b8c989457779943584dfc1e9b82
+update 0001 loss 0x3e83f9fe 0.2577666640281677
+final normalize.weight torch.float32 (8268,) 8140433387ff5b252dca470bc1d7d95af89d02e61025a982408c6716d51e1213
+final normalize.bias torch.float32 (8268,) f3cc753667853137d3ea81d541c69c14648c15001705fd5c073a372646191f3b
+final normalize.running_mean torch.float32 (8268,) e19abd71f0a1ef88f5cbc6fda5a6005fc84fe9db53aec81c905c1a0f8526001d
+final normalize.running_var torch.float32 (8268,) db533dbc0a650a58d3b008eb48a9a4148177908bd25cf1344b8b8e120825d69c
 final normalize.steps torch.int64 () 7c9fa136d4413fa6173637e883b6998d32e1d675f88cddff9dcbcf331820f4b8
-final encoder.weight torch.float32 (5, 8268) a1e2f31614c03ac27cfdfc6799798c92641db77803812da51c359ea4917d76c7
-final encoder.bias torch.float32 (5,) ec7d16de9576a3f7c838e3e0b36bad2084321481f07ffaf8a242deebd600e283
-final encoder_norm.weight torch.float32 (5,) fe58c03dab751f2f6c6169127d9049a226982f22a1b94b8fbf545068f6303680
-final encoder_norm.bias torch.float32 (5,) 6894900ee1b95acc48ca8235310fb1a0aaac27ffa10a3ba3b0f56ec2ea769942
-final cell.weight_ih torch.float32 (20, 48) 4e6532dbbf5b9c3a353591cdbf635bf6bd8cac338f0c5f7facc9a8d6907b0ed9
-final cell.weight_hh torch.float32 (20, 5) f3051e0f2ef3bc2b52964158b24af97faaf8e2697fda8697b5c90f54b06839c6
-final cell.bias_ih torch.float32 (20,) 7abeb1bcb7e19c20b19c43987064fa06f528d3251342a129af1254f9962382fe
-final cell.bias_hh torch.float32 (20,) a334c39d9bf02a21783929d705c2d7ed937c0f5cc98e89ce048a828d69320a36
-final head.weight torch.float32 (43, 5) 00a8b23918b6605d56f8c3f9f1fb085bc67e96e430bed5e98bc0b50ec9f227f3
-final head.bias torch.float32 (43,) 5876ee94e6f2406debc42b129bf8387fff894881a79202f421d708a8ca5b4c10
+final encoder.weight torch.float32 (5, 8268) 5611d8b0c31d9af100818eb2184535d085f54ca67932936b9a90ddfe4196bc53
+final encoder.bias torch.float32 (5,) 291ae3003c646bf860b93bae5a36639a67e135e970e9c670a75c6e1927d5eb01
+final encoder_norm.weight torch.float32 (5,) 8722ae26996a99bbc9f832c3245c94d724b3d9d971f9661c9e58428958dcfb3d
+final encoder_norm.bias torch.float32 (5,) 69e415e5d3c4caa9e2d7fd90a0fd19158761da32ff2ee5f9fd818e534a966cf4
+final cell.weight_ih torch.float32 (20, 48) 6c8ef505cb6b2797064024b4ec10980d686e29f3f497ebf5ba5522117d731af0
+final cell.weight_hh torch.float32 (20, 5) beff88535c1d1d2484f33f723710214f5f6244fafb396f7f21e2e176a8fd7d82
+final cell.bias_ih torch.float32 (20,) d3ec3e6ff87e9b9efc4f974b8951e27f4cec1969a5f0e053eed5f11e0e275090
+final cell.bias_hh torch.float32 (20,) cab95338bca8b3f9446ff6cf591da047e8a720b5d8f8a6664800adb44610a0b6
+final head.weight torch.float32 (43, 5) 70938ed87b343d13f2b0b3c1d3764e07f041b24a0e889be219a98d3e32c85735
+final head.bias torch.float32 (43,) 60fc0205a56f5d163a8e68a867fed354411f0a45023e4ee37aa44ee63fa273b1

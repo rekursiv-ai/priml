@@ -53,6 +53,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from functools import cache, lru_cache, partial
+from itertools import batched
 from types import FunctionType
 from typing import TYPE_CHECKING, Final, Protocol, SupportsFloat, SupportsIndex, cast
 from unittest import mock
@@ -447,15 +448,20 @@ def _fnv1a(data: NDArray[np.generic]) -> np.uint64:
 # A replay hashes one State several times over: the reset world before decision 0
 # twice and the last State once more, then each later replay of the record again.
 # A zero byte only multiplies by the prime, so a run of ``k`` of them multiplies by its
-# ``k``-th power at once: a tiny world's State is mostly zeros.
+# ``k``-th power at once: a tiny world's State is mostly zeros, its other bytes in a
+# few long runs.
 @lru_cache(maxsize=64)
 def _fnv1a_bytes(data: bytes) -> int:
     """Return the FNV-1a hash of ``data``, remembered for the same bytes."""
     prime, mask = 1_099_511_628_211, 0xFFFF_FFFF_FFFF_FFFF
     value, after = 1_469_598_103_934_665_603, 0
-    for at in ints(np.flatnonzero(np.frombuffer(data, np.uint8))):
-        value = (value * pow(prime, at - after, mask + 1) ^ data[at]) * prime & mask
-        after = at + 1
+    nonzero = np.frombuffer(data, np.uint8).astype(np.bool_)
+    edges = np.flatnonzero(np.diff(nonzero, prepend=False, append=False))
+    for start, stop in batched(ints(edges), 2):
+        value = value * pow(prime, start - after, mask + 1) & mask
+        for byte in data[start:stop]:
+            value = (value ^ byte) * prime & mask
+        after = stop
     return value * pow(prime, len(data) - after, mask + 1) & mask
 
 

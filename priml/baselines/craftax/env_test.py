@@ -10,13 +10,13 @@ fused multiply-adds.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import hashlib
 import math
 import platform
 import threading
-import time
 
 from llvmlite import ir
 from numba.core.registry import cpu_target
@@ -106,11 +106,15 @@ def kernels(
     """Run the env's kernels as Python, on small worlds unless a test asks for ``generated``.
 
     A test of the generated worlds says so with
-    ``@pytest.mark.parametrize("kernels", ["generated"], indirect=True)``. The
-    clock is ``perf_counter_ns``, so the rate the spin budget is measured in is
-    measured anew for it, and again after.
+    ``@pytest.mark.parametrize("kernels", ["generated"], indirect=True)``.
     """
-    stand_ins = (
+    # The cycle counter runs as ``time.perf_counter_ns``, a nanosecond clock, so no
+    # env here measures its rate over a real 10 ms sleep; two tests below measure it.
+    monkeypatch.setattr(
+        "priml.baselines.craftax.env.ticks_per_second",
+        lambda: 1e9,
+    )
+    with (
         eager(monkeypatch=monkeypatch, world_hash_numba=_world_hash)
         if getattr(request, "param", "small") == "generated"
         else eager(
@@ -119,11 +123,8 @@ def kernels(
             build_pool_numba=build_small_pool,
             generate_world_numba=generate_small_world,
         )
-    )
-    ticks_per_second.cache_clear()
-    with stand_ins:
+    ):
         yield
-    ticks_per_second.cache_clear()
 
 
 def _env(num_envs: int = 8, num_buffers: int = 2, num_worlds: int = 3) -> CraftaxEnv:
@@ -211,6 +212,7 @@ def test_seed_is_an_offset_added_to_the_env_index() -> None:
     cfg.num_envs = 4
     cfg.num_buffers = 1
     cfg.restart = _pool(1)
+    cfg.spin_seconds = 0.0
     cfg.seed = 100
     assert cfg.make().rngs.tolist() == [100, 101, 102, 103]
 
@@ -256,9 +258,9 @@ def _original_rules_env() -> CraftaxEnv:
     cfg = CraftaxEnv.Config()
     cfg.num_envs = 4
     cfg.num_buffers = 2
-    # One thread: a helper would compile the step with every option on for two
-    # more kernels (serve, follow), and these tests are about the rules.
+    # One thread and no spin budget to measure: these tests are about the rules.
     cfg.threads_per_buffer = 1
+    cfg.spin_seconds = 0.0
     cfg.restart = FreshWorlds.Config()
     rules = cfg.rules
     rules.original_reward = True
@@ -271,9 +273,6 @@ def _original_rules_env() -> CraftaxEnv:
 
 
 def test_the_config_passes_the_rules_to_the_step() -> None:
-    # A unit test because construction compiles no step kernel. A reset here
-    # would compile the step for these rules, 64 s on a cold cache (measured on
-    # the EPYC); the next test plays it.
     env = _original_rules_env()
     assert env._batch.rules == Rules(
         original_reward=True,
@@ -541,7 +540,14 @@ def test_a_share_posted_after_its_helper_stopped_is_not_waited_for() -> None:
     assert status < 0
 
 
-def test_a_zero_spin_budget_needs_no_cycle_counter_calibration() -> None:
+def test_a_zero_spin_budget_needs_no_cycle_counter_calibration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "priml.baselines.craftax.env.ticks_per_second",
+        ticks_per_second,
+    )
+    ticks_per_second.cache_clear()
     env = _env()
     try:
         assert ticks_per_second.cache_info().misses == 0
@@ -555,16 +561,29 @@ def test_the_spin_budget_spans_spin_seconds_of_the_cycle_counter(
     # A process's first clock read loads or compiles the clock's kernel, which
     # a budget measured across it must not count; this clock's first read
     # takes 20 ms, twice the measuring window. Its ticks are nanoseconds. The
-    # rate is measured once per process, so this test measures it anew.
+    # rate is measured once per process, so this test measures it anew, on a
+    # clock whose sleeps and reads only advance it.
+    now = [0.0]
     reads: list[int] = []
 
     def clock() -> int:
         if not reads:
-            time.sleep(0.02)  # house-ignore[sleep] -- A read the rate must skip.
-        reads.append(time.perf_counter_ns())
+            now[0] += 0.02
+        reads.append(round(now[0] * 1e9))
         return reads[-1]
 
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(
+        "priml.baselines.craftax.env.ticks_per_second",
+        ticks_per_second,
+    )
     monkeypatch.setattr("priml.baselines.craftax.env.clock_numba", clock)
+    monkeypatch.setattr(
+        "priml.baselines.craftax.env.time",
+        SimpleNamespace(perf_counter=lambda: now[0], sleep=sleep),
+    )
     ticks_per_second.cache_clear()
     budgets: list[int] = []
 

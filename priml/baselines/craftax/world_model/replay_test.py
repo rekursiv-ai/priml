@@ -6,9 +6,9 @@ checks hold here without it.
 
 from __future__ import annotations
 
-from functools import partial
 from typing import (
     TYPE_CHECKING,
+    Final,
     cast,
 )
 
@@ -52,25 +52,59 @@ if TYPE_CHECKING:
     from priml.baselines.craftax.game.state import Array1, EnvState
 
 
+_DEFAULT_STRIDE: Final = replay.HASH_STRIDE
+"""The stride replay hashes at, read before any test sets :data:`_STRIDE`."""
+
+_STRIDE: Final = 4
+"""The stride these tests hash at: every rule of it holds at any stride, and a
+replay costs about 0.5 ms a decision as Python."""
+
+_LONG: Final = 6
+"""The world whose episode passes several hashes: a starving player's 10 decisions."""
+
+
+# Its stream is the world's seed at a reset. At 1 HP with neither food nor drink and
+# its recovery clock at -6, the player loses its last point 10 decisions in, scoring
+# a death's -1; every other world's clock runs out 3 ticks in.
+def _world(state: EnvState, rng: Array1[np.uint32]) -> None:
+    """Fill a tiny world, starving for :data:`_LONG`, else 3 ticks before its timeout."""
+    if int(rng[0]) == _LONG:
+        tiny_world(state, rng)
+        state.player_health = np.float32(1.0)
+        state.player_food = state.player_drink = 0
+        state.player_recover = np.float32(-6.0)
+    else:
+        tiny_world(state, rng, timestep=DEFAULT_MAX_TIMESTEPS - 3)
+
+
 @pytest.fixture(scope="module", autouse=True)
 def kernels() -> Iterator[None]:
-    """Run the game as Python on tiny worlds, for the module's recorded episode too.
-
-    Each episode starts 600 ticks before the timeout, past one 256-decision hash.
-    """
-    with eager(world=partial(tiny_world, timestep=DEFAULT_MAX_TIMESTEPS - 600)):
+    """Run the game as Python on tiny worlds, hashing every :data:`_STRIDE` decisions."""
+    with pytest.MonkeyPatch.context() as patch, eager(world=_world):
+        patch.setattr(replay, "HASH_STRIDE", _STRIDE)
         yield
 
 
 @pytest.fixture(scope="module")
 def episode() -> Episode:
-    return replay.record(world_seed=6, sampling_seed=2, max_decisions=2_000)
+    """Return world :data:`_LONG`'s episode, past several hashes."""
+    return replay.record(world_seed=_LONG, sampling_seed=2, max_decisions=2_000)
+
+
+def test_replay_hashes_every_256_decisions_as_the_c_library_does() -> None:
+    assert _DEFAULT_STRIDE == 256
+
+
+@pytest.fixture(scope="module")
+def short() -> Episode:
+    """Return an episode of a few decisions, which every hash brackets."""
+    return replay.record(world_seed=7, sampling_seed=2, max_decisions=2_000)
 
 
 def test_recorded_episode_is_complete(episode: Episode) -> None:
     decisions = len(episode.actions)
-    assert decisions > 256
-    assert episode.hashes.shape == (-(-decisions // 256) + 1,)
+    assert decisions > _STRIDE
+    assert episode.hashes.shape == (-(-decisions // _STRIDE) + 1,)
     assert episode.hashes[0] == _signed(episode.receipt.initial_state_hash)
     assert episode.done[-1]
     assert not episode.done[:-1].any()
@@ -78,22 +112,22 @@ def test_recorded_episode_is_complete(episode: Episode) -> None:
     assert episode.aux.shape == (decisions, 51)
 
 
-def test_replay_matches_every_hash(episode: Episode) -> None:
-    assert replay.verify(episode) == replay.MATCHED
+def test_replay_matches_every_hash(short: Episode) -> None:
+    assert replay.verify(short) == replay.MATCHED
 
 
-def test_initial_hash_mismatch(episode: Episode) -> None:
+def test_initial_hash_mismatch(short: Episode) -> None:
     receipt = dataclasses.replace(
-        episode.receipt,
-        initial_state_hash=episode.receipt.initial_state_hash ^ 1,
+        short.receipt,
+        initial_state_hash=short.receipt.initial_state_hash ^ 1,
     )
-    assert replay.verify(dataclasses.replace(episode, receipt=receipt)) == -1
+    assert replay.verify(dataclasses.replace(short, receipt=receipt)) == -1
 
 
 def test_mutated_action_reports_first_mismatched_hash(episode: Episode) -> None:
     decisions = len(episode.actions)
     for check in range(1, len(episode.hashes)):
-        decision = min(256 * check, decisions) - 1
+        decision = min(_STRIDE * check, decisions) - 1
         if not episode.aux[decision, 44:46].any():
             break
     else:
@@ -107,44 +141,44 @@ def test_mutated_action_reports_first_mismatched_hash(episode: Episode) -> None:
     assert replay.verify(mutated) == check + 1
 
 
-def test_regenerated_frames_equal_recorded(episode: Episode) -> None:
-    regenerated = replay.replay(episode)
+def test_regenerated_frames_equal_recorded(short: Episode) -> None:
+    regenerated = replay.replay(short)
     for name in ("cells", "aux", "reward", "done"):
         assert torch.equal(
             cast("torch.Tensor", getattr(regenerated, name)),
-            cast("torch.Tensor", getattr(episode, name)),
+            cast("torch.Tensor", getattr(short, name)),
         ), name
 
 
-def test_record_is_deterministic(episode: Episode) -> None:
+def test_record_is_deterministic(short: Episode) -> None:
     replay.record(world_seed=8, sampling_seed=3, max_decisions=2_000)
-    again = replay.record(world_seed=6, sampling_seed=2, max_decisions=2_000)
-    assert again.receipt == episode.receipt
+    again = replay.record(world_seed=7, sampling_seed=2, max_decisions=2_000)
+    assert again.receipt == short.receipt
     for name in ("actions", "hashes", "cells", "aux", "reward", "done"):
         assert torch.equal(
             cast("torch.Tensor", getattr(again, name)),
-            cast("torch.Tensor", getattr(episode, name)),
+            cast("torch.Tensor", getattr(short, name)),
         ), name
 
 
-def test_different_worlds_differ(episode: Episode) -> None:
+def test_different_worlds_differ(short: Episode) -> None:
     other = replay.record(world_seed=8, sampling_seed=2, max_decisions=2_000)
-    assert other.receipt.initial_state_hash != episode.receipt.initial_state_hash
+    assert other.receipt.initial_state_hash != short.receipt.initial_state_hash
 
 
-def test_terminal_hash_depends_on_the_terminal_state(episode: Episode) -> None:
-    other = replay.record(world_seed=6, sampling_seed=3, max_decisions=2_000)
-    assert other.hashes[0] == episode.hashes[0]
-    assert other.hashes[-1] != episode.hashes[-1]
+def test_terminal_hash_depends_on_the_terminal_state(short: Episode) -> None:
+    other = replay.record(world_seed=7, sampling_seed=3, max_decisions=2_000)
+    assert other.hashes[0] == short.hashes[0]
+    assert other.hashes[-1] != short.hashes[-1]
 
 
 @pytest.mark.parametrize("change", [-1, 1])
-def test_episode_of_wrong_length_fails_last_hash(episode: Episode, change: int) -> None:
-    decisions = len(episode.actions) + change
-    assert -(-decisions // 256) + 1 == len(episode.hashes)
-    actions = torch.cat([episode.actions, torch.zeros(1, dtype=torch.uint8)])
-    changed = dataclasses.replace(episode, actions=actions[:decisions])
-    assert replay.verify(changed) == len(episode.hashes)
+def test_episode_of_wrong_length_fails_last_hash(short: Episode, change: int) -> None:
+    decisions = len(short.actions) + change
+    assert -(-decisions // _STRIDE) + 1 == len(short.hashes)
+    actions = torch.cat([short.actions, torch.zeros(1, dtype=torch.uint8)])
+    changed = dataclasses.replace(short, actions=actions[:decisions])
+    assert replay.verify(changed) == len(short.hashes)
 
 
 def test_unfinished_episode_is_rejected() -> None:
@@ -152,23 +186,23 @@ def test_unfinished_episode_is_rejected() -> None:
         replay.record(world_seed=6, sampling_seed=2, max_decisions=3)
 
 
-def test_invalid_arguments_are_rejected(episode: Episode) -> None:
-    receipt = dataclasses.replace(episode.receipt, world_seed=1 << 32)
+def test_invalid_arguments_are_rejected(short: Episode) -> None:
+    receipt = dataclasses.replace(short.receipt, world_seed=1 << 32)
     with pytest.raises(ValueError, match="arguments"):
-        replay.verify(dataclasses.replace(episode, receipt=receipt))
+        replay.verify(dataclasses.replace(short, receipt=receipt))
     with pytest.raises(ValueError, match="arguments"):
-        replay.verify(dataclasses.replace(episode, hashes=episode.hashes[:-1]))
-    actions = episode.actions.clone()
+        replay.verify(dataclasses.replace(short, hashes=short.hashes[:-1]))
+    actions = short.actions.clone()
     actions[0] = 43
     with pytest.raises(ValueError, match="arguments"):
-        replay.verify(dataclasses.replace(episode, actions=actions))
+        replay.verify(dataclasses.replace(short, actions=actions))
 
 
-def test_frames_of_mismatched_episode_raise(episode: Episode) -> None:
-    hashes = episode.hashes.clone()
+def test_frames_of_mismatched_episode_raise(short: Episode) -> None:
+    hashes = short.hashes.clone()
     hashes[-1] ^= 1
     with pytest.raises(ValueError, match=f"hash {len(hashes) - 1} "):
-        replay.replay(dataclasses.replace(episode, hashes=hashes))
+        replay.replay(dataclasses.replace(short, hashes=hashes))
 
 
 def test_token_values_lie_in_schema(episode: Episode) -> None:
@@ -181,23 +215,23 @@ def test_token_values_lie_in_schema(episode: Episode) -> None:
     assert int(episode.reward[-1]) == -1
 
 
-def test_archive_round_trip_replays(episode: Episode, tmp_path: Path) -> None:
-    write_shard(tmp_path, index=0, episodes=[episode], provenance={"test": "1"})
+def test_archive_round_trip_replays(short: Episode, tmp_path: Path) -> None:
+    write_shard(tmp_path, index=0, episodes=[short], provenance={"test": "1"})
     (restored,) = read_shard(tmp_path, read_manifest(tmp_path)[0])
-    assert restored.receipt == episode.receipt
+    assert restored.receipt == short.receipt
     assert replay.verify(restored) == replay.MATCHED
     regenerated = replay.replay(restored)
     for name in ("actions", "hashes", "cells", "aux", "reward", "done"):
         assert torch.equal(
             cast("torch.Tensor", getattr(regenerated, name)),
-            cast("torch.Tensor", getattr(episode, name)),
+            cast("torch.Tensor", getattr(short, name)),
         ), name
 
 
 def test_snapshots_lie_on_the_stride(episode: Episode) -> None:
-    taken = replay.snapshots(episode, stride=256)
+    taken = replay.snapshots(episode, stride=_STRIDE)
     decisions = len(episode.actions)
-    assert [s.decision for s in taken] == list(range(0, decisions, 256))
+    assert [s.decision for s in taken] == list(range(0, decisions, _STRIDE))
     assert len({s.state for s in taken}) == len(taken)
     assert all(len(s.state) == replay.SNAPSHOT_BYTES for s in taken)
 
@@ -216,80 +250,80 @@ def test_a_snapshot_is_the_state_then_the_stream_as_the_c_library_lays_them_out(
     assert np.array_equal(stream, rng)
 
 
-def test_initial_snapshot_is_the_reset_world(episode: Episode) -> None:
-    assert replay.initial(episode) == replay.snapshots(episode, stride=256)[0]
+def test_initial_snapshot_is_the_reset_world(short: Episode) -> None:
+    assert replay.initial(short) == replay.snapshots(short, stride=_STRIDE)[0]
     receipt = dataclasses.replace(
-        episode.receipt,
-        initial_state_hash=episode.receipt.initial_state_hash ^ 1,
+        short.receipt,
+        initial_state_hash=short.receipt.initial_state_hash ^ 1,
     )
     with pytest.raises(ValueError, match="initial state hash"):
-        replay.initial(dataclasses.replace(episode, receipt=receipt))
+        replay.initial(dataclasses.replace(short, receipt=receipt))
 
 
-@pytest.mark.parametrize("offset", [0, 17])
+@pytest.mark.parametrize("offset", [0, 1])
 def test_segment_from_every_snapshot_equals_recorded_frames(
     episode: Episode,
     offset: int,
 ) -> None:
     decisions = len(episode.actions)
-    for snapshot in replay.snapshots(episode, stride=256):
+    for snapshot in replay.snapshots(episode, stride=_STRIDE):
         start = snapshot.decision + offset
-        stop = min(start + 300, decisions)
+        stop = min(start + _STRIDE + 2, decisions)
         frames = replay.segment(episode, start=start, stop=stop, snapshot=snapshot)
         _assert_frames(frames, episode, start=start, stop=stop)
 
 
-def test_segment_from_the_seed_equals_recorded_frames(episode: Episode) -> None:
-    decisions = len(episode.actions)
-    frames = replay.segment(episode, start=100, stop=decisions)
-    _assert_frames(frames, episode, start=100, stop=decisions)
+def test_segment_from_the_seed_equals_recorded_frames(short: Episode) -> None:
+    decisions = len(short.actions)
+    frames = replay.segment(short, start=1, stop=decisions)
+    _assert_frames(frames, short, start=1, stop=decisions)
 
 
 def test_damaged_snapshot_fails_its_hash(episode: Episode) -> None:
-    snapshot = replay.snapshots(episode, stride=256)[1]
+    snapshot = replay.snapshots(episode, stride=_STRIDE)[1]
     state = bytearray(snapshot.state)
     state[0] ^= 1
     damaged = dataclasses.replace(snapshot, state=bytes(state))
     with pytest.raises(ValueError, match="hash 1 "):
-        replay.segment(episode, start=256, stop=300, snapshot=damaged)
+        replay.segment(episode, start=_STRIDE, stop=_STRIDE + 2, snapshot=damaged)
 
 
-def test_snapshots_verify_the_whole_episode(episode: Episode) -> None:
-    hashes = episode.hashes.clone()
+def test_snapshots_verify_the_whole_episode(short: Episode) -> None:
+    hashes = short.hashes.clone()
     hashes[-1] ^= 1
     with pytest.raises(ValueError, match=f"hash {len(hashes) - 1} "):
-        replay.snapshots(dataclasses.replace(episode, hashes=hashes), stride=256)
+        replay.snapshots(dataclasses.replace(short, hashes=hashes), stride=_STRIDE)
 
 
 def test_segment_and_snapshot_arguments_are_checked(episode: Episode) -> None:
     decisions = len(episode.actions)
-    snapshot = replay.snapshots(episode, stride=256)[1]
+    snapshot = replay.snapshots(episode, stride=_STRIDE)[1]
     with pytest.raises(ValueError, match="stride"):
-        replay.snapshots(episode, stride=300)
+        replay.snapshots(episode, stride=_STRIDE + 2)
     with pytest.raises(ValueError, match="segment"):
-        replay.segment(episode, start=200, stop=300, snapshot=snapshot)
+        replay.segment(episode, start=_STRIDE - 2, stop=_STRIDE + 2, snapshot=snapshot)
     with pytest.raises(ValueError, match="segment"):
-        replay.segment(episode, start=10, stop=decisions + 1)
+        replay.segment(episode, start=2, stop=decisions + 1)
     with pytest.raises(ValueError, match="segment"):
-        replay.segment(episode, start=10, stop=10)
-    unaligned = dataclasses.replace(snapshot, decision=300)
+        replay.segment(episode, start=2, stop=2)
+    unaligned = dataclasses.replace(snapshot, decision=_STRIDE + 2)
     with pytest.raises(ValueError, match="snapshot"):
-        replay.segment(episode, start=300, stop=301, snapshot=unaligned)
+        replay.segment(episode, start=_STRIDE + 2, stop=_STRIDE + 3, snapshot=unaligned)
     with pytest.raises(ValueError, match="snapshot"):
         replay.segment(
             episode,
-            start=256,
-            stop=300,
+            start=_STRIDE,
+            stop=_STRIDE + 2,
             snapshot=dataclasses.replace(snapshot, state=b""),
         )
 
 
 def test_truncated_record_replays_without_a_terminal(episode: Episode) -> None:
-    # A stall cap cuts a training episode after decision 255, where hash 1 is
+    # A stall cap cuts a training episode after decision _STRIDE - 1, where hash 1 is
     # the state that follows it.
     cut = dataclasses.replace(
         episode,
-        actions=episode.actions[:256],
+        actions=episode.actions[:_STRIDE],
         hashes=episode.hashes[:2],
     )
     truncated = dataclasses.replace(cut, truncated=True)
@@ -297,12 +331,12 @@ def test_truncated_record_replays_without_a_terminal(episode: Episode) -> None:
     for name in ("cells", "aux", "reward", "done"):
         assert torch.equal(
             cast("torch.Tensor", getattr(regenerated, name)),
-            cast("torch.Tensor", getattr(episode, name))[:256],
+            cast("torch.Tensor", getattr(episode, name))[:_STRIDE],
         )
     assert not regenerated.done.any()
-    assert len(replay.snapshots(truncated, stride=256)) == 1
-    frames = replay.segment(truncated, start=100, stop=256)
-    _assert_frames(frames, episode, start=100, stop=256)
+    assert len(replay.snapshots(truncated, stride=_STRIDE)) == 1
+    frames = replay.segment(truncated, start=1, stop=_STRIDE)
+    _assert_frames(frames, episode, start=1, stop=_STRIDE)
     with pytest.raises(ValueError, match="end differs"):
         replay.replay(cut)
     with pytest.raises(ValueError, match="end differs"):
@@ -310,32 +344,32 @@ def test_truncated_record_replays_without_a_terminal(episode: Episode) -> None:
 
 
 def test_an_end_the_record_lacks_is_named_and_verify_keeps_the_c_librarys_status(
-    episode: Episode,
+    short: Episode,
 ) -> None:
     # Every recorded hash matches; only the record's truncation flag is false.
-    lying = dataclasses.replace(episode, truncated=True)
-    last = len(episode.actions) - 1
+    lying = dataclasses.replace(short, truncated=True)
+    last = len(short.actions) - 1
     # The C library reports an end mismatch as the first hash after it (replay.h).
-    assert replay.verify(lying) == last // 256 + 2
+    assert replay.verify(lying) == last // _STRIDE + 2
     with pytest.raises(ValueError, match="end differs from its record's"):
         replay.replay(lying)
 
 
 def test_branch_replays_from_its_origin(episode: Episode) -> None:
-    parent_state = replay.snapshots(episode, stride=256)[1].state
+    parent_state = replay.snapshots(episode, stride=_STRIDE)[1].state
     branch = Episode(
         receipt=dataclasses.replace(
             episode.receipt,
             initial_state_hash=int(episode.hashes[1]) % (1 << 64),
         ),
-        actions=episode.actions[256:],
+        actions=episode.actions[_STRIDE:],
         hashes=episode.hashes[1:],
-        cells=episode.cells[256:],
-        aux=episode.aux[256:],
-        reward=episode.reward[256:],
-        done=episode.done[256:],
+        cells=episode.cells[_STRIDE:],
+        aux=episode.aux[_STRIDE:],
+        reward=episode.reward[_STRIDE:],
+        done=episode.done[_STRIDE:],
         summary={},
-        origin=replay.origin(episode, decision=256),
+        origin=replay.origin(episode, decision=_STRIDE),
     )
     assert len(branch.origin) == len(parent_state)
     assert replay.initial(branch).state == parent_state
@@ -346,7 +380,7 @@ def test_branch_replays_from_its_origin(episode: Episode) -> None:
             cast("torch.Tensor", getattr(regenerated, name)),
             cast("torch.Tensor", getattr(branch, name)),
         ), name
-    taken = replay.snapshots(branch, stride=256)
+    taken = replay.snapshots(branch, stride=_STRIDE)
     assert taken[0].state == parent_state
     tail = len(branch.actions)
     _assert_frames(
@@ -362,20 +396,24 @@ def test_branch_replays_from_its_origin(episode: Episode) -> None:
 
 
 def test_origin_of_a_later_decision_steps_from_a_snapshot(episode: Episode) -> None:
-    snapshot = replay.snapshots(episode, stride=256)[1]
-    assert replay.origin(episode, decision=300, snapshot=snapshot) == replay.origin(
+    snapshot = replay.snapshots(episode, stride=_STRIDE)[1]
+    assert replay.origin(
         episode,
-        decision=300,
+        decision=_STRIDE + 2,
+        snapshot=snapshot,
+    ) == replay.origin(
+        episode,
+        decision=_STRIDE + 2,
     )
     with pytest.raises(ValueError, match="decision"):
         replay.origin(episode, decision=len(episode.actions))
 
 
 def test_origin_at_a_snapshots_own_decision_checks_its_hash(episode: Episode) -> None:
-    # The start's state presented as decision 256's: no step runs before it.
-    wrong = replay.Snapshot(decision=256, state=replay.initial(episode).state)
+    # The start's state presented as the first stride's: no step runs before it.
+    wrong = replay.Snapshot(decision=_STRIDE, state=replay.initial(episode).state)
     with pytest.raises(ValueError, match="hash 1 "):
-        replay.origin(episode, decision=256, snapshot=wrong)
+        replay.origin(episode, decision=_STRIDE, snapshot=wrong)
 
 
 @pytest.mark.parametrize("seed", [0, 73, 8191])
@@ -445,15 +483,15 @@ def test_a_frame_outside_the_schema_is_refused_at_its_first_offender() -> None:
     assert replay.token_frame_numba(state, cells, aux) == 1 + (4 * 11 + 5) * 8
 
 
-def test_replay_raises_on_a_frame_outside_the_schema(episode: Episode) -> None:
-    seed = episode.receipt.world_seed
+def test_replay_raises_on_a_frame_outside_the_schema(short: Episode) -> None:
+    seed = short.receipt.world_seed
     states, rng = replay.reset_world(seed)
     states["inventory"]["wood"][0] = replay.AUX_HIGH[0] + 1
     initial = int(replay.fnv1a_numba(states.view(np.uint8)))
     branch = dataclasses.replace(
-        episode,
-        receipt=dataclasses.replace(episode.receipt, initial_state_hash=initial),
-        actions=episode.actions[:1],
+        short,
+        receipt=dataclasses.replace(short.receipt, initial_state_hash=initial),
+        actions=short.actions[:1],
         hashes=torch.tensor([_signed(initial), 0]),
         origin=replay.xor_bytes(
             replay.save(states, rng),
@@ -522,8 +560,8 @@ def test_only_equal_lengths_xor() -> None:
         _ = replay.xor_bytes(b"ab", right=b"abc")
 
 
-def test_an_episode_without_decisions_is_refused(episode: Episode) -> None:
-    empty = dataclasses.replace(episode, actions=episode.actions[:0])
+def test_an_episode_without_decisions_is_refused(short: Episode) -> None:
+    empty = dataclasses.replace(short, actions=short.actions[:0])
     with pytest.raises(ValueError, match="Invalid replay arguments"):
         _ = replay.verify(empty)
 

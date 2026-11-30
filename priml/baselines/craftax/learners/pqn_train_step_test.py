@@ -3,7 +3,7 @@
 The geometry: 12 environments in 2 buffers, rollouts of 2 steps, 2 passes of
 2 minibatches of 6 trajectories, not the recipe's 4 of 4, a network 5 wide;
 the recipe's schedules stay. Most tests train on ``testing.FakeEnv``'s random
-transitions, which need no game; the rest step the real game's 4
+transitions, which need no game; the rest step the real game's 2
 environments by exp013's rules. The golden runs inside
 ``host_agnostic_pipeline``, so its bits hold on every CPU.
 """
@@ -24,7 +24,7 @@ import pytest
 import torch
 
 from priml.baselines.craftax.eager import eager, tiny_world
-from priml.baselines.craftax.env import CraftaxEnv
+from priml.baselines.craftax.env import CraftaxEnv, WorldPool
 from priml.baselines.craftax.experiments import exp013
 from priml.baselines.craftax.game.state import OBS_SIZE, new_stats
 from priml.baselines.craftax.learners.pqn_train_step import (
@@ -163,6 +163,7 @@ def _config(*, game: bool = False) -> CraftaxPQNTrainStep.Config:
     config = exp013().step
     if game:
         env = tiny_env()
+        env.num_envs = 2
         parent = config.env
         assert isinstance(parent, CraftaxEnv.Config)
         env.rules = parent.rules
@@ -679,7 +680,7 @@ def test_finished_episodes_are_reported_once() -> None:
 
 @eager(world=tiny_world)
 def test_an_evaluation_plays_greedily_and_changes_nothing_training_reads() -> None:
-    """A rollout of the evaluation's own 4 environments between two updates.
+    """A rollout of the evaluation's own 2 environments between two updates.
 
     The second update is the one a run without it takes. Training steps
     ``FakeEnv``'s transitions; the evaluation plays the game, greedily.
@@ -687,7 +688,9 @@ def test_an_evaluation_plays_greedily_and_changes_nothing_training_reads() -> No
 
     def train(*, evaluate: bool) -> dict[str, Tensor]:
         config = _config()
-        config.evaluation.env = tiny_env()
+        env = config.evaluation.env = tiny_env()
+        env.num_envs = 2
+        env.restart = WorldPool.Config(num_worlds=2)
         with _step(config) as step:
             step.train_step()
             if evaluate:

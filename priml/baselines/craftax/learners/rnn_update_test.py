@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from priml.baselines.craftax.eager import eager, tiny_world
+from priml.baselines.craftax.env import WorldPool
 from priml.baselines.craftax.experiments import exp012
 from priml.baselines.craftax.game.state import ATN_DIM, OBS_SIZE
 from priml.baselines.craftax.learners.rnn_update import ShuffledTrajectories
@@ -362,10 +363,12 @@ def test_a_rollout_without_the_bootstrap_row_is_refused_at_construction() -> Non
 def test_a_step_learning_from_shuffled_trajectories_resumes_exactly() -> None:
     """Two epochs straight against a checkpoint after the first and one more.
 
-    Each epoch's shuffles are of the four agents, two passes of two
-    minibatches of two, over rollouts of 2 steps and the bootstrap row.
+    Each epoch's shuffles are of the two agents, two passes of two
+    minibatches of one, over rollouts of 2 steps and the bootstrap row.
     """
     config = _tiny_config()
+    config.env.num_envs = 2
+    config.env.restart = WorldPool.Config(num_worlds=2)
     config.rollout.horizon = 2
     config.train_budget_steps = 2
     straight = _make(config)
@@ -376,7 +379,7 @@ def test_a_step_learning_from_shuffled_trajectories_resumes_exactly() -> None:
         assert learner.order is not None
         assert torch.equal(
             learner.order,
-            shuffles(seed=0, epoch=0, transitions=4, passes=2),
+            shuffles(seed=0, epoch=0, transitions=2, passes=2),
         )
         saved = io.BytesIO()
         torch.save(straight.state_dict(), saved)
@@ -442,8 +445,8 @@ def test_exp012s_epoch_matches_its_golden() -> None:
     """exp012 at test size from portable seed-73 weights, an epoch, frozen.
 
     exp012's recipe -- its GRU, shuffled trajectories, Adam and its rules --
-    on a GRU of 8 with heads of one layer in 4 environments of horizon 2,
-    minibatches of 2 agents: the epoch's rate, mean losses and weights. One
+    on a GRU of 8 with heads of one layer in 2 environments of horizon 2,
+    minibatches of 1 agent: the epoch's rate, mean losses and weights. One
     pass, not the recipe's four, as for exp010's golden; the heads' second
     layers and the init's distributions are ``rnn_test``'s. Built natively,
     as the portable draws overwrite every
@@ -452,6 +455,7 @@ def test_exp012s_epoch_matches_its_golden() -> None:
     """
     config = exp012().step
     env = tiny_env()
+    env.num_envs = 2
     env.rules = config.env.rules
     env.restart = config.env.restart
     config.env = env

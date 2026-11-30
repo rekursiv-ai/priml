@@ -278,6 +278,7 @@ def test_tiny_board_policy_is_the_documented_test_size() -> None:
 def test_tiny_env_is_the_documented_test_size() -> None:
     config = testing.tiny_env()
     assert (config.num_envs, config.num_buffers, config.threads_per_buffer) == (4, 2, 1)
+    assert config.spin_seconds == 0.0
     restart = config.restart
     assert isinstance(restart, WorldPool.Config)
     assert restart.num_worlds == 8
