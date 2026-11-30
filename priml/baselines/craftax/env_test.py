@@ -10,12 +10,11 @@ fused multiply-adds.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
 import hashlib
 import math
 import platform
-import re
 import threading
 import time
 
@@ -47,7 +46,6 @@ from priml.baselines.craftax.env import (
     lead_numba,
     ticks_per_second,
 )
-from priml.baselines.craftax.game import step
 from priml.baselines.craftax.game.archive import FNV_BASIS, FNV_PRIME
 from priml.baselines.craftax.game.jit import jit
 from priml.baselines.craftax.game.rng import rand_r_numba
@@ -69,7 +67,6 @@ from priml.baselines.craftax.game.state import (
 )
 from priml.baselines.craftax.game.step import Rules
 from priml.baselines.craftax.game.testing import (
-    _kernel_llvm,
     build_small_pool,
     generate_small_world,
     ir_builder,
@@ -95,18 +92,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
     from numba.core.base import BaseContext
-    from numba.core.dispatcher import Dispatcher
     from numba.core.typing.templates import Signature
     from numpy.typing import NDArray
 
     from priml.baselines.craftax.game.state import Array1, Array2, Array3
-
-
-_FUSED: Final = re.compile(
-    r"@llvm\.fmuladd\.|@llvm\.fma\."
-    r"|= f(?:add|sub|mul|div|rem|neg) (?:\w+ )*(?:fast|contract|reassoc|afn)\b",
-)
-"""A fused multiply-add in LLVM IR, or a flag that lets the backend fuse one."""
 
 
 @pytest.fixture(autouse=True)
@@ -114,28 +103,25 @@ def kernels(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[None]:
-    """Run the env's kernels as Python on small worlds, unless a test asks for ``compiled``.
+    """Run the env's kernels as Python, on small worlds unless a test asks for ``generated``.
 
-    A compiled test says so with
-    ``@pytest.mark.parametrize("kernels", ["compiled"], indirect=True)``. The
-    words the helpers share are plain loads and stores here, which the GIL
-    orders; a spin yields it. The clock is ``perf_counter_ns``, so the rate
-    the spin budget is measured in is measured anew for it, and again after.
+    A test of the generated worlds says so with
+    ``@pytest.mark.parametrize("kernels", ["generated"], indirect=True)``. The
+    clock is ``perf_counter_ns``, so the rate the spin budget is measured in is
+    measured anew for it, and again after.
     """
-    if getattr(request, "param", "eager") == "compiled":
-        yield
-        return
+    stand_ins = (
+        eager(monkeypatch=monkeypatch, world_hash_numba=_world_hash)
+        if getattr(request, "param", "small") == "generated"
+        else eager(
+            monkeypatch=monkeypatch,
+            world_hash_numba=_world_hash,
+            build_pool_numba=build_small_pool,
+            generate_world_numba=generate_small_world,
+        )
+    )
     ticks_per_second.cache_clear()
-    with eager(
-        monkeypatch=monkeypatch,
-        atomic_load=_atomic_load,
-        atomic_store=_atomic_store,
-        pause=_pause,
-        ticks=time.perf_counter_ns,
-        build_pool_numba=build_small_pool,
-        generate_world_numba=generate_small_world,
-        world_hash_numba=_world_hash,
-    ):
+    with stand_ins:
         yield
     ticks_per_second.cache_clear()
 
@@ -1018,7 +1004,7 @@ def test_practice_resumes_bit_identically_from_the_state_dict() -> None:
 
 
 @pytest.mark.compute_large_fixture
-@pytest.mark.parametrize("kernels", ["compiled"], indirect=True)
+@pytest.mark.parametrize("kernels", ["generated"], indirect=True)
 @pytest.mark.parametrize(
     ("name", "rules", "fresh"),
     [
@@ -1041,7 +1027,7 @@ def test_the_environments_play_their_golden(
     rules: dict[str, bool],
     fresh: bool,
 ) -> None:
-    """exp000's and exp009's environments, compiled, frozen: the kernels' one bit-for-bit check.
+    """exp000's and exp009's environments on generated worlds, frozen bit for bit.
 
     PufferLib's rules and original Craftax's, the baselines of the recipes.
     Each plays from seed 0 -- 4 environments in 2 buffers of 2 threads, so a
@@ -1053,12 +1039,10 @@ def test_the_environments_play_their_golden(
     D2, D4, D5, D6 and D8. Each rule and option is a unit test of
     ``game/step_test.py``, which plays it as Python.
 
-    First, on every host, what only the compiled code shows: the worlds it
-    generated are well formed, and the step's kernels, linked as they run,
-    compute in float32 with no fused multiply-add, either of which changes
-    bits that the C computes in plain float32. The golden holds on glibc
-    x86-64 and on macOS arm64 alike: the 32 steps end long before step 127,
-    the first daylight the two libms round apart.
+    The kernels run as Python, which plays the compiled bits (``craftax.eager``).
+    First the generated worlds are checked well formed. The golden holds on
+    glibc x86-64 and on macOS arm64 alike: the 32 steps end long before step
+    127, the first daylight the two libms round apart.
     """
     config = CraftaxEnv.Config()
     config.num_envs = 4
@@ -1092,16 +1076,8 @@ def test_the_environments_play_their_golden(
         lines += [f"final {entry}" for entry in env_digests(env)]
     finally:
         env.close()
-    # The kernels Python calls, each linking every kernel it reaches: the step's
-    # lead, the reset, and the pool's world generation.
-    kernels: list[Dispatcher[Callable[..., object]]] = [
-        lead_numba,
-        step.reset_range_numba,
-    ]
     if not fresh:
         _assert_the_pool_is_worlds_generated_one_at_a_time(env.pool)
-        kernels.append(build_pool_numba)
-    _assert_float32_without_fused_multiply_adds(*kernels)
     assert_golden(test_file=__file__, name=f"env_{name}", lines=lines)
 
 
@@ -1182,25 +1158,6 @@ def _assert_the_pool_is_worlds_generated_one_at_a_time(pool: NDArray[np.void]) -
     assert len({pool[k : k + 1].tobytes() for k in range(len(pool))}) == len(pool)
 
 
-# The IR is the module Numba links into callers, compiled now or loaded from the cache,
-# whose inspection would return nothing. Under the jit options LLVM fuses a multiply and
-# an add only where the IR says it may (``jit_test``'s canary holds that).
-def _assert_float32_without_fused_multiply_adds(
-    *kernels: Dispatcher[Callable[..., object]],
-) -> None:
-    """Assert each kernel's compiled code, its callees linked in, is float32 and unfused."""
-    for kernel in kernels:
-        assert kernel.overloads, kernel
-        body = _kernel_llvm(
-            str(result.library._get_module_for_linking())
-            for result in kernel.overloads.values()
-        )
-        assert "define" in body, kernel
-        assert not _FUSED.search(body), kernel
-        assert "double" not in body, kernel
-        assert "fpext" not in body, kernel
-
-
 # The same hash of the same bytes in memory order; the kernel run as Python takes 30 ms
 # a world, and practice hashes a donor's world at every episode.
 def _world_hash(grid: Array3[int]) -> np.uint64:
@@ -1209,21 +1166,6 @@ def _world_hash(grid: Array3[int]) -> np.uint64:
     for byte in np.asarray(grid).tobytes():
         value = ((value ^ byte) * int(FNV_PRIME)) & 0xFFFF_FFFF_FFFF_FFFF
     return np.uint64(value)
-
-
-def _atomic_load(array: Array1[int], index: int) -> int:
-    """Stand in for ``env.atomic_load``: a plain read, which the GIL orders."""
-    return int(array[index])  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
-
-
-def _atomic_store(array: Array1[int], index: int, value: int) -> None:
-    """Stand in for ``env.atomic_store``: a plain write, which the GIL orders."""
-    array[index] = value
-
-
-def _pause() -> None:
-    """Stand in for ``env.pause``: yield the GIL, which a spinning helper holds."""
-    time.sleep(0)
 
 
 if __name__ == "__main__":

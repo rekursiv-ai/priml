@@ -1,14 +1,14 @@
 epoch 0001 learning_rate 0x3b9af4a5 0.004728870932012796
-epoch 0001 policy_loss 0xbdb477aa -0.08811886608600616
-epoch 0001 value_loss 0x3d5f7a30 0.05455988645553589
-epoch 0001 entropy 0x3fe7594a 1.8074123859405518
-epoch 0001 total_loss 0xbd3a65a8 -0.04550710320472717
-epoch 0001 old_approx_kl 0x3a17e200 0.0005793869495391846
-epoch 0001 approx_kl 0x365d8000 3.300607204437256e-06
+epoch 0001 policy_loss 0xbdb3c93c -0.08778616786003113
+epoch 0001 value_loss 0x3d5e38a0 0.054253220558166504
+epoch 0001 entropy 0x3fe97170 1.8237743377685547
+epoch 0001 total_loss 0xbd3a09df -0.04541957005858421
+epoch 0001 old_approx_kl 0x3906b800 0.0001284778118133545
+epoch 0001 approx_kl 0x36600000 3.337860107421875e-06
 epoch 0001 clipfrac 0x00000000 0.0
-epoch 0001 importance 0x3f7fda3f 0.9994239211082458
-epoch 0001 master embedding.weight torch.float32 (154, 16) b4cb2d53138d1c4f795ba2047730544dc33cea3f8a2485642fa5b447d0d9afb8
-epoch 0001 master proj_in.weight torch.float32 (8, 1635) e0bae0edaa758389adc78644bf166688e96300f72227d418c08b1176b184ffb2
-epoch 0001 master proj_out.weight torch.float32 (44, 8) 0c3f853f762a236345381d0eaa190489d623cfc8e3a680949c216ceccbf4d3a3
-epoch 0001 master blocks.0.proj_gates.weight torch.float32 (24, 8) 5a04d3e0c72fc3f6cbb4a10c4c54411cb8547ba593984768607d081b0b60c81e
-epoch 0001 master blocks.1.proj_gates.weight torch.float32 (24, 8) 881addd56542e4ac3efded68227a26af1527835b415d5caf72cf72ef09e2ff83
+epoch 0001 importance 0x3f7ff7cc 0.9998748302459717
+epoch 0001 master embedding.weight torch.float32 (154, 16) c5f937918ccd6f3cc83f112ff52790498813a707ec051aa0c0ec54445206dcfd
+epoch 0001 master proj_in.weight torch.float32 (8, 1635) 6af23ddc2b025538fe30aad047ed9c8a81ec93e69a6951bc397c151544d125e4
+epoch 0001 master proj_out.weight torch.float32 (44, 8) 2d492cca548b34f4920e48a895e0f64f24fffcb991b978add0fbec044daaa3fe
+epoch 0001 master blocks.0.proj_gates.weight torch.float32 (24, 8) 25d823d136557e3c5fb8663efbc611cfc48724809623ace847c56047d8a8e190
+epoch 0001 master blocks.1.proj_gates.weight torch.float32 (24, 8) 56c349d5cd3c28d194334f856bfa30e72ca25e00559ee530963ff6fd829860d4

@@ -13,6 +13,7 @@ from configgle import PartialConfig
 import pytest
 import torch
 
+from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.experiments import exp012
 from priml.baselines.craftax.game.state import ATN_DIM, OBS_SIZE
 from priml.baselines.craftax.learners.rnn_update import ShuffledTrajectories
@@ -357,6 +358,7 @@ def test_a_rollout_without_the_bootstrap_row_is_refused_at_construction() -> Non
         config.make()
 
 
+@eager(world=tiny_world)
 def test_a_step_learning_from_shuffled_trajectories_resumes_exactly() -> None:
     """Two epochs straight against a checkpoint after the first and one more.
 
@@ -435,6 +437,7 @@ def test_captured_epochs_resume_exactly_on_the_gpu() -> None:
     assert bool(torch.isfinite(torch.stack(actual[:3])).all())
 
 
+@eager(world=tiny_world)
 def test_exp012s_epoch_matches_its_golden() -> None:
     """exp012 at test size from portable seed-73 weights, an epoch, frozen.
 

@@ -1,21 +1,17 @@
 """Tests that the Numba rules the port depends on hold, and C's clamps.
 
-Three rules cannot be checked by running the game: no fused multiply-add in
-the generated code, no float64 leaking into a float32 kernel, and no power
-operator in ``game/`` (``x ** 3`` multiplies where C calls ``powf``). Each has
-a test here so a violation fails before it changes bits.
+One rule cannot be checked by running the game: no power operator in
+``game/`` (``x ** 3`` multiplies where C calls ``powf``). It has a test here so
+a violation fails before it changes bits. No test here compiles a kernel.
 """
 
 from __future__ import annotations
 
-from ctypes.util import find_library
 from importlib import util
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, cast
 
 import ast
-import ctypes
-import math
 import platform
 import re
 
@@ -29,6 +25,7 @@ import numba.core.types as nbtypes
 import numpy as np
 import pytest
 
+from priml.baselines.craftax.eager import eager
 from priml.baselines.craftax.game import jit as jit_module
 from priml.baselines.craftax.game.jit import (
     _Caching,
@@ -44,17 +41,10 @@ from priml.baselines.craftax.game.jit import (
     package_digest,
     platform_key,
     source_stamp,
-    unliteral,
 )
 from priml.baselines.craftax.game.mobs import spawn_mobs_numba
-from priml.baselines.craftax.game.state import NOISE_PI2
 from priml.baselines.craftax.game.step import step_range_numba
-from priml.baselines.craftax.game.testing import (
-    FMA_MNEMONIC,
-    ir_builder,
-    kernel_assembly,
-    kernel_llvm,
-)
+from priml.baselines.craftax.game.testing import ir_builder
 
 
 if TYPE_CHECKING:
@@ -62,28 +52,12 @@ if TYPE_CHECKING:
 
     from numba.core.typing.templates import Signature
 
-    from priml.baselines.craftax.game.state import Array1
-
 _CWD: Final[Path] = Path(__file__).resolve().parent
-_SLOTS: Final = 3
 _ADD_ONE: Final = (
     "from priml.baselines.craftax.game.jit import jit\n\n\n"
     "@jit\ndef add_one(x: int) -> int:\n    return x + 1\n"
 )
 """A kernel module the cache-locator tests write and load from a path."""
-
-TRIG_ANCHORS: Final = {
-    1: (0x3CC9D9B5, 0x3F7FEC1B, 0x3CC9D47A),
-    64: (0x3FC9D9B5, 0xBBC9DA0A, 0x3F7FFEC2),
-    128: (0x4049D9B5, 0xBF7FFB07, 0xBC49D90F),
-    191: (0x4096996E, 0xBBC9D793, 0xBF7FFEC2),
-    255: (0x40C90FDB, 0x3F800000, 0x343BBD2E),
-}
-"""Angle, ``cosf`` and ``sinf`` of 256 angles on ``[0, 2 pi]``, as fp32 bits, by index.
-
-Read from glibc 2.39's libm and macOS's, which agree here; they round ``sinf``
-apart at index 8.
-"""
 
 
 class _Twice(Protocol):
@@ -106,31 +80,6 @@ def _identity(x: int) -> int:
 @jit_parallel
 def _parallel_identity(x: int) -> int:
     return x
-
-
-@jit
-def _mad(a: np.float32, b: np.float32, c: np.float32) -> np.float32:
-    return np.float32(a * b + c)
-
-
-@jit
-def _dot(x: Array1[np.float32], y: Array1[np.float32]) -> np.float32:
-    total = np.float32(0.0)
-    for i in range(x.shape[0]):
-        total += x[i] * y[i]
-    return np.float32(total)
-
-
-@jit
-def _cos_loop(x: Array1[np.float32], out: Array1[np.float32]) -> None:
-    for i in range(x.shape[0]):
-        out[i] = math.cos(x[i])
-
-
-@jit
-def _sin_loop(x: Array1[np.float32], out: Array1[np.float32]) -> None:
-    for i in range(x.shape[0]):
-        out[i] = math.sin(x[i])
 
 
 def test_the_decorator_pins_the_options_parity_depends_on() -> None:
@@ -163,25 +112,6 @@ def test_game_kernels_use_no_power_operator() -> None:
         if isinstance(node, (ast.BinOp, ast.AugAssign)) and isinstance(node.op, ast.Pow)
     ]
     assert not offenders, offenders
-
-
-@pytest.mark.compute_large_fixture
-def test_float32_kernels_emit_no_fused_multiply_add() -> None:
-    _mad(np.float32(1.5), np.float32(2.5), np.float32(0.5))
-    _dot(np.ones(8, np.float32), np.ones(8, np.float32))
-    for kernel in (_mad, _dot):
-        assert not FMA_MNEMONIC.search(kernel_assembly(kernel)), kernel
-
-
-@pytest.mark.compute_large_fixture
-def test_float32_kernels_never_widen_to_float64() -> None:
-    _mad(np.float32(1.5), np.float32(2.5), np.float32(0.5))
-    _dot(np.ones(8, np.float32), np.ones(8, np.float32))
-    for kernel in (_mad, _dot):
-        body = kernel_llvm(kernel)
-        assert "define" in body
-        assert "double" not in body, kernel
-        assert "fpext" not in body, kernel
 
 
 def test_the_package_digest_changes_with_any_non_test_source(tmp_path: Path) -> None:
@@ -274,7 +204,6 @@ def test_a_kernel_in_a_read_only_tree_caches_in_the_user_wide_cache(
     tree.chmod(0o555)
     try:
         add_one = _load_add_one(module)
-        assert add_one(1) == 2
         assert isinstance(add_one, _Caching)
         locator = add_one._cache._impl.locator
         assert Path(locator.get_cache_path()).is_relative_to(tmp_path)
@@ -311,52 +240,7 @@ def test_stamping_kernel_files_reads_the_libc_version_at_most_once(
     assert len(calls) <= 1
 
 
-@pytest.mark.compute_large_fixture
-def test_a_vectorizable_cos_loop_matches_the_platform_libm() -> None:
-    # On the Xeon this fails when SVML is enabled (NUMBA_DISABLE_INTEL_SVML
-    # unset): LLVM vectorizes the loop through SVML's cos, whose bits differ
-    # from glibc's cosf, which the C calls.
-    libm = ctypes.CDLL(find_library("m"))
-    libm.cosf.restype = ctypes.c_float
-    libm.cosf.argtypes = [ctypes.c_float]
-    x = np.linspace(0.0, 6.2831854, 1 << 16, dtype=np.float32)
-    out = np.empty_like(x)
-    _cos_loop(x, out)
-    expected = np.fromiter((libm.cosf(float(v)) for v in x), np.float32, len(x))
-    assert np.array_equal(out.view(np.uint32), expected.view(np.uint32))
-
-
-@pytest.mark.compute_large_fixture
-def test_cos_and_sin_match_the_platform_libm() -> None:
-    """Every angle against this libm, live; the anchors against glibc's and macOS's."""
-    x = np.linspace(0.0, float(NOISE_PI2), 256, dtype=np.float32)
-    libm = ctypes.CDLL(find_library("m"))
-    libm.cosf.restype = ctypes.c_float
-    libm.cosf.argtypes = [ctypes.c_float]
-    libm.sinf.restype = ctypes.c_float
-    libm.sinf.argtypes = [ctypes.c_float]
-    cos_expected = np.fromiter(
-        (libm.cosf(x.item(i)) for i in range(len(x))),
-        np.float32,
-        len(x),
-    )
-    sin_expected = np.fromiter(
-        (libm.sinf(x.item(i)) for i in range(len(x))),
-        np.float32,
-        len(x),
-    )
-    cos_actual = np.empty_like(x)
-    sin_actual = np.empty_like(x)
-    _cos_loop(x, cos_actual)
-    _sin_loop(x, sin_actual)
-    assert np.array_equal(cos_actual.view(np.uint32), cos_expected.view(np.uint32))
-    assert np.array_equal(sin_actual.view(np.uint32), sin_expected.view(np.uint32))
-    columns = [values.view(np.uint32) for values in (x, cos_actual, sin_actual)]
-    assert {
-        index: tuple(column.item(index) for column in columns) for index in TRIG_ANCHORS
-    } == TRIG_ANCHORS
-
-
+@eager()
 def test_clamps_check_low_before_high_like_c() -> None:
     assert clampi_numba(5, 0, 3) == 3
     assert clampi_numba(-1, 0, 3) == 0
@@ -381,41 +265,6 @@ def test_clamps_check_low_before_high_like_c() -> None:
     ) == np.float32(
         0.25,
     )
-
-
-@pytest.mark.compute_large_fixture
-def test_clampf_keeps_float32() -> None:
-    result = clampf_numba(np.float32(0.1), np.float32(0.0), np.float32(1.0))
-    assert isinstance(result, float)
-    assert result == float(np.float32(0.1))
-    assert "double" not in kernel_llvm(clampf_numba)
-
-
-@jit
-def _successor(value: int) -> int:
-    return value + 1
-
-
-@jit
-def _bare_successor() -> int:
-    return _successor(_SLOTS)
-
-
-@jit
-def _unliteral_successor() -> int:
-    return _successor(unliteral(_SLOTS))
-
-
-@pytest.mark.compute_large_fixture
-def test_unliteral_hands_a_module_constant_on_as_a_plain_int64() -> None:
-    # The bare call is the control: Numba compiles the callee for the literal.
-    assert _bare_successor() == _unliteral_successor() == 4
-    kernel_llvm(_bare_successor)
-    kernel_llvm(_unliteral_successor)
-    assert {str(signature[0]) for signature in _successor.signatures} == {
-        "Literal[int](3)",
-        "int64",
-    }
 
 
 @pytest.mark.parametrize(

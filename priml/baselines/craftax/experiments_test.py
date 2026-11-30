@@ -444,6 +444,7 @@ def test_exp_smoke_is_narrow_and_reads_no_file() -> None:
     assert step.checkpoint is None
 
 
+@eager(world=tiny_world)
 def test_exp_smoke_trains_and_leaves_none_of_its_steps_threads_behind(
     tmp_path: Path,
 ) -> None:
@@ -553,6 +554,7 @@ def test_exp010_runs_the_references_budget_and_minibatches() -> None:
     )
 
 
+@eager(world=tiny_world)
 def test_exp010_at_test_size_builds_its_loop_and_evaluates_on_the_cpu(
     tmp_path: Path,
 ) -> None:
@@ -625,6 +627,7 @@ def test_exp014_changes_only_the_budget_and_the_schedules_horizon() -> None:
     assert config.step.train_budget_steps == config.max_steps
 
 
+@eager(world=tiny_world)
 def test_exp010s_epoch_matches_its_golden() -> None:
     """exp010's learner at test size from portable weights, an epoch, frozen.
 
@@ -712,6 +715,7 @@ def test_exp013_runs_the_references_budget_and_recipe() -> None:
     assert config.runtime.float32_matmul_precision == "high"
 
 
+@eager(world=tiny_world)
 def test_exp013_at_test_size_builds_its_loop_and_evaluates_on_the_cpu(
     tmp_path: Path,
 ) -> None:
@@ -771,6 +775,7 @@ def test_exp012_swaps_in_the_gru_and_whole_trajectories_and_nothing_else() -> No
     assert (config.step.rollout.num_slots, config.step.rollout.bootstrap) == (1, True)
 
 
+@eager(world=tiny_world)
 def test_exp012_at_test_size_builds_its_loop_and_evaluates_on_the_cpu(
     tmp_path: Path,
 ) -> None:
@@ -875,6 +880,7 @@ def test_exp015_runs_the_references_geometry_and_budget() -> None:
     assert step.evaluation.rollout.horizon == 128
 
 
+@eager(world=tiny_world)
 def test_exp015_at_test_size_builds_its_loop_and_evaluates_on_the_cpu(
     tmp_path: Path,
 ) -> None:

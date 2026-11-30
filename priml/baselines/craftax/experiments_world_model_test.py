@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from priml.baselines.craftax import experiments, experiments_world_model
+from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.env import WorldPool
 from priml.baselines.craftax.experiments_world_model import (
     exp000,
@@ -279,6 +280,7 @@ def test_exp002_swaps_only_the_feature_weights_for_a_seeded_init() -> None:
     )
 
 
+@eager(world=tiny_world)
 def test_a_sole_feature_step_archives_the_features_its_actor_stored_for_branches() -> (
     None
 ):
@@ -307,6 +309,7 @@ def test_a_sole_feature_step_archives_the_features_its_actor_stored_for_branches
         step.close()
 
 
+@eager(world=tiny_world)
 def test_a_joint_step_on_exact_windows_trains_beside_imitation() -> None:
     """The joint sole-feature recipe at the same test size, the replay masked and eager.
 
@@ -391,10 +394,9 @@ def _sole_feature_recipe() -> CraftaxTrainLoop:
 
 
 # Width 8 in one layer; 4 environments in 2 buffers of 8 pool worlds, without practice,
-# the stall cap or the previous action: the feature reads the rollout's own actions,
-# and the environment's kernels then type as :func:`tiny_env`'s, which ``kernel_cache``
-# compiles, where the recipe's options compile their own for seconds; imitation of rows
-# 0-1 into an archive of 2; windows of every agent over a horizon of 2; the smoke world
+# the stall cap or the previous action: the feature reads the rollout's own actions;
+# imitation of rows 0-1 into an archive of 2; windows of every agent over a horizon
+# of 2; the smoke world
 # model, float32, on exact windows of 4 decisions, its blocks 2 steps; the torch forms
 # of the kernels. No test builds its evaluation.
 def _tiny_sole_feature_step(config: CraftaxTrainLoop) -> CraftaxTrainStep.Config:

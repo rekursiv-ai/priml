@@ -7,6 +7,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, cast
 
 import sys
+import time
 
 from numba.core.dispatcher import Dispatcher
 
@@ -214,7 +215,7 @@ def test_a_record_of_a_grid_is_refused_its_fields() -> None:
 
 
 def test_the_intrinsics_and_the_libm_stand_in_and_a_name_adds_one() -> None:
-    # jit_test's anchor 64, where glibc's and macOS's libms agree.
+    # Angle 64 of 256 on [0, 2 pi], where glibc's and macOS's libms agree.
     angle = np.float32(
         np.array([0x3FC9_D9B5], dtype=np.uint32).view(np.float32).item(0),
     )
@@ -249,6 +250,25 @@ def test_the_intrinsics_and_the_libm_stand_in_and_a_name_adds_one() -> None:
         0x3F7F_FEC2,
         np.float32(1.953125).view(np.uint32),
     ]
+
+
+def test_the_helpers_atomics_read_and_write_a_word_and_their_pause_yields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The table is built once a process, at whichever test's block opens first: built
+    # here again, so this module's own run reads how it is built.
+    eager_module._stand_ins.cache_clear()
+    eager_module._libm.cache_clear()
+    words = np.zeros(3, dtype=np.int64)
+    slept: list[float] = []
+    with eager():
+        env.atomic_store(words, 1, 7)
+        assert env.atomic_load(words, 1) == 7
+        monkeypatch.setattr(time, "sleep", slept.append)
+        env.pause()
+    assert words.tolist() == [0, 7, 0]
+    # A zero sleep releases the GIL to the thread a helper spins for, and no longer.
+    assert slept == [0]
 
 
 def test_the_cycle_counter_reads_a_monotonic_clock_in_python() -> None:

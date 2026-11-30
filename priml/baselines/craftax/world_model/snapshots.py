@@ -189,7 +189,7 @@ def verify_snapshots(record: replay.Replayable, stored: bytes, *, stride: int) -
     if decode_snapshots(stored, base=base, stride=stride) != replayed:
         raise ValueError(
             f"World seed {record.receipt.world_seed}: stored snapshots differ from "
-            "the replayed states.",
+            "the replayed states.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
         )
 
 

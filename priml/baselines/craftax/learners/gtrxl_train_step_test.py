@@ -16,6 +16,7 @@ from torch import Tensor, nn
 import pytest
 import torch
 
+from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.env import WorldPool
 from priml.baselines.craftax.game.state import ATN_DIM, OBS_SIZE
 from priml.baselines.craftax.learners.gtrxl_train_step import TrajectoryWindows
@@ -250,6 +251,7 @@ def test_one_epoch_matches_its_bfb_golden() -> None:
     )
 
 
+@eager(world=tiny_world)
 def test_a_step_learning_from_trajectory_windows_resumes_exactly() -> None:
     """Epoch 1's checkpoint, loaded into the step after epoch 2: epoch 2 runs again.
 

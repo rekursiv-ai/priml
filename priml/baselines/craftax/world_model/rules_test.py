@@ -6,6 +6,7 @@ from treekle import from_plain
 import pytest
 import torch
 
+from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.world_model.rules import legal_actions
 from priml.baselines.craftax.world_model.schema import craftax_schema
 from priml.baselines.craftax.world_model.testing import played_frames
@@ -45,7 +46,8 @@ def legal(**values: int) -> set[int]:
 def test_frames_of_played_states_allow_what_the_games_mask_allows(
     world_seed: int,
 ) -> None:
-    played = played_frames(world_seed=world_seed, decisions=200)
+    with eager(world=tiny_world):
+        played = played_frames(world_seed=world_seed, decisions=200)
     got = legal_actions(played.cells, played.aux)
     # A dark player cell leaves both ladder actions undetermined, so allowed.
     dark = played.cells[:, 49, 2] == 0
