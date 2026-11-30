@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import (
     TYPE_CHECKING,
+    Final,
     cast,
 )
 
@@ -15,6 +16,7 @@ import dataclasses
 import functools
 import itertools
 
+import numpy as np
 import pytest
 import torch
 
@@ -22,6 +24,7 @@ from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.game.state import DEFAULT_MAX_TIMESTEPS
 from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.archive import (
+    HASH_STRIDE,
     Episode,
     ManifestLine,
     ReplayEpisode,
@@ -61,20 +64,47 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
     from pathlib import Path
 
+    from priml.baselines.craftax.game.state import Array1, EnvState
     from priml.baselines.craftax.world_model.batch import Segment
 
 
-_STRIDE = 256
+_DEFAULT_STRIDE: Final = HASH_STRIDE
+"""The stride episodes hash at, read before any test sets :data:`_STRIDE`."""
+
+_STRIDE: Final = 4
+"""The stride these tests hash and snapshot at: every rule of it holds at any
+stride, and a replay costs about 0.5 ms a decision as Python."""
 
 _NAMES = ("train/arm0/w0", "train/arm0/w1", "val/arm0/w0")
 
 
+_LONG: Final = (19, 20)
+"""The worlds whose starving players' 6 decisions pass one snapshot."""
+
+
+# Its stream is the world's seed at a reset. At 1 HP with neither food nor drink and
+# its recovery clock at -10, the player loses its last point 6 decisions in; every
+# other world's clock runs out 2 ticks in.
+def _world(state: EnvState, rng: Array1[np.uint32]) -> None:
+    """Fill a tiny world, starving for :data:`_LONG`, else 2 ticks before its timeout."""
+    if int(rng[0]) in _LONG:
+        tiny_world(state, rng)
+        state.player_health = np.float32(1.0)
+        state.player_food = state.player_drink = 0
+        state.player_recover = np.float32(-10.0)
+    else:
+        tiny_world(state, rng, timestep=DEFAULT_MAX_TIMESTEPS - 2)
+
+
 @pytest.fixture(scope="module", autouse=True)
 def kernels() -> Iterator[None]:
-    """Run the game as Python on tiny worlds, each 600 ticks before its timeout."""
-    with eager(
-        world=functools.partial(tiny_world, timestep=DEFAULT_MAX_TIMESTEPS - 600),
-    ):
+    """Run the game as Python on tiny worlds, hashing every :data:`_STRIDE` decisions."""
+    with pytest.MonkeyPatch.context() as patch, eager(world=_world):
+        patch.setattr(replay, "HASH_STRIDE", _STRIDE)
+        patch.setattr(
+            "priml.baselines.craftax.world_model.archive.HASH_STRIDE",
+            _STRIDE,
+        )
         yield
 
 
@@ -82,16 +112,15 @@ def kernels() -> Iterator[None]:
 def archive(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Return frame shards of recorded episodes: two training, one validation."""
     root = tmp_path_factory.mktemp("archive")
-    # Seeds 19 and 20 (277 and 308 decisions) give the first shard two episodes
-    # past the 256-decision snapshot; the rest end within 40 decisions.
+    # The first shard holds both long episodes; every other ends within 2 decisions.
     episodes = [
         replay.record(world_seed=seed, sampling_seed=seed, max_decisions=400)
-        for seed in (19, 5, 20, 30, 33, 38, 41, 6, 23)
+        for seed in (19, 5, 20, 30, 6)
     ]
     entries: list[tuple[Path, ManifestLine]] = []
     for name, chosen, split in zip(
         _NAMES,
-        (episodes[:4], episodes[4:7], episodes[7:]),
+        (episodes[:3], episodes[3:4], episodes[4:]),
         (0, 0, 1),
         strict=True,
     ):
@@ -186,7 +215,7 @@ def replay_twin(root: Path, output: Path, monkeypatch: pytest.MonkeyPatch) -> No
                 )
                 for e in episodes
             ],
-            stride=-(-longest // 256) * 256,
+            stride=-(-longest // replay.HASH_STRIDE) * replay.HASH_STRIDE,
             provenance=line.provenance,
         )
     for path, listed in corpora.items():
@@ -200,13 +229,17 @@ def replay_twin(root: Path, output: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(replay, "replay", functools.partial(_recorded, recorded))
 
 
+def test_replay_shards_snapshot_on_the_256_decision_hash_grid() -> None:
+    assert _DEFAULT_STRIDE == 256
+
+
 def test_recorded_episodes_span_zero_and_one_snapshots(archive: Path) -> None:
     lengths = [
         s.decisions
         for name in _NAMES
         for s in read_summaries(archive / name, read_manifest(archive / name)[0])
     ]
-    assert max(lengths) > 300
+    assert _STRIDE < max(lengths) <= 2 * _STRIDE
     assert min(lengths) < _STRIDE
 
 
@@ -288,14 +321,14 @@ def test_replay_cache_holds_its_latest_episodes(converted: Path) -> None:
 
 def test_replay_cache_counts_a_block_replayed_again_once(converted: Path) -> None:
     entries = _entries(converted, split=0)
-    cache = ReplayCache(entries, capacity=100_000, block_decisions=64)
-    long = max(range(4), key=lambda e: cache.decisions(0, e))
-    assert cache.decisions(0, long) > 3 * 64
-    cache.segment(0, long, start=70, stop=80)
+    cache = ReplayCache(entries, capacity=100_000, block_decisions=2)
+    long = max(range(3), key=lambda e: cache.decisions(0, e))
+    assert cache.decisions(0, long) >= 3 * 2
+    cache.segment(0, long, start=2, stop=3)
     # Blocks 0 and 2 are missing, so the replay spans held block 1 again.
-    cache.segment(0, long, start=10, stop=150)
+    cache.segment(0, long, start=1, stop=4)
     assert sorted(cache.resident) == [(0, long, 0), (0, long, 1), (0, long, 2)]
-    assert cache._decisions == 3 * 64
+    assert cache._decisions == 3 * 2
 
 
 def test_a_replay_shard_keeps_its_episodes_records_summaries_and_index(
@@ -387,7 +420,7 @@ def test_episodes_that_do_not_replay_are_stored_with_their_frames(
         assert torch.equal(read[e].actions, expected.actions)
 
 
-@pytest.mark.parametrize("block_decisions", [128, 512])
+@pytest.mark.parametrize("block_decisions", [_STRIDE // 2, 2 * _STRIDE])
 def test_replay_cache_segments_equal_the_frames(
     archive: Path,
     converted: Path,
@@ -404,9 +437,10 @@ def test_replay_cache_segments_equal_the_frames(
         for e in range(frames.episodes(shard)):
             decisions = frames.decisions(shard, e)
             assert replayed.decisions(shard, e) == decisions
-            cuts = {0, 1, 127, 128, 255, 256, 257, 511, 600, decisions - 1}
+            half, stride = _STRIDE // 2, _STRIDE
+            cuts = {0, 1, half - 1, half, stride - 1, stride, stride + 1, decisions - 1}
             for start in sorted(c for c in cuts if 0 <= c < decisions):
-                for stop in {start, min(start + 300, decisions), decisions}:
+                for stop in {start, min(start + stride - 1, decisions), decisions}:
                     _assert_same_segment(
                         replayed.segment(shard, e, start=start, stop=stop),
                         frames.segment(shard, e, start=start, stop=stop),
@@ -415,16 +449,16 @@ def test_replay_cache_segments_equal_the_frames(
 
 def test_replay_cache_holds_recent_blocks_within_capacity(converted: Path) -> None:
     entries = _entries(converted, split=0)
-    cache = ReplayCache(entries, capacity=300, block_decisions=128)
-    long = max(range(4), key=lambda e: cache.decisions(0, e))
-    # Past 300, the segment below spans blocks 1 and 2 and they outgrow the
+    cache = ReplayCache(entries, capacity=5, block_decisions=2)
+    long = max(range(3), key=lambda e: cache.decisions(0, e))
+    # Past 5, the segment below spans blocks 1 and 2 and they outgrow the
     # capacity once block 0 joins them.
-    assert cache.decisions(0, long) > 300
-    cache.segment(0, long, start=200, stop=300)
+    assert cache.decisions(0, long) > 5
+    cache.segment(0, long, start=3, stop=5)
     assert cache.resident == [(0, long, 1), (0, long, 2)]
-    cache.segment(0, long, start=130, stop=140)
+    cache.segment(0, long, start=2, stop=3)
     assert cache.resident == [(0, long, 2), (0, long, 1)]
-    cache.segment(0, long, start=10, stop=20)
+    cache.segment(0, long, start=0, stop=1)
     assert cache.resident == [(0, long, 1), (0, long, 0)]
 
 
@@ -459,11 +493,11 @@ def test_replay_cache_checks_the_snapshot_it_restores(
     cache = ReplayCache(
         [(output, read_manifest(output)[0])],
         capacity=10_000,
-        block_decisions=128,
+        block_decisions=_STRIDE // 2,
     )
-    cache.segment(0, long, start=0, stop=10)
+    cache.segment(0, long, start=0, stop=2)
     with pytest.raises(ValueError, match="hash"):
-        cache.segment(0, long, start=_STRIDE + 1, stop=_STRIDE + 10)
+        cache.segment(0, long, start=_STRIDE + 1, stop=_STRIDE + 2)
 
 
 def test_replay_stream_serves_the_frame_streams_batches(
@@ -550,8 +584,8 @@ def test_a_stride_off_the_hash_grid_is_refused_not_stored_as_frames(
     archive: Path,
 ) -> None:
     (episode, *_) = _episodes(archive, "train/arm0/w1")
-    with pytest.raises(ValueError, match="multiple of 256"):
-        stored_episode(episode, stride=300)
+    with pytest.raises(ValueError, match="is not a multiple of"):
+        stored_episode(episode, stride=_STRIDE + 2)
 
 
 def test_branches_and_truncated_episodes_store_replay_and_serve(
@@ -602,7 +636,7 @@ def test_branches_and_truncated_episodes_store_replay_and_serve(
     )
     summaries = read_summaries(tmp_path, line)
     read = replay_episodes(tmp_path, line, summaries=summaries)
-    cache = ReplayCache([(tmp_path, line)], capacity=100_000, block_decisions=128)
+    cache = ReplayCache([(tmp_path, line)], capacity=100_000, block_decisions=2)
     for e, episode in enumerate((branch, truncated)):
         assert (read[e].receipt, read[e].origin, read[e].truncated) == (
             episode.receipt,

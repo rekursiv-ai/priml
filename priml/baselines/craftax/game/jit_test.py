@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Final, Protocol, cast
 import ast
 import platform
 import re
+import sys
 
 from llvmlite import ir
 from numba.core import config
@@ -212,12 +213,20 @@ def test_a_kernel_in_a_read_only_tree_caches_in_the_user_wide_cache(
         tree.chmod(0o755)
 
 
-def test_platform_key_names_the_libc() -> None:
-    key = platform_key()
-    assert key.startswith(f"{platform.system().lower()}-{platform.machine()}-")
-    libc, version = platform.libc_ver()
-    if libc:
-        assert key.endswith(f"{libc}{version}")
+@pytest.mark.parametrize(
+    ("libc", "named"),
+    [(("glibc", "2.39"), "glibc2.39"), (("", ""), "libsystem")],
+)
+def test_platform_key_names_the_libc(
+    monkeypatch: pytest.MonkeyPatch,
+    libc: tuple[str, str],
+    named: str,
+) -> None:
+    # ``libc_ver`` scans the interpreter binary, 30 ms on the Mac, so its answer is
+    # given; the uncached key leaves the process's own cached one as it was.
+    monkeypatch.setattr(platform, "libc_ver", lambda: libc)
+    key = platform_key.__wrapped__()
+    assert key == f"{sys.platform}-{platform.machine()}-{named}"
 
 
 def test_stamping_kernel_files_reads_the_libc_version_at_most_once(

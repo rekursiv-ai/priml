@@ -14,8 +14,10 @@ from treekle import json_dumps, json_loads
 import pytest
 import torch
 
+from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.archive import (
     _HEADER,
+    HASH_STRIDE,
     Episode,
     FloorTrace,
     Receipt,
@@ -34,6 +36,7 @@ from priml.baselines.craftax.world_model.archive import (
     write_replay_shard,
     write_shard,
 )
+from priml.baselines.craftax.world_model.capture import step
 from priml.lib import zstd_compat
 
 
@@ -200,6 +203,42 @@ def test_corpus_freezes_manifest_lines(tmp_path: Path) -> None:
     assert read_corpus(corpus) == [(shard_dir, line)]
 
 
+def test_summaries_and_corpora_are_written_untagged(tmp_path: Path) -> None:
+    """Receipts and manifest lines are plain JSON, readable as their declared types.
+
+    Two corpora land in one new directory two levels down.
+    """
+    shard_dir = tmp_path / "w0"
+    shard_dir.mkdir()
+    frames = write_shard(
+        shard_dir,
+        index=0,
+        episodes=[_episode(3, seed=1)],
+        provenance={},
+    )
+    replays = write_replay_shard(
+        shard_dir,
+        index=1,
+        episodes=[_replay_episode(_episode(3, seed=2), snapshots=b"")],
+        stride=256,
+        provenance={},
+    )
+    corpora = tmp_path / "frozen" / "corpora"
+    for name in ("a.json", "b.json"):
+        write_corpus(
+            corpora / name,
+            entries=[(shard_dir, frames), (shard_dir, replays)],
+        )
+        assert read_corpus(corpora / name) == [
+            (shard_dir, frames),
+            (shard_dir, replays),
+        ]
+    written = [*shard_dir.glob("*.meta.jsonl"), *corpora.iterdir()]
+    assert len(written) == 4
+    for path in written:
+        assert "py/" not in path.read_text(), path.name
+
+
 def _replay_episode(episode: Episode, *, snapshots: bytes) -> ReplayEpisode:
     return ReplayEpisode(
         receipt=episode.receipt,
@@ -250,19 +289,19 @@ def test_replay_shard_round_trip_through_manifest(tmp_path: Path) -> None:
 
 def test_replay_shard_records_are_the_frame_shards_bytes(tmp_path: Path) -> None:
     episodes = [_episode(300, seed=1), _episode(5, seed=2)]
-    frames, replay = tmp_path / "frames", tmp_path / "replay"
+    frames, replays = tmp_path / "frames", tmp_path / "replay"
     frames.mkdir()
-    replay.mkdir()
+    replays.mkdir()
     old = write_shard(frames, index=0, episodes=episodes, provenance={})
     new = write_replay_shard(
-        replay,
+        replays,
         index=0,
         episodes=[_replay_episode(e, snapshots=b"") for e in episodes],
         stride=256,
         provenance={},
     )
     assert new.sha256["bin"] == old.sha256["bin"]
-    assert [s.bin for s in read_summaries(replay, new)] == [
+    assert [s.bin for s in read_summaries(replays, new)] == [
         s.bin for s in read_summaries(frames, old)
     ]
 
@@ -374,19 +413,29 @@ def test_frame_shard_keeps_a_truncated_episodes_flag(tmp_path: Path) -> None:
 
 def test_a_replay_shards_frame_stored_episode_is_not_replayed(tmp_path: Path) -> None:
     replayed = _replay_episode(_episode(3, seed=1), snapshots=b"")
-    framed = dataclasses.replace(
-        _replay_episode(_episode(4, seed=2), snapshots=b""),
-        frames=token_frame(_episode(4, seed=2)),
-    )
+    sources = [_episode(4, seed=2), _episode(5, seed=3)]
+    framed = [
+        dataclasses.replace(
+            _replay_episode(e, snapshots=b""),
+            frames=token_frame(e),
+        )
+        for e in sources
+    ]
     line = write_replay_shard(
         tmp_path,
         index=0,
-        episodes=[replayed, framed],
+        episodes=[replayed, *framed],
         stride=256,
         provenance={},
     )
     summaries = read_summaries(tmp_path, line)
-    assert [s.replayed for s in summaries] == [True, False]
+    assert [s.replayed for s in summaries] == [True, False, False]
+    for read, source in zip(
+        read_episodes(tmp_path, line, summaries=summaries[1:]),
+        sources,
+        strict=True,
+    ):
+        _assert_same(read, source)
     with pytest.raises(ValueError, match="stores its frames, not snapshots"):
         read_snapshots(tmp_path, line, summaries=summaries)
     frames = tmp_path / "frames"
@@ -432,17 +481,18 @@ def test_a_torn_manifest_line_is_not_published_and_is_repaired(tmp_path: Path) -
     assert read_manifest(tmp_path) == [first, second]
 
 
-@pytest.mark.parametrize(
-    ("stride", "message"),
-    [(0, "stride > 0"), (100, "stride % 256")],
-)
+def test_every_copy_of_the_hash_stride_is_256() -> None:
+    # Each kernel module keeps its own: a cache stamp covers only its own file.
+    assert (HASH_STRIDE, replay.HASH_STRIDE, step.HASH_STRIDE) == (256, 256, 256)
+
+
+@pytest.mark.parametrize("stride", [0, 100])
 def test_a_replay_shard_needs_a_positive_multiple_of_256(
     tmp_path: Path,
     stride: int,
-    message: str,
 ) -> None:
     episodes = [_replay_episode(_episode(3, seed=1), snapshots=b"")]
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="positive multiple of 256"):
         write_replay_shard(
             tmp_path,
             index=0,

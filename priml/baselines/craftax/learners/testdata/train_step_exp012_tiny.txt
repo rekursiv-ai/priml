@@ -1,23 +1,23 @@
 epoch 0001 learning_rate 0x3951b717 0.00019999999494757503
-epoch 0001 policy_loss 0xba848600 -0.0010110735893249512
-epoch 0001 value_loss 0x3e2ace2a 0.1668020784854889
-epoch 0001 entropy 0x40707621 3.7572100162506104
-epoch 0001 total_loss 0x3d3792f0 0.04481786489486694
-epoch 0001 old_approx_kl 0x3915d000 0.00014287233352661133
-epoch 0001 approx_kl 0x35f90000 1.8551945686340332e-06
+epoch 0001 policy_loss 0x39672800 0.00022044777870178223
+epoch 0001 value_loss 0x3e03d897 0.12875591218471527
+epoch 0001 entropy 0x407074b1 3.757122278213501
+epoch 0001 total_loss 0x3cdd681a 0.027027178555727005
+epoch 0001 old_approx_kl 0xb9f64800 -0.0004697442054748535
+epoch 0001 approx_kl 0x34900000 2.682209014892578e-07
 epoch 0001 clipfrac 0x00000000 0.0
-epoch 0001 importance 0x3f7ff6c2 0.9998589754104614
-epoch 0001 weight proj_in.weight torch.float32 (8, 8268) 8ea2ef76986ffb000e142cb54e49d9f17032d36e61356956f0ceae6db97a1fff
-epoch 0001 weight proj_in.bias torch.float32 (8,) e4e73e50e32db8532b1d2c0c8740365ebb501860085a317b7ee2126db4c0f7b5
-epoch 0001 weight cell.weight_ih torch.float32 (24, 8) e17b8d006ea6a95022cebb22239e3d4b753702ce9acd07d974b7165230da4869
-epoch 0001 weight cell.weight_hh torch.float32 (24, 8) 751191421a1642b1d7fe982506fb4fc620bfde9adc18df7b877cb64701f04dea
-epoch 0001 weight cell.bias_ih torch.float32 (24,) 013821b0c1c98c560d01e001449634a739fc34618e9957ffe1869b66ed706c0e
-epoch 0001 weight cell.bias_hh torch.float32 (24,) 2783477155f466fc70affec7e2322b2f448e66a35821d1cba93af0f7bbf6a401
-epoch 0001 weight actor.0.weight torch.float32 (8, 8) 3e3a730b9e8caacfcf6700930724d9d6b410c7eb503c05e73df0f0ffb4943b92
-epoch 0001 weight actor.0.bias torch.float32 (8,) 391da6cdf6d2081ab1c7864628f126406905c5194a8a44597c1baa88d7d2a89d
-epoch 0001 weight actor.1.weight torch.float32 (43, 8) 4f5e59f675a1cf8b408467986293ade1b5c59fc77941e59c310043d20580003e
-epoch 0001 weight actor.1.bias torch.float32 (43,) 5953da108d000cb6ddc1e00e71ddff57ef77c37b83c72b6dc5aa65ee1284ae45
-epoch 0001 weight critic.0.weight torch.float32 (8, 8) 09dfd0176eccabba7bc23a9393ed735b1751a067da0c9429671f7ae12e466312
-epoch 0001 weight critic.0.bias torch.float32 (8,) ad86e88cddc6f25f545b778bd7aa591035592d820def805ef5ea3f88b6f58712
-epoch 0001 weight critic.1.weight torch.float32 (1, 8) 9a79fba63bcb35bd9fbebaed85168c2176b32cb3bab6daf1fba73ec2214c8521
-epoch 0001 weight critic.1.bias torch.float32 (1,) 522161467199352716f19692724b2fb0c7c0db248e08951952ee85bf09252416
+epoch 0001 importance 0x3f800f67 1.0004700422286987
+epoch 0001 weight proj_in.weight torch.float32 (8, 8268) a218ab81e5c410b67432aad9861935e3994b7a39b73b3db9f58080ae0ea48b30
+epoch 0001 weight proj_in.bias torch.float32 (8,) 3e487049e12fbac8a65cfd34665bb6e645789889f99319268bbb6f26e0e0b6ec
+epoch 0001 weight cell.weight_ih torch.float32 (24, 8) fd76a593f5607f71bb6687e6d74299daa1260005b71e841653ac0cff15440b04
+epoch 0001 weight cell.weight_hh torch.float32 (24, 8) d7b7d338e0f9d2e588f8b9c4b47647ec3d9019646de345f7e6383381120c81cc
+epoch 0001 weight cell.bias_ih torch.float32 (24,) f28a87c59615c4a780f87863ff20233bba1592638c9e6a93555ab9a0f1d86e99
+epoch 0001 weight cell.bias_hh torch.float32 (24,) 2e2cf8b035b16eb823650f8190f768e90e8c30f22025d5b3d976ab583a22bc79
+epoch 0001 weight actor.0.weight torch.float32 (8, 8) f2d8da6ce864b8cb9c947d861e552d2373c61858f46b80552754362cc1ea1d17
+epoch 0001 weight actor.0.bias torch.float32 (8,) bf0bed865115236217cc0bc1953d0ff16ca67b85a8032aa9ea2dc2385ee61d7b
+epoch 0001 weight actor.1.weight torch.float32 (43, 8) b7acda7fa6410acd464281a26538f1c9461330b31e5de162e59955f4f46e6064
+epoch 0001 weight actor.1.bias torch.float32 (43,) dbd03265603a4946fa384782ae962c9b35ac95284322365199c4e73fcc191d50
+epoch 0001 weight critic.0.weight torch.float32 (8, 8) c82c8508a42d8d7e7c00718bf843bbf129a0cb66d63ae260e822945d99822e22
+epoch 0001 weight critic.0.bias torch.float32 (8,) f474342805214410d9fa676a3afbf4273d395f579d27c688d0c8e1e4e1cc106e
+epoch 0001 weight critic.1.weight torch.float32 (1, 8) a37c7f8dd20473ca79c215e0d0d090b5dfb469717e55829b2039f7e6b9bb07f3
+epoch 0001 weight critic.1.bias torch.float32 (1,) 93788720b9610d428ee2bbe6d8104df658faad2b347022c13321c800501f6b67

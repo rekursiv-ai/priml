@@ -451,9 +451,11 @@ def test_exp_smoke_trains_and_leaves_none_of_its_steps_threads_behind(
     """exp_smoke's loop builds on the CPU and its step trains an epoch.
 
     The loop then closes the step: its rollout, worker and env threads stop
-    (LIFE-1). Rollouts of 2 steps, not 16, in one window, and a pool of one
-    world, not 64, whose generation took 43 ms on x86: every other part of an
-    epoch is the tiny step's, its golden's and its unit tests'.
+    (LIFE-1). Rollouts of 1 step of 2 environments, not 16 of 16, in one window,
+    and a pool of one world, not 64, whose generation took 43 ms on x86: every
+    other part of an epoch is the tiny step's, its golden's and its unit tests'.
+    Its helpers park, as the tiny env's do, rather than spin 5 ms for each step:
+    spinning as Python, they hold the GIL the step's threads wait on.
     """
     before = set(threading.enumerate())
     config = exp_smoke()
@@ -473,8 +475,10 @@ def test_exp_smoke_trains_and_leaves_none_of_its_steps_threads_behind(
         windows.objective,
         skip_missing=True,
     )
-    config.step.rollout.horizon = 2
-    windows.minibatch_size = 2 * config.step.env.num_envs
+    config.step.env.num_envs = 2
+    config.step.env.spin_seconds = 0.0
+    config.step.rollout.horizon = 1
+    windows.minibatch_size = config.step.rollout.horizon * config.step.env.num_envs
     config.step.sampler = TorchPhiloxSampler.Config().update(
         config.step.sampler,
         skip_missing=True,
@@ -558,7 +562,7 @@ def test_exp010_runs_the_references_budget_and_minibatches() -> None:
 def test_exp010_at_test_size_builds_its_loop_and_evaluates_on_the_cpu(
     tmp_path: Path,
 ) -> None:
-    """exp010's recipe on a network of 8 and 4 environments: its loop and an eval.
+    """exp010's recipe on a network of 8, 2 environments and 2 minibatches: loop, eval.
 
     Its training is the golden below's.
     """
@@ -574,10 +578,14 @@ def test_exp010_at_test_size_builds_its_loop_and_evaluates_on_the_cpu(
     assert isinstance(model, ActorCritic.Config)
     model.channels_hidden = 8
     model.num_layers = 1
-    config.step.env.num_envs = 4
+    learner = config.step.learner
+    assert isinstance(learner, ShuffledTransitions.Config)
+    learner.num_minibatches = 2
+    config.step.env.num_envs = 2
     config.step.env.num_buffers = 2
     config.step.env.threads_per_buffer = 1
-    config.step.rollout.horizon = 2
+    config.step.env.spin_seconds = 0.0
+    config.step.rollout.horizon = 1
     config.step.evaluation.num_episodes = 1
     config.max_steps = config.step.train_budget_steps = 2
     config.step.sampler = TorchPhiloxSampler.Config().update(
@@ -632,7 +640,7 @@ def test_exp010s_epoch_matches_its_golden() -> None:
     """exp010's learner at test size from portable weights, an epoch, frozen.
 
     Its rate, Adam behind the global clip, shuffled minibatches and exp009's
-    rules in fresh worlds, on 4 environments of 2 buffers, rollouts of 3 and
+    rules in fresh worlds, on 2 environments of 2 buffers, rollouts of 3 and
     towers of one layer of 8: the epoch's rate, its mean loss terms and every
     weight. One pass of two minibatches, not four of eight, as each update
     costs 30 ms in host-agnostic numerics on x86; the loop is the passes'
@@ -719,7 +727,7 @@ def test_exp013_runs_the_references_budget_and_recipe() -> None:
 def test_exp013_at_test_size_builds_its_loop_and_evaluates_on_the_cpu(
     tmp_path: Path,
 ) -> None:
-    """exp013's recipe on a network of 5 and 4 environments: its loop and an eval."""
+    """exp013's recipe on a network of 5, 2 environments and 2 minibatches: its loop and an eval."""
     config = exp013()
     config.base_dir = tmp_path
     config.tracker = FileTracker.Config()
@@ -731,10 +739,12 @@ def test_exp013_at_test_size_builds_its_loop_and_evaluates_on_the_cpu(
     config.step.model.channels_hidden = 5
     env = config.step.env
     assert isinstance(env, CraftaxEnv.Config)
-    env.num_envs = 4
+    env.num_envs = 2
     env.num_buffers = 2
     env.threads_per_buffer = 1
-    config.step.rollout.horizon = 2
+    env.spin_seconds = 0.0
+    config.step.num_minibatches = 2
+    config.step.rollout.horizon = 1
     config.step.evaluation.num_episodes = 1
     config.max_steps = config.step.train_budget_steps = 2
     sampler = config.step.sampler
@@ -779,9 +789,9 @@ def test_exp012_swaps_in_the_gru_and_whole_trajectories_and_nothing_else() -> No
 def test_exp012_at_test_size_builds_its_loop_and_evaluates_on_the_cpu(
     tmp_path: Path,
 ) -> None:
-    """exp012's recipe on a GRU of 8 and 4 environments: its loop and an eval.
+    """exp012's recipe on a GRU of 8 and 2 environments: its loop and an eval.
 
-    Two minibatches, not eight, so each would replay two agents' trajectories.
+    Two minibatches, not eight, so each would replay one agent's trajectory.
     """
     config = exp012()
     config.base_dir = tmp_path
@@ -798,10 +808,11 @@ def test_exp012_at_test_size_builds_its_loop_and_evaluates_on_the_cpu(
     learner = config.step.learner
     assert isinstance(learner, ShuffledTrajectories.Config)
     learner.num_minibatches = 2
-    config.step.env.num_envs = 4
+    config.step.env.num_envs = 2
     config.step.env.num_buffers = 2
     config.step.env.threads_per_buffer = 1
-    config.step.rollout.horizon = 2
+    config.step.env.spin_seconds = 0.0
+    config.step.rollout.horizon = 1
     config.step.evaluation.num_episodes = 1
     config.max_steps = config.step.train_budget_steps = 2
     config.step.sampler = TorchPhiloxSampler.Config().update(
@@ -884,7 +895,7 @@ def test_exp015_runs_the_references_geometry_and_budget() -> None:
 def test_exp015_at_test_size_builds_its_loop_and_evaluates_on_the_cpu(
     tmp_path: Path,
 ) -> None:
-    """exp015's recipe at width 4 over 4 environments: its loop and an eval."""
+    """exp015's recipe at width 4 over 2 environments: its loop and an eval."""
     config = exp015()
     config.base_dir = tmp_path
     config.tracker = FileTracker.Config()
@@ -905,9 +916,10 @@ def test_exp015_at_test_size_builds_its_loop_and_evaluates_on_the_cpu(
     learner.num_passes = 2
     learner.num_minibatches = 2
     learner.window = 2
-    config.step.env.num_envs = 4
+    config.step.env.num_envs = 2
     config.step.env.num_buffers = 2
     config.step.env.threads_per_buffer = 1
+    config.step.env.spin_seconds = 0.0
     config.step.rollout.horizon = 2
     config.step.evaluation.num_episodes = 1
     config.max_steps = config.step.train_budget_steps = 2
@@ -1295,27 +1307,28 @@ def _builds_and_evaluates(config: CraftaxTrainLoop | CraftaxPQNTrainLoop) -> Non
         loop.close()
 
 
-# exp003's recipe at test size: the board policy at width 8, 4 environments in 2
-# buffers of 8 pool worlds, no practice or stall cap, imitation of 2 rows, windows of
+# exp003's recipe at test size: the board policy at width 8, 2 environments in 2
+# buffers of 2 pool worlds, no practice or stall cap, imitation of 2 rows, windows of
 # every agent over a horizon of 2, and the torch forms of the kernels.
 def _tiny_recipe_step(config: CraftaxTrainLoop) -> CraftaxTrainStep.Config:
     """Shrink a board recipe's step to the CPU."""
     step = config.step
     step.parallelism.device = "cpu"
     env = step.env
-    env.num_envs = 4
+    env.num_envs = 2
     env.num_buffers = 2
     env.threads_per_buffer = 1
+    env.spin_seconds = 0.0
     pool = env.restart
     assert isinstance(pool, WorldPool.Config)
-    pool.num_worlds = 8
+    pool.num_worlds = 2
     env.practice = env.stall_cap = None
     model = step.model = tiny_board_policy()
     model.block.scan = TorchScan.Config()
     windows = step.learner
     assert isinstance(windows, AgentWindows.Config)
     windows.objective = TorchPPO.Config().update(windows.objective, skip_missing=True)
-    windows.minibatch_size = 8
+    windows.minibatch_size = 4
     imitation = windows.auxiliary
     assert isinstance(imitation, BranchImitation.Config)
     imitation.rows = imitation.capacity = 2
@@ -1339,9 +1352,10 @@ def _tiny_baseline_step(config: CraftaxTrainLoop) -> CraftaxTrainStep.Config:
     assert isinstance(model, ActorCritic.Config)
     model.channels_hidden = 8
     model.num_layers = 1
-    step.env.num_envs = 4
+    step.env.num_envs = 2
     step.env.num_buffers = 2
     step.env.threads_per_buffer = 1
+    step.env.spin_seconds = 0.0
     step.rollout.horizon = 3
     learner = step.learner
     assert isinstance(learner, ShuffledTransitions.Config)

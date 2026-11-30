@@ -74,6 +74,13 @@ import torch
 from priml.lib import zstd_compat
 
 
+HASH_STRIDE: Final = 256
+"""Decisions between the state hashes an episode records, as the C library records them.
+
+``replay`` and ``capture.step`` keep copies: a kernel's cache stamp covers only its own
+file and ``game/``, so a kernel reading this one would keep a stale value.
+"""
+
 _HEADER = struct.Struct("<4sHHQQQIIBB2x")
 TRUNCATED: Final = 1
 """Record flag: the episode was cut after its last decision, which is not terminal."""
@@ -330,7 +337,7 @@ def write_replay_shard(
       episodes: Complete episodes with their snapshots, in the order readers
         will see them.
       stride: Decisions between the episodes' snapshots, a positive multiple
-        of 256.
+        of :data:`HASH_STRIDE`.
       provenance: Source, build, and checkpoint hashes, and the replay
         build that took the snapshots.
 
@@ -341,10 +348,10 @@ def write_replay_shard(
       FileExistsError: A shard with this index is already published.
 
     """
-    if stride <= 0:
-        raise ValueError("Expected stride > 0.")
-    if stride % 256 != 0:
-        raise ValueError("Expected stride % 256 == 0.")
+    if stride < HASH_STRIDE or stride % HASH_STRIDE:
+        raise ValueError(
+            f"Snapshot stride {stride} is not a positive multiple of {HASH_STRIDE}.",
+        )
     bins = [record_frame(e) for e in episodes]
     snapshots = [e.snapshots for e in episodes]
     frames = [e.frames for e in episodes]
@@ -355,7 +362,7 @@ def write_replay_shard(
             _spans(bins),
             _spans(snapshots),
             _spans(frames),
-            strict=True,
+            strict=True,  # pragma: no mutate -- Each list is built from episodes; none differs.
         )
     ]
     payloads = {"bin": b"".join(bins), "snap": b"".join(snapshots)}

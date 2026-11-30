@@ -47,7 +47,7 @@ def test_frames_of_played_states_allow_what_the_games_mask_allows(
     world_seed: int,
 ) -> None:
     with eager(world=tiny_world):
-        played = played_frames(world_seed=world_seed, decisions=200)
+        played = played_frames(world_seed=world_seed, decisions=24)
     got = legal_actions(played.cells, played.aux)
     # A dark player cell leaves both ladder actions undetermined, so allowed.
     dark = played.cells[:, 49, 2] == 0

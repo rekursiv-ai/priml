@@ -15,7 +15,12 @@ import pytest
 import torch
 
 from priml.baselines.craftax.eager import eager, tiny_world
-from priml.baselines.craftax.env import BossFightReward, StallCap
+from priml.baselines.craftax.env import (
+    BossFightReward,
+    CraftaxEnv,
+    StallCap,
+    WorldPool,
+)
 from priml.baselines.craftax.evaluation import Evaluation
 from priml.baselines.craftax.game.state import LOG_DTYPE
 from priml.baselines.craftax.learners.practice import FrontierPractice
@@ -48,12 +53,21 @@ if TYPE_CHECKING:
     )
 
 
-_HORIZON = 3
+_HORIZON = 2
+
+
+# Each environment step runs the game as Python.
+def _env() -> CraftaxEnv.Config:
+    """Return :func:`tiny_env` at two environments, one a buffer, from two pool worlds."""
+    config = tiny_env()
+    config.num_envs = 2
+    config.restart = WorldPool.Config(num_worlds=2)
+    return config
 
 
 def _config() -> Evaluation.Config:
     config = Evaluation.Config()
-    config.env = tiny_env()
+    config.env = _env()
     config.sampler = TorchPhiloxSampler.Config()
     rollout = config.rollout = Rollout.Config()
     rollout.num_slots = 1
@@ -85,7 +99,7 @@ def test_an_evaluation_is_an_evaluator(
 def test_an_evaluation_leaves_the_training_environment_untouched(
     policy: MinGRUPolicy,
 ) -> None:
-    training = tiny_env().make()
+    training = _env().make()
     training.reset()
     training.step_buffer(0)
     # Through uint8: a structured copy moves the fields but not the padding
@@ -135,7 +149,7 @@ def test_reset_wipes_the_logs_and_the_clock(policy: MinGRUPolicy) -> None:
 
     evaluation.reset()
 
-    assert evaluation.logs.tobytes() == np.zeros(4, dtype=LOG_DTYPE).tobytes()
+    assert evaluation.logs.tobytes() == np.zeros(2, dtype=LOG_DTYPE).tobytes()
     assert evaluation.gameplay_seconds == 0.0
     evaluation.close()
 
@@ -165,8 +179,10 @@ def test_play_stops_at_the_first_rollout_reaching_the_episode_count(
 ) -> None:
     """Whole rollouts from a fresh start, stopping as soon as the count is reached."""
     config = _config()
-    env = config.env = tiny_env()
-    env.rules.max_timesteps = 4
+    assert config.rollout is not None
+    config.rollout.horizon = 1
+    env = config.env = _env()
+    env.rules.max_timesteps = 2
     probe = Evaluation(config, policy=policy, device=torch.device("cpu"))
     try:
         probe.reset()
@@ -220,7 +236,7 @@ def test_an_evaluation_refuses_a_training_only_option(option: str) -> None:
         config.env.stall_cap = StallCap.Config()
     elif option == "practice":
         practice = config.env.practice = FrontierPractice.Config()
-        practice.num_donors = 2
+        practice.num_donors = 1
     else:
         config.env.boss_fight_reward = BossFightReward.Config()
     with pytest.raises(ValueError, match="training-only"):
@@ -264,18 +280,20 @@ def test_exp000s_evaluation_from_portable_weights_matches_its_golden() -> None:
     """The tiny pipeline's evaluation from portable seed-73 weights, frozen on every host.
 
     exp000's recipe in its torch forms, its evaluation config as the step's
-    finalize fills it, with rollouts of 2 steps and episodes cut at 4 ticks so
-    they finish: whole rollouts until 4 episodes finish, two of them, so the
-    second plays on from the first's carries and worlds.
+    finalize fills it, in two environments, with rollouts of 1 step and
+    episodes cut at 2 ticks so they finish: whole rollouts until 2 episodes
+    finish, two of them, so the second plays on from the first's carries and
+    worlds.
     """
     config = tiny_train_step()
-    config.rollout.horizon = 2
+    config.env = _env()
+    config.rollout.horizon = 1
     config = config.copy_tree().finalize()
     with host_agnostic_pipeline():
         policy = config.model.make()
         assert isinstance(policy, MinGRUPolicy)
         fill_portable(policy, seed=73)
-        lines = _score_entries(config.evaluation, policy, episodes=4, ticks=4)
+        lines = _score_entries(config.evaluation, policy, episodes=2, ticks=2)
     assert_golden(test_file=__file__, name="evaluation_tiny", lines=lines)
 
 

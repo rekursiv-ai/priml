@@ -1603,7 +1603,8 @@ def test_a_nogil_env_launches_each_captured_step_through_the_driver(
 
     The launcher binds ``cuGraphLaunch`` and ``cuStreamSynchronize`` from
     libcuda into one Numba ``cfunc``, which the env calls with the graph's
-    executable and stream handles.
+    executable and stream handles. Its body runs here as Python, as the fake
+    env's loop does: compiling the ``cfunc`` took 0.2 s.
     """
     cuda = _FakeCuda()
     cuda.install(monkeypatch)
@@ -1613,6 +1614,7 @@ def test_a_nogil_env_launches_each_captured_step_through_the_driver(
         "CDLL",
         functools.partial(_load_driver, loaded=loaded, driver=_FakeDriver(cuda)),
     )
+    monkeypatch.setattr("numba.cfunc", _python_cfunc)
     _graph_launcher.cache_clear()
     eager, eager_env = _twin()
     env = _NogilEnv.make(num_envs=8, num_buffers=2, seed=4)
@@ -1648,6 +1650,12 @@ def _first(launch: tuple[object, ...]) -> str:
 def _load_driver(name: str, *, loaded: list[str], driver: _FakeDriver) -> _FakeDriver:
     loaded.append(name)
     return driver
+
+
+def _python_cfunc(signature: str) -> Callable[[Callable[..., int]], Callable[..., int]]:
+    """Stand in for ``numba.cfunc``: leave the function to run as Python."""
+    del signature
+    return lambda function: function
 
 
 def test_a_restore_and_a_save_order_their_work_between_the_buffers_streams(
