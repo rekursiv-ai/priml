@@ -231,7 +231,7 @@ def test_a_full_chunk_moves_into_its_episode_and_hashes_keep_their_stride() -> N
         final = replay.fnv1a_numba(after.view(np.uint8))
         env.actions[0, 0] = 1.0
         env.step_buffer(0)
-    (episode,) = env.episodes()
+        (episode,) = env.episodes()
     assert len(episode.actions) == 257
     assert episode.actions[-2:].tolist() == [2, 1]
     assert episode.hashes.numpy().view(np.uint64).tolist() == [stride, final]

@@ -39,6 +39,7 @@ import pytest
 import torch
 
 from priml.baselines.craftax import rollout as rollout_module
+from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.game.state import OBS_SIZE
 from priml.baselines.craftax.lib import compat
 from priml.baselines.craftax.lib.arrays import ints
@@ -929,6 +930,7 @@ def test_replay_runs_on_the_graphs_stream_whatever_the_callers_is() -> None:
     rollout.close()
 
 
+@eager(world=tiny_world)
 def test_the_tiny_pipelines_first_two_rollouts_match_their_golden() -> None:
     """The tiny pipeline's boot rollout and the next, frozen on every host.
 

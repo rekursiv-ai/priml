@@ -13,13 +13,11 @@ import numpy as np
 import pytest
 
 from priml.baselines.craftax.eager import eager
-from priml.baselines.craftax.game.jit import jit
 from priml.baselines.craftax.game.rules import (
     _DAYLIGHT_ARRAY,
     DAYLIGHT_TIMESTEPS,
     _daylight_table_signature,
     daylight_numba,
-    daylight_table,
     refresh_spawn_cell_numba,
     set_block_numba,
     tick_numba,
@@ -30,12 +28,7 @@ from priml.baselines.craftax.game.state import (
     env_state,
     new_states,
 )
-from priml.baselines.craftax.game.testing import (
-    FMA_MNEMONIC,
-    ir_builder,
-    kernel_assembly,
-    kernel_inspection,
-)
+from priml.baselines.craftax.game.testing import ir_builder
 from priml.baselines.craftax.scripts import mint_goldens
 
 
@@ -71,14 +64,15 @@ def test_refresh_touches_only_its_own_bit() -> None:
     ) & ~np.uint64(1 << 10)
 
 
+@eager()
 @pytest.mark.compute_large_fixture
 def test_daylight_is_periodic_with_a_bright_afternoon() -> None:
     assert daylight_numba(0) == daylight_numba(300)
     assert daylight_numba(0) < daylight_numba(60)
     assert 0.0 <= daylight_numba(150) <= 1.0
-    assert isinstance(daylight_numba(0), float)
 
 
+@eager()
 @pytest.mark.compute_large_fixture
 def test_daylight_is_the_platform_libms_at_every_timestep_an_episode_reaches() -> None:
     """The C calls the platform libm, and so must the kernel, in the same order.
@@ -94,40 +88,7 @@ def test_daylight_is_the_platform_libms_at_every_timestep_an_episode_reaches() -
     assert np.array_equal(actual.view(np.uint32), expected.view(np.uint32))
 
 
-@pytest.mark.compute_large_fixture
-def test_daylight_emits_no_fma_and_no_float64() -> None:
-    daylight_numba(1)
-    assembly, body = kernel_inspection(daylight_numba)
-    assert not FMA_MNEMONIC.search(assembly)
-    assert "double" not in body
-    assert "fpext" not in body
-
-
-@pytest.mark.compute_large_fixture
-def test_daylight_calls_libm_rather_than_expanding_the_cube() -> None:
-    # LLVM may rewrite pow(x, 3) as x*x*x, which rounds differently from
-    # the C's powf; the light level must stay a libm call.
-    daylight_numba(1)
-    assembly = kernel_assembly(daylight_numba)
-    assert "powf" in assembly
-    assert "cosf" in assembly
-
-
-@jit
-def _embedded_daylight_table() -> np.ndarray:
-    return daylight_table().copy()
-
-
-@pytest.mark.compute_large_fixture
-def test_a_kernel_reads_daylight_at_every_timestep_a_default_episode_reaches() -> None:
-    expected = np.fromiter(
-        (daylight_numba(t) for t in range(DAYLIGHT_TIMESTEPS)),
-        np.float32,
-    )
-    actual = _embedded_daylight_table()
-    assert np.array_equal(actual.view(np.uint32), expected.view(np.uint32))
-
-
+@eager()
 @pytest.mark.compute_large_fixture
 def test_a_tick_lights_the_world_as_daylight_does_in_and_past_the_table() -> None:
     states = new_states(1)

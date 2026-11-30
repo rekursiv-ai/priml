@@ -6,6 +6,7 @@ checks hold here without it.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     cast,
@@ -21,6 +22,7 @@ from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.game.observation import compute_observations_numba
 from priml.baselines.craftax.game.state import (
     ATN_DIM,
+    DEFAULT_MAX_TIMESTEPS,
     INVENTORY_OBS_SIZE,
     NUM_BLOCK_TYPES,
     NUM_ITEM_TYPES,
@@ -42,11 +44,22 @@ from priml.baselines.craftax.world_model.schema import (
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     from numpy.typing import NDArray
 
     from priml.baselines.craftax.game.state import Array1, EnvState
+
+
+@pytest.fixture(scope="module", autouse=True)
+def kernels() -> Iterator[None]:
+    """Run the game as Python on tiny worlds, for the module's recorded episode too.
+
+    Each episode starts 600 ticks before the timeout, past one 256-decision hash.
+    """
+    with eager(world=partial(tiny_world, timestep=DEFAULT_MAX_TIMESTEPS - 600)):
+        yield
 
 
 @pytest.fixture(scope="module")

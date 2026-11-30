@@ -109,6 +109,13 @@ if TYPE_CHECKING:
     from priml.train.custom_types import TrainStepOutput
 
 
+@pytest.fixture(autouse=True)
+def kernels(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    """Run the game's kernels as Python on tiny worlds."""
+    with eager(world=tiny_world, monkeypatch=monkeypatch):
+        yield
+
+
 def test_exp000_learns_18_minibatches_wrapping_past_16() -> None:
     count = minibatch_count(
         agents=2048,
@@ -360,7 +367,6 @@ def _quick(
     return config
 
 
-@eager(world=tiny_world)
 def test_the_pipeline_boots_then_prefetches_one_rollout_ahead_of_the_learner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

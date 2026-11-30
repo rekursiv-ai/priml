@@ -23,6 +23,7 @@ from configgle import Fig
 import pytest
 import torch
 
+from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.env import CraftaxEnv
 from priml.baselines.craftax.experiments import exp013
 from priml.baselines.craftax.game.state import OBS_SIZE, new_stats
@@ -664,6 +665,7 @@ def test_the_loop_names_its_wandb_run_after_the_experiment() -> None:
     assert isinstance(config.copy_tree().finalize().tracker, FileTracker.Config)
 
 
+@eager(world=tiny_world)
 def test_finished_episodes_are_reported_once() -> None:
     with _step(_config(game=True)) as step:
         env = step.env
@@ -675,6 +677,7 @@ def test_finished_episodes_are_reported_once() -> None:
         assert float(later.get("env/n", 0.0)) < env.num_envs
 
 
+@eager(world=tiny_world)
 def test_an_evaluation_plays_greedily_and_changes_nothing_training_reads() -> None:
     """A rollout of the evaluation's own 4 environments between two updates.
 
@@ -710,6 +713,7 @@ def test_an_evaluation_plays_greedily_and_changes_nothing_training_reads() -> No
         assert torch.equal(value, evaluated[name]), name
 
 
+@eager(world=tiny_world)
 def test_the_tiny_steps_update_matches_its_golden() -> None:
     """exp013's step at test size from torch seed 0, its first update frozen on every host.
 

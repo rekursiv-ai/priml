@@ -26,6 +26,7 @@ from torch import Tensor, nn
 import pytest
 import torch
 
+from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.learners.imitation import (
     BranchImitation,
     imitation_loss,
@@ -301,6 +302,7 @@ def test_rows_past_the_environments_are_refused_before_anything_is_built() -> No
         config.make()
 
 
+@eager(world=tiny_world)
 def test_the_first_window_alone_learns_the_auxiliary_loss() -> None:
     """At a zero rate every window scores the same weights, so gradients compare.
 
@@ -340,6 +342,7 @@ def test_the_first_window_alone_learns_the_auxiliary_loss() -> None:
     assert all(torch.equal(a, b) for a, b in zip(alone[1], joined[1], strict=True))
 
 
+@eager(world=tiny_world)
 def test_a_resumed_run_with_imitation_equals_an_uninterrupted_one() -> None:
     """Epoch 1's checkpoint, loaded into the step after epoch 2: epoch 2 runs again.
 

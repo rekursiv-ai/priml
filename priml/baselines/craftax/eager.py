@@ -31,8 +31,11 @@ Five things stand in for what Python cannot run as Numba does:
 - Each intrinsic, which Python cannot call, has a Python stand-in:
   ``popcount``, ``trailing_zeros``, ``prefetch`` (nothing), the daylight
   table (each light computed on demand by ``daylight_numba``'s source, the
-  table's own recipe), ``step._training`` (the record itself), and the cycle
-  counter ``env.ticks`` (``time.perf_counter_ns``, a monotonic clock too).
+  table's own recipe), ``step._training`` (the record itself), the env
+  helpers' ``atomic_load`` and ``atomic_store`` (a plain read and write,
+  which the GIL orders) and ``pause`` (a yield of the GIL, which a spinning
+  helper holds), and the cycle counter ``env.ticks``
+  (``time.perf_counter_ns``, a monotonic clock too).
 - The two FNV-1a kernels hash with Python ints, remembered by content: the
   same integers, 4x faster than numpy's uint64 scalars over a State's 80,248
   bytes, and a State replay hashes again costs nothing more.
@@ -350,6 +353,9 @@ def _stand_ins() -> dict[int, Callable[..., object]]:
         id(jit.popcount): _popcount,
         id(jit.trailing_zeros): _trailing_zeros,
         id(jit.prefetch): _prefetch,
+        id(env.atomic_load): _atomic_load,
+        id(env.atomic_store): _atomic_store,
+        id(env.pause): _pause,
         id(env.ticks): time.perf_counter_ns,
         id(rules.daylight_table): lambda: table,
         id(step._training): _record,  # noqa: SLF001 -- The intrinsic the step calls; its stand-in is the identity it compiles to.
@@ -410,6 +416,21 @@ def _trailing_zeros(value: np.uint64) -> int:
 def _prefetch(record: object, offset: int) -> None:
     """Do nothing, as ``jit.prefetch`` changes no value."""
     del record, offset
+
+
+def _atomic_load(array: Array1[int], index: int) -> int:
+    """Read ``array[index]``, as ``env.atomic_load``: the GIL orders a plain read."""
+    return int(array[index])  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+
+
+def _atomic_store(array: Array1[int], index: int, value: int) -> None:
+    """Write ``array[index]``, as ``env.atomic_store``: the GIL orders a plain write."""
+    array[index] = value
+
+
+def _pause() -> None:
+    """Yield the GIL, as ``env.pause`` yields the core to a spinning helper."""
+    time.sleep(0)
 
 
 def _record[T](stats: T) -> T:

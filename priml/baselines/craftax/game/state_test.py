@@ -10,6 +10,7 @@ from treekle import json_loads
 import numpy as np
 import pytest
 
+from priml.baselines.craftax.eager import eager
 from priml.baselines.craftax.game.jit import jit
 from priml.baselines.craftax.game.state import (
     ACHIEVEMENT_REWARD_MAP,
@@ -302,7 +303,7 @@ def _touch(state: EnvState, level: int, slot: int) -> None:
     state.map[level, 1, 2] = np.uint8(BlockType.STONE)
 
 
-@pytest.mark.compute_large_fixture
+@eager()
 def test_a_kernel_writes_nested_fields_at_their_c_offsets() -> None:
     states = new_states(2)
     _touch(env_state(states, 1), 4, 2)

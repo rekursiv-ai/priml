@@ -18,6 +18,8 @@ import itertools
 import pytest
 import torch
 
+from priml.baselines.craftax.eager import eager, tiny_world
+from priml.baselines.craftax.game.state import DEFAULT_MAX_TIMESTEPS
 from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.archive import (
     Episode,
@@ -56,7 +58,7 @@ from priml.lib import zstd_compat
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
     from pathlib import Path
 
     from priml.baselines.craftax.world_model.batch import Segment
@@ -67,15 +69,24 @@ _STRIDE = 256
 _NAMES = ("train/arm0/w0", "train/arm0/w1", "val/arm0/w0")
 
 
+@pytest.fixture(scope="module", autouse=True)
+def kernels() -> Iterator[None]:
+    """Run the game as Python on tiny worlds, each 600 ticks before its timeout."""
+    with eager(
+        world=functools.partial(tiny_world, timestep=DEFAULT_MAX_TIMESTEPS - 600),
+    ):
+        yield
+
+
 @pytest.fixture(scope="module")
 def archive(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Return frame shards of recorded episodes: two training, one validation."""
     root = tmp_path_factory.mktemp("archive")
-    # Random play rarely passes 375 decisions; seeds 311 and 364 (375 and 346)
-    # give the first shard two episodes past the 256-decision snapshot.
+    # Seeds 19 and 20 (277 and 308 decisions) give the first shard two episodes
+    # past the 256-decision snapshot; the rest end within 40 decisions.
     episodes = [
         replay.record(world_seed=seed, sampling_seed=seed, max_decisions=400)
-        for seed in (311, 2, 364, 154, 209, 143, 160, 349, 331)
+        for seed in (19, 5, 20, 30, 33, 38, 41, 6, 23)
     ]
     entries: list[tuple[Path, ManifestLine]] = []
     for name, chosen, split in zip(

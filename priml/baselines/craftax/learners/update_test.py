@@ -13,6 +13,7 @@ from configgle import PartialConfig
 import pytest
 import torch
 
+from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.game.state import OBS_SIZE
 from priml.baselines.craftax.learners.update import ShuffledTransitions, shuffles
 from priml.baselines.craftax.lib.adam import ClippedAdam
@@ -230,6 +231,7 @@ def test_the_loss_scores_the_first_minibatch_unshuffled_and_learns_nothing() -> 
     )
 
 
+@eager(world=tiny_world)
 def test_begin_epoch_draws_the_epochs_shuffles_for_every_minibatch() -> None:
     """Two passes of the 16 transitions: four minibatches of 8."""
     step = _make(_tiny_config())
@@ -246,6 +248,7 @@ def test_begin_epoch_draws_the_epochs_shuffles_for_every_minibatch() -> None:
         step.close()
 
 
+@eager(world=tiny_world)
 def test_a_step_learning_from_shuffled_transitions_resumes_exactly() -> None:
     """Epoch 1's checkpoint, loaded into the step after epoch 2: epoch 2 runs again.
 
