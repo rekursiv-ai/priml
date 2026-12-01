@@ -267,10 +267,7 @@ class BenchmarkSuite:
             child.make()
         self.config = config
 
-    def tasks(
-        self,
-        phase: str,
-    ) -> Iterator[tuple[str, ForecastData.Config]]:
+    def tasks(self, phase: str) -> Iterator[tuple[str, ForecastData.Config]]:
         """Yield task data configs without constructing a forecasting model.
 
         Args:
@@ -569,10 +566,7 @@ class BenchmarkSuite:
             "runs": records,
         }
         (directory / "protocol.txt").write_text(
-            self.config.pformat(
-                hide_default_values=False,
-                mask_memory_addresses=True,
-            )
+            self.config.pformat(hide_default_values=False, mask_memory_addresses=True)
             + "\n",
         )
         destination = directory / "results.json"

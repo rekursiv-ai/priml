@@ -110,10 +110,7 @@ def kernels(
     """
     # The cycle counter runs as ``time.perf_counter_ns``, a nanosecond clock, so no
     # env here measures its rate over a real 10 ms sleep; two tests below measure it.
-    monkeypatch.setattr(
-        "priml.baselines.craftax.env.ticks_per_second",
-        lambda: 1e9,
-    )
+    monkeypatch.setattr("priml.baselines.craftax.env.ticks_per_second", lambda: 1e9)
     with (
         eager(monkeypatch=monkeypatch, world_hash_numba=_world_hash)
         if getattr(request, "param", "small") == "generated"
@@ -294,11 +291,7 @@ def test_the_original_rules_reset_into_the_unmasked_symbolic_view_and_step() -> 
     env.reset()
     assert env.action_mask.all()
     # Every lit tile is one-hot in block, item and the visible flag.
-    tiles = env.observations[:, : 99 * SYMBOLIC_TILE_CHANNELS].reshape(
-        4,
-        99,
-        -1,
-    )
+    tiles = env.observations[:, : 99 * SYMBOLIC_TILE_CHANNELS].reshape(4, 99, -1)
     lit = tiles[:, :, -1] == 1
     assert lit.any()
     assert (tiles[:, :, :NUM_BLOCK_TYPES].sum(-1)[lit] == 1).all()
@@ -381,11 +374,9 @@ def test_stepping_a_buffer_gives_the_same_bits_at_every_thread_count(
                 start, stop, _ = rows.indices(env.num_envs)
                 choice = draws.integers(0, 43, size=stop - start)
                 env.actions[rows, 0] = torch.from_numpy(
-                    np.where(
-                        legal[np.arange(len(legal)), choice],
-                        choice,
-                        0,
-                    ).astype(np.float32),
+                    np.where(legal[np.arange(len(legal)), choice], choice, 0).astype(
+                        np.float32,
+                    ),
                 )
                 env.step_buffer(buffer)
         result = (
@@ -463,13 +454,7 @@ def test_run_buffer_matches_preparing_and_stepping_from_python(
             buffer,
             2,
             _pick_actions,
-            (
-                ran.action_mask.numpy(),
-                ran.actions.numpy(),
-                start,
-                stop,
-                calls,
-            ),
+            (ran.action_mask.numpy(), ran.actions.numpy(), start, stop, calls),
         )
         assert calls[0] == 2
     assert ran.states.tobytes() == looped.states.tobytes()
@@ -745,10 +730,7 @@ def test_the_pool_builds_world_k_from_seed_k_with_the_shipped_level_configs(
     The worlds are ``build_pool_numba``'s, which ``world_gen_test`` holds to seed-by-seed
     generation; compiling it here would cost seconds on a cold cache.
     """
-    monkeypatch.setattr(
-        "priml.baselines.craftax.env.build_pool_numba",
-        _stamp_seeds,
-    )
+    monkeypatch.setattr("priml.baselines.craftax.env.build_pool_numba", _stamp_seeds)
     pool = _pool(3).make().pool()
     assert pool.dtype == STATE_DTYPE
     assert pool.shape == (3,)

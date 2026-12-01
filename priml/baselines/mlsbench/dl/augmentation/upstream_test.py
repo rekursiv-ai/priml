@@ -24,9 +24,7 @@ from priml.baselines.mlsbench.dl.vision import (
     reference,
     upstream as vision_upstream,
 )
-from priml.baselines.mlsbench.dl.vision.upstream_test import (
-    SCRIPT as VISION_SCRIPT,
-)
+from priml.baselines.mlsbench.dl.vision.upstream_test import SCRIPT as VISION_SCRIPT
 
 
 if TYPE_CHECKING:

@@ -130,11 +130,7 @@ def test_exp000_is_the_vision_recipe_at_resnet20_on_cifar10() -> None:
         "dataset.working_dir",
         *(
             f"{name}[{index}]"
-            for name in (
-                "step.model.blocks_per_stage",
-                "dataset.mean",
-                "dataset.std",
-            )
+            for name in ("step.model.blocks_per_stage", "dataset.mean", "dataset.std")
             for index in range(3)
         ),
     }

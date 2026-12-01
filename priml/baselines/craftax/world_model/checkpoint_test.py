@@ -6,13 +6,8 @@ import pytest
 import torch
 
 from priml.baselines.craftax.world_model.attention import VarlenAttention
-from priml.baselines.craftax.world_model.checkpoint import (
-    load_world_model,
-)
-from priml.baselines.craftax.world_model.experiments import (
-    WorldModelLoop,
-    exp_smoke,
-)
+from priml.baselines.craftax.world_model.checkpoint import load_world_model
+from priml.baselines.craftax.world_model.experiments import WorldModelLoop, exp_smoke
 from priml.baselines.craftax.world_model.model import WorldModel
 from priml.model.attention.flash4 import Flash4Varlen
 from priml.model.attention.kernel import SdpaVarlen

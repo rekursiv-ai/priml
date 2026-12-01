@@ -18,12 +18,7 @@ seed: the torch sampler on any CPU, the kernel on the GPU.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import (
-    TYPE_CHECKING,
-    Final,
-    cast,
-    override,
-)
+from typing import TYPE_CHECKING, Final, cast, override
 
 import contextlib
 import copy
@@ -80,10 +75,7 @@ from priml.baselines.craftax.testing import (
     tiny_policy,
     tiny_train_step,
 )
-from priml.baselines.craftax.train_step import (
-    CraftaxTrainStep,
-    LearnerRollout,
-)
+from priml.baselines.craftax.train_step import CraftaxTrainStep, LearnerRollout
 from priml.baselines.craftax.world_model.codec import decode
 from priml.baselines.craftax.world_model.feature import (
     DonorHistory,
@@ -106,21 +98,13 @@ from priml.testing.triton_interpreter import is_jit, triton_interpreter
 
 
 if TYPE_CHECKING:
-    from collections.abc import (
-        Callable,
-        Generator,
-        Iterator,
-        Mapping,
-        Sequence,
-    )
+    from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
     from types import FunctionType
 
     from triton.runtime import jit
 
     from priml.baselines.craftax.rollout import FeatureStep
-    from priml.baselines.craftax.world_model.feature import (
-        RecentDecisions,
-    )
+    from priml.baselines.craftax.world_model.feature import RecentDecisions
     from priml.baselines.craftax.world_model.model import WorldModel
 
 
@@ -453,11 +437,7 @@ def test_the_step_kernels_jit_their_bodies_once() -> None:
 @pytest.mark.parametrize(
     ("sampler", "add_log", "accumulate"),
     [
-        (
-            PhiloxSampler,
-            policy_gradient_kernel.add_log_triton,
-            _accumulate_exp_triton,
-        ),
+        (PhiloxSampler, policy_gradient_kernel.add_log_triton, _accumulate_exp_triton),
         (ExactPhiloxSampler, compat.add_log_fma_triton, compat.accumulate_expf_triton),
     ],
 )

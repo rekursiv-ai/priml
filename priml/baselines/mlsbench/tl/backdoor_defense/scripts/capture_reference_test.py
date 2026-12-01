@@ -10,13 +10,8 @@ import sys
 import torch
 
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
-from priml.baselines.mlsbench.tl.backdoor_defense import (
-    reference,
-    upstream,
-)
-from priml.baselines.mlsbench.tl.backdoor_defense.scripts import (
-    capture_reference,
-)
+from priml.baselines.mlsbench.tl.backdoor_defense import reference, upstream
+from priml.baselines.mlsbench.tl.backdoor_defense.scripts import capture_reference
 from priml.testing.golden import read_tensors
 
 
@@ -100,14 +95,8 @@ def test_capture_assembles_both_sides_into_one_report(
             capture_reference.REQUIRED_UPSTREAM[1:],
             1,
         ),
-        (reference, "draw_sites"): dict.fromkeys(
-            capture_reference.REQUIRED_PORT,
-            1,
-        ),
-        (reference, "port_record"): {
-            "main/x": torch.ones(2),
-            **shared,
-        },
+        (reference, "draw_sites"): dict.fromkeys(capture_reference.REQUIRED_PORT, 1),
+        (reference, "port_record"): {"main/x": torch.ones(2), **shared},
         (reference, "filter_record"): {"filter/x": zero},
         (vision_reference, "full_step"): SimpleNamespace(model=torch.nn.Linear(2, 3)),
         (reference, "poison_at_tied_cut"): ["filter/x: tied"],
@@ -115,17 +104,12 @@ def test_capture_assembles_both_sides_into_one_report(
     for (module, name), value in stand_ins.items():
         monkeypatch.setattr(module, name, returning(value))
     monkeypatch.setattr(upstream, "trace_driver", trace_driver)
-    monkeypatch.setattr(
-        reference,
-        "lockstep_record",
-        stand_in_lockstep,
-    )
+    monkeypatch.setattr(reference, "lockstep_record", stand_in_lockstep)
     captured = capture_reference.capture(tmp_path, tmp_path)
     others = [setting for setting in reference.SETTINGS if setting != reference.FIRST]
-    assert traced == [
-        ("p", reference.FIRST),
-        ("s", reference.FIRST),
-    ] + [("p", setting) for setting in others]
+    assert traced == [("p", reference.FIRST), ("s", reference.FIRST)] + [
+        ("p", setting) for setting in others
+    ]
     assert set(captured.record) == {"main/x", "filter/x", "inputs/x", *shared}
     assert captured.sites["port"] == dict.fromkeys(capture_reference.REQUIRED_PORT, 1)
     assert captured.report == [

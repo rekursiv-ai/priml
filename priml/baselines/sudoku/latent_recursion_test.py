@@ -321,22 +321,10 @@ def test_init_helpers_pass_exact_truncation_arguments(
         (2, 3, 5),
     ]
     assert [kwargs for _, kwargs in calls] == [
-        {
-            "std": 1.0 / 12**0.5,
-            "depth_index": (),
-            "variance_correction": True,
-        },
-        {
-            "std": 0.5 / 12**0.5,
-            "depth_index": (),
-            "variance_correction": True,
-        },
+        {"std": 1.0 / 12**0.5, "depth_index": (), "variance_correction": True},
+        {"std": 0.5 / 12**0.5, "depth_index": (), "variance_correction": True},
         {"std": 0.25, "depth_index": (), "variance_correction": True},
-        {
-            "std": 5**-0.5,
-            "depth_index": (),
-            "variance_correction": True,
-        },
+        {"std": 5**-0.5, "depth_index": (), "variance_correction": True},
     ]
 
 
@@ -532,9 +520,7 @@ def test_position_and_feedback_embeddings_are_applied_to_grid_tokens(
         + model.embed_pos_col[model.col_index]
         + model.embed_pos_box[model.box_index]
     )
-    position_embeddings = model.embed_scale * position_table.to(
-        token_embeddings.dtype,
-    )
+    position_embeddings = model.embed_scale * position_table.to(token_embeddings.dtype)
     feedback_embeddings = model.embed_scale * model.embed_feedback[feedback].to(
         token_embeddings.dtype,
     )
@@ -674,11 +660,7 @@ def test_position_indices_register_as_nonpersistent_buffers(
 
     monkeypatch.setattr(torch.nn.Module, "register_buffer", capture_register_buffer)
     _config().make()
-    assert calls == [
-        ("row_index", False),
-        ("col_index", False),
-        ("box_index", False),
-    ]
+    assert calls == [("row_index", False), ("col_index", False), ("box_index", False)]
 
 
 def test_constructor_pins_init_and_device_buffers(
@@ -778,10 +760,7 @@ def test_parameter_count_logs_preserve_each_branch(
                 puzzle_params / 1e6,
             ),
         ),
-        (
-            "model parameters: %.2fM (body)",
-            (body_without_puzzles / 1e6,),
-        ),
+        ("model parameters: %.2fM (body)", (body_without_puzzles / 1e6,)),
     ]
 
 
@@ -824,10 +803,7 @@ def test_config_cost_includes_optional_factored_positions() -> None:
     without_positions = (
         _config(pos2d_grid_shape=None)
         .finalize()
-        .cost(
-            batch_size=2,
-            dtype=torch.float32,
-        )
+        .cost(batch_size=2, dtype=torch.float32)
     )
 
     assert (

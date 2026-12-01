@@ -149,9 +149,7 @@ def test_experiment_matches_its_full_config_golden(
     "factory",
     [experiments.exp007, experiments.exp008, experiments.exp011, experiments.exp012],
 )
-def test_evaluation_runner_makes_without_data(
-    factory: Callable[[], _Runner],
-) -> None:
+def test_evaluation_runner_makes_without_data(factory: Callable[[], _Runner]) -> None:
     """Runners defer data, weights, and models to ``run()``; ``make()`` is cheap."""
     config = factory()
     config.runtime.device = "cpu"

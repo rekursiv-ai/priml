@@ -17,9 +17,7 @@ if TYPE_CHECKING:
     from priml.data.sources.tarhandle import TarFileProtocol
 
 
-__all__ = [
-    "Sample",
-]
+__all__ = ["Sample"]
 
 
 class Sample(FilterableSample, total=False):

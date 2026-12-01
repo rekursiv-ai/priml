@@ -12,11 +12,7 @@ from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-)
+from priml.cost import Cost, cost, elementwise_cost
 from priml.model.attention.attention import Attention
 from priml.model.custom_types import (
     ChannelsIn,

@@ -31,10 +31,7 @@ def test_vectors_and_matrices_round_trip_with_their_dtype(tmp_path: Path) -> Non
     vector = _load(tmp_path / "vector.npy")
     assert vector.dtype == np.int32
     np.testing.assert_array_equal(vector, values)
-    np.testing.assert_array_equal(
-        _load(tmp_path / "matrix.npy"),
-        values.reshape(3, 2),
-    )
+    np.testing.assert_array_equal(_load(tmp_path / "matrix.npy"), values.reshape(3, 2))
     assert _load(tmp_path / "wide.npy").shape == (2, 3)
 
 

@@ -160,11 +160,7 @@ def block_run(make: Callable[[], nn.Module], key: str) -> dict[str, Tensor]:
         the evaluation output, and every ``torch.rand`` draw.
 
     """
-    with (
-        reference.seeded(reference.SEED),
-        host_agnostic_numerics(),
-        drawn() as draws,
-    ):
+    with reference.seeded(reference.SEED), host_agnostic_numerics(), drawn() as draws:
         block = make()
         leaf = fixed_features().requires_grad_()
         block.train()

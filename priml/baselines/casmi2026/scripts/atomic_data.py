@@ -76,10 +76,7 @@ def prepare_graphs(
         raise ValueError("batch_rows must be positive.")
     context = MolecularContext(version)
     source = parquet.read_table(input_path)
-    values = from_plain(
-        source.column("smiles").to_pylist(),
-        list[str | None],
-    )
+    values = from_plain(source.column("smiles").to_pylist(), list[str | None])
     destination = validated_output_path(output, protected=[input_path])
     destination.mkdir(parents=True, exist_ok=False)
     schema = pa.schema(
@@ -126,11 +123,7 @@ def prepare_graphs(
     write_manifest(destination, manifest)
 
 
-def _graph_row(
-    smiles: str,
-    *,
-    raw: bool,
-) -> AtomicRow:
+def _graph_row(smiles: str, *, raw: bool) -> AtomicRow:
     row: AtomicRow = {
         "input_smiles": smiles,
         "smiles": "",

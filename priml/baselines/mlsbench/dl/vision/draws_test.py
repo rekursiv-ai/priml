@@ -21,11 +21,7 @@ def test_counts_a_sampler_by_api_and_calling_function() -> None:
         _ = torch.rand(1)
         _ = torch.randperm(3)
     me = "vision/draws_test.py:test_counts_a_sampler_by_api_and_calling_function"
-    assert counts == {
-        f"randint@{me}": 2,
-        f"rand@{me}": 1,
-        f"randperm@{me}": 1,
-    }
+    assert counts == {f"randint@{me}": 2, f"rand@{me}": 1, f"randperm@{me}": 1}
 
 
 def test_the_caller_is_the_frame_that_called_the_sampler_however_deep() -> None:

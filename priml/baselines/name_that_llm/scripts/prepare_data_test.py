@@ -10,10 +10,7 @@ from treekle import json_loads
 
 import pytest
 
-from priml.baselines.name_that_llm.scripts.prepare_data import (
-    Preparation,
-    prepare_data,
-)
+from priml.baselines.name_that_llm.scripts.prepare_data import Preparation, prepare_data
 
 
 if TYPE_CHECKING:

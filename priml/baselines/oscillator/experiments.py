@@ -27,21 +27,13 @@ from priml.baselines.oscillator.delayed import (
     SignedHistory,
 )
 from priml.baselines.oscillator.discovery import SparseSimulator
-from priml.baselines.oscillator.forced import (
-    ForcedData,
-    ForcedDomain,
-    ForcedShooting,
-)
+from priml.baselines.oscillator.forced import ForcedData, ForcedDomain, ForcedShooting
 from priml.baselines.oscillator.forces import (
     CorrectedOscillator,
     PowerForce,
     WeightedForce,
 )
-from priml.baselines.oscillator.hidden import (
-    HiddenData,
-    HiddenDomain,
-    LibraryShooting,
-)
+from priml.baselines.oscillator.hidden import HiddenData, HiddenDomain, LibraryShooting
 from priml.baselines.oscillator.mechanisms import (
     CoupledDrag,
     SaturatingForce,
@@ -54,10 +46,7 @@ from priml.baselines.oscillator.nonlinear import (
     NeuralForecast,
     PolynomialKernel,
 )
-from priml.baselines.oscillator.pretrained import (
-    Chronos2Pipeline,
-    PretrainedForecast,
-)
+from priml.baselines.oscillator.pretrained import Chronos2Pipeline, PretrainedForecast
 from priml.baselines.oscillator.regime_benchmark import (
     ObservedRecipe,
     RegimeBenchmark,
@@ -1505,10 +1494,7 @@ def exp053() -> RegimeBenchmark.Config:
     asymmetric = RegimeFamily.Config(name="asymmetric", seed=20_261_302)
     asymmetric.domain = ChainedDomain.Config(quadratic=(0.3, 0.8))
     excited = RegimeFamily.Config(name="self_excited", seed=20_261_303)
-    excited.domain = ChainedDomain.Config(
-        damping=(-0.2, -0.05),
-        excitation=(0.3, 0.8),
-    )
+    excited.domain = ChainedDomain.Config(damping=(-0.2, -0.05), excitation=(0.3, 0.8))
     # Tones in the same band beat against each other.
     beating = RegimeFamily.Config(name="beating_drive", seed=20_261_304)
     beating.domain = ChainedDomain.Config(second_frequency=(0.6, 1.6))

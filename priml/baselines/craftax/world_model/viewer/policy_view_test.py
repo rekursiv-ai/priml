@@ -167,12 +167,7 @@ def test_the_manifest_names_the_record_the_build_and_the_end(
     assert manifest.platform == platform_key()
     final = read_frame(prefix.frames, -1)
     assert final.action == 255
-    assert manifest.end == (
-        final.floor_before,
-        final.row,
-        final.col,
-        final.direction,
-    )
+    assert manifest.end == (final.floor_before, final.row, final.col, final.direction)
     assert (manifest.tick, manifest.score) == (final.tick_before, final.score)
     # A 64-bit seed stays exact as a decimal string in JSON.
     text = (tmp_path / "view" / "manifest.json").read_text()

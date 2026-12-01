@@ -193,9 +193,7 @@ def test_each_regularizer_on_each_settings_network_matches_the_script(
         for name in variants
     ],
 )
-def test_each_variants_shallow_setting_replay_matches_the_script(
-    key: str,
-) -> None:
+def test_each_variants_shallow_setting_replay_matches_the_script(key: str) -> None:
     setting, name = key.split("/")
     expected = {
         k: v
@@ -266,9 +264,7 @@ def test_the_port_record_joins_every_part_the_golden_holds(
     assert_port_record_joins(
         reference,
         monkeypatch,
-        {
-            reference: {"lockstep_record": "lockstep/{}/", "draws_record": "draws/"},
-        },
+        {reference: {"lockstep_record": "lockstep/{}/", "draws_record": "draws/"}},
     )
 
 

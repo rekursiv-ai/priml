@@ -219,11 +219,7 @@ def test_training_renormalizes_by_the_whole_window_and_inference_by_the_running_
     model = _model()
     torch.manual_seed(5)
     observations = torch.randn(ENVS, TIME, OBSERVATION) * 5.0 + 2.0
-    arguments = (
-        observations,
-        model.initial_state(ENVS),
-        torch.zeros(ENVS, TIME),
-    )
+    arguments = (observations, model.initial_state(ENVS), torch.zeros(ENVS, TIME))
     model.eval()
     model.forward_sequence(*arguments, features=_previous(ENVS, TIME))
     assert int(model.normalize.steps) == 0

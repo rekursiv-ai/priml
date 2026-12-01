@@ -9,11 +9,7 @@ import pytest
 import torch
 
 from priml.math.basic import ceil_div
-from priml.math.pooling import (
-    _dim_info,
-    adaptive_avg_pool2d,
-    adaptive_avg_pool3d,
-)
+from priml.math.pooling import _dim_info, adaptive_avg_pool2d, adaptive_avg_pool3d
 
 
 def test_adaptive_avg_pool2d_simple() -> None:
@@ -72,10 +68,7 @@ def test_pool_variance_preserving_3d_mixed_uniform_and_irregular_axes() -> None:
     expected = torch.empty((2, 3, *output_size), dtype=x.dtype)
     for out_idx in itertools.product(*(range(size) for size in output_size)):
         limits = [
-            (
-                idx * source // target,
-                ceil_div((idx + 1) * source, target),
-            )
+            (idx * source // target, ceil_div((idx + 1) * source, target))
             for idx, source, target in zip(out_idx, spatial, output_size, strict=True)
         ]
         block = x[(..., *(slice(start, stop) for start, stop in limits))]
@@ -126,16 +119,10 @@ def test_adaptive_avg_pool3d_variance_preserving_matches_window_sums() -> None:
     expected = torch.empty((2, 3, *output_size), dtype=x.dtype)
     for out_idx in itertools.product(*(range(size) for size in output_size)):
         limits = [
-            (
-                idx * source // target,
-                ((idx + 1) * source + target - 1) // target,
-            )
+            (idx * source // target, ((idx + 1) * source + target - 1) // target)
             for idx, source, target in zip(out_idx, spatial, output_size, strict=True)
         ]
-        block = x[
-            ...,
-            *(slice(start, stop) for start, stop in limits),
-        ]
+        block = x[..., *(slice(start, stop) for start, stop in limits)]
         expected[(..., *out_idx)] = (
             block.sum(dim=(-3, -2, -1)) / (math.prod(block.shape[-3:])) ** 0.5
         )

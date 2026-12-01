@@ -9,11 +9,7 @@ import torch
 
 from priml.baselines.craftax.world_model.attention import VarlenAttention
 from priml.baselines.craftax.world_model.baselines import report, tally
-from priml.baselines.craftax.world_model.batch import (
-    PackedBatch,
-    Segment,
-    pack_windows,
-)
+from priml.baselines.craftax.world_model.batch import PackedBatch, Segment, pack_windows
 from priml.baselines.craftax.world_model.model import (
     DecoderBlock,
     FrameEncoder,

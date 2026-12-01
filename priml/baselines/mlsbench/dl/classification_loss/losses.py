@@ -49,9 +49,7 @@ def label_smoothing(
 
     """
     del context
-    return {
-        "loss": functional.cross_entropy(logits, label, label_smoothing=smoothing),
-    }
+    return {"loss": functional.cross_entropy(logits, label, label_smoothing=smoothing)}
 
 
 def focal(

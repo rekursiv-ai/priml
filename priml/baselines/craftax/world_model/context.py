@@ -65,9 +65,7 @@ from treekle import from_plain
 
 import torch
 
-from priml.baselines.craftax.world_model.attention import (
-    VarlenKernel,
-)
+from priml.baselines.craftax.world_model.attention import VarlenKernel
 from priml.baselines.craftax.world_model.batch import Kind
 from priml.baselines.craftax.world_model.feature import (
     FeatureKernels,
@@ -339,10 +337,7 @@ class ContextReplay:
         first = 0
         for cells, aux, count in self._frame_batches(replay.plan):
             encoded = self.kernels.encode(model, _frame_encoder(model), cells, aux)
-            torch.autograd.backward(
-                encoded[:count],
-                frames_grad[first : first + count],
-            )
+            torch.autograd.backward(encoded[:count], frames_grad[first : first + count])
             first += count
 
     # Padding repeats the window's first frame; its encodings are dropped, so no
@@ -458,10 +453,7 @@ class JointWorldModel:
                         "EnsembleLinear.",
                     )
                 parent, _, child = path.rpartition(".")
-                model.get_submodule(parent).register_module(
-                    child,
-                    _RowEnsemble(owner),
-                )
+                model.get_submodule(parent).register_module(child, _RowEnsemble(owner))
         self._leaves = [
             model.get_parameter(name).requires_grad_() for name in self._names
         ]

@@ -38,11 +38,7 @@ from priml.baselines.arcagi.augmentation import (
     SpatialAugmentation,
 )
 from priml.baselines.arcagi.data import PuzzleData, load_puzzle_dataset
-from priml.baselines.arcagi.metric import (
-    CanonicalPassK,
-    decode_preds,
-    encode_preds,
-)
+from priml.baselines.arcagi.metric import CanonicalPassK, decode_preds, encode_preds
 from priml.baselines.arcagi.scripts import build_dataset, build_spatial_eval
 from priml.baselines.arcagi.signal_dump import (
     SignalDumpPayload,
@@ -525,9 +521,7 @@ def write_source(prefix: Path, *, with_solutions: bool = True) -> None:
     for subset in ("training", "evaluation", "concept"):
         puzzles = {
             f"{subset}-{index}": {
-                "train": [
-                    {"input": [[0, index + 1], [3, 4]], "output": [[6], [7]]},
-                ],
+                "train": [{"input": [[0, index + 1], [3, 4]], "output": [[6], [7]]}],
                 "test": [{"input": [[1, 2], [3, 4]]}, {"input": [[index, 5]]}],
             }
             for index in range(1)
@@ -1025,9 +1019,7 @@ def capture_verify(b: Backend, tmp: Path) -> Capture:
     """Identifier-count verification over an existing tree, match and mismatch."""
     out: Capture = {}
     root = base_tree(b, tmp)
-    count = len(
-        json_loads((root / "identifiers.json").read_text(), list[object]),
-    )
+    count = len(json_loads((root / "identifiers.json").read_text(), list[object]))
     for name, expected in (("match", count), ("mismatch", count + 1)):
         target = tmp / f"verify-{name}"
         if not target.exists():
@@ -1159,11 +1151,7 @@ def assert_payload_implied(payload: object, path: Path) -> None:
         for index, name in enumerate(predictions):
             assert np.array_equal(
                 grids[name],
-                npz["pred_grids"][
-                    index,
-                    : pred_rows[index],
-                    : pred_cols[index],
-                ],
+                npz["pred_grids"][index, : pred_rows[index], : pred_cols[index]],
             )
         assert tuple(cast(list[int], npz["pass_ks"].tolist())) == pass_ks
         if steps:
@@ -1263,10 +1251,7 @@ def capture_metric(b: Backend, tmp: Path) -> Capture:
         ),
         "steps_width": lambda: b.metric(
             {"working_dir": root, "per_step_acts": 2},
-        ).update(
-            torch.zeros(7, 903),
-            **batches[0],
-        ),
+        ).update(torch.zeros(7, 903), **batches[0]),
         "ident": lambda: b.metric({"working_dir": root}).update(
             packed_output(batches[0], "halt", 0),
             media=batches[0]["media"],

@@ -241,9 +241,7 @@ def test_state_round_trips_the_stopping_history(tmp_path: Path) -> None:
         restored.close()
 
 
-def test_state_without_a_pending_flag_reads_it_from_the_dataset(
-    tmp_path: Path,
-) -> None:
+def test_state_without_a_pending_flag_reads_it_from_the_dataset(tmp_path: Path) -> None:
     source = _loop_config(tmp_path / "source").make()
     try:
         for _ in range(5):

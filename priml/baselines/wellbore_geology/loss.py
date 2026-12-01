@@ -200,12 +200,7 @@ def masked_expectation(
     return _masked_mean(expected, mask=mask, scale=scale)
 
 
-def _masked_mean(
-    values: Tensor,
-    *,
-    mask: Tensor,
-    scale: Tensor | None,
-) -> Tensor:
+def _masked_mean(values: Tensor, *, mask: Tensor, scale: Tensor | None) -> Tensor:
     selected = values[mask]
     if selected.numel() == 0:
         return selected.sum() * 0.0

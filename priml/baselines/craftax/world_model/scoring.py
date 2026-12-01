@@ -19,13 +19,8 @@ from configgle.launch import resolve_config
 
 import torch
 
-from priml.baselines.craftax.world_model.checkpoint import (
-    load_world_model,
-    model_state,
-)
-from priml.baselines.craftax.world_model.experiments import (
-    WorldModelLoop,
-)
+from priml.baselines.craftax.world_model.checkpoint import load_world_model, model_state
+from priml.baselines.craftax.world_model.experiments import WorldModelLoop
 from priml.baselines.craftax.world_model.model import WorldModel
 
 

@@ -47,10 +47,7 @@ def test_standardization_fits_exact_moments_and_leaves_noise_unscaled() -> None:
 def test_standardization_accumulates_single_precision_means_in_double() -> None:
     features = np.array([[2**24, 0], [1, 0], [1, 4], [2, 4]], dtype=np.float32)
     # A float32 sum absorbs each 1 into 2**24 and would leave the mean 2**22 + 1/2.
-    assert StandardScaler.Config().make().fit(features).mean_.tolist() == [
-        2**22 + 1,
-        2,
-    ]
+    assert StandardScaler.Config().make().fit(features).mean_.tolist() == [2**22 + 1, 2]
 
 
 @pytest.mark.parametrize("fit", argvalues=[False, True])

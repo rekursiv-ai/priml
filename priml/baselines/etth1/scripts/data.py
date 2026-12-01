@@ -44,10 +44,7 @@ def prepare(directory: Path, *, source: Path | None = None) -> Path:
         payload = source.read_bytes()
     else:
         # Only the pinned dataset URL is downloaded.
-        with cast(
-            HTTPResponse,
-            request.urlopen(DATASET_URL, timeout=60),
-        ) as response:
+        with cast(HTTPResponse, request.urlopen(DATASET_URL, timeout=60)) as response:
             payload = response.read()
     _verify(payload)
     directory.mkdir(parents=True, exist_ok=True)

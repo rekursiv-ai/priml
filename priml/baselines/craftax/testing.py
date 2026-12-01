@@ -354,11 +354,7 @@ def host_agnostic_pipeline() -> Generator[None]:
         yield
 
 
-def portable_uniform(
-    *shape: int,
-    bound: float,
-    generator: torch.Generator,
-) -> Tensor:
+def portable_uniform(*shape: int, bound: float, generator: torch.Generator) -> Tensor:
     """Draw fp32 ``U(-bound, bound)`` whose bits are the same on every host.
 
     ``torch.rand`` fills multiples of 2^-24 from integer draws, and ``2u - 1``
@@ -596,12 +592,7 @@ def require_cuda() -> None:
         pytest.skip("needs a CUDA device")
 
 
-def assert_golden(
-    *,
-    test_file: str,
-    name: str,
-    lines: Sequence[str],
-) -> None:
+def assert_golden(*, test_file: str, name: str, lines: Sequence[str]) -> None:
     """Assert ``lines`` equal ``testdata/<name>.txt`` beside ``test_file``.
 
     A missing golden is minted and fails, for review, as ``assert_text_golden``
@@ -625,11 +616,7 @@ def assert_golden(
             diff = difflib.unified_diff(expected, lines, "golden", "now", lineterm="")
             raise AssertionError(f"{path.stem} changed:\n" + "\n".join(diff))
         return
-    assert_text_golden(
-        test_file=test_file,
-        name=path.stem,
-        rendered="\n".join(lines),
-    )
+    assert_text_golden(test_file=test_file, name=path.stem, rendered="\n".join(lines))
 
 
 def read_golden(*, test_file: str, name: str) -> list[str]:
@@ -770,10 +757,7 @@ def _shrink_pipeline(config: CraftaxTrainStep.Config) -> CraftaxTrainStep.Config
     config.parallelism.device = "cpu"
     windows = config.learner
     assert isinstance(windows, AgentWindows.Config)
-    windows.objective = TorchPPO.Config().update(
-        windows.objective,
-        skip_missing=True,
-    )
+    windows.objective = TorchPPO.Config().update(windows.objective, skip_missing=True)
     windows.minibatch_size = 8
     config.sampler = TorchPhiloxSampler.Config().update(
         config.sampler,

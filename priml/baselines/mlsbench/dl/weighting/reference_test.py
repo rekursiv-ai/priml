@@ -14,9 +14,7 @@ import torch
 
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
-from priml.baselines.mlsbench.dl.vision.upstream_test import (
-    assert_port_record_joins,
-)
+from priml.baselines.mlsbench.dl.vision.upstream_test import assert_port_record_joins
 from priml.baselines.mlsbench.dl.weighting import reference
 from priml.baselines.mlsbench.dl.weighting.experiments import exp000
 from priml.testing.golden import mismatches, read_tensors
@@ -118,9 +116,7 @@ def test_the_port_record_joins_every_part_the_golden_holds(
     assert_port_record_joins(
         reference,
         monkeypatch,
-        {
-            reference: {"lockstep_record": "lockstep/{}/", "draws_record": "draws/"},
-        },
+        {reference: {"lockstep_record": "lockstep/{}/", "draws_record": "draws/"}},
         tmp_path,
     )
 
@@ -174,13 +170,7 @@ def test_the_cifar10_loader_yields_the_scripts_images_in_its_order(
     )
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "resnet32-cifar10lt",
-        "vgg16bn-cifar100lt",
-    ],
-)
+@pytest.mark.parametrize("name", ["resnet32-cifar10lt", "vgg16bn-cifar100lt"])
 def test_each_settings_shallow_network_and_recipe_match_the_script(name: str) -> None:
     expected = {
         k: v

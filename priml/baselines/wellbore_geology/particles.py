@@ -316,9 +316,7 @@ def _track_numba(
                     + (first_z - observed[(row) * 4 + (3)])
                 )
                 residual = (depth - anchor) / emit[5]
-                likelihood *= math.exp(
-                    -0.5 * min(residual * residual, 600.0) * emit[6],
-                )
+                likelihood *= math.exp(-0.5 * min(residual * residual, 600.0) * emit[6])
             likelihood = max(likelihood, 1e-300)
             evidence += weights[particle] * likelihood
             weights[particle] *= likelihood
@@ -838,9 +836,7 @@ class ParticlePrior:
                 arrays[index] = np.nan_to_num(values, nan=0.0).astype(np.float32)
         fixed = record["window_has_tvt"].astype(np.bool_) & ~record[
             "target_mask"
-        ].astype(
-            np.bool_,
-        )
+        ].astype(np.bool_)
         fixed_relative = record["window_tvt_rel"].astype(np.float32)
         for row in np.flatnonzero(fixed).flat:
             delta = float(fixed_relative.flat[row])

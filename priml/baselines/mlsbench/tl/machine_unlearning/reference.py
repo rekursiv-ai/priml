@@ -547,12 +547,7 @@ def evaluation_record() -> dict[str, Tensor]:
     )
 
 
-def full_size_values(
-    model: nn.Module,
-    draws: Tensor,
-    *,
-    key: str,
-) -> dict[str, Tensor]:
+def full_size_values(model: nn.Module, draws: Tensor, *, key: str) -> dict[str, Tensor]:
     """Return a full network's draws and its training- and evaluation-mode logits.
 
     Each forward starts from the task's seed, so a training-mode dropout draws

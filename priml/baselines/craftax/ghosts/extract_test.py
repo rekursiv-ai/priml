@@ -224,10 +224,7 @@ def test_activity_flags_are_each_decisions_events(ghost: Ghost) -> None:
     ]
 
 
-def test_a_win_ends_the_ghost_at_its_first_unlock(
-    record: Record,
-    ghost: Ghost,
-) -> None:
+def test_a_win_ends_the_ghost_at_its_first_unlock(record: Record, ghost: Ghost) -> None:
     with eager(world=_SCRIPTED):
         won = extract(record, ordinal=7, win=Achievement.ENTER_DUNGEON)
     assert (won.outcome, won.decisions) == ("win", 6)

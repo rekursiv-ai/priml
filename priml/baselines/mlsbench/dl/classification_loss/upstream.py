@@ -18,9 +18,7 @@ from torch import Tensor
 
 import torch
 
-from priml.baselines.mlsbench.dl.classification_loss.reference import (
-    setting_logits,
-)
+from priml.baselines.mlsbench.dl.classification_loss.reference import setting_logits
 from priml.baselines.mlsbench.dl.vision import reference, upstream
 from priml.baselines.mlsbench.dl.vision.upstream import PRISTINE
 from priml.testing.bfb import host_agnostic_numerics

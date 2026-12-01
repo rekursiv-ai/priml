@@ -15,10 +15,7 @@ from treekle import from_plain
 
 import torch
 
-from priml.cost import (
-    Cost,
-    matmul_cost,
-)
+from priml.cost import Cost, matmul_cost
 from priml.math.custom_types import LinearFn
 from priml.model.custom_types import DepthIndex, NonspatialGrid, ShardStyle
 from priml.model.init import InitFn, call_init, kaiming_uniform
@@ -134,10 +131,7 @@ class Linear(nn.Linear):
                 if self.bias.dtype is self._init_dtype:
                     nn.init.uniform_(self.bias, -bound, bound)
                 else:
-                    initialized = torch.empty_like(
-                        self.bias,
-                        dtype=self._init_dtype,
-                    )
+                    initialized = torch.empty_like(self.bias, dtype=self._init_dtype)
                     nn.init.uniform_(initialized, -bound, bound)
                     with torch.no_grad():
                         self.bias.copy_(initialized)

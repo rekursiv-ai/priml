@@ -620,9 +620,7 @@ def _normalize_triton(  # noqa: PLR0917 -- The signature is the kernel's positio
     index = language.program_id(0) * block + language.arange(0, block)
     live = index < count
     inverse = _reciprocal_triton(language.maximum(language.load(norm_ptr), eps))
-    value = language.load(matrix_ptr + index, mask=live, other=0.0).to(
-        language.float32,
-    )
+    value = language.load(matrix_ptr + index, mask=live, other=0.0).to(language.float32)
     language.store(
         output_ptr + index,
         (value * inverse).to(language.bfloat16),

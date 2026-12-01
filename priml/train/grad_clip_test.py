@@ -19,11 +19,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from priml.train.grad_clip import (
-    clip_grad_norm_,
-    total_grad_norm,
-    total_param_norm,
-)
+from priml.train.grad_clip import clip_grad_norm_, total_grad_norm, total_param_norm
 
 
 if TYPE_CHECKING:

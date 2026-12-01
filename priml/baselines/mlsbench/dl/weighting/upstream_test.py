@@ -27,9 +27,7 @@ from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
     upstream as vision_upstream,
 )
-from priml.baselines.mlsbench.dl.vision.upstream_test import (
-    SCRIPT as VISION_SCRIPT,
-)
+from priml.baselines.mlsbench.dl.vision.upstream_test import SCRIPT as VISION_SCRIPT
 from priml.baselines.mlsbench.dl.weighting import reference, upstream
 from priml.testing.golden import read_tensors
 
@@ -326,10 +324,7 @@ def test_the_synthetic_cut_matches_the_port(tmp_path: Path) -> None:
     assert [len(batch["label"]) for batch in train[0]] == [2] * 6
     assert len(evaluation[0]) == len(reference.long_tail_split()[1]) // 2
     decoded = reference.decode_indices(train)["loader/index"]
-    assert torch.equal(
-        decoded[0].sort().values,
-        subset["subset/indices"].sort().values,
-    )
+    assert torch.equal(decoded[0].sort().values, subset["subset/indices"].sort().values)
 
 
 def test_the_real_cut_reads_torchvision_files(
@@ -351,10 +346,7 @@ def test_a_vgg_setting_is_traced_per_variant_and_trained_two_updates(
     tmp_path: Path,
 ) -> None:
     variants = scripts(tmp_path)
-    traces, record, lockstep = upstream.upstream_setting(
-        variants,
-        "vgg16bn-cifar100lt",
-    )
+    traces, record, lockstep = upstream.upstream_setting(variants, "vgg16bn-cifar100lt")
     assert list(traces) == list(variants)
     prefix = "settings/vgg16bn-cifar100lt/"
     assert record[f"{prefix}schedule/lr"].shape == (200,)

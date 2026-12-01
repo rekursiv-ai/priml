@@ -26,9 +26,7 @@ from priml.baselines.sudoku.harvest import Harvest
 from priml.baselines.sudoku.puzzle_data import PuzzleDataset
 from priml.baselines.sudoku.puzzle_spec import SudokuSpec
 from priml.baselines.sudoku.scripts import prepare_data
-from priml.baselines.sudoku.scripts.prepare_data import (
-    default_directory,
-)
+from priml.baselines.sudoku.scripts.prepare_data import default_directory
 from priml.baselines.sudoku.verifier_data import VerifierData
 from priml.lib.testing.checks import assert_help_without_docstring
 from priml.paths import resolve_working_dir
@@ -247,11 +245,7 @@ def test_an_explicit_destination_is_validated_before_anything_is_written(
 
 @pytest.mark.parametrize(
     ("num_puzzles", "copies_per_puzzle", "flag"),
-    [
-        (0, 1, "--num-puzzles"),
-        (-1, 1, "--num-puzzles"),
-        (2, -1, "--copies-per-puzzle"),
-    ],
+    [(0, 1, "--num-puzzles"), (-1, 1, "--num-puzzles"), (2, -1, "--copies-per-puzzle")],
 )
 def test_counts_are_validated_before_the_destination_is_created(
     tmp_path: Path,
@@ -571,20 +565,11 @@ def test_equal_puzzle_limit_preserves_source_order(
         copies_per_puzzle=0,
         csv_directory=csv_dir,
     )
-    assert np.array_equal(
-        read_split_arrays(out / "train").inputs,
-        expected_inputs,
-    )
-    assert np.array_equal(
-        read_split_arrays(out / "train").labels,
-        expected_labels,
-    )
+    assert np.array_equal(read_split_arrays(out / "train").inputs, expected_inputs)
+    assert np.array_equal(read_split_arrays(out / "train").labels, expected_labels)
 
 
-def test_subsampling_disables_replacement(
-    tmp_path: Path,
-    csv_dir: Path,
-) -> None:
+def test_subsampling_disables_replacement(tmp_path: Path, csv_dir: Path) -> None:
     calls: list[tuple[int, int, bool]] = []
 
     class CheckingRng:
@@ -719,12 +704,7 @@ def test_defaults_and_cli_flags_are_pinned(
         flags.num_puzzles,
         flags.copies_per_puzzle,
         flags.seed,
-    ) == (
-        None,
-        1_000,
-        1_000,
-        42,
-    )
+    ) == (None, 1_000, 1_000, 42)
     help_text = parser.format_help()
     assert "--directory DIRECTORY" in help_text
     assert "--num-puzzles NUM_PUZZLES" in help_text

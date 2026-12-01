@@ -187,9 +187,7 @@ def _build_params(
         "test_set_name": _ARC2_TEST_SET,
         "train_scale_weights": [
             [scale, weight]
-            for scale, weight in normalize_scale_weights(
-                train_scale_weights,
-            ).items()
+            for scale, weight in normalize_scale_weights(train_scale_weights).items()
         ],
         "translation_prob": translation_prob,
         "scale_prob": scale_prob,

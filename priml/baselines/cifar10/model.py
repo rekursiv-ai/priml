@@ -26,12 +26,7 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    matmul_cost,
-)
+from priml.cost import Cost, cost, elementwise_cost, matmul_cost
 from priml.math.custom_types import TensorFn
 from priml.math.stats import PcaDecompose, pca_eigh
 from priml.model.conv import conv_cost
@@ -195,10 +190,7 @@ class ResidualBlock(nn.Module):
 
     def __init__(self, config: Config) -> None:
         super().__init__()
-        self.norm1 = nn.BatchNorm2d(
-            config.channels_in,
-            momentum=config.norm_momentum,
-        )
+        self.norm1 = nn.BatchNorm2d(config.channels_in, momentum=config.norm_momentum)
         self.conv1 = nn.Conv2d(
             config.channels_in,
             config.channels_out,
@@ -207,10 +199,7 @@ class ResidualBlock(nn.Module):
             padding=1,
             bias=False,
         )
-        self.norm2 = nn.BatchNorm2d(
-            config.channels_out,
-            momentum=config.norm_momentum,
-        )
+        self.norm2 = nn.BatchNorm2d(config.channels_out, momentum=config.norm_momentum)
         self.conv2 = nn.Conv2d(
             config.channels_out,
             config.channels_out,
@@ -380,11 +369,7 @@ class ConvBlock(nn.Module):
                 batch_size=batch_size,
                 dtype=dtype,
                 **kwargs,
-            ) + cost(
-                self.activation,
-                channels=c_out * rows_pooled,
-                dtype=dtype,
-            )
+            ) + cost(self.activation, channels=c_out * rows_pooled, dtype=dtype)
             pooled = (
                 max_pool_cost(
                     channels=c_out,
@@ -968,12 +953,7 @@ class SpeedNet(nn.Module):
             head_weight = cast(nn.Linear, self.head).weight.data
             head_weight.div_(head_weight.std())
 
-    def init_whiten(
-        self,
-        media: Tensor,
-        *,
-        decompose: PcaDecompose = pca_eigh,
-    ) -> None:
+    def init_whiten(self, media: Tensor, *, decompose: PcaDecompose = pca_eigh) -> None:
         """Fit the whitening layer to a batch of training images.
 
         Args:

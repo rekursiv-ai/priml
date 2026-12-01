@@ -86,9 +86,7 @@ TASK_DATA_DIRNAME: Final = "task-data.tar.gz.extracted"
 """Directory name used by TMax for extracted terminal tasks."""
 
 
-def default_directories(
-    base_dir: Path | str = "/opt/scratch",
-) -> tuple[Path, Path]:
+def default_directories(base_dir: Path | str = "/opt/scratch") -> tuple[Path, Path]:
     """Return separate locations for the checkpoint and published rollout.
 
     Args:
@@ -297,14 +295,8 @@ def _verify_manifest_identity(payload: dict[str, object], path: Path) -> None:
         "schema": 1,
         "experiment": "exp000",
         "upstream_tmax_commit": upstream.UPSTREAM_SHORT,
-        "checkpoint": {
-            "repo": CHECKPOINT_REPO,
-            "revision": CHECKPOINT_REVISION,
-        },
-        "dataset": {
-            "repo": DATASET_REPO,
-            "revision": DATASET_REVISION,
-        },
+        "checkpoint": {"repo": CHECKPOINT_REPO, "revision": CHECKPOINT_REVISION},
+        "dataset": {"repo": DATASET_REPO, "revision": DATASET_REVISION},
         "rollouts": {
             "archive_url": ARCHIVE_URL,
             "archive_sha256": ARCHIVE_SHA256,
@@ -313,9 +305,7 @@ def _verify_manifest_identity(payload: dict[str, object], path: Path) -> None:
     }
     changed = [key for key, value in expected.items() if payload.get(key) != value]
     if changed:
-        raise ValueError(
-            f"{path} was produced from different source pins: {changed}.",
-        )
+        raise ValueError(f"{path} was produced from different source pins: {changed}.")
 
 
 def _relative_files(directory: Path, *, exclude: Path | None = None) -> list[str]:
@@ -520,9 +510,7 @@ def _verify_sha256(archive: Path) -> None:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     if digest.hexdigest() != ARCHIVE_SHA256:
-        raise ValueError(
-            f"{archive} is not the pinned archive: {digest.hexdigest()}",
-        )
+        raise ValueError(f"{archive} is not the pinned archive: {digest.hexdigest()}")
 
 
 def _write_manifest(
@@ -551,14 +539,8 @@ def _write_manifest(
         "schema": 1,
         "experiment": "exp000",
         "upstream_tmax_commit": upstream.UPSTREAM_SHORT,
-        "checkpoint": {
-            "repo": CHECKPOINT_REPO,
-            "revision": CHECKPOINT_REVISION,
-        },
-        "dataset": {
-            "repo": DATASET_REPO,
-            "revision": DATASET_REVISION,
-        },
+        "checkpoint": {"repo": CHECKPOINT_REPO, "revision": CHECKPOINT_REVISION},
+        "dataset": {"repo": DATASET_REPO, "revision": DATASET_REVISION},
         "rollouts": {
             "archive_url": ARCHIVE_URL,
             "archive_sha256": ARCHIVE_SHA256,

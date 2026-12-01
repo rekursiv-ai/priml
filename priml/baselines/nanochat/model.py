@@ -39,17 +39,9 @@ from priml.baselines.nanochat.ngram import (
     NgramSource,
     clear_marked_sinks,
 )
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    reduction_cost,
-    traffic,
-)
+from priml.cost import Cost, cost, elementwise_cost, reduction_cost, traffic
 from priml.model.attention.rope import RoPE
-from priml.model.attention.value_gated_attention import (
-    ValueGatedAttention,
-)
+from priml.model.attention.value_gated_attention import ValueGatedAttention
 from priml.model.custom_types import (
     ChannelsIn,
     ChannelsOut,
@@ -144,10 +136,7 @@ class NanoChatLM(nn.Module):
 
         lm_head: Makeable[TensorModule] = field(
             default_factory=lambda: SoftCap.Config(
-                inner=Linear.Config(
-                    bias=False,
-                    init_weight=partial(normal, std=0.001),
-                ),
+                inner=Linear.Config(bias=False, init_weight=partial(normal, std=0.001)),
             ),
         )
         """Output projection to vocabulary logits.
@@ -199,9 +188,7 @@ class NanoChatLM(nn.Module):
             """
             if self.value_embedding_stride <= 0:
                 return []
-            return sorted(
-                range(self.num_layers - 1, -1, -self.value_embedding_stride),
-            )
+            return sorted(range(self.num_layers - 1, -1, -self.value_embedding_stride))
 
         @override
         def finalize(self) -> Self:
@@ -455,9 +442,7 @@ class NanoChatLM(nn.Module):
           device: Materialized model device.
 
         """
-        self._rotation = self.rope(
-            _positions(self.config.max_seq_len, device=device),
-        )
+        self._rotation = self.rope(_positions(self.config.max_seq_len, device=device))
         self._rotation_device = device
 
     def _rotation_is_stale(self, device: torch.device) -> bool:
@@ -550,9 +535,7 @@ def _validate_stack(config: NanoChatLM.Config) -> None:
     if config.vocab_size <= 0:
         raise ValueError(f"vocab_size must be positive; got {config.vocab_size}.")
     if config.max_seq_len < 2:
-        raise ValueError(
-            f"max_seq_len must be at least two; got {config.max_seq_len}.",
-        )
+        raise ValueError(f"max_seq_len must be at least two; got {config.max_seq_len}.")
     if config.num_layers <= 0 or config.channels_in <= 0:
         raise ValueError(
             "num_layers and channels_in must be positive; got "
@@ -594,9 +577,7 @@ class OutputNormFeedForward(SwiGLUReluSquared):
     """Apply an injected transform to the FFN output; identity by default."""
 
     class Config(Makes2["OutputNormFeedForward"], SwiGLUReluSquared.Config):
-        norm_out: Makeable[TensorModule] = field(
-            default_factory=Identity.Config,
-        )
+        norm_out: Makeable[TensorModule] = field(default_factory=Identity.Config)
         """Parameter-free normalization of the output projection."""
 
         @override
@@ -787,10 +768,7 @@ class GatedResidualMix(ResidualMix):
 class SourceReuseTransformerBlock(TransformerBlock):
     """Read attention from a saved stream while keeping the current residual."""
 
-    class Config(
-        Makes["SourceReuseTransformerBlock"],
-        TransformerBlock.Config,
-    ):
+    class Config(Makes["SourceReuseTransformerBlock"], TransformerBlock.Config):
         """Configure a prenorm block accepting an earlier attention source."""
 
     @override

@@ -361,12 +361,7 @@ def test_disabled_popularity_keeps_generated_formulas_and_raw_scores() -> None:
         scores=np.array([2.0, 1.0]),
         diagnostics=EngineDiagnostics(n_cand=2, lib_max=0.0, top_sim=0.0, fzmax=0.0),
     )
-    actual = rank_main(
-        result,
-        popularity=np.array([100.0]),
-        limit=60,
-        weight=0.0,
-    )
+    actual = rank_main(result, popularity=np.array([100.0]), limit=60, weight=0.0)
     assert actual.smiles == ("a", "b")
     assert actual.scores == (2.0, 1.0)
     assert actual.formulas == ("C2H6O", "C2H6O")
@@ -821,13 +816,7 @@ def test_numeric_ids_keep_encounter_order_and_sort_numerically(tmp_path: Path) -
 def test_tail_mass_preserves_infinities_before_its_later_finite_gate() -> None:
     precursor = query_rows()[0]["precursor_mz"]
     raw: tuple[SpectrumRequest, ...] = tuple(
-        {
-            "mz": [],
-            "it": [],
-            "prec": value,
-            "mode": 1,
-            "adduct": "[M+H]+",
-        }
+        {"mz": [], "it": [], "prec": value, "mode": 1, "adduct": "[M+H]+"}
         for value in (precursor, precursor + 2, math.inf, math.nan)
     )
     molecule = MoleculeQueries(
@@ -1031,12 +1020,7 @@ def test_empty_reordering_keeps_all_maps_and_counters_absent() -> None:
         glacier={},
         policy=released_policy(),
         budget=released_budget(),
-    ) == RerankedLists(
-        main={},
-        proposals={},
-        ice_stats={},
-        glacier_stats={},
-    )
+    ) == RerankedLists(main={}, proposals={}, ice_stats={}, glacier_stats={})
 
 
 def test_union_caps_each_source_prefix_and_retains_empty_query_groups() -> None:
@@ -1230,11 +1214,7 @@ class Prepared:
 
     def __init__(self) -> None:
         self.identities: dict[str, _Identity] = {
-            smiles: {
-                "key": key,
-                "identity": (key, composition),
-                "formula": formula,
-            }
+            smiles: {"key": key, "identity": (key, composition), "formula": formula}
             for smiles, key, composition, formula in (
                 ("CC(C)O", "KFZMGEQAYNKOFK", (("C", 3), ("O", 1)), "C3H8O"),
                 ("CCCC", "IJDNQMDRQITEOD", (("C", 4),), "C4H10"),
@@ -1350,10 +1330,7 @@ def replay_outputs(
         monkeypatch.setattr(FusionPolicy, "fuse", fuse_nothing)
     elif case == "no_tail_audit":
 
-        def no_audit(
-            *args: object,
-            **kwargs: object,
-        ) -> tuple[list[str], None]:
+        def no_audit(*args: object, **kwargs: object) -> tuple[list[str], None]:
             del args, kwargs
             return [], None
 
@@ -1523,9 +1500,7 @@ def test_a_processed_tail_without_audit_cannot_publish(
     "case",
     ["none", "missing_gl", "null_gl", "empty_ice", "triple", "pair"],
 )
-def test_legacy_gate_key_fallback_full_forty_window_and_prefixes(
-    case: str,
-) -> None:
+def test_legacy_gate_key_fallback_full_forty_window_and_prefixes(case: str) -> None:
     prepared = Prepared()
     for count in range(1, 46):
         smiles = "C" * count
@@ -1606,11 +1581,7 @@ def test_legacy_gate_key_fallback_full_forty_window_and_prefixes(
 _NAN: Final = float("nan")
 
 
-def _molecule(
-    mid: str,
-    *modes: int | str,
-    adduct: str = "[M+H]+",
-) -> MoleculeQueries:
+def _molecule(mid: str, *modes: int | str, adduct: str = "[M+H]+") -> MoleculeQueries:
     raw = tuple(
         SpectrumRequest(
             mz=[float(index)],
@@ -1981,10 +1952,7 @@ def _assemble(
     mids = list(stages)
     molecules = tuple(_molecule(mid, adduct=adduct) for mid in mids)
     queries = QueryDataset(
-        rows=cast(
-            "tuple[QueryRow, ...]",
-            tuple({"adduct": adduct} for _ in mids),
-        ),
+        rows=cast("tuple[QueryRow, ...]", tuple({"adduct": adduct} for _ in mids)),
         molecules=molecules,
         engine_order=tuple(mids),
     )
@@ -2131,11 +2099,7 @@ def test_complete_main_stage_is_lazy_ranks_and_releases_models(
     assert resource._inputs is not None
     assert (
         calls
-        == [
-            (id(resource._inputs.bank), 2),
-            (id(resource._inputs.views_bank), 2),
-        ]
-        * 2
+        == [(id(resource._inputs.bank), 2), (id(resource._inputs.views_bank), 2)] * 2
     )
     references = [
         weakref.ref(model)
@@ -2242,10 +2206,7 @@ def test_second_stage_reaches_native_index_models_and_accepts_empty_raw_key(
     assert resource._inputs is not None
     references = [
         weakref.ref(model)
-        for model in (
-            *resource._inputs.bank.merged,
-            *resource._inputs.bank.single,
-        )
+        for model in (*resource._inputs.bank.merged, *resource._inputs.bank.single)
     ]
     resource.close()
     resource.close()
@@ -2438,10 +2399,7 @@ def test_main_generation_keeps_fallback_pool_aliases_and_all_support_logs(
     )
     packed = np.zeros(2069, np.uint8)
     packed[0] = 32
-    np.save(
-        chemistry_dir / "fingerprints.npy",
-        np.vstack((packed, chemistry.packed)),
-    )
+    np.save(chemistry_dir / "fingerprints.npy", np.vstack((packed, chemistry.packed)))
     _reaction_data_write(
         reactions_dir,
         headers=[
@@ -2591,9 +2549,7 @@ def _main_assets(directory: Path, *, banks: bool = True) -> MainAssets.Config:
     config = MainAssets.Config()
     config.pool_dir = config.library_dir = config.popularity_dir = directory
     manifest = directory / "release.json"
-    manifest.write_text(
-        json_dumps({"fixture": "complete tiny resource release"}),
-    )
+    manifest.write_text(json_dumps({"fixture": "complete tiny resource release"}))
     config.manifest.path = manifest
     config.manifest.sha256 = _seal(manifest)
     config.fingerprints = directory / "train_fp_sel.npy"
@@ -2665,9 +2621,7 @@ def _main_assets(directory: Path, *, banks: bool = True) -> MainAssets.Config:
         ("pool_cap.npy", families.pool_families.capabilities),
     ):
         np.save(families_dir / name, array)
-    (families_dir / "caps.txt").write_text(
-        "\n".join(families.pool_families.names),
-    )
+    (families_dir / "caps.txt").write_text("\n".join(families.pool_families.names))
     np.save(
         Path(config.fragments_dir) / "base_mass.npy",
         np.array([70.1230000001, 71.1230000001]),
@@ -3150,10 +3104,7 @@ def test_complete_stages_all_publications_caches_order_and_stops(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setitem(sys.modules, "rdkit", None)
-    _write(
-        tmp_path,
-        admission_rows(),
-    )
+    _write(tmp_path, admission_rows())
     asset = tmp_path / "weights.bin"
     asset.write_bytes(b"complete declared scientific data")
     for family in ("iceberg", "glacier"):
@@ -3195,18 +3146,13 @@ def test_complete_stages_all_publications_caches_order_and_stops(
         assert set(complete.scores) == set(before.scores) == set(partial.scores)
 
 
-def test_defaults_and_bad_checkpoint_pin_cannot_load_a_backend(
-    tmp_path: Path,
-) -> None:
+def test_defaults_and_bad_checkpoint_pin_cannot_load_a_backend(tmp_path: Path) -> None:
     ice, gl = SimulatorStage.Config(), glacier_stage(backend=GlacierBackend.Config())
     assert isinstance(ice.scheduling, IceScheduling.Config)
     assert (ice.budget.seconds, ice.batch_size, ice.chunk_jobs) == (5400.0, 96, 3000)
     assert isinstance(gl.scheduling, GlacierScheduling.Config)
     assert (gl.budget.seconds, gl.batch_size, gl.chunk_jobs) == (4000.0, 32, 3000)
-    _write(
-        tmp_path,
-        admission_rows(),
-    )
+    _write(tmp_path, admission_rows())
     asset = tmp_path / "weights.bin"
     asset.write_bytes(b"corrupted data")
     boundary = _Boundary(glacier=False)
@@ -3227,10 +3173,7 @@ def test_defaults_and_bad_checkpoint_pin_cannot_load_a_backend(
 def test_every_failed_prediction_batch_releases_the_backend_cache(
     tmp_path: Path,
 ) -> None:
-    _write(
-        tmp_path,
-        admission_rows(),
-    )
+    _write(tmp_path, admission_rows())
     backend = DeviceFailureBackend.Config()
     config = SimulatorStage.Config()
     config.admission_dir = tmp_path
@@ -4110,9 +4053,7 @@ def test_product_job_joins_complete_sid_pool_proposal_and_window_coverage(
     assert None not in generated
     assert parquet.read_table(
         Path(config.output) / "generated-requests.parquet",
-    ).column(
-        "smiles",
-    ).to_pylist() == list(generated)
+    ).column("smiles").to_pylist() == list(generated)
     requests = (
         parquet.read_table(Path(config.output) / "candidate-requests.parquet")
         .column("smiles")

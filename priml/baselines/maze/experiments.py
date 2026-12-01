@@ -33,22 +33,11 @@ import math
 
 from configgle import Makes, PartialConfig
 
-from priml.baselines.arcagi.model import (
-    ConvSwiGLU,
-    depthwise_shift,
-)
-from priml.baselines.maze.data import (
-    CANONICAL,
-    ORIGINAL,
-    VOCAB_SIZE,
-)
+from priml.baselines.arcagi.model import ConvSwiGLU, depthwise_shift
+from priml.baselines.maze.data import CANONICAL, ORIGINAL, VOCAB_SIZE
 from priml.baselines.maze.loss import CanonicalBoundary
 from priml.baselines.maze.train_step import BoundaryLossTrainStep
-from priml.baselines.sudoku.act import (
-    AtomicPool,
-    HaltTraining,
-    SampledMinimum,
-)
+from priml.baselines.sudoku.act import AtomicPool, HaltTraining, SampledMinimum
 from priml.baselines.sudoku.puzzle_data import PuzzleDataset
 from priml.baselines.sudoku.puzzle_spec import SudokuSpec
 from priml.loss.token import MeanOverBatch, StablemaxTokens

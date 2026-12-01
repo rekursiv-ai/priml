@@ -86,10 +86,7 @@ def prepare_main_fragments(input_path: Path, *, output: Path, version: str) -> N
                 weights, bonds = (
                     graph
                     if graph is not None
-                    else (
-                        np.zeros(0),
-                        np.empty((0, 2), dtype=np.int32),
-                    )
+                    else (np.zeros(0), np.empty((0, 2), dtype=np.int32))
                 )
                 rows.append(
                     {

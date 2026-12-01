@@ -145,11 +145,7 @@ def test_part_two_physics_prior_still_runs_on_the_coupled_data() -> None:
 
 @pytest.mark.parametrize(
     "change",
-    [
-        {"recent_steps": (4, 10)},
-        {"recent_steps": (20, 60)},
-        {"stationary": 1.5},
-    ],
+    [{"recent_steps": (4, 10)}, {"recent_steps": (20, 60)}, {"stationary": 1.5}],
 )
 def test_invalid_geometry_is_rejected(change: dict[str, object]) -> None:
     cfg = HiddenData.Config(seq_len=60, pred_len=8, recent_steps=(20, 40))

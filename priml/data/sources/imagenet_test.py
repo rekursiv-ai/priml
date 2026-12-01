@@ -16,10 +16,7 @@ from PIL import Image
 
 import pytest
 
-from priml.data.sources.imagenet import (
-    ImageNetSource,
-    _read_class_tar,
-)
+from priml.data.sources.imagenet import ImageNetSource, _read_class_tar
 
 
 if TYPE_CHECKING:
@@ -113,21 +110,14 @@ def _extractfile_skipping(
     member: tarfile.TarInfo | str,
     *,
     skip_name: str,
-    original: Callable[
-        [tarfile.TarFile, tarfile.TarInfo | str],
-        IO[bytes] | None,
-    ],
+    original: Callable[[tarfile.TarFile, tarfile.TarInfo | str], IO[bytes] | None],
 ) -> IO[bytes] | None:
     if isinstance(member, tarfile.TarInfo) and member.name == skip_name:
         return None
     return original(archive, member)
 
 
-def _skip_extractfile(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    skip_name: str,
-) -> None:
+def _skip_extractfile(monkeypatch: pytest.MonkeyPatch, *, skip_name: str) -> None:
     monkeypatch.setattr(
         tarfile.TarFile,
         "extractfile",
@@ -224,9 +214,7 @@ class TestImageNetSourceInit:
             ValueError,
             match=r"^Validation labels not found at",
         ) as error:
-            ImageNetSource(
-                ImageNetSource.Config(working_dir=temp_dir, split="val"),
-            )
+            ImageNetSource(ImageNetSource.Config(working_dir=temp_dir, split="val"))
 
         assert str(error.value) == (
             f"Validation labels not found at {labels_file}. Set "
@@ -749,13 +737,8 @@ class TestImageNetIteration:
         archive_name = f"ILSVRC2012_img_{split}.tar"
         create_flat_tar(temp_dir / archive_name, num_images=2)
         if split == "val":
-            (temp_dir / "validation_labels.txt").write_text(
-                "n01440764\nn01443537\n",
-            )
-        _skip_extractfile(
-            monkeypatch,
-            skip_name="ILSVRC2012_val_00000000.JPEG",
-        )
+            (temp_dir / "validation_labels.txt").write_text("n01440764\nn01443537\n")
+        _skip_extractfile(monkeypatch, skip_name="ILSVRC2012_val_00000000.JPEG")
         source = ImageNetSource(
             ImageNetSource.Config(working_dir=temp_dir, split=split),
         )
@@ -1026,9 +1009,7 @@ class TestReadClassTar:
         with tarfile.open(train_tar) as tar:
             samples = list(_read_class_tar(tar, tar.getmembers()[0]))
 
-        assert [sample.get("file_name") for sample in samples] == [
-            "n01440764_1.JPEG",
-        ]
+        assert [sample.get("file_name") for sample in samples] == ["n01440764_1.JPEG"]
         assert [sample.get("label") for sample in samples] == ["n01440764"]
 
     def test_read_class_tar_continues_after_directory(self, temp_dir: Path) -> None:

@@ -8,9 +8,7 @@ from typing import TYPE_CHECKING, Final, NotRequired, TypedDict
 
 from treekle import from_plain, to_plain
 
-from priml.baselines.casmi2026.scripts.derivation_chemistry import (
-    DerivationChemistry,
-)
+from priml.baselines.casmi2026.scripts.derivation_chemistry import DerivationChemistry
 from priml.baselines.casmi2026.scripts.manifest import (
     input_digests,
     source_digests,

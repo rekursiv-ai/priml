@@ -53,9 +53,7 @@ from priml.testing.golden import mismatches
 if TYPE_CHECKING:
     from torch import Tensor
 
-    from priml.baselines.mlsbench.tl.machine_unlearning.reference import (
-        MainTrace,
-    )
+    from priml.baselines.mlsbench.tl.machine_unlearning.reference import MainTrace
 
 
 REQUIRED_UPSTREAM: Final = (

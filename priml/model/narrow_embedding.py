@@ -28,15 +28,8 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-)
-from priml.model.custom_types import (
-    ChannelsOut,
-    LookupTable,
-    propagate_attr,
-)
+from priml.cost import Cost, cost
+from priml.model.custom_types import ChannelsOut, LookupTable, propagate_attr
 from priml.model.embedding import Embedding
 
 

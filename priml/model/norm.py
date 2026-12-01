@@ -19,10 +19,7 @@ from priml.cost import (
     resolve_dtype,
     traffic,
 )
-from priml.model.custom_types import (
-    PreservesGrid,
-    infer_same_width,
-)
+from priml.model.custom_types import PreservesGrid, infer_same_width
 
 
 class RMSNorm(nn.Module):
@@ -152,12 +149,7 @@ class RMSNorm(nn.Module):
     @override
     def forward(self, input: Tensor, **kwargs: object) -> Tensor:
         del kwargs
-        return functional.rms_norm(
-            input,
-            self.normalized_shape,
-            self.weight,
-            self.eps,
-        )
+        return functional.rms_norm(input, self.normalized_shape, self.weight, self.eps)
 
 
 class CenteredRMSNorm(nn.Module):
@@ -230,12 +222,7 @@ class CenteredRMSNorm(nn.Module):
                     elements=7 * rows + 2 * width,
                     dtype=dt,
                 )
-                + traffic(
-                    "adjoint",
-                    "elementwise",
-                    elements=12 * rows,
-                    dtype=dt,
-                )
+                + traffic("adjoint", "elementwise", elements=12 * rows, dtype=dt)
                 + reduction_cost(
                     input_elements=rows * width,
                     output_groups=rows,
@@ -262,11 +249,7 @@ class CenteredRMSNorm(nn.Module):
     @override
     def forward(self, input: Tensor, **kwargs: object) -> Tensor:
         del kwargs
-        normed = functional.rms_norm(
-            input.float(),
-            self.weight.shape,
-            eps=self.eps,
-        )
+        normed = functional.rms_norm(input.float(), self.weight.shape, eps=self.eps)
         return ((1.0 + self.weight.float()) * normed).type_as(input)
 
 
@@ -657,10 +640,7 @@ class BatchRenorm(nn.Module):
         ratio = (
             (deviation / running_deviation)
             .detach()
-            .clamp(
-                1.0 / config.max_ratio,
-                config.max_ratio,
-            )
+            .clamp(1.0 / config.max_ratio, config.max_ratio)
         )
         drift = (
             ((batch_mean - self.running_mean) / running_deviation)

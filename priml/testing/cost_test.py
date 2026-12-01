@@ -30,11 +30,7 @@ class _RescalingArguments(TypedDict, total=False):
 
 @pytest.mark.parametrize(
     "arguments",
-    [
-        {"num_tokens": 4},
-        {"expected_ratio": 1.0},
-        {"expected_bytes_ratio": 1.0},
-    ],
+    [{"num_tokens": 4}, {"expected_ratio": 1.0}, {"expected_bytes_ratio": 1.0}],
 )
 def test_rescaling_keywords_are_rejected(arguments: _RescalingArguments) -> None:
     with pytest.raises(TypeError, match="rescaling"):
@@ -258,10 +254,7 @@ class _OvercountingLinear(Linear):
 
 def test_a_wrong_param_count_is_caught() -> None:
     """Positive control: the params check names both numbers."""
-    with pytest.raises(
-        ValueError,
-        match=r"cost\.params=129 but the module owns 128",
-    ):
+    with pytest.raises(ValueError, match=r"cost\.params=129 but the module owns 128"):
         assert_cost_matches_torch(
             _OvercountingLinear.Config(8, 16),
             build_input=lambda: torch.randn(4, 8, requires_grad=True),

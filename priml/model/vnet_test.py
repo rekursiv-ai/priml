@@ -14,14 +14,7 @@ from priml.model.custom_types import ChannelsInOutConfig
 from priml.model.norm import BatchNorm2d
 from priml.model.special import Dropout2d
 from priml.model.swiglu import elu
-from priml.model.vnet import (
-    ConvNorm,
-    VNet,
-    VNetDown,
-    VNetInput,
-    VNetOutput,
-    VNetUp,
-)
+from priml.model.vnet import ConvNorm, VNet, VNetDown, VNetInput, VNetOutput, VNetUp
 from priml.testing.cost import assert_cost_matches_torch
 
 

@@ -14,10 +14,7 @@ from torch import Tensor, nn
 import numpy as np
 import torch
 
-from priml.baselines.wellbore_geology.custom_types import (
-    BatchLoader,
-    InitializableEMA,
-)
+from priml.baselines.wellbore_geology.custom_types import BatchLoader, InitializableEMA
 from priml.baselines.wellbore_geology.experiments import shrink_model
 from priml.baselines.wellbore_geology.loss import WellboreLoss
 from priml.baselines.wellbore_geology.metrics import PooledRMSE
@@ -525,10 +522,7 @@ def probe_batches() -> list[dict[str, object]]:
         probabilities = torch.full((count, 4, 6), 1 / 6)
         batches.append(
             {
-                "media": torch.arange(count * 2, dtype=torch.float32).reshape(
-                    count,
-                    2,
-                )
+                "media": torch.arange(count * 2, dtype=torch.float32).reshape(count, 2)
                 / 7,
                 "typewell_aux": torch.zeros(count, 5),
                 "z_rel": torch.zeros_like(target),

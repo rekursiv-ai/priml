@@ -910,11 +910,7 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         default=defaults.samples_per_prompt,
     )
     parser.add_argument("--seed", type=int, default=defaults.seed)
-    parser.add_argument(
-        "--system-prompt-override-file",
-        type=Path,
-        default=None,
-    )
+    parser.add_argument("--system-prompt-override-file", type=Path, default=None)
 
 
 def _initialized_runtime_env(ray: Ray) -> dict[str, object]:
@@ -951,9 +947,7 @@ def _initialize_ray(config: RunnerConfig, ray: Ray) -> bool:
     return False
 
 
-def _checkpoint_inventory(
-    checkpoint: str,
-) -> tuple[tuple[str, int, str], ...] | None:
+def _checkpoint_inventory(checkpoint: str) -> tuple[tuple[str, int, str], ...] | None:
     """Return checkpoint paths, sizes, and SHA-256 digests visible here."""
     root = Path(checkpoint)
     if not root.is_dir():
@@ -995,10 +989,9 @@ def _require_checkpoint_on_ray_nodes(checkpoint: Path, ray: Ray) -> None:
             raise RuntimeError("A live Ray node has no NodeManagerAddress.")
         labels.append(address)
         refs.append(
-            probe.options(
-                num_cpus=0,
-                resources={f"node:{address}": 0.001},
-            ).remote(str(checkpoint)),
+            probe.options(num_cpus=0, resources={f"node:{address}": 0.001}).remote(
+                str(checkpoint),
+            ),
         )
     observed = ray.get(refs)
     unavailable = [
@@ -1118,10 +1111,7 @@ def _build_initialized_session(
     if api.actor_manager is None:
         raise RuntimeError("The upstream API does not expose ActorManager.")
     actor_manager = api.ray.remote(api.actor_manager.ActorManager).remote(
-        {
-            "Inference Results Queue": inference_queue,
-            "Prompt Queue": prompt_queue,
-        },
+        {"Inference Results Queue": inference_queue, "Prompt Queue": prompt_queue},
         args,
         streaming_config,
         vllm_config,

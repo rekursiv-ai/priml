@@ -52,10 +52,7 @@ class Primitives:
         self.compiled.append(smarts)
         return types.SimpleNamespace(RunReactants=self.run)
 
-    def run(
-        self,
-        molecules: tuple[Structure],
-    ) -> tuple[tuple[Structure, ...], ...]:
+    def run(self, molecules: tuple[Structure]) -> tuple[tuple[Structure, ...], ...]:
         molecule = molecules[0]
         self.applied.append(molecule.name)
         if molecule.name == "error":
@@ -212,10 +209,7 @@ def test_explicit_vocabulary_and_application_provenance_keep_each_actual_attempt
     def observe(item: Chem.Mol, rule: Reaction, limit: int, count: int) -> None:
         calls.append((library.to_smiles(item), rule.name, limit, count))
 
-    generator = DerivativeGenerator(
-        rules=reaction_rules()[:1],
-        on_application=observe,
-    )
+    generator = DerivativeGenerator(rules=reaction_rules()[:1], on_application=observe)
     assert derive(generator, "parent", delta=15.9949146196, max_reactions=1) == [
         Derivative(smiles="parentA", plan=(0,)),
         Derivative(smiles="parentB", plan=(0,)),

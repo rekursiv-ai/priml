@@ -213,11 +213,7 @@ def test_sources_rejects_an_unknown_namespace_even_for_a_known_weight() -> None:
         ValueError,
         match="Unsupported native checkpoint parameter",
     ) as error:
-        _sources(
-            "other.0.ffn.up_proj.weight",
-            prefix="model.",
-            blocks=blocks,
-        )
+        _sources("other.0.ffn.up_proj.weight", prefix="model.", blocks=blocks)
     assert (
         str(error.value)
         == "Unsupported native checkpoint parameter: other.0.ffn.up_proj.weight."

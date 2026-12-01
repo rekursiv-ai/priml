@@ -44,12 +44,7 @@ from priml.baselines.craftax.lib.costs import (
     concat_cost,
     weight_gradient_only,
 )
-from priml.cost import (
-    Cost,
-    elementwise_cost,
-    matmul_cost,
-    nbytes,
-)
+from priml.cost import Cost, elementwise_cost, matmul_cost, nbytes
 from priml.math.custom_types import TensorFn
 from priml.model.linear import Linear
 from priml.model.swiglu import relu

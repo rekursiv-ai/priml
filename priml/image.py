@@ -324,20 +324,11 @@ def decode_image_pil(
         # warns on non-writable arrays, and PIL's buffer is read-only.
         return np.array(image, dtype=np.uint8)
 
-    except (
-        OSError,
-        Image.DecompressionBombError,
-        ValueError,
-        RuntimeError,
-    ):
+    except (OSError, Image.DecompressionBombError, ValueError, RuntimeError):
         return None
 
 
-def resize(
-    data: bytes,
-    max_dim: int = 0,
-    max_bytes: int = 0,
-) -> tuple[bytes, str]:
+def resize(data: bytes, max_dim: int = 0, max_bytes: int = 0) -> tuple[bytes, str]:
     """Shrink an image if it exceeds dimension or byte limits.
 
     Auto-detects format from bytes. PIL handles raster formats; SVG (which

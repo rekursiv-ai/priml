@@ -307,11 +307,7 @@ class AgreementLockEval:
         else:
             dataset_cfg.eval_num_instances = config.evaluation_count
         started = time.monotonic()
-        model = eval_model(
-            config.model,
-            self._path(member.checkpoint),
-            self.device,
-        )
+        model = eval_model(config.model, self._path(member.checkpoint), self.device)
         try:
             rows, media, labels = search_pass(
                 model=model,

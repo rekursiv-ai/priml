@@ -75,10 +75,7 @@ def recursively_iterate_over_object_descendants(
         seen.discard(value_id)
 
 
-def path_matches_pattern(
-    path: tuple[int | str, ...] | str,
-    pattern: str,
-) -> bool:
+def path_matches_pattern(path: tuple[int | str, ...] | str, pattern: str) -> bool:
     """Check if a path matches a glob pattern.
 
     Supports glob patterns: "key" (prefix match), "key.*", "key.*.bar", "*", "**".

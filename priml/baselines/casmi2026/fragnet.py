@@ -16,10 +16,7 @@ from treekle import from_plain, json_loads
 import numpy as np
 
 from priml.baselines.casmi2026.chemistry import MainSearch
-from priml.baselines.casmi2026.custom_types import (
-    FragnetMetadata,
-    PreparationHeader,
-)
+from priml.baselines.casmi2026.custom_types import FragnetMetadata, PreparationHeader
 from priml.baselines.casmi2026.isolated import (
     HYDROGEN_MASS,
     IDENTITY_RDKIT,
@@ -36,10 +33,7 @@ if TYPE_CHECKING:
     from pyarrow import parquet
 
     from priml.baselines.casmi2026.boosting import LightGBMModel
-    from priml.baselines.casmi2026.custom_types import (
-        FragnetRecord,
-        SpectrumRequest,
-    )
+    from priml.baselines.casmi2026.custom_types import FragnetRecord, SpectrumRequest
 else:
     from wrapt import lazy_import
 
@@ -114,14 +108,8 @@ class FragnetTable:
             raise IndexError(index)
         if not self.metadata[index]["valid"]:
             return None
-        atoms = slice(
-            self.atom_offsets.item(index),
-            self.atom_offsets.item(index + 1),
-        )
-        bonds = slice(
-            self.bond_offsets.item(index),
-            self.bond_offsets.item(index + 1),
-        )
+        atoms = slice(self.atom_offsets.item(index), self.atom_offsets.item(index + 1))
+        bonds = slice(self.bond_offsets.item(index), self.bond_offsets.item(index + 1))
         return {
             "amass": self.amass[atoms],
             "kind": self.kind[atoms],

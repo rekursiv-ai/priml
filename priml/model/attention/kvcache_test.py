@@ -295,19 +295,8 @@ def test_kv_cache_from_tensors_uses_sequence_axis_with_leading_dims() -> None:
 
 
 def test_kv_cache_update_uses_sequence_axis_with_multiple_leading_dims() -> None:
-    cache = KVCache.alloc(
-        batch=(2, 3),
-        num_heads=4,
-        max_seq=7,
-        channels_head=6,
-    )
-    keys = torch.arange(2 * 3 * 4 * 5 * 6, dtype=torch.float32).reshape(
-        2,
-        3,
-        4,
-        5,
-        6,
-    )
+    cache = KVCache.alloc(batch=(2, 3), num_heads=4, max_seq=7, channels_head=6)
+    keys = torch.arange(2 * 3 * 4 * 5 * 6, dtype=torch.float32).reshape(2, 3, 4, 5, 6)
     values = -keys
 
     result_keys, result_values = cache.update(keys, values)

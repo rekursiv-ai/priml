@@ -161,10 +161,7 @@ def test_logsumexp_all_to_all_distributed():
         patch("torch.distributed.all_gather") as mock_all_gather,
     ):
 
-        def mock_all_gather_impl(
-            gathered: list[Tensor],
-            tensor: Tensor,
-        ) -> None:
+        def mock_all_gather_impl(gathered: list[Tensor], tensor: Tensor) -> None:
             for t in gathered:
                 t.copy_(tensor)
 
@@ -185,10 +182,7 @@ def test_logmeanexp_all_to_all_distributed():
         patch("torch.distributed.all_gather") as mock_all_gather,
     ):
 
-        def mock_all_gather_impl(
-            gathered: list[Tensor],
-            tensor: Tensor,
-        ) -> None:
+        def mock_all_gather_impl(gathered: list[Tensor], tensor: Tensor) -> None:
             for t in gathered:
                 t.copy_(tensor)
 
@@ -209,10 +203,7 @@ def test_explicit_world_size_controls_gather_and_mean():
         patch("torch.distributed.all_gather") as mock_all_gather,
     ):
 
-        def mock_all_gather_impl(
-            gathered: list[Tensor],
-            tensor: Tensor,
-        ) -> None:
+        def mock_all_gather_impl(gathered: list[Tensor], tensor: Tensor) -> None:
             for rank, output in enumerate(gathered):
                 output.copy_(tensor + rank)
 
@@ -251,9 +242,7 @@ def test_collective_device_rejects_nccl_without_cuda(
 
 
 @pytest.mark.parametrize("reduce", [logsumexp_all_to_all, logmeanexp_all_to_all])
-def test_log_reductions_reject_an_empty_dim(
-    reduce: Callable[..., Tensor],
-) -> None:
+def test_log_reductions_reject_an_empty_dim(reduce: Callable[..., Tensor]) -> None:
     with pytest.raises(ValueError, match="at least one axis"):
         reduce(torch.zeros(2, 3), dim=())
 

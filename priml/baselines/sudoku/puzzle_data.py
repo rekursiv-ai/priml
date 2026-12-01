@@ -24,14 +24,7 @@ from __future__ import annotations
 
 from dataclasses import field
 from pathlib import Path
-from typing import (
-    TYPE_CHECKING,
-    NotRequired,
-    Self,
-    TypedDict,
-    cast,
-    override,
-)
+from typing import TYPE_CHECKING, NotRequired, Self, TypedDict, cast, override
 
 import functools
 import itertools

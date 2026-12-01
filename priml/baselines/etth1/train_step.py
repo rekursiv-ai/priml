@@ -42,10 +42,7 @@ class Etth1TrainStep(TrainStep):
         """DLinear forecasting model."""
 
         optimizer: Makeable[Callable[..., torch.optim.Optimizer]] = field(
-            default_factory=lambda: PartialConfig(
-                torch.optim.Adam,
-                lr=1e-4,
-            ),
+            default_factory=lambda: PartialConfig(torch.optim.Adam, lr=1e-4),
         )
         """Adam optimizer matching the reference DLinear recipe."""
 
@@ -113,10 +110,7 @@ class Etth1TrainStep(TrainStep):
             self.apply_learning_rate()
             self.optimizer.step()
 
-        return {
-            "loss": loss.detach().reshape(1),
-            "model": prediction.detach(),
-        }
+        return {"loss": loss.detach().reshape(1), "model": prediction.detach()}
 
     @override
     def train_loss(self, **batch: object) -> TrainStepOutput:
@@ -133,10 +127,7 @@ class Etth1TrainStep(TrainStep):
             prediction = self.net(media)
             loss = self.loss(prediction, **batch)["loss"]
 
-        return {
-            "loss": loss.detach().reshape(1),
-            "model": prediction.detach(),
-        }
+        return {"loss": loss.detach().reshape(1), "model": prediction.detach()}
 
     @override
     def eval_loss(self, **batch: object) -> TrainStepOutput:
@@ -153,10 +144,7 @@ class Etth1TrainStep(TrainStep):
             prediction = self.net(media)
             loss = self.loss(prediction, **batch)["loss"]
 
-        return {
-            "loss": loss.detach().reshape(1),
-            "model": prediction.detach(),
-        }
+        return {"loss": loss.detach().reshape(1), "model": prediction.detach()}
 
 
 class Etth1TrainLoop(TrainLoop):
@@ -168,14 +156,10 @@ class Etth1TrainLoop(TrainLoop):
     ):
         """Training loop with ETTh1 and DLinear installed."""
 
-        step: Etth1TrainStep.Config = field(
-            default_factory=Etth1TrainStep.Config,
-        )
+        step: Etth1TrainStep.Config = field(default_factory=Etth1TrainStep.Config)
         """DLinear model and optimization recipe."""
 
-        dataset: Etth1Data.Config = field(
-            default_factory=Etth1Data.Config,
-        )
+        dataset: Etth1Data.Config = field(default_factory=Etth1Data.Config)
         """ETTh1 forecasting dataset."""
 
         patience: int = 3

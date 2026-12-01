@@ -218,10 +218,9 @@ def test_extreme_overlap_join(tmp_path: Path) -> None:
     assert "## Overlap with sudoku-extreme" in card
     assert "| cat_a | 3 | 1 | 1 | 1 | 1 | 2 |" in card
     overlap = from_plain(
-        json_loads(
-            (dataset_dir / "manifest.json").read_text(),
-            dict[str, object],
-        )["extreme_overlap"],
+        json_loads((dataset_dir / "manifest.json").read_text(), dict[str, object])[
+            "extreme_overlap"
+        ],
         list[dict[str, object]],
     )
     assert overlap[0]["in_neither"] == 1
@@ -246,10 +245,9 @@ def test_rebuild_replaces_existing_dataset(tmp_path: Path) -> None:
         )
         assert report.row_count == 1
     catalogs = from_plain(
-        json_loads(
-            (dataset_dir / "manifest.json").read_text(),
-            dict[str, object],
-        )["catalogs"],
+        json_loads((dataset_dir / "manifest.json").read_text(), dict[str, object])[
+            "catalogs"
+        ],
         list[dict[str, object]],
     )
     assert catalogs[0]["source_name"] == "cat_b"
@@ -341,9 +339,7 @@ def test_invalid_catalogs_raise(tmp_path: Path) -> None:
         build_dataset(tmp_path / "dataset", archive=None, workers=0)
 
 
-def test_duplicated_zip_line_surfaces_as_the_unique_count_error(
-    tmp_path: Path,
-) -> None:
+def test_duplicated_zip_line_surfaces_as_the_unique_count_error(tmp_path: Path) -> None:
     # A duplicated mirror line drops at parse, so the count check fires; its
     # message must name the dedup instead of implying the source shrank.
     with pytest.raises(ValueError, match="parsed 2 unique puzzles"):
@@ -473,11 +469,7 @@ def test_main_builds_into_the_flagged_directory(
     archive = _archive(f"{PUZZLE_A}\n")
     calls: list[tuple[Path, dict[str, object]]] = []
     monkeypatch.setattr(build_hard_catalogs, "download_tdoku_archive", lambda: archive)
-    monkeypatch.setattr(
-        build_hard_catalogs,
-        "extreme_csv",
-        partial(_under, tmp_path),
-    )
+    monkeypatch.setattr(build_hard_catalogs, "extreme_csv", partial(_under, tmp_path))
     monkeypatch.setattr(
         build_hard_catalogs,
         "build_dataset",

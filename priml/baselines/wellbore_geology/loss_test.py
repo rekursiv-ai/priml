@@ -14,10 +14,7 @@ from priml.baselines.wellbore_geology.loss import (
     masked_huber,
     masked_soft_cross_entropy,
 )
-from priml.baselines.wellbore_geology.testing import (
-    numerical_tensors,
-    tiny_batches,
-)
+from priml.baselines.wellbore_geology.testing import numerical_tensors, tiny_batches
 from priml.testing.golden import mismatches
 
 
@@ -85,9 +82,7 @@ def test_loss_slot_retains_every_ordered_posterior_objective_term() -> None:
     prediction = batch["label"] * 0.5
     logits = (
         torch.arange(batch["typewell_target_probs"].numel())
-        .reshape(
-            batch["typewell_target_probs"].shape,
-        )
+        .reshape(batch["typewell_target_probs"].shape)
         .float()
         / 71
     )

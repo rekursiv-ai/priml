@@ -493,9 +493,7 @@ class PipelinedGPUProcessor2Stream(_SpecTransformMixin):
 
             self.stream_output.wait_stream(self.stream_input)
             with torch.cuda.stream(self.stream_output):
-                final_sample = self._apply_output(
-                    self._process_batch(next_sample),
-                )
+                final_sample = self._apply_output(self._process_batch(next_sample))
             yield final_sample
         finally:
             torch.cuda.synchronize()

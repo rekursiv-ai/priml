@@ -191,11 +191,7 @@ def test_fetch_failure_then_rerun_recovers(tmp_path: Path, source: Path):
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / rel_path, dest)
 
-    spec = DataSpec(
-        target_dir=target,
-        manifest=_manifest(_FILES),
-        fetch=flaky_fetch,
-    )
+    spec = DataSpec(target_dir=target, manifest=_manifest(_FILES), fetch=flaky_fetch)
 
     with pytest.raises(OSError, match="simulated"):
         ensure_data(spec)
@@ -433,11 +429,7 @@ def test_http_download_resumes_from_part(tmp_path: Path, http_blob: tuple[str, b
 
 @pytest.mark.parametrize(
     "case",
-    [
-        (206, b"x", b"yz", 3, 1),
-        (200, b"old", b"abc", 3, 0),
-        (200, b"", b"abc", 3, 0),
-    ],
+    [(206, b"x", b"yz", 3, 1), (200, b"old", b"abc", 3, 0), (200, b"", b"abc", 3, 0)],
 )
 def test_http_download_protocol_and_progress_arguments(
     tmp_path: Path,
@@ -489,11 +481,7 @@ def test_http_download_protocol_and_progress_arguments(
 
     real_add_header = request.Request.add_header
 
-    def add_header_spy(
-        sent: request.Request,
-        name: str,
-        value: str,
-    ) -> None:
+    def add_header_spy(sent: request.Request, name: str, value: str) -> None:
         added_headers.append((name, value))
         real_add_header(sent, name, value)
 
@@ -544,11 +532,7 @@ def test_internal_manifest_and_content_length_contracts(tmp_path: Path):
     _write(target / "partial", b"bad")
     _write(target / "corrupt", b"evil")
     _write(target / "no-digest", b"evil")
-    spec = DataSpec(
-        target_dir=target,
-        manifest=files,
-        fetch=_copy_fetch(tmp_path, []),
-    )
+    spec = DataSpec(target_dir=target, manifest=files, fetch=_copy_fetch(tmp_path, []))
 
     assert ensure._corrupt_files(spec) == [files[2]]
     assert (
@@ -617,10 +601,7 @@ def test_archive_name_and_corrupt_archive_log(
             zones.append(tz)
             return real_datetime.now(tz)
 
-    monkeypatch.setattr(
-        "priml.data.ensure.dt.datetime",
-        DateTimeSpy,
-    )
+    monkeypatch.setattr("priml.data.ensure.dt.datetime", DateTimeSpy)
     ensure._archive_dir(target)
 
     archives = list(tmp_path.glob("dataset.corrupt.*"))
@@ -643,10 +624,7 @@ def test_archive_of_a_missing_target_is_a_noop(
     assert caplog.records == []
 
 
-def test_marker_has_utc_timestamp_line(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-):
+def test_marker_has_utc_timestamp_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     marker_dir = tmp_path / "nested" / "dataset"
     real_datetime = dt.datetime
     zones: list[dt.tzinfo | None] = []
@@ -657,10 +635,7 @@ def test_marker_has_utc_timestamp_line(
             zones.append(tz)
             return real_datetime.now(tz)
 
-    monkeypatch.setattr(
-        "priml.data.ensure.dt.datetime",
-        DateTimeSpy,
-    )
+    monkeypatch.setattr("priml.data.ensure.dt.datetime", DateTimeSpy)
     ensure._write_marker(marker_dir)
 
     marker = marker_dir / _MARKER

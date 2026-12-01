@@ -359,12 +359,7 @@ def test_transformer_rejects_width_changing_blocks() -> None:
 
 def test_block_expansion_preserves_identity_sensitive_leaves() -> None:
     class Initializer:
-        def __call__(
-            self,
-            tensor: Tensor,
-            *,
-            depth_index: DepthIndex = (),
-        ) -> None:
+        def __call__(self, tensor: Tensor, *, depth_index: DepthIndex = ()) -> None:
             del depth_index
             torch.nn.init.zeros_(tensor)
 

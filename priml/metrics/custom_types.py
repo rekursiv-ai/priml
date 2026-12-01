@@ -13,10 +13,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 
-__all__ = [
-    "MetricProtocol",
-    "RequiresDeviceTiming",
-]
+__all__ = ["MetricProtocol", "RequiresDeviceTiming"]
 
 
 @runtime_checkable

@@ -31,14 +31,7 @@ from priml.baselines.mlsbench.dl.vision.model import (
     keep_initialization,
     norm_cost,
 )
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    map_cost,
-    matmul_cost,
-    set_cost,
-)
+from priml.cost import Cost, cost, elementwise_cost, map_cost, matmul_cost, set_cost
 from priml.model.conv import conv_cost
 from priml.model.custom_types import (
     ActivationFn,

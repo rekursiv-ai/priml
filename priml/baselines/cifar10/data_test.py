@@ -127,11 +127,7 @@ def test_mps_skips_channels_last_conversion(
         Mock(return_value={"media": media, "label": label}),
     )
 
-    _load_split(
-        path,
-        device=cast(torch.device, Mock(type="mps")),
-        dtype=torch.float32,
-    )
+    _load_split(path, device=cast(torch.device, Mock(type="mps")), dtype=torch.float32)
 
     contiguous.assert_not_called()
 
@@ -370,10 +366,7 @@ def test_prepare_normalizes_and_writes_both_splits(
 
     save = Mock(wraps=torch.save)
     monkeypatch.setattr(datasets, "CIFAR10", dataset)
-    monkeypatch.setattr(
-        "priml.baselines.cifar10.data.rgb2float",
-        record_conversion,
-    )
+    monkeypatch.setattr("priml.baselines.cifar10.data.rgb2float", record_conversion)
     monkeypatch.setattr(torch, "save", save)
     prepare(destination, mean=(0.1, 0.2, 0.3), std=(0.5, 0.25, 0.1))
 
@@ -399,10 +392,7 @@ def test_prepare_normalizes_and_writes_both_splits(
     ):
         payload = cast(
             dict[str, Tensor],
-            torch.load(
-                destination / f"{split}.pt",
-                weights_only=True,
-            ),
+            torch.load(destination / f"{split}.pt", weights_only=True),
         )
         # Distinct channel values and statistics expose wrong broadcast axes.
         assert payload["media"].shape == (2, 3, 4, 5)

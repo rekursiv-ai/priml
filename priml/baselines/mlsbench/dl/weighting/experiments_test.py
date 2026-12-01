@@ -18,10 +18,7 @@ from priml.baselines.mlsbench.dl.vision import (
     experiments as vision_experiments,
     settings,
 )
-from priml.baselines.mlsbench.dl.vision.experiments_test import (
-    changed_fields,
-    shrink,
-)
+from priml.baselines.mlsbench.dl.vision.experiments_test import changed_fields, shrink
 from priml.baselines.mlsbench.dl.weighting import experiments, reference
 from priml.baselines.mlsbench.dl.weighting.data import LongTailCifar100Data
 from priml.baselines.mlsbench.dl.weighting.experiments import (

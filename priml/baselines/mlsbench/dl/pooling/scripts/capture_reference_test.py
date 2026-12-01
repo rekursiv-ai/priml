@@ -13,10 +13,7 @@ import sys
 
 import torch
 
-from priml.baselines.mlsbench.dl.pooling import (
-    reference,
-    upstream,
-)
+from priml.baselines.mlsbench.dl.pooling import reference, upstream
 from priml.baselines.mlsbench.dl.pooling.scripts import capture_reference
 from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,

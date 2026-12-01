@@ -403,14 +403,7 @@ def _log_probs_triton(
     block: language.constexpr,
 ) -> None:
     """Score one row per lane: log-softmax, new log-probability, value."""
-    (
-        decoded_ptr,
-        actions_ptr,
-        mask_ptr,
-        values_ptr,
-        logps_ptr,
-        new_lp_ptr,
-    ) = buffers
+    (decoded_ptr, actions_ptr, mask_ptr, values_ptr, logps_ptr, new_lp_ptr) = buffers
     idx = language.program_id(0) * block + language.arange(0, block)
     mask = idx < count
     fused = idx * (num_actions + 1)

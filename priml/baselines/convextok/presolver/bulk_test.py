@@ -18,10 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-from priml.baselines.convextok.presolver.bulk import (
-    sort_rows,
-    transpose_slots,
-)
+from priml.baselines.convextok.presolver.bulk import sort_rows, transpose_slots
 
 
 _CPU: Final = torch.device("cpu")
@@ -57,11 +54,7 @@ def test_sort_rows_passes_device_and_dtype_to_tensor_to(
     original_to: Callable[..., torch.Tensor] = torch.Tensor.to
     calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
-    def spy_to(
-        tensor: torch.Tensor,
-        *args: object,
-        **kwargs: object,
-    ) -> torch.Tensor:
+    def spy_to(tensor: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
         calls.append((args, kwargs))
         assert not kwargs
         assert len(args) == 1
@@ -122,11 +115,7 @@ def test_transpose_slots_pins_tensor_devices_and_dtypes(
     zeros_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
     empty_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
-    def spy_to(
-        tensor: torch.Tensor,
-        *args: object,
-        **kwargs: object,
-    ) -> torch.Tensor:
+    def spy_to(tensor: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
         to_calls.append((args, kwargs))
         assert not kwargs
         assert len(args) == 1
@@ -238,12 +227,7 @@ def test_transpose_slots_matches_pslp_layout() -> None:
         cast(list[int], at_start.tolist()),
         cast(list[int], at_end.tolist()),
         n_alloc,
-    ) == _pslp_transpose(
-        cols,
-        starts,
-        ends,
-        n_cols,
-    )
+    ) == _pslp_transpose(cols, starts, ends, n_cols)
 
 
 def _pslp_insertion_sort(rows: list[int], sp: list[int], ch: list[int]) -> list[int]:

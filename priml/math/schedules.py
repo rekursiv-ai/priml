@@ -309,9 +309,7 @@ def one_cycle(
 
     """
     if warmup_fraction < 0.0 or warmup_fraction >= 1.0:
-        raise ValueError(
-            f"warmup_fraction must lie in [0, 1); got {warmup_fraction}.",
-        )
+        raise ValueError(f"warmup_fraction must lie in [0, 1); got {warmup_fraction}.")
     spent = _clamped(progress)
     if spent < warmup_fraction:
         rising = spent / warmup_fraction
@@ -322,12 +320,7 @@ def one_cycle(
     return cosine(tail, final=final)
 
 
-def cosine_restarts(
-    progress: float,
-    *,
-    cycles: int = 3,
-    final: float = 0.0,
-) -> float:
+def cosine_restarts(progress: float, *, cycles: int = 3, final: float = 0.0) -> float:
     """Anneal along a cosine, restarting at the full rate ``cycles`` times.
 
     Each restart is a jump back to 1.0, so this is the one curve here that is

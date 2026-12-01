@@ -305,9 +305,7 @@ def _spatial_recipe(
                 "spatial_views": spatial_views,
                 "scale_weights": [
                     [scale, weight]
-                    for scale, weight in normalize_scale_weights(
-                        scale_weights,
-                    ).items()
+                    for scale, weight in normalize_scale_weights(scale_weights).items()
                 ],
                 "seed": seed,
                 "spec": dataclasses.asdict(spec),

@@ -148,11 +148,7 @@ def test_budget_includes_pretraining_and_final_validation(
 
 
 def test_fit_reports_share_one_schema() -> None:
-    assert FitReport.__required_keys__ == {
-        "updates",
-        "best_update",
-        "pretrain_updates",
-    }
+    assert FitReport.__required_keys__ == {"updates", "best_update", "pretrain_updates"}
     assert FitReport.__optional_keys__ == {"validation_scaled_mse"}
 
 
@@ -347,9 +343,7 @@ def test_nonfinite_training_data_leaves_no_finite_checkpoint() -> None:
         )
 
 
-def _splits(
-    cfg: ForecastData.Config,
-) -> tuple[Windows, Windows, Windows, ForecastData]:
+def _splits(cfg: ForecastData.Config) -> tuple[Windows, Windows, Windows, ForecastData]:
     data = cfg.make()
     return (
         data.windows(cfg.train, simulator=data.reference),

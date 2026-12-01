@@ -11,11 +11,7 @@ import pytest
 import torch
 
 from priml.baselines.craftax.world_model.engine import Engine
-from priml.baselines.craftax.world_model.session import (
-    Mark,
-    Session,
-    Stream,
-)
+from priml.baselines.craftax.world_model.session import Mark, Session, Stream
 from priml.baselines.craftax.world_model.testing import (
     random_segment,
     row_zero_done,

@@ -80,9 +80,7 @@ def test_main_falls_back_to_the_datasets_default_directory(
     assert recorder.calls == [(prepare_data.default_directory("fmnist"), "fmnist")]
 
 
-def test_an_unknown_dataset_is_refused(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_an_unknown_dataset_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "argv", ["prepare_data", "--dataset", "mnist"])
     with pytest.raises(SystemExit, match="2"):
         prepare_data.main()
@@ -134,10 +132,7 @@ def test_main_configures_info_logging(
     monkeypatch.setattr(logging, "basicConfig", record_basic_config)
     recorder = Recorder()
     monkeypatch.setattr(prepare_data, "prepare", recorder)
-    monkeypatch.setattr(
-        "sys.argv",
-        ["prepare_data", "--directory", str(tmp_path)],
-    )
+    monkeypatch.setattr("sys.argv", ["prepare_data", "--directory", str(tmp_path)])
     assert prepare_data.main() == 0
     assert calls == [{"level": logging.INFO, "format": "%(message)s"}]
     assert recorder.calls == [(tmp_path, "cifar100")]

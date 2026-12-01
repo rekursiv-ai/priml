@@ -318,12 +318,7 @@ def fp4_layer_cache(
                 "GQA) and MultiHeadLatentAttention.",
             )
     result: dict[DepthIndex, object] = {}
-    allocated = alloc_layer_cache(
-        model,
-        batch=batch,
-        max_seq=0,
-        device=device,
-    )
+    allocated = alloc_layer_cache(model, batch=batch, max_seq=0, device=device)
     for key, state in allocated.items():
         assert isinstance(state, KVCache)
         result[key] = FP4KVCache.alloc(
@@ -354,10 +349,7 @@ def _quantize(x: Tensor) -> Tensor:
     limits = torch.finfo(torch.float32)
     scale = (
         peak.div(_MAGNITUDE_MAX)
-        .clamp(
-            min=limits.tiny * limits.eps,
-            max=limits.max,
-        )
+        .clamp(min=limits.tiny * limits.eps, max=limits.max)
         .float()
     )
     scale = torch.where(peak == 0, torch.ones_like(scale), scale)

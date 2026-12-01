@@ -116,9 +116,7 @@ def stage_archive(archive: Path, *, directory: Path) -> None:
                 stream,
                 "sha256",
             ).hexdigest()
-    (destination / "manifest.json").write_text(
-        json_dumps(manifest, indent=2) + "\n",
-    )
+    (destination / "manifest.json").write_text(json_dumps(manifest, indent=2) + "\n")
 
 
 def _add_arguments(parser: argparse.ArgumentParser) -> None:

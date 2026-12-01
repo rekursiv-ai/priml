@@ -38,11 +38,7 @@ from __future__ import annotations
 
 from dataclasses import KW_ONLY, dataclass, field
 from functools import partial
-from typing import (
-    Self,
-    cast,
-    override,
-)
+from typing import Self, cast, override
 
 import math
 

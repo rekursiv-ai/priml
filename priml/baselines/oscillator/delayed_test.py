@@ -232,10 +232,7 @@ def test_delayed_substep_override_requires_a_positive_count(substeps: int) -> No
         simulator.forecast(states, steps=5, substeps=substeps)
 
 
-@pytest.mark.parametrize(
-    "bad",
-    ["short", "integer", "rank", "channels", "horizon"],
-)
+@pytest.mark.parametrize("bad", ["short", "integer", "rank", "channels", "horizon"])
 def test_rollout_rejects_invalid_history(bad: str) -> None:
     cfg = DelayedOscillator.Config(lags=[4, 3])
     media = torch.zeros(5, 6, 2)
@@ -258,12 +255,7 @@ def test_nonfinite_history_propagates_into_the_rollout() -> None:
     media = torch.zeros(5, 6, 2)
     media[0, -4, 0] = float("nan")
     prediction = (
-        DelayedOscillator.Config(lags=[4, 3])
-        .make()
-        .forecast_history(
-            media,
-            steps=3,
-        )
+        DelayedOscillator.Config(lags=[4, 3]).make().forecast_history(media, steps=3)
     )
     assert torch.isnan(prediction[0]).all()
     assert torch.equal(prediction[1:], torch.zeros_like(prediction[1:]))
@@ -441,12 +433,7 @@ def test_four_way_response_is_orthogonal_to_every_feature_below_degree_four() ->
         ),
     }
     for moment in moments.values():
-        torch.testing.assert_close(
-            moment,
-            torch.zeros_like(moment),
-            atol=1e-8,
-            rtol=0,
-        )
+        torch.testing.assert_close(moment, torch.zeros_like(moment), atol=1e-8, rtol=0)
     assert torch.equal(
         windows.media,
         data.windows(cfg.train, simulator=data.reference).media,

@@ -41,10 +41,7 @@ def test_smoke_run_writes_configs_records_and_provenance(
         [f"{label}.{suffix}" for label in labels for suffix in ("json", "txt")]
         + ["comparison.json"],
     )
-    report = json_loads(
-        (directory / "comparison.json").read_text(),
-        dict[str, object],
-    )
+    report = json_loads((directory / "comparison.json").read_text(), dict[str, object])
     assert report["experiments"] == ["exp_smoke"]
     assert report["seeds"] == [7]
     assert isinstance(report["torch"], str)
@@ -91,10 +88,7 @@ def test_every_case_seed_and_recipe_is_run_labelled_and_recorded(
     directory = tmp_path / "run"
     argv = ["--directory", str(directory), "--experiments", "exp_smoke", "exp000"]
     assert comparison.main([*argv, "--seeds", "7", "8"]) == 0
-    report = json_loads(
-        (directory / "comparison.json").read_text(),
-        dict[str, object],
-    )
+    report = json_loads((directory / "comparison.json").read_text(), dict[str, object])
     runs = from_plain(report["runs"], list[dict[str, object]])
     assert [(run["case"], run["experiment"], run["seed"]) for run in runs] == [
         (case, name, seed)

@@ -29,11 +29,7 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 
 def test_linear_config_pprint() -> None:
     config = Linear.Config(4, 3)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="linear",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="linear", config=config)
 
 
 def test_linear_bfb() -> None:
@@ -69,11 +65,7 @@ def test_linear_injected_kernel_receives_parameters_and_input() -> None:
 
 def test_ensemble_linear_config_pprint() -> None:
     config = EnsembleLinear.Config(4, channels_out=3, num_ensemble=2)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="ensemble_linear",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="ensemble_linear", config=config)
 
 
 def test_ensemble_linear_bfb() -> None:
@@ -262,16 +254,11 @@ def test_ensemble_parallel_style_shards_parameters_and_installs_input_hook(
     assert style._apply(module, mesh) is module
     module(torch.randn(2, 4))
 
-    assert [placements for _, placements in distributed] == [
-        [Shard(0)],
-        [Shard(0)],
-    ]
+    assert [placements for _, placements in distributed] == [[Shard(0)], [Shard(0)]]
     assert len(hooked_inputs) == 1
 
 
-def test_ensemble_parallel_input_is_replicated(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_ensemble_parallel_input_is_replicated(monkeypatch: pytest.MonkeyPatch) -> None:
     mesh = cast("DeviceMesh", object())
 
     class FakeDTensor:
@@ -313,11 +300,7 @@ def test_ensemble_parallel_input_is_replicated(
     assert replicated.local is local
     assert extra == "extra"
 
-    (redistributed,) = linear._replicate_input(
-        mesh,
-        torch.nn.Identity(),
-        (replicated,),
-    )
+    (redistributed,) = linear._replicate_input(mesh, torch.nn.Identity(), (replicated,))
     assert redistributed is replicated
     assert replicated.redistributions == [(mesh, [Replicate()])]
 

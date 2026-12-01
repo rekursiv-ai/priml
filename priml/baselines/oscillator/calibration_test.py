@@ -26,12 +26,7 @@ def test_fit_recovers_force_and_predicts_larger_motion(
     data = cfg.make()
     train = data.windows(cfg.train, simulator=data.reference)
     method = CalibratedSimulator.Config().make()
-    report = method.fit(
-        train,
-        validation=train,
-        synthetic=train,
-        simulator=data.cheap,
-    )
+    report = method.fit(train, validation=train, synthetic=train, simulator=data.cheap)
     assert report["calibrated_cubic"] == pytest.approx(cubic, abs=2e-6)
     assert report["training_scaled_mse"] < 1e-12
     assert 1 < report["simulator_evaluations"] <= 65
@@ -101,12 +96,7 @@ def test_search_budget_is_configurable_and_failure_is_reported() -> None:
     data = _data_config().make()
     train = data.windows(data.config.train, simulator=data.reference)
     with pytest.raises(RuntimeError, match="converged"):
-        method.fit(
-            train,
-            validation=train,
-            synthetic=train,
-            simulator=data.cheap,
-        )
+        method.fit(train, validation=train, synthetic=train, simulator=data.cheap)
     with pytest.raises(RuntimeError, match="Fit the simulator"):
         method.predict(train.media)
 

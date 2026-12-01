@@ -102,13 +102,7 @@ logger = logging.getLogger(__name__)
 class _SamplingRng(Protocol):
     def integers(self, low: int, high: int) -> SupportsInt: ...
 
-    def choice(
-        self,
-        a: int,
-        size: int,
-        *,
-        replace: bool,
-    ) -> NDArray[np.int64]: ...
+    def choice(self, a: int, size: int, *, replace: bool) -> NDArray[np.int64]: ...
 
 
 class PuzzleSplit(TypedDict):
@@ -371,14 +365,11 @@ class PuzzleBatches:
             torch.full_like(labels, -100),
             labels,
         )
-        puz_ids = np.asarray(
-            np.take(self.puzzle_identifiers, puz_idx),
-            dtype=np.int64,
-        )
+        puz_ids = np.asarray(np.take(self.puzzle_identifiers, puz_idx), dtype=np.int64)
         puzzle_identifiers = torch.from_numpy(puz_ids.astype(np.int64)).to(self.device)
-        spatial_tags = torch.from_numpy(
-            self.spatial_tags[puz_idx].astype(np.int64),
-        ).to(self.device)
+        spatial_tags = torch.from_numpy(self.spatial_tags[puz_idx].astype(np.int64)).to(
+            self.device,
+        )
         if valid < self.batch_size:
             pad = self.batch_size - valid
             media = torch.cat([media, media.new_zeros(pad, media.shape[1])])
@@ -749,11 +740,7 @@ class ParquetSourceData:
             row_index = _numpy_int(
                 cast(
                     SupportsIndex,
-                    np.searchsorted(
-                        self.row_train_starts,
-                        pair_index,
-                        side="right",
-                    )
+                    np.searchsorted(self.row_train_starts, pair_index, side="right")
                     - 1,
                 ),
             )
@@ -762,12 +749,7 @@ class ParquetSourceData:
             row_index = _numpy_int(
                 cast(
                     SupportsIndex,
-                    np.searchsorted(
-                        self.row_test_starts,
-                        pair_index,
-                        side="right",
-                    )
-                    - 1,
+                    np.searchsorted(self.row_test_starts, pair_index, side="right") - 1,
                 ),
             )
             inputs, outputs = self.test_inputs, self.test_outputs
@@ -891,11 +873,7 @@ def read_parquet_source(path: Path, *, max_grid_size: int = 30) -> ParquetSource
     )
 
 
-def iter_parquet_rows(
-    path: Path,
-    *,
-    batch_size: int = 64,
-) -> Iterator[ParquetRow]:
+def iter_parquet_rows(path: Path, *, batch_size: int = 64) -> Iterator[ParquetRow]:
     """Yield validated v2 rows while bounding Arrow-to-Python conversion.
 
     Args:
@@ -929,10 +907,7 @@ def iter_parquet_rows(
             puzzle_id = from_plain(record.get("puzzle_id"), str)
             train = _pairs(record.get("train"), "train")
             test = _pairs(record.get("test"), "test")
-            offline_augs = from_plain(
-                record.get("offline_augs"),
-                list[str | None],
-            )
+            offline_augs = from_plain(record.get("offline_augs"), list[str | None])
             normalized_augs = [aug or "" for aug in offline_augs]
             if not normalized_augs or normalized_augs[0] != "":
                 raise ValueError(
@@ -1204,10 +1179,7 @@ class ArcParquetData:
         _validate_runtime_config(config)
         self.config = config
         self.timer_epoch = CheckpointableStepTimer()
-        self.rank, self.num_replicas = resolve_rank(
-            config.rank,
-            config.num_replicas,
-        )
+        self.rank, self.num_replicas = resolve_rank(config.rank, config.num_replicas)
         source_data_by_path: dict[Path, ParquetSourceData] = {}
         train_sources: list[_SourceSelection] = []
         task_to_id: dict[str, int] = {}
@@ -1225,10 +1197,7 @@ class ArcParquetData:
             if source_config.pair_selection == "both":
                 _validate_selected_test_targets(source_data, source_path=source_path)
             for row_idx, puzzle_name in enumerate(source_data.puzzle_names):
-                pair_count = _array_int(
-                    source_data.row_train_counts,
-                    index=row_idx,
-                )
+                pair_count = _array_int(source_data.row_train_counts, index=row_idx)
                 if source_config.pair_selection == "both":
                     pair_count += _array_int(
                         source_data.row_test_train_counts,
@@ -1283,10 +1252,7 @@ class ArcParquetData:
                 max_grid_size=config.canvas_size,
             )
         for row_idx, puzzle_name in enumerate(self.eval_source.puzzle_names):
-            test_count = _array_int(
-                self.eval_source.row_test_counts,
-                index=row_idx,
-            )
+            test_count = _array_int(self.eval_source.row_test_counts, index=row_idx)
             if test_count == 0:
                 continue
             if puzzle_name not in task_to_id:
@@ -1558,10 +1524,7 @@ class ArcParquetDataset(Dataset[PairViewSample]):
         else:
             rng.random()
             spatial_tag = (1, 0, 0)
-            media = self.spatial.pack_one_at(
-                viewed_input,
-                tag=spatial_tag,
-            )
+            media = self.spatial.pack_one_at(viewed_input, tag=spatial_tag)
             label = None
         sample: PairViewSample = {
             "media": media.astype(np.int32, copy=False),
@@ -1783,12 +1746,7 @@ def _empty_sample_index(size: int) -> _SampleIndex:
     )
 
 
-def _copy_index(
-    destination: _SampleIndex,
-    *,
-    start: int,
-    source: _SampleIndex,
-) -> int:
+def _copy_index(destination: _SampleIndex, *, start: int, source: _SampleIndex) -> int:
     end = start + len(source.pair_indices)
     destination.source_slots[start:end] = source.source_slots
     destination.pair_kinds[start:end] = source.pair_kinds

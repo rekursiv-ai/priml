@@ -253,9 +253,7 @@ def test_pack_update_packs_live_records_like_a_replayed_file(tmp_path: Path) -> 
     assert _batch_records(replayed[0]) == _batch_records(packed)
 
 
-def test_a_zero_spread_group_is_dropped_and_its_slot_refilled(
-    tmp_path: Path,
-) -> None:
+def test_a_zero_spread_group_is_dropped_and_its_slot_refilled(tmp_path: Path) -> None:
     """The released recipe's behavior: dropped groups never reach the update."""
     path = tmp_path / "composed_rollouts_000.jsonl"
     _write_rollouts(
@@ -333,10 +331,7 @@ def test_a_window_of_only_zero_spread_groups_is_refused(tmp_path: Path) -> None:
 def test_active_sampling_running_out_of_artifact_is_loud(tmp_path: Path) -> None:
     """Offline there is nothing to refill from: the file ends, and that must raise."""
     path = tmp_path / "composed_rollouts_000.jsonl"
-    _write_rollouts(
-        path,
-        [_composed_record(0, 1.0), _composed_record(1, 1.0)],
-    )
+    _write_rollouts(path, [_composed_record(0, 1.0), _composed_record(1, 1.0)])
     config = TMaxRolloutData.Config()
     config.working_dir = path
     config.records_per_update = 2
@@ -351,11 +346,7 @@ def test_an_artifact_ending_mid_group_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "composed_rollouts_000.jsonl"
     _write_rollouts(
         path,
-        [
-            _composed_record(0, 0.0),
-            _composed_record(1, 1.0),
-            _composed_record(2, 0.0),
-        ],
+        [_composed_record(0, 0.0), _composed_record(1, 1.0), _composed_record(2, 0.0)],
     )
     config = TMaxRolloutData.Config()
     config.working_dir = path
@@ -689,10 +680,7 @@ def test_a_single_rank_mesh_collapses_to_one_world(
 def test_a_directory_of_shards_is_globbed(tmp_path: Path) -> None:
     """Read every matching rollout shard from a configured directory."""
     shard = tmp_path / "smoke_rollouts_000.jsonl"
-    shard.write_text(
-        SMOKE_FIXTURE.read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
+    shard.write_text(SMOKE_FIXTURE.read_text(encoding="utf-8"), encoding="utf-8")
     config = _smoke()
     config.working_dir = tmp_path
     batch = next(iter(config.make().train_dataloader()))

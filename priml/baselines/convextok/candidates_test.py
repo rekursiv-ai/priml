@@ -16,11 +16,7 @@ import pytest
 
 from priml.baselines.convextok import candidates
 from priml.baselines.convextok.candidates import count_candidates
-from priml.baselines.convextok.testing import (
-    TESTDATA,
-    Candidates,
-    Pretokens,
-)
+from priml.baselines.convextok.testing import TESTDATA, Candidates, Pretokens
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -29,9 +25,7 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 def test_candidates_match_upstream_golden() -> None:
     pretokens = json_loads((TESTDATA / "pretokens.json").read_text(), Pretokens)
     golden = json_loads((TESTDATA / "candidates.json").read_text(), Candidates)
-    counts = dict(
-        zip(pretokens["pretokens"], pretokens["frequencies"], strict=True),
-    )
+    counts = dict(zip(pretokens["pretokens"], pretokens["frequencies"], strict=True))
     candidates = count_candidates(counts)
     assert list(candidates) == golden["tokens"]
     assert list(candidates.values()) == golden["counts"]
@@ -82,11 +76,7 @@ def test_default_chunk_size_and_partition_count(
         chunk_shapes.append((len(pretokens), num_partitions))
         return [{} for _ in range(num_partitions)]
 
-    monkeypatch.setattr(
-        candidates,
-        "count_substrings",
-        count_chunk,
-    )
+    monkeypatch.setattr(candidates, "count_substrings", count_chunk)
     pretokens = {chr(0x10000 + index): 1 for index in range(100_001)}
 
     assert count_candidates(pretokens) == {}
@@ -98,11 +88,7 @@ def test_default_counting_stays_serial(monkeypatch: pytest.MonkeyPatch) -> None:
         del max_workers
         pytest.fail("the default count must stay in-process")
 
-    monkeypatch.setattr(
-        candidates,
-        "ProcessPoolExecutor",
-        unexpected_process_pool,
-    )
+    monkeypatch.setattr(candidates, "ProcessPoolExecutor", unexpected_process_pool)
     assert count_candidates({"abc": 2}) == {"ab": 2, "abc": 2, "bc": 2}
 
 
@@ -131,11 +117,7 @@ def test_process_pool_path_maps_counts_and_merges(
             map_calls.append((function, items))
             return [function(item) for item in items]
 
-    monkeypatch.setattr(
-        candidates,
-        "ProcessPoolExecutor",
-        InlinePool,
-    )
+    monkeypatch.setattr(candidates, "ProcessPoolExecutor", InlinePool)
     result = count_candidates(
         {"abab": 1, "ba": 3, "bab": 2, "Ġab": 2},
         min_count=2,
@@ -158,9 +140,7 @@ def test_process_pool_path_maps_counts_and_merges(
 @pytest.mark.cli_python_subprocess
 def test_worker_processes_match_serial_counts() -> None:
     pretokens = json_loads((TESTDATA / "pretokens.json").read_text(), Pretokens)
-    counts = dict(
-        zip(pretokens["pretokens"], pretokens["frequencies"], strict=True),
-    )
+    counts = dict(zip(pretokens["pretokens"], pretokens["frequencies"], strict=True))
     parallel = count_candidates(counts, num_workers=2, chunk_size=7, num_partitions=4)
     assert list(parallel.items()) == list(count_candidates(counts).items())
 

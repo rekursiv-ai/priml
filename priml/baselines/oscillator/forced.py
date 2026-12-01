@@ -348,9 +348,7 @@ class ForcedData:
             dtype=torch.float64,
         )
         width = self.coefficients
-        table = self.domain(
-            draws[:, : regimes * width].view(count, regimes, width),
-        )
+        table = self.domain(draws[:, : regimes * width].view(count, regimes, width))
         final = (self.domain if domain is None else domain.make())(
             draws[:, regimes * width : (regimes + 1) * width],
         )

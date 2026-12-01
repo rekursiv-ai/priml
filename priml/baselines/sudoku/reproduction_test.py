@@ -21,10 +21,7 @@ import pytest
 import torch
 
 from priml.baselines.sudoku import experiments, latent_recursion, puzzle_data
-from priml.baselines.sudoku.agreement_lock import (
-    AgreementLockEval,
-    nine_view_members,
-)
+from priml.baselines.sudoku.agreement_lock import AgreementLockEval, nine_view_members
 from priml.baselines.sudoku.harvest import Harvest
 from priml.baselines.sudoku.puzzle_data import PuzzleDataset
 from priml.baselines.sudoku.reproduction import (
@@ -311,9 +308,7 @@ def test_reproduction_restores_stage_seconds_from_progress(tmp_path: Path) -> No
             repro._load_stage_seconds()
 
 
-def test_reproduction_reuses_only_a_harvest_from_its_own_source(
-    tmp_path: Path,
-) -> None:
+def test_reproduction_reuses_only_a_harvest_from_its_own_source(tmp_path: Path) -> None:
     cfg = _reproduction_config(tmp_path)
     source = tmp_path / "source.pt"
     cfg.harvest_source_checkpoint = source
@@ -507,10 +502,7 @@ def test_screen_pass_rejects_a_split_of_only_padding(
         del args, kwargs
         raise AssertionError("an all-padding batch must not search")
 
-    monkeypatch.setattr(
-        "priml.baselines.sudoku.reproduction.run_search",
-        run_search,
-    )
+    monkeypatch.setattr("priml.baselines.sudoku.reproduction.run_search", run_search)
     with pytest.raises(ValueError, match="dev screen found no valid eval rows"):
         _screen_pass(
             model=cast("latent_recursion.LatentRecursion", object()),
@@ -828,9 +820,7 @@ def _tensors(node: object, *, prefix: str) -> dict[str, Tensor]:
             for segment, child in segments
             for key, value in _tensors(child, prefix=f"{prefix}{segment}/").items()
         }
-    return {
-        f"{prefix}={_kind(node)}": _leaf(node, zeroed=prefix.endswith("_sec/")),
-    }
+    return {f"{prefix}={_kind(node)}": _leaf(node, zeroed=prefix.endswith("_sec/"))}
 
 
 def _segments(node: object) -> list[tuple[str, object]]:

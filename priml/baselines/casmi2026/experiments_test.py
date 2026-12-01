@@ -83,11 +83,7 @@ def test_exp000_pins_every_released_checkpoint_and_simulator_asset() -> None:
     ]
     assert [
         Path(pin.path).name for pin in config.main.assets.views_bank.checkpoints
-    ] == [
-        "fe_A.pt",
-        "fe_B.pt",
-        "fe_D.pt",
-    ]
+    ] == ["fe_A.pt", "fe_B.pt", "fe_D.pt"]
     assert isinstance(
         config.main.assets.views_bank.checkpoints[2].model,
         DreamsFP.Config,

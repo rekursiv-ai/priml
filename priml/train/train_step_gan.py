@@ -53,11 +53,7 @@ class GANTrainStep:
         generator: Makeable[TrainStep] = field(
             default_factory=lambda: TrainStep.Config(
                 model=NoiseToMedia.Config(),
-                optimizer=PartialConfig(
-                    torch.optim.Adam,
-                    lr=2e-4,
-                    betas=(0.5, 0.999),
-                ),
+                optimizer=PartialConfig(torch.optim.Adam, lr=2e-4, betas=(0.5, 0.999)),
                 # A schedule of PROGRESS needs a horizon: left unset, progress
                 # is pinned at zero and the rate below never moves.
                 train_budget_steps=400,
@@ -73,11 +69,7 @@ class GANTrainStep:
         discriminator: Makeable[TrainStep] = field(
             default_factory=lambda: TrainStep.Config(
                 model=MediaCritic.Config(),
-                optimizer=PartialConfig(
-                    torch.optim.Adam,
-                    lr=2e-4,
-                    betas=(0.5, 0.999),
-                ),
+                optimizer=PartialConfig(torch.optim.Adam, lr=2e-4, betas=(0.5, 0.999)),
                 # Matches the generator's: annealing the two on different
                 # horizons is a different recipe, not a different setting.
                 train_budget_steps=400,

@@ -163,10 +163,7 @@ class Cifar10Data:
             if self._live is not None
             else self._pending_loader_state
         )
-        return {
-            "loader": loader_state,
-            "timer_epoch": self.timer_epoch.state_dict(),
-        }
+        return {"loader": loader_state, "timer_epoch": self.timer_epoch.state_dict()}
 
     def load_state_dict(self, state_dict: Mapping[str, object]) -> None:
         """Restore the pass count and active permutation position.
@@ -221,11 +218,7 @@ def prepare(
             datasets,
         )
 
-        source = datasets.CIFAR10(
-            str(destination),
-            train=train,
-            download=True,
-        )
+        source = datasets.CIFAR10(str(destination), train=train, download=True)
         media = rgb2float(
             torch.as_tensor(source.data).moveaxis(-1, -3).float(),
             inplace=True,
@@ -239,10 +232,7 @@ def prepare(
         # Write to a sibling then rename: an interrupted download must not leave
         # a truncated .pt that the existence check above would later accept.
         staging = path.with_suffix(".pt.partial")
-        torch.save(
-            {"media": media, "label": torch.as_tensor(source.targets)},
-            staging,
-        )
+        torch.save({"media": media, "label": torch.as_tensor(source.targets)}, staging)
         staging.replace(path)
         logger.info("cifar10: wrote %d %s images to %s", len(media), split, path)
 

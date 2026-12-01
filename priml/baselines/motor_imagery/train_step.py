@@ -56,13 +56,7 @@ def _off_target_cost(
             flops=4 * c + rescale,
             dtype=dtype,
         )
-        + traffic(
-            "adjoint",
-            "reduction",
-            elements=c + 1,
-            flops=c - 1,
-            dtype=dtype,
-        )
+        + traffic("adjoint", "reduction", elements=c + 1, flops=c - 1, dtype=dtype)
     )
 
 

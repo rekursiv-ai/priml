@@ -391,11 +391,7 @@ class FeedbackCarry:
         predictions = logits.argmax(dim=-1)
         if self.config.givens is None:
             return predictions
-        return torch.where(
-            self.given(media),
-            media.to(predictions.dtype),
-            predictions,
-        )
+        return torch.where(self.given(media), media.to(predictions.dtype), predictions)
 
 
 class Start(Protocol):
@@ -565,9 +561,7 @@ class ActPool(abc.ABC):
         max_steps: int = 16
         """Forwards a puzzle may take before it is forced out."""
 
-        halting: HaltTraining.Config | None = field(
-            default_factory=HaltTraining.Config,
-        )
+        halting: HaltTraining.Config | None = field(default_factory=HaltTraining.Config)
         """Halt-head training; ``None`` freezes the head and halts at the cap."""
 
         feedback: FeedbackCarry.Config | None = None

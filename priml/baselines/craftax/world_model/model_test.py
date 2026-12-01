@@ -46,14 +46,8 @@ from priml.baselines.craftax.world_model.model import (
     slot_loss_cost,
     to_autocast_dtype,
 )
-from priml.baselines.craftax.world_model.schema import (
-    done_id,
-    number_id,
-)
-from priml.baselines.craftax.world_model.testing import (
-    naive_attention,
-    small_schema,
-)
+from priml.baselines.craftax.world_model.schema import done_id, number_id
+from priml.baselines.craftax.world_model.testing import naive_attention, small_schema
 from priml.cost import cost
 from priml.loss import simple_loss
 from priml.model.attention.attention import Attention
@@ -495,10 +489,7 @@ def test_decoder_block_checkpoints_only_when_a_backward_can_run(grad: bool) -> N
     block = DecoderBlock.Config(channels_in=8, checkpoint=True).make()
     spy = Mock(wraps=checkpoint.checkpoint)
     with (
-        patch(
-            "priml.baselines.craftax.world_model.model.checkpoint",
-            spy,
-        ),
+        patch("priml.baselines.craftax.world_model.model.checkpoint", spy),
         torch.set_grad_enabled(grad),
     ):
         block(torch.randn(2, 3, 8), memory=torch.randn(2, 5, 8))

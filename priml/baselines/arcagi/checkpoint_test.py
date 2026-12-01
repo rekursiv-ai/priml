@@ -15,16 +15,9 @@ import pytest
 import torch
 
 from priml.baselines.arcagi import experiments
-from priml.baselines.arcagi.checkpoint import (
-    CheckpointActTrainStep,
-    read_step_state,
-)
+from priml.baselines.arcagi.checkpoint import CheckpointActTrainStep, read_step_state
 from priml.baselines.arcagi.train_step import PooledActTrainStep
-from priml.baselines.arcagi.train_step_test import (
-    batches,
-    canonical_name,
-    port_config,
-)
+from priml.baselines.arcagi.train_step_test import batches, canonical_name, port_config
 from priml.model.ae.checkpoint import LocalFile
 from priml.model.attention.attention import Attention
 from priml.model.conditioning import CategorySlotFiLM

@@ -42,10 +42,7 @@ def read_metrics(path: Path) -> dict[str, float]:
     }
 
 
-def format_summary(
-    metrics: dict[str, float],
-    keys: Sequence[str] | None = None,
-) -> str:
+def format_summary(metrics: dict[str, float], keys: Sequence[str] | None = None) -> str:
     """Format metrics as a one-line ``key=value`` summary (``eval/`` stripped).
 
     Args:

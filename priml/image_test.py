@@ -154,11 +154,7 @@ def _jpeg_bytes(
 def _noise_jpeg(*, width: int, height: int) -> bytes:
     """Encode deterministic noise as a 4:4:4 JPEG, so every pixel differs."""
     rgb = np.random.default_rng(0).integers(0, 256, (height, width, 3), dtype=np.uint8)
-    return TurboJPEG().encode(
-        rgb,
-        pixel_format=TJPF_RGB,
-        jpeg_subsample=TJSAMP_444,
-    )
+    return TurboJPEG().encode(rgb, pixel_format=TJPF_RGB, jpeg_subsample=TJSAMP_444)
 
 
 def _png_bytes(
@@ -251,12 +247,7 @@ class TestDctDenominator:
         expected: int,
     ) -> None:
         assert (
-            _dct_denominator(
-                width,
-                height,
-                min_width=min_width,
-                min_height=min_height,
-            )
+            _dct_denominator(width, height, min_width=min_width, min_height=min_height)
             == expected
         )
 
@@ -620,15 +611,7 @@ class TestDecodeJpegTurbojpeg:
         )
 
         assert actual is expected
-        spy.assert_called_once_with(
-            b"jpeg",
-            0,
-            0,
-            3,
-            2,
-            min_height=0,
-            min_width=0,
-        )
+        spy.assert_called_once_with(b"jpeg", 0, 0, 3, 2, min_height=0, min_width=0)
         spy.reset_mock()
 
         actual = decode_jpeg_turbojpeg_region(b"jpeg", x=1, y=1, w=2, h=2)
@@ -768,13 +751,7 @@ class TestDecodeJpegTurbojpeg:
         lib.tj3SetCroppingRegion.return_value = 0
         monkeypatch.setattr("priml.image._libturbojpeg", lambda: lib)
 
-        actual = decode_jpeg_turbojpeg_region(
-            b"short JPEG",
-            x=x,
-            y=1,
-            w=2,
-            h=2,
-        )
+        actual = decode_jpeg_turbojpeg_region(b"short JPEG", x=x, y=1, w=2, h=2)
 
         assert actual is not None
         assert actual.shape == (2, 2, 3)
@@ -1553,24 +1530,15 @@ class TestResizeImage:
             return UnknownFormatImage()
 
         monkeypatch.setitem(Image.MIME, "XXXX", "application/x-mutant")
-        monkeypatch.setattr(
-            "priml.image.Image.open",
-            open_unknown_format,
-        )
+        monkeypatch.setattr("priml.image.Image.open", open_unknown_format)
         assert resize(b"source") == (b"source", "application/octet-stream")
-        assert resize(b"source", max_dim=3) == (
-            b"(3, 2):PNG",
-            "image/png",
-        )
+        assert resize(b"source", max_dim=3) == (b"(3, 2):PNG", "image/png")
         unknown = UnknownFormatImage(image_format="UNKNOWN")
 
         def open_existing_unknown_format(_: object) -> UnknownFormatImage:
             return unknown
 
-        monkeypatch.setattr(
-            "priml.image.Image.open",
-            open_existing_unknown_format,
-        )
+        monkeypatch.setattr("priml.image.Image.open", open_existing_unknown_format)
         assert resize(b"source", max_dim=3) == (
             b"(3, 2):UNKNOWN",
             "application/octet-stream",

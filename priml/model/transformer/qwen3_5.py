@@ -80,10 +80,7 @@ class Qwen35(Transformer):
             )
             if not math.isfinite(initializer_range) or initializer_range <= 0:
                 raise ValueError("initializer_range must be finite and positive.")
-            init = partial(
-                nn.init.normal_,
-                std=initializer_range,
-            )
+            init = partial(nn.init.normal_, std=initializer_range)
             embedding = Embedding.Config()
             embedding.channels_in = result.channels_out
             embedding.init_weight = init
@@ -460,14 +457,5 @@ def _full_attention_mask(attention_mask: Tensor | None, *, x: Tensor) -> Tensor 
         torch.arange(queries, device=x.device)[:, None] + keys - queries
     )
     padding = ~attention_mask.to(device=x.device, dtype=torch.bool)
-    fill = torch.full(
-        (1,),
-        torch.finfo(x.dtype).min,
-        device=x.device,
-        dtype=x.dtype,
-    )
-    return torch.where(
-        padding[:, None, None, :] & causal[None, None, :, :],
-        fill,
-        0,
-    )
+    fill = torch.full((1,), torch.finfo(x.dtype).min, device=x.device, dtype=x.dtype)
+    return torch.where(padding[:, None, None, :] & causal[None, None, :, :], fill, 0)

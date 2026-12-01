@@ -20,11 +20,7 @@ import torch.distributed as dist
 
 from priml.baselines.craftax.world_model import train_step
 from priml.baselines.craftax.world_model.attention import VarlenAttention
-from priml.baselines.craftax.world_model.batch import (
-    PackedBatch,
-    Segment,
-    pack_windows,
-)
+from priml.baselines.craftax.world_model.batch import PackedBatch, Segment, pack_windows
 from priml.baselines.craftax.world_model.metric import craftax_target_nll
 from priml.baselines.craftax.world_model.model import (
     DecoderBlock,
@@ -671,9 +667,7 @@ def test_compile_forward_trains_a_replicated_module_under_fullgraph() -> None:
 def test_compile_forward_keeps_one_graph_across_gradient_buckets() -> None:
     # Two 1 MB layers fill two gradient buckets; Dynamo's DDP optimizer would
     # compile one graph per bucket.
-    model = replicate(
-        nn.Sequential(nn.Linear(512, 512), nn.Linear(512, 512)).cuda(),
-    )
+    model = replicate(nn.Sequential(nn.Linear(512, 512), nn.Linear(512, 512)).cuda())
     counter = CompileCounter()
     torch.compiler.reset()
     try:

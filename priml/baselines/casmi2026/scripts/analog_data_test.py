@@ -202,10 +202,7 @@ def _analog_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
             SetNoImplicit=discard,
         )
 
-    def molecule(
-        numbers: list[int],
-        edges: list[tuple[int, int]],
-    ) -> SimpleNamespace:
+    def molecule(numbers: list[int], edges: list[tuple[int, int]]) -> SimpleNamespace:
         atoms = [atom(index, number) for index, number in enumerate(numbers)]
         bonds = [
             SimpleNamespace(
@@ -319,11 +316,7 @@ def test_graph_hashes_are_seeded_blake2b_and_zero_is_reserved(
         assert digest_size == 8
         return SimpleNamespace(digest=lambda: bytes(8))
 
-    monkeypatch.setattr(
-        analog_data,
-        "hashlib",
-        SimpleNamespace(blake2b=reserved),
-    )
+    monkeypatch.setattr(analog_data, "hashlib", SimpleNamespace(blake2b=reserved))
     assert analog_data._identity("reserved") == 1
 
 

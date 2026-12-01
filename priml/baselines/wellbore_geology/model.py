@@ -27,11 +27,7 @@ from priml.cost import (
 )
 from priml.math.custom_types import TensorFn
 from priml.model.conv import Conv2d
-from priml.model.convnext import (
-    ConvNeXt,
-    ConvNeXtBlock,
-    ConvNeXtStage,
-)
+from priml.model.convnext import ConvNeXt, ConvNeXtBlock, ConvNeXtStage
 from priml.model.custom_types import (
     ChannelsIn,
     ChannelsOut,
@@ -394,12 +390,7 @@ class ResidualBlock(nn.Module):
                     batch_size=batch_size,
                     dtype=dtype,
                 )
-                + cost(
-                    self.norm,
-                    seq_len=positions,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
+                + cost(self.norm, seq_len=positions, batch_size=batch_size, dtype=dtype)
                 + cost(
                     self.skip,
                     input_grid=input_grid,
@@ -1196,10 +1187,7 @@ def posterior_prediction(
     """
     logits = projection(features).squeeze(1)
     probabilities = functional.softmax(logits, dim=-1)
-    axis = depth_axis.to(
-        device=probabilities.device,
-        dtype=probabilities.dtype,
-    )
+    axis = depth_axis.to(device=probabilities.device, dtype=probabilities.dtype)
     prediction = (probabilities * axis.reshape(1, 1, -1)).sum(dim=-1)
     pooled = features.mean(dim=-1).transpose(1, 2)
     batch, rows, channels = pooled.shape

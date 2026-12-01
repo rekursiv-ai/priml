@@ -12,10 +12,7 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-)
+from priml.cost import Cost, cost
 from priml.model.custom_types import (
     ChannelsIn,
     ChannelsOut,

@@ -590,10 +590,7 @@ def test_inference_uses_native_config_all_checkpoint_paths_and_fresh_process(
         assert check is True
         commands.append(command)
 
-    monkeypatch.setattr(
-        "priml.baselines.wellbore_geology.pipeline.subprocess.run",
-        run,
-    )
+    monkeypatch.setattr("priml.baselines.wellbore_geology.pipeline.subprocess.run", run)
     cfg = FreshInference.Config()
     cfg.working_directory = tmp_path
     path = cfg.make().predict(
@@ -652,9 +649,7 @@ def test_inference_never_reads_the_pretrained_backbone_again(tmp_path: Path) -> 
     assert len(read_table(path).rows.tvt) == 2 * 29
 
 
-def test_inference_main_deserializes_the_complete_native_family(
-    tmp_path: Path,
-) -> None:
+def test_inference_main_deserializes_the_complete_native_family(tmp_path: Path) -> None:
     config = tmp_path / "family.json"
     family = tiny_family(particle=False)
     family.dataset_directory = tmp_path / "data"
@@ -910,12 +905,7 @@ class InProcessInference:
     def __init__(self, config: Config) -> None:
         del config
 
-    def predict(
-        self,
-        *,
-        configuration: Path,
-        directory: Path,
-    ) -> Path:
+    def predict(self, *, configuration: Path, directory: Path) -> Path:
         """Run every real inference stage from its serialized native config."""
         family = Family.Config.deserialize(json_loads(configuration.read_text()))
         return predict_family(
@@ -1091,10 +1081,7 @@ def test_study_records_measured_publication_and_external_family_failures(
             cfg.make().run()
     else:
         cfg.make().run()
-    record = json_loads(
-        (run / "run.json").read_text(),
-        Receipt,
-    )
+    record = json_loads((run / "run.json").read_text(), Receipt)
     assert record["status"] == ("failed" if fail else "complete")
     metadata = record["metadata"]
     assert metadata["train_wells"] == metadata["test_wells"] == 4

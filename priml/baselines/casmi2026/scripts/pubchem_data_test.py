@@ -243,8 +243,7 @@ class ObservedChemistry:
         self.generators = tuple(
             types.SimpleNamespace(
                 GetFingerprintAsNumPy=ObservedFingerprint(
-                    self,
-                    index=index,
+                    self, index=index
                 ).fingerprint,
             )
             for index in range(6)

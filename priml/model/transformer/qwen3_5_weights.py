@@ -97,9 +97,7 @@ def remap_hf_state_dict(
         remaining = {
             name
             for name in remaining
-            if not name.startswith(
-                ("model.visual.", "visual.", "mtp.", "model.mtp."),
-            )
+            if not name.startswith(("model.visual.", "visual.", "mtp.", "model.mtp."))
         }
     if remaining:
         raise ValueError(f"Unexpected checkpoint weights: {sorted(remaining)}.")

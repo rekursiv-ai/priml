@@ -52,14 +52,8 @@ def _terms(**overrides: Unpack[_TermsOverrides]) -> ClippedPolicyLoss:
             "behavior_log_probs",
             torch.tensor([-0.70, -0.60, -0.80, -0.50]),
         ),
-        advantages=overrides.get(
-            "advantages",
-            torch.tensor([1.0, -0.5, 0.25, 0.5]),
-        ),
-        values=overrides.get(
-            "values",
-            torch.tensor([0.1, 0.2, -0.1, 0.0]),
-        ),
+        advantages=overrides.get("advantages", torch.tensor([1.0, -0.5, 0.25, 0.5])),
+        values=overrides.get("values", torch.tensor([0.1, 0.2, -0.1, 0.0])),
         behavior_values=torch.tensor([0.1, 0.2, -0.1, 0.0]),
         targets=torch.tensor([0.5, 0.1, 0.4, -0.2]),
         entropy=torch.tensor([1.0, 1.0, 1.0, 1.0]),
@@ -124,9 +118,7 @@ def test_gradients_reach_both_heads() -> None:
 
 def test_entropy_matches_closed_form_for_a_uniform_distribution() -> None:
     log_probs = torch.full((2, 5), -math.log(5.0))
-    assert categorical_entropy(log_probs).tolist() == pytest.approx(
-        [math.log(5.0)] * 2,
-    )
+    assert categorical_entropy(log_probs).tolist() == pytest.approx([math.log(5.0)] * 2)
 
 
 def test_entropy_of_a_deterministic_distribution_is_zero() -> None:
@@ -159,9 +151,7 @@ def test_masked_entropy_has_finite_gradients() -> None:
     torch.testing.assert_close(logits.grad[:, :2], unmasked_logits.grad)
     torch.testing.assert_close(
         logits.grad,
-        torch.tensor(
-            [[0.19661193, -0.19661193, 0.0], [-0.19661193, 0.19661193, 0.0]],
-        ),
+        torch.tensor([[0.19661193, -0.19661193, 0.0], [-0.19661193, 0.19661193, 0.0]]),
     )
 
 
@@ -215,11 +205,7 @@ def test_horizon_must_be_positive() -> None:
 def test_log_probs_is_the_masked_log_softmax() -> None:
     batch = random_minibatch(rows=3, horizon=4)
     rule = TorchPPO.Config().make()
-    result = rule.log_probs(
-        batch["decoded"],
-        batch["actions"],
-        batch["action_mask"],
-    )
+    result = rule.log_probs(batch["decoded"], batch["actions"], batch["action_mask"])
     masked = torch.where(
         batch["action_mask"] != 0,
         batch["decoded"][..., :43].float(),
@@ -298,11 +284,7 @@ def test_loss_gradients_agree_with_autograd_of_the_objective() -> None:
     batch = random_minibatch(rows=4, horizon=8, seed=1)
     config = TorchPPO.Config()
     rule = config.make()
-    logprobs = rule.log_probs(
-        batch["decoded"],
-        batch["actions"],
-        batch["action_mask"],
-    )
+    logprobs = rule.log_probs(batch["decoded"], batch["actions"], batch["action_mask"])
     advantages, returns = rule.advantage(
         logprobs.values,
         batch["rewards"],

@@ -19,12 +19,7 @@ if TYPE_CHECKING:
 
 
 def test_write_progress_lands_step_total_metrics(tmp_path: Path) -> None:
-    path = write_progress(
-        5,
-        100,
-        working_dir=tmp_path,
-        metrics={"loss": 0.25},
-    )
+    path = write_progress(5, 100, working_dir=tmp_path, metrics={"loss": 0.25})
     assert path == tmp_path / "progress.json"
     data = json_loads(path.read_text(), dict[str, object])
     assert data["step"] == 5

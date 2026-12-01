@@ -13,11 +13,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from priml.baselines.speedrundit.model import (
-    ModelOutput,
-    SpeedrunDiT,
-    _linear_cost,
-)
+from priml.baselines.speedrundit.model import ModelOutput, SpeedrunDiT, _linear_cost
 from priml.baselines.speedrundit.objective import SpeedrunObjective
 from priml.baselines.speedrundit.optimizers import speedrundit_optimizer
 from priml.baselines.speedrundit.sampling import sample_latents

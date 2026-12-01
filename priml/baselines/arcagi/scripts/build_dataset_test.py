@@ -73,11 +73,7 @@ def source_prefix(tmp_path: Path) -> Path:
     return source / "arc"
 
 
-def _example(
-    *,
-    rows: int,
-    columns: int,
-) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]:
+def _example(*, rows: int, columns: int) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]:
     grid: NDArray[np.uint8] = np.zeros((rows, columns), dtype=np.uint8)
     return grid, grid
 
@@ -192,10 +188,7 @@ def test_missing_solution_files_fill_dummy_outputs_and_log_context(
     )
     outputs = [
         from_plain(
-            from_plain(
-                from_plain(puzzle, dict[str, object])["test"],
-                list[object],
-            )[0],
+            from_plain(from_plain(puzzle, dict[str, object])["test"], list[object])[0],
             dict[str, object],
         )["output"]
         for puzzle in test_puzzles.values()
@@ -233,10 +226,7 @@ def test_spatial_tag_bounds_scale_and_fallback() -> None:
     assert tag == (1, 5, 6)
 
     config.spatial_eval_scale = 1
-    identity = _Puzzle(
-        name="identity",
-        examples=[_example(rows=30, columns=29)],
-    )
+    identity = _Puzzle(name="identity", examples=[_example(rows=30, columns=29)])
     assert (
         _spatial_eval_tag(
             identity,
@@ -247,10 +237,7 @@ def test_spatial_tag_bounds_scale_and_fallback() -> None:
     )
 
     config.spatial_eval_scale = 2
-    too_large = _Puzzle(
-        name="large",
-        examples=[_example(rows=16, columns=15)],
-    )
+    too_large = _Puzzle(name="large", examples=[_example(rows=16, columns=15)])
     tag = _spatial_eval_tag(
         too_large,
         augmentation=config.make(),
@@ -287,10 +274,7 @@ def test_spatial_tag_bounds_scale_and_fallback() -> None:
     assert 0 <= tag[1] <= 2
     assert tag[2] == 0
 
-    col_overflow = _Puzzle(
-        name="col-overflow",
-        examples=[_example(rows=2, columns=16)],
-    )
+    col_overflow = _Puzzle(name="col-overflow", examples=[_example(rows=2, columns=16)])
     tag = _spatial_eval_tag(
         col_overflow,
         augmentation=config.make(),
@@ -411,9 +395,7 @@ def test_puzzle_group_hash_tracks_all_grids() -> None:
     )
     assert (
         _puzzle_group_hash(group)
-        == hashlib.sha256(
-            "|".join(expected_hashes).encode(),
-        ).hexdigest()
+        == hashlib.sha256("|".join(expected_hashes).encode()).hexdigest()
     )
     assert _puzzle_group_hash(group) == _puzzle_group_hash(
         dict(reversed(tuple(group.items()))),
@@ -625,9 +607,7 @@ def test_plain_build_writes_no_spatial_tags(
         21,
         24,
     ]
-    assert _ints(_array(target / "train" / "all__group_indices.npy")) == list(
-        range(10),
-    )
+    assert _ints(_array(target / "train" / "all__group_indices.npy")) == list(range(10))
     assert _ints(_array(target / "test" / "all__puzzle_indices.npy")) == [0, 1, 2, 3]
     assert _ints(_array(target / "test" / "all__group_indices.npy")) == [0, 1, 2, 3]
     test_puzzles = json_loads(
@@ -922,10 +902,7 @@ def test_arc_build_fetch_runs_once_and_logs_missing_path(
         input_file_prefix=str(source_prefix),
     )
     assert fetch._built is False
-    caplog.set_level(
-        "INFO",
-        logger="priml.baselines.arcagi.scripts.build_dataset",
-    )
+    caplog.set_level("INFO", logger="priml.baselines.arcagi.scripts.build_dataset")
     fetch(rel_path="train/all__inputs.npy", dest=target / "train" / "all__inputs.npy")
     assert (target / "train" / "all__inputs.npy").is_file()
     assert caplog.records[-1].getMessage() == (

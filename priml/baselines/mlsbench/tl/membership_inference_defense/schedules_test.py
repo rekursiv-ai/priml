@@ -5,9 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from priml.baselines.mlsbench.tl.membership_inference_defense.schedules import (
-    multistep,
-)
+from priml.baselines.mlsbench.tl.membership_inference_defense.schedules import multistep
 
 
 @pytest.mark.parametrize(

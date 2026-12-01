@@ -33,14 +33,7 @@ ranks' summed sizes are the same however many ranks there are.
 from collections.abc import Mapping
 from dataclasses import field
 from pathlib import Path
-from typing import (
-    Final,
-    Protocol,
-    Self,
-    TypedDict,
-    override,
-    runtime_checkable,
-)
+from typing import Final, Protocol, Self, TypedDict, override, runtime_checkable
 
 import dataclasses
 import math
@@ -54,17 +47,10 @@ import torch
 import torch.distributed as dist
 
 from priml.baselines.craftax.world_model.batch import PackedBatch
-from priml.baselines.craftax.world_model.index import (
-    FLOORS,
-    STRATA,
-    Event,
-)
+from priml.baselines.craftax.world_model.index import FLOORS, STRATA, Event
 from priml.baselines.craftax.world_model.loss import Nll
 from priml.baselines.craftax.world_model.model import WorldModelLogits
-from priml.baselines.craftax.world_model.schema import (
-    FrameSchema,
-    craftax_schema,
-)
+from priml.baselines.craftax.world_model.schema import FrameSchema, craftax_schema
 from priml.custom_types import HasNormalizedWorkingDirPattern
 from priml.lib import zstd_compat
 from priml.paths import resolve_working_dir
@@ -377,10 +363,7 @@ class CraftaxBitsPerByte:
 
         """
         nats, size, decisions = (
-            torch.tensor(
-                from_plain(state_dict[name], list[float]),
-                dtype=torch.float64,
-            )
+            torch.tensor(from_plain(state_dict[name], list[float]), dtype=torch.float64)
             for name in ("nats", "bytes", "decisions")
         )
         self.nats = nats.view(len(MODALITIES), STRATA)

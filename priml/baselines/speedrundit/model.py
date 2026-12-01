@@ -19,10 +19,7 @@ import torch
 
 from priml.cost import Cost, cost, elementwise_cost, matmul_cost
 from priml.math.diffusion.conditioning import modulate
-from priml.math.position_embedding import (
-    image_token_positions,
-    sincos_position_table,
-)
+from priml.math.position_embedding import image_token_positions, sincos_position_table
 from priml.model.attention.rope import RoPE
 from priml.model.attention.value_residual import ValueResidualAttention
 from priml.model.conditioning import LabelEmbedder, TimestepEmbedder
@@ -606,12 +603,7 @@ class SpeedrunDiT(nn.Module):
             if torch.distributed.is_available() and torch.distributed.is_initialized():
                 torch.distributed.broadcast(coin, 0)
             drop_sparse_path = drop_sparse_path or bool(coin < cfg.path_drop_prob)
-        x = self.fusion(
-            dense,
-            sparse=sparse,
-            ids_keep=kept,
-            drop_path=drop_sparse_path,
-        )
+        x = self.fusion(dense, sparse=sparse, ids_keep=kept, drop_path=drop_sparse_path)
         for i in range(middle_end, cfg.depth):
             x, _ = self.blocks[i](
                 x,

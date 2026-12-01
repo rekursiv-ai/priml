@@ -22,11 +22,7 @@ class PassthroughAttribute[T]:
     @overload
     def __get__(self, instance: ReadPassthroughMixin, owner: type) -> T: ...
 
-    def __get__(
-        self,
-        instance: ReadPassthroughMixin | None,
-        owner: type,
-    ) -> Self | T:
+    def __get__(self, instance: ReadPassthroughMixin | None, owner: type) -> Self | T:
         """Get the passthrough attribute value."""
         del owner
         if instance is None:

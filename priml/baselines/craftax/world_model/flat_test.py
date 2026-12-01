@@ -19,11 +19,7 @@ import pytest
 import torch
 
 from priml.baselines.craftax.world_model.attention import VarlenAttention
-from priml.baselines.craftax.world_model.batch import (
-    PackedBatch,
-    Segment,
-    pack_windows,
-)
+from priml.baselines.craftax.world_model.batch import PackedBatch, Segment, pack_windows
 from priml.baselines.craftax.world_model.data import _pad_counts
 from priml.baselines.craftax.world_model.flat import (
     HEAD,
@@ -39,15 +35,8 @@ from priml.baselines.craftax.world_model.model import (
     WorldModel,
     WorldModelLogits,
 )
-from priml.baselines.craftax.world_model.schema import (
-    action_id,
-    done_id,
-    number_id,
-)
-from priml.baselines.craftax.world_model.testing import (
-    naive_attention,
-    small_schema,
-)
+from priml.baselines.craftax.world_model.schema import action_id, done_id, number_id
+from priml.baselines.craftax.world_model.testing import naive_attention, small_schema
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.transformer import Transformer

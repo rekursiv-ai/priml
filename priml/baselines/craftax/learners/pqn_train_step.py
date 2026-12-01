@@ -51,11 +51,7 @@ from priml.baselines.craftax.env import CraftaxEnv
 from priml.baselines.craftax.evaluation import Evaluation
 from priml.baselines.craftax.game.state import ATN_DIM, LOG_DTYPE
 from priml.baselines.craftax.learners.update import shuffles
-from priml.baselines.craftax.metric import (
-    LOG_FIELDS,
-    aggregate_logs,
-    report_metrics,
-)
+from priml.baselines.craftax.metric import LOG_FIELDS, aggregate_logs, report_metrics
 from priml.baselines.craftax.policies.pqn import (
     EpsilonGreedy,
     GreedySampler,
@@ -197,7 +193,7 @@ class CraftaxPQNTrainStep:
 
         schedule: Makeable[RateSchedule] = field(
             default_factory=lambda: ProgressSchedule.Config(
-                curve=PartialConfig(linear),
+                curve=PartialConfig(linear)
             ),
         )
         """Each update's rate over ``train_budget_steps``: linear to zero."""
@@ -658,9 +654,7 @@ class CraftaxPQNTrainLoop(
     stopped. One is written every 200 updates and the newest two are kept.
     """
 
-    step: CraftaxPQNTrainStep.Config = field(
-        default_factory=CraftaxPQNTrainStep.Config,
-    )
+    step: CraftaxPQNTrainStep.Config = field(default_factory=CraftaxPQNTrainStep.Config)
     """The Q-network, the environments and the update."""
 
     dataset: CraftaxRollouts.Config = field(default_factory=CraftaxRollouts.Config)

@@ -7,14 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from random import Random
-from typing import (
-    Final,
-    Protocol,
-    cast,
-    overload,
-    override,
-    runtime_checkable,
-)
+from typing import Final, Protocol, cast, overload, override, runtime_checkable
 
 import csv
 import functools
@@ -264,10 +257,7 @@ class ImageFeatures:
         )
         geo_difference[~suffix_mask] = 0
         planes.update(
-            geo_tvt_diff=np.broadcast_to(
-                geo_difference[:, None],
-                (bins, len(axis)),
-            ),
+            geo_tvt_diff=np.broadcast_to(geo_difference[:, None], (bins, len(axis))),
             geo_tvt_rel=np.broadcast_to(
                 _finish((geo_depth - cfg.target_stats[0]) / cfg.target_stats[1])[
                     :,
@@ -654,9 +644,7 @@ def image_probability(
       probability: Binary32 decoded mass in the original logical shape.
 
     """
-    return np.expm1(values.astype(np.float64)).astype(np.float32) / np.float32(
-        columns,
-    )
+    return np.expm1(values.astype(np.float64)).astype(np.float32) / np.float32(columns)
 
 
 def probability_image(
@@ -941,11 +929,7 @@ class BootstrapTrend:
             [block.weight for block in config.blocks],
             dtype=np.float64,
         )
-        _validate_distribution(
-            weights,
-            count=len(self.lengths),
-            name="Bootstrap block",
-        )
+        _validate_distribution(weights, count=len(self.lengths), name="Bootstrap block")
         self.weights = weights / weights.sum()
         self.pool: list[NDArray[np.float32]] = []
 
@@ -1011,12 +995,7 @@ class BootstrapTrend:
         cursor = 0
         while cursor < len(derivatives):
             requested = min(
-                int(
-                    cast(
-                        "np.int64",
-                        numpy.choice(self.lengths, p=self.weights),
-                    ),
-                ),
+                int(cast("np.int64", numpy.choice(self.lengths, p=self.weights))),
                 len(derivatives) - cursor,
             )
             donor = self.pool[python.randint(0, len(self.pool) - 1)]
@@ -1940,20 +1919,11 @@ class ImageAugmentation:
         center = float(relative.flat[np.flatnonzero(valid).flat[0]])
         centered = relative[valid] - np.float32(center)
         centered64 = np.asarray(centered, dtype=np.float64)
-        denominator = float(
-            cast(
-                "np.float64",
-                np.dot(centered64, centered64),
-            ),
-        )
+        denominator = float(cast("np.float64", np.dot(centered64, centered64)))
         if denominator <= 1e-6:
             return
         slope = float(
-            cast(
-                "np.float64",
-                np.dot(centered64, relative[valid]),
-            )
-            / denominator,
+            cast("np.float64", np.dot(centered64, relative[valid])) / denominator,
         )
         ratio = float(
             numpy.uniform(1 - self.config.ratio_jitter, 1 + self.config.ratio_jitter),
@@ -1981,10 +1951,7 @@ class ImageAugmentation:
         ):
             active = None
             if probability_name in channels:
-                channel = cast(
-                    "NDArray[np.float32]",
-                    image[channels[probability_name]],
-                )
+                channel = cast("NDArray[np.float32]", image[channels[probability_name]])
                 probability = normalize_probability(
                     image_probability(np.maximum(channel, 0), columns=columns),
                 )
@@ -2806,10 +2773,7 @@ def _csv_float(value: str) -> float:
     token = value.strip()
     if token.lower().lstrip("+-") in {"inf", "infinity", "nan"}:
         return float(token)
-    match = re.fullmatch(
-        r"([+-]?)([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?",
-        token,
-    )
+    match = re.fullmatch(r"([+-]?)([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?", token)
     if match is None or not (match[2] or match[3]):
         raise ValueError(f"Invalid numeric CSV observation: {value!r}.")
     number = float(token)

@@ -8,9 +8,7 @@ from __future__ import annotations
 
 import math
 
-from priml.baselines.mlsbench.dl.regularization.schedules import (
-    warmup_cosine_factor,
-)
+from priml.baselines.mlsbench.dl.regularization.schedules import warmup_cosine_factor
 
 
 def rate(epoch: int) -> float:

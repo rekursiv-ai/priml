@@ -351,12 +351,7 @@ def test_ste_round():
 
 def test_safe_log():
     vals = torch.tensor([0.001, 0.1, 1.0, 5.0])
-    torch.testing.assert_close(
-        safe_log(vals),
-        torch.log(vals),
-        rtol=1e-5,
-        atol=1e-5,
-    )
+    torch.testing.assert_close(safe_log(vals), torch.log(vals), rtol=1e-5, atol=1e-5)
 
 
 def test_l2norm_matches_fla_operation_order() -> None:
@@ -379,12 +374,7 @@ def test_l2norm_zero_is_finite() -> None:
 
 def test_safe_sqrt():
     vals = torch.tensor([0.0, 0.01, 1.0, 9.0, 16.0])
-    torch.testing.assert_close(
-        safe_sqrt(vals),
-        torch.sqrt(vals),
-        rtol=1e-5,
-        atol=1e-5,
-    )
+    torch.testing.assert_close(safe_sqrt(vals), torch.sqrt(vals), rtol=1e-5, atol=1e-5)
 
 
 def test_safe_xlogy():
@@ -449,10 +439,7 @@ def test_safe_pow_zero_zero_is_one():
     # Vectorized: 0**0 = 1, 0**positive = 0, positive**0 = 1.
     base = torch.tensor([0.0, 0.0, 2.0, 0.0])
     exp = torch.tensor([0.0, 3.0, 0.0, 1.0])
-    torch.testing.assert_close(
-        safe_pow(base, exp),
-        torch.tensor([1.0, 0.0, 1.0, 0.0]),
-    )
+    torch.testing.assert_close(safe_pow(base, exp), torch.tensor([1.0, 0.0, 1.0, 0.0]))
     # Matches torch.pow on the positive/zero domain.
     assert safe_pow(0.0, 0.0).item() == torch.pow(torch.tensor(0.0), 0.0).item()
 
@@ -776,10 +763,7 @@ def test_softmax_centered_accepts_a_singleton_dimension() -> None:
     probabilities = softmax_centered(x, dim=1)
 
     assert probabilities.shape == (2, 2, 3)
-    torch.testing.assert_close(
-        probabilities.sum(dim=1),
-        torch.ones((2, 3)),
-    )
+    torch.testing.assert_close(probabilities.sum(dim=1), torch.ones((2, 3)))
 
 
 def test_sinh_arcsinh_identity():
@@ -974,9 +958,7 @@ def test_log_cosh_gradient_finite_for_large_x() -> None:
 def test_mesh_arange_grid_coordinates() -> None:
     """2-D grid enumerates row-major (ij) coordinates."""
     grid = mesh_arange([2, 3])
-    expected = torch.tensor(
-        [[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2]],
-    )
+    expected = torch.tensor([[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2]])
     assert torch.equal(grid, expected)
 
 
@@ -1106,10 +1088,7 @@ def test_shifted_geometric_mean_general_shift_reduces_tuple_dims() -> None:
     x = torch.tensor([[0.0, 1.0, 3.0], [2.0, 5.0, 7.0]], dtype=torch.float64)
     expected = torch.exp(torch.log(x + 2.0).mean(dim=(0,))) - 2.0
 
-    torch.testing.assert_close(
-        shifted_geometric_mean(x, dim=(0,), shift=2.0),
-        expected,
-    )
+    torch.testing.assert_close(shifted_geometric_mean(x, dim=(0,), shift=2.0), expected)
     torch.testing.assert_close(
         shifted_geometric_mean(x, dim=(0, 1), keepdim=True, shift=2.0),
         torch.exp(torch.log(x + 2.0).mean(dim=(0, 1), keepdim=True)) - 2.0,
@@ -1757,10 +1736,9 @@ def test_matrix_signum_via_coefficients_preserves_ordered_float32_updates() -> N
     transposed = normalized.size(-2) > normalized.size(-1)
     if transposed:
         normalized = normalized.mT
-    normalized = normalized / normalized.norm(
-        dim=(-2, -1),
-        keepdim=True,
-    ).clamp_min(1e-7)
+    normalized = normalized / normalized.norm(dim=(-2, -1), keepdim=True).clamp_min(
+        1e-7,
+    )
     for a, b, c in coefficients:
         gram = normalized @ normalized.mT
         polynomial = torch.addmm(gram, gram, gram, alpha=c, beta=b)

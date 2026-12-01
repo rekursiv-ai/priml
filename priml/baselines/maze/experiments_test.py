@@ -17,11 +17,7 @@ import inspect
 
 import pytest
 
-from priml.baselines.arcagi.model import (
-    ConvSwiGLU,
-    depthwise_conv,
-    depthwise_shift,
-)
+from priml.baselines.arcagi.model import ConvSwiGLU, depthwise_conv, depthwise_shift
 from priml.baselines.maze import experiments
 from priml.baselines.maze.data import CANONICAL, ORIGINAL
 from priml.baselines.maze.scripts.prepare_data import DEFAULT_DIRECTORY

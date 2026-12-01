@@ -21,11 +21,7 @@ from torch import Tensor
 
 import torch
 
-from priml.baselines.mlsbench.dl.vision.data import (
-    Augment,
-    Cifar100Data,
-    normalize,
-)
+from priml.baselines.mlsbench.dl.vision.data import Augment, Cifar100Data, normalize
 
 
 if TYPE_CHECKING:

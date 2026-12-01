@@ -178,9 +178,7 @@ class _Evaluation[Float: np.float32 | np.float64]:
     parameters: torch.Tensor
 
     def __call__(self) -> float:
-        loss, gradient = self.objective(
-            cast("NDArray[Float]", self.parameters.numpy()),
-        )
+        loss, gradient = self.objective(cast("NDArray[Float]", self.parameters.numpy()))
         self.parameters.grad = torch.from_numpy(gradient)
         return loss
 

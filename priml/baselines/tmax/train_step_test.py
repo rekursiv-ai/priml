@@ -116,10 +116,7 @@ def test_multi_row_loss_is_one_global_token_mean() -> None:
     step = _step()
     first = _row(prompt=3, response=3)
     second = _row(prompt=2, response=2, logprob=-0.25)
-    together = step.train_loss(
-        rows=(first, second),
-        response_token_count=5.0,
-    )
+    together = step.train_loss(rows=(first, second), response_token_count=5.0)
     first_alone = step.train_loss(rows=(first,), response_token_count=5.0)
     second_alone = step.train_loss(rows=(second,), response_token_count=5.0)
     torch.testing.assert_close(
@@ -155,7 +152,7 @@ def test_per_row_backward_matches_one_summed_backward() -> None:
     for row in (first, second):
         alone = sequential.train_loss(
             **sequential.preprocess_batch(
-                {"rows": (row,), "response_token_count": 5.0},
+                {"rows": (row,), "response_token_count": 5.0}
             ),
         )
         alone["loss"].backward()
@@ -189,12 +186,7 @@ def test_full_checkpoint_uses_the_distributed_loader_for_dtensors(
     state = model.state_dict()
     captured: dict[str, object] = {}
 
-    def load(
-        target: nn.Module,
-        values: dict[str, Tensor],
-        *,
-        options: object,
-    ) -> None:
+    def load(target: nn.Module, values: dict[str, Tensor], *, options: object) -> None:
         """Record the distributed state-load call."""
         captured.update(target=target, values=values, options=options)
 
@@ -343,9 +335,7 @@ def test_the_cluster_attention_refuses_a_tree_it_cannot_reach() -> None:
         _cluster_attention(template)
 
 
-def test_a_staged_checkpoint_scores_on_the_fused_kernel(
-    tmp_path: Path,
-) -> None:
+def test_a_staged_checkpoint_scores_on_the_fused_kernel(tmp_path: Path) -> None:
     """The checkpoint defines the cluster recipe; the built policy is fused."""
     source = _staged_tiny_checkpoint(tmp_path / "source")
     config = TMaxDPPOTrainStep.Config()

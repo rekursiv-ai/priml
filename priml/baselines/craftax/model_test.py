@@ -11,11 +11,7 @@ from __future__ import annotations
 
 from functools import partial
 from pathlib import Path
-from typing import (
-    TYPE_CHECKING,
-    Final,
-    cast,
-)
+from typing import TYPE_CHECKING, Final, cast
 
 from torch import Tensor, nn
 from torch.nn import functional

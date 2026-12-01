@@ -201,10 +201,7 @@ def test_main_engine_fragment_carriers_follow_polarity_and_adduct_markers() -> N
     assert main_ion_deltas("[M+K]+") == (proton, adduct_parameters("[M+K]+")[2])
     assert main_ion_deltas("[M+NH4]+") == (proton, adduct_parameters("[M+NH4]+")[2])
     assert main_ion_deltas("[M-H]-") == (deprotonated,)
-    assert main_ion_deltas("[M+Cl]-") == (
-        deprotonated,
-        adduct_parameters("[M+Cl]-")[2],
-    )
+    assert main_ion_deltas("[M+Cl]-") == (deprotonated, adduct_parameters("[M+Cl]-")[2])
     for label in ("[M+CH2O2-H]-", "[M+HCOO]-"):
         assert main_ion_deltas(label) == (deprotonated, hcoo)
 
@@ -809,13 +806,7 @@ def test_reader_rejects_malformed_layout_and_retains_first_duplicate(
     _reaction_data_write(
         tmp_path,
         headers=[header, header],
-        responses=[
-            response,
-            {
-                **response,
-                "products": ["second"],
-            },
-        ],
+        responses=[response, {**response, "products": ["second"]}],
         manifest=manifest,
     )
     table = ReactionTable(tmp_path)
@@ -829,10 +820,7 @@ def test_reader_rejects_malformed_layout_and_retains_first_duplicate(
             tmp_path,
             headers=[header],
             responses=[response],
-            manifest={
-                **manifest,
-                field: invalid,
-            },
+            manifest={**manifest, field: invalid},
         )
         with pytest.raises(
             ValueError,
@@ -843,10 +831,7 @@ def test_reader_rejects_malformed_layout_and_retains_first_duplicate(
         tmp_path,
         headers=[header],
         responses=[response],
-        manifest={
-            **manifest,
-            "default_products": "300",
-        },
+        manifest={**manifest, "default_products": "300"},
     )
     with pytest.raises(ReadError):
         ReactionTable(tmp_path)
@@ -874,12 +859,7 @@ def test_reader_rejects_malformed_layout_and_retains_first_duplicate(
     _reaction_data_write(
         tmp_path,
         headers=[header],
-        responses=[
-            {
-                **response,
-                "plans": [[]],
-            },
-        ],
+        responses=[{**response, "plans": [[]]}],
         manifest=manifest,
     )
     assert ReactionTable(tmp_path).products({"smiles": "parent", "delta": 0.0}) == (
@@ -1014,11 +994,7 @@ def test_complete_proposals_have_explicit_empty_headers_and_no_runtime_sdk(
     )
     (tmp_path / "manifest.json").write_text(
         json_dumps(
-            {
-                "format_version": 1,
-                "rdkit": IDENTITY_RDKIT,
-                "default_products": 60,
-            },
+            {"format_version": 1, "rdkit": IDENTITY_RDKIT, "default_products": 60},
         ),
     )
     table = ReactionTable(tmp_path)

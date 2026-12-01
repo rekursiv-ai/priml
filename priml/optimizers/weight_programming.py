@@ -63,12 +63,7 @@ class WeightProgramming(Optimizer, ABC):
                 config=self.finalized(),
             )
 
-    def __init__(
-        self,
-        params: Iterable[Tensor],
-        *,
-        config: Config,
-    ) -> None:
+    def __init__(self, params: Iterable[Tensor], *, config: Config) -> None:
         del config
         param_list = list(params)
         super().__init__([{"params": param_list}], {"lr": 0.0})
@@ -95,10 +90,7 @@ class WeightProgramming(Optimizer, ABC):
             if closure is not None:
                 with torch.enable_grad():
                     loss = closure()
-            self.output = self.program_weights(
-                self._model,
-                next_batch=self._next_batch,
-            )
+            self.output = self.program_weights(self._model, next_batch=self._next_batch)
         return loss
 
     @contextmanager
@@ -205,23 +197,15 @@ class WeightProgramming(Optimizer, ABC):
         loaded = cast("dict[str, object]", state_dict)
         saved_type = loaded.get("programmer")
         if saved_type is None:
-            raise ValueError(
-                f"State has no programmer tag; expected {expected!r}.",
-            )
+            raise ValueError(f"State has no programmer tag; expected {expected!r}.")
         if saved_type != expected:
-            raise ValueError(
-                f"State was saved by {saved_type!r}, not {expected!r}.",
-            )
+            raise ValueError(f"State was saved by {saved_type!r}, not {expected!r}.")
         super().load_state_dict(cast("OptimizerStateDict", state_dict))
 
     def _restore_requires_grad(self) -> None:
         for group in self.param_groups:
             saved = cast("list[bool]", group["saved_requires_grad"])
-            for p, s in zip(
-                cast("list[Tensor]", group["params"]),
-                saved,
-                strict=True,
-            ):
+            for p, s in zip(cast("list[Tensor]", group["params"]), saved, strict=True):
                 p.requires_grad_(s)
 
     def _freeze_params(self) -> None:

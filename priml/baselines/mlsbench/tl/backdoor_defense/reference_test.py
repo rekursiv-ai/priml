@@ -240,12 +240,7 @@ def test_decoding_matches_clean_and_triggered_crops(
         images: list[torch.Tensor] = []
         labels: list[int] = []
         for source_id, top, left, flip, triggered in pass_cases:
-            crop = padded[
-                source_id,
-                :,
-                top : top + height,
-                left : left + width,
-            ]
+            crop = padded[source_id, :, top : top + height, left : left + width]
             if flip:
                 crop = crop.flip(-1)
             image = normalize(crop.unsqueeze(0), mean=mean, std=std)
@@ -255,9 +250,7 @@ def test_decoding_matches_clean_and_triggered_crops(
             labels.append(
                 config.target_class if triggered else int(source_labels[source_id]),
             )
-        batches.append(
-            [{"media": torch.stack(images), "label": torch.tensor(labels)}],
-        )
+        batches.append([{"media": torch.stack(images), "label": torch.tensor(labels)}])
 
     prefix = f"loader/{setting}/"
     expected = {
@@ -342,11 +335,7 @@ def test_the_poisoned_loaders_shuffle_augment_and_trigger_as_the_driver(
 
     actual_media: list[torch.Tensor] = []
     actual_labels: list[torch.Tensor] = []
-    for batches, expected_labels in zip(
-        actual_passes,
-        expected["label"],
-        strict=True,
-    ):
+    for batches, expected_labels in zip(actual_passes, expected["label"], strict=True):
         media = torch.cat([batch["media"] for batch in batches])
         labels = torch.cat([batch["label"] for batch in batches])
         assert len(media) == len(expected_labels)

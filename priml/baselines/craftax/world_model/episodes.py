@@ -22,10 +22,7 @@ import torch
 
 from priml.baselines.craftax.game.state import Action
 from priml.baselines.craftax.world_model.archive import Episode
-from priml.baselines.craftax.world_model.dream import (
-    Rollout,
-    invalid_cells,
-)
+from priml.baselines.craftax.world_model.dream import Rollout, invalid_cells
 from priml.baselines.craftax.world_model.schema import craftax_schema
 from priml.math.stats import total_variation
 

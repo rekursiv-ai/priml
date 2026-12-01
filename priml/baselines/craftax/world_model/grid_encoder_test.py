@@ -7,22 +7,10 @@ import torch
 
 from priml.baselines.craftax.game.state import OBS_COLS
 from priml.baselines.craftax.world_model.attention import VarlenAttention
-from priml.baselines.craftax.world_model.batch import (
-    PackedBatch,
-    Segment,
-    pack_windows,
-)
-from priml.baselines.craftax.world_model.grid_encoder import (
-    GridConvEncoder,
-)
-from priml.baselines.craftax.world_model.model import (
-    DecoderBlock,
-    WorldModel,
-)
-from priml.baselines.craftax.world_model.schema import (
-    FrameSchema,
-    craftax_schema,
-)
+from priml.baselines.craftax.world_model.batch import PackedBatch, Segment, pack_windows
+from priml.baselines.craftax.world_model.grid_encoder import GridConvEncoder
+from priml.baselines.craftax.world_model.model import DecoderBlock, WorldModel
+from priml.baselines.craftax.world_model.schema import FrameSchema, craftax_schema
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.testing.cost import assert_cost_matches_torch

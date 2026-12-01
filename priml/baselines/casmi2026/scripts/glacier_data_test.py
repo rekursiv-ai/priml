@@ -191,12 +191,7 @@ def test_writer_streams_groups_masses_and_provenance(
     assert {
         name: manifest[name]
         for name in ("format_version", "rdkit", "rows", "valid_rows")
-    } == {
-        "format_version": 1,
-        "rdkit": SIMULATOR_RDKIT,
-        "rows": 2,
-        "valid_rows": 1,
-    }
+    } == {"format_version": 1, "rdkit": SIMULATOR_RDKIT, "rows": 2, "valid_rows": 1}
     assert from_plain(manifest["inputs"], dict[str, str]) == {
         str(request.resolve()): hashlib.sha256(request.read_bytes()).hexdigest(),
     }

@@ -366,9 +366,7 @@ def test_frame_shard_lines_read_as_stride_zero(
     assert summary.floors is None
 
 
-def test_origin_and_truncation_round_trip_in_a_version_2_record(
-    tmp_path: Path,
-) -> None:
+def test_origin_and_truncation_round_trip_in_a_version_2_record(tmp_path: Path) -> None:
     plain = _replay_episode(_episode(30, seed=1), snapshots=b"")
     branch = dataclasses.replace(
         _replay_episode(_episode(40, seed=2), snapshots=b""),
@@ -415,10 +413,7 @@ def test_a_replay_shards_frame_stored_episode_is_not_replayed(tmp_path: Path) ->
     replayed = _replay_episode(_episode(3, seed=1), snapshots=b"")
     sources = [_episode(4, seed=2), _episode(5, seed=3)]
     framed = [
-        dataclasses.replace(
-            _replay_episode(e, snapshots=b""),
-            frames=token_frame(e),
-        )
+        dataclasses.replace(_replay_episode(e, snapshots=b""), frames=token_frame(e))
         for e in sources
     ]
     line = write_replay_shard(

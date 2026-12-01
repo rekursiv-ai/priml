@@ -20,16 +20,9 @@ from priml.baselines.craftax.learners.update import ShuffledTransitions, shuffle
 from priml.baselines.craftax.lib.adam import ClippedAdam
 from priml.baselines.craftax.model import Policy
 from priml.baselines.craftax.policies.actor_critic import ActorCritic
-from priml.baselines.craftax.rollout import (
-    PhiloxSampler,
-    Rollout,
-    TorchPhiloxSampler,
-)
+from priml.baselines.craftax.rollout import PhiloxSampler, Rollout, TorchPhiloxSampler
 from priml.baselines.craftax.testing import FakeEnv, tiny_train_step
-from priml.baselines.craftax.train_step import (
-    CraftaxTrainStep,
-    LearnerRollout,
-)
+from priml.baselines.craftax.train_step import CraftaxTrainStep, LearnerRollout
 from priml.loss.policy_gradient import TorchPPO
 
 

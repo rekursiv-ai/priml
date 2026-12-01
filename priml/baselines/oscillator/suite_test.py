@@ -562,13 +562,7 @@ def test_direct_resume_rejects_an_ambient_default_dtype_change(
         torch.set_default_dtype(original)
 
 
-@pytest.mark.parametrize(
-    "counts",
-    [
-        [(4, 5), (8, 4)],
-        [(8, 4), (4, 5)],
-    ],
-)
+@pytest.mark.parametrize("counts", [[(4, 5), (8, 4)], [(8, 4), (4, 5)]])
 def test_crossing_reference_budgets_are_rejected(counts: list[tuple[int, int]]) -> None:
     cfg = tiny_suite()
     for budget, (train, validation) in zip(cfg.budgets, counts, strict=True):

@@ -26,9 +26,7 @@ from priml.math.diffusion.schedule import (
     compute_log_alpha,
     log_sigma_from_log_snr_per_rectified_flow,
 )
-from priml.math.diffusion.target import (
-    target_rectified_flow,
-)
+from priml.math.diffusion.target import target_rectified_flow
 from priml.memory import convert_to_tensor
 
 
@@ -59,13 +57,7 @@ def test_sample_model_fn_protocol():
     log_snr = torch.tensor([2.0, 0.3, -1.5])
     x = torch.randn(2, 3)
 
-    result = model_fn_simple(
-        x,
-        log_snr[0],
-        torch.tensor(0),
-        2,
-        log_snr[1],
-    )
+    result = model_fn_simple(x, log_snr[0], torch.tensor(0), 2, log_snr[1])
     assert result is x
 
 
@@ -79,13 +71,7 @@ def test_ddpm(eta: float) -> None:
     log_snr_curr = torch.tensor([-4.0, 0.5, 2.3, 1.0])[:, None, None, None]
     log_snr_next = torch.tensor([-0.5, 3.5, 5.0, 4.2])[:, None, None, None]
     assert torch.all(log_snr_curr < log_snr_next)
-    new_x0, new_mean, new_log_std = ddpm(
-        model,
-        x1,
-        log_snr_curr,
-        log_snr_next,
-        eta=eta,
-    )
+    new_x0, new_mean, new_log_std = ddpm(model, x1, log_snr_curr, log_snr_next, eta=eta)
     # Direct implementation of Song et al. 2020 Eq 12 to validate the numerically
     # stable log-space version; ``s`` = next (less noisy), t = curr (noisier).
     log_sig_s = log_sigma_from_log_snr_per_rectified_flow(log_snr_next)
@@ -134,12 +120,7 @@ def test_ddpm_step_matches_ddpm(eta: float) -> None:
     log_sigma_curr = log_sigma_from_log_snr_per_rectified_flow(log_snr1_t)
     log_sigma_next = log_sigma_from_log_snr_per_rectified_flow(log_snr0_t)
     model_t, x1_t = convert_to_tensor(model, x1)
-    result = target_rectified_flow(
-        model_t,
-        x1_t,
-        log_snr1_t,
-        log_sigma_curr,
-    )
+    result = target_rectified_flow(model_t, x1_t, log_snr1_t, log_sigma_curr)
     mean_step, log_std_step = ddpm_ddim_step(
         result.x_clean,
         result.eps_clean,
@@ -186,12 +167,7 @@ def test_ddim_is_deterministic() -> None:
 
 @pytest.mark.parametrize(
     ("log_snr_curr", "log_snr_next"),
-    [
-        (-20, 20),
-        (-10, -5),
-        (5, 10),
-        (-5, 5),
-    ],
+    [(-20, 20), (-10, -5), (5, 10), (-5, 5)],
 )
 def test_numerical_stability_extreme_log_snr(
     log_snr_curr: float,
@@ -412,17 +388,10 @@ def test_sample_noise_last_step_true_restores_noise():
 
 
 @pytest.mark.parametrize("eta", [0.0, 0.01, 0.5, 1.0])
-@pytest.mark.parametrize(
-    "dtype",
-    [torch.float32, torch.bfloat16, torch.float16],
-)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
     ("log_snr_curr", "log_snr_next"),
-    [
-        (-20.0, 20.0),
-        (-10.0, -9.999),
-        (-1.0, 1.0),
-    ],
+    [(-20.0, 20.0), (-10.0, -9.999), (-1.0, 1.0)],
 )
 def test_ddpm_no_nan_in_value_or_gradient(
     eta: float,
@@ -433,13 +402,7 @@ def test_ddpm_no_nan_in_value_or_gradient(
     """Verify ddpm produces finite values and gradients."""
     model = torch.randn(2, 3, dtype=dtype, requires_grad=True)
     x1 = torch.randn(2, 3, dtype=dtype)
-    x0, mean, log_std = ddpm(
-        model,
-        x1,
-        log_snr_curr,
-        log_snr_next,
-        eta=eta,
-    )
+    x0, mean, log_std = ddpm(model, x1, log_snr_curr, log_snr_next, eta=eta)
     assert torch.isfinite(x0).all(), f"x0 not finite: {x0}"
     assert torch.isfinite(mean).all(), f"mean not finite: {mean}"
     # log_std can be -inf when low precision rounds away small
@@ -530,11 +493,7 @@ def test_rescale_cfg_matches_per_batch_reference_and_strength_endpoints() -> Non
     )
     torch.testing.assert_close(actual, expected)
     assert (
-        rescale_classifier_free_guidance(
-            guided,
-            unguided,
-            spatial_dims=(-2, -1),
-        )
+        rescale_classifier_free_guidance(guided, unguided, spatial_dims=(-2, -1))
         is guided
     )
     fully_rescaled = rescale_classifier_free_guidance(
@@ -571,11 +530,7 @@ def test_sample_iter_passes_step_metadata_and_yields_each_field() -> None:
         log_snr_next: Tensorable,
     ) -> SampleOneStepResult:
         del x_curr, log_snr_curr, log_snr_next
-        return SampleOneStepResult(
-            model + 10,
-            model + 20,
-            torch.full_like(model, -2.0),
-        )
+        return SampleOneStepResult(model + 10, model + 20, torch.full_like(model, -2.0))
 
     results = list(sample_iter(log_snr, model_fn, x_init, onestep_fn))
     assert len(results) == 2
@@ -638,11 +593,7 @@ def test_sample_iter_adds_gaussian_noise_before_the_final_step() -> None:
         log_snr_next: Tensorable,
     ) -> SampleOneStepResult:
         del x_curr, log_snr_curr, log_snr_next
-        return SampleOneStepResult(
-            model,
-            model + 10,
-            torch.full_like(model, -2.0),
-        )
+        return SampleOneStepResult(model, model + 10, torch.full_like(model, -2.0))
 
     steps = list(
         sample_iter(torch.tensor([-1.0, 0.0, 1.0]), model_fn, x_init, onestep_fn),
@@ -674,11 +625,7 @@ def test_sample_uses_the_requested_one_step_function() -> None:
         log_snr_next: Tensorable,
     ) -> SampleOneStepResult:
         del x_curr, log_snr_curr, log_snr_next
-        return SampleOneStepResult(
-            model + 1,
-            model + 7,
-            torch.full_like(model, -3.0),
-        )
+        return SampleOneStepResult(model + 1, model + 7, torch.full_like(model, -3.0))
 
     result = sample(torch.tensor([0.0, 1.0]), model_fn, x_init, onestep_fn)
     torch.testing.assert_close(result.x_clean, x_init + 1)

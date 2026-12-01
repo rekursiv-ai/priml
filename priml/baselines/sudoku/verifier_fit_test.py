@@ -9,20 +9,9 @@ import pytest
 import torch
 
 from priml.baselines.sudoku import puzzle_data
-from priml.baselines.sudoku.testing import (
-    FilledDenoisingVerifier,
-    Harness,
-    replay,
-)
-from priml.baselines.sudoku.verifier import (
-    SudokuVerifier,
-    row_column_positions,
-)
-from priml.baselines.sudoku.verifier_fit import (
-    DenoisingLoss,
-    VerifierFit,
-    VerifierLoss,
-)
+from priml.baselines.sudoku.testing import FilledDenoisingVerifier, Harness, replay
+from priml.baselines.sudoku.verifier import SudokuVerifier, row_column_positions
+from priml.baselines.sudoku.verifier_fit import DenoisingLoss, VerifierFit, VerifierLoss
 from priml.testing.bfb import portable_half_precision
 from priml.testing.golden import assert_tensor_golden
 

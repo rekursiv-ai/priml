@@ -6,14 +6,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from numbers import Real
 from pathlib import Path
-from typing import (
-    TYPE_CHECKING,
-    Literal,
-    Protocol,
-    cast,
-    override,
-    runtime_checkable,
-)
+from typing import TYPE_CHECKING, Literal, Protocol, cast, override, runtime_checkable
 
 import json
 import logging
@@ -310,10 +303,7 @@ class WandbTracker:
         self._run: Run | None = None
         if not is_rank_zero():
             return
-        mode = cast(
-            "Literal['online', 'offline', 'disabled', 'shared']",
-            config.mode,
-        )
+        mode = cast("Literal['online', 'offline', 'disabled', 'shared']", config.mode)
         run_name = config.name or None
         # When ``run_id`` is set, resume that exact run so new metrics append to
         # it (e.g. a standalone eval appending eval/* to the training run).

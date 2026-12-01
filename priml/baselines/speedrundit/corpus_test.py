@@ -113,10 +113,7 @@ def test_interrupted_save_does_not_publish_partial_latent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path = tmp_path / "latent.npy"
-    monkeypatch.setattr(
-        "priml.baselines.speedrundit.corpus.np.save",
-        _interrupted_save,
-    )
+    monkeypatch.setattr("priml.baselines.speedrundit.corpus.np.save", _interrupted_save)
     with pytest.raises(OSError, match="interrupted"):
         save_stored(path, stored=torch.zeros(1))
     assert not any(tmp_path.iterdir())

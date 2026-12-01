@@ -133,9 +133,11 @@ def test_min_gru_matches_hand_forward_and_returns_layer_state() -> None:
             strict=True,
         )
     ]
-    expected = torch.tensor(
-        [[[value] * 6 for value in layer2_values]],
-    ).expand(3, -1, -1)
+    expected = torch.tensor([[[value] * 6 for value in layer2_values]]).expand(
+        3,
+        -1,
+        -1,
+    )
     expected_final = torch.full((2, 3, 6), carry3)
     assert outputs.shape == (3, 4, 6)
     assert final.shape == expected_final.shape
@@ -238,10 +240,7 @@ def test_min_gru_validates_constructor_and_call_shapes() -> None:
         model(inputs, reset=torch.zeros(3, 4))
     with pytest.raises(ValueError, match="state"):
         model(inputs, state=torch.zeros(2, 3, 5))
-    with pytest.raises(
-        ValueError,
-        match=r"\ABatch size must be positive\.\Z",
-    ):
+    with pytest.raises(ValueError, match=r"\ABatch size must be positive\.\Z"):
         model.initial_state(0)
     assert model.initial_state(1).shape == (2, 1, 4)
 
@@ -367,12 +366,7 @@ def test_min_gru_has_gradient_through_inputs_and_parameters() -> None:
 
 @pytest.mark.parametrize(
     ("batch", "time", "channels", "layers"),
-    [
-        (1, 1, 3, 1),
-        (2, 5, 4, 2),
-        (3, 17, 6, 3),
-        (4, 64, 8, 2),
-    ],
+    [(1, 1, 3, 1), (2, 5, 4, 2), (3, 17, 6, 3), (4, 64, 8, 2)],
 )
 def test_min_gru_vectorized_scan_matches_sequential_reference(
     batch: int,
@@ -496,12 +490,7 @@ def test_the_carry_is_rounded_to_the_state_dtype_between_steps() -> None:
     rounded = scan(combined, inputs, initial, terminals)
     # The same fp32 arithmetic from the same bf16 state, with an fp32 carry:
     # the bf16 run's stored state after step 0 must be that carry rounded once.
-    exact = scan(
-        combined.float(),
-        inputs.float(),
-        initial.float(),
-        terminals.float(),
-    )
+    exact = scan(combined.float(), inputs.float(), initial.float(), terminals.float())
     assert torch.equal(rounded.states[:, 1], exact.states[:, 1].to(torch.bfloat16))
     assert not torch.equal(
         exact.states[:, 1],
@@ -553,12 +542,7 @@ def test_backward_agrees_with_autograd_in_fp32() -> None:
         strict=True,
     ):
         assert reference.grad is not None
-        torch.testing.assert_close(
-            ours.double(),
-            reference.grad,
-            rtol=1e-4,
-            atol=1e-5,
-        )
+        torch.testing.assert_close(ours.double(), reference.grad, rtol=1e-4, atol=1e-5)
 
 
 def test_zero_hidden_uses_the_shifted_identity_derivative_in_step_and_backward() -> (
@@ -732,12 +716,7 @@ def test_the_triton_step_matches_the_torch_step() -> None:
     in_place = (
         TritonScan.Config()
         .make()
-        .step(
-            combined[:, 0],
-            inputs[:, 0],
-            carry,
-            carry=carry,
-        )
+        .step(combined[:, 0], inputs[:, 0], carry, carry=carry)
     )
     assert in_place[1] is carry
     assert torch.equal(carry, actual[1])
@@ -914,12 +893,7 @@ def test_a_blocks_gradients_agree_with_float64_autograd_in_fp32() -> None:
     weight = block.proj_gates.weight.detach().double().requires_grad_()
     leaves = (inputs.detach().double().requires_grad_(), weight)
     combined = leaves[0] @ weight.t()
-    expected, _ = _reference(
-        combined,
-        leaves[0],
-        initial.double(),
-        terminals.double(),
-    )
+    expected, _ = _reference(combined, leaves[0], initial.double(), terminals.double())
     expected.backward(grad_outputs.double())
     for ours, reference in zip(
         (inputs.grad, block.proj_gates.weight.grad),
@@ -1180,11 +1154,7 @@ def test_triton_scan_uses_fake_host_launches_on_cpu(
     layout = Mock()
     monkeypatch.setattr(min_gru, "_runs_triton", runs_triton)
     monkeypatch.setattr(min_gru, "_check_layout", layout)
-    monkeypatch.setattr(
-        min_gru,
-        "triton",
-        SimpleNamespace(cdiv=_cdiv),
-    )
+    monkeypatch.setattr(min_gru, "triton", SimpleNamespace(cdiv=_cdiv))
     kernels = _FakeScanKernels()
     monkeypatch.setattr(min_gru, "_kernels", Mock(return_value=kernels))
     monkeypatch.setattr(TritonScan, "launch_options", {"enable_fp_fusion": False})
@@ -1214,11 +1184,7 @@ def test_triton_scan_uses_fake_host_launches_on_cpu(
     assert forward_args[5] is result.final
     assert forward_args[6] is result.states
     assert forward_args[7:] == (8, 3, 4)
-    assert forward_options == {
-        "block": 4,
-        "num_warps": 2,
-        "enable_fp_fusion": False,
-    }
+    assert forward_options == {"block": 4, "num_warps": 2, "enable_fp_fusion": False}
     combined_step = combined[:, 0].contiguous()
     inputs_step = inputs[:, 0].contiguous()
     initial_step = initial.float()
@@ -1239,11 +1205,7 @@ def test_triton_scan_uses_fake_host_launches_on_cpu(
         )
     )
     assert step_args[5:] == (8, 4)
-    assert step_options == {
-        "block": 4,
-        "num_warps": 2,
-        "enable_fp_fusion": False,
-    }
+    assert step_options == {"block": 4, "num_warps": 2, "enable_fp_fusion": False}
     carry = torch.full_like(initial_step, 9)
     carried_output, carried_state = scan.step(
         combined_step,
@@ -1279,13 +1241,7 @@ def test_triton_scan_uses_fake_host_launches_on_cpu(
         dtype=result.outputs.dtype,
         device="meta",
     )
-    backward = scan.backward(
-        combined,
-        inputs,
-        states,
-        terminals,
-        grad_outputs,
-    )
+    backward = scan.backward(combined, inputs, states, terminals, grad_outputs)
     assert backward.grad_combined.shape == combined.shape
     assert backward.grad_combined.dtype == combined.dtype
     assert backward.grad_combined.device == combined.device
@@ -1327,11 +1283,7 @@ def test_triton_scan_uses_fake_host_launches_on_cpu(
     assert backward_args[6] is backward.grad_inputs
     assert backward_args[7] is backward.grad_initial
     assert backward_args[8:] == (8, 3, 4)
-    assert backward_options == {
-        "block": 4,
-        "num_warps": 2,
-        "enable_fp_fusion": False,
-    }
+    assert backward_options == {"block": 4, "num_warps": 2, "enable_fp_fusion": False}
 
 
 def test_triton_scan_uses_torch_reference_on_cpu(
@@ -1390,11 +1342,7 @@ def test_torch_scan_step_matches_the_explicit_three_gate_recurrence() -> None:
     outputs, next_state = TorchScan.Config().make().step(combined, inputs, state)
 
     hidden32, gate32, highway32 = combined.float().chunk(3, dim=-1)
-    candidate = torch.where(
-        hidden32 >= 0,
-        hidden32 + 0.5,
-        torch.sigmoid(hidden32),
-    )
+    candidate = torch.where(hidden32 >= 0, hidden32 + 0.5, torch.sigmoid(hidden32))
     updated = torch.lerp(state.float(), candidate, torch.sigmoid(gate32))
     strength = torch.sigmoid(highway32)
     expected_outputs = strength * updated + (1 - strength) * inputs.float()
@@ -1413,11 +1361,7 @@ def test_triton_scan_call_checks_and_forwards_every_forward_operand(
     kernels = _FakeScanKernels()
     monkeypatch.setattr(min_gru, "_runs_triton", runs_triton)
     monkeypatch.setattr(min_gru, "_check_layout", layout)
-    monkeypatch.setattr(
-        min_gru,
-        "triton",
-        SimpleNamespace(cdiv=_cdiv),
-    )
+    monkeypatch.setattr(min_gru, "triton", SimpleNamespace(cdiv=_cdiv))
     monkeypatch.setattr(min_gru, "_kernels", Mock(return_value=kernels))
     scan = TritonScan.Config(block=4, num_warps=2).make()
     combined, inputs, initial, terminals = _inputs(batch=2, time=3, width=4)
@@ -1438,11 +1382,7 @@ def test_triton_scan_call_checks_and_forwards_every_forward_operand(
     args, options = kernels.forward.calls[0]
     assert all(
         actual is expected
-        for actual, expected in zip(
-            args[:3],
-            (combined, inputs, initial),
-            strict=True,
-        )
+        for actual, expected in zip(args[:3], (combined, inputs, initial), strict=True)
     )
     assert isinstance(args[3], Tensor)
     assert args[3].dtype == torch.uint8
@@ -1471,12 +1411,7 @@ def test_triton_scan_step_fallback_reuses_requested_carry(
     expected = (
         TorchScan.Config()
         .make()
-        .step(
-            combined_step,
-            inputs_step,
-            state.clone(),
-            carry=carry.clone(),
-        )
+        .step(combined_step, inputs_step, state.clone(), carry=carry.clone())
     )
 
     outputs, next_state = scan.step(combined_step, inputs_step, state, carry=carry)

@@ -245,8 +245,7 @@ class VerifierFit:
             raise ValueError(f"max_steps must be >= 1, got {config.max_steps}.")
         if config.gradient_clip_norm <= 0:
             raise ValueError(
-                f"gradient_clip_norm must be positive, got "
-                f"{config.gradient_clip_norm}.",
+                f"gradient_clip_norm must be positive, got {config.gradient_clip_norm}.",
             )
         self.config = config
         self.device = get_device(config.device)

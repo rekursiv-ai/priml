@@ -40,10 +40,7 @@ class _GradientProgram(WeightProgramming):
         del next_batch
         for group in self.param_groups:
             for param in cast("list[nn.Parameter]", group["params"]):
-                gradient = torch.autograd.grad(
-                    param.square().sum(),
-                    param,
-                )[0]
+                gradient = torch.autograd.grad(param.square().sum(), param)[0]
                 with torch.no_grad():
                     param.sub_(gradient)
         return UpdateOutput(updated=True)
@@ -52,10 +49,7 @@ class _GradientProgram(WeightProgramming):
 class _CalibratedProgram(WeightProgramming):
     """Input-dependent programmer: different inputs yield different edits."""
 
-    class Config(
-        Makes["Callable[..., _CalibratedProgram]"],
-        WeightProgramming.Config,
-    ):
+    class Config(Makes["Callable[..., _CalibratedProgram]"], WeightProgramming.Config):
         """A calibrated programmer."""
 
     @override
@@ -83,10 +77,7 @@ class _CalibratedProgram(WeightProgramming):
 class _ScaledProgram(WeightProgramming):
     """Programmer with a config-derived scale and mutable step count."""
 
-    class Config(
-        Makes["Callable[..., _ScaledProgram]"],
-        WeightProgramming.Config,
-    ):
+    class Config(Makes["Callable[..., _ScaledProgram]"], WeightProgramming.Config):
         """Scaled programmer."""
 
         scale: float = 0.1
@@ -301,10 +292,7 @@ def test_bind_restores_on_failure() -> None:
     programmer = config.make()(list(model.parameters()))
     with (
         pytest.raises(RuntimeError, match="Calibration failed"),
-        programmer.bind(
-            model,
-            next_batch=_no_batch,
-        ),
+        programmer.bind(model, next_batch=_no_batch),
     ):
         programmer.step()
     with pytest.raises(RuntimeError, match="requires a bound model"):
@@ -318,10 +306,7 @@ def test_bind_is_not_reentrant() -> None:
     programmer = config.make()(list(model.parameters()))
     with (
         programmer.bind(model, next_batch=_no_batch),
-        pytest.raises(
-            RuntimeError,
-            match="already bound",
-        ),
+        pytest.raises(RuntimeError, match="already bound"),
         programmer.bind(model, next_batch=_no_batch),
     ):
         pass

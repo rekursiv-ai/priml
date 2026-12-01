@@ -39,12 +39,7 @@ import numba.core.types as nbtypes
 import numpy as np
 
 from priml.baselines.craftax.game import mobs
-from priml.baselines.craftax.game.jit import (
-    jit,
-    prefetch,
-    trailing_zeros,
-    unliteral,
-)
+from priml.baselines.craftax.game.jit import jit, prefetch, trailing_zeros, unliteral
 from priml.baselines.craftax.game.observation import (
     compute_observations_numba,
     compute_symbolic_observations_numba,
@@ -556,9 +551,7 @@ def score_numba(  # noqa: PLR0917 -- Numba nopython rejects keyword-only paramet
                     unlocked += 1
                     achievement_return += _ACHIEVEMENT_REWARDS[i]
                     log.achievements[i] += np.float32(1.0)
-            log.achievement_rate += np.float32(unlocked) / np.float32(
-                NUM_ACHIEVEMENTS,
-            )
+            log.achievement_rate += np.float32(unlocked) / np.float32(NUM_ACHIEVEMENTS)
             log.perf += achievement_return / MAX_ACHIEVEMENT_RETURN
             log.score += stats.episode_return_accum
             log.episode_return += stats.episode_return_accum

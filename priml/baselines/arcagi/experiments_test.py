@@ -30,10 +30,7 @@ import pytest
 import torch
 
 from priml.baselines.arcagi import experiments
-from priml.baselines.arcagi.augmentation import (
-    ArcSpec,
-    SpatialAugmentation,
-)
+from priml.baselines.arcagi.augmentation import ArcSpec, SpatialAugmentation
 from priml.baselines.arcagi.checkpoint import CheckpointActTrainStep
 from priml.baselines.arcagi.data import ArcParquetData, PairSource, PuzzleData
 from priml.baselines.arcagi.metric import (
@@ -49,9 +46,7 @@ from priml.baselines.arcagi.model import (
     depthwise_conv,
     depthwise_shift,
 )
-from priml.baselines.arcagi.signal_dump import (
-    SignalDumpTracker,
-)
+from priml.baselines.arcagi.signal_dump import SignalDumpTracker
 from priml.baselines.arcagi.train_step import (
     ArcDataParallel,
     EvalSignals,
@@ -73,10 +68,7 @@ from priml.loss.token import MeanOverBatch, StablemaxTokens
 from priml.math.loss import log_stablemax_via_probabilities
 from priml.model.attention.attention import Attention
 from priml.model.attention.rope import RoPE
-from priml.model.conditioning import (
-    CategorySlotFiLM,
-    SigmoidResidualGate,
-)
+from priml.model.conditioning import CategorySlotFiLM, SigmoidResidualGate
 from priml.model.conv import SequenceConv1d
 from priml.model.embedding import Embedding
 from priml.model.grid_embedding import GridEmbedding, PredictionFeedback
@@ -380,11 +372,7 @@ def test_published_charm_metric_retains_votes_across_eleven_events(
     """The source default keeps an early task vote beyond the tenth reset."""
     source = tmp_path / "eval.parquet"
     _write_two_task_eval_source(source)
-    config = ParquetPassK.Config(
-        eval_source=source,
-        canvas_size=6,
-        pass_ks=(1,),
-    )
+    config = ParquetPassK.Config(eval_source=source, canvas_size=6, pass_ks=(1,))
     assert config.recent_window_size is None
     full_history = config.make()
     bounded_history = config.copy_tree()
@@ -435,10 +423,7 @@ def _charm_source_names(name: str) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize(
-    ("dp_size", "local_batch"),
-    [(8, 96), (2, 384), (6, 128)],
-)
+@pytest.mark.parametrize(("dp_size", "local_batch"), [(8, 96), (2, 384), (6, 128)])
 def test_charm_global_batch_tracks_explicit_data_parallel_size(
     dp_size: int,
     local_batch: int,
@@ -955,10 +940,7 @@ def test_arcagi2_rungs_keep_the_arcagi1_step(name: str, source: str) -> None:
     So the ARC-AGI-2 rungs need no tensor golden: their numerics are the
     source rung's, which ``train_step_test`` pins.
     """
-    ours = cast(
-        "Callable[[], experiments.Arc2TrainLoop]",
-        getattr(experiments, name),
-    )()
+    ours = cast("Callable[[], experiments.Arc2TrainLoop]", getattr(experiments, name))()
     theirs = cast(
         "Callable[[], experiments.Arc1TrainLoop]",
         getattr(experiments, source),
@@ -1350,7 +1332,7 @@ def sizing_tree(tmp_path: Path) -> Path:
         )
         (directory / "dataset.json").write_text(
             json.dumps(
-                {"vocab_size": 12, "seq_len": SIZING_GRID, "ignore_label_id": 0},
+                {"vocab_size": 12, "seq_len": SIZING_GRID, "ignore_label_id": 0}
             ),
         )
     return tmp_path

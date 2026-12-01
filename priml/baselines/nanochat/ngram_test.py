@@ -171,11 +171,7 @@ def test_ngram_cost_counts_padding_and_masked_prefix_copy() -> None:
     config.channels_in = 13
     config.channels_out = 2
     config.multipliers = (1, 3, 5)
-    costed = config.finalize().cost(
-        seq_len=8,
-        batch_size=1,
-        dtype=torch.bfloat16,
-    )
+    costed = config.finalize().cost(seq_len=8, batch_size=1, dtype=torch.bfloat16)
     rows = 8
     order = len(config.multipliers)
     shifted = sum(2 * rows + lag for lag in range(1, order))
@@ -576,14 +572,7 @@ def test_ngram_cuda_dispatch_pins_kernel_arguments(
     assert output.shape == values.shape
     assert output.dtype == values.dtype
 
-    ngram._mix_backward_cuda(
-        values,
-        gates,
-        weights,
-        indices,
-        sinks,
-        bitmaps=bitmaps,
-    )
+    ngram._mix_backward_cuda(values, gates, weights, indices, sinks, bitmaps=bitmaps)
     assert backward_kernel.grid == (3,)
     backward_buffers = _kernel_buffers(backward_kernel)
     assert len(backward_buffers) == 21
@@ -635,12 +624,7 @@ def test_ngram_cuda_dispatch_pins_kernel_arguments(
     assert {
         key: clear_kernel.kwargs[key]
         for key in ("n_cols", "block", "rows_per_program", "num_warps")
-    } == {
-        "n_cols": 12,
-        "block": 16,
-        "rows_per_program": 8,
-        "num_warps": 1,
-    }
+    } == {"n_cols": 12, "block": 16, "rows_per_program": 8, "num_warps": 1}
     with pytest.raises(ValueError, match="shorter than argument"):
         ngram._clear_marked_sinks_cuda(sinks[:2], bitmaps[:1])
 

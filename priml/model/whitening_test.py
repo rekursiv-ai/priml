@@ -107,13 +107,7 @@ def test_init_whiten_uses_the_injected_decomposer_and_preserves_orientation() ->
         observed_shapes.append((x.shape[0], x.shape[1]))
         return eigenvalues, eigenvectors
 
-    layer = PCAWhiteningConv2d(
-        2,
-        16,
-        kernel_size=2,
-        bias=False,
-        dtype=torch.float64,
-    )
+    layer = PCAWhiteningConv2d(2, 16, kernel_size=2, bias=False, dtype=torch.float64)
     images = torch.randn(3, 2, 4, 5)
     eps = 0.25
 
@@ -176,17 +170,11 @@ def test_whitening_bfb(device: str) -> None:
     assert_bfb_against_golden(
         golden_dir=_CWD / "testdata",
         golden_name="whitening",
-        build_module=lambda: PCAWhiteningConv2d(
-            2,
-            16,
-            kernel_size=2,
-            bias=False,
-        ).to(device),
-        # Kernel size 2 requires spatial inputs at least 2x2.
-        build_input=lambda: (
-            weyl_randn(3, 2, 4, 5),
-            weyl_randn(3, 2, 4, 5, salt=1),
+        build_module=lambda: PCAWhiteningConv2d(2, 16, kernel_size=2, bias=False).to(
+            device,
         ),
+        # Kernel size 2 requires spatial inputs at least 2x2.
+        build_input=lambda: (weyl_randn(3, 2, 4, 5), weyl_randn(3, 2, 4, 5, salt=1)),
         seed=0,
         run=run,
     )

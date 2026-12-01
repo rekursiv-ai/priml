@@ -34,9 +34,7 @@ from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
     upstream,
 )
-from priml.baselines.mlsbench.tl.membership_inference_defense import (
-    reference,
-)
+from priml.baselines.mlsbench.tl.membership_inference_defense import reference
 from priml.baselines.mlsbench.tl.membership_inference_defense.data import SPLITS
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import rng_fingerprint
@@ -399,13 +397,8 @@ def lockstep_argv(name: str) -> list[str]:
         and milestones.
 
     """
-    argv = recipe_argv(
-        name,
-        epochs=reference.LOCKSTEP_EPOCHS,
-    )
-    argv[argv.index("--batch-size") + 1] = str(
-        reference.LOCKSTEP_BATCH,
-    )
+    argv = recipe_argv(name, epochs=reference.LOCKSTEP_EPOCHS)
+    argv[argv.index("--batch-size") + 1] = str(reference.LOCKSTEP_BATCH)
     start = argv.index("--schedule-milestones") + 1
     argv[start : start + 2] = [str(m) for m in reference.LOCKSTEP_MILESTONES]
     return argv
@@ -757,12 +750,7 @@ def _recorded(
         mock.patch.object(
             torch.optim.lr_scheduler,
             "MultiStepLR",
-            _Schedulers(
-                trace,
-                models,
-                torch.optim.lr_scheduler.MultiStepLR,
-                stop=stop,
-            ),
+            _Schedulers(trace, models, torch.optim.lr_scheduler.MultiStepLR, stop=stop),
         ),
         mock.patch.object(script, "build_model", _Builds(script, build, models)),
         mock.patch.object(

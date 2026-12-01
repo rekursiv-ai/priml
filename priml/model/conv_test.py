@@ -167,11 +167,7 @@ def test_transpose_bias_free_leaf_infers_output_width_and_costs_scalar_grid() ->
         input_grid=4,
         batch_size=2,
         dtype=torch.float32,
-    ) == resolved.cost(
-        input_grid=(4, 4),
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    ) == resolved.cost(input_grid=(4, 4), batch_size=2, dtype=torch.float32)
 
 
 def test_transpose_zero_output_fan_in_preserves_native_empty_draws() -> None:
@@ -253,11 +249,7 @@ def _costed_relu(value: torch.Tensor) -> torch.Tensor:
 
 def test_conv1d_config_pprint() -> None:
     config = Conv1d.Config(2, channels_out=3)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="conv1d",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="conv1d", config=config)
 
 
 def test_conv1d_bfb() -> None:
@@ -272,11 +264,7 @@ def test_conv1d_bfb() -> None:
 
 def test_conv2d_config_pprint() -> None:
     config = Conv2d.Config(2, 3)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="conv2d",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="conv2d", config=config)
 
 
 def test_conv2d_bfb() -> None:
@@ -291,11 +279,7 @@ def test_conv2d_bfb() -> None:
 
 def test_conv3d_config_pprint() -> None:
     config = Conv3d.Config(2, 3)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="conv3d",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="conv3d", config=config)
 
 
 def test_conv3d_bfb() -> None:
@@ -332,12 +316,7 @@ def test_conv1d():
 
 @pytest.mark.parametrize(
     ("kernel_size", "stride", "padding", "dilation"),
-    [
-        ((2,), 1, 0, 1),
-        (2, (1,), 0, 1),
-        (2, 1, (0,), 1),
-        (2, 1, 0, (1,)),
-    ],
+    [((2,), 1, 0, 1), (2, (1,), 0, 1), (2, 1, (0,), 1), (2, 1, 0, (1,))],
 )
 def test_conv_output_grid_rejects_incomplete_axis_tuples(
     kernel_size: int | tuple[int, ...],
@@ -428,12 +407,7 @@ def test_sequence_conv1d_crops_to_input_sequence_length() -> None:
 
 def test_sequence_conv1d_rejects_a_convolution_shorter_than_the_input() -> None:
     config = SequenceConv1d.Config(
-        conv=Conv1d.Config(
-            3,
-            channels_out=4,
-            kernel_size=3,
-            padding="valid",
-        ),
+        conv=Conv1d.Config(3, channels_out=4, kernel_size=3, padding="valid"),
     )
     module = config.make()
     inputs = torch.randn(2, 4, 3)
@@ -447,12 +421,7 @@ def test_sequence_conv1d_rejects_a_convolution_shorter_than_the_input() -> None:
 
 def test_sequence_conv1d_cost_rejects_a_convolution_shorter_than_the_input() -> None:
     config = SequenceConv1d.Config(
-        conv=Conv1d.Config(
-            3,
-            channels_out=4,
-            kernel_size=3,
-            padding="valid",
-        ),
+        conv=Conv1d.Config(3, channels_out=4, kernel_size=3, padding="valid"),
     )
 
     with pytest.raises(ValueError, match="output length 2"):
@@ -545,10 +514,7 @@ def test_sequence_conv1d_config_adopts_explicit_child_widths() -> None:
     assert (config.conv.channels_in, config.conv.channels_out) == (3, 4)
 
 
-@pytest.mark.parametrize(
-    ("channels_in", "channels_out"),
-    [(3, -1), (-1, 3)],
-)
+@pytest.mark.parametrize(("channels_in", "channels_out"), [(3, -1), (-1, 3)])
 def test_sequence_conv1d_pushes_one_wrapper_width_to_both_sides(
     channels_in: int,
     channels_out: int,
@@ -766,10 +732,7 @@ def test_zero_fan_in_initializes_and_resets_bias_to_zero(
     assert torch.equal(module.bias, torch.zeros_like(module.bias))
 
 
-@pytest.mark.parametrize(
-    ("config_type", "ndim"),
-    [(Conv1d.Config, 1)],
-)
+@pytest.mark.parametrize(("config_type", "ndim"), [(Conv1d.Config, 1)])
 def test_conv_reset_uses_torch_bias_draw_when_initializer_is_none(
     config_type: type[Conv1d.Config],
     ndim: int,

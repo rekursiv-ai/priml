@@ -18,10 +18,7 @@ from treekle import from_plain
 
 import numpy as np
 
-from priml.baselines.wellbore_geology.data import (
-    ExpandPrediction,
-    PredictionRows,
-)
+from priml.baselines.wellbore_geology.data import ExpandPrediction, PredictionRows
 from priml.baselines.wellbore_geology.metrics import pooled_rmse
 from priml.train.custom_types import EMAProtocol, ParallelStrategyProtocol
 from priml.train.ema import NoEMA
@@ -786,9 +783,7 @@ class PredictionBuilder:
                     query[valid],
                     depth,
                     gamma,
-                ).astype(
-                    np.float32,
-                )
+                ).astype(np.float32)
         return replace(
             table,
             diagnostics={**table.diagnostics, **columns},

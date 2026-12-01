@@ -376,11 +376,7 @@ class Encoder(nn.Module):
         tokens = torch.cat((self.cls_token.expand(batch, -1, -1), tokens), dim=1)
         tokens = tokens + self._positions(tokens, height=height, width=width)
         tokens = torch.cat(
-            (
-                tokens[:, :1],
-                self.register_tokens.expand(batch, -1, -1),
-                tokens[:, 1:],
-            ),
+            (tokens[:, :1], self.register_tokens.expand(batch, -1, -1), tokens[:, 1:]),
             dim=1,
         )
         for layer in self.layers:

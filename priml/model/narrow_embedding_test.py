@@ -57,11 +57,7 @@ def test_narrow_embedding_forward_and_open_kwargs() -> None:
 def test_narrow_embedding_reset_draws_at_float32_then_narrows(
     dtype: torch.dtype,
 ) -> None:
-    module = NarrowEmbedding.Config(
-        channels_in=2,
-        channels_out=4,
-        dtype=dtype,
-    ).make()
+    module = NarrowEmbedding.Config(channels_in=2, channels_out=4, dtype=dtype).make()
     expected = Embedding.Config(channels_out=4, channels_in=2).make()
 
     torch.manual_seed(17)
@@ -139,12 +135,7 @@ def test_narrow_embedding_cost_is_the_inner_gather() -> None:
             * config.channels_out
             * 4,
             ("bytes", "adjoint", "selection", i64): batch_size * seq_len * 8,
-            (
-                "bytes",
-                "adjoint",
-                "selection",
-                bf16,
-            ): bf16.itemsize
+            ("bytes", "adjoint", "selection", bf16): bf16.itemsize
             * (
                 3 * batch_size * seq_len * config.channels_out
                 + config.channels_in * config.channels_out

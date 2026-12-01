@@ -256,13 +256,7 @@ def test_native_evaluation_context_is_explicit() -> None:
             "inference/elements": elements,
         }
         assert torch.equal(fingerprints, actual["inference/logits"])
-    assert (
-        mismatches(
-            {name: expected[name] for name in actual},
-            actual,
-        )
-        == []
-    )
+    assert mismatches({name: expected[name] for name in actual}, actual) == []
 
 
 class _Metadata(TypedDict):

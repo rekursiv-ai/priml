@@ -19,14 +19,9 @@ import torch
 
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
 from priml.baselines.mlsbench.dl.vision.data import Cifar100Data, normalize
-from priml.baselines.mlsbench.dl.weighting import (
-    reference,
-    upstream,
-)
+from priml.baselines.mlsbench.dl.weighting import reference, upstream
 from priml.baselines.mlsbench.dl.weighting.scripts import capture_reference
-from priml.baselines.mlsbench.dl.weighting.upstream_test import (
-    write_clone,
-)
+from priml.baselines.mlsbench.dl.weighting.upstream_test import write_clone
 from priml.testing.golden import read_tensors, rng_fingerprint
 
 
@@ -67,11 +62,7 @@ def passes(order: list[int]) -> tuple[Batches, Batches]:
     return [[batch]], [[batch]]
 
 
-def port_lockstep(
-    name: str,
-    *,
-    states: list[dict[str, Tensor]],
-) -> dict[str, Tensor]:
+def port_lockstep(name: str, *, states: list[dict[str, Tensor]]) -> dict[str, Tensor]:
     """Stand in for the port's lockstep: one tensor per state."""
     states += [{"w": torch.zeros(2)} for _ in range(vision_reference.STEPS)]
     return {f"lockstep/{name}/loss": torch.zeros(2)}
@@ -96,11 +87,7 @@ def test_capture_assembles_both_sides_into_one_report(
     }
     monkeypatch.setattr(reference, "port_record", returning(stored))
     monkeypatch.setattr(reference, "lockstep_record", port_lockstep)
-    monkeypatch.setattr(
-        reference,
-        "loader_batches",
-        returning(passes([1, 0])),
-    )
+    monkeypatch.setattr(reference, "loader_batches", returning(passes([1, 0])))
     full_step = vision_reference.full_step
 
     monkeypatch.setattr(
@@ -163,31 +150,17 @@ def test_capture_settings_joins_every_settings_runs(
     no_counts: dict[str, Tensor] = {}
     for module, name, value in (
         (upstream, "upstream_setting", setting_run),
-        (
-            reference,
-            "setting_counts_record",
-            returning((no_counts, torch.arange(3))),
-        ),
+        (reference, "setting_counts_record", returning((no_counts, torch.arange(3)))),
         (vision_reference, "full_step", returning(EmptyStep())),
         (upstream, "upstream_batches", returning(no_batches)),
         (reference, "loader_batches", returning(no_batches)),
-        (
-            reference,
-            "decode_indices",
-            returning({"loader/index": torch.arange(2)}),
-        ),
+        (reference, "decode_indices", returning({"loader/index": torch.arange(2)})),
         (
             reference,
             "settings_record",
-            returning(
-                {f"settings/{s}/x": torch.ones(2) for s in reference.SETTINGS},
-            ),
+            returning({f"settings/{s}/x": torch.ones(2) for s in reference.SETTINGS}),
         ),
-        (
-            reference,
-            "setting_lockstep_record",
-            lockstep_run({"w": torch.ones(2)}),
-        ),
+        (reference, "setting_lockstep_record", lockstep_run({"w": torch.ones(2)})),
     ):
         monkeypatch.setattr(module, name, value)
     scripts = {"uniform": cast("upstream.Script", object())}

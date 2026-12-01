@@ -23,10 +23,7 @@ from treekle import from_plain
 import torch
 
 from priml.baselines.mlsbench.dl.vision.data import Cifar100Data, TrainLoader
-from priml.baselines.mlsbench.tl.backdoor_defense.triggers import (
-    TriggerFn,
-    badnets,
-)
+from priml.baselines.mlsbench.tl.backdoor_defense.triggers import TriggerFn, badnets
 
 
 if TYPE_CHECKING:

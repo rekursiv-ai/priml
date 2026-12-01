@@ -10,10 +10,7 @@ from typing import TYPE_CHECKING, Final
 
 import torch
 
-from priml.baselines.mlsbench.dl.vision.data import (
-    normalize,
-    pad_crop_flip_normalize,
-)
+from priml.baselines.mlsbench.dl.vision.data import normalize, pad_crop_flip_normalize
 from priml.baselines.mlsbench.tl.machine_unlearning.data import (
     Batches,
     UnlearningData,

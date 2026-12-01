@@ -40,8 +40,7 @@ class LowRankProjection(nn.Module):
 
         proj_out: Makeable[TensorModule] = field(
             default_factory=lambda: Linear.Config(
-                bias=True,
-                init_weight=nn.init.zeros_,
+                bias=True, init_weight=nn.init.zeros_
             ),
         )
         """Start with no correction, then learn the forecast."""

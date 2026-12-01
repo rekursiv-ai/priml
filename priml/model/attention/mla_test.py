@@ -38,11 +38,7 @@ import torch.distributed as dist
 from priml.cost import Cost, cost
 from priml.math.probability import weyl_randn
 from priml.model.attention.flash4 import Flash4Attention
-from priml.model.attention.kernel import (
-    SdpaFused,
-    SdpaNaive,
-    attention_kernel_cost,
-)
+from priml.model.attention.kernel import SdpaFused, SdpaNaive, attention_kernel_cost
 from priml.model.attention.mla import LatentAttention, MultiHeadLatentAttention
 from priml.model.attention.rope import HuggingFaceFrequencies, RoPE, RoPEMixed
 from priml.model.linear import Linear
@@ -135,11 +131,7 @@ class _ForwardCapture:
 
 def test_mla_reset_parameters_resets_injected_children() -> None:
     module = _tiny()
-    module.rope = RoPEMixed.Config(
-        channels_head=8,
-        num_heads=4,
-        learnable=True,
-    ).make()
+    module.rope = RoPEMixed.Config(channels_head=8, num_heads=4, learnable=True).make()
     module.attn_kernel = _ResettableLatentKernel()
     for parameter in (*module.rope.parameters(), *module.attn_kernel.parameters()):
         nn.init.constant_(parameter, float("nan"))
@@ -474,10 +466,7 @@ def test_is_causal_false_overrides_causal_config() -> None:
         )
         module.causal = False
         reference_cache = module.alloc_kv_cache(batch=2, max_seq=8)
-        _ = module.forward(
-            x[:, :2],
-            cache=_layer_cache(module, reference_cache),
-        )
+        _ = module.forward(x[:, :2], cache=_layer_cache(module, reference_cache))
         configured = module.forward(
             x[:, 2:],
             cache=_layer_cache(module, reference_cache),
@@ -486,13 +475,7 @@ def test_is_causal_false_overrides_causal_config() -> None:
     assert torch.equal(overridden, configured)
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("dropout", -0.1),
-        ("dropout", 1.1),
-    ],
-)
+@pytest.mark.parametrize(("field", "value"), [("dropout", -0.1), ("dropout", 1.1)])
 def test_mla_rejects_invalid_geometry(field: str, value: float) -> None:
     """Only ``dropout`` is checked here: it is a probability this layer owns.
 
@@ -647,11 +630,7 @@ def test_latent_attention_cost_attends_over_expanded_heads_when_not() -> None:
     )
     assert (
         model_cost["bytes", "primal", "matmul"].sum()
-        == expected_kernel[
-            "bytes",
-            "primal",
-            "matmul",
-        ].sum()
+        == expected_kernel["bytes", "primal", "matmul"].sum()
     )
     assert (
         model_cost["bytes", "primal", "elementwise"].sum()
@@ -939,9 +918,7 @@ def test_mla_bfb(device: str) -> None:
                 channels_qk_rope_head=2,
                 channels_v_head=2,
                 kv_lora_rank=2,
-                rope=RoPE.Config(
-                    channels_head=2,
-                ),
+                rope=RoPE.Config(channels_head=2),
             )
             .make()
             .to(device)
@@ -1010,12 +987,9 @@ def test_mla_decode_matches_reference() -> None:
             decoded.append(out)
     cached_tail = torch.cat(decoded, dim=1)
     diff = (reference_full[:, 3:] - cached_tail).abs().max().item()
-    assert torch.allclose(
-        reference_full[:, 3:],
-        cached_tail,
-        atol=5e-5,
-        rtol=1e-4,
-    ), f"max abs diff: {diff:.3e}"
+    assert torch.allclose(reference_full[:, 3:], cached_tail, atol=5e-5, rtol=1e-4), (
+        f"max abs diff: {diff:.3e}"
+    )
 
 
 class _TwoWayMesh:
@@ -1064,10 +1038,7 @@ def test_mla_head_shards_sum_to_the_dense_forward(q_lora_rank: int | None) -> No
     torch.testing.assert_close(partials[0] + partials[1], dense)
 
 
-def _reference_mla_forward(
-    module: MultiHeadLatentAttention,
-    x: Tensor,
-) -> Tensor:
+def _reference_mla_forward(module: MultiHeadLatentAttention, x: Tensor) -> Tensor:
     """Compute MLA directly from the published Hugging Face formulas."""
     sequence_length = x.shape[-2]
     num_heads = module.num_heads

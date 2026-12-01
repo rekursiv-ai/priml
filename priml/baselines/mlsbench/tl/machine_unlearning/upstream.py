@@ -38,10 +38,7 @@ from priml.baselines.mlsbench.dl.vision.upstream import (
     tiny_model,
 )
 from priml.baselines.mlsbench.tl.machine_unlearning import reference
-from priml.baselines.mlsbench.tl.machine_unlearning.reference import (
-    MainTrace,
-    Step,
-)
+from priml.baselines.mlsbench.tl.machine_unlearning.reference import MainTrace, Step
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import rng_fingerprint
 
@@ -410,11 +407,7 @@ def upstream_full_size(
     model, draws = upstream_full_network(script, key)
     arch, _, _ = reference.SETTINGS[key]
     with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():
-        tiny = tiny_model(
-            cast(Upstream, script),
-            arch,
-            vision_reference.CLASSES,
-        )
+        tiny = tiny_model(cast(Upstream, script), arch, vision_reference.CLASSES)
         script.initialize_weights(tiny)
     record = {f"full/{key}/draws": draws} | vision_reference.setting_forward(tiny, key)
     return record, reference.cloned(model)

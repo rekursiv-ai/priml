@@ -90,10 +90,7 @@ GRAY_CASES: Final[
     (ops.smooth, lambda p: p.filter(ImageFilter.SMOOTH)),
     (lambda x: ops.grayscale(x)[None], lambda p: p.convert("L")),
     (lambda x: ops.posterize(x, 3), lambda p: ImageOps.posterize(p, 3)),
-    (
-        lambda x: ops.solarize(x, 127.5),
-        lambda p: pillow(functional.solarize)(p, 127.5),
-    ),
+    (lambda x: ops.solarize(x, 127.5), lambda p: pillow(functional.solarize)(p, 127.5)),
     (ops.autocontrast, ImageOps.autocontrast),
     (ops.equalize, ImageOps.equalize),
 ]
@@ -180,11 +177,7 @@ def test_a_translation_matches_pillow_through_its_scaling_path(
 
 @pytest.mark.parametrize("angle", [0.0, 17.0, -100.0, 180.0, 90.0, 270.0, 360.0])
 def test_a_rotation_matches_pillow(angle: float) -> None:
-    assert_pillow(
-        lambda x: ops.rotate(x, angle),
-        lambda p: p.rotate(angle),
-        image(),
-    )
+    assert_pillow(lambda x: ops.rotate(x, angle), lambda p: p.rotate(angle), image())
 
 
 @pytest.mark.parametrize("angle", [90.0, 270.0])

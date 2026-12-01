@@ -7,10 +7,7 @@ from torch import nn
 
 import torch
 
-from priml.baselines.rsna_knee.imaging import (
-    anatomical_mirror,
-    unchanged,
-)
+from priml.baselines.rsna_knee.imaging import anatomical_mirror, unchanged
 from priml.baselines.rsna_knee.inference import (
     PublicRecipe,
     RankGroup,

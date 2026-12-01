@@ -442,9 +442,7 @@ class TrainingPreparation:
         )
         """Complete original labelled raw spectral data."""
 
-        pool: Path = Path(
-            "inputs/datasets/ahmedberatozer/casmi26-v2-pool",
-        )
+        pool: Path = Path("inputs/datasets/ahmedberatozer/casmi26-v2-pool")
         """Provided numeric pool and training structure/fingerprint data."""
 
         identities: IdentityTable.Config = field(default_factory=IdentityTable.Config)
@@ -507,8 +505,7 @@ class TrainingPreparation:
                 )
             preserved = Path(
                 tempfile.mkdtemp(
-                    prefix=f"{output.name}.incomplete-",
-                    dir=output.parent,
+                    prefix=f"{output.name}.incomplete-", dir=output.parent
                 ),
             )
             output.rename(preserved / "previous")
@@ -609,11 +606,7 @@ class TrainingPreparation:
     def _sources(self) -> dict[str, str]:
         return {
             name: sha256_file(_CWD / name)
-            for name in (
-                "data.py",
-                "chemistry.py",
-                "custom_types.py",
-            )
+            for name in ("data.py", "chemistry.py", "custom_types.py")
         }
 
 

@@ -41,11 +41,7 @@ from torch import Tensor
 
 import torch
 
-from priml.baselines.nanochat.data import (
-    NanoChatBatch,
-    NanoChatData,
-    PackedTokenStream,
-)
+from priml.baselines.nanochat.data import NanoChatBatch, NanoChatData, PackedTokenStream
 from priml.baselines.nanochat.scripts.karpathy_upstream import clone_upstream
 from priml.baselines.nanochat.scripts.prepare_data import prepare
 

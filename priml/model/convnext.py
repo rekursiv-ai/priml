@@ -173,19 +173,12 @@ class ConvNeXtBlock(nn.Module):
         _: KW_ONLY
 
         conv_dw: Conv2d.Config = field(
-            default_factory=lambda: Conv2d.Config(
-                kernel_size=7,
-                padding=3,
-                bias=True,
-            ),
+            default_factory=lambda: Conv2d.Config(kernel_size=7, padding=3, bias=True),
         )
         """Depthwise spatial convolution and its initialization."""
 
         norm: Makeable[TensorModule] = field(
-            default_factory=lambda: LayerNorm.Config(
-                eps=1e-6,
-                elementwise_affine=True,
-            ),
+            default_factory=lambda: LayerNorm.Config(eps=1e-6, elementwise_affine=True),
         )
         """Normalization of the channel-last convolution output."""
 
@@ -310,9 +303,7 @@ class ConvNeXtBlock(nn.Module):
         self.gamma = (
             None
             if config.layer_scale is None
-            else nn.Parameter(
-                config.layer_scale * torch.ones(config.channels_in),
-            )
+            else nn.Parameter(config.layer_scale * torch.ones(config.channels_in))
         )
         self.drop_path = config.drop_path
         self._layer_scale = 0.0 if config.layer_scale is None else config.layer_scale
@@ -489,10 +480,7 @@ class ConvNeXtHead(nn.Module):
         """Final spatial-map channel width."""
 
         norm: Makeable[TensorModule] = field(
-            default_factory=lambda: LayerNorm.Config(
-                eps=1e-6,
-                elementwise_affine=True,
-            ),
+            default_factory=lambda: LayerNorm.Config(eps=1e-6, elementwise_affine=True),
         )
         """Normalization applied after global average pooling."""
 
@@ -657,12 +645,7 @@ class ConvNeXt(nn.Module):
             )
             offset = 0
             for index, (stage, channels, count) in enumerate(
-                zip(
-                    stages,
-                    self.channels_hidden,
-                    counts,
-                    strict=True,
-                ),
+                zip(stages, self.channels_hidden, counts, strict=True),
             ):
                 stage.channels_in = self.channels_hidden[max(0, index - 1)]
                 stage.channels_out = channels

@@ -583,10 +583,7 @@ def test_nonfinite_pixels_and_two_pixel_affine_denominators(
         ValueError,
         match=r"^DICOM modality-scaled pixels are nonfinite\.$",
     ):
-        canonical_frame(
-            np.full(shape, float("nan"), dtype=np.float32),
-            FrameGeometry(),
-        )
+        canonical_frame(np.full(shape, float("nan"), dtype=np.float32), FrameGeometry())
     assert np.array_equal(
         canonical_frame(np.zeros(shape, dtype=np.float32), FrameGeometry()).affine,
         np.diag([1.0, 1.0, 0.0]),
@@ -2033,10 +2030,7 @@ def test_resize_subtracts_pixels_in_float64_before_one_rounding() -> None:
     # difference rounds to -2. Columns 4 -> 2 and rows 2 -> 3 take midpoints.
     assert (
         np.array([1 + 2**-23, 2**-24 - 1], dtype=np.float64).tobytes()
-        == np.array(
-            [1 + 2.0**-23, 2.0**-24 - 1],
-            dtype=np.float64,
-        ).tobytes()
+        == np.array([1 + 2.0**-23, 2.0**-24 - 1], dtype=np.float64).tobytes()
     )
     high, low = 1 + 2.0**-23, 2.0**-24 - 1
     image = np.array([[high, low, high, high], [0.0, 0.0, low, low]], dtype=np.float32)

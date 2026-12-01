@@ -277,11 +277,7 @@ class ImageNetTrainStep(TrainStep):
         """Resize to the epoch's resolution; a no-op when already there."""
         if media.shape[-1] == resolution and media.shape[-2] == resolution:
             return media
-        return functional.interpolate(
-            media,
-            size=(resolution, resolution),
-            mode="area",
-        )
+        return functional.interpolate(media, size=(resolution, resolution), mode="area")
 
     def _loss(self, logits: Tensor, label: Tensor) -> Tensor:
         """Return per-example smoothed cross-entropy."""

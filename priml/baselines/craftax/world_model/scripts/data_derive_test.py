@@ -25,19 +25,12 @@ from priml.baselines.craftax.world_model.archive import (
     write_corpus,
     write_shard,
 )
-from priml.baselines.craftax.world_model.capture.seeds import (
-    TRAIN,
-    VALIDATION,
-)
-from priml.baselines.craftax.world_model.capture.worker import (
-    shard_directory,
-)
+from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
+from priml.baselines.craftax.world_model.capture.worker import shard_directory
 from priml.baselines.craftax.world_model.data import ReplayStream
 from priml.baselines.craftax.world_model.index import FLOOR_AUX, FLOORS
 from priml.baselines.craftax.world_model.scripts import data_derive
-from priml.baselines.craftax.world_model.snapshots_test import (
-    replay_twin,
-)
+from priml.baselines.craftax.world_model.snapshots_test import replay_twin
 
 
 def test_each_arm_takes_its_share_of_whole_episodes_from_every_shard(
@@ -191,9 +184,7 @@ def test_a_cap_at_a_multiple_of_256_ends_at_the_hash_the_episode_holds(
     assert (len(cut.actions), cut.truncated) == (256, True)
 
 
-def test_an_archive_root_pools_every_published_training_episode(
-    tmp_path: Path,
-) -> None:
+def test_an_archive_root_pools_every_published_training_episode(tmp_path: Path) -> None:
     source = _source(tmp_path)
     entries = data_derive.derive(
         [tmp_path / "src"],

@@ -20,11 +20,7 @@ import numpy as np
 import torch
 
 from priml.baselines.motor_imagery.custom_types import FoldPolicy
-from priml.baselines.motor_imagery.data import (
-    NUM_CLASSES,
-    Trial,
-    write_submission,
-)
+from priml.baselines.motor_imagery.data import NUM_CLASSES, Trial, write_submission
 from priml.baselines.motor_imagery.folds import GroupedFolds
 from priml.baselines.motor_imagery.metric import EEGAccuracy, pooled_accuracy
 from priml.baselines.motor_imagery.train_loop import MotorImageryLoop

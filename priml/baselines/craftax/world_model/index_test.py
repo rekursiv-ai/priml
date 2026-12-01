@@ -197,10 +197,7 @@ def test_load_index_defaults_to_the_measured_fastest_pool(
         selected.append(workers)
         return [expected]
 
-    monkeypatch.setattr(
-        "priml.baselines.craftax.world_model.index.map_chunks",
-        chunks,
-    )
+    monkeypatch.setattr("priml.baselines.craftax.world_model.index.map_chunks", chunks)
     line = ManifestLine(
         shard="shard-000000",
         episodes=1,

@@ -497,17 +497,11 @@ class TestParquetAndTarSourceGarbageCollection:
         shard1_samples = [s for s in samples if s["shard_index"] == 1]
 
         # Within same shard, handles should be the same.
-        assert id(_tar_handle(shard0_samples[0])) == id(
-            _tar_handle(shard0_samples[1]),
-        )
-        assert id(_tar_handle(shard1_samples[0])) == id(
-            _tar_handle(shard1_samples[1]),
-        )
+        assert id(_tar_handle(shard0_samples[0])) == id(_tar_handle(shard0_samples[1]))
+        assert id(_tar_handle(shard1_samples[0])) == id(_tar_handle(shard1_samples[1]))
 
         # Across shards, handles should be different.
-        assert id(_tar_handle(shard0_samples[0])) != id(
-            _tar_handle(shard1_samples[0]),
-        )
+        assert id(_tar_handle(shard0_samples[0])) != id(_tar_handle(shard1_samples[0]))
 
 
 class TestParquetAndTarSourceShardErrors:

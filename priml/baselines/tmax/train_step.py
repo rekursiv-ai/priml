@@ -262,10 +262,7 @@ class TMaxDPPOTrainStep(TrainStep):
             """Resolve working and export paths before building the step."""
             self.working_dir = resolve_working_dir(self.base_dir, self.working_dir)
             if self.export_dir is not None:
-                self.export_dir = resolve_working_dir(
-                    self.working_dir,
-                    self.export_dir,
-                )
+                self.export_dir = resolve_working_dir(self.working_dir, self.export_dir)
             return super().finalize()
 
         optimizer: Makeable[Callable[..., torch.optim.Optimizer]] = field(
@@ -575,13 +572,7 @@ class TMaxDPPOTrainStep(TrainStep):
             raise ValueError(f"Expected one packed row, got tokens {tokens.shape}.")
         if not all(
             value.shape == tokens.shape
-            for value in (
-                positions,
-                segments,
-                response_mask,
-                behavior,
-                advantages,
-            )
+            for value in (positions, segments, response_mask, behavior, advantages)
         ):
             raise ValueError("Packed row tensors must all have the same shape.")
 
@@ -609,12 +600,7 @@ class TMaxDPPOTrainStep(TrainStep):
             0
         ]
         shifted_advantages = advantages[1:]
-        shifted_current = torch.nan_to_num(
-            current,
-            nan=1.0,
-            posinf=1.0,
-            neginf=1.0,
-        )
+        shifted_current = torch.nan_to_num(current, nan=1.0, posinf=1.0, neginf=1.0)
         ratio = importance_ratio(shifted_current, shifted_behavior)
         policy_mask, divergence = dppo_mask(
             new_logprobs=shifted_current,
@@ -642,11 +628,7 @@ class TMaxDPPOTrainStep(TrainStep):
             # float32 so the loop can stack it with the float loss scalars.
             "response_tokens": valid.sum(dtype=torch.float32),
         }
-        return {
-            "loss": scalar,
-            "model": current.detach(),
-            "metrics": metrics,
-        }
+        return {"loss": scalar, "model": current.detach(), "metrics": metrics}
 
 
 def _checkpoint_metadata(checkpoint: Path) -> dict[str, object]:
@@ -790,9 +772,7 @@ def _merge_results(
         metrics[name] = (means * torch.stack(tokens)).sum() / token_count
     return {
         "loss": torch.stack(losses).sum(),
-        "model": torch.cat(
-            [result["model"].reshape(-1) for result in results],
-        ),
+        "model": torch.cat([result["model"].reshape(-1) for result in results]),
         "metrics": metrics,
     }
 

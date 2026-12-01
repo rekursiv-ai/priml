@@ -251,10 +251,7 @@ def test_solver_preserves_initial_dtype_at_every_objective_evaluation[
     fitted, updates = (
         LBFGS.Config(max_iter=3)
         .make()
-        .minimize(
-            objective,
-            initial=np.array([2.0, -3.0], dtype=dtype),
-        )
+        .minimize(objective, initial=np.array([2.0, -3.0], dtype=dtype))
     )
     assert updates > 0
     assert len(objective.calls) > 1

@@ -40,9 +40,7 @@ from priml.baselines.craftax.world_model.feature_test import (
     _two_layer_model,
 )
 from priml.baselines.craftax.world_model.scripts import feature_gates
-from priml.baselines.craftax.world_model.scripts.engine_checks_test import (
-    _corpus,
-)
+from priml.baselines.craftax.world_model.scripts.engine_checks_test import _corpus
 from priml.baselines.craftax.world_model.scripts.feature_gates import (
     GraphedStep,
     HeldHistory,
@@ -406,11 +404,7 @@ def _install(monkeypatch: pytest.MonkeyPatch) -> CpuTorch:
     monkeypatch.setattr(
         FeatureEngine,
         "__call__",
-        partialmethod(
-            _recorded_call,
-            cuda=fake.cuda,
-            original=FeatureEngine.__call__,
-        ),
+        partialmethod(_recorded_call, cuda=fake.cuda, original=FeatureEngine.__call__),
     )
     return fake
 
@@ -493,11 +487,7 @@ class _FirstLayerZero:
         return self.masked(q, keys, values, seqused)
 
 
-def _failing_gap(
-    engine: FeatureEngine,
-    *,
-    attention: object,
-) -> dict[str, float]:
+def _failing_gap(engine: FeatureEngine, *, attention: object) -> dict[str, float]:
     """Return a gap whose kernel is further from float32 than SDPA."""
     del engine, attention
     return {

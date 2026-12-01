@@ -121,10 +121,7 @@ def average_linkage(distances: NDArray[np.float64]) -> NDArray[np.float64]:
     return tree
 
 
-def distance_clusters(
-    tree: NDArray[np.float64],
-    threshold: float,
-) -> NDArray[np.int32]:
+def distance_clusters(tree: NDArray[np.float64], threshold: float) -> NDArray[np.int32]:
     """Assign each leaf a flat cluster whose merges all lie at or below `threshold`.
 
     Numbering follows SciPy's `cluster_monocrit` walk: depth first, left

@@ -19,10 +19,7 @@ if TYPE_CHECKING:
     from priml.data.custom_types import FilterableSample
 
 
-__all__ = [
-    "add_filter_reason",
-    "read_filter_reasons",
-]
+__all__ = ["add_filter_reason", "read_filter_reasons"]
 
 
 logger = logging.getLogger(__name__)

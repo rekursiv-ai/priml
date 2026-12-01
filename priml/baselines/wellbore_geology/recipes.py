@@ -154,7 +154,7 @@ class Family:
             ):
                 backbone.checkpoint = Path(
                     backbone.checkpoint.format(
-                        dataset_directory=self.dataset_directory,
+                        dataset_directory=self.dataset_directory
                     ),
                 )
             train = self.training.dataset.loader.dataset.observations

@@ -237,11 +237,7 @@ def log_stablemax_via_probabilities(x: Tensor, dim: int = -1) -> Tensor:
 
     """
     negative = torch.where(x < 0, x, torch.zeros_like(x))
-    stable = torch.where(
-        x < 0,
-        1 / (1 - negative + 1e-30),
-        x + 1,
-    )
+    stable = torch.where(x < 0, 1 / (1 - negative + 1e-30), x + 1)
     probabilities = stable / stable.sum(dim=dim, keepdim=True)
     return probabilities.log()
 

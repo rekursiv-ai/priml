@@ -24,11 +24,7 @@ from torch.nn import functional
 
 import torch
 
-from priml.cost import (
-    Cost,
-    nbytes,
-    resolve_dtype,
-)
+from priml.cost import Cost, nbytes, resolve_dtype
 from priml.kernel import jit_kernel
 from priml.model.custom_types import DepthIndex, ShardStyle
 from priml.model.init import InitFn, call_init, normal, truncated_normal
@@ -474,11 +470,7 @@ class MultiHotEmbedding(nn.Module):
             .long()
             .reshape(-1, width)
         )
-        total = torch.zeros(
-            self.weight.shape,
-            dtype=torch.int64,
-            device=input.device,
-        )
+        total = torch.zeros(self.weight.shape, dtype=torch.int64, device=input.device)
         for field in range(fields):
             total.index_add_(0, ids[:, field] + self.offsets[field], fixed)
         return (total.double() * 2.0**-24).float().to(self.weight.dtype)
@@ -705,10 +697,7 @@ def _embed_triton(  # noqa: PLR0917 -- The signature is the kernel's positional 
     live_scalar = scalar < num_scalars
     language.store(
         features + num_cells * width + scalar,
-        language.load(
-            observation + num_cells * num_fields + scalar,
-            mask=live_scalar,
-        ),
+        language.load(observation + num_cells * num_fields + scalar, mask=live_scalar),
         mask=live_scalar,
     )
 

@@ -40,10 +40,7 @@ if TYPE_CHECKING:
         (target_rectified_flow, log_sigma_from_log_snr_per_rectified_flow),
     ],
 )
-def test_target_x(
-    target_fn: TargetFn,
-    corrupt_fn: TensorFn,
-) -> None:
+def test_target_x(target_fn: TargetFn, corrupt_fn: TensorFn) -> None:
     torch.manual_seed(42)
     x_shape = 2, 4, 3, 6, 5
     _xem = torch.randn(size=(3, *x_shape))
@@ -87,10 +84,7 @@ def test_target_x(
         (target_rectified_flow, log_sigma_from_log_snr_per_rectified_flow),
     ],
 )
-def test_target_reconstruction(
-    target_fn: TargetFn,
-    corrupt_fn: TensorFn,
-) -> None:
+def test_target_reconstruction(target_fn: TargetFn, corrupt_fn: TensorFn) -> None:
     """With a perfect model, x_clean == x_original and eps_clean == eps_original."""
     torch.manual_seed(0)
     x_original = torch.randn(2, 3)
@@ -143,11 +137,7 @@ def test_target_reconstruction(
 
 @pytest.mark.parametrize(
     ("target_fn", "primal", "adjoint"),
-    [
-        (target_x, 3, 0),
-        (target_rectified_flow, 7, 0),
-        (target_v_x, 6, 1),
-    ],
+    [(target_x, 3, 0), (target_rectified_flow, 7, 0), (target_v_x, 6, 1)],
 )
 def test_target_cost_counts_elements_and_samples(
     target_fn: TargetFn,

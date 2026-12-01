@@ -147,9 +147,7 @@ def test_shuffle_factories_receive_resolved_cpu_device(
     original_arange = torch.arange
     original_randperm = torch.randperm
 
-    def traced_get_device(
-        device: torch.device | str | None = None,
-    ) -> torch.device:
+    def traced_get_device(device: torch.device | str | None = None) -> torch.device:
         resolved.append(device)
         return original_get_device(device)
 
@@ -171,11 +169,7 @@ def test_shuffle_factories_receive_resolved_cpu_device(
         observed.append(device)
         return original_randperm(n, device=device, generator=generator)
 
-    monkeypatch.setattr(
-        data,
-        "get_device",
-        traced_get_device,
-    )
+    monkeypatch.setattr(data, "get_device", traced_get_device)
     monkeypatch.setattr(torch, "arange", traced_arange)
     monkeypatch.setattr(torch, "randperm", traced_randperm)
     list(_data(dataset_dir, augment=False, seed=0).train_dataloader())
@@ -192,9 +186,7 @@ def test_named_generators_include_seed_epoch_and_batch(
     observed_devices: list[torch.device | str | None] = []
     original_generator = torch.Generator
 
-    def traced_generator(
-        device: torch.device | str | None = None,
-    ) -> torch.Generator:
+    def traced_generator(device: torch.device | str | None = None) -> torch.Generator:
         observed_devices.append(device)
         return original_generator(device=device)
 
@@ -245,9 +237,7 @@ def test_loaders_preserve_device_and_eval_recipe(dataset_dir: Path) -> None:
     assert eval_loader.augment_seed is None
 
 
-def test_seeded_shuffle_is_reproducible_and_epoch_varying(
-    dataset_dir: Path,
-) -> None:
+def test_seeded_shuffle_is_reproducible_and_epoch_varying(dataset_dir: Path) -> None:
     """One seed fixes each epoch's order, and consecutive epochs differ."""
     orders: list[list[Tensor]] = []
     for _ in range(2):
@@ -531,9 +521,7 @@ def test_a_negative_epoch_is_rejected(dataset_dir: Path) -> None:
         data.train_dataloader()
 
 
-def test_unseeded_augmentation_draws_from_the_ambient_stream(
-    dataset_dir: Path,
-) -> None:
+def test_unseeded_augmentation_draws_from_the_ambient_stream(dataset_dir: Path) -> None:
     def first(seed: int) -> Tensor:
         torch.manual_seed(seed)
         return next(iter(_data(dataset_dir, seed=0).train_dataloader()))["media"]
@@ -551,10 +539,7 @@ def test_a_new_loader_continues_the_live_loaders_epoch(dataset_dir: Path) -> Non
 def test_restored_epoch_increments_from_its_checkpoint(dataset_dir: Path) -> None:
     data = _data(dataset_dir, augment=False, seed=2)
     data.load_state_dict(
-        {
-            "epoch": 5,
-            "loader": {"epoch": 5, "active_epoch": None, "next_batch": 0},
-        },
+        {"epoch": 5, "loader": {"epoch": 5, "active_epoch": None, "next_batch": 0}},
     )
     loader = data.train_dataloader()
     assert loader.epoch == 5

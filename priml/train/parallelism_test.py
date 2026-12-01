@@ -388,11 +388,7 @@ def test_sum_gradients_reduces_one_parameter_on_its_device_and_subgroup(
     monkeypatch.setattr(parallelism, "global_device_mesh", lambda: mesh)
     monkeypatch.setattr(mesh, "get_group", get_group)
     calls: list[tuple[Tensor, dist.ReduceOp, object]] = []
-    monkeypatch.setattr(
-        dist,
-        "all_reduce",
-        functools.partial(_record_sum, calls=calls),
-    )
+    monkeypatch.setattr(dist, "all_reduce", functools.partial(_record_sum, calls=calls))
     model = nn.Linear(2, 3, bias=False)
     model.weight.grad = torch.ones_like(model.weight)
     config = SumGradients.Config()
@@ -462,11 +458,7 @@ def test_sum_gradients_reduces_registered_parameters_in_order(
     )
     monkeypatch.setattr(mesh, "size", lambda: 2)
     calls: list[tuple[Tensor, dist.ReduceOp, object]] = []
-    monkeypatch.setattr(
-        dist,
-        "all_reduce",
-        functools.partial(_record_sum, calls=calls),
-    )
+    monkeypatch.setattr(dist, "all_reduce", functools.partial(_record_sum, calls=calls))
     model = _TwoLinear()
     gradients: list[Tensor] = []
     for index, parameter in enumerate(model.parameters(), start=1):
@@ -877,24 +869,12 @@ def test_recursive_sharding_passes_child_and_root_plans(
         model,
     ]
     assert [kwargs for _module, kwargs in calls[:2]] == [
-        {
-            "mesh": mesh,
-            "mp_policy": strategy.mp_policy,
-            "reshard_after_forward": True,
-        },
-        {
-            "mesh": mesh,
-            "mp_policy": strategy.mp_policy,
-            "reshard_after_forward": True,
-        },
+        {"mesh": mesh, "mp_policy": strategy.mp_policy, "reshard_after_forward": True},
+        {"mesh": mesh, "mp_policy": strategy.mp_policy, "reshard_after_forward": True},
     ]
     assert calls[2] == (
         model,
-        {
-            "mesh": mesh,
-            "mp_policy": strategy.mp_policy,
-            "reshard_after_forward": False,
-        },
+        {"mesh": mesh, "mp_policy": strategy.mp_policy, "reshard_after_forward": False},
     )
     assert strategy.mp_policy is not None
     assert strategy.mp_policy.param_dtype == torch.bfloat16
@@ -949,11 +929,7 @@ def test_sharded_strategies_shard_before_placement(
     assert events == ["shard", "place", "shard", "place"]
     assert shard_calls[0] == (
         fully_model,
-        {
-            "mesh": mesh,
-            "mp_policy": fully.mp_policy,
-            "reshard_after_forward": False,
-        },
+        {"mesh": mesh, "mp_policy": fully.mp_policy, "reshard_after_forward": False},
     )
     assert isinstance(fully.mp_policy, MixedPrecisionPolicy)
     assert fully.mp_policy.param_dtype == torch.bfloat16
@@ -961,11 +937,7 @@ def test_sharded_strategies_shard_before_placement(
     assert fully.mp_policy.output_dtype == torch.float64
     assert shard_calls[1] == (
         hybrid_model,
-        {
-            "mesh": mesh,
-            "mp_policy": hybrid.mp_policy,
-            "reshard_after_forward": False,
-        },
+        {"mesh": mesh, "mp_policy": hybrid.mp_policy, "reshard_after_forward": False},
     )
     assert isinstance(hybrid.mp_policy, MixedPrecisionPolicy)
     assert hybrid.mp_policy.param_dtype == torch.bfloat16
@@ -1097,10 +1069,7 @@ def test_module_mp_policy_forces_batchnorm_fp32() -> None:
     drifts the stats. ``_module_mp_policy`` must return an all-float32 policy
     for BatchNorm while leaving the base policy untouched for other modules.
     """
-    base = MixedPrecisionPolicy(
-        param_dtype=torch.bfloat16,
-        reduce_dtype=torch.bfloat16,
-    )
+    base = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16)
     bn_policy = _module_mp_policy(nn.BatchNorm1d(8), base)
     assert bn_policy is not None
     assert bn_policy.param_dtype == torch.float32

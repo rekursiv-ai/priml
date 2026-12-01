@@ -160,10 +160,7 @@ class _UpstreamPrepareStub:
         self.Tokenizer = _TokenizerFactoryStub(tokenizer)
         self.loader_calls = loader_calls
 
-    def make_dataloader(
-        self,
-        *args: object,
-    ) -> Iterator[tuple[Tensor, Tensor, int]]:
+    def make_dataloader(self, *args: object) -> Iterator[tuple[Tensor, Tensor, int]]:
         self.loader_calls.append(args)
         return iter(())
 
@@ -433,10 +430,7 @@ def test_main_reports_identical_streams_without_network_or_disk(
         "device": "cpu",
         "num_train_shards": 5,
     }
-    assert loader_calls == [
-        (tokenizer, 2, 3, "train"),
-        (tokenizer, 2, 3, "val"),
-    ]
+    assert loader_calls == [(tokenizer, 2, 3, "train"), (tokenizer, 2, 3, "val")]
     assert compared == [("train", 1), ("val", 1)]
     assert capsys.readouterr().out == (
         "upstream: reference/prepare.py\n"
@@ -472,11 +466,7 @@ def test_main_reports_identical_streams_without_network_or_disk(
         compared.append((tag, batches))
         return []
 
-    monkeypatch.setattr(
-        karpathy_data_parity,
-        "compare_stream",
-        compare_identical,
-    )
+    monkeypatch.setattr(karpathy_data_parity, "compare_stream", compare_identical)
     assert karpathy_data_parity.main() == 0
     assert compared == [("train", 1), ("val", 1)]
     assert capsys.readouterr().out == (

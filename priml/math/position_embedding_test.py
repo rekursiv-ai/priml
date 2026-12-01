@@ -7,10 +7,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from priml.math.position_embedding import (
-    image_token_positions,
-    sincos_position_table,
-)
+from priml.math.position_embedding import image_token_positions, sincos_position_table
 
 
 def test_image_token_positions_put_cls_before_row_major_grid() -> None:

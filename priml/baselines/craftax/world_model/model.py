@@ -51,10 +51,7 @@ from priml.baselines.craftax.world_model.loss import (
     modality_loss,
     scalar_nll,
 )
-from priml.baselines.craftax.world_model.schema import (
-    FrameSchema,
-    craftax_schema,
-)
+from priml.baselines.craftax.world_model.schema import FrameSchema, craftax_schema
 from priml.cost import (
     Cost,
     cost,

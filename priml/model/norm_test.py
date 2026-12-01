@@ -409,11 +409,7 @@ def test_a_constant_feature_stays_finite() -> None:
         ("momentum", 1.0, r"^momentum must be in \[0, 1\)$"),
     ],
 )
-def test_an_invalid_setting_is_refused(
-    field: str,
-    value: float,
-    message: str,
-) -> None:
+def test_an_invalid_setting_is_refused(field: str, value: float, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         _norm(**{field: value})
 
@@ -453,74 +449,42 @@ def test_norm_infers_the_missing_width_and_rejects_unequal_widths(
 
 def test_rms_norm_config_pprint() -> None:
     config = RMSNorm.Config(4)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="rms_norm",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="rms_norm", config=config)
 
 
 def test_centered_rms_norm_config_pprint() -> None:
     config = CenteredRMSNorm.Config(4)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="centered_rms_norm",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="centered_rms_norm", config=config)
 
 
 def test_layer_norm_config_pprint() -> None:
     config = LayerNorm.Config(4)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="layer_norm",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="layer_norm", config=config)
 
 
 def test_batch_norm_config_pprint() -> None:
     config = BatchNorm.Config(4)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="batch_norm",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="batch_norm", config=config)
 
 
 def test_batch_renorm_config_pprint() -> None:
     config = BatchRenorm.Config(channels_in=4)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="batch_renorm",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="batch_renorm", config=config)
 
 
 def test_batch_norm2d_config_pprint() -> None:
     config = BatchNorm2d.Config(4)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="batch_norm2d",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="batch_norm2d", config=config)
 
 
 def test_group_norm2d_config_pprint() -> None:
     config = GroupNorm2d.Config(4, num_groups=2)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="group_norm2d",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="group_norm2d", config=config)
 
 
 def test_group_norm_config_pprint() -> None:
     config = GroupNorm.Config(4, num_groups=2)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="group_norm",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="group_norm", config=config)
 
 
 def test_rms_norm_bfb() -> None:

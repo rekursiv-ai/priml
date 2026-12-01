@@ -140,12 +140,7 @@ def test_state_round_trips() -> None:
     labels = torch.full((2, 9), 3, dtype=torch.int64)
     metric.update(_packed(labels.clone()), label=labels, valid_count=len(labels))
     state = metric.state_dict()
-    assert state == {
-        "solved": 2,
-        "puzzles": 2,
-        "cells_correct": 18,
-        "cells": 18,
-    }
+    assert state == {"solved": 2, "puzzles": 2, "cells_correct": 18, "cells": 18}
 
     restored = GridAccuracy.Config().make()
     restored.load_state_dict(state)
@@ -226,14 +221,8 @@ def test_compute_moves_counts_to_the_current_cuda_device(
             "priml.baselines.sudoku.metric.dist.is_initialized",
             lambda: True,
         )
-        scoped.setattr(
-            "priml.baselines.sudoku.metric.dist.get_backend",
-            lambda: "nccl",
-        )
-        scoped.setattr(
-            "priml.baselines.sudoku.metric.dist.all_reduce",
-            fake_all_reduce,
-        )
+        scoped.setattr("priml.baselines.sudoku.metric.dist.get_backend", lambda: "nccl")
+        scoped.setattr("priml.baselines.sudoku.metric.dist.all_reduce", fake_all_reduce)
         scoped.setattr(
             "priml.baselines.sudoku.metric.torch.cuda.current_device",
             lambda: 2,

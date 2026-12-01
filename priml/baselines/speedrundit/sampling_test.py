@@ -10,10 +10,7 @@ import pytest
 import torch
 
 from priml.baselines.speedrundit.model import ModelOutput
-from priml.baselines.speedrundit.sampling import (
-    sample_latents,
-    score_from_velocity,
-)
+from priml.baselines.speedrundit.sampling import sample_latents, score_from_velocity
 
 
 def test_score_from_linear_velocity_is_exact() -> None:

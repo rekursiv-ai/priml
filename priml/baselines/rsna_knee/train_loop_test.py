@@ -24,10 +24,7 @@ from priml.baselines.rsna_knee.data import FINDINGS
 from priml.baselines.rsna_knee.experiments import train_exp000
 from priml.baselines.rsna_knee.imaging import read_dicom
 from priml.baselines.rsna_knee.model import ImageNetEncoder
-from priml.baselines.rsna_knee.support_test import (
-    SyntheticPreparation,
-    dicom_file,
-)
+from priml.baselines.rsna_knee.support_test import SyntheticPreparation, dicom_file
 from priml.baselines.rsna_knee.train_loop import (
     RECEIPT,
     SELECTED_FILES,
@@ -132,10 +129,7 @@ def test_consumer_requires_exact_verified_selected_inventory(
     }
     if fault == "none":
         verify_inventory(raw, acquisition_dir=evidence, selected=selected)
-        stored = json_loads(
-            (evidence / RECEIPT).read_text(),
-            dict[str, object],
-        )
+        stored = json_loads((evidence / RECEIPT).read_text(), dict[str, object])
         assert stored["complete"] is True
     else:
         with pytest.raises(ValueError, match="inventory") as caught:
@@ -272,9 +266,7 @@ def test_cold_rendering_reads_headers_and_pixels(
     )
 
 
-def test_cold_rendering_refuses_missing_pixels_and_planes(
-    tmp_path: Path,
-) -> None:
+def test_cold_rendering_refuses_missing_pixels_and_planes(tmp_path: Path) -> None:
     config = _raw_fixture(tmp_path)
     with pytest.raises(FileNotFoundError, match="Missing DICOM"):
         config.make().run()
@@ -286,9 +278,7 @@ def test_cold_rendering_refuses_missing_pixels_and_planes(
         config.make()
 
 
-def test_cold_rendering_refuses_conflicting_patient_ids(
-    tmp_path: Path,
-) -> None:
+def test_cold_rendering_refuses_conflicting_patient_ids(tmp_path: Path) -> None:
     config = _raw_fixture(tmp_path)
     directory = tmp_path / "train_images" / "gold" / "series"
     directory.mkdir(parents=True)
@@ -359,9 +349,7 @@ def test_rendering_requires_complete_acquisition_before_decoding(
         other_root = tmp_path / "." / "other"
         config.input_dir = other_root
         other_root.mkdir()
-        (other_root / "train.csv").write_bytes(
-            (tmp_path / "train.csv").read_bytes(),
-        )
+        (other_root / "train.csv").write_bytes((tmp_path / "train.csv").read_bytes())
         (other_root / "train_series.csv").write_bytes(
             (tmp_path / "train_series.csv").read_bytes(),
         )
@@ -524,11 +512,7 @@ def _publish_inventory(
         actual.writerow(["name", "bytes", "crc32", "sha256"])
         for path in paths:
             payload = path.read_bytes() if path.is_file() else b""
-            row = [
-                str(path.relative_to(input_dir)),
-                len(payload),
-                zlib.crc32(payload),
-            ]
+            row = [str(path.relative_to(input_dir)), len(payload), zlib.crc32(payload)]
             expected.writerow(row)
             actual.writerow([*row, hashlib.sha256(payload).hexdigest()])
     (acquisition_dir / RECEIPT).write_text(

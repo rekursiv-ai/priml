@@ -32,12 +32,7 @@ from priml.baselines.rsna_knee.support_test import kind_blocks
 from priml.cost import cost, elementwise_cost, reduction_cost
 from priml.math.custom_types import TensorFn
 from priml.model.coatnet import CoAtNet, CoAtTransformer
-from priml.model.convnext import (
-    ConvNeXt,
-    ConvNeXtBlock,
-    ConvNeXtHead,
-    ConvNeXtStage,
-)
+from priml.model.convnext import ConvNeXt, ConvNeXtBlock, ConvNeXtHead, ConvNeXtStage
 from priml.model.linear import Linear
 from priml.model.resnet import ResNet
 from priml.model.sequential import Sequential
@@ -339,9 +334,7 @@ def test_r7_head_clamps_slot_and_view_codes_to_the_embedding_tables() -> None:
 
 
 @pytest.mark.parametrize("prior", [0.0, 1.0])
-def test_r7_head_clamps_the_implied_probability_before_its_logit(
-    prior: float,
-) -> None:
+def test_r7_head_clamps_the_implied_probability_before_its_logit(prior: float) -> None:
     model = _head_model()
     inputs = _head_inputs()
     with torch.no_grad():
@@ -354,12 +347,7 @@ def test_r7_head_clamps_the_implied_probability_before_its_logit(
     torch.testing.assert_close(gated - plain, shift, rtol=1e-5, atol=1e-5)
 
 
-def _extent_reference(
-    model: R7,
-    logits: Tensor,
-    meta: Tensor,
-    mask: Tensor,
-) -> Tensor:
+def _extent_reference(model: R7, logits: Tensor, meta: Tensor, mask: Tensor) -> Tensor:
     # Loop the released rule: view means, softmax over present views, span, planes.
     findings = len(model.state_counts)
     area = torch.zeros(len(logits), findings, dtype=torch.float64)
@@ -396,7 +384,7 @@ def _extent_reference(
             ).mean()
             plane = round(
                 float(
-                    torch.stack([meta[study, w, 7].double() for w in members]).mean(),
+                    torch.stack([meta[study, w, 7].double() for w in members]).mean()
                 ),
             )
             planes[plane] = torch.maximum(planes[plane], mean * span)
@@ -709,11 +697,7 @@ def _tiny_image() -> Tensor:
 
 
 def test_tiny_constructor_state_draws_and_features_match_their_golden() -> None:
-    with (
-        torch.random.fork_rng(devices=[]),
-        host_agnostic_numerics(),
-        torch.no_grad(),
-    ):
+    with torch.random.fork_rng(devices=[]), host_agnostic_numerics(), torch.no_grad():
         torch.manual_seed(19)
         with torch.random.fork_rng(devices=[]):
             model = _tiny_config().make().eval()
@@ -980,11 +964,7 @@ def test_encoder_checks_complete_checkpoint_and_strict_structure(
     path = tmp_path / "initializer.pt"
     torch.save(backbone.state_dict(), path)
     config = ImageNetEncoder.Config()
-    config.backbone = InlineConfig(
-        nn.Sequential,
-        nn.Linear(4, 5),
-        nn.Linear(5, 6),
-    )
+    config.backbone = InlineConfig(nn.Sequential, nn.Linear(4, 5), nn.Linear(5, 6))
     config.checkpoint.path = path
     config.checkpoint.sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
     config.classifier = "1"
@@ -1111,11 +1091,7 @@ def test_imagenet_encoder_loads_every_checkpoint_tensor_before_removing_classifi
     config.backbone = _tiny_config()
     config.checkpoint.path = path
     config.checkpoint.sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
-    with (
-        torch.random.fork_rng(devices=[]),
-        host_agnostic_numerics(),
-        torch.no_grad(),
-    ):
+    with torch.random.fork_rng(devices=[]), host_agnostic_numerics(), torch.no_grad():
         torch.manual_seed(19)
         encoder = config.make().eval()
         assert torch.equal(encoder(_tiny_image()), expected["constructor/features"])
@@ -1160,13 +1136,7 @@ def test_encoder_and_study_cost_match_complete_torch_architecture() -> None:
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_full_study_cost_owns_encoder_and_head_parameters(dtype: torch.dtype) -> None:
     config = Raptor.Config(backbone=ImageNetEncoder.Config())
-    measured = cost(
-        config,
-        input_grid=(32, 64),
-        seq_len=3,
-        batch_size=2,
-        dtype=dtype,
-    )
+    measured = cost(config, input_grid=(32, 64), seq_len=3, batch_size=2, dtype=dtype)
     # Torchvision's 28,589,128 includes a 768-to-1000 classifier, removed here.
     encoder = 28_589_128 - (768 * 1_000 + 1_000)
     head = 2 * 768 + 768 * 256 + 256 + 256 * 12 + 12 + 12 * 768 + 12

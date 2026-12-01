@@ -374,18 +374,14 @@ def test_wandb_explicit_name_overrides_slurm_job_name(
     assert kwargs["name"] == "my_run"
 
 
-def test_wandb_run_name_none_without_job_name(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_wandb_run_name_none_without_job_name(monkeypatch: pytest.MonkeyPatch) -> None:
     """No config name and no SLURM_JOB_NAME -> None (W&B auto-names)."""
     monkeypatch.delenv("SLURM_JOB_NAME", raising=False)
     kwargs = _init_kwargs(monkeypatch, WandbTracker.Config(project="trm"))
     assert kwargs["name"] is None
 
 
-def test_wandb_run_id_resumes_existing_run(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_wandb_run_id_resumes_existing_run(monkeypatch: pytest.MonkeyPatch) -> None:
     """A configured run_id resumes that exact run (id + resume='allow').
 
     Lets a standalone eval job append eval/* to the training run that produced
@@ -399,9 +395,7 @@ def test_wandb_run_id_resumes_existing_run(
     assert kwargs["resume"] == "allow"
 
 
-def test_wandb_no_run_id_opens_fresh_run(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_wandb_no_run_id_opens_fresh_run(monkeypatch: pytest.MonkeyPatch) -> None:
     """Empty run_id -> fresh run (id=None, resume=None)."""
     kwargs = _init_kwargs(monkeypatch, WandbTracker.Config(project="trm"))
     assert kwargs["id"] is None
@@ -572,10 +566,7 @@ def test_wandb_capture_console_disabled_does_not_rebind_logging_stdout(
         _bind_logging_to_current_stdout,
     )
 
-    _init_kwargs(
-        monkeypatch,
-        WandbTracker.Config(project="trm", capture_console=False),
-    )
+    _init_kwargs(monkeypatch, WandbTracker.Config(project="trm", capture_console=False))
 
     assert called is False  # pyrefly: ignore[unnecessary-comparison] -- pyrefly keeps the pre-call narrowing; the call mutates this state.
 
@@ -712,16 +703,8 @@ def test_wandb_replays_startup_logs_only_when_console_is_captured(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     replays: list[int] = []
-    monkeypatch.setattr(
-        tracker,
-        "bind_logging_to_current_stdout",
-        lambda: None,
-    )
-    monkeypatch.setattr(
-        tracker,
-        "replay_buffered_logs",
-        lambda: replays.append(1),
-    )
+    monkeypatch.setattr(tracker, "bind_logging_to_current_stdout", lambda: None)
+    monkeypatch.setattr(tracker, "replay_buffered_logs", lambda: replays.append(1))
     with caplog.at_level("INFO"):
         _init_kwargs(
             monkeypatch,
@@ -768,9 +751,7 @@ def test_wandb_creates_nested_working_directories(
     assert working_dir.is_dir()
 
 
-def test_wandb_logs_the_non_scalar_skip_once(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+def test_wandb_logs_the_non_scalar_skip_once(caplog: pytest.LogCaptureFixture) -> None:
     wandb_tracker, run = _wandb_tracker_with_fake_run()
     with caplog.at_level("DEBUG", logger=tracker.__name__):
         wandb_tracker.log_metrics({"score": 1.0, "extras": {"a": 1}}, step=0)
@@ -805,9 +786,7 @@ def test_file_tracker_writes_prefixed_scalar_json(
     Non-scalar values (an ``extras`` payload) are dropped; the file holds only
     numeric metrics, keyed by ``prefix + name`` (the format consumers read).
     """
-    tracker = FileTracker.Config(
-        working_dir=tmp_path / "metrics.json",
-    ).make()
+    tracker = FileTracker.Config(working_dir=tmp_path / "metrics.json").make()
 
     with caplog.at_level("INFO"):
         tracker.log_metrics(
@@ -1097,10 +1076,7 @@ def test_async_tracker_is_enabled_ordered_and_nonblocking_by_default() -> None:
 
     second_returned = Event()
     second = Thread(
-        target=lambda: (
-            tracker.log_metrics({"index": 2}, 2),
-            second_returned.set(),
-        ),
+        target=lambda: (tracker.log_metrics({"index": 2}, 2), second_returned.set()),
     )
     second.start()
     assert second_returned.wait(timeout=1.0)
@@ -1300,9 +1276,7 @@ def test_tracker_list_flushes_deferred_children_only() -> None:
     tracker_list.close()
 
 
-def test_tracker_list_scopes_wrapped_child_working_directory(
-    tmp_path: Path,
-) -> None:
+def test_tracker_list_scopes_wrapped_child_working_directory(tmp_path: Path) -> None:
     config = TrackerList.Config(
         base_dir=tmp_path,
         working_dir="run",

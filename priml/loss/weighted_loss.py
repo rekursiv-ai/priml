@@ -11,11 +11,7 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    traffic,
-)
+from priml.cost import Cost, cost, traffic
 from priml.loss.custom_types import LossOutput
 
 

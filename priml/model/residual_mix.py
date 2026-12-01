@@ -18,12 +18,7 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    nbytes,
-    reduction_cost,
-    resolve_dtype,
-)
+from priml.cost import Cost, nbytes, reduction_cost, resolve_dtype
 
 
 class ResidualMix(nn.Module):

@@ -55,11 +55,7 @@ def random_minibatch(
     action_mask[..., 0] = 1
     legal = action_mask.float()
     actions = (
-        torch.multinomial(
-            legal.reshape(-1, num_actions),
-            1,
-            generator=generator,
-        )
+        torch.multinomial(legal.reshape(-1, num_actions), 1, generator=generator)
         .reshape(rows, horizon)
         .float()
     )
@@ -125,11 +121,7 @@ def rule_outputs(rule: PPO, batch: dict[str, Tensor]) -> dict[str, Tensor]:
         holds the terms in ``TorchPPO.Config.LOSS_NAMES`` order.
 
     """
-    logprobs = rule.log_probs(
-        batch["decoded"],
-        batch["actions"],
-        batch["action_mask"],
-    )
+    logprobs = rule.log_probs(batch["decoded"], batch["actions"], batch["action_mask"])
     advantages, returns = rule.advantage(
         logprobs.values,
         batch["rewards"],
@@ -163,10 +155,6 @@ def rule_outputs(rule: PPO, batch: dict[str, Tensor]) -> dict[str, Tensor]:
 # only the correctly rounded product with ``bound`` rounds. ``randn`` is not portable:
 # its Box-Muller transform runs SLEEF's ``log``/``cos`` under AVX2 and libm's elsewhere
 # (up to 6 ULP apart).
-def _portable_uniform(
-    *shape: int,
-    bound: float,
-    generator: torch.Generator,
-) -> Tensor:
+def _portable_uniform(*shape: int, bound: float, generator: torch.Generator) -> Tensor:
     """Draw fp32 ``U(-bound, bound)`` whose bits are the same on every host."""
     return (torch.rand(shape, generator=generator) * 2 - 1) * bound

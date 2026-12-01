@@ -62,14 +62,8 @@ from priml.baselines.craftax.world_model.capture.control import (
     mark_started,
 )
 from priml.baselines.craftax.world_model.capture.env import Schedule
-from priml.baselines.craftax.world_model.capture.seeds import (
-    TRAIN,
-    VALIDATION,
-)
-from priml.baselines.craftax.world_model.capture.shards import (
-    ShardStream,
-    ShardWriter,
-)
+from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
+from priml.baselines.craftax.world_model.capture.shards import ShardStream, ShardWriter
 from priml.baselines.craftax.world_model.capture.source import (
     EpisodeSource,
     PolicySource,

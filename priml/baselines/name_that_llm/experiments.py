@@ -5,11 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from priml.baselines.name_that_llm.benchmark import Benchmark
-from priml.baselines.name_that_llm.model import (
-    CenteredHeads,
-    QwenHeads,
-    SvmBranch,
-)
+from priml.baselines.name_that_llm.model import CenteredHeads, QwenHeads, SvmBranch
 
 
 if TYPE_CHECKING:

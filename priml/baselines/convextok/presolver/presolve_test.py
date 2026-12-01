@@ -363,10 +363,7 @@ def _wide_indices(program: LinearProgram) -> LinearProgram:
     )
 
 
-def _stub_trivial_core(
-    monkeypatch: pytest.MonkeyPatch,
-    events: list[str],
-) -> None:
+def _stub_trivial_core(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> None:
     def record_close_bounds(state: core.Core) -> None:
         del state
         events.append("close_bounds")

@@ -385,19 +385,11 @@ def frequency_model(
         ("".join(alphabet[value] for value in piece), math.log(max(1, count) / total))
         for piece, count in zip(pieces, counts, strict=True)
     ]
-    model = tokenizers.Tokenizer(
-        models.Unigram(vocab),
-    )
+    model = tokenizers.Tokenizer(models.Unigram(vocab))
     model.pre_tokenizer = pre_tokenizers.Sequence(
         [
-            pre_tokenizers.Split(
-                tokenizers.Regex(split_pattern),
-                behavior="isolated",
-            ),
-            pre_tokenizers.ByteLevel(
-                add_prefix_space=False,
-                use_regex=False,
-            ),
+            pre_tokenizers.Split(tokenizers.Regex(split_pattern), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
         ],
     )
     model.decoder = decoders.ByteLevel()
@@ -482,9 +474,7 @@ class ByteLevelTokenizer:
             ids = encoded.ids
             if self.backend.decode(ids, skip_special_tokens=False) != text:
                 raise ValueError("The tokenizer failed literal document round-trip.")
-            if cast(int, self.token_bytes_literal[ids].sum()) != len(
-                text.encode(),
-            ):
+            if cast(int, self.token_bytes_literal[ids].sum()) != len(text.encode()):
                 raise ValueError("Token pieces do not conserve literal UTF-8 bytes.")
             output.append([self.bos_token_id, *ids])
         return output
@@ -511,9 +501,8 @@ def _pruned_piece_indices(scores: list[float], *, ordinary: int) -> list[int]:
     return sorted(
         [
             *range(256),
-            *sorted(
-                range(256, len(scores)),
-                key=lambda index: (-scores[index], index),
-            )[: ordinary - 256],
+            *sorted(range(256, len(scores)), key=lambda index: (-scores[index], index))[
+                : ordinary - 256
+            ],
         ],
     )

@@ -107,8 +107,7 @@ to `train_step.py`:
 
 ```python
 cfg.step.optimizer = PartialConfig(
-    single_group,
-    build=PartialConfig(my_optimizer, lr=1e-3),
+    single_group, build=PartialConfig(my_optimizer, lr=1e-3)
 )
 ```
 

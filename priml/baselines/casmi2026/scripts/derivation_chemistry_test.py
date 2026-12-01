@@ -9,9 +9,7 @@ import pytest
 
 from priml.baselines.casmi2026.isolated import IDENTITY_RDKIT, Reaction
 from priml.baselines.casmi2026.scripts import derivation_chemistry
-from priml.baselines.casmi2026.scripts.derivation_chemistry import (
-    DerivationChemistry,
-)
+from priml.baselines.casmi2026.scripts.derivation_chemistry import DerivationChemistry
 
 
 if TYPE_CHECKING:
@@ -27,12 +25,7 @@ def _extra() -> SimpleNamespace:
         return None
 
     def bit_info() -> dict[int, list[tuple[int, int]]]:
-        return {
-            10: [(0, 0), (1, 0)],
-            11: [(0, 1)],
-            12: [(0, 3)],
-            13: [(1, 2)],
-        }
+        return {10: [(0, 0), (1, 0)], 11: [(0, 1)], 12: [(0, 3)], 13: [(1, 2)]}
 
     return SimpleNamespace(AllocateBitInfoMap=allocate, GetBitInfoMap=bit_info)
 
@@ -67,22 +60,13 @@ class _ParsedMolecule:
         self.smiles = smiles
 
 
-def _product(
-    name: str,
-    *,
-    atoms: int = 3,
-    site: int | None = None,
-) -> SimpleNamespace:
+def _product(name: str, *, atoms: int = 3, site: int | None = None) -> SimpleNamespace:
     mapped = (
         [_atom(), _atom(old_mapno=1, react_atom_idx=site)]
         if site is not None
         else [_atom(old_mapno=2, react_atom_idx=9)]
     )
-    return _Product(
-        name=name,
-        GetNumAtoms=lambda: atoms,
-        GetAtoms=lambda: mapped,
-    )
+    return _Product(name=name, GetNumAtoms=lambda: atoms, GetAtoms=lambda: mapped)
 
 
 def _reaction(groups: list[tuple[SimpleNamespace, ...]] | None) -> SimpleNamespace:

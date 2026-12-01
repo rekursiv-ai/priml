@@ -41,13 +41,7 @@ class _RolloutSpy:
         self.halt = halt
         self.call_count = 0
         self.received: (
-            tuple[
-                object,
-                torch.Tensor,
-                int,
-                FeedbackCarry | None,
-                Mapping[str, object],
-            ]
+            tuple[object, torch.Tensor, int, FeedbackCarry | None, Mapping[str, object]]
             | None
         ) = None
 
@@ -170,9 +164,7 @@ def test_eval_rollout_passes_the_pool_carry_and_prefix_kwargs(
     assert pool is not None
     assert pool.carry is not None
     media = torch.randint(2, 11, (4, 81))
-    prefix_kwargs: _TestPrefixKwargs = {
-        "puzzle_identifiers": torch.arange(4),
-    }
+    prefix_kwargs: _TestPrefixKwargs = {"puzzle_identifiers": torch.arange(4)}
     logits = torch.zeros(4, 81, 11)
     halt = torch.zeros(4)
     spy = _RolloutSpy(logits, halt)
@@ -197,9 +189,7 @@ def test_eval_rollout_passes_prefix_kwargs_without_an_act_pool() -> None:
     step.net.eval()
     media = torch.randint(2, 11, (4, 81))
     puzzle_identifiers = torch.arange(1, 5, dtype=torch.int32)
-    prefix_kwargs: _TestPrefixKwargs = {
-        "puzzle_identifiers": puzzle_identifiers,
-    }
+    prefix_kwargs: _TestPrefixKwargs = {"puzzle_identifiers": puzzle_identifiers}
     expected = step.net(media, **prefix_kwargs)
 
     logits, halt = step._eval_rollout(media, prefix_kwargs)

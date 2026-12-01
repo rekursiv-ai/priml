@@ -118,11 +118,7 @@ def test_shooting_recovers_clean_stationary_motion_and_rejects_other_physics() -
 
 @pytest.mark.parametrize(
     "change",
-    [
-        {"recent_steps": (4, 10)},
-        {"segment_steps": (40, 60)},
-        {"changes": (0.5, 0.4)},
-    ],
+    [{"recent_steps": (4, 10)}, {"segment_steps": (40, 60)}, {"changes": (0.5, 0.4)}],
 )
 def test_invalid_geometry_is_rejected(change: dict[str, object]) -> None:
     with pytest.raises(ValueError, match="must be valid"):

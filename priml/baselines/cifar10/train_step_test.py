@@ -161,10 +161,7 @@ def test_adamw_stack_is_a_single_optimizer() -> None:
 
 def test_schedule_warms_up_then_decays() -> None:
     step = object.__new__(Cifar10TrainStep)
-    step.config = Cifar10TrainStep.Config(
-        total_train_steps=100,
-        warmup_fraction=0.1,
-    )
+    step.config = Cifar10TrainStep.Config(total_train_steps=100, warmup_fraction=0.1)
     step.schedule = cosine
     step.timer_step = CheckpointableStepTimer()
     step.optimizer = cast(
@@ -496,10 +493,7 @@ def test_adamw_train_steps_bfb() -> None:
 
 
 def test_muon_train_steps_bfb() -> None:
-    _assert_train_bfb(
-        testdata_name="muon_three_steps",
-        optimizer=muon_optimizer(),
-    )
+    _assert_train_bfb(testdata_name="muon_three_steps", optimizer=muon_optimizer())
 
 
 # Wrapping a train step rather than a forward is what makes the golden cover the recipe:

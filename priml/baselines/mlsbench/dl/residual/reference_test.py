@@ -142,9 +142,7 @@ def test_the_port_record_holds_every_stored_key_of_its_variants(
     monkeypatch.setattr(reference, "draws_record", draws_record)
 
     def lockstep_record(name: str) -> dict[str, torch.Tensor]:
-        return stored(
-            f"lockstep/{name}/",
-        )
+        return stored(f"lockstep/{name}/")
 
     monkeypatch.setattr(reference, "lockstep_record", lockstep_record)
     expected = {

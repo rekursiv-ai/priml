@@ -72,11 +72,7 @@ from priml.model.swiglu import SwiGLU, gelu, relu
 from priml.model.transformer.block import TransformerBlock
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.cost import assert_cost_matches_torch
-from priml.testing.golden import (
-    assert_tensor_golden,
-    mismatches,
-    rng_fingerprint,
-)
+from priml.testing.golden import assert_tensor_golden, mismatches, rng_fingerprint
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent

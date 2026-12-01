@@ -17,9 +17,7 @@ import torch
 import torch.distributed as dist
 
 from priml.baselines.arcagi import experiments
-from priml.baselines.arcagi.data import (
-    ArcInstanceMetadata,
-)
+from priml.baselines.arcagi.data import ArcInstanceMetadata
 from priml.baselines.arcagi.model import ConvSwiGLU, RotaryBlock
 from priml.baselines.arcagi.train_step import (
     AfterOptimizerPoolTransition,
@@ -1136,9 +1134,7 @@ def test_three_step_source_golden_rejects_extra_persistent_model_state(
 
     def read_with_extra_model_key(path: Path) -> dict[str, Tensor]:
         records = dict(original_read_tensors(path))
-        records["init/model/inner.layers.99.mlp.down_proj.weight"] = torch.zeros(
-            (2, 3),
-        )
+        records["init/model/inner.layers.99.mlp.down_proj.weight"] = torch.zeros((2, 3))
         return records
 
     monkeypatch.setattr(
@@ -1318,10 +1314,7 @@ def _source_replay_config() -> PooledActTrainStep.Config:
     return step
 
 
-def _record_namespace(
-    record: Mapping[str, Tensor],
-    prefix: str,
-) -> dict[str, Tensor]:
+def _record_namespace(record: Mapping[str, Tensor], prefix: str) -> dict[str, Tensor]:
     """Return one slash-delimited source record namespace."""
     marker = f"{prefix}/"
     return {
@@ -1710,12 +1703,8 @@ def test_before_backward_streaming_transition_preserves_forward_values() -> None
     config.pool = StreamingPool.Config(batch_size=2, max_steps=1)
     config.pool_transition = BeforeBackwardPoolTransition.Config()
     step = PortSubject.from_config(config).step
-    media = torch.tensor(
-        [[2, 3, 0], [3, 2, 0], [2, 2, 0], [3, 3, 0]],
-    )
-    labels = torch.tensor(
-        [[3, 2, -100], [2, 3, -100], [3, 3, -100], [2, 2, -100]],
-    )
+    media = torch.tensor([[2, 3, 0], [3, 2, 0], [2, 2, 0], [3, 3, 0]])
+    labels = torch.tensor([[3, 2, -100], [2, 3, -100], [3, 3, -100], [2, 2, -100]])
 
     step.train_step(media=media, label=labels, valid_count=4)
 

@@ -11,12 +11,7 @@ else lands in `**kwargs: object` and goes to its children unchanged.
 
 ```python
 def cost(
-    self,
-    *,
-    seq_len: int,
-    batch_size: int,
-    dtype: torch.dtype | None,
-    **kwargs: object,
+    self, *, seq_len: int, batch_size: int, dtype: torch.dtype | None, **kwargs: object
 ) -> Cost:
     return (
         cost(self.norm, seq_len=seq_len, batch_size=batch_size, dtype=dtype, **kwargs)

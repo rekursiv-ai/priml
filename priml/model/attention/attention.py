@@ -12,12 +12,7 @@ from torch.distributed.tensor import DTensor
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    matmul_cost,
-    nbytes,
-)
+from priml.cost import Cost, cost, matmul_cost, nbytes
 from priml.model.attention.kernel import SdpaFused
 from priml.model.attention.kvcache import KVCache
 from priml.model.attention.rope import RoPE, rotation_cost
@@ -237,11 +232,7 @@ class AttentionProjections(nn.Module):
                         dtype=dt,
                         **kwargs,
                     )
-                    qkv += replace(
-                        memory_projection,
-                        params=0,
-                        params_active=0,
-                    )
+                    qkv += replace(memory_projection, params=0, params_active=0)
             out = (
                 matmul_cost(
                     channels_in=inner,

@@ -47,10 +47,7 @@ from priml.loss.policy_gradient import (
 if TYPE_CHECKING:
     from priml.baselines.craftax.learners.update import LearnerStep
     from priml.baselines.craftax.model import Policy
-    from priml.baselines.craftax.train_step import (
-        CraftaxTrainStep,
-        LearnerRollout,
-    )
+    from priml.baselines.craftax.train_step import CraftaxTrainStep, LearnerRollout
 
 
 class ShuffledTrajectories(ShuffledTransitions):
@@ -178,11 +175,7 @@ class ShuffledTrajectories(ShuffledTransitions):
         return total / minibatches.shape[0]
 
     @override
-    def loss(
-        self,
-        step: LearnerStep,
-        rollout: LearnerRollout,
-    ) -> tuple[Tensor, Tensor]:
+    def loss(self, step: LearnerStep, rollout: LearnerRollout) -> tuple[Tensor, Tensor]:
         """Score the rollout's first ``rows`` agents, unshuffled, without the backward.
 
         Args:

@@ -60,9 +60,7 @@ from treekle import json_loads, to_plain
 
 import torch
 
-from priml.baselines.craftax.world_model.experiments import (
-    WorldModelLoop,
-)
+from priml.baselines.craftax.world_model.experiments import WorldModelLoop
 from priml.baselines.craftax.world_model.metric import (
     HEAD_BYTES,
     MODALITIES,
@@ -71,15 +69,8 @@ from priml.baselines.craftax.world_model.metric import (
 )
 from priml.baselines.craftax.world_model.model import WorldModel
 from priml.baselines.craftax.world_model.schema import craftax_schema
-from priml.baselines.craftax.world_model.scoring import (
-    autocast,
-    load_trained,
-)
-from priml.baselines.craftax.world_model.scripts import (
-    baselines,
-    curves,
-    data_eval,
-)
+from priml.baselines.craftax.world_model.scoring import autocast, load_trained
+from priml.baselines.craftax.world_model.scripts import baselines, curves, data_eval
 from priml.baselines.craftax.world_model.scripts.reports import (
     BaselinesReport,
     DreamReport,
@@ -658,11 +649,7 @@ def _wandb_report(flags: Flags) -> dict[str, object]:
     for run in flags.wandb_runs.split(","):
         rows = curves.run_history(flags.wandb_project, run)
         runs.append({"run": run, **curves.training_report(rows, rule=rule)})
-    return {
-        "project": flags.wandb_project,
-        "rule": to_plain(rule),
-        "runs": runs,
-    }
+    return {"project": flags.wandb_project, "rule": to_plain(rule), "runs": runs}
 
 
 def _training(run: TrainingRun) -> TrainingSummary:
@@ -729,10 +716,7 @@ def _sigma(
         result["window_set_sd_of_means"] = (
             statistics.stdev(means) if len(means) > 1 else None
         )
-    tiles = _all_read(
-        (directory / f"data-eval-{n}.json" for n in names),
-        TilesReport,
-    )
+    tiles = _all_read((directory / f"data-eval-{n}.json" for n in names), TilesReport)
     if tiles:
         metrics = [t["metric"] for t in tiles]
         result["common_natural_tiles"] = {

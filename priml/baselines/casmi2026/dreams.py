@@ -19,10 +19,7 @@ import torch
 from priml.baselines.casmi2026.chemistry import merge_main
 from priml.baselines.casmi2026.custom_types import PoolIndices, RankingScores
 from priml.baselines.casmi2026.fusion import safe_extend
-from priml.baselines.casmi2026.isolated import (
-    ScientificDataUnpickler,
-    adduct_index,
-)
+from priml.baselines.casmi2026.isolated import ScientificDataUnpickler, adduct_index
 from priml.baselines.casmi2026.model import (
     DreamAttention,
     DreamsFP,
@@ -712,10 +709,7 @@ def _verify_dreams(
         cast(int, fcfg["n_peaks"]),
         2 * 1.007276467 if fcfg["neg_shift"] else 0.0,
         cast(int, bcfg["n_heads"]),
-        dreams_attention_fp32(
-            dtype,
-            trained=cast(bool, bcfg.get("attn_fp32", True)),
-        ),
+        dreams_attention_fp32(dtype, trained=cast(bool, bcfg.get("attn_fp32", True))),
     )
     if recorded != (
         declared.channels_out,

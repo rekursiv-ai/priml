@@ -25,9 +25,7 @@ from priml.baselines.mlsbench.dl.vision.data import normalize
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from priml.baselines.mlsbench.tl.backdoor_defense.defenses import (
-        BackdoorDefense,
-    )
+    from priml.baselines.mlsbench.tl.backdoor_defense.defenses import BackdoorDefense
     from priml.baselines.mlsbench.tl.backdoor_defense.triggers import TriggerFn
 
 

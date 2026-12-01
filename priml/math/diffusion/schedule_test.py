@@ -198,21 +198,13 @@ def test_log_time_from_log_snr_per_linear_roundtrip() -> None:
 def test_log_time_from_log_snr_per_logtan_roundtrip() -> None:
     log_t = torch.linspace(0.01, 0.99, 10).log()
     log_snr = log_snr_from_log_time_per_logtan(log_t, low=-100, high=100)
-    log_t_recovered = log_time_from_log_snr_per_logtan(
-        log_snr,
-        low=-100,
-        high=100,
-    )
+    log_t_recovered = log_time_from_log_snr_per_logtan(log_snr, low=-100, high=100)
     torch.testing.assert_close(log_t_recovered, log_t)
 
 
 def test_log_time_from_log_snr_per_truncnormicdf_roundtrip() -> None:
     log_t = torch.linspace(0.01, 0.99, 10).log()
-    log_snr = log_snr_from_log_time_per_truncnormicdf(
-        log_t,
-        low=-100,
-        high=100,
-    )
+    log_snr = log_snr_from_log_time_per_truncnormicdf(log_t, low=-100, high=100)
     log_t_recovered = log_time_from_log_snr_per_truncnormicdf(
         log_snr,
         low=-100,

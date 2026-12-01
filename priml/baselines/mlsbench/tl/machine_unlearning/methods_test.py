@@ -68,14 +68,7 @@ def test_negative_gradient_subtracts_the_weighted_forget_loss() -> None:
     loss = (
         NegativeGradient.Config()
         .make()
-        .unlearn_step(
-            model,
-            retain,
-            forget,
-            optimizer,
-            step=0,
-            epoch=0,
-        )
+        .unlearn_step(model, retain, forget, optimizer, step=0, epoch=0)
     )
     assert torch.equal(loss, expected)
 
@@ -190,14 +183,7 @@ def test_scrub_min_loss_is_gamma_times_cross_entropy_without_the_kl() -> None:
         ce = torch.nn.functional.cross_entropy(model.forward(retain[0]), retain[1])
     config = Scrub.Config()
     config.alpha = 0.0
-    loss = config.make().unlearn_step(
-        model,
-        retain,
-        forget,
-        optimizer,
-        step=0,
-        epoch=2,
-    )
+    loss = config.make().unlearn_step(model, retain, forget, optimizer, step=0, epoch=2)
     assert torch.equal(loss, 0.99 * ce)
 
 

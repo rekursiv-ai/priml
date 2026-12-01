@@ -21,10 +21,7 @@ import pytest
 import torch
 
 from priml.baselines.casmi2026.chemistry import PeakStore
-from priml.baselines.casmi2026.custom_types import (
-    Analog,
-    SpectrumRequest,
-)
+from priml.baselines.casmi2026.custom_types import Analog, SpectrumRequest
 from priml.baselines.casmi2026.isolated import (
     HYDROGEN_MASS,
     IDENTITY_RDKIT,
@@ -80,9 +77,7 @@ if TYPE_CHECKING:
 
     from numpy.typing import NDArray
 
-    from priml.baselines.casmi2026.custom_types import (
-        PredictionMatrix,
-    )
+    from priml.baselines.casmi2026.custom_types import PredictionMatrix
     from priml.baselines.casmi2026.model import SecondFPNet
 
 
@@ -149,10 +144,7 @@ def test_merge_normalizes_each_spectrum_then_drops_the_weaker_neighbour() -> Non
     assert mass.tolist() == [10.0, 10.003, 20.0]
     assert values.tolist() == [1.0, 1.0, 1 / 3]
     mass, values = peaks().merge(
-        [
-            (np.array([10.0, 20.0]), np.array([0.0, -1.0])),
-            (np.zeros(0), np.zeros(0)),
-        ],
+        [(np.array([10.0, 20.0]), np.array([0.0, -1.0])), (np.zeros(0), np.zeros(0))],
     )
     assert mass.tolist() == [10.0, 20.0]
     # A nonpositive base peak divides by the 1e-9 floor.
@@ -1149,13 +1141,7 @@ def test_second_pipeline_composes_retrieval_fragments_bank_and_rankers(
                 formulas=original_pool.formulas,
             )
     overflow_query: list[SpectrumRequest] = [
-        {
-            "mz": [],
-            "it": [],
-            "prec": 2**62,
-            "mode": 1,
-            "adduct": "[M+2H]2+",
-        },
+        {"mz": [], "it": [], "prec": 2**62, "mode": 1, "adduct": "[M+2H]2+"},
     ]
     with torch.random.fork_rng(devices=[]):
         empty_bank = tiny_bank().make()
@@ -1314,11 +1300,7 @@ def test_growth_stops_at_the_leaf_cap_and_skips_hessianless_bins() -> None:
     model = (
         _stump(max_bins=8)
         .make()
-        .fit(
-            index[:6, None],
-            np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
-            weights,
-        )
+        .fit(index[:6, None], np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]), weights)
     )
     state = model.trees[0].state()
     assert state["num_threshold"].tolist()[0] == 2.5
@@ -1740,11 +1722,7 @@ def test_every_staged_engine_key_and_first_duplicate_without_rdkit(
     )
     (tmp_path / "manifest.json").write_text(
         json_dumps(
-            {
-                "format_version": 1,
-                "rdkit": IDENTITY_RDKIT,
-                "rows": len(rows) + 1,
-            },
+            {"format_version": 1, "rdkit": IDENTITY_RDKIT, "rows": len(rows) + 1},
         ),
     )
     table = EngineIdentityTable(tmp_path)
@@ -1792,15 +1770,9 @@ def tiny_bank(
     return config
 
 
-def test_entire_bank_through_complete_checkpoint_assembly(
-    tmp_path: Path,
-) -> None:
+def test_entire_bank_through_complete_checkpoint_assembly(tmp_path: Path) -> None:
     states = second_states()
-    paths = (
-        tmp_path / "first.pt",
-        tmp_path / "second.pt",
-        tmp_path / "third.pt",
-    )
+    paths = (tmp_path / "first.pt", tmp_path / "second.pt", tmp_path / "third.pt")
     sources = [*states, states[1]]
     seals = tuple(
         _checkpoint(path, state) for path, state in zip(paths, sources, strict=True)

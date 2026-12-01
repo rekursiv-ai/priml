@@ -305,11 +305,7 @@ def test_graph_writer_full_rows_manifest_and_glacier_admission(
     def context(version: str) -> SimpleNamespace:
         return SimpleNamespace(version=version, chem=chemistry)
 
-    monkeypatch.setattr(
-        atomic_data,
-        "MolecularContext",
-        context,
-    )
+    monkeypatch.setattr(atomic_data, "MolecularContext", context)
     request = tmp_path / "request.parquet"
     parquet.write_table(
         Table.from_pydict({"smiles": ["N", "invalid", None, "N"]}),
@@ -340,12 +336,7 @@ def test_graph_writer_full_rows_manifest_and_glacier_admission(
         request,
     )
     batched = tmp_path / "batched"
-    prepare_graphs(
-        request,
-        output=batched,
-        version=SIMULATOR_RDKIT,
-        batch_rows=1,
-    )
+    prepare_graphs(request, output=batched, version=SIMULATOR_RDKIT, batch_rows=1)
     source = parquet.ParquetFile(batched / "graphs.parquet")
     assert source.num_row_groups == 3
     assert source.read().to_pylist() == [

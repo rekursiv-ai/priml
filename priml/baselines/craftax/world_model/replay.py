@@ -85,10 +85,7 @@ from priml.baselines.craftax.game.world_gen import (
     generate_world_numba,
 )
 from priml.baselines.craftax.world_model.archive import Episode, Receipt
-from priml.baselines.craftax.world_model.schema import (
-    craftax_schema,
-    number_id,
-)
+from priml.baselines.craftax.world_model.schema import craftax_schema, number_id
 
 
 if TYPE_CHECKING:
@@ -274,9 +271,7 @@ def load(snapshot: bytes) -> tuple[NDArray[np.void], NDArray[np.uint32]]:
 
     """
     if len(snapshot) != SNAPSHOT_BYTES:
-        raise ValueError(
-            f"A snapshot is {SNAPSHOT_BYTES} bytes, not {len(snapshot)}.",
-        )
+        raise ValueError(f"A snapshot is {SNAPSHOT_BYTES} bytes, not {len(snapshot)}.")
     states = new_states(1)
     states.view(np.uint8)[:] = np.frombuffer(snapshot, np.uint8, STATE_DTYPE.itemsize)
     rng = np.frombuffer(snapshot, "<u4", 1, STATE_DTYPE.itemsize).astype(np.uint32)
@@ -594,9 +589,7 @@ def _begin(episode: Replayable) -> tuple[NDArray[np.void], NDArray[np.uint32]]:
     return start
 
 
-def _start(
-    episode: Replayable,
-) -> tuple[NDArray[np.void], NDArray[np.uint32]] | None:
+def _start(episode: Replayable) -> tuple[NDArray[np.void], NDArray[np.uint32]] | None:
     """Start the episode (``replay_begin``); None when its initial hash differs."""
     receipt = episode.receipt
     if (
@@ -759,13 +752,7 @@ def _run_numba(  # noqa: PLR0917 -- Numba nopython rejects keyword-only paramete
             and token_frame_numba(states[0], cells[t - first], aux[t - first]) != 0
         ):
             return REJECTED, False
-        step_reward, ended = play_numba(
-            states[0],
-            rng,
-            stats[0],
-            actions[t],
-            rules,
-        )
+        step_reward, ended = play_numba(states[0], rng, stats[0], actions[t], rules)
         if write:
             token = reward_token_numba(step_reward)
             if token == -2:
@@ -814,13 +801,7 @@ def _record_numba(  # noqa: PLR0917 -- Numba nopython rejects keyword-only param
                 count += 1
         sampler, draw = _splitmix64_numba(sampler)
         actions[t] = legal[draw % np.uint64(count)]
-        step_reward, ended = play_numba(
-            states[0],
-            rng,
-            stats[0],
-            actions[t],
-            rules,
-        )
+        step_reward, ended = play_numba(states[0], rng, stats[0], actions[t], rules)
         token = reward_token_numba(step_reward)
         if token == -2:
             return REJECTED, 0
@@ -878,13 +859,7 @@ def _board_numba(state: EnvState, cells: Array1[int]) -> None:
     _mobs_numba(cells, state, state.melee_mobs[level], MAX_MELEE_MOBS, 0)
     _mobs_numba(cells, state, state.passive_mobs[level], MAX_PASSIVE_MOBS, 1)
     _mobs_numba(cells, state, state.ranged_mobs[level], MAX_RANGED_MOBS, 2)
-    _mobs_numba(
-        cells,
-        state,
-        state.mob_projectiles[level],
-        MAX_MOB_PROJECTILES,
-        3,
-    )
+    _mobs_numba(cells, state, state.mob_projectiles[level], MAX_MOB_PROJECTILES, 3)
     _mobs_numba(
         cells,
         state,

@@ -75,9 +75,7 @@ from priml.baselines.arcagi.model import (
     depthwise_shift,
 )
 from priml.baselines.arcagi.puzzle_data import Arc2PuzzleDataset
-from priml.baselines.arcagi.signal_dump import (
-    SignalDumpTracker,
-)
+from priml.baselines.arcagi.signal_dump import SignalDumpTracker
 from priml.baselines.arcagi.train_step import (
     ArcDataParallel,
     BeforeBackwardPoolTransition,
@@ -100,21 +98,11 @@ from priml.math.loss import log_stablemax_via_probabilities
 from priml.math.numeric import matrix_signum_via_coefficients
 from priml.model.attention.attention import Attention
 from priml.model.attention.rope import RoPE
-from priml.model.conditioning import (
-    CategorySlotFiLM,
-    SigmoidResidualGate,
-)
+from priml.model.conditioning import CategorySlotFiLM, SigmoidResidualGate
 from priml.model.conv import SequenceConv1d
 from priml.model.embedding import Embedding
-from priml.model.grid_embedding import (
-    GridEmbedding,
-    PredictionFeedback,
-)
-from priml.model.grid_solver import (
-    CoreCompile,
-    GridSolver,
-    SingleLatentGridSolver,
-)
+from priml.model.grid_embedding import GridEmbedding, PredictionFeedback
+from priml.model.grid_solver import CoreCompile, GridSolver, SingleLatentGridSolver
 from priml.model.init import corrected_fan_in_normal
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
@@ -124,11 +112,7 @@ from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.optimizers import AdamATan2, AuxAdam
 from priml.optimizers.composite import CompositeOptimizer
-from priml.optimizers.muon import (
-    Muon,
-    adjust_lr_match_rms_adamw,
-    momentum_add_update,
-)
+from priml.optimizers.muon import Muon, adjust_lr_match_rms_adamw, momentum_add_update
 from priml.optimizers.parameter_filter import complement, excluding, with_ndim
 from priml.runtime import MultiProcess, SingleProcess
 from priml.train.checkpointer import Checkpointer
@@ -229,9 +213,7 @@ class Arc2TrainLoop(
     step: PooledActTrainStep.Config = field(default_factory=PooledActTrainStep.Config)
     """Pooled ACT, halt training, and the sparse task table."""
 
-    dataset: Arc2PuzzleDataset.Config = field(
-        default_factory=Arc2PuzzleDataset.Config,
-    )
+    dataset: Arc2PuzzleDataset.Config = field(default_factory=Arc2PuzzleDataset.Config)
     """Rank-sharded Philox sampling of the prepared ARC-AGI-2 tree."""
 
     @override
@@ -324,9 +306,7 @@ class CharmTrainLoop(TrainLoop):
                 dimension != "dp" and size != 1
                 for dimension, size in runtime.mesh_topology.items()
             ):
-                raise ValueError(
-                    "CHARM requires pp and tp mesh dimensions to equal 1.",
-                )
+                raise ValueError("CHARM requires pp and tp mesh dimensions to equal 1.")
             dp_size = runtime.mesh_topology.get("dp", 0)
             if dp_size < 1:
                 raise ValueError(
@@ -961,12 +941,7 @@ def exp009() -> CharmTrainLoop.Config:
     muon.matrix_signum_fn = _SOURCE_MATRIX_SIGNUM_FN
     optimizer.optimizers = [
         muon,
-        AuxAdam.Config(
-            lr=1e-4,
-            betas=(0.9, 0.95),
-            eps=1e-8,
-            weight_decay=0.1,
-        ),
+        AuxAdam.Config(lr=1e-4, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1),
     ]
     optimizer.select = [rank_two, complement(rank_two)]
 

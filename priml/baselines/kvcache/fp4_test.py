@@ -53,18 +53,8 @@ _CHANNELS_HEAD_CACHE: Final = 4
 def test_fp4_cache_counts_its_scales_inside_the_cache_tensors() -> None:
     model = _small_decoder().make()
     max_seq = 5
-    default = alloc_layer_cache(
-        model,
-        batch=4,
-        max_seq=max_seq,
-        dtype=torch.float32,
-    )
-    packed = fp4_layer_cache(
-        model,
-        batch=4,
-        max_seq=max_seq,
-        dtype=torch.float32,
-    )
+    default = alloc_layer_cache(model, batch=4, max_seq=max_seq, dtype=torch.float32)
+    packed = fp4_layer_cache(model, batch=4, max_seq=max_seq, dtype=torch.float32)
     float_bytes = _cache_bytes(default)
     fp4_bytes = _cache_bytes(packed)
 
@@ -121,12 +111,7 @@ def test_the_e2m1_grid_roundtrips_exactly() -> None:
         5,
         1,
     )
-    cache = FP4KVCache.alloc(
-        batch=2,
-        num_heads=3,
-        max_seq=7,
-        channels_head=16,
-    )
+    cache = FP4KVCache.alloc(batch=2, num_heads=3, max_seq=7, channels_head=16)
 
     k_all, _ = cache.update(row, row)
 
@@ -181,12 +166,7 @@ def test_every_packed_byte_decodes_against_a_literal_format_oracle() -> None:
 
 def test_midpoint_ties_choose_the_lower_magnitude() -> None:
     row = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0])
-    incoming = torch.stack((row, -row, row * 2, -row * 2, row * 3)).expand(
-        2,
-        3,
-        5,
-        8,
-    )
+    incoming = torch.stack((row, -row, row * 2, -row * 2, row * 3)).expand(2, 3, 5, 8)
     cache = FP4KVCache.alloc(batch=2, num_heads=3, max_seq=5, channels_head=8)
 
     actual, _ = cache.update(incoming, incoming)
@@ -233,20 +213,8 @@ def test_scale_unpacking_handles_every_row_alignment(
 ) -> None:
     # Singleton axes expose _dequantized's invalid scale strides under plain clone.
     cache = FP4KVCache(
-        k=torch.zeros(
-            1,
-            1,
-            2,
-            _packed(channels) + SCALE_COLUMNS,
-            dtype=torch.uint8,
-        ),
-        v=torch.zeros(
-            1,
-            1,
-            2,
-            _packed(channels) + SCALE_COLUMNS,
-            dtype=torch.uint8,
-        ),
+        k=torch.zeros(1, 1, 2, _packed(channels) + SCALE_COLUMNS, dtype=torch.uint8),
+        v=torch.zeros(1, 1, 2, _packed(channels) + SCALE_COLUMNS, dtype=torch.uint8),
         length=0,
         channels_head=channels,
         channels_v_head=channels,
@@ -512,18 +480,8 @@ def test_a_zero_row_dequantizes_to_zero() -> None:
 
 def test_fp4_layer_cache_widens_every_slot_the_model_allocates() -> None:
     model = _small_decoder().make()
-    default = alloc_layer_cache(
-        model,
-        batch=2,
-        max_seq=16,
-        dtype=torch.float32,
-    )
-    packed = fp4_layer_cache(
-        model,
-        batch=2,
-        max_seq=16,
-        dtype=torch.float32,
-    )
+    default = alloc_layer_cache(model, batch=2, max_seq=16, dtype=torch.float32)
+    packed = fp4_layer_cache(model, batch=2, max_seq=16, dtype=torch.float32)
 
     assert packed.keys() == default.keys()
     for key, state in packed.items():
@@ -731,12 +689,7 @@ def test_rejecting_nonfloat_values_preserves_storage_and_progress(
 
 def test_update_refuses_a_width_the_cache_cannot_hold() -> None:
     cache = _cache()
-    too_wide = torch.zeros(
-        2,
-        _NUM_HEADS,
-        5,
-        _CHANNELS_HEAD_CACHE + SCALE_COLUMNS + 1,
-    )
+    too_wide = torch.zeros(2, _NUM_HEADS, 5, _CHANNELS_HEAD_CACHE + SCALE_COLUMNS + 1)
 
     with pytest.raises(ValueError, match="Cannot write"):
         cache.update(too_wide, too_wide)
@@ -788,21 +741,11 @@ def _cache(*, batch: int = 2, max_seq: int = 5) -> FP4KVCache:
     """Build a tiny fp4 cache directly from the documented layout."""
     return FP4KVCache(
         k=torch.zeros(
-            (
-                batch,
-                _NUM_HEADS,
-                max_seq,
-                _packed(_CHANNELS_HEAD_CACHE) + SCALE_COLUMNS,
-            ),
+            (batch, _NUM_HEADS, max_seq, _packed(_CHANNELS_HEAD_CACHE) + SCALE_COLUMNS),
             dtype=torch.uint8,
         ),
         v=torch.zeros(
-            (
-                batch,
-                _NUM_HEADS,
-                max_seq,
-                _packed(_CHANNELS_HEAD_CACHE) + SCALE_COLUMNS,
-            ),
+            (batch, _NUM_HEADS, max_seq, _packed(_CHANNELS_HEAD_CACHE) + SCALE_COLUMNS),
             dtype=torch.uint8,
         ),
         length=0,

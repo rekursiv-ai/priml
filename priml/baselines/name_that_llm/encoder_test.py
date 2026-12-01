@@ -258,12 +258,7 @@ def test_mean_pool_excludes_padding_and_keeps_float32_accumulation() -> None:
     assert actual.dtype == torch.float32
     assert torch.equal(
         actual,
-        torch.tensor(
-            [
-                [2.5, 3.5, 4.5, 5.5, 6.5],
-                [20, 21, 22, 23, 24],
-            ],
-        ),
+        torch.tensor([[2.5, 3.5, 4.5, 5.5, 6.5], [20, 21, 22, 23, 24]]),
     )
 
 

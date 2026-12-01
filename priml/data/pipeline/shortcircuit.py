@@ -25,10 +25,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-__all__ = [
-    "FilterStats",
-    "ShortCircuitProcessor",
-]
+__all__ = ["FilterStats", "ShortCircuitProcessor"]
 
 
 class FilterStats:

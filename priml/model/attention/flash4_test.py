@@ -596,9 +596,7 @@ def _assert_within_flash_attention_error(
 def _cuda_interface() -> flash4._Flash4Interface:
     """Return the installed FA4, skipping where it cannot run."""
     if not torch.cuda.is_available():
-        pytest.skip(
-            "Requires an SM90 or SM100 CUDA device and flash-attn-4.",
-        )
+        pytest.skip("Requires an SM90 or SM100 CUDA device and flash-attn-4.")
     if torch.cuda.get_device_capability() not in {(9, 0), (10, 0)}:
         pytest.skip("Requires an SM90 or SM100 CUDA device.")
     pytest.importorskip("flash_attn.cute.interface", reason="Requires flash-attn-4.")

@@ -129,9 +129,7 @@ def test_warmup_primes_the_compiled_kernel_with_a_uint8_image_batch(
     assert seen == [(torch.uint8, (3, 1, 224, 224), torch.float16, torch.float16)]
 
 
-def test_warmup_uses_exact_factory_arguments(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_warmup_uses_exact_factory_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[object, ...]] = []
 
     def randint(

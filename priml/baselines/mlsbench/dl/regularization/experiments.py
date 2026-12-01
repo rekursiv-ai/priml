@@ -39,12 +39,8 @@ from priml.baselines.mlsbench.dl.regularization.regularizers import (
     orthogonal,
     spatial_coactivation,
 )
-from priml.baselines.mlsbench.dl.regularization.schedules import (
-    warmup_cosine_factor,
-)
-from priml.baselines.mlsbench.dl.regularization.train_step import (
-    RegularizedTrainStep,
-)
+from priml.baselines.mlsbench.dl.regularization.schedules import warmup_cosine_factor
+from priml.baselines.mlsbench.dl.regularization.train_step import RegularizedTrainStep
 from priml.baselines.mlsbench.dl.vision import experiments, settings
 from priml.optimizers.parameter_filter import (
     complement,

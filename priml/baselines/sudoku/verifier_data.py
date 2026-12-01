@@ -25,10 +25,7 @@ from treekle import ReadError, json_loads
 import numpy as np
 import torch
 
-from priml.baselines.sudoku.puzzle_data import (
-    dihedral_indices,
-    load_puzzle_dataset,
-)
+from priml.baselines.sudoku.puzzle_data import dihedral_indices, load_puzzle_dataset
 from priml.baselines.sudoku.runner import file_sha256, open_npz
 from priml.paths import resolve_working_dir
 from priml.runtime import get_device
@@ -362,9 +359,7 @@ def _load_harvest(
     entries = manifest["shards"]
     declared_names = [entry["file"] for entry in entries]
     if any(Path(name).name != name for name in declared_names):
-        raise ValueError(
-            f"harvest manifest {manifest_path} has an invalid shard name.",
-        )
+        raise ValueError(f"harvest manifest {manifest_path} has an invalid shard name.")
     actual_names = sorted(path.name for path in harvest_dir.glob("shard-*.npz"))
     if actual_names != sorted(declared_names):
         raise ValueError(

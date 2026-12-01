@@ -828,12 +828,7 @@ def test_advance_feedback_corrupts_only_nonclue_cells_and_reports_fraction() -> 
         AtomicPool.Config(
             feedback=FeedbackCarry.Config(
                 givens=(2, 2),
-                corruption=SlotScramble.Config(
-                    prob=1.0,
-                    cells=GRID,
-                    low=6,
-                    high=7,
-                ),
+                corruption=SlotScramble.Config(prob=1.0, cells=GRID, low=6, high=7),
             ),
         ),
     )
@@ -877,11 +872,7 @@ def test_pool_to_moves_state_tensors() -> None:
 def test_pool_to_forwards_device_to_halting_and_feedback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    subject = pool(
-        AtomicPool.Config(
-            feedback=FeedbackCarry.Config(),
-        ),
-    )
+    subject = pool(AtomicPool.Config(feedback=FeedbackCarry.Config()))
     assert subject.halting is not None
     assert subject.carry is not None
     halting_to = Mock()

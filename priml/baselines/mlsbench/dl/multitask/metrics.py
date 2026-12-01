@@ -45,13 +45,7 @@ class HeadAccuracy(BestAccuracy):
         self.label_key = config.label_key
 
     @override
-    def update(
-        self,
-        logits: Tensor,
-        *,
-        label: object = None,
-        **kwargs: object,
-    ) -> None:
+    def update(self, logits: Tensor, *, label: object = None, **kwargs: object) -> None:
         """Count the batch's correct predictions of this head.
 
         Args:

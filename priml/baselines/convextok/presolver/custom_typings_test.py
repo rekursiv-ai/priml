@@ -9,11 +9,7 @@ from typing_extensions import get_protocol_members
 
 import numpy as np
 
-from priml.baselines.convextok.presolver.custom_typings import (
-    Buf,
-    FBuf,
-    IBuf,
-)
+from priml.baselines.convextok.presolver.custom_typings import Buf, FBuf, IBuf
 
 
 def test_buf_protocol_members() -> None:

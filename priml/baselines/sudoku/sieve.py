@@ -798,19 +798,12 @@ def _clamp_to_givens(grids: Tensor, media: Tensor) -> Tensor:
     return torch.where(media > 1, media, grids)
 
 
-def _modal_tail(
-    collected: list[tuple[Tensor, Tensor]],
-    survivors: Tensor,
-) -> Tensor:
+def _modal_tail(collected: list[tuple[Tensor, Tensor]], survivors: Tensor) -> Tensor:
     """Modal grid over every collected candidate for the tail puzzles."""
     position = {p: i for i, p in enumerate(survivors.tolist())}
     per_round: list[Tensor] = []
     for indices, grids in collected:
-        rows = torch.full(
-            (survivors.shape[0], grids.shape[1]),
-            255,
-            dtype=grids.dtype,
-        )
+        rows = torch.full((survivors.shape[0], grids.shape[1]), 255, dtype=grids.dtype)
         keep = [
             (row, position[p])
             for row, p in enumerate(indices.tolist())

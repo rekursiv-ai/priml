@@ -58,10 +58,7 @@ IDS: Final = [name for name, _ in EVERY]
 
 
 @pytest.mark.parametrize(("name", "schedule"), EVERY, ids=IDS)
-def test_no_schedule_leaves_its_own_range(
-    name: str,
-    schedule: Schedule[float],
-) -> None:
+def test_no_schedule_leaves_its_own_range(name: str, schedule: Schedule[float]) -> None:
     """A multiplier outside ``[0, 1]`` would raise the rate above its own peak.
 
     Every curve here scales an initial rate, so one is the ceiling by
@@ -95,10 +92,7 @@ def test_progress_outside_the_unit_interval_is_clamped(
     [(n, s) for n, s in DECAYS if n != "exponential"],
     ids=[n for n, _ in DECAYS if n != "exponential"],
 )
-def test_every_decay_lands_at_zero(
-    name: str,
-    schedule: Schedule[float],
-) -> None:
+def test_every_decay_lands_at_zero(name: str, schedule: Schedule[float]) -> None:
     """The last weights should be an average over a low-noise tail.
 
     A schedule that stopped short leaves the run ending mid-oscillation, which
@@ -135,10 +129,7 @@ def test_every_decay_starts_at_the_full_rate(
     [(n, s) for n, s in DECAYS if n != "one_cycle"],
     ids=[n for n, _ in DECAYS if n != "one_cycle"],
 )
-def test_every_decay_is_monotone(
-    name: str,
-    schedule: Schedule[float],
-) -> None:
+def test_every_decay_is_monotone(name: str, schedule: Schedule[float]) -> None:
     """A decay that rose again would re-heat a basin the run had settled into."""
     del name
     values = [schedule(index / 200) for index in range(201)]
@@ -250,9 +241,7 @@ def test_trapezoidal_holds_then_decays() -> None:
         flat=0.5,
         final=0.2,
         cooldown_cosine=True,
-    ) == pytest.approx(
-        0.2 + 0.8 * 0.5 * (1.0 + math.cos(math.pi / 4)),
-    )
+    ) == pytest.approx(0.2 + 0.8 * 0.5 * (1.0 + math.cos(math.pi / 4)))
 
 
 def test_trapezoidal_cosine_cooldown_shares_its_endpoints() -> None:
@@ -329,9 +318,7 @@ def test_cyclic_all_ramp_ends_at_the_full_rate() -> None:
 
 def test_cosine_restarts_returns_to_the_full_rate() -> None:
     """The sawtooth IS the mechanism: each restart re-heats the basin."""
-    assert cosine_restarts(0.1) == pytest.approx(
-        0.5 * (1 + math.cos(math.pi * 0.3)),
-    )
+    assert cosine_restarts(0.1) == pytest.approx(0.5 * (1 + math.cos(math.pi * 0.3)))
     assert cosine_restarts(0.1, cycles=3, final=0.2) == pytest.approx(
         0.2 + 0.8 * 0.5 * (1 + math.cos(math.pi * 0.3)),
     )

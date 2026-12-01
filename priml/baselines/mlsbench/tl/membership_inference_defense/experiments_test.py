@@ -17,9 +17,7 @@ from configgle import PartialConfig
 import pytest
 import torch
 
-from priml.baselines.mlsbench.dl.classification_loss.losses import (
-    label_smoothing,
-)
+from priml.baselines.mlsbench.dl.classification_loss.losses import label_smoothing
 from priml.baselines.mlsbench.dl.vision.experiments_test import (
     changed_fields,
     shrink,
@@ -59,9 +57,7 @@ from priml.baselines.mlsbench.tl.membership_inference_defense.experiments import
 from priml.baselines.mlsbench.tl.membership_inference_defense.metrics import (
     MembershipInference,
 )
-from priml.baselines.mlsbench.tl.membership_inference_defense.schedules import (
-    multistep,
-)
+from priml.baselines.mlsbench.tl.membership_inference_defense.schedules import multistep
 from priml.model.swiglu import relu
 from priml.testing.golden import assert_pprint_golden
 

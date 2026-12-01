@@ -361,12 +361,7 @@ def test_wildcard_pattern_all(
 
     with patch("torch.cuda.is_available", return_value=False):
         processor = _make(gpu_processor_class, config)
-        samples = [
-            {
-                "a": [1, 2],
-                "nested": {"b": [3, 4]},
-            },
-        ]
+        samples = [{"a": [1, 2], "nested": {"b": [3, 4]}}]
         result = list(processor(iter(samples)))
 
     assert isinstance(_at(result[0], "a"), Tensor)
@@ -518,13 +513,7 @@ def test_require_tensor_output_spec(
 
     with patch("torch.cuda.is_available", return_value=False):
         processor = _make(gpu_processor_class, config)
-        samples = [
-            {
-                "tensor": torch.tensor([1, 2, 3]),
-                "string": "hello",
-                "number": 42,
-            },
-        ]
+        samples = [{"tensor": torch.tensor([1, 2, 3]), "string": "hello", "number": 42}]
         result = list(processor(iter(samples)))
 
     assert result[0]["tensor"] == [1, 2, 3]  # Tensor transformed.
@@ -564,9 +553,7 @@ def test_list_in_dict_transformation(
 
     with patch("torch.cuda.is_available", return_value=False):
         processor = _make(gpu_processor_class, config)
-        samples = [
-            {"items": [[1, 2], [3, 4]], "rows": [{"value": 3}, {"value": 4}]},
-        ]
+        samples = [{"items": [[1, 2], [3, 4]], "rows": [{"value": 3}, {"value": 4}]}]
         result = list(processor(iter(samples)))
 
     items = _at(result[0], "items")
@@ -703,12 +690,7 @@ def test_pattern_prefix_match(
 
     with patch("torch.cuda.is_available", return_value=False):
         processor = _make(gpu_processor_class, config)
-        samples = [
-            {
-                "embeddings": {"clip": [1, 2], "dino": [3, 4]},
-                "other": [5, 6],
-            },
-        ]
+        samples = [{"embeddings": {"clip": [1, 2], "dino": [3, 4]}, "other": [5, 6]}]
         result = list(processor(iter(samples)))
 
     # Both embeddings.clip and embeddings.dino should match prefix "embeddings"

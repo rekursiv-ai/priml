@@ -437,12 +437,7 @@ def test_child_runs_the_sibling_script_and_returns_its_status(
 
 @pytest.mark.parametrize(
     ("engine", "engine_status", "dream_status", "verdict"),
-    [
-        (False, 0, 0, None),
-        (False, 0, 3, None),
-        (True, 0, 3, True),
-        (True, 3, 0, False),
-    ],
+    [(False, 0, 0, None), (False, 0, 3, None), (True, 0, 3, True), (True, 3, 0, False)],
 )
 def test_main_preserves_engine_verdict_and_finishes_after_child_failures(
     tmp_path: Path,

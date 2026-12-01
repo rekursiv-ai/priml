@@ -4,11 +4,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, cast
-from unittest.mock import (
-    MagicMock,
-    Mock,
-    patch,
-)
+from unittest.mock import MagicMock, Mock, patch
 
 import json
 import logging
@@ -104,9 +100,7 @@ def test_get_cache_dir_creates_directory():
         mock_mkdir.assert_called_once_with(parents=True, exist_ok=True)
 
 
-def test_load_transformers_model_with_class(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+def test_load_transformers_model_with_class(caplog: pytest.LogCaptureFixture) -> None:
     """Test load_transformers_model with string class name."""
     mock_model = _HubModelMock()
     mock_model.to = MagicMock(return_value=mock_model)
@@ -118,11 +112,7 @@ def test_load_transformers_model_with_class(
         _mock_transformers(mock_auto_model),
         caplog.at_level(logging.DEBUG, logger="priml.hub"),
     ):
-        model = load_transformers_model(
-            "test/model",
-            "AutoModel",
-            device="cpu",
-        )
+        model = load_transformers_model("test/model", "AutoModel", device="cpu")
 
         assert model == mock_model
         assert [record.getMessage() for record in caplog.records] == [
@@ -145,14 +135,8 @@ def test_load_transformers_model_with_revision():
     mock_auto_model = _AutoModelMock()
     mock_auto_model.from_pretrained.return_value = mock_model
 
-    with (
-        _mock_transformers(mock_auto_model),
-    ):
-        load_transformers_model(
-            "test/model",
-            "AutoModel",
-            revision="v1.0",
-        )
+    with _mock_transformers(mock_auto_model):
+        load_transformers_model("test/model", "AutoModel", revision="v1.0")
 
         call_kwargs = mock_auto_model.from_pretrained.call_args.kwargs
         assert call_kwargs["revision"] == "v1.0"
@@ -164,14 +148,8 @@ def test_load_transformers_model_with_trust_remote_code():
     mock_auto_model = _AutoModelMock()
     mock_auto_model.from_pretrained.return_value = mock_model
 
-    with (
-        _mock_transformers(mock_auto_model),
-    ):
-        load_transformers_model(
-            "test/model",
-            "AutoModel",
-            trust_remote_code=True,
-        )
+    with _mock_transformers(mock_auto_model):
+        load_transformers_model("test/model", "AutoModel", trust_remote_code=True)
 
         call_kwargs = mock_auto_model.from_pretrained.call_args.kwargs
         assert call_kwargs["trust_remote_code"] is True
@@ -183,14 +161,8 @@ def test_load_transformers_model_with_device():
     mock_auto_model = _AutoModelMock()
     mock_auto_model.from_pretrained.return_value = mock_model
 
-    with (
-        _mock_transformers(mock_auto_model),
-    ):
-        load_transformers_model(
-            "test/model",
-            "AutoModel",
-            device="cpu",
-        )
+    with _mock_transformers(mock_auto_model):
+        load_transformers_model("test/model", "AutoModel", device="cpu")
 
         mock_model.to.assert_called_once_with("cpu")
 
@@ -201,9 +173,7 @@ def test_load_transformers_model_extra_kwargs():
     mock_auto_model = _AutoModelMock()
     mock_auto_model.from_pretrained.return_value = mock_model
 
-    with (
-        _mock_transformers(mock_auto_model),
-    ):
+    with _mock_transformers(mock_auto_model):
         load_transformers_model(
             "test/model",
             "AutoModel",
@@ -225,9 +195,7 @@ def test_dtype_uses_the_current_transformers_spelling() -> None:
     mock_auto_model = _AutoModelMock()
     mock_auto_model.from_pretrained.return_value = MagicMock()
 
-    with (
-        _mock_transformers(mock_auto_model),
-    ):
+    with _mock_transformers(mock_auto_model):
         load_transformers_model("test/model", "AutoModel", dtype=torch.float16)
 
     call_kwargs = mock_auto_model.from_pretrained.call_args.kwargs
@@ -279,10 +247,7 @@ def test_load_transformers_model_cache_miss_falls_back_online(
     """On cache miss, retries with local_files_only=False (no env toggling)."""
     mock_model = _HubModelMock()
     mock_auto_model = _AutoModelMock()
-    mock_auto_model.from_pretrained.side_effect = [
-        OSError("cache miss"),
-        mock_model,
-    ]
+    mock_auto_model.from_pretrained.side_effect = [OSError("cache miss"), mock_model]
 
     with (
         _mock_transformers(mock_auto_model),
@@ -366,9 +331,7 @@ def test_load_local_state_dict_merges_pytorch_shards(tmp_path: Path) -> None:
     torch.testing.assert_close(state_dict["b"], torch.zeros(2))
 
 
-def test_load_local_state_dict_loads_single_pytorch_file_on_cpu(
-    tmp_path: Path,
-) -> None:
+def test_load_local_state_dict_loads_single_pytorch_file_on_cpu(tmp_path: Path) -> None:
     checkpoint = tmp_path / "pytorch_model.bin"
     checkpoint.touch()
     expected = {"weight": torch.tensor([2.0, 3.0])}
@@ -377,11 +340,7 @@ def test_load_local_state_dict_loads_single_pytorch_file_on_cpu(
         result = load_local_state_dict(tmp_path)
 
     assert result == expected
-    load.assert_called_once_with(
-        str(checkpoint),
-        map_location="cpu",
-        weights_only=True,
-    )
+    load.assert_called_once_with(str(checkpoint), map_location="cpu", weights_only=True)
 
 
 def test_load_local_state_dict_rejects_a_directory_without_weights(
@@ -391,9 +350,7 @@ def test_load_local_state_dict_rejects_a_directory_without_weights(
         load_local_state_dict(tmp_path)
 
 
-def test_load_hf_checkpoint_reads_a_local_safetensors_directory(
-    tmp_path: Path,
-) -> None:
+def test_load_hf_checkpoint_reads_a_local_safetensors_directory(tmp_path: Path) -> None:
     """A directory with ``config.json`` never touches transformers."""
     (tmp_path / "config.json").write_text(
         json.dumps({"model_type": "tiny", "hidden_size": 4}),
@@ -533,11 +490,7 @@ def test_save_hf_checkpoint_round_trips_locally(tmp_path: Path) -> None:
 def test_save_hf_checkpoint_accepts_a_non_dict_mapping(tmp_path: Path) -> None:
     """Accept every mapping type promised by the public signature."""
     config = MappingProxyType({"model_type": "toy"})
-    directory = save_hf_checkpoint(
-        tmp_path / "out",
-        config,
-        {"weight": torch.ones(1)},
-    )
+    directory = save_hf_checkpoint(tmp_path / "out", config, {"weight": torch.ones(1)})
 
     saved = json_loads((directory / "config.json").read_text(), dict[str, object])
     assert saved == dict(config)
@@ -738,9 +691,7 @@ def test_save_hf_checkpoint_atomically_replaces_owned_weights(tmp_path: Path) ->
     }
 
 
-def test_save_hf_checkpoint_rejects_changed_immutable_metadata(
-    tmp_path: Path,
-) -> None:
+def test_save_hf_checkpoint_rejects_changed_immutable_metadata(tmp_path: Path) -> None:
     """Reject a re-export whose immutable metadata changed."""
     out = save_hf_checkpoint(
         tmp_path / "out",
@@ -856,10 +807,7 @@ def test_load_torch_hub_distributed_nonzero_rank_loads_after_broadcast() -> None
     broadcast.assert_called_once_with([None], src=0)
 
 
-@pytest.mark.parametrize(
-    ("available", "initialized"),
-    [(False, True), (True, False)],
-)
+@pytest.mark.parametrize(("available", "initialized"), [(False, True), (True, False)])
 def test_torch_hub_distributed_loads_directly_without_process_group(
     available: bool,
     initialized: bool,
@@ -878,10 +826,7 @@ def test_torch_hub_distributed_loads_directly_without_process_group(
     broadcast.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("initialized", "rank"),
-    [(False, 0), (True, 0), (True, 1)],
-)
+@pytest.mark.parametrize(("initialized", "rank"), [(False, 0), (True, 0), (True, 1)])
 def test_load_torch_hub_distributed_forwards_skip_validation(
     initialized: bool,
     rank: int,

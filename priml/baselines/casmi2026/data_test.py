@@ -53,10 +53,7 @@ from priml.baselines.casmi2026.isolated import (
     record_fields,
     v6_reaction_rules,
 )
-from priml.baselines.casmi2026.main_engine import (
-    DerivationTable,
-    MainFragmentTable,
-)
+from priml.baselines.casmi2026.main_engine import DerivationTable, MainFragmentTable
 from priml.baselines.casmi2026.pubchem import PubChemTable
 from priml.baselines.casmi2026.scripts import (
     admission,
@@ -108,13 +105,8 @@ from priml.baselines.casmi2026.scripts.second_library import (
 from priml.baselines.casmi2026.scripts.second_pool import prepare_second_pool
 from priml.baselines.casmi2026.second_engine import EngineIdentityTable
 from priml.baselines.casmi2026.second_engine_test import engine_keys
-from priml.baselines.casmi2026.simulators import (
-    SimulatorAdmissionTable,
-)
-from priml.baselines.casmi2026.testing import (
-    identity_rows,
-    write_identity,
-)
+from priml.baselines.casmi2026.simulators import SimulatorAdmissionTable
+from priml.baselines.casmi2026.testing import identity_rows, write_identity
 
 
 if TYPE_CHECKING:
@@ -229,10 +221,7 @@ def test_collate_bounds_merged_counts_before_scaling(tmp_path: Path) -> None:
     rows = parquet.read_table(tmp_path / "spec_meta.parquet").to_pylist()
     for row, count in zip(rows, [0, 4, 9, 1, 2, 3, 4, 5], strict=True):
         row["ce_n"] = count
-    parquet.write_table(
-        Table.from_pylist(rows),
-        where=tmp_path / "spec_meta.parquet",
-    )
+    parquet.write_table(Table.from_pylist(rows), where=tmp_path / "spec_meta.parquet")
 
     output = config.make().collate(torch.tensor([2, 0, 1]))
 
@@ -275,9 +264,7 @@ def test_empty_required_population_is_rejected(tmp_path: Path, bucket: int) -> N
         _ = config.make()
 
 
-def test_complete_cleaned_cache_record(
-    tmp_path: Path,
-) -> None:
+def test_complete_cleaned_cache_record(tmp_path: Path) -> None:
     parquet.write_table(
         Table.from_pydict({"inchikey14": ["first", "last", "first"], "sid": [0, 1, 2]}),
         where=tmp_path / "structures.parquet",
@@ -440,11 +427,7 @@ def test_native_cold_cache_and_every_verified_output_without_rdkit(
     receipt_text = (config.working_dir / "cache_receipt.json").read_text()
     assert (
         receipt_text
-        == json.dumps(
-            json_loads(receipt_text, dict[str, object]),
-            indent=2,
-        )
-        + "\n"
+        == json.dumps(json_loads(receipt_text, dict[str, object]), indent=2) + "\n"
     )
     work = config.working_dir / "work"
     for filename in (
@@ -1215,11 +1198,7 @@ def test_graph_hashes_are_seeded_blake2b_and_zero_is_reserved(
         assert digest_size == 8
         return types.SimpleNamespace(digest=lambda: bytes(8))
 
-    monkeypatch.setattr(
-        analog_data,
-        "hashlib",
-        types.SimpleNamespace(blake2b=reserved),
-    )
+    monkeypatch.setattr(analog_data, "hashlib", types.SimpleNamespace(blake2b=reserved))
     assert analog_data._identity("reserved") == 1
 
 
@@ -1466,11 +1445,7 @@ def test_graph_writer_full_rows_manifest_and_glacier_admission(
     def context(version: str) -> types.SimpleNamespace:
         return types.SimpleNamespace(version=version, chem=chemistry)
 
-    monkeypatch.setattr(
-        atomic_data,
-        "MolecularContext",
-        context,
-    )
+    monkeypatch.setattr(atomic_data, "MolecularContext", context)
     request = tmp_path / "request.parquet"
     parquet.write_table(
         Table.from_pydict({"smiles": ["N", "invalid", None, "N"]}),
@@ -1501,12 +1476,7 @@ def test_graph_writer_full_rows_manifest_and_glacier_admission(
         request,
     )
     batched = tmp_path / "batched"
-    prepare_graphs(
-        request,
-        output=batched,
-        version=SIMULATOR_RDKIT,
-        batch_rows=1,
-    )
+    prepare_graphs(request, output=batched, version=SIMULATOR_RDKIT, batch_rows=1)
     source = parquet.ParquetFile(batched / "graphs.parquet")
     assert source.num_row_groups == 3
     assert source.read().to_pylist() == [
@@ -1740,10 +1710,7 @@ def test_prepared_paths_keep_order_failures_limits_and_complete_provenance(
         return cast(
             "DerivationChemistry",
             types.SimpleNamespace(
-                chem=types.SimpleNamespace(
-                    MolFromSmiles=parse,
-                    MolToSmiles=canonical,
-                ),
+                chem=types.SimpleNamespace(MolFromSmiles=parse, MolToSmiles=canonical),
                 rules={"first": "first", "second": "second"},
                 products=products,
                 environments=environments,
@@ -2509,12 +2476,7 @@ def test_actual_glacier_physical_rows_and_writer_provenance(
     assert {
         name: manifest[name]
         for name in ("format_version", "rdkit", "rows", "valid_rows")
-    } == {
-        "format_version": 1,
-        "rdkit": SIMULATOR_RDKIT,
-        "rows": 2,
-        "valid_rows": 1,
-    }
+    } == {"format_version": 1, "rdkit": SIMULATOR_RDKIT, "rows": 2, "valid_rows": 1}
     assert from_plain(manifest["inputs"], dict[str, str]) == {
         str(request.resolve()): hashlib.sha256(request.read_bytes()).hexdigest(),
     }
@@ -2981,10 +2943,7 @@ def _intrinsic_boundary(
         ("rdkit.Chem.Crippen", {"MolLogP": partial(descriptor, result=float("nan"))}),
         (
             "rdkit.Chem.Scaffolds.MurckoScaffold",
-            {
-                "GetScaffoldForMol": scaffold,
-                "MakeScaffoldGeneric": generic,
-            },
+            {"GetScaffoldForMol": scaffold, "MakeScaffoldGeneric": generic},
         ),
     )
     for name, methods in modules:
@@ -3276,11 +3235,7 @@ def test_generated_assets_retain_every_input_and_full_fingerprint(
     )
     _ = second.write_bytes(pickle.dumps({"keys": ["A", "B"], "smiles": ["OCC", "CCO"]}))
     output = tmp_path / "generated"
-    scripts_prepare_data.prepare(
-        [first, second],
-        output=output,
-        chemistry=Molecules(),
-    )
+    scripts_prepare_data.prepare([first, second], output=output, chemistry=Molecules())
     table = ChemicalTable.load(output)
     assert table.input_smiles == ("CCO", "invalid", "OCC")
     assert table.smiles == ("CCO", "", "OCC")
@@ -3821,8 +3776,7 @@ class ObservedChemistry:
         self.generators = tuple(
             types.SimpleNamespace(
                 GetFingerprintAsNumPy=ObservedFingerprint(
-                    self,
-                    index=index,
+                    self, index=index
                 ).fingerprint,
             )
             for index in range(6)
@@ -3872,10 +3826,7 @@ def test_vectors_and_matrices_round_trip_with_their_dtype(tmp_path: Path) -> Non
     vector = _load(tmp_path / "vector.npy")
     assert vector.dtype == np.int32
     np.testing.assert_array_equal(vector, values)
-    np.testing.assert_array_equal(
-        _load(tmp_path / "matrix.npy"),
-        values.reshape(3, 2),
-    )
+    np.testing.assert_array_equal(_load(tmp_path / "matrix.npy"), values.reshape(3, 2))
     assert _load(tmp_path / "wide.npy").shape == (2, 3)
 
 
@@ -4121,10 +4072,7 @@ def test_complete_raw_records_and_first_duplicate_pool_mapping(
     mass = ELEMENT_MASSES
     for name, expected in (
         ("off", np.array([0, 5, 5, 7, 8, 11, 12], np.int64)),
-        (
-            "mz",
-            np.array([-2, 0, 30, 30, 101, 20, 10, 200, 4, 5, 6, 1000], np.float32),
-        ),
+        ("mz", np.array([-2, 0, 30, 30, 101, 20, 10, 200, 4, 5, 6, 1000], np.float32)),
         (
             "it",
             np.array(

@@ -69,9 +69,9 @@ def resnet110_cifar100[
     return cfg
 
 
-def resnet20_cifar10[
-    C: TrainLoop.Config[VisionTrainStep.Config, Cifar100Data.Config],
-](cfg: C) -> C:
+def resnet20_cifar10[C: TrainLoop.Config[VisionTrainStep.Config, Cifar100Data.Config]](
+    cfg: C,
+) -> C:
     """Train ResNet-20 on CIFAR-10: the reference's ``resnet20-cifar10`` setting.
 
     Like ``resnet110_cifar100`` this keeps the network's config, so a slot the

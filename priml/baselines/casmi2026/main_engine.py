@@ -84,10 +84,7 @@ if TYPE_CHECKING:
     from pyarrow import parquet
 
     from priml.baselines.casmi2026.chemistry import SpectralLibrary
-    from priml.baselines.casmi2026.custom_types import (
-        ProposalPath,
-        SpectrumRequest,
-    )
+    from priml.baselines.casmi2026.custom_types import ProposalPath, SpectrumRequest
     from priml.baselines.casmi2026.dreams import MainBank, ModelViews
     from priml.baselines.casmi2026.fragnet import StageA
     from priml.baselines.casmi2026.isolated import ElementGraph
@@ -1914,11 +1911,7 @@ class MainFamilyRows:
 class MainFamilyProvider(Protocol):
     """Require explicit positional joins and raise for every missing prepared row."""
 
-    def select(
-        self,
-        rows: CandidateRows,
-        analogs: Sequence[Analog],
-    ) -> MainFamilyRows:
+    def select(self, rows: CandidateRows, analogs: Sequence[Analog]) -> MainFamilyRows:
         """Resolve all candidate and analog positions without SMILES deduplication."""
         ...
 
@@ -3037,11 +3030,7 @@ class MainFamilyData:
         if len(self.pool_families.capabilities) != len(self.pool.mass):
             raise ValueError("Provided family rows differ from pool positions.")
 
-    def select(
-        self,
-        rows: CandidateRows,
-        analogs: Sequence[Analog],
-    ) -> MainFamilyRows:
+    def select(self, rows: CandidateRows, analogs: Sequence[Analog]) -> MainFamilyRows:
         """Resolve every position; absent prepared rows raise rather than default.
 
         Args:
@@ -3914,10 +3903,7 @@ def _main_library(
         intensity=library.intensity,
     )
     for spectrum in spectra:
-        query = (
-            np.asarray(spectrum["mz"]),
-            np.asarray(spectrum["it"]),
-        )
+        query = (np.asarray(spectrum["mz"]), np.asarray(spectrum["it"]))
         if not len(search.prepare(query)[0]):
             continue
         mode = 1 if spectrum["mode"] in (1, "positive") else -1

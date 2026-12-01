@@ -6,11 +6,7 @@ nothing here needs a C build.
 
 from __future__ import annotations
 
-from typing import (
-    TYPE_CHECKING,
-    Final,
-    cast,
-)
+from typing import TYPE_CHECKING, Final, cast
 
 import dataclasses
 import functools
@@ -44,10 +40,7 @@ from priml.baselines.craftax.world_model.data import (
     EvalSpans,
     ReplayStream,
 )
-from priml.baselines.craftax.world_model.index import (
-    floor_trace,
-    load_index,
-)
+from priml.baselines.craftax.world_model.index import floor_trace, load_index
 from priml.baselines.craftax.world_model.snapshots import (
     ReplayCache,
     check_episode,

@@ -87,10 +87,7 @@ from priml.baselines.craftax.world_model.checkpoint import (
     build_world_model,
     load_world_model,
 )
-from priml.baselines.craftax.world_model.codec import (
-    encode,
-    tokens_and_flags,
-)
+from priml.baselines.craftax.world_model.codec import encode, tokens_and_flags
 from priml.baselines.craftax.world_model.model import (
     FrameEncoder,
     GlobalTransformer,
@@ -652,9 +649,7 @@ class WorldModelFeature:
         """How each row's context is bounded once its episode outgrows the
         cache: ``Refill`` re-prefills, ``Sliding`` slides exactly."""
 
-        practice: Makeable[PracticeHistory] = field(
-            default_factory=FreshWindow.Config,
-        )
+        practice: Makeable[PracticeHistory] = field(default_factory=FreshWindow.Config)
         """What a practice restore makes of a row's history: ``FreshWindow``
         or ``DonorHistory``. Read only with practice."""
 
@@ -981,10 +976,7 @@ def context_inputs(
     pair = position - first
     decision = (
         (decisions - length[:, None] + pair.clamp(min=0) // 2)
-        .clamp(
-            0,
-            decisions - 1,
-        )[..., None]
+        .clamp(0, decisions - 1)[..., None]
         .expand(-1, -1, obs.shape[-1])
     )
     x = torch.where(
@@ -1813,11 +1805,7 @@ class SlidingEngine(FeatureEngine):
         self._most = -(-rows // fallback_rows) * fallback_rows
         # The rows that can slide, then ``rows`` in each padding slot, then a dump slot
         # for the rows that cannot.
-        self._plan = torch.full(
-            (self._most + 1,),
-            rows,
-            device=device,
-        )
+        self._plan = torch.full((self._most + 1,), rows, device=device)
         self._planned = torch.zeros(rows, dtype=torch.bool, device=device)
         self._slid = self.feature.new_zeros(rows + 1, model.start.shape[-1])
         self._capacity = 0

@@ -15,22 +15,12 @@ from priml.baselines.craftax.world_model.archive import (
     read_corpus,
     write_shard,
 )
-from priml.baselines.craftax.world_model.capture.control import (
-    CaptureHaltedError,
-    halt,
-)
-from priml.baselines.craftax.world_model.capture.seeds import (
-    TRAIN,
-    VALIDATION,
-)
-from priml.baselines.craftax.world_model.capture.worker import (
-    shard_directory,
-)
+from priml.baselines.craftax.world_model.capture.control import CaptureHaltedError, halt
+from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
+from priml.baselines.craftax.world_model.capture.worker import shard_directory
 from priml.baselines.craftax.world_model.index import FLOOR_AUX
 from priml.baselines.craftax.world_model.scripts import coverage_report
-from priml.baselines.craftax.world_model.snapshots_test import (
-    replay_twin,
-)
+from priml.baselines.craftax.world_model.snapshots_test import replay_twin
 
 
 def _episode(floors: list[int], *, split: int, world_seed: int = 1) -> Episode:

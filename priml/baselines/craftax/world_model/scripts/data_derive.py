@@ -59,17 +59,10 @@ from priml.baselines.craftax.world_model.archive import (
     write_corpus,
     write_shard,
 )
-from priml.baselines.craftax.world_model.capture.seeds import (
-    TRAIN,
-    VALIDATION,
-)
-from priml.baselines.craftax.world_model.capture.worker import (
-    shard_directory,
-)
+from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
+from priml.baselines.craftax.world_model.capture.worker import shard_directory
 from priml.baselines.craftax.world_model.index import FLOOR_AUX, FLOORS
-from priml.baselines.craftax.world_model.scripts.data_stats import (
-    discover,
-)
+from priml.baselines.craftax.world_model.scripts.data_stats import discover
 from priml.baselines.craftax.world_model.snapshots import replay_episodes
 
 

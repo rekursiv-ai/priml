@@ -140,9 +140,7 @@ def test_rank_zero_error_survives_broadcast_failure(
         )
 
 
-def test_successful_rank_zero_build_runs_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_successful_rank_zero_build_runs_once(monkeypatch: pytest.MonkeyPatch) -> None:
     import torch  # noqa: PLC0415 -- import only for asserting the flag dtype.
 
     fake_dist = _FakeDist(rank=0, status=1, message=None)

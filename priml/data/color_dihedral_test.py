@@ -70,11 +70,7 @@ def test_explicit_view_applies_and_inverts_source_color_slots() -> None:
     slots = (2, 0, 1, 3, 4, 5, 6, 7, 8)
     mapping = np.array([0, 3, 1, 2, 4, 5, 6, 7, 8, 9], dtype=np.uint8)
     for tid in range(8):
-        view = policy.apply_explicit(
-            grid,
-            tid=tid,
-            colorperm_slots=slots,
-        )
+        view = policy.apply_explicit(grid, tid=tid, colorperm_slots=slots)
         assert np.array_equal(view, dihedral_transform(mapping[grid], tid=tid))
         assert np.array_equal(
             policy.inverse_explicit(view, tid=tid, colorperm_slots=slots),
@@ -120,12 +116,7 @@ def test_token_augmentation_passes_input_device_to_symmetry_builder(
     monkeypatch.setattr(color_dihedral, "_token_symmetries", spy)
     policy = ColorDihedral.Config(transforms=(1,), colors=()).make()
     inputs = torch.arange(4).repeat(2, 1)
-    policy.augment_tokens(
-        inputs,
-        inputs,
-        vocab_size=4,
-        token_offset=0,
-    )
+    policy.augment_tokens(inputs, inputs, vocab_size=4, token_offset=0)
     assert calls == [inputs.device]
 
 
@@ -167,10 +158,7 @@ def test_token_augmentation_pins_values_dtypes_and_rng(
         ((1, 3),),
         {"device": inputs.device, "dtype": torch.long},
     )
-    assert calls["arange"][0] == (
-        (7,),
-        {"device": inputs.device, "dtype": torch.long},
-    )
+    assert calls["arange"][0] == ((7,), {"device": inputs.device, "dtype": torch.long})
     assert calls["rand"][0] == (
         (2, 2),
         {"device": inputs.device, "generator": generator},

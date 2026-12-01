@@ -35,9 +35,7 @@ from priml.baselines.mlsbench.opt.gradient_compression.experiments import (
     exp004,
     exp005,
 )
-from priml.baselines.mlsbench.opt.gradient_compression.metrics import (
-    MeanCrossEntropy,
-)
+from priml.baselines.mlsbench.opt.gradient_compression.metrics import MeanCrossEntropy
 from priml.baselines.mlsbench.opt.gradient_compression.train_step import (
     CompressedTrainStep,
 )

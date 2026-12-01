@@ -99,9 +99,7 @@ def test_assign_gpu_logs_assignment():
         patch("torch.distributed.is_initialized", return_value=False),
         patch("torch.cuda.device_count", return_value=2),
         patch("torch.cuda.set_device"),
-        patch(
-            "priml.data.pipeline.dataset.logger.info",
-        ) as mock_logger,
+        patch("priml.data.pipeline.dataset.logger.info") as mock_logger,
     ):
         assert _assign_gpu_to_worker(1) == 1
         mock_logger.assert_called_once()
@@ -116,9 +114,7 @@ def test_assign_gpu_logs_no_cuda():
     """The CPU fallback logs a debug message naming the missing CUDA."""
     with (
         patch("torch.cuda.is_available", return_value=False),
-        patch(
-            "priml.data.pipeline.dataset.logger.debug",
-        ) as mock_logger,
+        patch("priml.data.pipeline.dataset.logger.debug") as mock_logger,
     ):
         assert _assign_gpu_to_worker(0) == -1
         mock_logger.assert_called_once()
@@ -135,9 +131,7 @@ def test_assign_gpu_logs_fork_warning():
         patch("torch.distributed.is_initialized", return_value=False),
         patch("torch.cuda.device_count", return_value=2),
         patch("torch.cuda.set_device", side_effect=fork_error),
-        patch(
-            "priml.data.pipeline.dataset.logger.warning",
-        ) as mock_logger,
+        patch("priml.data.pipeline.dataset.logger.warning") as mock_logger,
     ):
         assert _assign_gpu_to_worker(0) == -1
         mock_logger.assert_called_once()

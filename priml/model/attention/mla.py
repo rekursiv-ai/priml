@@ -66,16 +66,8 @@ from torch.distributed.tensor.parallel import (
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    nbytes,
-    traffic,
-)
-from priml.model.attention.kernel import (
-    SdpaFused,
-    SdpaNaive,
-)
+from priml.cost import Cost, cost, nbytes, traffic
+from priml.model.attention.kernel import SdpaFused, SdpaNaive
 from priml.model.attention.kvcache import KVCache
 from priml.model.attention.rope import RoPE, rotation_cost
 from priml.model.attention.window import causal_chunk_mask
@@ -133,9 +125,7 @@ class LatentAttention(nn.Module):
         Turn it off to attend over expanded K/V -- which is what a fused
         kernel needs, since the absorbed form's K is the latent."""
 
-        attn_kernel: Makeable[AttentionKernel] = field(
-            default_factory=SdpaNaive.Config,
-        )
+        attn_kernel: Makeable[AttentionKernel] = field(default_factory=SdpaNaive.Config)
         """Kernel the contraction is handed to.
 
         ``SdpaNaive`` rather than the fused default the rest of priml takes:
@@ -991,11 +981,7 @@ class _MLAParallel(ParallelStyle):
     """
 
     @override
-    def _apply(
-        self,
-        module: nn.Module,
-        device_mesh: DeviceMesh,
-    ) -> nn.Module:
+    def _apply(self, module: nn.Module, device_mesh: DeviceMesh) -> nn.Module:
         assert isinstance(module, MultiHeadLatentAttention)
         module.shard_heads_over(device_mesh)
         return parallelize_module(module, device_mesh, module.tensor_parallel_plan())

@@ -228,9 +228,7 @@ def test_checkpoint_probe_accepts_the_same_inventory_on_every_node(
     runner._require_checkpoint_on_ray_nodes(checkpoint, ray)
 
 
-def test_checkpoint_probe_rejects_same_size_different_contents(
-    tmp_path: Path,
-) -> None:
+def test_checkpoint_probe_rejects_same_size_different_contents(tmp_path: Path) -> None:
     checkpoint = _staged_checkpoint(tmp_path, "left")
     config = checkpoint / "config.json"
     expected = runner._checkpoint_inventory(str(checkpoint))
@@ -453,17 +451,9 @@ def test_mocked_orchestration_collects_and_shards_updates(tmp_path: Path) -> Non
     assert json.loads(lines[2])["tool_mask"] == [1, 0]
 
 
-def test_fixed_collection_recovers_an_incomplete_final_update(
-    tmp_path: Path,
-) -> None:
+def test_fixed_collection_recovers_an_incomplete_final_update(tmp_path: Path) -> None:
     writer = RolloutWriter(tmp_path, "mock")
-    writer.write(
-        0,
-        [
-            {"step": 0, "sample_idx": 0},
-            {"step": 0, "sample_idx": 1},
-        ],
-    )
+    writer.write(0, [{"step": 0, "sample_idx": 0}, {"step": 0, "sample_idx": 1}])
     writer.write(1, [{"step": 1, "sample_idx": 0}])
     calls: list[int] = []
 
@@ -503,13 +493,7 @@ def test_fixed_collection_recovers_an_incomplete_final_update(
 def test_fixed_collection_refuses_a_non_suffix_partial_update(tmp_path: Path) -> None:
     writer = RolloutWriter(tmp_path, "mock")
     writer.write(0, [{"step": 0, "sample_idx": 0}])
-    writer.write(
-        1,
-        [
-            {"step": 1, "sample_idx": 0},
-            {"step": 1, "sample_idx": 1},
-        ],
-    )
+    writer.write(1, [{"step": 1, "sample_idx": 0}, {"step": 1, "sample_idx": 1}])
     writer = RolloutWriter(tmp_path, "mock")
 
     with pytest.raises(ValueError, match="complete steps follow"):
@@ -521,13 +505,7 @@ def test_rollout_writer_refuses_duplicates_and_detects_partial_steps(
 ) -> None:
     # Rewriting a staged step is refused; short steps are flagged incomplete.
     writer = RolloutWriter(tmp_path, "mock")
-    records = [
-        {
-            "step": 0,
-            "sample_idx": 0,
-            "prompt_idx": 0,
-        },
-    ]
+    records = [{"step": 0, "sample_idx": 0, "prompt_idx": 0}]
     writer.write(0, records)
     assert writer.incomplete_steps(2) == {0}
     with pytest.raises(ValueError, match="already staged"):
@@ -537,10 +515,7 @@ def test_rollout_writer_refuses_duplicates_and_detects_partial_steps(
 def test_rollout_writer_resume_indexes_complete_steps(tmp_path: Path) -> None:
     # A fresh writer rebuilds the complete/incomplete index from disk.
     writer = RolloutWriter(tmp_path, "mock")
-    records = [
-        {"step": 0, "sample_idx": 0},
-        {"step": 0, "sample_idx": 1},
-    ]
+    records = [{"step": 0, "sample_idx": 0}, {"step": 0, "sample_idx": 1}]
     writer.write(0, records)
     resumed = RolloutWriter(tmp_path, "mock")
     assert resumed.completed_steps(2) == {0}
@@ -550,13 +525,7 @@ def test_rollout_writer_resume_indexes_complete_steps(tmp_path: Path) -> None:
 def test_rollout_writer_requires_the_exact_sample_index_set(tmp_path: Path) -> None:
     # A step is complete only with every sample index exactly once.
     writer = RolloutWriter(tmp_path, "mock")
-    writer.write(
-        0,
-        [
-            {"step": 0, "sample_idx": 0},
-            {"step": 0, "sample_idx": 2},
-        ],
-    )
+    writer.write(0, [{"step": 0, "sample_idx": 0}, {"step": 0, "sample_idx": 2}])
     assert writer.completed_steps(2) == set()
     assert writer.incomplete_steps(2) == {0}
 
@@ -606,9 +575,7 @@ def test_live_writer_atomically_commits_records_and_cursor(
     assert resumed.committed_live_steps(2) == {4}
     assert resumed.live_cursor_after(4, 2) == {"position": 9}
     marker = json_loads(
-        (tmp_path / "mock_live_step_00000004.json").read_text(
-            encoding="utf-8",
-        ),
+        (tmp_path / "mock_live_step_00000004.json").read_text(encoding="utf-8"),
         dict[str, object],
     )
     digest = marker["records_sha256"]
@@ -624,10 +591,7 @@ def test_live_writer_returns_an_indexed_step_without_reparsing(tmp_path: Path) -
         [{"step": 4, "sample_idx": 1}, {"step": 4, "sample_idx": 0}],
         prompt_loader_state_after={"position": 9},
     )
-    assert [record["sample_idx"] for record in writer.records_for_step(4, 2)] == [
-        0,
-        1,
-    ]
+    assert [record["sample_idx"] for record in writer.records_for_step(4, 2)] == [0, 1]
     with pytest.raises(ValueError, match="each sample index"):
         writer.records_for_step(4, 3)
 
@@ -692,14 +656,7 @@ def test_live_writer_rejects_an_intent_outside_record_boundaries(
     writer = RolloutWriter(tmp_path, "mock")
     shard = writer.write(0, [{"step": 0, "sample_idx": 0}])
     (tmp_path / "mock_live_step_00000001.pending.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "step": 1,
-                "shard": shard.name,
-                "byte_offset": 1,
-            },
-        ),
+        json.dumps({"version": 1, "step": 1, "shard": shard.name, "byte_offset": 1}),
         encoding="utf-8",
     )
 
@@ -757,11 +714,7 @@ def test_live_writer_rejects_marker_record_mismatch(tmp_path: Path) -> None:
 
 def test_runner_config_bounds_prompt_queue() -> None:
     # queue_size holds one update plus the async steps queued ahead.
-    config = RunnerConfig(
-        num_prompts=2,
-        samples_per_prompt=3,
-        async_steps=4,
-    )
+    config = RunnerConfig(num_prompts=2, samples_per_prompt=3, async_steps=4)
     assert config.queue_size == 10
     assert config.records_per_update == 6
 
@@ -788,14 +741,7 @@ def test_prime_prompts_fills_the_configured_inflight_window() -> None:
         base_env_config: object,
     ) -> None:
         calls.append(
-            (
-                example["index"],
-                epoch,
-                queue,
-                generation,
-                is_eval,
-                base_env_config,
-            ),
+            (example["index"], epoch, queue, generation, is_eval, base_env_config),
         )
 
     session = testing.session(
@@ -810,13 +756,7 @@ def test_prime_prompts_fills_the_configured_inflight_window() -> None:
     session.generation_config = generation_config
     session.base_env_config = base_env_config
 
-    assert (
-        prime_prompts(
-            RunnerConfig(async_steps=2, num_prompts=3),
-            session,
-        )
-        == 6
-    )
+    assert prime_prompts(RunnerConfig(async_steps=2, num_prompts=3), session) == 6
     assert calls == [
         (index, 0, prompt_queue, generation_config, False, base_env_config)
         for index in range(6)
@@ -863,10 +803,7 @@ def test_run_resolves_paths_before_loading_upstream(
     observed: list[Path | str | None] = []
     config = RunnerConfig(base_dir=tmp_path)
 
-    def load(
-        root: Path | str | None,
-        runtime_policy: RayRuntimePolicy,
-    ) -> UpstreamApi:
+    def load(root: Path | str | None, runtime_policy: RayRuntimePolicy) -> UpstreamApi:
         del runtime_policy
         observed.append(root)
         raise RuntimeError("stop after observing the path")
@@ -908,10 +845,7 @@ def test_runner_cli_resolves_defaults_under_base_dir(
         return [tmp_path / "shard.jsonl"]
 
     monkeypatch.setattr(runner, "run", run)
-    monkeypatch.setattr(
-        "sys.argv",
-        ["runner", "--base-dir", str(tmp_path)],
-    )
+    monkeypatch.setattr("sys.argv", ["runner", "--base-dir", str(tmp_path)])
 
     assert runner.main() == 0
     assert capsys.readouterr().out == f"{tmp_path / 'shard.jsonl'}\n"
@@ -938,10 +872,7 @@ def test_session_refuses_missing_pinned_dataset_assets(tmp_path: Path) -> None:
     )
 
 
-@pytest.mark.parametrize(
-    ("already_initialized", "shutdowns"),
-    [(False, 1), (True, 0)],
-)
+@pytest.mark.parametrize(("already_initialized", "shutdowns"), [(False, 1), (True, 0)])
 def test_session_failure_only_shuts_down_owned_ray(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -993,10 +924,7 @@ def test_qwen36_weights_use_the_vllm_language_model_namespace(checkpoint: str) -
     assert mapper is not None
     assert [
         mapper(name) for name in ["model.embed_tokens.weight", "lm_head.weight"]
-    ] == [
-        "language_model.model.embed_tokens.weight",
-        "language_model.lm_head.weight",
-    ]
+    ] == ["language_model.model.embed_tokens.weight", "language_model.lm_head.weight"]
 
 
 def test_collection_reports_to_the_session_actor_manager() -> None:
@@ -1337,10 +1265,7 @@ def test_a_system_prompt_override_resolves_under_base_dir(tmp_path: Path) -> Non
         ),
     ],
 )
-def test_invalid_runner_settings_are_refused(
-    config: RunnerConfig,
-    match: str,
-) -> None:
+def test_invalid_runner_settings_are_refused(config: RunnerConfig, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         config.make()
 

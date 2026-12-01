@@ -247,11 +247,9 @@ class SparseSimulator:
         scale: Tensor,
     ) -> float:
         prediction = simulator.forecast_history(history, steps=self.horizon)
-        return forecast_scores(
-            prediction,
-            target=validation.label,
-            scale=scale,
-        )["scaled_mse"]
+        return forecast_scores(prediction, target=validation.label, scale=scale)[
+            "scaled_mse"
+        ]
 
 
 class _ForceResiduals:

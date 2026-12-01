@@ -336,13 +336,7 @@ def test_span_from_strides_rejects_mismatched_ranks() -> None:
         ValueError,
         match=r"zip\(\) argument 2 is longer than argument 1",
     ) as error:
-        memory._span_from_strides(
-            100,
-            (2,),
-            (4, 8),
-            stride_scale=4,
-            item_size=4,
-        )
+        memory._span_from_strides(100, (2,), (4, 8), stride_scale=4, item_size=4)
     assert error.value.args == ("zip() argument 2 is longer than argument 1",)
 
 

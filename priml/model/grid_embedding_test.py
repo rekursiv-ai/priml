@@ -149,11 +149,7 @@ def test_factored_positions_reset_restores_parameters_and_indices() -> None:
     module.reset_parameters()
     assert all(
         torch.isfinite(value).all()
-        for value in (
-            module.embed_pos_row,
-            module.embed_pos_col,
-            module.embed_pos_box,
-        )
+        for value in (module.embed_pos_row, module.embed_pos_col, module.embed_pos_box)
     )
     for actual, expected in zip(
         (module.row_index, module.col_index, module.box_index),
@@ -196,11 +192,7 @@ def test_factored_positions_reset_preserves_bf16_storage_and_fp32_draws() -> Non
     config = FactoredPositions.Config(grid_shape=(2, 3), box_shape=(2, 3))
     config.channels_out = 4
     module = config.make().to(torch.bfloat16)
-    tables = (
-        module.embed_pos_row,
-        module.embed_pos_col,
-        module.embed_pos_box,
-    )
+    tables = (module.embed_pos_row, module.embed_pos_col, module.embed_pos_box)
     identities = tuple(id(table) for table in tables)
 
     torch.manual_seed(17)
@@ -220,11 +212,7 @@ def test_factored_positions_reset_preserves_bf16_storage_and_fp32_draws() -> Non
     assert tuple(id(table) for table in tables) == identities
     assert all(
         torch.equal(actual, expected)
-        for actual, expected in zip(
-            tables,
-            expected_tables,
-            strict=True,
-        )
+        for actual, expected in zip(tables, expected_tables, strict=True)
     )
     assert actual_rng.equal(expected_rng)
 
@@ -286,10 +274,7 @@ def test_channel_order_changes_the_result() -> None:
     tokens = torch.randint(0, 11, (2, 81))
     # Same channels, different draw order at init: the tables differ, so the
     # sum differs. Equality here would mean the order was not observable.
-    assert not torch.equal(
-        _ordered(tokens, swap=False),
-        _ordered(tokens, swap=True),
-    )
+    assert not torch.equal(_ordered(tokens, swap=False), _ordered(tokens, swap=True))
 
 
 def test_channels_must_be_inherited_or_set() -> None:

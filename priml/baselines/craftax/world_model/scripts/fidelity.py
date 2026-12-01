@@ -72,11 +72,7 @@ from priml.baselines.craftax.world_model.archive import (
     read_corpus,
     read_summaries,
 )
-from priml.baselines.craftax.world_model.batch import (
-    PackedBatch,
-    Segment,
-    pack_windows,
-)
+from priml.baselines.craftax.world_model.batch import PackedBatch, Segment, pack_windows
 from priml.baselines.craftax.world_model.capture.seeds import VALIDATION
 from priml.baselines.craftax.world_model.dream import Rollout
 from priml.baselines.craftax.world_model.engine import Engine
@@ -92,10 +88,7 @@ from priml.baselines.craftax.world_model.schema import (
     craftax_schema,
     number_id,
 )
-from priml.baselines.craftax.world_model.scoring import (
-    autocast,
-    load_trained,
-)
+from priml.baselines.craftax.world_model.scoring import autocast, load_trained
 from priml.baselines.craftax.world_model.scripts.dream_eval import (
     CHECKS,
     Source,
@@ -1032,10 +1025,7 @@ def _dreams(
         "real": measured(real_counts, real_decisions),
         "totals": {
             side: {name: float(v) for name, v in zip(COUNTS, sums, strict=True)}
-            for side, sums in (
-                ("dream", dreamed.sum(0)),
-                ("real", real_counts.sum(0)),
-            )
+            for side, sums in (("dream", dreamed.sum(0)), ("real", real_counts.sum(0)))
         },
         "per_row": {
             name: [float(v) for v in row]

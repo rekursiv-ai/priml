@@ -213,12 +213,8 @@ def train_family(
         oof = builder.summarize_distance(oof)
     path = output_directory / "oof_df.pqt"
     write_table(path, oof)
-    (output_directory / "checkpoints.json").write_text(
-        json_dumps(checkpoints),
-    )
-    (output_directory / "folds.json").write_text(
-        json_dumps(summaries, indent=2),
-    )
+    (output_directory / "checkpoints.json").write_text(json_dumps(checkpoints))
+    (output_directory / "folds.json").write_text(json_dumps(summaries, indent=2))
     return TrainedFamily(oof=path)
 
 

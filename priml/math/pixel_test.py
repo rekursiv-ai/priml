@@ -937,12 +937,7 @@ def test_decode_image_pil_channels_last():
     img.save(img_bytes, format="JPEG")
     img_bytes = img_bytes.getvalue()
 
-    tensor = decode_image_pil(
-        img_bytes,
-        height=100,
-        width=100,
-        channels_first=False,
-    )
+    tensor = decode_image_pil(img_bytes, height=100, width=100, channels_first=False)
 
     assert tensor is not None
     assert tensor.shape == (100, 100, 3)
@@ -956,12 +951,7 @@ def test_decode_image_pil_rgba_to_rgb():
     img.save(img_bytes, format="PNG")
     img_bytes = img_bytes.getvalue()
 
-    tensor = decode_image_pil(
-        img_bytes,
-        height=100,
-        width=100,
-        channels_format="rgb",
-    )
+    tensor = decode_image_pil(img_bytes, height=100, width=100, channels_format="rgb")
 
     assert tensor is not None
     assert tensor.shape == (3, 100, 100)
@@ -974,12 +964,7 @@ def test_decode_image_pil_rgba_output():
     img.save(img_bytes, format="PNG")
     img_bytes = img_bytes.getvalue()
 
-    tensor = decode_image_pil(
-        img_bytes,
-        height=100,
-        width=100,
-        channels_format="rgba",
-    )
+    tensor = decode_image_pil(img_bytes, height=100, width=100, channels_format="rgba")
 
     assert tensor is not None
     assert tensor.shape == (4, 100, 100)
@@ -992,12 +977,7 @@ def test_decode_image_pil_with_crop():
     img.save(img_bytes, format="JPEG")
     img_bytes = img_bytes.getvalue()
 
-    tensor = decode_image_pil(
-        img_bytes,
-        height=100,
-        width=200,
-        crop=(50, 50),
-    )
+    tensor = decode_image_pil(img_bytes, height=100, width=200, crop=(50, 50))
 
     assert tensor is not None
     # Crop should be applied during decode.
@@ -1012,12 +992,7 @@ def test_decode_image_pil_draft_mode():
     img.save(img_bytes, format="JPEG")
     img_bytes = img_bytes.getvalue()
 
-    tensor = decode_image_pil(
-        img_bytes,
-        height=1000,
-        width=1000,
-        crop=(100, 100),
-    )
+    tensor = decode_image_pil(img_bytes, height=1000, width=1000, crop=(100, 100))
 
     assert tensor is not None
     # Draft mode + crop should produce smaller output than original.
@@ -1027,11 +1002,7 @@ def test_decode_image_pil_draft_mode():
 
 def test_decode_image_pil_error():
     """Test decode_image_pil returns None on error."""
-    tensor = decode_image_pil(
-        b"not_an_image",
-        height=100,
-        width=100,
-    )
+    tensor = decode_image_pil(b"not_an_image", height=100, width=100)
 
     assert tensor is None
 
@@ -1039,11 +1010,7 @@ def test_decode_image_pil_error():
 def test_decode_image_pil_decompression_bomb():
     """Test decode_image_pil handles decompression bomb error."""
     with patch("PIL.Image.open", side_effect=Image.DecompressionBombError("Too large")):
-        tensor = decode_image_pil(
-            b"fake_bytes",
-            height=100,
-            width=100,
-        )
+        tensor = decode_image_pil(b"fake_bytes", height=100, width=100)
 
         assert tensor is None
 
@@ -1055,12 +1022,7 @@ def test_decode_image_pil_grayscale_to_rgb():
     img.save(img_bytes, format="PNG")
     img_bytes = img_bytes.getvalue()
 
-    tensor = decode_image_pil(
-        img_bytes,
-        height=100,
-        width=100,
-        channels_format="rgb",
-    )
+    tensor = decode_image_pil(img_bytes, height=100, width=100, channels_format="rgb")
 
     assert tensor is not None
     assert tensor.shape == (3, 100, 100)
@@ -1073,12 +1035,7 @@ def test_decode_image_pil_grayscale_to_rgba():
     img.save(img_bytes, format="PNG")
     img_bytes = img_bytes.getvalue()
 
-    tensor = decode_image_pil(
-        img_bytes,
-        height=100,
-        width=100,
-        channels_format="rgba",
-    )
+    tensor = decode_image_pil(img_bytes, height=100, width=100, channels_format="rgba")
 
     assert tensor is not None
     assert tensor.shape == (4, 100, 100)
@@ -1713,14 +1670,7 @@ def test_float2rgb_exact_rounding_and_inplace_paths() -> None:
 
 
 def test_pixel_interpolation_defaults_and_rank_aliases() -> None:
-    assert _process_interpolate_args("bicubic") == (
-        2,
-        "bicubic",
-        None,
-        None,
-        False,
-        2,
-    )
+    assert _process_interpolate_args("bicubic") == (2, "bicubic", None, None, False, 2)
     with pytest.raises(
         ValueError,
         match=re.escape("Unable to infer the output rank."),
@@ -1801,10 +1751,7 @@ def test_interpolate_exact_area_variance_errors() -> None:
     assert str(error.value) == message.replace(
         "antialias=True",
         "antialias=False",
-    ).replace(
-        "ac_=None",
-        "ac_=True",
-    )
+    ).replace("ac_=None", "ac_=True")
 
     with pytest.raises(NotImplementedError) as error:
         interpolate(

@@ -84,10 +84,7 @@ def test_unknown_shard_style_is_refused() -> None:
     """
     config = Linear.Config(channels_in=8, channels_out=8)
     setattr(config, "shard", "colwize")  # noqa: B010 -- Bypasses the static type deliberately; see docstring.
-    with pytest.raises(
-        ValueError,
-        match="Unknown shard style 'colwize' on Linear\\.",
-    ):
+    with pytest.raises(ValueError, match="Unknown shard style 'colwize' on Linear\\."):
         _shard_style(config.make())
 
 
@@ -279,10 +276,7 @@ def test_cuda_mesh_places_strategy_on_current_cuda_device(
     device_factory = torch.device
     device_args: list[tuple[object, ...]] = []
 
-    def record_device(
-        device_type: str,
-        index: int | None = None,
-    ) -> torch.device:
+    def record_device(device_type: str, index: int | None = None) -> torch.device:
         args: tuple[object, ...] = (
             (device_type,) if index is None else (device_type, index)
         )

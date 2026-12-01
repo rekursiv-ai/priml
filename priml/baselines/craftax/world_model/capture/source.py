@@ -29,17 +29,9 @@ import torch
 
 from priml.baselines.craftax.rollout import Rollout, TorchPhiloxSampler
 from priml.baselines.craftax.train_step import CraftaxTrainStep
-from priml.baselines.craftax.world_model.capture.branches import (
-    BranchFeeder,
-)
-from priml.baselines.craftax.world_model.capture.env import (
-    CaptureEnv,
-    Schedule,
-)
-from priml.baselines.craftax.world_model.capture.seeds import (
-    rollout_seed,
-    splitmix64,
-)
+from priml.baselines.craftax.world_model.capture.branches import BranchFeeder
+from priml.baselines.craftax.world_model.capture.env import CaptureEnv, Schedule
+from priml.baselines.craftax.world_model.capture.seeds import rollout_seed, splitmix64
 from priml.runtime import best_device, get_device
 
 
@@ -69,12 +61,7 @@ class EpisodeSource(Protocol):
         """
         ...
 
-    def start(
-        self,
-        *,
-        schedule: Schedule,
-        run_dir: Path,
-    ) -> None:
+    def start(self, *, schedule: Schedule, run_dir: Path) -> None:
         """Begin playing the schedule's episodes.
 
         Args:
@@ -172,9 +159,7 @@ class PolicySource:
             ),
         )
         step = cast(dict[str, object], state["step"])
-        self.policy.load_state_dict(
-            cast(dict[str, torch.Tensor], step.get("model")),
-        )
+        self.policy.load_state_dict(cast(dict[str, torch.Tensor], step.get("model")))
         self.seed = 0
         self.env: CaptureEnv | None = None
         self.rollout: Rollout | None = None

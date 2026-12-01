@@ -817,10 +817,7 @@ class Harvest:
             [
                 torch.full_like(root_rows, int(HarvestSource.ROOT)),
                 torch.full_like(trace.puzzle_rows, int(HarvestSource.FIXED_HPS)),
-                torch.full_like(
-                    starts.puzzle_rows,
-                    int(HarvestSource.RANDOM_UNSTUCK),
-                ),
+                torch.full_like(starts.puzzle_rows, int(HarvestSource.RANDOM_UNSTUCK)),
             ],
         )
         start_seed = torch.cat(
@@ -977,10 +974,7 @@ def _exhaustive_pin_trace(
 
         for level in range(1, depth + 1):
             rollout_parts = [
-                rollout(
-                    boards[lo : lo + max_rows],
-                    frontier_puzzle[lo : lo + max_rows],
-                )
+                rollout(boards[lo : lo + max_rows], frontier_puzzle[lo : lo + max_rows])
                 for lo in range(0, boards.shape[0], max_rows)
             ]
             logits = torch.cat([part.logits for part in rollout_parts])

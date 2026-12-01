@@ -52,11 +52,7 @@ with these same writers, and capture (``capture/``) writes with them too.
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import (
-    BinaryIO,
-    Final,
-    cast,
-)
+from typing import BinaryIO, Final, cast
 
 import dataclasses
 import hashlib

@@ -336,12 +336,7 @@ def prepare(
     return out
 
 
-def _download(
-    out: Path,
-    *,
-    count: int,
-    corpus: CorpusPreparation.Config,
-) -> list[Path]:
+def _download(out: Path, *, count: int, corpus: CorpusPreparation.Config) -> list[Path]:
     """Fetch the source shards at the corpus revision, reusing verified copies."""
     paths = [shard_path(out, shard=index) for index in range(count)]
     # Every digest is looked up before the first download, so an unpinned shard
@@ -510,12 +505,7 @@ def _token_bytes(encoding: tiktoken.Encoding) -> np.ndarray:
 # Each document is truncated to ``doc_cap`` BEFORE it is counted, so the budget is spent
 # on many documents rather than on a few long ones -- which is what keeps the merges
 # representative of the corpus rather than of its outliers.
-def _documents(
-    shards: list[Path],
-    *,
-    max_chars: int,
-    doc_cap: int,
-) -> Iterator[str]:
+def _documents(shards: list[Path], *, max_chars: int, doc_cap: int) -> Iterator[str]:
     """Yield capped documents from parquet shards, stopping after ``max_chars``."""
     seen = 0
     for path in shards:
@@ -831,12 +821,7 @@ def unique_rows(
             first_id, first_text = seen[digest]
             if text != first_text:
                 raise ValueError("SHA-256 collision between distinct literal texts.")
-            dropped.append(
-                {
-                    "source_id": identity,
-                    "first_source_id": first_id,
-                },
-            )
+            dropped.append({"source_id": identity, "first_source_id": first_id})
         else:
             seen[digest] = identity, text
             kept.append((identity, text))
@@ -1328,16 +1313,11 @@ class Preparation:
         save(reference / "eval_x.npy", inputs)
         save(reference / "eval_y.npy", targets)
         pickled = tokenizer_dir / "tokenizer.pkl"
-        copy_input(
-            pickled,
-            destination=reference / "tokenizer.pkl",
-        )
+        copy_input(pickled, destination=reference / "tokenizer.pkl")
         manifest = reference / "PACKED_EVAL_MANIFEST.json"
         write_mapping(
             manifest,
-            value={
-                "eval_batch_size": self.config.rows.eval_batch_size,
-            },
+            value={"eval_batch_size": self.config.rows.eval_batch_size},
         )
         build_reference_eval(
             reference_dir=reference,
@@ -1734,10 +1714,7 @@ def _pad_row(
     targets = inputs.copy()
     inputs[: len(window) - 1] = window[:-1]
     targets[: len(window) - 1] = window[1:]
-    mask: NDArray[np.bool_] = cast(
-        NDArray[np.bool_],
-        targets != bos,
-    )
+    mask: NDArray[np.bool_] = cast(NDArray[np.bool_], targets != bos)
     return inputs, targets, mask
 
 

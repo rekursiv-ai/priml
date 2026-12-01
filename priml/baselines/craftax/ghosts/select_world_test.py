@@ -29,13 +29,8 @@ from priml.baselines.craftax.world_model.archive import (
     ReplayEpisode,
     write_replay_shard,
 )
-from priml.baselines.craftax.world_model.capture.seeds import (
-    TRAIN,
-    VALIDATION,
-)
-from priml.baselines.craftax.world_model.capture.worker import (
-    shard_directory,
-)
+from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
+from priml.baselines.craftax.world_model.capture.worker import shard_directory
 
 
 if TYPE_CHECKING:

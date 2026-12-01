@@ -30,12 +30,7 @@ from torch.nn import functional
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    traffic,
-)
+from priml.cost import Cost, cost, elementwise_cost, traffic
 from priml.model.conditioning import (
     CategorySlotFiLM,
     ResidualGateConfig,
@@ -273,18 +268,8 @@ class SparsePuzzleEmbedding(nn.Module):
                 copied += self.channels_out + width
             rows = batch_size
             return (
-                traffic(
-                    "primal",
-                    "selection",
-                    elements=3 * rows,
-                    dtype=torch.int64,
-                )
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=copied * rows,
-                    dtype=dtype,
-                )
+                traffic("primal", "selection", elements=3 * rows, dtype=torch.int64)
+                + traffic("primal", "selection", elements=copied * rows, dtype=dtype)
                 + elementwise_cost(
                     primal=width * rows,
                     adjoint=width * rows,

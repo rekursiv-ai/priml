@@ -90,10 +90,7 @@ def verified_inventory(
       members: Every verified member in the declared inventory.
 
     """
-    receipt = json_loads(
-        (acquisition_dir / RECEIPT).read_text(),
-        dict[str, object],
-    )
+    receipt = json_loads((acquisition_dir / RECEIPT).read_text(), dict[str, object])
     if not from_plain(receipt["complete"], bool):
         raise ValueError("DICOM acquisition is incomplete.")
     for name, key in (
@@ -277,9 +274,7 @@ class DicomPreparation:
             for series in selected[uid]:
                 files = dicom_files(images / uid / series)
                 headers = [(path, read_dicom(path.read_bytes())) for path in files]
-                headers.sort(
-                    key=lambda pair: pair[1].instance_number or 0,
-                )
+                headers.sort(key=lambda pair: pair[1].instance_number or 0)
                 patients.update(header.patient_id.strip() for _, header in headers)
                 for index in (
                     torch.linspace(0, len(headers) - 1, config.slices_per_plane)

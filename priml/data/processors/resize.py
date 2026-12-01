@@ -28,9 +28,7 @@ else:
     cv2 = lazy_import("cv2")
 
 
-__all__ = [
-    "Interpolate",
-]
+__all__ = ["Interpolate"]
 
 
 class Interpolate:
@@ -160,10 +158,7 @@ def _opencv_area(x: Tensor, height: int, width: int) -> Tensor:
     # (..., C, F, H, W) -> (N, H, W, C): OpenCV's interleaved layout.
     frames_hwc = x.reshape(-1, channels, frames, *x.shape[-2:]).permute(0, 2, 3, 4, 1)
     frames_hwc = frames_hwc.reshape(-1, *frames_hwc.shape[-3:])
-    out = torch.empty(
-        (len(frames_hwc), height, width, channels),
-        dtype=torch.uint8,
-    )
+    out = torch.empty((len(frames_hwc), height, width, channels), dtype=torch.uint8)
     for index, source in enumerate(frames_hwc):
         _ = cv2.resize(
             source.numpy(),

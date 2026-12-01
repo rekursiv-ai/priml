@@ -14,10 +14,7 @@ import pytest
 import torch
 
 from priml.testing import fixtures
-from priml.testing.fixtures import (
-    poison_free_pool,
-    torch_compiler_isolation,
-)
+from priml.testing.fixtures import poison_free_pool, torch_compiler_isolation
 
 
 if TYPE_CHECKING:
@@ -181,10 +178,7 @@ def test_test_main_passes_through_argv():
     try:
         sys.argv = ["test_script.py", "-k", "test_foo", "--verbose"]
 
-        with (
-            patch("pytest.main", return_value=0) as mock_pytest,
-            patch("sys.exit"),
-        ):
+        with patch("pytest.main", return_value=0) as mock_pytest, patch("sys.exit"):
             test_main("/path/to/test_file.py")
 
             call = mock_pytest.call_args

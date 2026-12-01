@@ -108,10 +108,7 @@ def test_engine_insertion_uses_engine_key_and_preserves_top_one() -> None:
         key=identity,
         limit=25,
     ) == ["A", "c", "B", "D"]
-    assert insert_engine_second(["A", "B"], ["a"], key=identity, limit=25) == [
-        "A",
-        "B",
-    ]
+    assert insert_engine_second(["A", "B"], ["a"], key=identity, limit=25) == ["A", "B"]
     assert insert_engine_second(["CCO"], ["B"], key=identity, limit=25) == ["CCO"]
     assert insert_engine_second(
         ["A", "B"],
@@ -531,12 +528,10 @@ def test_insertion_flag_is_true_when_rank_two_is_already_occupied() -> None:
         ["CCO"],
         False,
     )
-    assert insert_second(
+    assert insert_second([first], ["invalid", second], key=prepared.key, limit=25) == (
         [first],
-        ["invalid", second],
-        key=prepared.key,
-        limit=25,
-    ) == ([first], False)
+        False,
+    )
     assert insert_second([], [second], key=prepared.key, limit=25) == ([], False)
     assert insert_second([first], [], key=prepared.key, limit=25) == ([first], False)
 
@@ -571,23 +566,18 @@ def test_legacy_cap_ties_missing_keys_and_both_unequal_vote_lengths() -> None:
     candidates, keys, scores = vote().legacy(names, [], [], key=lambda value: value)
     assert candidates == keys == names[:40]
     assert len(scores) == 40
-    assert vote(window=0).legacy(names, [], [], key=lambda value: value) == (
-        [],
-        [],
-        [],
-    )
+    assert vote(window=0).legacy(names, [], [], key=lambda value: value) == ([], [], [])
     assert vote().legacy(
         [],
         ["empty", "none", "kept", "tail"],
         ["", None, "K"],
         key=lambda value: value,
     ) == (["kept"], ["K"], [0.6 / 6.0])
-    assert vote().legacy(
-        [],
+    assert vote().legacy([], ["kept"], ["K", "unused"], key=lambda value: value) == (
         ["kept"],
-        ["K", "unused"],
-        key=lambda value: value,
-    ) == (["kept"], ["K"], [0.6 / 4.0])
+        ["K"],
+        [0.6 / 4.0],
+    )
     assert vote(alpha=1.0).legacy(
         ["first"],
         ["second"],

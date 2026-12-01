@@ -62,13 +62,7 @@ from torch.nn import functional
 import torch
 
 from priml.baselines.craftax.lib.costs import residual_cost, weight_gradient_only
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    reduction_cost,
-    traffic,
-)
+from priml.cost import Cost, cost, elementwise_cost, reduction_cost, traffic
 from priml.loss.simple_loss import bce_with_logits
 from priml.model.custom_types import ChannelsInOut
 from priml.model.embedding import MultiHotEmbedding

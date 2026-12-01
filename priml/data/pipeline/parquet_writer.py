@@ -42,10 +42,7 @@ JsonValue = None | bool | int | float | str | list["JsonValue"] | dict[str, "Jso
 
 logger = logging.getLogger(__name__)
 
-__all__ = [
-    "BufferProcessor",
-    "ParquetMergeWriter",
-]
+__all__ = ["BufferProcessor", "ParquetMergeWriter"]
 
 
 class BufferProcessor:
@@ -277,10 +274,7 @@ class ParquetMergeWriter:
             # int32 column came back int64, and a mixed one raised ArrowInvalid.
             column_type = table.schema.field(field_name).type if present else None
             table = table.drop(field_name) if present else table
-            table = table.append_column(
-                field_name,
-                pa.array(values, type=column_type),
-            )
+            table = table.append_column(field_name, pa.array(values, type=column_type))
 
         # Write atomically, through a temp name no other writer can share.
         temp_path = _temp_path(parquet_path)

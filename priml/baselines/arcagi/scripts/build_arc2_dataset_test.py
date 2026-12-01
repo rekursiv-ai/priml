@@ -31,9 +31,7 @@ if TYPE_CHECKING:
 
 def num_identifiers(root: Path) -> int:
     """Return the length of a built tree's ``identifiers.json``."""
-    return len(
-        json_loads((root / "identifiers.json").read_text(), list[str]),
-    )
+    return len(json_loads((root / "identifiers.json").read_text(), list[str]))
 
 
 def write_tiny_kaggle_source(root: Path) -> str:

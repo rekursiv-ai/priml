@@ -48,9 +48,7 @@ def interpolant(
             -(math.pi / 2) * angle.sin(),
             (math.pi / 2) * angle.cos(),
         )
-    raise ValueError(
-        f"unsupported flow path: {path}",
-    )  # pyright: ignore[reportUnreachable] -- Runtime guard protects untyped callers.
+    raise ValueError(f"unsupported flow path: {path}")  # pyright: ignore[reportUnreachable] -- Runtime guard protects untyped callers.
 
 
 def projection_loss(

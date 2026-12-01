@@ -72,10 +72,7 @@ def test_dino_cost_rejects_unknown_variant() -> None:
 def test_dino_teacher_requires_patch_aligned_image_size() -> None:
     config = DinoV2Teacher.Config()
     config.image_size = 255
-    with pytest.raises(
-        ValueError,
-        match="image_size must be divisible by 16",
-    ) as error:
+    with pytest.raises(ValueError, match="image_size must be divisible by 16") as error:
         DinoV2Teacher(config)
     assert str(error.value) == "image_size must be divisible by 16"
 
@@ -177,10 +174,7 @@ def test_dino_teacher_resizes_position_and_clamps_layers(
             antialias=antialias,
         )
 
-    monkeypatch.setattr(
-        "priml.model.dinov2.load_torch_hub_distributed",
-        load,
-    )
+    monkeypatch.setattr("priml.model.dinov2.load_torch_hub_distributed", load)
     monkeypatch.setattr(functional, "interpolate", record_interpolate)
     config = DinoV2Teacher.Config()
     config.variant = "tiny-test"

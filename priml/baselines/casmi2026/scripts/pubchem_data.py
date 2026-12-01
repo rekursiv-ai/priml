@@ -98,9 +98,7 @@ class PubChemChemistry:
                 generator.GetFingerprintAsNumPy(molecule).astype(np.uint8)
                 for generator in self.chemistry.generators
             ]
-            blocks.append(
-                np.array(list(GenMACCSKeys(molecule)), np.uint8),
-            )
+            blocks.append(np.array(list(GenMACCSKeys(molecule)), np.uint8))
             return np.packbits(np.concatenate(blocks))
         except Exception:
             logger.debug("PubChem full fingerprint failed.", exc_info=True)

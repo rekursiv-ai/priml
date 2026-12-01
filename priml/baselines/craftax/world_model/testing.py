@@ -12,11 +12,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from functools import cache, partial
-from typing import (
-    TYPE_CHECKING,
-    cast,
-    override,
-)
+from typing import TYPE_CHECKING, cast, override
 
 import dataclasses
 import math
@@ -37,10 +33,7 @@ from priml.baselines.craftax.game.state import (
 from priml.baselines.craftax.game.step import Rules, observe_numba, play_numba
 from priml.baselines.craftax.lib.arrays import ints
 from priml.baselines.craftax.world_model.attention import VarlenAttention
-from priml.baselines.craftax.world_model.batch import (
-    Segment,
-    pack_windows,
-)
+from priml.baselines.craftax.world_model.batch import Segment, pack_windows
 from priml.baselines.craftax.world_model.context import Contexts
 from priml.baselines.craftax.world_model.model import (
     DecoderBlock,
@@ -68,10 +61,7 @@ from priml.model.transformer.block import TransformerBlock
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from priml.baselines.craftax.world_model.engine import (
-        Control,
-        Engine,
-    )
+    from priml.baselines.craftax.world_model.engine import Control, Engine
     from priml.model.transformer.transformer import Transformer
 
 
@@ -249,9 +239,7 @@ def played_frames(*, world_seed: int, decisions: int) -> PlayedFrames:
     for action in ints(actions):
         observe_numba(state, observations[played, :], masks[played, :], rules)
         if token_frame_numba(state, cells[played, :], aux[played, :]) != 0:
-            raise ValueError(
-                f"World {world_seed} shows a frame outside the schema.",
-            )
+            raise ValueError(f"World {world_seed} shows a frame outside the schema.")
         played += 1
         if play_numba(state, rng, env_stats(stats, 0), action, rules)[1]:
             break

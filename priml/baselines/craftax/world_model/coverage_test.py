@@ -29,9 +29,7 @@ from priml.baselines.craftax.world_model.coverage import (
 )
 from priml.baselines.craftax.world_model.index import FLOOR_AUX, EpisodeReader
 from priml.baselines.craftax.world_model.index_test import inline_pools
-from priml.baselines.craftax.world_model.snapshots_test import (
-    replay_twin,
-)
+from priml.baselines.craftax.world_model.snapshots_test import replay_twin
 
 
 def _episode(

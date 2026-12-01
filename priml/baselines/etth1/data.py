@@ -119,17 +119,11 @@ class Etth1Data:
 
         scaled = (values - mean) / std
 
-        self.train = torch.from_numpy(
-            scaled[:train_end],
-        )
+        self.train = torch.from_numpy(scaled[:train_end])
 
-        self.val = torch.from_numpy(
-            scaled[train_end - config.seq_len : val_end],
-        )
+        self.val = torch.from_numpy(scaled[train_end - config.seq_len : val_end])
 
-        self.test = torch.from_numpy(
-            scaled[val_end - config.seq_len : test_end],
-        )
+        self.test = torch.from_numpy(scaled[val_end - config.seq_len : test_end])
 
     def train_dataloader(self) -> _ForecastBatches:
         """Return shuffled training windows.
@@ -295,14 +289,8 @@ class _ForecastBatches:
 
             self._position = start + self.batch_size
             yield {
-                "media": media.to(
-                    device=self.device,
-                    dtype=torch.float32,
-                ),
-                "label": label.to(
-                    device=self.device,
-                    dtype=torch.float32,
-                ),
+                "media": media.to(device=self.device, dtype=torch.float32),
+                "label": label.to(device=self.device, dtype=torch.float32),
             }
 
         if self.consume_test_loader_seed:
@@ -328,33 +316,19 @@ class _ForecastBatches:
         self._position = state["position"]
 
 
-def _reference_order(
-    count: int,
-    *,
-    shuffle: bool,
-) -> Tensor:
+def _reference_order(count: int, *, shuffle: bool) -> Tensor:
     """Reproduce PyTorch DataLoader and RandomSampler RNG behavior."""
     _ = torch.empty((), dtype=torch.int64).random_().item()
 
     if not shuffle:
         return torch.arange(count)
 
-    seed = int(
-        torch.empty(
-            (),
-            dtype=torch.int64,
-        )
-        .random_()
-        .item(),
-    )
+    seed = int(torch.empty((), dtype=torch.int64).random_().item())
 
     generator = torch.Generator()
     generator.manual_seed(seed)
 
-    return torch.randperm(
-        count,
-        generator=generator,
-    )
+    return torch.randperm(count, generator=generator)
 
 
 def _read_values(path: Path) -> np.ndarray:
@@ -372,10 +346,7 @@ def _read_values(path: Path) -> np.ndarray:
 
         rows = [[float(value) for value in row[1:]] for row in reader]
 
-    values = np.asarray(
-        rows,
-        dtype=np.float64,
-    )
+    values = np.asarray(rows, dtype=np.float64)
     if values.ndim != 2 or values.shape[1] == 0:
         raise ValueError("ETTh1 CSV must have a header and numeric data rows.")
     return values

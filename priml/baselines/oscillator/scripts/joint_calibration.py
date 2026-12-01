@@ -18,15 +18,8 @@ import argparse
 import torch
 
 from priml.baselines.oscillator import experiments
-from priml.baselines.oscillator.chained import (
-    ChainedDynamics,
-    ChainedShooting,
-)
-from priml.baselines.oscillator.forced import (
-    ForcedData,
-    ForcedDynamics,
-    ForcedShooting,
-)
+from priml.baselines.oscillator.chained import ChainedDynamics, ChainedShooting
+from priml.baselines.oscillator.forced import ForcedData, ForcedDynamics, ForcedShooting
 
 
 if TYPE_CHECKING:

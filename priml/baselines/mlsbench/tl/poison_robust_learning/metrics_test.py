@@ -8,9 +8,7 @@ import pytest
 import torch
 
 from priml.baselines.mlsbench.tl.poison_robust_learning.data import SPLITS
-from priml.baselines.mlsbench.tl.poison_robust_learning.metrics import (
-    PoisonRobustness,
-)
+from priml.baselines.mlsbench.tl.poison_robust_learning.metrics import PoisonRobustness
 
 
 CLASSES: Final = 3

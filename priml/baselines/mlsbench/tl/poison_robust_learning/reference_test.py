@@ -21,9 +21,7 @@ from priml.baselines.mlsbench.dl.vision.scripts import (
     capture_reference as vision_capture_reference,
 )
 from priml.baselines.mlsbench.tl.poison_robust_learning import reference
-from priml.baselines.mlsbench.tl.poison_robust_learning.scripts import (
-    capture_reference,
-)
+from priml.baselines.mlsbench.tl.poison_robust_learning.scripts import capture_reference
 from priml.testing.golden import mismatches, read_tensors
 
 

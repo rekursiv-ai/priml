@@ -68,11 +68,7 @@ def alarm_scope() -> Generator[None]:
 def test_config_is_printable_serializable_and_does_no_io(tmp_path: Path) -> None:
     config = WallBudget.Config()
     config.receipt_path = tmp_path / "literal-{experiment_name}.json"
-    restored = json_loads(
-        json_dumps(config),
-        WallBudget.Config,
-        allow_imports=True,
-    )
+    restored = json_loads(json_dumps(config), WallBudget.Config, allow_imports=True)
     assert restored == config
     assert restored.clock is time.perf_counter
     assert "reserve_evaluation_sec" in config.pformat(hide_default_values=False)

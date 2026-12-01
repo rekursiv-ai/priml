@@ -43,11 +43,7 @@ def test_mapping_stages_in_destination_directory(
 ) -> None:
     path = tmp_path / "nested" / "mapping.json"
     named_temporary_file = Mock(wraps=tempfile.NamedTemporaryFile)
-    monkeypatch.setattr(
-        tempfile,
-        "NamedTemporaryFile",
-        named_temporary_file,
-    )
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", named_temporary_file)
 
     write_mapping(path, value={"valid": True})
 
@@ -102,23 +98,15 @@ def test_pruned_piece_indices_keep_every_byte_and_rank_learned_pieces() -> None:
     earlier_wins = [10.0] * 256 + [9.0, 1.0]
     later_wins = [10.0] * 256 + [1.0, 9.0]
 
-    assert _pruned_piece_indices(earlier_wins, ordinary=257) == [
-        *range(256),
-        256,
-    ]
-    assert _pruned_piece_indices(later_wins, ordinary=257) == [
-        *range(256),
-        257,
-    ]
+    assert _pruned_piece_indices(earlier_wins, ordinary=257) == [*range(256), 256]
+    assert _pruned_piece_indices(later_wins, ordinary=257) == [*range(256), 257]
     assert _pruned_piece_indices(later_wins, ordinary=258) == list(range(258))
 
 
 def test_document_rows_preserves_source_order_and_identity(tmp_path: Path) -> None:
     path = tmp_path / "shard_00003.parquet"
     parquet.write_table(
-        Table.from_pydict(
-            {"ignored": [1, 2, 3], "text": ["first", "café", "last"]},
-        ),
+        Table.from_pydict({"ignored": [1, 2, 3], "text": ["first", "café", "last"]}),
         path,
     )
     assert list(document_rows(path, shard=3)) == [
@@ -146,12 +134,7 @@ def test_document_rows_preserves_offsets_across_configured_batches(
         def __init__(self, path: Path) -> None:
             assert path == tmp_path / "source.parquet"
 
-        def iter_batches(
-            self,
-            *,
-            batch_size: int,
-            columns: list[str],
-        ) -> list[Batch]:
+        def iter_batches(self, *, batch_size: int, columns: list[str]) -> list[Batch]:
             batch_sizes.append(batch_size)
             assert columns == ["text"]
             return [Batch(["a", "b"]), Batch(["c"])]
@@ -172,10 +155,7 @@ def test_document_rows_preserves_offsets_across_configured_batches(
 
 def test_sample_preserves_text_and_order_without_provenance(tmp_path: Path) -> None:
     texts = ["A café 🦙", " second document\n", "A café 🦙"]
-    parquet.write_table(
-        Table.from_pydict({"text": texts}),
-        tmp_path / "sample.parquet",
-    )
+    parquet.write_table(Table.from_pydict({"text": texts}), tmp_path / "sample.parquet")
     assert load_sample(tmp_path) == texts
 
 
@@ -189,18 +169,7 @@ def test_utf8_windows_and_byte_vocabulary() -> None:
     assert len(alphabet) == len(set(alphabet.values())) == 256
     assert [
         alphabet[value] for value in (32, 33, 126, 127, 160, 161, 172, 173, 174, 255)
-    ] == [
-        "Ġ",
-        "!",
-        "~",
-        "ġ",
-        "ł",
-        "¡",
-        "¬",
-        "Ń",
-        "®",
-        "ÿ",
-    ]
+    ] == ["Ġ", "!", "~", "ġ", "ł", "¡", "¬", "Ń", "®", "ÿ"]
     model = frequency_model(
         [b"a", b"ab", b"b", b" "],
         counts=[0, 10, 2, 0],
@@ -635,9 +604,7 @@ def test_unigram_preparation_writes_tokenizer_and_counts(
     assert tokenizer.vocab_size == 272
     counts = cast(
         "np.ndarray[tuple[int, ...], np.dtype[np.int64]]",
-        np.load(
-            config.working_dir / "counts.npy",
-        ),
+        np.load(config.working_dir / "counts.npy"),
     )
     assert counts.dtype == np.int64
     expected_counts = [0] * 256

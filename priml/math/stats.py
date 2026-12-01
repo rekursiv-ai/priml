@@ -113,11 +113,7 @@ def entropy_logits(
         x, y = convert_to_tensor(x, y)
     dims = reduction_dims(dim, ndim=x.ndim)
     p, log_q = _event_distributions(x, y, dims)
-    return -torch.sum(
-        p * torch.where(p == 0, 0.0, log_q),
-        dim=dims,
-        keepdim=keepdim,
-    )
+    return -torch.sum(p * torch.where(p == 0, 0.0, log_q), dim=dims, keepdim=keepdim)
 
 
 def entropy_probs(

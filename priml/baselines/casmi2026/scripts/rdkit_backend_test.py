@@ -10,10 +10,7 @@ import pytest
 
 from priml.baselines.casmi2026.isolated import IDENTITY_RDKIT, SIMULATOR_RDKIT
 from priml.baselines.casmi2026.scripts import rdkit_backend
-from priml.baselines.casmi2026.scripts.rdkit_backend import (
-    Chemistry,
-    MolecularContext,
-)
+from priml.baselines.casmi2026.scripts.rdkit_backend import Chemistry, MolecularContext
 
 
 if TYPE_CHECKING:

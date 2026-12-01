@@ -201,12 +201,7 @@ def test_main_builds_tiny_local_dataset(
     source = tmp_path / "source"
     source.mkdir()
     puzzle = {
-        "train": [
-            {
-                "input": [[0, 1, 2], [3, 4, 5]],
-                "output": [[5, 4, 3], [2, 1, 0]],
-            },
-        ],
+        "train": [{"input": [[0, 1, 2], [3, 4, 5]], "output": [[5, 4, 3], [2, 1, 0]]}],
         "test": [{"input": [[1, 2, 3], [4, 5, 6]]}],
     }
     for subset in ("training", "evaluation", "concept"):
@@ -221,9 +216,7 @@ def test_main_builds_tiny_local_dataset(
     config = prepare_data.dataset_config("exp000")
     config.base_dir = None
 
-    def dataset_config_override(
-        experiment: str,
-    ) -> PuzzleData.Config:
+    def dataset_config_override(experiment: str) -> PuzzleData.Config:
         del experiment
         return config
 
@@ -306,9 +299,7 @@ def test_main_applies_overrides_and_passes_local_prefix(
     calls: list[tuple[PuzzleData.Config, Path | str | None]] = []
     logging_options: list[dict[str, object]] = []
 
-    def dataset_config_override(
-        experiment: str,
-    ) -> PuzzleData.Config:
+    def dataset_config_override(experiment: str) -> PuzzleData.Config:
         configs.append(experiment)
         return config
 

@@ -561,9 +561,7 @@ class RoutedActTrainStep(TrainStep):
             }
             train_metrics["q_halt_loss"] = q_halt_loss.detach()
             train_metrics.update(active_metrics)
-            train_metrics.update(
-                {f"active_{k}": v for k, v in active_metrics.items()},
-            )
+            train_metrics.update({f"active_{k}": v for k, v in active_metrics.items()})
             correctness = _Correctness(is_correct, loss_counts, correct)
 
         # Composition order contract: (lm + w_halt * halt) FIRST, then

@@ -91,9 +91,7 @@ def test_set_seed_local_produces_exact_component_draws() -> None:
     )
 
 
-def test_set_seed_local_logs_exact_seed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_set_seed_local_logs_exact_seed(monkeypatch: pytest.MonkeyPatch) -> None:
     info = MagicMock()
     monkeypatch.setattr(seed.logger, "info", info)
     set_seed_local(42)
@@ -147,9 +145,7 @@ def _mock_broadcast_fill(tensor: Tensor, **_kwargs: object) -> None:
     tensor.fill_(100)
 
 
-def _capture_broadcast(
-    sink: list[Tensor],
-) -> Callable[..., None]:
+def _capture_broadcast(sink: list[Tensor]) -> Callable[..., None]:
     def capture(tensor: Tensor, *_args: object, **_kwargs: object) -> None:
         sink.append(tensor.detach().clone())
 
@@ -190,14 +186,7 @@ def _patch_dist(
 @pytest.mark.parametrize(
     ("rank", "broadcast", "mesh", "salt_by_rank", "expected_local_salt"),
     [
-        pytest.param(
-            0,
-            None,
-            None,
-            False,
-            None,
-            id="rank0_no_salt",
-        ),
+        pytest.param(0, None, None, False, None, id="rank0_no_salt"),
         pytest.param(
             0,
             None,
@@ -214,14 +203,7 @@ def _patch_dist(
             ("rank", 1, 100),
             id="rank1_global_salt",
         ),
-        pytest.param(
-            1,
-            _mock_broadcast_fill,
-            None,
-            False,
-            None,
-            id="rank1_no_salt",
-        ),
+        pytest.param(1, _mock_broadcast_fill, None, False, None, id="rank1_no_salt"),
     ],
 )
 def test_set_seed_distributed_salting_combinations(
@@ -265,9 +247,7 @@ def test_set_seed_distributed_salting_combinations(
     )
     assert (
         numpy_rng.bit_generator.state
-        == np.random.PCG64(
-            salt("numpy", expected_local_seed),
-        ).state
+        == np.random.PCG64(salt("numpy", expected_local_seed)).state
     )
 
 
@@ -314,11 +294,7 @@ def test_set_seed_distributed_returns_base_then_local(
     call site discarded the salted value first.
     """
     _patch_dist(monkeypatch, rank=0)
-    base, local = set_seed_distributed(
-        seed=100,
-        mesh=None,
-        salt_by_rank=False,
-    )
+    base, local = set_seed_distributed(seed=100, mesh=None, salt_by_rank=False)
     assert base == 100
     assert local == 100  # salt_by_rank=False means equal here.
 
@@ -860,10 +836,7 @@ def test_cuda_entries_are_droppable_by_the_caller(
 
 def test_set_rng_state_without_numpy_key_restores_the_rest() -> None:
     """Checkpoints predating numpy tracking must still resume, not KeyError."""
-    legacy: RngState = {
-        "python": random.getstate(),
-        "torch": torch.get_rng_state(),
-    }
+    legacy: RngState = {"python": random.getstate(), "torch": torch.get_rng_state()}
     pre_numpy = numpy_rng.bit_generator.state
 
     set_rng_state(legacy)
@@ -1124,10 +1097,7 @@ def test_set_rng_state_raises_on_missing_required_key() -> None:
     # type system declares as required.
     malformed = cast(
         RngState,
-        {
-            "python": random.getstate(),
-            "numpy": numpy_rng.bit_generator.state,
-        },
+        {"python": random.getstate(), "numpy": numpy_rng.bit_generator.state},
     )
     with pytest.raises(KeyError, match="torch"):
         set_rng_state(malformed)

@@ -113,10 +113,7 @@ def test_hf_reference_casts_dtype_and_adapts_linear_attention(
 
     reference = Reference()
     adapted: list[nn.Module] = []
-    monkeypatch.setattr(
-        "priml.testing.qwen3_5.torch_reference",
-        adapted.append,
-    )
+    monkeypatch.setattr("priml.testing.qwen3_5.torch_reference", adapted.append)
 
     result = hf_reference(reference, dtype=dtype)
 
@@ -350,11 +347,7 @@ def test_torch_reference_rejects_a_forward_that_is_not_a_function(
 def test_torch_reference_rejects_non_callable_kernel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        sys.modules[__name__],
-        "torch_chunk_gated_delta_rule",
-        object(),
-    )
+    monkeypatch.setattr(sys.modules[__name__], "torch_chunk_gated_delta_rule", object())
 
     with pytest.raises(TypeError) as error:
         torch_reference(_Reference())

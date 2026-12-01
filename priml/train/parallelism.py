@@ -27,10 +27,7 @@ import logging
 
 from configgle import Fig, Makes
 from torch import Tensor, nn
-from torch.distributed._composable.fsdp import (
-    MixedPrecisionPolicy,
-    fully_shard,
-)
+from torch.distributed._composable.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed._composable.replicate import replicate
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor

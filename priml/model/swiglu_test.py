@@ -124,30 +124,19 @@ def test_only_channel_boundaries_are_positional(
 
 def test_swiglu_config_pprint() -> None:
     config = SwiGLU.Config(channels_in=4, channels_hidden=4)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="swiglu",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="swiglu", config=config)
 
 
 def test_swiglu_relu_squared_config_pprint() -> None:
     config = SwiGLUReluSquared.Config(channels_in=4, channels_hidden=4)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="swiglu_relu_squared",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="swiglu_relu_squared", config=config)
 
 
 def test_swiglu_bfb() -> None:
     assert_bfb_against_golden(
         golden_dir=_CWD / "testdata",
         golden_name="swiglu",
-        build_module=lambda: SwiGLU.Config(
-            channels_in=4,
-            channels_hidden=4,
-        ).make(),
+        build_module=lambda: SwiGLU.Config(channels_in=4, channels_hidden=4).make(),
         build_input=lambda: weyl_randn(2, 3, 4),
         seed=0,
     )
@@ -190,12 +179,7 @@ def test_swiglu_injects_projections_and_sequence_mixer() -> None:
         channels_in=3,
         channels_out=4,
         channels_hidden=5,
-        up_proj=Linear.Config(
-            3,
-            10,
-            bias=True,
-            linear_fn=cast_parameters_to_input,
-        ),
+        up_proj=Linear.Config(3, 10, bias=True, linear_fn=cast_parameters_to_input),
         middle=SequenceConv1d.Config(
             conv=Conv1d.Config(
                 5,
@@ -206,12 +190,7 @@ def test_swiglu_injects_projections_and_sequence_mixer() -> None:
                 bias=True,
             ),
         ),
-        down_proj=Linear.Config(
-            5,
-            4,
-            bias=True,
-            linear_fn=cast_parameters_to_input,
-        ),
+        down_proj=Linear.Config(5, 4, bias=True, linear_fn=cast_parameters_to_input),
     )
     module = config.make()
     inputs = torch.randn(2, 7, 3)
@@ -458,9 +437,7 @@ def test_gate_norm_width_reset_and_forward_contract() -> None:
 
     x = torch.randn(2, 3, 4)
     gate, hidden = ffn.up_proj(x).chunk(2, dim=-1)
-    expected = ffn.down_proj(
-        torch.sigmoid(gate) * ffn.norm(gate * hidden),
-    )
+    expected = ffn.down_proj(torch.sigmoid(gate) * ffn.norm(gate * hidden))
     torch.testing.assert_close(ffn(x), expected, rtol=0, atol=0)
 
 
@@ -775,11 +752,7 @@ def test_swiglu_cost_is_both_projections() -> None:
 
 def test_swiglu_cost_includes_injected_projections_and_middle() -> None:
     config = SwiGLU.Config(channels_in=4, channels_hidden=3, channels_out=5)
-    config.up_proj = Linear.Config(
-        channels_in=4,
-        channels_out=6,
-        bias=True,
-    )
+    config.up_proj = Linear.Config(channels_in=4, channels_out=6, bias=True)
     config.middle = SequenceConv1d.Config(
         conv=Conv1d.Config(
             channels_in=3,

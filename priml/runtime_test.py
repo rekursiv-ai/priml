@@ -130,11 +130,7 @@ def test_multiprocess_initialize_passes_configured_device_and_backend(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     record = _patch_distributed(monkeypatch, world_size=1)
-    monkeypatch.setattr(
-        torch.distributed,
-        "get_node_local_rank",
-        _fallback_local_rank,
-    )
+    monkeypatch.setattr(torch.distributed, "get_node_local_rank", _fallback_local_rank)
     process = MultiProcess.Config(
         device="cuda",
         backend="custom",
@@ -208,10 +204,7 @@ def test_multiprocess_rejects_invalid_process_group_timeout(
     assert "init_kwargs" not in record
 
 
-@pytest.mark.parametrize(
-    "timeout",
-    [0.0, -1.0, float("inf"), float("nan")],
-)
+@pytest.mark.parametrize("timeout", [0.0, -1.0, float("inf"), float("nan")])
 def test_multiprocess_rejects_an_invalid_timeout_at_construction(
     timeout: float,
 ) -> None:
@@ -249,10 +242,7 @@ def test_single_process_initialize_sets_float32_matmul_precision(
     monkeypatch.setattr(torch, "set_float32_matmul_precision", calls.append)
     monkeypatch.setattr(runtime, "_runtime_initialized", False)
 
-    process = SingleProcess.Config(
-        device="cpu",
-        float32_matmul_precision="high",
-    ).make()
+    process = SingleProcess.Config(device="cpu", float32_matmul_precision="high").make()
     process.initialize()
 
     assert calls == ["high"]
@@ -470,9 +460,7 @@ def test_destroy_without_an_initialized_runtime_is_a_no_op(
     assert runtime._process_group_owned is False
 
 
-def test_destroy_clears_all_owned_global_state(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_destroy_clears_all_owned_global_state(monkeypatch: pytest.MonkeyPatch) -> None:
     record = _patch_distributed(monkeypatch, world_size=1)
     initialize_global_device_mesh(
         device=torch.device("cpu"),
@@ -533,11 +521,7 @@ def test_initialize_defaults_the_backend_from_the_device(
     backend: str,
 ) -> None:
     record = _patch_distributed(monkeypatch, world_size=1)
-    monkeypatch.setattr(
-        torch.distributed,
-        "get_node_local_rank",
-        _fallback_local_rank,
-    )
+    monkeypatch.setattr(torch.distributed, "get_node_local_rank", _fallback_local_rank)
 
     initialize_global_device_mesh(
         device=device,
@@ -589,10 +573,7 @@ def test_initialize_validates_topology_before_acquiring(
 
 @pytest.mark.parametrize(
     "mesh_topology",
-    [
-        {"dp": -1, "pp": -1, "tp": 1},
-        {"dp": -2, "pp": 1, "tp": 2},
-    ],
+    [{"dp": -1, "pp": -1, "tp": 1}, {"dp": -2, "pp": 1, "tp": 2}],
 )
 def test_initialize_rejects_invalid_auto_dimensions_before_acquiring(
     monkeypatch: pytest.MonkeyPatch,
@@ -804,11 +785,7 @@ def test_mesh_baseexception_preserves_borrowed_process_group(
     exception_type: type[BaseException],
 ) -> None:
     primary = exception_type("mesh construction interrupted")
-    record = _patch_distributed(
-        monkeypatch,
-        world_size=1,
-        preinitialized=True,
-    )
+    record = _patch_distributed(monkeypatch, world_size=1, preinitialized=True)
 
     def fail_mesh_construction(
         device_type: str,
@@ -843,11 +820,7 @@ def test_mesh_baseexception_and_rollback_failure_preserve_identity_order(
 ) -> None:
     primary = exception_type("mesh construction interrupted")
     cleanup = RuntimeError("process group cleanup failed")
-    record = _patch_distributed(
-        monkeypatch,
-        world_size=1,
-        destroy_failure=cleanup,
-    )
+    record = _patch_distributed(monkeypatch, world_size=1, destroy_failure=cleanup)
 
     def fail_mesh_construction(
         device_type: str,
@@ -880,11 +853,7 @@ def test_mesh_baseexception_and_rollback_failure_preserve_identity_order(
 def test_failure_does_not_destroy_preexisting_process_group(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    record = _patch_distributed(
-        monkeypatch,
-        world_size=2,
-        preinitialized=True,
-    )
+    record = _patch_distributed(monkeypatch, world_size=2, preinitialized=True)
 
     with pytest.raises(RuntimeError, match="World size 2"):
         initialize_global_device_mesh(
@@ -903,11 +872,7 @@ def test_failure_does_not_destroy_preexisting_process_group(
 def test_destroy_preserves_process_group_borrowed_during_initialize(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    record = _patch_distributed(
-        monkeypatch,
-        world_size=1,
-        preinitialized=True,
-    )
+    record = _patch_distributed(monkeypatch, world_size=1, preinitialized=True)
 
     initialize_global_device_mesh(
         device=torch.device("cpu"),

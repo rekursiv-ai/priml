@@ -19,9 +19,7 @@ from configgle import Makes
 
 from priml.baselines.arcagi.data import PuzzleData
 from priml.baselines.arcagi.scripts.build_arc2_dataset import ensure_arc2_dataset
-from priml.baselines.arcagi.scripts.build_spatial_eval import (
-    ensure_spatial_eval_data,
-)
+from priml.baselines.arcagi.scripts.build_spatial_eval import ensure_spatial_eval_data
 from priml.paths import resolve_working_dir
 
 

@@ -47,9 +47,7 @@ from priml.baselines.craftax.world_model.capture.verify import (
     ReplayVerifier,
     ShardVerdict,
 )
-from priml.baselines.craftax.world_model.capture.worker import (
-    shard_directory,
-)
+from priml.baselines.craftax.world_model.capture.worker import shard_directory
 from priml.baselines.craftax.world_model.index import floor_trace
 from priml.baselines.craftax.world_model.snapshots import (
     snapshot_episode,

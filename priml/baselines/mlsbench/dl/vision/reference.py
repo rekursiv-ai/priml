@@ -35,10 +35,7 @@ from priml.baselines.mlsbench.dl.vision.data import (
     resized,
 )
 from priml.baselines.mlsbench.dl.vision.draws import recorded_draws
-from priml.baselines.mlsbench.dl.vision.experiments import (
-    VisionTrainLoop,
-    exp000,
-)
+from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop, exp000
 from priml.baselines.mlsbench.dl.vision.metrics import BestAccuracy
 from priml.baselines.mlsbench.dl.vision.mobilenet import MobileNetV2
 from priml.baselines.mlsbench.dl.vision.model import ResNet
@@ -464,9 +461,7 @@ def full_step(factory: Callable[[], VisionLoop] = exp000) -> VisionTrainStep:
     return _built(config)
 
 
-def schedule_record(
-    factory: Callable[[], VisionLoop] = exp000,
-) -> dict[str, Tensor]:
+def schedule_record(factory: Callable[[], VisionLoop] = exp000) -> dict[str, Tensor]:
     """Return the learning rate of each of the 200 epochs of an experiment.
 
     Args:
@@ -484,9 +479,7 @@ def schedule_record(
     return {"schedule/lr": torch.tensor(rates, dtype=torch.float64)}
 
 
-def optimizer_record(
-    factory: Callable[[], VisionLoop] = exp000,
-) -> dict[str, Tensor]:
+def optimizer_record(factory: Callable[[], VisionLoop] = exp000) -> dict[str, Tensor]:
     """Return the settings of the optimizer an experiment builds.
 
     Args:
@@ -526,9 +519,7 @@ def network_record() -> dict[str, Tensor]:
     }
 
 
-def draws_record(
-    factory: Callable[[], VisionLoop] = exp000,
-) -> dict[str, Tensor]:
+def draws_record(factory: Callable[[], VisionLoop] = exp000) -> dict[str, Tensor]:
     """Return where the generator stands after building an experiment's full network.
 
     Args:

@@ -22,10 +22,7 @@ import torch
 from priml.baselines.convextok import step_size
 from priml.baselines.convextok.program import LinearProgram
 from priml.baselines.convextok.scaling import scale_program
-from priml.baselines.convextok.step_size import (
-    initial_step_size,
-    singular_value_probe,
-)
+from priml.baselines.convextok.step_size import initial_step_size, singular_value_probe
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -38,11 +35,7 @@ class _FixedRandomState:
     def seed(self, value: int) -> None:
         assert value == 1
 
-    def randint(
-        self,
-        *args: int,
-        size: int,
-    ) -> np.ndarray:
+    def randint(self, *args: int, size: int) -> np.ndarray:
         assert args[-1] == 1 << 32
         assert size == len(self.words)
         return self.words
@@ -77,11 +70,7 @@ def test_probe_prefix_does_not_depend_on_length() -> None:
 
 def test_probe_accumulates_across_short_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
     chunks = iter(
-        [
-            np.array([10.0, 11.0]),
-            np.array([20.0, 21.0]),
-            np.array([30.0, 31.0, 32.0]),
-        ],
+        [np.array([10.0, 11.0]), np.array([20.0, 21.0]), np.array([30.0, 31.0, 32.0])],
     )
     monkeypatch.setattr(step_size, "_polar_pairs", lambda: chunks)
 
@@ -113,11 +102,7 @@ def test_polar_pairs_preserve_boundary_rejection_and_clipping(
         0,
         0x80000000,
     ]
-    monkeypatch.setattr(
-        np.random,
-        "RandomState",
-        lambda: _FixedRandomState(words),
-    )
+    monkeypatch.setattr(np.random, "RandomState", lambda: _FixedRandomState(words))
 
     pairs = next(step_size._polar_pairs())
 

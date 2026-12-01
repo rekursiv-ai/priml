@@ -17,16 +17,9 @@ import torch
 
 from priml.baselines.mlsbench.dl.vision.reference import Captured
 from priml.baselines.mlsbench.tl.machine_unlearning import reference, upstream
-from priml.baselines.mlsbench.tl.machine_unlearning.reference import (
-    MainTrace,
-    Step,
-)
-from priml.baselines.mlsbench.tl.machine_unlearning.scripts import (
-    capture_reference,
-)
-from priml.baselines.mlsbench.tl.machine_unlearning.upstream_test import (
-    write_clone,
-)
+from priml.baselines.mlsbench.tl.machine_unlearning.reference import MainTrace, Step
+from priml.baselines.mlsbench.tl.machine_unlearning.scripts import capture_reference
+from priml.baselines.mlsbench.tl.machine_unlearning.upstream_test import write_clone
 from priml.testing.golden import read_tensors
 
 
@@ -262,11 +255,9 @@ def test_compare_main_reports_every_state_batch_and_teacher() -> None:
     assert capture_reference.compare_main("v", trace(1), short)[-1] == (
         "main/v: 0 steps against 1"
     )
-    assert capture_reference.compare_main(
-        "v",
-        trace(1, teachers=("a",)),
-        trace(1),
-    ) == ["main/v: teachers [] against ['a']"]
+    assert capture_reference.compare_main("v", trace(1, teachers=("a",)), trace(1)) == [
+        "main/v: teachers [] against ['a']",
+    ]
 
 
 def test_check_sites_names_each_unreached_site() -> None:

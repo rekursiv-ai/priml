@@ -22,22 +22,14 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 
 def test_softcap_config_pprint() -> None:
     config = SoftCap.Config(cap=2.0, channels_in=4, channels_out=4)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="soft_cap",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="soft_cap", config=config)
 
 
 def test_softcap_bfb() -> None:
     assert_bfb_against_golden(
         golden_dir=_CWD / "testdata",
         golden_name="soft_cap",
-        build_module=SoftCap.Config(
-            cap=2.0,
-            channels_in=4,
-            channels_out=4,
-        ).make,
+        build_module=SoftCap.Config(cap=2.0, channels_in=4, channels_out=4).make,
         build_input=lambda: weyl_randn(2, 3, 4),
         seed=0,
     )

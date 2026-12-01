@@ -68,9 +68,7 @@ class Preparation:
             "sha256": data.sha256,
             "ids": data.ids,
         }
-        (directory / "manifest.json").write_text(
-            json_dumps(manifest, indent=2) + "\n",
-        )
+        (directory / "manifest.json").write_text(json_dumps(manifest, indent=2) + "\n")
 
 
 def prepare_data() -> Preparation.Config:

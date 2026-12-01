@@ -171,12 +171,7 @@ def _decode(model: TransformerLike, x: Tensor, *, cache: LayerCache) -> Tensor:
     return x
 
 
-def _sample(
-    logits: Tensor,
-    temperature: float,
-    top_k: int,
-    top_p: float,
-) -> Tensor:
+def _sample(logits: Tensor, temperature: float, top_k: int, top_p: float) -> Tensor:
     """Sample a token from logits with temperature, top-k, and top-p."""
     if temperature == 0:
         return logits.argmax(dim=-1, keepdim=True)
@@ -186,10 +181,7 @@ def _sample(
     if top_k > 0:
         top_k = min(top_k, logits.size(-1))
         kth_val = logits.topk(top_k).values[..., -1:]
-        logits = logits.where(
-            logits >= kth_val,
-            torch.full_like(logits, -math.inf),
-        )
+        logits = logits.where(logits >= kth_val, torch.full_like(logits, -math.inf))
 
     logits = _topp_filter(logits, top_p=top_p)
 

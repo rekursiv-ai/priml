@@ -105,10 +105,7 @@ def test_working_tree_status_reports_untracked_and_modified_files(
     assert "new.txt" in status
 
 
-@pytest.mark.parametrize(
-    "reader",
-    [upstream.head_commit, upstream.working_tree_status],
-)
+@pytest.mark.parametrize("reader", [upstream.head_commit, upstream.working_tree_status])
 def test_git_readers_refuse_a_non_checkout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -119,10 +116,7 @@ def test_git_readers_refuse_a_non_checkout(
         reader(tmp_path)
 
 
-@pytest.mark.parametrize(
-    "reader",
-    [upstream.head_commit, upstream.working_tree_status],
-)
+@pytest.mark.parametrize("reader", [upstream.head_commit, upstream.working_tree_status])
 def test_git_readers_report_a_missing_git(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -18,11 +18,7 @@ bfloat16.
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-from typing import (
-    TYPE_CHECKING,
-    Final,
-    cast,
-)
+from typing import TYPE_CHECKING, Final, cast
 
 import copy
 import dataclasses

@@ -184,11 +184,7 @@ def test_choose_weighted_pair_makes_the_choice_of_the_two_weight_array(
             rng,
             np.float32(weights.item(0)),
             np.float32(weights.item(1)),
-        ) == choose_weighted_numba(
-            twin,
-            weights,
-            2,
-        ), seed
+        ) == choose_weighted_numba(twin, weights, 2), seed
         assert rng[0] == twin[0], seed
 
 

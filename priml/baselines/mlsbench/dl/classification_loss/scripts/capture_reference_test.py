@@ -15,12 +15,8 @@ import sys
 import torch
 
 from priml.baselines.mlsbench.dl.classification_loss import reference, upstream
-from priml.baselines.mlsbench.dl.classification_loss.scripts import (
-    capture_reference,
-)
-from priml.baselines.mlsbench.dl.classification_loss.upstream_test import (
-    write_clone,
-)
+from priml.baselines.mlsbench.dl.classification_loss.scripts import capture_reference
+from priml.baselines.mlsbench.dl.classification_loss.upstream_test import write_clone
 from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
     upstream as vision_upstream,

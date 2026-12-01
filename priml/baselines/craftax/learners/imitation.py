@@ -36,10 +36,7 @@ torch's ``mean`` over the branch alone, measured at every length to 256:
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-from typing import (
-    TYPE_CHECKING,
-    cast,
-)
+from typing import TYPE_CHECKING, cast
 
 import math
 
@@ -54,10 +51,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from priml.baselines.craftax.model import Policy
-    from priml.baselines.craftax.train_step import (
-        CraftaxTrainStep,
-        LearnerRollout,
-    )
+    from priml.baselines.craftax.train_step import CraftaxTrainStep, LearnerRollout
 
 
 def imitation_loss(

@@ -10,14 +10,8 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-)
-from priml.model.attention.attention import (
-    Attention,
-    AttentionProjections,
-)
+from priml.cost import Cost, cost
+from priml.model.attention.attention import Attention, AttentionProjections
 from priml.model.attention.multi_stream import (
     MultiStreamAttention,
     _validate_native_state,

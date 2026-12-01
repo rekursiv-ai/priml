@@ -16,10 +16,7 @@ from torch import nn
 
 import torch
 
-from priml.baselines.mlsbench.dl.multitask import (
-    reference,
-    upstream,
-)
+from priml.baselines.mlsbench.dl.multitask import reference, upstream
 from priml.baselines.mlsbench.dl.multitask.scripts import capture_reference
 from priml.baselines.mlsbench.dl.multitask.upstream_test import write_clone
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
@@ -34,9 +31,7 @@ if TYPE_CHECKING:
 
     import pytest
 
-    from priml.baselines.mlsbench.dl.multitask.experiments import (
-        MultiTaskTrainLoop,
-    )
+    from priml.baselines.mlsbench.dl.multitask.experiments import MultiTaskTrainLoop
     from priml.baselines.mlsbench.dl.multitask.train_step import MultiTaskStep
 
 
@@ -54,19 +49,13 @@ def returning[T](value: T) -> Callable[..., T]:
     return call
 
 
-def passes(
-    fill: float,
-) -> tuple[reference.Batches, reference.Batches]:
+def passes(fill: float) -> tuple[reference.Batches, reference.Batches]:
     """Return one training and one test pass of a single ``(2, 3)`` batch."""
     batch = {"media": torch.full((2, 3), fill), "label": torch.arange(2)}
     return [[batch]], [[batch]]
 
 
-def port_lockstep(
-    name: str,
-    *,
-    states: list[dict[str, Tensor]],
-) -> dict[str, Tensor]:
+def port_lockstep(name: str, *, states: list[dict[str, Tensor]]) -> dict[str, Tensor]:
     """Stand in for the port's lockstep: one tensor per state."""
     states += [{"w": torch.zeros(2)} for _ in range(vision_reference.STEPS)]
     return {f"lockstep/{name}/loss": torch.zeros(2)}
@@ -156,9 +145,7 @@ def test_capture_settings_joins_every_settings_runs(
     monkeypatch.setattr(
         reference,
         "settings_record",
-        returning(
-            {f"settings/{s}/x": torch.ones(2) for s in reference.SETTINGS},
-        ),
+        returning({f"settings/{s}/x": torch.ones(2) for s in reference.SETTINGS}),
     )
     monkeypatch.setattr(
         reference,
@@ -208,10 +195,7 @@ def test_capture_joins_both_sides_and_every_setting(
     """The runs are tested elsewhere; here they are stubbed, to test the glue."""
     calls = Calls()
     trace = upstream.Trace(epochs=[(e, 200) for e in range(200)])
-    no_batches: tuple[reference.Batches, reference.Batches] = (
-        [],
-        [],
-    )
+    no_batches: tuple[reference.Batches, reference.Batches] = ([], [])
     root, scratch = tmp_path / "root", tmp_path / "scratch"
     sum_script, dwa_script = object(), object()
     scripts = {"sum": sum_script, "dwa": dwa_script}
@@ -232,11 +216,7 @@ def test_capture_joins_both_sides_and_every_setting(
         ),
     ):
         monkeypatch.setattr(module, name, calls.returning(name, value))
-    monkeypatch.setattr(
-        reference,
-        "lockstep_record",
-        LockstepRun({"w": torch.ones(2)}),
-    )
+    monkeypatch.setattr(reference, "lockstep_record", LockstepRun({"w": torch.ones(2)}))
     captured = capture_reference.capture(root, scratch)
     assert captured.record.keys() == {"theirs", "settings/x"}
     assert captured.sites == {}
@@ -254,10 +234,7 @@ def test_capture_joins_both_sides_and_every_setting(
         ("trace_main", (dwa_script,)),
         ("upstream_lockstep", (sum_script, "sum", trace)),
         ("upstream_lockstep", (dwa_script, "dwa", trace)),
-        (
-            "upstream_record",
-            (scripts, traces, {"sum": lockstep, "dwa": lockstep}),
-        ),
+        ("upstream_record", (scripts, traces, {"sum": lockstep, "dwa": lockstep})),
         ("upstream_batches", (sum_script,)),
         ("compare_full_size", (scripts, trace)),
         ("port_record", ()),

@@ -39,10 +39,7 @@ def adaptive_avg_pool2d(
       result: Pooled tensor with spatial dims matching output_size.
 
     """
-    _check(
-        input.ndim in (3, 4),
-        lambda: f"Expected 3D or 4D tensor, got {input.ndim}D",
-    )
+    _check(input.ndim in (3, 4), lambda: f"Expected 3D or 4D tensor, got {input.ndim}D")
     return _adaptive_avg_pool(input, output_size, variance_preserving)
 
 
@@ -63,10 +60,7 @@ def adaptive_avg_pool3d(
       result: Pooled tensor with spatial dims matching output_size.
 
     """
-    _check(
-        input.ndim in (4, 5),
-        lambda: f"Expected 4D or 5D tensor, got {input.ndim}D",
-    )
+    _check(input.ndim in (4, 5), lambda: f"Expected 4D or 5D tensor, got {input.ndim}D")
     return _adaptive_avg_pool(input, output_size, variance_preserving)
 
 
@@ -80,10 +74,7 @@ def adaptive_avg_pool3d(
 # adds the `variance_preserving` scaling option.
 
 
-def _check(
-    cond: bool,
-    message: Callable[[], str] | None = None,
-) -> None:
+def _check(cond: bool, message: Callable[[], str] | None = None) -> None:
     """Compile-friendly assert (maps to C++ TORCH_CHECK)."""
     torch._check(cond, message)  # noqa: SLF001 -- compile-friendly internal torch assertion.
 
@@ -102,21 +93,9 @@ class _DimInfo(NamedTuple):
     """Whether window lengths vary, which the masking path requires."""
 
 
-def _dim_info(
-    in_size: int,
-    out_size: int,
-    device: torch.device,
-) -> _DimInfo:
-    out_range = torch.arange(
-        out_size,
-        device=device,
-        dtype=torch.int64,
-    )
-    start = torch.div(
-        out_range * in_size,
-        out_size,
-        rounding_mode="trunc",
-    )
+def _dim_info(in_size: int, out_size: int, device: torch.device) -> _DimInfo:
+    out_range = torch.arange(out_size, device=device, dtype=torch.int64)
+    start = torch.div(out_range * in_size, out_size, rounding_mode="trunc")
     max_kernel_size = in_size // out_size + 1
     mod = in_size % out_size
     needs_irregular_kernel = mod != 0 and out_size % mod != 0
@@ -169,10 +148,7 @@ def _adaptive_avg_pool(
             lambda: f"Expected non-zero spatial dims, got shape {tuple(x.shape)}",
         )
     for o in output_size:
-        _check(
-            o > 0,
-            lambda: f"Expected positive output_size, got {output_size}",
-        )
+        _check(o > 0, lambda: f"Expected positive output_size, got {output_size}")
 
     # Plain mean pooling has a fused primitive; only the variance-preserving
     # scaling (mean * sqrt(window_size)) needs the per-window counts computed
@@ -217,17 +193,12 @@ def _adaptive_avg_pool(
             window = window * d.length
             continue
         vals_pad = 2 * (n - 1 - i)
-        mask = _trailing(
-            d.max_kernel_size_range >= d.length[:, None],
-            vals_pad,
-        )
+        mask = _trailing(d.max_kernel_size_range >= d.length[:, None], vals_pad)
         vals = vals.masked_fill(mask, 0.0)
         window = window * _trailing(d.length, n - 1 - i)
 
     # Sum over kernel elements explicitly (kernel sizes are small).
-    combos = itertools.product(
-        *(range(d.max_kernel_size_range.numel()) for d in dims),
-    )
+    combos = itertools.product(*(range(d.max_kernel_size_range.numel()) for d in dims))
     combo = next(combos)
     slc: list[int | slice] = []
     for c in combo:

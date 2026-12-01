@@ -605,12 +605,8 @@ def test_a_rerouted_sample_keeps_the_handle_for_its_sibling(tmp_path: Path) -> N
         info.size = 3
         tar.addfile(info, io.BytesIO(b"abc"))
 
-    first = GetBytesFromTarHandle(
-        GetBytesFromTarHandle.Config(known_formats=["jpg"]),
-    )
-    second = GetBytesFromTarHandle(
-        GetBytesFromTarHandle.Config(known_formats=["tiff"]),
-    )
+    first = GetBytesFromTarHandle(GetBytesFromTarHandle.Config(known_formats=["jpg"]))
+    second = GetBytesFromTarHandle(GetBytesFromTarHandle.Config(known_formats=["tiff"]))
     with TarFileHandle(archive, use_mmap=False) as handle:
         sample: GetBytesFromTarHandle.Input = {
             "_tar_handle": handle,
@@ -620,11 +616,7 @@ def test_a_rerouted_sample_keeps_the_handle_for_its_sibling(tmp_path: Path) -> N
         routed = list(first(_as_stream_bytes([sample])))
         assert routed[0].get("_tar_handle") is handle
         out = list(
-            second(
-                _as_stream_bytes(
-                    [cast(GetBytesFromTarHandle.Input, routed[0])],
-                ),
-            ),
+            second(_as_stream_bytes([cast(GetBytesFromTarHandle.Input, routed[0])])),
         )
 
     assert out[0].get("media") == b"abc"
@@ -687,9 +679,7 @@ def test_a_float_image_tensor_lands_in_the_same_range_as_a_video(
     del video_tar
     buffer = io.BytesIO()
     Image.new("RGB", (8, 8), (255, 0, 0)).save(buffer, format="JPEG")
-    processor = CropDuringDecodeImage(
-        CropDuringDecodeImage.Config(dtype=torch.float16),
-    )
+    processor = CropDuringDecodeImage(CropDuringDecodeImage.Config(dtype=torch.float16))
     sample: CropDuringDecodeImage.Input = {
         "media": buffer.getvalue(),
         "format": "jpg",
@@ -817,20 +807,9 @@ def test_image_decode_uses_the_jpeg_and_webp_fast_paths() -> None:
 
         processor = CropDuringDecodeImage(CropDuringDecodeImage.Config())
         samples: list[CropDuringDecodeImage.Input] = [
-            {
-                "media": buffer.getvalue(),
-                "format": fmt,
-                "height": 16,
-                "width": 16,
-            },
+            {"media": buffer.getvalue(), "format": fmt, "height": 16, "width": 16},
         ]
-        out = list(
-            processor(
-                iter(
-                    samples,
-                ),
-            ),
-        )
+        out = list(processor(iter(samples)))
 
         tensor = out[0].get("media_tensor")
         assert tensor is not None
@@ -864,20 +843,9 @@ def test_image_decode_names_the_backend_that_rejected_the_bytes() -> None:
         truncated = encoded[: len(encoded) // 3]
 
         samples: list[CropDuringDecodeImage.Input] = [
-            {
-                "media": truncated,
-                "format": fmt,
-                "height": 16,
-                "width": 16,
-            },
+            {"media": truncated, "format": fmt, "height": 16, "width": 16},
         ]
-        out = list(
-            processor(
-                iter(
-                    samples,
-                ),
-            ),
-        )
+        out = list(processor(iter(samples)))
 
         assert "media_tensor" not in out[0], fmt
         reasons = out[0].get("filter_reasons")
@@ -1026,13 +994,7 @@ def test_image_decode_falls_through_to_pil_and_reports_a_corrupt_payload() -> No
         {"media": buffer.getvalue(), "height": 8, "width": 8},
         {"media": b"not an image", "height": 8, "width": 8},
     ]
-    out = list(
-        processor(
-            iter(
-                samples,
-            ),
-        ),
-    )
+    out = list(processor(iter(samples)))
 
     # "png" matches no fast path, so the cascade falls through to PIL.
     tensor = out[0].get("media_tensor")
@@ -1062,20 +1024,9 @@ def test_image_decode_skips_a_format_it_does_not_claim() -> None:
     Image.new("RGB", (8, 8), (255, 0, 0)).save(buffer, format="PNG")
 
     samples: list[CropDuringDecodeImage.Input] = [
-        {
-            "media": buffer.getvalue(),
-            "format": "png",
-            "height": 8,
-            "width": 8,
-        },
+        {"media": buffer.getvalue(), "format": "png", "height": 8, "width": 8},
     ]
-    out = list(
-        processor(
-            iter(
-                samples,
-            ),
-        ),
-    )
+    out = list(processor(iter(samples)))
 
     assert "media_tensor" not in out[0]
     assert "filter_reasons" not in out[0]
@@ -1095,13 +1046,7 @@ def test_image_decode_reports_a_sample_it_cannot_size() -> None:
         {"media": b"payload"},
         {"height": 8, "width": 8},
     ]
-    out = list(
-        processor(
-            iter(
-                samples,
-            ),
-        ),
-    )
+    out = list(processor(iter(samples)))
 
     sized = out[0].get("filter_reasons")
     assert sized is not None
@@ -1130,13 +1075,7 @@ def test_get_dimensions_remeasures_a_non_positive_cached_value() -> None:
         {"media": media, "height": 7, "width": 0},
         {"media": media, "height": 0, "width": 0},
     ]
-    out = list(
-        processor(
-            iter(
-                samples,
-            ),
-        ),
-    )
+    out = list(processor(iter(samples)))
 
     assert [sample.get("height") for sample in out] == [999, 7, 7, 7]
     assert [sample.get("width") for sample in out] == [999, 12, 12, 12]
@@ -1168,13 +1107,7 @@ def test_get_dimensions_passes_through_what_it_cannot_measure() -> None:
         {},
         {"media": b"not an image header"},
     ]
-    out = list(
-        processor(
-            iter(
-                samples,
-            ),
-        ),
-    )
+    out = list(processor(iter(samples)))
 
     assert len(out) == 2
     for sample in out:
@@ -1348,13 +1281,7 @@ def test_crop_image_backend_error_and_decode_video_helpers() -> None:
         decode.assert_called_once()
     sample = cast(
         DecodeVideo.Input,
-        {
-            "media": b"x",
-            "frames": 2,
-            "height": 2,
-            "width": 2,
-            "_tar_handle": object(),
-        },
+        {"media": b"x", "frames": 2, "height": 2, "width": 2, "_tar_handle": object()},
     )
     with patch.object(processor, "_process_video", return_value=None):
         output = next(processor(iter([sample])))
@@ -1364,10 +1291,7 @@ def test_crop_image_backend_error_and_decode_video_helpers() -> None:
 def test_decode_video_read_media_and_decode_oserror() -> None:
     processor = DecodeVideo(DecodeVideo.Config())
     assert processor._read_media(None, "x", "") == b""
-    with patch(
-        "priml.data.processors.bytes.subprocess.Popen",
-        side_effect=OSError,
-    ):
+    with patch("priml.data.processors.bytes.subprocess.Popen", side_effect=OSError):
         assert processor._decode(b"x", height=1, width=1, keep_frames=1) is None
 
 
@@ -1410,10 +1334,7 @@ def test_decode_video_reads_tar_and_handles_decode_stream_failures() -> None:
         def wait(self, timeout: int = 0) -> None:
             del timeout
 
-    with patch(
-        "priml.data.processors.bytes.subprocess.Popen",
-        return_value=Process(),
-    ):
+    with patch("priml.data.processors.bytes.subprocess.Popen", return_value=Process()):
         assert processor._decode(b"x", height=2, width=2, keep_frames=1) is None
 
 
@@ -1469,9 +1390,7 @@ def test_image_decode_reports_corrupt_jpeg_with_filter_identity() -> None:
 
     reasons = result.get("filter_reasons")
     assert reasons is not None
-    assert reasons == [
-        "CropDuringDecodeImage:decode_failed: jpg_decode_failed",
-    ]
+    assert reasons == ["CropDuringDecodeImage:decode_failed: jpg_decode_failed"]
 
 
 def test_image_decode_routes_partial_dimensions_and_non_image_frames() -> None:
@@ -1520,10 +1439,7 @@ def test_decode_video_routes_fields_and_continues_after_cached_samples() -> None
     cached_tensor = torch.zeros(3, 2, 4, 6, dtype=torch.float16)
     cached = cast(
         DecodeVideo.Input,
-        {
-            "media_tensor": cached_tensor,
-            "_tar_handle": cached_handle,
-        },
+        {"media_tensor": cached_tensor, "_tar_handle": cached_handle},
     )
     decode_handle = object()
     sample = cast(
@@ -1584,11 +1500,7 @@ def test_decode_video_requires_each_input_and_keeps_empty_keys_empty() -> None:
     for incomplete in incomplete_samples:
         assert processor._extract_fields(incomplete) is None
 
-    for address in (
-        {"key": "clip"},
-        {"_tar_handle": object()},
-        dict[str, object](),
-    ):
+    for address in ({"key": "clip"}, {"_tar_handle": object()}, dict[str, object]()):
         missing_address = cast(
             DecodeVideo.Input,
             {**address, "frames": 2, "height": 4, "width": 6},
@@ -1596,9 +1508,7 @@ def test_decode_video_requires_each_input_and_keeps_empty_keys_empty() -> None:
         assert processor._extract_fields(missing_address) is None
 
 
-def test_video_processor_uses_tar_fallback_and_source_geometry(
-    tmp_path: Path,
-) -> None:
+def test_video_processor_uses_tar_fallback_and_source_geometry(tmp_path: Path) -> None:
     height, width, frames = 4, 6, 2
     stdout_bytes = bytearray(bytes([255, 0, 0]) * height * width * frames)
     captured_payload = b""
@@ -1644,10 +1554,7 @@ def test_video_processor_uses_tar_fallback_and_source_geometry(
     )
     with (
         TarFileHandle(archive, use_mmap=False) as handle,
-        patch(
-            "priml.data.processors.bytes.subprocess.Popen",
-            side_effect=launch,
-        ),
+        patch("priml.data.processors.bytes.subprocess.Popen", side_effect=launch),
     ):
         tensor = processor._process_video(
             handle,
@@ -1681,9 +1588,7 @@ def test_image_decode_passes_the_requested_crop_to_each_backend(
         format=encoding,
         **({"quality": 100} if encoding == "JPEG" else {}),
     )
-    processor = CropDuringDecodeImage(
-        CropDuringDecodeImage.Config(known_formats=[fmt]),
-    )
+    processor = CropDuringDecodeImage(CropDuringDecodeImage.Config(known_formats=[fmt]))
     sample: CropDuringDecodeImage.Input = {
         "media": buffer.getvalue(),
         "format": fmt,
@@ -1700,11 +1605,7 @@ def test_image_decode_passes_the_requested_crop_to_each_backend(
 
 def test_image_decode_tries_the_next_format_after_a_backend_rejects_bytes() -> None:
     buffer = io.BytesIO()
-    Image.new("RGB", (16, 12), (0, 255, 0)).save(
-        buffer,
-        format="WEBP",
-        lossless=True,
-    )
+    Image.new("RGB", (16, 12), (0, 255, 0)).save(buffer, format="WEBP", lossless=True)
     processor = CropDuringDecodeImage(
         CropDuringDecodeImage.Config(known_formats=["jpg", "webp"]),
     )
@@ -1738,9 +1639,7 @@ def test_image_decode_reports_full_backend_exception_detail() -> None:
 
 
 def test_image_decode_names_an_empty_backend_cascade() -> None:
-    processor = CropDuringDecodeImage(
-        CropDuringDecodeImage.Config(known_formats=[]),
-    )
+    processor = CropDuringDecodeImage(CropDuringDecodeImage.Config(known_formats=[]))
 
     assert processor._process_image(b"payload", "", 4, 6, None) == (
         None,
@@ -1772,9 +1671,7 @@ def test_rgba_image_uses_a_four_channel_decode() -> None:
     assert int(tensor[3].min()) == 64
 
 
-def test_decode_video_routes_tar_media_and_requested_geometry(
-    tmp_path: Path,
-) -> None:
+def test_decode_video_routes_tar_media_and_requested_geometry(tmp_path: Path) -> None:
     height, width, frames = 4, 6, 3
     stdout_bytes = bytearray(bytes([255, 0, 0]) * height * width * frames)
 
@@ -1884,17 +1781,8 @@ def test_image_processor_passes_exact_floors_and_default_decode_failure() -> Non
     ) as process_image:
         result = next(processor(iter([sample])))
 
-    process_image.assert_called_once_with(
-        b"image",
-        "jpg",
-        16,
-        24,
-        None,
-        floor=(0, 0),
-    )
-    assert result.get("filter_reasons") == [
-        "CropDuringDecodeImage:decode_failed",
-    ]
+    process_image.assert_called_once_with(b"image", "jpg", 16, 24, None, floor=(0, 0))
+    assert result.get("filter_reasons") == ["CropDuringDecodeImage:decode_failed"]
 
     sample = {
         "media": b"image",
@@ -1904,21 +1792,10 @@ def test_image_processor_passes_exact_floors_and_default_decode_failure() -> Non
         "target_height": 6,
         "target_width": 10,
     }
-    with patch.object(
-        processor,
-        "_process_image",
-        return_value=None,
-    ) as process_image:
+    with patch.object(processor, "_process_image", return_value=None) as process_image:
         result = next(processor(iter([sample])))
 
-    process_image.assert_called_once_with(
-        b"image",
-        "jpg",
-        16,
-        24,
-        None,
-        floor=(6, 10),
-    )
+    process_image.assert_called_once_with(b"image", "jpg", 16, 24, None, floor=(6, 10))
     assert result.get("filter_reasons") is None
 
     unscaled = CropDuringDecodeImage(
@@ -1932,21 +1809,10 @@ def test_image_processor_passes_exact_floors_and_default_decode_failure() -> Non
         "target_height": 6,
         "target_width": 10,
     }
-    with patch.object(
-        unscaled,
-        "_process_image",
-        return_value=None,
-    ) as process_image:
+    with patch.object(unscaled, "_process_image", return_value=None) as process_image:
         _ = next(unscaled(iter([sample])))
 
-    process_image.assert_called_once_with(
-        b"image",
-        "jpg",
-        16,
-        24,
-        None,
-        floor=(0, 0),
-    )
+    process_image.assert_called_once_with(b"image", "jpg", 16, 24, None, floor=(0, 0))
 
 
 def test_image_decoder_continues_after_a_cached_sample() -> None:
@@ -1954,10 +1820,7 @@ def test_image_decoder_continues_after_a_cached_sample() -> None:
     cached_tensor = torch.zeros(3, 2, 4, 6, dtype=torch.uint8)
     cached = cast(
         CropDuringDecodeImage.Input,
-        {
-            "media_tensor": cached_tensor,
-            "media": b"ignored",
-        },
+        {"media_tensor": cached_tensor, "media": b"ignored"},
     )
     decoded = torch.ones(3, 4, 6, dtype=torch.uint8)
     sample: CropDuringDecodeImage.Input = {
@@ -1991,14 +1854,7 @@ def test_image_backend_calls_receive_exact_decode_options() -> None:
         "priml.data.processors.bytes.decode_jpeg_turbojpeg",
         return_value=expected,
     ) as decode_jpeg:
-        decoded = processor._process_image(
-            b"jpeg",
-            "jpg",
-            16,
-            24,
-            crop,
-            floor=(6, 10),
-        )
+        decoded = processor._process_image(b"jpeg", "jpg", 16, 24, crop, floor=(6, 10))
 
     assert decoded is not None
     assert decoded[0] is expected
@@ -2023,13 +1879,7 @@ def test_image_backend_calls_receive_exact_decode_options() -> None:
     assert decoded is not None
     assert decoded[0] is expected
     assert decoded[1] is None
-    decode_webp.assert_called_once_with(
-        b"webp",
-        16,
-        24,
-        crop=crop,
-        channels_first=True,
-    )
+    decode_webp.assert_called_once_with(b"webp", 16, 24, crop=crop, channels_first=True)
 
 
 def test_image_cascade_keeps_trying_after_none_and_exceptions() -> None:
@@ -2057,14 +1907,8 @@ def test_image_cascade_keeps_trying_after_none_and_exceptions() -> None:
 
     processor.known_formats = ["webp", "png"]
     with (
-        patch(
-            "priml.data.processors.bytes.decode_webp_libwebp",
-            return_value=None,
-        ),
-        patch(
-            "priml.data.processors.bytes.decode_image_pil",
-            return_value=None,
-        ),
+        patch("priml.data.processors.bytes.decode_webp_libwebp", return_value=None),
+        patch("priml.data.processors.bytes.decode_image_pil", return_value=None),
     ):
         assert processor._process_image(b"image", "", 4, 6, None) == (
             None,
@@ -2104,36 +1948,16 @@ def test_image_decode_normalizes_in_place_and_initializes_only_enabled_backends(
         conversions.append((x, inplace))
         return normalized
 
-    monkeypatch.setattr(
-        "priml.data.processors.bytes.rgb2float",
-        normalize,
-    )
-    with patch(
-        "priml.data.processors.bytes.decode_image_pil",
-        return_value=decoded,
-    ):
+    monkeypatch.setattr("priml.data.processors.bytes.rgb2float", normalize)
+    with patch("priml.data.processors.bytes.decode_image_pil", return_value=decoded):
         samples: list[CropDuringDecodeImage.Input] = [
-            {
-                "media": b"image",
-                "format": "png",
-                "height": 4,
-                "width": 6,
-            },
+            {"media": b"image", "format": "png", "height": 4, "width": 6},
         ]
-        result = next(
-            processor(
-                iter(
-                    samples,
-                ),
-            ),
-        )
+        result = next(processor(iter(samples)))
 
     assert len(conversions) == 1
     source, inplace = conversions[0]
-    torch.testing.assert_close(
-        source,
-        decoded.unsqueeze(-3).to(dtype=torch.float16),
-    )
+    torch.testing.assert_close(source, decoded.unsqueeze(-3).to(dtype=torch.float16))
     assert inplace
     assert result.get("media_tensor") is normalized
 
@@ -2232,21 +2056,12 @@ def test_video_processor_reads_tar_bytes_and_repeats_the_last_distinct_frame(
         tar.addfile(mp4, io.BytesIO(mp4_payload))
 
     processor = DecodeVideo(
-        DecodeVideo.Config(
-            ffmpeg_exe="fake-ffmpeg",
-            known_formats=["webm", "mp4"],
-        ),
+        DecodeVideo.Config(ffmpeg_exe="fake-ffmpeg", known_formats=["webm", "mp4"]),
     )
     with (
         TarFileHandle(archive, use_mmap=False) as handle,
-        patch(
-            "priml.data.processors.bytes.subprocess.Popen",
-            side_effect=launch,
-        ),
-        patch(
-            "priml.data.processors.bytes.rgb2float",
-            wraps=rgb2float,
-        ) as normalize,
+        patch("priml.data.processors.bytes.subprocess.Popen", side_effect=launch),
+        patch("priml.data.processors.bytes.rgb2float", wraps=rgb2float) as normalize,
     ):
         sample: DecodeVideo.Input = {
             "_tar_handle": handle,
@@ -2313,12 +2128,7 @@ def test_video_decoder_invokes_ffmpeg_with_the_output_contract() -> None:
         def wait(self, timeout: int = 0) -> None:
             del timeout
 
-    def launch(
-        args: list[str],
-        *,
-        stdout: int,
-        stderr: int,
-    ) -> Process:
+    def launch(args: list[str], *, stdout: int, stderr: int) -> Process:
         nonlocal captured_payload
         captured_args.extend(args)
         captured_payload = Path(args[args.index("-i") + 1]).read_bytes()
@@ -2326,10 +2136,7 @@ def test_video_decoder_invokes_ffmpeg_with_the_output_contract() -> None:
         return Process()
 
     processor = DecodeVideo(DecodeVideo.Config(ffmpeg_exe="chosen-ffmpeg"))
-    with patch(
-        "priml.data.processors.bytes.subprocess.Popen",
-        side_effect=launch,
-    ):
+    with patch("priml.data.processors.bytes.subprocess.Popen", side_effect=launch):
         result = processor._decode(
             b"video-payload",
             height=height,
@@ -2363,10 +2170,7 @@ def test_video_decoder_invokes_ffmpeg_with_the_output_contract() -> None:
     assert Path(captured_args[7]).name.startswith("bytes-")
     assert Path(captured_args[7]).suffix == ".mp4"
     assert captured_payload == b"video-payload"
-    assert captured_options == {
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.DEVNULL,
-    }
+    assert captured_options == {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL}
 
 
 def test_video_decoder_routes_an_unclaimed_format_on_untouched() -> None:
@@ -2389,10 +2193,7 @@ def test_video_decoder_rejects_a_process_without_stdout() -> None:
 
     processor = DecodeVideo(DecodeVideo.Config(ffmpeg_exe="no-pipe-ffmpeg"))
     with (
-        patch(
-            "priml.data.processors.bytes.subprocess.Popen",
-            return_value=Process(),
-        ),
+        patch("priml.data.processors.bytes.subprocess.Popen", return_value=Process()),
         pytest.raises(ValueError, match=r"^Expected stdout is not None\.$"),
     ):
         processor._decode(b"video", height=2, width=3, keep_frames=1)
@@ -2428,10 +2229,7 @@ def test_video_decoder_drops_a_failed_read_and_kills_a_hung_ffmpeg() -> None:
             events.append("kill")
 
     processor = DecodeVideo(DecodeVideo.Config(ffmpeg_exe="hung-ffmpeg"))
-    with patch(
-        "priml.data.processors.bytes.subprocess.Popen",
-        return_value=Process(),
-    ):
+    with patch("priml.data.processors.bytes.subprocess.Popen", return_value=Process()):
         result = processor._decode(b"video", height=2, width=2, keep_frames=1)
 
     assert result is None

@@ -242,11 +242,7 @@ class GatedDeltaNet(nn.Module):
             )
             # ``dt_bias`` and ``A_log``: one gate parameter per value head each.
             # ``A_log`` is exponentiated once per invocation, so that work is shared.
-            gates = _delta_gate_cost(
-                rows=rows,
-                heads=self.num_heads_v,
-                dtype=dt,
-            )
+            gates = _delta_gate_cost(rows=rows, heads=self.num_heads_v, dtype=dt)
             # The norm runs once per value-head row; its parameters exist once.
             norm = cost(
                 self.norm,
@@ -400,9 +396,10 @@ class GatedDeltaNet(nn.Module):
         v_dim = self.num_heads_v * self.channels_v_head
 
         qkv = self.proj_qkv(x)
-        qkv = functional.silu(
-            self.conv1d(qkv.transpose(1, 2))[:, :, :S],
-        ).transpose(1, 2)
+        qkv = functional.silu(self.conv1d(qkv.transpose(1, 2))[:, :, :S]).transpose(
+            1,
+            2,
+        )
         q, k, v = qkv.split([k_dim, k_dim, v_dim], dim=-1)
 
         if self.proj_z is None:
@@ -410,9 +407,7 @@ class GatedDeltaNet(nn.Module):
         z = self.proj_z(x).reshape(-1, S, self.num_heads_v, self.channels_v_head)
         beta = self.proj_b(x).sigmoid()
         a = self.proj_a(x)
-        g = -self.A_log.float().exp() * functional.softplus(
-            a.float() + self.dt_bias,
-        )
+        g = -self.A_log.float().exp() * functional.softplus(a.float() + self.dt_bias)
 
         q = q.reshape(-1, S, self.num_heads_k, self.channels_k_head)
         k = k.reshape(-1, S, self.num_heads_k, self.channels_k_head)
@@ -447,9 +442,7 @@ class GatedDeltaNet(nn.Module):
                 use_qk_l2norm_in_kernel=True,
             )
 
-        out = self.norm(
-            out.reshape(-1, self.channels_v_head),
-        ) * functional.silu(
+        out = self.norm(out.reshape(-1, self.channels_v_head)) * functional.silu(
             z.reshape(-1, self.channels_v_head).float(),
         ).type_as(out)
         return self.proj_out(out.reshape(-1, S, v_dim)).reshape(*shape[:-1], -1)

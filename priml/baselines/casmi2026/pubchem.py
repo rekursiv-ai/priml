@@ -115,10 +115,7 @@ class PubChemTable:
     """Require explicit prepared chemistry for every reached PubChem structure."""
 
     def __init__(self, directory: Path) -> None:
-        header = json_loads(
-            (directory / "manifest.json").read_text(),
-            PubChemHeader,
-        )
+        header = json_loads((directory / "manifest.json").read_text(), PubChemHeader)
         if header["format_version"] != 1 or header["rdkit"] != IDENTITY_RDKIT:
             raise ValueError(
                 f"PubChem data requires format 1 and RDKit {IDENTITY_RDKIT}.",
@@ -128,9 +125,7 @@ class PubChemTable:
                 "PubChem data requires complete 16551-bit raw and 4096-bit ECFP4 layouts.",
             )
         self.metadata = from_plain(
-            parquet.read_table(
-                directory / "molecules.parquet",
-            ).to_pylist(),
+            parquet.read_table(directory / "molecules.parquet").to_pylist(),
             list[PubChemMetadata],
         )
         self.ecfp4 = _array(directory / "ecfp4.npy", dtype=np.uint8, dimensions=2)
@@ -368,7 +363,7 @@ class PubChemScreen:
                     fingerprint = np.unpackbits(record.raw_fp)[:16_551]
                     full_scores.append(
                         float(
-                            np.float32(fingerprint[bits] @ logits.astype(np.float64)),
+                            np.float32(fingerprint[bits] @ logits.astype(np.float64))
                         ),
                     )
                     full_positions.append(int(index))

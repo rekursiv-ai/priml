@@ -33,10 +33,7 @@ import numpy as np
 import torch
 
 from priml.baselines.mlsbench.dl.vision.train_step import VisionTrainStep
-from priml.baselines.mlsbench.tl.machine_unlearning.data import (
-    UnlearningData,
-    cycle,
-)
+from priml.baselines.mlsbench.tl.machine_unlearning.data import UnlearningData, cycle
 from priml.baselines.mlsbench.tl.machine_unlearning.methods import (
     RetainFinetune,
     UnlearningMethod,
@@ -86,9 +83,7 @@ class MachineUnlearning:
         dataset: UnlearningData.Config = field(default_factory=UnlearningData.Config)
         """The prepared splits, their pipelines, and the class to forget."""
 
-        pretrain: VisionTrainStep.Config = field(
-            default_factory=VisionTrainStep.Config,
-        )
+        pretrain: VisionTrainStep.Config = field(default_factory=VisionTrainStep.Config)
         """Network and recipe trained on every class; one epoch per budgeted epoch."""
 
         unlearn_epochs: int = 20

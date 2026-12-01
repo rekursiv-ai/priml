@@ -56,10 +56,7 @@ def main() -> int:
     output = validated_output_path(flags.output) if flags.output else None
     groups = {
         name: [
-            headline(
-                json_loads(Path(p).read_text(), dict[str, object]),
-                mix=flags.mix,
-            )
+            headline(json_loads(Path(p).read_text(), dict[str, object]), mix=flags.mix)
             for p in paths.split(",")
         ]
         for name, paths in (group.split("=", 1) for group in flags.groups)

@@ -222,9 +222,7 @@ class _TrainStepModule(nn.Module):
     @override
     def forward(self, image: Tensor, label: Tensor) -> Tensor:
         batch = self.step.preprocess_batch({"image": image, "label": label})
-        return torch.stack(
-            [self.step.train_step(**batch)["loss"] for _ in range(3)],
-        )
+        return torch.stack([self.step.train_step(**batch)["loss"] for _ in range(3)])
 
 
 class _Recorder(nn.Module):

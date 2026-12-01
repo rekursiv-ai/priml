@@ -307,9 +307,7 @@ def test_read_state_keeps_only_the_prefixed_tensors(
     assert read_state(path).keys() == state.keys()
 
 
-def test_hub_or_local_names_a_hub_file_when_no_directory_exists(
-    tmp_path: Path,
-) -> None:
+def test_hub_or_local_names_a_hub_file_when_no_directory_exists(tmp_path: Path) -> None:
     local = hub_or_local(tmp_path, "config.json", revision="0" * 40)
     assert local == LocalFile.Config(path=tmp_path / "config.json")
     hub = hub_or_local("owner/name", "config.json", revision="0" * 40)

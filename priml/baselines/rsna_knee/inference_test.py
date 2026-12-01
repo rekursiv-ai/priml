@@ -748,10 +748,7 @@ def test_scoring_device_autocast_and_cache_rescue_contract(
         check_logits=accept_logits,
         dtypes_autocast=[torch.float16, None],
     )
-    np.testing.assert_array_equal(
-        config.make()(model, [plain]),
-        _sigmoid(logits[0, 0]),
-    )
+    np.testing.assert_array_equal(config.make()(model, [plain]), _sigmoid(logits[0, 0]))
     assert transfers == [torch.device(device)]
     assert contexts == [
         (device, torch.float16, device == "cuda"),
@@ -1864,10 +1861,7 @@ def test_vectorized_rank_text_matches_complete_csv_readback(
     tmp_path: Path,
     rows: int,
 ) -> None:
-    raw = np.arange(rows * len(FINDINGS), dtype=np.float32).reshape(
-        rows,
-        len(FINDINGS),
-    )
+    raw = np.arange(rows * len(FINDINGS), dtype=np.float32).reshape(rows, len(FINDINGS))
     parsed, submitted = _rank_csvs(tmp_path, raw=raw)
     ranks = (raw.argsort(0).argsort(0) / (rows - 1)).astype(np.float32)
     assert np.array_equal(submitted, ranks.astype(str).astype(np.float64))

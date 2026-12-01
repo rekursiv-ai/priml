@@ -120,10 +120,7 @@ def test_plan_buckets_short_rows_and_chunks_long_rows(
     assert [
         (bucket.width, bucket.rows.tolist(), bucket.targets.tolist())
         for bucket in plan.buckets
-    ] == [
-        (1, [0, 1], [0, 1]),
-        (4, [2], [2]),
-    ]
+    ] == [(1, [0, 1], [0, 1]), (4, [2], [2])]
     assert plan.chunk_start.tolist() == [5, 260, 516, 772]
     assert plan.chunk_end.tolist() == [260, 516, 772, 773]
     assert plan.partial_columns.tolist() == [0, 0, 0, 0]
@@ -150,11 +147,7 @@ def test_plan_for_only_short_rows_has_empty_chunk_tensors() -> None:
     assert [
         (bucket.width, bucket.rows.tolist(), bucket.targets.tolist())
         for bucket in plan.buckets
-    ] == [
-        (1, [0, 1], [0, 1]),
-        (2, [2], [2]),
-        (32, [3], [3]),
-    ]
+    ] == [(1, [0, 1], [0, 1]), (2, [2], [2]), (32, [3], [3])]
     assert plan.chunk_start.shape == (0,)
     assert plan.chunk_end.shape == (0,)
     assert plan.partial_columns.shape == (0,)
@@ -164,9 +157,7 @@ def test_plan_for_only_short_rows_has_empty_chunk_tensors() -> None:
     assert plan.partial_plan is None
 
 
-def test_plan_allocations_use_the_csr_device(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_plan_allocations_use_the_csr_device(monkeypatch: pytest.MonkeyPatch) -> None:
     requested_devices: list[torch.device | None] = []
     original_arange = torch.arange
     original_zeros = torch.zeros
@@ -221,11 +212,7 @@ class _KernelLaunch:
         self.buffers: list[tuple[torch.Tensor, ...]] = []
         self.scalars: list[tuple[int, ...]] = []
 
-    def __call__(
-        self,
-        buffers: tuple[torch.Tensor, ...],
-        *scalars: int,
-    ) -> None:
+    def __call__(self, buffers: tuple[torch.Tensor, ...], *scalars: int) -> None:
         self.buffers.append(buffers)
         self.scalars.append(scalars)
 

@@ -15,11 +15,7 @@ from priml.baselines.craftax.ghosts.extract import (
     NEW_TILE,
     Ghost,
 )
-from priml.baselines.craftax.ghosts.layout import (
-    Events,
-    QuietRule,
-    TimeRule,
-)
+from priml.baselines.craftax.ghosts.layout import Events, QuietRule, TimeRule
 from priml.baselines.craftax.ghosts.sets import (
     Pool,
     activity,

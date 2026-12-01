@@ -73,11 +73,7 @@ def _fake_device_properties(device: object) -> _FakeProperties:
 
 def test_embedding_config_pprint() -> None:
     config = Embedding.Config(2, 4)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="embedding",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="embedding", config=config)
 
 
 def test_embedding_bfb() -> None:
@@ -157,11 +153,7 @@ def test_the_table_realizes_the_spread_it_was_asked_for():
     as ``Linear`` and ``Conv`` forward theirs.
     """
     torch.manual_seed(0)
-    m = Embedding.Config(
-        4096,
-        256,
-        init_weight=partial(normal, std=0.5),
-    ).make()
+    m = Embedding.Config(4096, 256, init_weight=partial(normal, std=0.5)).make()
     assert abs(float(m.weight.detach().std()) / 0.5 - 1.0) < 0.02
 
 
@@ -173,11 +165,7 @@ def test_a_depth_scales_the_table_down():
     rather than an omission, and a choice has to be honored to be one.
     """
     torch.manual_seed(0)
-    flat = Embedding.Config(
-        4096,
-        256,
-        init_weight=partial(normal, std=0.5),
-    ).make()
+    flat = Embedding.Config(4096, 256, init_weight=partial(normal, std=0.5)).make()
     torch.manual_seed(0)
     scaled = Embedding.Config(
         4096,
@@ -460,11 +448,7 @@ def test_multi_hot_embedding_kernel_host_dispatch_with_fake_launches(
     wide_rows = _draw_packed(wide, batch=2, time=3)
     kernels = _fake_backward_kernels()
     monkeypatch.setattr(embedding, "_backward_kernels", lambda: kernels)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        _fake_device_properties,
-    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _fake_device_properties)
     gradient = torch.ones(
         2,
         3,
@@ -519,11 +503,7 @@ def test_multi_hot_embedding_kernel_host_dispatch_with_fake_launches(
     assert isinstance(decode.args[0], Tensor)
     assert decode.args[0].shape == (4, 2464)
     assert decode.args[2:] == (4, 2464, 2464)
-    assert decode.kwargs == {
-        "program_block": 64,
-        "block": 128,
-        "num_warps": 4,
-    }
+    assert decode.kwargs == {"program_block": 64, "block": 128, "num_warps": 4}
 
 
 def test_multi_hot_backward_triton_uses_vocab_bounds_and_exact_program_count(
@@ -925,11 +905,10 @@ def test_multi_hot_backward_dispatch_uses_torch_outside_triton_layout(
 
 
 def test_multi_hot_offsets_move_with_module_but_stay_out_of_state_dict() -> None:
-    module = _mutation_layout(
-        offsets=tuple(range(8)),
-        width=16,
-        rows=16,
-    ).to(device="meta", dtype=torch.float64)
+    module = _mutation_layout(offsets=tuple(range(8)), width=16, rows=16).to(
+        device="meta",
+        dtype=torch.float64,
+    )
     assert module.offsets.device.type == "meta"
     assert module.offsets.dtype == torch.int64
     assert module.weight.dtype == torch.float64

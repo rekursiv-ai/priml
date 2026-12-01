@@ -52,10 +52,7 @@ from huggingface_hub import hf_hub_download
 
 import numpy as np
 
-from priml.baselines.sudoku.scripts.prepare_data import (
-    SOURCE_REVISION,
-    SOURCE_SHA256,
-)
+from priml.baselines.sudoku.scripts.prepare_data import SOURCE_REVISION, SOURCE_SHA256
 from priml.paths import validated_output_path
 
 
@@ -485,10 +482,7 @@ def enumerate_completions(puzzle: tuple[int, ...]) -> Enumeration:
     grid = next(iter(solutions), None)
     if grid is None:
         return Enumeration(status="unsatisfiable", grid=None)
-    return Enumeration(
-        status="improper" if len(solutions) > 1 else "proper",
-        grid=grid,
-    )
+    return Enumeration(status="improper" if len(solutions) > 1 else "proper", grid=grid)
 
 
 def is_valid_completion(grid: Sequence[int], puzzle: Sequence[int]) -> bool:
@@ -835,9 +829,7 @@ def _labels(
         outcomes = [enumerate_completions(puzzle) for puzzle in puzzles]
     else:
         with ProcessPoolExecutor(max_workers=workers) as executor:
-            outcomes = list(
-                executor.map(enumerate_completions, puzzles, chunksize=64),
-            )
+            outcomes = list(executor.map(enumerate_completions, puzzles, chunksize=64))
     non_proper = [
         (row, outcome.status)
         for row, outcome in enumerate(outcomes)

@@ -236,11 +236,7 @@ def test_path_matches_with_traversal():
 
 def test_exclude_with_traversal():
     """Test using exclude patterns with actual traversal."""
-    data = {
-        "media_tensor": [1, 2],
-        "raw": [3, 4],
-        "embeddings": [5, 6],
-    }
+    data = {"media_tensor": [1, 2], "raw": [3, 4], "embeddings": [5, 6]}
 
     include = None
     exclude = {"raw"}

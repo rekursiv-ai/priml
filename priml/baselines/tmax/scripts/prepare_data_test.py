@@ -51,11 +51,7 @@ def _no_stage(directory: Path) -> None:
     del directory
 
 
-def _manifest_path(
-    checkpoint: Path,
-    rollout: Path,
-    **_kwargs: object,
-) -> Path:
+def _manifest_path(checkpoint: Path, rollout: Path, **_kwargs: object) -> Path:
     """Stub manifest creation in CLI orchestration tests."""
     del checkpoint
     return rollout / prepare_data.MANIFEST_NAME
@@ -100,11 +96,7 @@ def test_main_stages_the_requested_directories(
     monkeypatch.setattr(prepare_data, "_stage_rollouts", record_rollouts)
     monkeypatch.setattr(prepare_data, "_stage_dataset", _no_stage)
     monkeypatch.setattr(prepare_data, "_stage_upstream", record_upstream)
-    monkeypatch.setattr(
-        prepare_data,
-        "_write_manifest",
-        _manifest_path,
-    )
+    monkeypatch.setattr(prepare_data, "_write_manifest", _manifest_path)
     monkeypatch.setattr(
         "sys.argv",
         [
@@ -141,11 +133,7 @@ def test_main_falls_back_to_the_default_directories(
     monkeypatch.setattr(prepare_data, "_stage_rollouts", record_rollouts)
     monkeypatch.setattr(prepare_data, "_stage_dataset", _no_stage)
     monkeypatch.setattr(prepare_data, "_stage_upstream", _no_stage)
-    monkeypatch.setattr(
-        prepare_data,
-        "_write_manifest",
-        _manifest_path,
-    )
+    monkeypatch.setattr(prepare_data, "_write_manifest", _manifest_path)
     monkeypatch.setattr("sys.argv", ["prepare_data"])
     assert prepare_data.main() == 0
     checkpoints, rollouts = prepare_data.default_directories()
@@ -179,13 +167,7 @@ def test_the_checkpoint_is_fetched_at_the_pinned_revision(
         assert revision == prepare_data.CHECKPOINT_REVISION
         return ["config.json", "model.safetensors"]
 
-    def download(
-        *,
-        repo_id: str,
-        filename: str,
-        revision: str,
-        local_dir: Path,
-    ) -> str:
+    def download(*, repo_id: str, filename: str, revision: str, local_dir: Path) -> str:
         assert repo_id == prepare_data.CHECKPOINT_REPO
         fetched.append((filename, revision))
         return str(Path(local_dir) / filename)
@@ -262,10 +244,7 @@ def test_the_dataset_is_fetched_at_its_pinned_revision(
         ),
     ]
     assert extracted == [
-        (
-            tmp_path / "task-data.tar.gz",
-            tmp_path / prepare_data.TASK_DATA_DIRNAME,
-        ),
+        (tmp_path / "task-data.tar.gz", tmp_path / prepare_data.TASK_DATA_DIRNAME),
     ]
 
 
@@ -294,11 +273,7 @@ def test_a_pinned_upstream_checkout_is_left_alone(
     def verified(directory: Path) -> Path:
         return directory
 
-    monkeypatch.setattr(
-        upstream,
-        "verify_checkout",
-        verified,
-    )
+    monkeypatch.setattr(upstream, "verify_checkout", verified)
 
     def fail(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("a staged checkout must not be cloned")
@@ -333,10 +308,7 @@ def test_the_pinned_archive_is_verified_then_staged(
 ) -> None:
     """The happy path: download, check the sha256, extract the shard."""
     archive = tmp_path / "downloaded.tar.zst"
-    _write_zstd_tar(
-        archive,
-        {"rollouts/rollouts_part000.jsonl": '{"prompt": "ls"}\n'},
-    )
+    _write_zstd_tar(archive, {"rollouts/rollouts_part000.jsonl": '{"prompt": "ls"}\n'})
 
     def archive_path(directory: Path) -> Path:
         del directory
@@ -402,10 +374,7 @@ def test_archive_download_never_publishes_an_interrupted_cache(
 
 def test_the_shard_is_extracted_from_the_archive(tmp_path: Path) -> None:
     archive = tmp_path / "rollouts.tar.zst"
-    _write_zstd_tar(
-        archive,
-        {"rollouts/rollouts_part000.jsonl": '{"prompt": "ls"}\n'},
-    )
+    _write_zstd_tar(archive, {"rollouts/rollouts_part000.jsonl": '{"prompt": "ls"}\n'})
     target = tmp_path / prepare_data.SHARD_NAME
     prepare_data._extract_shard(archive, target)
     assert target.read_text() == '{"prompt": "ls"}\n'
@@ -425,9 +394,7 @@ def test_a_gzip_archive_is_refused(tmp_path: Path) -> None:
         prepare_data._extract_shard(archive, tmp_path / prepare_data.SHARD_NAME)
 
 
-def test_an_archive_without_exactly_one_shard_is_refused(
-    tmp_path: Path,
-) -> None:
+def test_an_archive_without_exactly_one_shard_is_refused(tmp_path: Path) -> None:
     """Two shards would silently stage the wrong one."""
     archive = tmp_path / "rollouts.tar.zst"
     _write_zstd_tar(archive, {"a.jsonl": "", "b.jsonl": ""})
@@ -461,9 +428,7 @@ def test_manifest_records_all_staged_files_and_source_pins(tmp_path: Path) -> No
     }
 
 
-def test_manifest_records_the_upstream_pin_without_hashing_it(
-    tmp_path: Path,
-) -> None:
+def test_manifest_records_the_upstream_pin_without_hashing_it(tmp_path: Path) -> None:
     """Pin the upstream checkout by commit instead of hashing its files."""
     checkpoint = tmp_path / "checkpoint"
     rollouts = tmp_path / "rollouts"
@@ -731,11 +696,7 @@ def test_a_fully_staged_dataset_is_left_alone(
     )
     (tmp_path / "task-data.tar.gz").write_text("", encoding="utf-8")
     (tmp_path / prepare_data.TASK_DATA_DIRNAME).mkdir()
-    monkeypatch.setattr(
-        prepare_data,
-        "list_repo_files",
-        _must_not_call,
-    )
+    monkeypatch.setattr(prepare_data, "list_repo_files", _must_not_call)
     prepare_data._stage_dataset(tmp_path)
 
 
@@ -795,11 +756,7 @@ def test_a_verified_partial_download_is_published_without_refetching(
     partial = target.with_suffix(target.suffix + ".partial")
     partial.write_bytes(b"payload")
     monkeypatch.setattr(prepare_data, "ARCHIVE_SHA256", _sha256(partial))
-    monkeypatch.setattr(
-        request,
-        "urlretrieve",
-        _must_not_call,
-    )
+    monkeypatch.setattr(request, "urlretrieve", _must_not_call)
     prepare_data._download("https://example.invalid/a", target)
     assert target.read_bytes() == b"payload"
     assert not partial.exists()

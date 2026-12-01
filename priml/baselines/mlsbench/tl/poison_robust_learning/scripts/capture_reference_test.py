@@ -19,13 +19,8 @@ from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
     upstream as vision_upstream,
 )
-from priml.baselines.mlsbench.tl.poison_robust_learning import (
-    reference,
-    upstream,
-)
-from priml.baselines.mlsbench.tl.poison_robust_learning.scripts import (
-    capture_reference,
-)
+from priml.baselines.mlsbench.tl.poison_robust_learning import reference, upstream
+from priml.baselines.mlsbench.tl.poison_robust_learning.scripts import capture_reference
 from priml.baselines.mlsbench.tl.poison_robust_learning.upstream_test import (
     DATA,
     scripts,
@@ -94,9 +89,7 @@ def test_capture_assembles_both_sides_into_one_report(
         ),
         (capture_reference, "compare_initial"): returning_any(["initial: differs"]),
         (upstream, "upstream_lockstep"): lockstep,
-        (reference, "port_record"): returning(
-            {"loss/x": torch.ones(2)},
-        ),
+        (reference, "port_record"): returning({"loss/x": torch.ones(2)}),
         (reference, "lockstep_record"): stand_in_lockstep,
         (capture_reference, "compare_pristine_run"): returning(["pixels: differ"]),
         (capture_reference, "upstream_sites"): returning({"a": 1}),

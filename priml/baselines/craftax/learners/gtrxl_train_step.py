@@ -66,10 +66,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from priml.baselines.craftax.model import Policy
-    from priml.baselines.craftax.train_step import (
-        CraftaxTrainStep,
-        LearnerRollout,
-    )
+    from priml.baselines.craftax.train_step import CraftaxTrainStep, LearnerRollout
 
 
 class Learning(Protocol):
@@ -267,11 +264,7 @@ class TrajectoryWindows:
             step.optimizer.step()
         return total / minibatches.shape[0], {}
 
-    def loss(
-        self,
-        step: Learning,
-        rollout: LearnerRollout,
-    ) -> tuple[Tensor, Tensor]:
+    def loss(self, step: Learning, rollout: LearnerRollout) -> tuple[Tensor, Tensor]:
         """Score the first ``rows`` environments' windows, unshuffled, without the backward.
 
         Args:

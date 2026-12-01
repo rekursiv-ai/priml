@@ -81,10 +81,7 @@ def prepare_reactions(
             f"{Chem.MolToSmiles(molecule)}\t{rule.name}\t{limit}\t{count}",
         )
 
-    generator = DerivativeGenerator(
-        rules=rules,
-        on_application=observe,
-    )
+    generator = DerivativeGenerator(rules=rules, on_application=observe)
     columns: dict[str, list[object]] = {
         name: []
         for name in ("input_smiles", "products", "plans", "matches", "applications")
@@ -115,10 +112,7 @@ def prepare_reactions(
             molecule = Chem.MolFromSmiles(header["smiles"])
             if molecule is not None:
                 found = [
-                    Derivative(
-                        smiles=Chem.MolToSmiles(product),
-                        plan=(rule_index,),
-                    )
+                    Derivative(smiles=Chem.MolToSmiles(product), plan=(rule_index,))
                     for product in generator.apply(
                         molecule,
                         rule=generator.rules[rule_index],

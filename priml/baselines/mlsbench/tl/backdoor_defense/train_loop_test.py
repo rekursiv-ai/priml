@@ -7,10 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
-from priml.baselines.mlsbench.dl.vision.experiments_test import (
-    shrink,
-    write_dataset,
-)
+from priml.baselines.mlsbench.dl.vision.experiments_test import shrink, write_dataset
 from priml.baselines.mlsbench.tl.backdoor_defense.experiments import exp000
 from priml.baselines.mlsbench.tl.backdoor_defense.poison import PoisonedData
 from priml.train.checkpointer import Checkpointer

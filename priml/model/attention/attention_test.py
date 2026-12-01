@@ -16,16 +16,9 @@ import torch
 from priml.cost import cost, matmul_cost
 from priml.math.linear import cast_parameters_to_input
 from priml.math.probability import weyl_randn
-from priml.model.attention.attention import (
-    Attention,
-    AttentionProjections,
-)
+from priml.model.attention.attention import Attention, AttentionProjections
 from priml.model.attention.flash4 import Flash4Attention
-from priml.model.attention.kernel import (
-    SdpaFused,
-    SdpaNaive,
-    attention_kernel_cost,
-)
+from priml.model.attention.kernel import SdpaFused, SdpaNaive, attention_kernel_cost
 from priml.model.attention.kvcache import KVCache, alloc_layer_cache
 from priml.model.attention.multi_stream import MultiStreamAttention
 from priml.model.attention.rope import RoPE
@@ -73,11 +66,7 @@ class _LearnedRotary(nn.Module):
 
 def test_self_attention_config_pprint() -> None:
     config = Attention.Config(channels_in=16, num_heads=2, channels_head=8)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="self_attention",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="self_attention", config=config)
 
 
 class _OwnedRotary(RoPE):
@@ -156,12 +145,7 @@ def test_rotation_fallback_roundtrips_as_a_visible_config_field(custom: bool) ->
     assert "rotate=" in restored.pformat(hide_default_values=False)
 
 
-def _unrotated(
-    q: Tensor,
-    k: Tensor,
-    cos: Tensor,
-    sin: Tensor,
-) -> tuple[Tensor, Tensor]:
+def _unrotated(q: Tensor, k: Tensor, cos: Tensor, sin: Tensor) -> tuple[Tensor, Tensor]:
     del cos, sin
     return q, k
 
@@ -252,30 +236,13 @@ def test_attention_accepts_flat_qkv_projection() -> None:
         num_heads=2,
         num_heads_kv=1,
         channels_head=3,
-        proj_qkv=Linear.Config(
-            7,
-            12,
-            bias=True,
-            linear_fn=cast_parameters_to_input,
-        ),
-        proj_out=Linear.Config(
-            6,
-            7,
-            bias=True,
-            linear_fn=cast_parameters_to_input,
-        ),
+        proj_qkv=Linear.Config(7, 12, bias=True, linear_fn=cast_parameters_to_input),
+        proj_out=Linear.Config(6, 7, bias=True, linear_fn=cast_parameters_to_input),
         attn_kernel=SdpaNaive.Config(),
     ).make()
     inputs = torch.randn(2, 5, 7)
 
-    expected = (
-        module.proj_qkv(inputs)
-        .reshape(2, 5, 4, 3)
-        .split(
-            [2, 1, 1],
-            dim=-2,
-        )
-    )
+    expected = module.proj_qkv(inputs).reshape(2, 5, 4, 3).split([2, 1, 1], dim=-2)
     queries, keys, values = module.split_qkv(inputs)
 
     assert torch.equal(queries, expected[0])
@@ -499,15 +466,8 @@ def test_self_attention_reset():
 def test_tensor_parallel_fused_attention_rejects_dtensor_weight(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    attention = Attention.Config(
-        channels_in=8,
-        num_heads=2,
-        channels_head=4,
-    ).make()
-    monkeypatch.setattr(
-        "priml.model.attention.attention.DTensor",
-        nn.Parameter,
-    )
+    attention = Attention.Config(channels_in=8, num_heads=2, channels_head=4).make()
+    monkeypatch.setattr("priml.model.attention.attention.DTensor", nn.Parameter)
 
     with pytest.raises(RuntimeError) as error:
         attention.assert_tensor_parallel_compatible()
@@ -527,10 +487,7 @@ def test_tensor_parallel_naive_attention_accepts_dtensor_weight(
         channels_head=4,
         attn_kernel=SdpaNaive.Config(),
     ).make()
-    monkeypatch.setattr(
-        "priml.model.attention.attention.DTensor",
-        nn.Parameter,
-    )
+    monkeypatch.setattr("priml.model.attention.attention.DTensor", nn.Parameter)
 
     attention.assert_tensor_parallel_compatible()
 
@@ -689,11 +646,7 @@ def test_attention_rejects_zero_kv_heads() -> None:
 def test_forward_forwards_each_attention_argument(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    module = Attention.Config(
-        channels_in=8,
-        num_heads=2,
-        channels_head=4,
-    ).make()
+    module = Attention.Config(channels_in=8, num_heads=2, channels_head=4).make()
     x = torch.ones(2, 3, 8)
     cache = KVCache.alloc(batch=2, num_heads=2, max_seq=5, channels_head=4)
     layer_cache = _layer_cache(module, cache)
@@ -734,10 +687,7 @@ def test_forward_forwards_each_attention_argument(
     ("config", "match"),
     [
         (Attention.Config(), "Need at least two"),
-        (
-            Attention.Config(channels_in=15, num_heads=2),
-            "not divisible by num_heads",
-        ),
+        (Attention.Config(channels_in=15, num_heads=2), "not divisible by num_heads"),
         (
             Attention.Config(channels_in=15, num_heads=-1, channels_head=8),
             "not divisible by channels_head",
@@ -1028,11 +978,7 @@ def test_self_attention_cached_chunk_respects_configured_window() -> None:
 
 def test_self_attention_kv_heads_validation():
     with pytest.raises(ValueError, match="must be divisible"):
-        Attention.Config(
-            num_heads=5,
-            channels_head=12,
-            num_heads_kv=3,
-        ).make()
+        Attention.Config(num_heads=5, channels_head=12, num_heads_kv=3).make()
 
 
 def test_self_attention_with_naive_kernel():
@@ -1163,12 +1109,7 @@ def test_self_attention_bfb(device: str) -> None:
         golden_dir=_CWD / "testdata",
         golden_name="self_attention",
         build_module=lambda: (
-            Attention.Config(
-                channels_in=4,
-                num_heads=2,
-                channels_head=2,
-                causal=True,
-            )
+            Attention.Config(channels_in=4, num_heads=2, channels_head=2, causal=True)
             .make()
             .to(device)
         ),
@@ -1277,11 +1218,7 @@ def test_attention_projections_cost_is_its_projections_and_slots() -> None:
 
 
 def test_rank_two_cross_attention_costs_the_injected_projection_calls() -> None:
-    config = Attention.Config(
-        channels_in=8,
-        num_heads=2,
-        channels_head=4,
-    )
+    config = Attention.Config(channels_in=8, num_heads=2, channels_head=4)
     config.proj_qkv = Linear.Config(channels_in=8, channels_out=16, bias=True)
     config.proj_out = Linear.Config(channels_in=8, channels_out=8, bias=True)
     config.attn_kernel = SdpaNaive.Config()
@@ -1393,11 +1330,7 @@ def test_attention_projection_counts_weights_once_and_scales_itemsize() -> None:
     batch = config.cost(seq_len=8, batch_size=4, dtype=torch.bfloat16)
     assert (
         4 * one["bytes", "primal", "matmul"].sum()
-        - batch[
-            "bytes",
-            "primal",
-            "matmul",
-        ].sum()
+        - batch["bytes", "primal", "matmul"].sum()
         == 3 * torch.bfloat16.itemsize * one.params
     )
     assert batch.bytes_state == 2 * 2 * 2 * 4

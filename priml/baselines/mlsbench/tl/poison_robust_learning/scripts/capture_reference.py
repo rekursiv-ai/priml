@@ -43,16 +43,9 @@ from priml.baselines.mlsbench.dl.vision import (
 )
 from priml.baselines.mlsbench.dl.vision.draws import recorded_draws
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
-from priml.baselines.mlsbench.tl.poison_robust_learning import (
-    reference,
-    upstream,
-)
-from priml.baselines.mlsbench.tl.poison_robust_learning.data import (
-    flipped_labels,
-)
-from priml.baselines.mlsbench.tl.poison_robust_learning.experiments import (
-    exp000,
-)
+from priml.baselines.mlsbench.tl.poison_robust_learning import reference, upstream
+from priml.baselines.mlsbench.tl.poison_robust_learning.data import flipped_labels
+from priml.baselines.mlsbench.tl.poison_robust_learning.experiments import exp000
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import mismatches
 
@@ -317,10 +310,7 @@ def compare_initial(
         seed=config.dataset.poison_seed,
     )
     report = mismatches(
-        {
-            f"flip/{key}/labels": dataset.labels,
-            f"flip/{key}/index": dataset.poison_idx,
-        },
+        {f"flip/{key}/labels": dataset.labels, f"flip/{key}/index": dataset.poison_idx},
         {f"flip/{key}/labels": label, f"flip/{key}/index": index},
     )
     with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():

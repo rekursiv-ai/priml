@@ -211,12 +211,7 @@ def test_weight_sync_gates_admissions_and_reopens_after_success() -> None:
     engine.events.clear()
     sync([("weight", torch.zeros(2))], model_step=7)
     assert manager.events == [("gate", True), ("gate", False)]
-    assert [event for event, _ in engine.events] == [
-        "sleep",
-        "update",
-        "wake",
-        "step",
-    ]
+    assert [event for event, _ in engine.events] == ["sleep", "update", "wake", "step"]
 
 
 def test_weight_sync_failure_wakes_reopens_and_does_not_advance() -> None:

@@ -59,11 +59,7 @@ from priml.baselines.craftax.game.state import (
     NUM_LEVELS,
     env_state,
 )
-from priml.baselines.craftax.ghosts.extract import (
-    SLEEP_STRIDE,
-    Ghost,
-    extract,
-)
+from priml.baselines.craftax.ghosts.extract import SLEEP_STRIDE, Ghost, extract
 from priml.baselines.craftax.ghosts.layout import (
     FORMAT,
     EpisodeEntry,
@@ -107,13 +103,8 @@ from priml.baselines.craftax.world_model.archive import (
     read_records,
     read_summaries,
 )
-from priml.baselines.craftax.world_model.capture.seeds import (
-    TRAIN,
-    VALIDATION,
-)
-from priml.baselines.craftax.world_model.capture.worker import (
-    shard_directory,
-)
+from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
+from priml.baselines.craftax.world_model.capture.worker import shard_directory
 from priml.paths import validated_output_path
 
 

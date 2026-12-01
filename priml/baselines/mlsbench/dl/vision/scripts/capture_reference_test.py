@@ -78,19 +78,13 @@ def test_the_stand_in_shares_the_recipes_schedule_optimizer_and_loss_wiring(
 
 def test_the_stand_in_differs_in_the_network_and_the_draws(clone: Path) -> None:
     script, trace = stand_in(clone)
-    network = mismatches(
-        upstream.upstream_network(script),
-        reference.network_record(),
-    )
+    network = mismatches(upstream.upstream_network(script), reference.network_record())
     assert [line.split(":")[0] for line in network] == [
         "network/draws",
         "network/eval",
         "network/train",
     ]
-    draws = mismatches(
-        {"draws/exp000": trace.draws},
-        reference.draws_record(),
-    )
+    draws = mismatches({"draws/exp000": trace.draws}, reference.draws_record())
     assert draws == ["draws/exp000: 8/8 differ"]
 
 
@@ -582,10 +576,7 @@ def test_a_lockstep_comparison_runs_the_port_it_is_given() -> None:
     assert calls == ["x"]
     assert report == ["lockstep/x/1: w: 2/2 differ"]
     report = capture_reference.compare_lockstep({"x": ({}, [state] * 3)}, run=run)
-    assert report == [
-        "lockstep/x: 1 updates against 3",
-        "lockstep/x/1: w: 2/2 differ",
-    ]
+    assert report == ["lockstep/x: 1 updates against 3", "lockstep/x/1: w: 2/2 differ"]
 
 
 def test_the_full_size_comparison_names_a_network_that_has_another_shape(

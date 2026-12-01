@@ -392,10 +392,7 @@ class GTrXLPolicy(nn.Module):
                 )
             )
             row = self.num_layers * self.channels_hidden + 1
-            return replace(
-                total,
-                bytes_state=nbytes(batch_size * row, self.dtype),
-            )
+            return replace(total, bytes_state=nbytes(batch_size * row, self.dtype))
 
     def __init__(self, config: Config) -> None:
         """Build the encoder, the blocks and the decoder.
@@ -501,10 +498,7 @@ class GTrXLPolicy(nn.Module):
             hidden = block(keys, hidden, positional, mask)
         decoded = self.decoder(hidden)
         last = segments[:, -1:]
-        written = torch.cat(
-            (*inputs, hidden.new_ones(batch, time, 1)),
-            dim=-1,
-        ).detach()
+        written = torch.cat((*inputs, hidden.new_ones(batch, time, 1)), dim=-1).detach()
         written = torch.where((segments == last)[..., None], written, 0.0)
         kept = torch.where((last == 0)[..., None], memory, 0.0)
         carry = torch.cat((kept, written), dim=1)[:, -self.memory_length :]

@@ -39,11 +39,7 @@ if TYPE_CHECKING:
 
     from torch.utils.data import DataLoader, Subset
 
-    from priml.baselines.mlsbench.dl.vision.upstream import (
-        Batches,
-        Lockstep,
-        Upstream,
-    )
+    from priml.baselines.mlsbench.dl.vision.upstream import Batches, Lockstep, Upstream
 
 PRISTINE: Final = Path(
     "harbor/tasks-docker/mls-bench__cv-sample-weighting/tests/meta/pristine"

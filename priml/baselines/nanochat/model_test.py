@@ -470,12 +470,7 @@ def test_cost_matmul_flops_agree_with_runtime_reporting(pattern: str) -> None:
 
 def test_cost_counts_every_lookup_table_but_no_lookup_flops() -> None:
     """The token and value tables are parameters that cost one gather each."""
-    plain = cost(
-        _config().copy_tree().finalize(),
-        seq_len=3,
-        batch_size=1,
-        dtype=None,
-    )
+    plain = cost(_config().copy_tree().finalize(), seq_len=3, batch_size=1, dtype=None)
     gated = cost(
         _config(value_embedding_stride=1).copy_tree().finalize(),
         seq_len=3,
@@ -550,11 +545,7 @@ def test_cost_distinguishes_batch_reuse_from_attention_window() -> None:
     )
     assert (
         longer["flops", "primal", "matmul"].sum()
-        - long[
-            "flops",
-            "primal",
-            "matmul",
-        ].sum()
+        - long["flops", "primal", "matmul"].sum()
         == expected_delta
     )
     assert (
@@ -1104,11 +1095,7 @@ def test_gated_residual_prices_sigmoid_as_one_tensor_operator() -> None:
     adjoint_input = itemsize * (rows * 4 * (2 + 2))
     assert (
         gated["bytes", "primal", "elementwise"].sum()
-        - plain[
-            "bytes",
-            "primal",
-            "elementwise",
-        ].sum()
+        - plain["bytes", "primal", "elementwise"].sum()
         == 2 * primal_gate
     )
     assert gated["bytes", "adjoint", "elementwise"].sum() - plain[

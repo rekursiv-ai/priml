@@ -133,10 +133,7 @@ from priml.baselines.craftax.game.state import (
 )
 from priml.kernel import jit_kernel, require_power_of_two
 from priml.loss.policy_gradient import TorchPPO
-from priml.loss.policy_gradient_kernel import (
-    add_log_triton,
-    masked_logsumexp_triton,
-)
+from priml.loss.policy_gradient_kernel import add_log_triton, masked_logsumexp_triton
 
 
 if TYPE_CHECKING:
@@ -149,9 +146,7 @@ if TYPE_CHECKING:
     import triton
 
     from priml.baselines.craftax.model import Policy
-    from priml.baselines.craftax.world_model.feature import (
-        RecentDecisions,
-    )
+    from priml.baselines.craftax.world_model.feature import RecentDecisions
 else:
     from wrapt import lazy_import
 

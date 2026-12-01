@@ -17,15 +17,8 @@ from treekle import json_loads
 import pytest
 
 from priml.baselines.convextok import pretokens
-from priml.baselines.convextok.pretokens import (
-    count_pretokens,
-    merge_counts,
-)
-from priml.baselines.convextok.testing import (
-    TESTDATA,
-    Corpus,
-    Pretokens,
-)
+from priml.baselines.convextok.pretokens import count_pretokens, merge_counts
+from priml.baselines.convextok.testing import TESTDATA, Corpus, Pretokens
 
 
 if TYPE_CHECKING:
@@ -51,10 +44,9 @@ def test_count_pretokens_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (
         count_pretokens(
             [],
-            split_pattern=json_loads(
-                (TESTDATA / "corpus.json").read_text(),
-                Corpus,
-            )["split_pattern"],
+            split_pattern=json_loads((TESTDATA / "corpus.json").read_text(), Corpus)[
+                "split_pattern"
+            ],
         )
         == {}
     )
@@ -91,10 +83,9 @@ def test_default_chunk_size_counts_ten_thousand_documents(
     assert (
         count_pretokens(
             [""] * 10_001,
-            split_pattern=json_loads(
-                (TESTDATA / "corpus.json").read_text(),
-                Corpus,
-            )["split_pattern"],
+            split_pattern=json_loads((TESTDATA / "corpus.json").read_text(), Corpus)[
+                "split_pattern"
+            ],
             num_workers=2,
         )
         == {}
@@ -119,17 +110,15 @@ def test_chunks_merge_into_first_occurrence_order() -> None:
     texts = ["b a b", "c a", "", "d c b"]
     whole = count_pretokens(
         texts,
-        split_pattern=json_loads(
-            (TESTDATA / "corpus.json").read_text(),
-            Corpus,
-        )["split_pattern"],
+        split_pattern=json_loads((TESTDATA / "corpus.json").read_text(), Corpus)[
+            "split_pattern"
+        ],
     )
     chunked = count_pretokens(
         texts,
-        split_pattern=json_loads(
-            (TESTDATA / "corpus.json").read_text(),
-            Corpus,
-        )["split_pattern"],
+        split_pattern=json_loads((TESTDATA / "corpus.json").read_text(), Corpus)[
+            "split_pattern"
+        ],
         chunk_size=1,
     )
     assert list(chunked.items()) == list(whole.items())
@@ -151,10 +140,9 @@ def test_merge_counts_sums_and_keeps_earliest_position() -> None:
 def test_bytes_map_to_the_byte_level_alphabet() -> None:
     counts = count_pretokens(
         ["é\n"],
-        split_pattern=json_loads(
-            (TESTDATA / "corpus.json").read_text(),
-            Corpus,
-        )["split_pattern"],
+        split_pattern=json_loads((TESTDATA / "corpus.json").read_text(), Corpus)[
+            "split_pattern"
+        ],
     )
     assert list(counts) == ["Ã©", "Ċ"]
 

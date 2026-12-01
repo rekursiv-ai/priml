@@ -97,14 +97,7 @@ def test_center_preserves_input_and_uses_each_group_mean() -> None:
     assert np.array_equal(
         actual,
         a2=np.array(
-            [
-                [-5] * 5,
-                [-5] * 5,
-                [5] * 5,
-                [5] * 5,
-                [-2.5] * 5,
-                [2.5] * 5,
-            ],
+            [[-5] * 5, [-5] * 5, [5] * 5, [5] * 5, [-2.5] * 5, [2.5] * 5],
             dtype=np.float32,
         ),
     )
@@ -124,11 +117,7 @@ def test_invalid_chunk_sizes_leave_the_random_stream_unchanged(size: int) -> Non
     random = np.random.default_rng(42)
     before = random.bit_generator.state
     with pytest.raises(ValueError, match="positive chunk size"):
-        random_chunks(
-            np.array(["a", "a", "a", "b", "b", "b"]),
-            size=size,
-            rng=random,
-        )
+        random_chunks(np.array(["a", "a", "a", "b", "b", "b"]), size=size, rng=random)
     assert random.bit_generator.state == before
 
 

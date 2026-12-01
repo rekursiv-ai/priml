@@ -77,11 +77,7 @@ def _reference_map(state: EnvState) -> NDArray[np.float32]:
                 continue
             lit[r, c] = True
             view[r, c, state.map[level, row, col]] = 1
-            view[
-                r,
-                c,
-                NUM_BLOCK_TYPES + state.item_map[level, row, col],
-            ] = 1
+            view[r, c, NUM_BLOCK_TYPES + state.item_map[level, row, col]] = 1
             view[r, c, -1] = 1
     tables = (
         state.melee_mobs,
@@ -128,10 +124,7 @@ def test_the_symbolic_view_is_jaxs_one_hot_and_the_scalars_match_the_packed_ones
     compute_symbolic_observations_numba(state, symbolic, symbolic_mask)
     map_size = symbolic.size - INVENTORY_OBS_SIZE
     np.testing.assert_array_equal(symbolic[:map_size], _reference_map(state))
-    np.testing.assert_array_equal(
-        symbolic[map_size:],
-        packed[-INVENTORY_OBS_SIZE:],
-    )
+    np.testing.assert_array_equal(symbolic[map_size:], packed[-INVENTORY_OBS_SIZE:])
     np.testing.assert_array_equal(symbolic_mask, packed_mask)
     tiles = symbolic[:map_size].reshape(OBS_ROWS * OBS_COLS, -1)
     # Lit tiles, dark ones, and live creatures in view: the cases the view tells apart.

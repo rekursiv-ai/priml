@@ -97,9 +97,7 @@ def prepare_second_fingerprints(
                 .astype(np.uint8)
                 for index in (0, 1, 3)
             ]
-            parts.append(
-                np.array(list(GenMACCSKeys(molecule)), dtype=np.uint8),
-            )
+            parts.append(np.array(list(GenMACCSKeys(molecule)), dtype=np.uint8))
             packed[row] = np.packbits(np.concatenate(parts)[selected])
             mass[row] = ExactMolWt(molecule)
             valid[row] = True
@@ -165,10 +163,7 @@ def prepare_second_pool(
         raise ValueError(
             f"Fingerprint cache requires format 1 and RDKit {IDENTITY_RDKIT}.",
         )
-    selected = cast(
-        "NDArray[np.int64]",
-        np.load(fingerprints / "fp_bits.npy"),
-    )
+    selected = cast("NDArray[np.int64]", np.load(fingerprints / "fp_bits.npy"))
     cache = parquet.read_table(fingerprints / "fingerprints.parquet")
     strings = cast(Sequence[str], cache.column("smiles").to_pylist())
     positions = {value: row for row, value in enumerate(strings)}
@@ -189,23 +184,11 @@ def prepare_second_pool(
     smiles = [*first["smiles"], *(second["smiles"][row] for row in bio_rows)]
     origins = [0] * len(first["keys"]) + [1] * len(bio_rows)
     source_rows = [*range(len(first["keys"])), *bio_rows]
-    first_mass = cast(
-        "NDArray[np.float64]",
-        np.load(coconut / "coco_mass.npy"),
-    )
-    second_mass = cast(
-        "NDArray[np.float64]",
-        np.load(bio / "bio_mass.npy"),
-    )
+    first_mass = cast("NDArray[np.float64]", np.load(coconut / "coco_mass.npy"))
+    second_mass = cast("NDArray[np.float64]", np.load(bio / "bio_mass.npy"))
     arrays = [
-        cast(
-            "NDArray[np.uint8]",
-            np.load(coconut / "coco_fp.npy", mmap_mode="r"),
-        ),
-        cast(
-            "NDArray[np.uint8]",
-            np.load(bio / "bio_fp.npy", mmap_mode="r"),
-        ),
+        cast("NDArray[np.uint8]", np.load(coconut / "coco_fp.npy", mmap_mode="r")),
+        cast("NDArray[np.uint8]", np.load(bio / "bio_fp.npy", mmap_mode="r")),
         cached_fp,
     ]
     for index, metadata in enumerate((first, second)):

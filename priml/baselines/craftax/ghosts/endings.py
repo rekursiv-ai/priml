@@ -35,11 +35,7 @@ import json
 
 from treekle import from_plain, to_plain
 
-from priml.baselines.craftax.game.state import (
-    NUM_LEVELS,
-    Achievement,
-    env_state,
-)
+from priml.baselines.craftax.game.state import NUM_LEVELS, Achievement, env_state
 from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.archive import (
     read_manifest,
@@ -52,10 +48,7 @@ from priml.paths import validated_output_path
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from priml.baselines.craftax.world_model.archive import (
-        EpisodeSummary,
-        Record,
-    )
+    from priml.baselines.craftax.world_model.archive import EpisodeSummary, Record
 
 
 def main() -> int:
@@ -112,12 +105,7 @@ class Ending:
     end: int
 
 
-def unlocked_at(
-    record: replay.Replayable,
-    *,
-    achievement: int,
-    after: int,
-) -> int:
+def unlocked_at(record: replay.Replayable, *, achievement: int, after: int) -> int:
     """Return the decisions an episode plays until it unlocks an achievement.
 
     Args:
@@ -188,9 +176,7 @@ def summary(ends: Sequence[Ending], *, within: int) -> dict[str, object]:
             end.end <= within and end.outcome != "timeout" for end in ends
         ),
         "end_decisions": _quantiles([end.end for end in ends]),
-        "win_decisions": _quantiles(
-            [end.end for end in ends if end.outcome == "win"],
-        ),
+        "win_decisions": _quantiles([end.end for end in ends if end.outcome == "win"]),
     }
 
 

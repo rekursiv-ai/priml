@@ -574,10 +574,7 @@ def test_load_of_a_published_repository_takes_its_statistics(
 ) -> None:
     repo, revision = PUBLISHED["small"][:2]
 
-    monkeypatch.setattr(
-        "priml.model.ae.vtp.read_json",
-        _published_small_config,
-    )
+    monkeypatch.setattr("priml.model.ae.vtp.read_json", _published_small_config)
     monkeypatch.setattr(VTP.Config, "make", _built_config)
     loaded = VTP.load(repo, revision=revision)
     assert isinstance(loaded, VTP.Config)

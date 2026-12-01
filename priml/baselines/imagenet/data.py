@@ -199,11 +199,7 @@ def deit_train_data_pipeline() -> DataPipeline.Config:
             Normalize.Config(dtype=torch.bfloat16),
             Interpolate.Config(),
             FieldRenameKeys.Config(
-                {
-                    "media_tensor": "image",
-                    "label": "label",
-                    "*": None,
-                },
+                {"media_tensor": "image", "label": "label", "*": None},
             ),
             Batcher.Config(
                 size=512,
@@ -241,11 +237,7 @@ def deit_eval_data_pipeline() -> DataPipeline.Config:
             Normalize.Config(dtype=torch.bfloat16),
             Interpolate.Config(),
             FieldRenameKeys.Config(
-                {
-                    "media_tensor": "image",
-                    "label": "label",
-                    "*": None,
-                },
+                {"media_tensor": "image", "label": "label", "*": None},
             ),
             Batcher.Config(
                 size=512,

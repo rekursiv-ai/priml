@@ -22,12 +22,7 @@ from priml.baselines.craftax.game.rules import (
     set_block_numba,
     tick_numba,
 )
-from priml.baselines.craftax.game.state import (
-    Action,
-    BlockType,
-    env_state,
-    new_states,
-)
+from priml.baselines.craftax.game.state import Action, BlockType, env_state, new_states
 from priml.baselines.craftax.game.testing import ir_builder
 from priml.baselines.craftax.scripts import mint_goldens
 
@@ -117,10 +112,7 @@ def test_the_daylight_table_lowers_to_a_constant_of_every_timestep(
     ``daylight_numba`` stands in as the timestep itself, so the lowering is
     checked without compiling the kernel; its values are the libm test's.
     """
-    monkeypatch.setattr(
-        "priml.baselines.craftax.game.rules.daylight_numba",
-        np.float32,
-    )
+    monkeypatch.setattr("priml.baselines.craftax.game.rules.daylight_numba", np.float32)
     signature, emit = _daylight_table_signature(None)
     assert signature == _DAYLIGHT_ARRAY()
     builder, args = ir_builder()

@@ -235,10 +235,7 @@ def _frozen_graft() -> MMDiTGraft:
     return graft
 
 
-def _run_frozen_step(
-    module: nn.Module,
-    batch: tuple[Tensor, Tensor, Tensor],
-) -> Tensor:
+def _run_frozen_step(module: nn.Module, batch: tuple[Tensor, Tensor, Tensor]) -> Tensor:
     """Take one SGD step and return the loss, logits, and modality stream."""
     assert isinstance(module, MMDiTGraft)
     tokens, modality, conditioning = batch
@@ -367,10 +364,7 @@ def test_continuous_backbone_projections(projected: bool) -> None:
     backbone.channels_in = 4 if projected else 16
     backbone.num_layers = 1
     assert isinstance(backbone.block, TransformerBlock.Config)
-    backbone.block.attn = Attention.Config(
-        num_heads=2,
-        attn_kernel=SdpaNaive.Config(),
-    )
+    backbone.block.attn = Attention.Config(num_heads=2, attn_kernel=SdpaNaive.Config())
     if projected:
         backbone.proj_in = Linear.Config(channels_out=16)
         backbone.proj_out = Linear.Config(channels_out=3)
@@ -488,9 +482,7 @@ def test_factory_rejects_unsupported_backbones(invalid: str) -> None:
 
 
 @pytest.mark.parametrize("tie", [False, True])
-def test_graft_cost_prices_host_projections_and_joint_blocks_once(
-    tie: bool,
-) -> None:
+def test_graft_cost_prices_host_projections_and_joint_blocks_once(tie: bool) -> None:
     """The host's layers live inside the joint blocks, so they are not re-added."""
     config = _config(depth=2, tie=tie, conditioned=True)
     finalized = config.copy_tree().finalize()

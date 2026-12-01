@@ -255,10 +255,10 @@ def resolve_hf_dtype(name: str) -> torch.dtype:
       dtype: Corresponding ``torch.dtype``; defaults to ``float32``.
 
     """
-    return {
-        "bfloat16": torch.bfloat16,
-        "float16": torch.float16,
-    }.get(name, torch.float32)
+    return {"bfloat16": torch.bfloat16, "float16": torch.float16}.get(
+        name,
+        torch.float32,
+    )
 
 
 def load_local_state_dict(path: Path) -> dict[str, Tensor]:
@@ -295,9 +295,7 @@ def load_local_state_dict(path: Path) -> dict[str, Tensor]:
                 ),
             )
         return pt_sd
-    raise FileNotFoundError(
-        f"No safetensors or pytorch_model weights found in {path}.",
-    )
+    raise FileNotFoundError(f"No safetensors or pytorch_model weights found in {path}.")
 
 
 def load_hf_checkpoint(
@@ -418,9 +416,7 @@ def _export_metadata(
 ) -> dict[str, bytes]:
     """Materialize the immutable files an export will publish."""
     # Plain json, not treekle: HF readers reject ``py/*`` tags in config.json.
-    metadata = {
-        "config.json": (json.dumps(dict(config), indent=2) + "\n").encode(),
-    }
+    metadata = {"config.json": (json.dumps(dict(config), indent=2) + "\n").encode()}
     for source in auxiliary_files:
         path = Path(source)
         name = path.name

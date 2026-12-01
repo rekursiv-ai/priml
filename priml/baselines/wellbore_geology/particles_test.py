@@ -403,10 +403,7 @@ def test_engine_registers_random_helpers_before_compiling_the_tracker() -> None:
         kernel = engine.__wrapped__()
     assert kernel is _track_numba
     imports.assert_called_once_with("numba.extending")
-    assert register.call_args_list == [
-        call(_uniform_numba),
-        call(_normal_numba),
-    ]
+    assert register.call_args_list == [call(_uniform_numba), call(_normal_numba)]
     njit.assert_called_once_with(cache=True)
     compiler.assert_called_once_with(_track_numba)
 
@@ -582,10 +579,7 @@ def test_tracked_posteriors_are_normalized_and_paths_are_anchor_relative(
     suffix_rows: int,
     steps: int,
 ) -> None:
-    record = _small_prior().make()(
-        suffix_particle_well(suffix_rows),
-        has_target=False,
-    )
+    record = _small_prior().make()(suffix_particle_well(suffix_rows), has_target=False)
     # Thirty-two rows per bin after the 32-row prefix bin, eight bins in all.
     tracked = np.arange(1, 1 + suffix_rows // 32)
     untracked = np.arange(1 + suffix_rows // 32, 8)
@@ -664,11 +658,7 @@ def test_seed_runs_mix_by_profile_prior_and_skip_missing_path_steps(
     ]
     # The first profile runs two of the three seeds; equal evidence splits its 3/4.
     kernel = _ScriptedKernel(
-        {
-            (1.0, 0): (0, [1, math.nan]),
-            (1.0, 1): (2, [3, 2]),
-            (2.0, 0): (1, [5, 7]),
-        },
+        {(1.0, 0): (0, [1, math.nan]), (1.0, 1): (2, [3, 2]), (2.0, 0): (1, [5, 7])},
     )
     monkeypatch.setattr(
         "priml.baselines.wellbore_geology.particles.engine",

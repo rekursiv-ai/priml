@@ -107,14 +107,7 @@ def test_the_rates_optimizer_and_split_match_the_driver() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    "key",
-    [
-        "exp000",
-        "exp005",
-        "exp010",
-    ],
-)
+@pytest.mark.parametrize("key", ["exp000", "exp005", "exp010"])
 def test_each_settings_network_initializes_and_runs_as_the_driver(key: str) -> None:
     setting, factory = reference.SETTINGS[key]
     assert_exact(
@@ -143,10 +136,7 @@ def test_a_whole_run_with_each_defense_matches_the_driver(
     name: str,
     tmp_path: Path,
 ) -> None:
-    assert_exact(
-        stored(f"lockstep/{name}/"),
-        reference.lockstep_record(name, tmp_path),
-    )
+    assert_exact(stored(f"lockstep/{name}/"), reference.lockstep_record(name, tmp_path))
 
 
 def test_relaxloss_ascends_flattens_and_descends_in_its_run() -> None:

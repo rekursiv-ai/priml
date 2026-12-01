@@ -9,14 +9,8 @@ from torch import Tensor
 import pytest
 import torch
 
-from priml.data.pipeline.batching import (
-    BATCHED_FIELDS_KEY,
-    Batcher,
-    Unbatcher,
-)
-from priml.data.pipeline.parallel import (
-    PrefetchBuffer,
-)
+from priml.data.pipeline.batching import BATCHED_FIELDS_KEY, Batcher, Unbatcher
+from priml.data.pipeline.parallel import PrefetchBuffer
 
 
 # Batcher Tests.
@@ -148,10 +142,7 @@ def test_batcher_passes_filtered_samples_even_with_batch_fields():
     assert results[0] is filtered
     assert results[1]["_batch_size"] == 2
     assert _raw(results[1]) == [{"id": 1}, {"id": 2}]
-    assert torch.equal(
-        _tensor(results[1], "media_tensor"),
-        torch.ones(2, 3, 4),
-    )
+    assert torch.equal(_tensor(results[1], "media_tensor"), torch.ones(2, 3, 4))
 
 
 def test_batcher_missing_field_names():
@@ -260,10 +251,7 @@ def test_unbatcher_basic():
     batch: dict[str, object] = {
         "media_tensor": torch.randn(2, 3, 4, 5, 6),
         "embeddings": torch.randn(2, 512),
-        "raw": [
-            {"id": 0},
-            {"id": 1},
-        ],
+        "raw": [{"id": 0}, {"id": 1}],
     }
 
     results = list(unbatcher(iter([batch])))
@@ -288,10 +276,7 @@ def test_unbatcher_with_dict_fields():
         "clip_embeddings": {
             0: torch.randn(2, 768),  # 2 samples, each with 768-dim embedding.
         },
-        "raw": [
-            {"id": 0},
-            {"id": 1},
-        ],
+        "raw": [{"id": 0}, {"id": 1}],
     }
 
     results = list(unbatcher(iter([batch])))
@@ -316,10 +301,7 @@ def test_unbatcher_filter_reasons():
     # Batch with filter reasons.
     batch: dict[str, object] = {
         "filter_reasons": ["batch_level_error"],
-        "raw": [
-            {"id": 0, "filter_reasons": ["sample_level_error"]},
-            {"id": 1},
-        ],
+        "raw": [{"id": 0, "filter_reasons": ["sample_level_error"]}, {"id": 1}],
     }
 
     results = list(unbatcher(iter([batch])))
@@ -545,9 +527,7 @@ def test_batcher_moves_the_stacked_tensor_to_the_configured_device():
     assert stacked.shape == (2, 2, 3)
 
 
-def test_batcher_passes_configured_device_to_tensor_to(
-    monkeypatch: pytest.MonkeyPatch,
-):
+def test_batcher_passes_configured_device_to_tensor_to(monkeypatch: pytest.MonkeyPatch):
     devices: list[object] = []
 
     def record_to(tensor: Tensor, *args: object, **kwargs: object) -> Tensor:
@@ -574,9 +554,7 @@ def test_batcher_writes_raw_even_when_the_stacked_fields_were_everything():
     assert results[0]["_batch_size"] == 2
 
 
-def test_batcher_reports_exact_batch_and_shape_counts(
-    caplog: pytest.LogCaptureFixture,
-):
+def test_batcher_reports_exact_batch_and_shape_counts(caplog: pytest.LogCaptureFixture):
     batcher = Batcher(Batcher.Config(size=3, field_names=["image"]))
     caplog.set_level("INFO", logger="priml.data.pipeline.batching")
 
@@ -624,9 +602,7 @@ def test_batcher_logs_exactly_full_and_dropped_batches(
     assert "flushed" not in caplog.text
 
 
-def test_batcher_logs_a_single_trailing_sample_batch(
-    caplog: pytest.LogCaptureFixture,
-):
+def test_batcher_logs_a_single_trailing_sample_batch(caplog: pytest.LogCaptureFixture):
     batcher = Batcher(Batcher.Config(size=2))
     caplog.set_level("INFO", logger="priml.data.pipeline.batching")
 
@@ -671,10 +647,7 @@ def test_batcher_logs_a_slow_stack_or_transfer(
 
 @pytest.mark.parametrize(
     ("ticks", "should_log"),
-    [
-        ((0.0, 0.1, 0.2), False),
-        ((0.0, 0.1005, 0.201), True),
-    ],
+    [((0.0, 0.1, 0.2), False), ((0.0, 0.1005, 0.201), True)],
     ids=["exactly_threshold", "above_threshold"],
 )
 def test_batcher_debug_timing_threshold(
@@ -818,10 +791,7 @@ def test_batcher_unbatcher_roundtrip_when_every_field_is_stacked() -> None:
 
 
 def test_batcher_unbatcher_roundtrip_keeps_none_aligned() -> None:
-    samples: list[dict[str, object]] = [
-        {"id": 0, "label": None},
-        {"id": 1, "label": 7},
-    ]
+    samples: list[dict[str, object]] = [{"id": 0, "label": None}, {"id": 1, "label": 7}]
 
     results = _roundtrip(samples, ["label"])
 

@@ -17,16 +17,7 @@ if TYPE_CHECKING:
     from priml.math.custom_types import TensorableFn
 
 
-@pytest.mark.parametrize(
-    "axes",
-    [
-        [-1],
-        [-3],
-        [-1, -2],
-        [-3, -2],
-        [0, -2],
-    ],
-)
+@pytest.mark.parametrize("axes", [[-1], [-3], [-1, -2], [-3, -2], [0, -2]])
 def test_dctnd(axes: list[int]):
     x = torch.randn(4, 5, 3, 6)
     expected = torch.as_tensor(scipy.fft.dctn(x, axes=axes), dtype=x.dtype)
@@ -36,12 +27,7 @@ def test_dctnd(axes: list[int]):
 
 def test_dctnd_roundtrip():
     x = torch.randn(4, 5, 3, 6)
-    torch.testing.assert_close(
-        x,
-        idctnd(dctnd(x)),
-        atol=1e-5,
-        rtol=1e-4,
-    )
+    torch.testing.assert_close(x, idctnd(dctnd(x)), atol=1e-5, rtol=1e-4)
 
 
 def test_dct1d_default_matches_scipy() -> None:
@@ -90,10 +76,7 @@ def test_dctnd_normalized():
     """Test DCT with normalization (ortho mode)."""
     x = torch.randn(2, 3, 7, 5)
     torch.testing.assert_close(
-        torch.as_tensor(
-            scipy.fft.dctn(x, axes=[-1], norm="ortho"),
-            dtype=x.dtype,
-        ),
+        torch.as_tensor(scipy.fft.dctn(x, axes=[-1], norm="ortho"), dtype=x.dtype),
         dctnd(x, axis=[-1], normalize=True),
         atol=1e-5,
         rtol=1e-4,

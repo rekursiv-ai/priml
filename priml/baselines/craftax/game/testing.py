@@ -29,12 +29,7 @@ from priml.baselines.craftax.game.state import (
 if TYPE_CHECKING:
     from numpy.typing import NDArray
 
-    from priml.baselines.craftax.game.state import (
-        Array1,
-        Array2,
-        EnvState,
-        Records,
-    )
+    from priml.baselines.craftax.game.state import Array1, Array2, EnvState, Records
 
 
 def small_world(world: np.void, marker: int) -> None:

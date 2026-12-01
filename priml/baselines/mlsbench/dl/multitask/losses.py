@@ -34,12 +34,7 @@ class SumLoss(nn.Module):
     class Config(Fig["SumLoss"]):
         """No parameters; a config so the combination is a slot a fork can fill."""
 
-        def cost(
-            self,
-            *,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
+        def cost(self, *, dtype: torch.dtype | None, **kwargs: object) -> Cost:
             """Cost one scalar addition.
 
             Args:
@@ -83,12 +78,7 @@ class UncertaintyLoss(nn.Module):
     class Config(Fig["UncertaintyLoss"]):
         """No parameters besides the learned log-variances, which start at zero."""
 
-        def cost(
-            self,
-            *,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
+        def cost(self, *, dtype: torch.dtype | None, **kwargs: object) -> Cost:
             """Cost the weighted sum and the two learned log-variances.
 
             Args:
@@ -148,12 +138,7 @@ class DynamicWeightAverage(nn.Module):
         eps: float = 1e-8
         """Added to the previous losses before dividing by them."""
 
-        def cost(
-            self,
-            *,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
+        def cost(self, *, dtype: torch.dtype | None, **kwargs: object) -> Cost:
             """Cost the softmax-weighted sum of two scalars.
 
             Args:
@@ -251,12 +236,7 @@ class PCGrad(nn.Module):
         eps: float = 1e-12
         """Added to each squared norm before dividing by it."""
 
-        def cost(
-            self,
-            *,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
+        def cost(self, *, dtype: torch.dtype | None, **kwargs: object) -> Cost:
             """Cost the projection's scalar bookkeeping; its gradients are the step's backward.
 
             Args:

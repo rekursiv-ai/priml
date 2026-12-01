@@ -13,11 +13,7 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    elementwise_cost,
-    traffic,
-)
+from priml.cost import Cost, elementwise_cost, traffic
 from priml.model.conv import conv_cost
 from priml.model.pool import max_pool_cost
 
@@ -138,13 +134,7 @@ class LPIPSLoss(nn.Module):
                     flops=2 * 3,
                     dtype=dt,
                 )
-                + traffic(
-                    "adjoint",
-                    "elementwise",
-                    elements=3 * 3,
-                    flops=3,
-                    dtype=dt,
-                )
+                + traffic("adjoint", "elementwise", elements=3 * 3, flops=3, dtype=dt)
             ).tile(frames * positions)
             for module, input_shape, shape in traced:
                 channels, grid = shape[1], math.prod(shape[2:])

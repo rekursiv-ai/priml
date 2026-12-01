@@ -15,11 +15,7 @@ from priml.baselines.mlsbench.dl.normalization.norms import (
     GroupNorm,
     SwitchableNorm,
 )
-from priml.baselines.mlsbench.dl.vision.model import (
-    BatchNorm,
-    NormFn,
-    ResNet,
-)
+from priml.baselines.mlsbench.dl.vision.model import BatchNorm, NormFn, ResNet
 from priml.cost import Cost, cost
 from priml.testing.cost import assert_cost_matches_torch
 
@@ -103,9 +99,7 @@ def test_one_dominant_importance_picks_its_statistics(statistic: int) -> None:
     [BatchNorm, GroupNorm, BatchInstanceNorm, SwitchableNorm],
     ids=["batch", "group", "batch_instance", "switchable"],
 )
-def test_every_norm_costs_what_it_owns_and_issues_no_matmul(
-    norm: NormFn,
-) -> None:
+def test_every_norm_costs_what_it_owns_and_issues_no_matmul(norm: NormFn) -> None:
     analytical = assert_cost_matches_torch(
         Norm.Config(norm=norm),
         build_input=lambda: torch.randn(SHAPE, requires_grad=True),

@@ -102,10 +102,7 @@ def test_empty_cells_are_moved_into_the_data() -> None:
     """Levels starting outside the sample end up coding part of it."""
     values = (torch.arange(1000, dtype=torch.float64) + 0.5) / 1000
     levels = lloyd_max(values, init=torch.tensor([-10.0, -9.0, 0.5, 20.0]))
-    counts = torch.bincount(
-        torch.searchsorted(midpoints(levels), values),
-        minlength=4,
-    )
+    counts = torch.bincount(torch.searchsorted(midpoints(levels), values), minlength=4)
     assert bool((counts > 0).all())
     assert bool((levels[1:] >= levels[:-1]).all())
 

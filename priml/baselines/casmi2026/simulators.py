@@ -342,10 +342,7 @@ def graphormer_input(
     edge_types[left, right] = edge_types[right, left] = graph.bond_features
     features = graph.features
     if walk_steps > 0:
-        features = torch.cat(
-            (features, weighted_walks(adjacency, steps=walk_steps)),
-            1,
-        )
+        features = torch.cat((features, weighted_walks(adjacency, steps=walk_steps)), 1)
     distances, parents = _shortest_paths(np.not_equal(adjacency.numpy(), 0))
     spatial = torch.from_numpy(np.minimum(distances, spatial_limit - 1)).long()
     edges = edge_types.numpy()
@@ -1273,12 +1270,7 @@ def first_unique(values: Tensor, *, dim: int = 0) -> tuple[Tensor, Tensor]:
         device=values.device,
     )
     result = inverse.new_full((unique.size(dim),), int(positions.max()) + 1)
-    _ = result.scatter_reduce_(
-        dim,
-        inverse.flip([dim]),
-        positions.flip([dim]),
-        "amin",
-    )
+    _ = result.scatter_reduce_(dim, inverse.flip([dim]), positions.flip([dim]), "amin")
     return unique, result
 
 
@@ -1740,11 +1732,10 @@ def grow_fragments(
         unique = torch.zeros_like(combined_probabilities, dtype=torch.bool)
         unique[first // width, first % width] = True
         combined_probabilities[~unique & (combined_probabilities > 0)] = -1
-        selected = combined_probabilities.argsort(
-            dim=1,
-            descending=True,
-            stable=True,
-        )[:, :max_nodes]
+        selected = combined_probabilities.argsort(dim=1, descending=True, stable=True)[
+            :,
+            :max_nodes,
+        ]
         probabilities = combined_probabilities.gather(1, selected)
         masks = combined_masks[rows, selected]
         combined_broken = torch.cat([broken_orders, pad_atoms(cuts, new_counts)], dim=1)
@@ -1755,9 +1746,7 @@ def grow_fragments(
         selected_graphs = (
             selected[new_kept]
             - max_nodes
-            + offset.repeat_interleave(
-                torch.bincount(new_rows, minlength=batch_size),
-            )
+            + offset.repeat_interleave(torch.bincount(new_rows, minlength=batch_size))
         )
         if not len(selected_graphs):
             break
@@ -1941,9 +1930,7 @@ class SimulationJobState:
     """Retain all completed jobs, canonical reuse, counters and adaptive batch size."""
 
     batch_size: int
-    cache: dict[SimulationJob, PreparedPeaks | None] = field(
-        default_factory=dict,
-    )
+    cache: dict[SimulationJob, PreparedPeaks | None] = field(default_factory=dict)
     canonical_cache: dict[SimulationJob, PreparedPeaks | None] = field(
         default_factory=dict,
     )
@@ -2515,10 +2502,7 @@ def _fragment_masks(
     positions = molecules.new_ones(len(molecules)).cumsum(0) - 1
     positions -= offsets.repeat_interleave(counts)
     graph_index = torch.repeat_interleave(graph.topology.node_counts)
-    result = counts.new_zeros(
-        (len(counts), int(counts.max()), atoms),
-        dtype=torch.bool,
-    )
+    result = counts.new_zeros((len(counts), int(counts.max()), atoms), dtype=torch.bool)
     result[molecules[graph_index], positions[graph_index], graph.node_ids] = True
     return result
 

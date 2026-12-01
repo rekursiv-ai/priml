@@ -419,12 +419,7 @@ def first_tensor(result: object) -> Tensor:
     return result
 
 
-def randomize_parameters(
-    module: nn.Module,
-    *,
-    seed: int,
-    std: float = 1.0,
-) -> None:
+def randomize_parameters(module: nn.Module, *, seed: int, std: float = 1.0) -> None:
     """Replace every parameter tensor with seeded ``randn * std``.
 
     Operates in-place. Buffers are left alone (RoPE cos/sin, dihedral
@@ -1453,9 +1448,7 @@ def _unfused_convolution(
     return result.add_(bias.reshape(-1, *((1,) * (result.ndim - 2))))
 
 
-def _unfused_group_norm(
-    args: tuple[object, ...],
-) -> tuple[Tensor, Tensor, Tensor]:
+def _unfused_group_norm(args: tuple[object, ...]) -> tuple[Tensor, Tensor, Tensor]:
     """Return ``native_group_norm(*args)`` with a correctly rounded group mean."""
     # The native kernel merges Welford moments in a host-dependent order. A group
     # mean that lands exactly on a float32 rounding tie then comes out one float64

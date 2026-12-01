@@ -853,9 +853,7 @@ def conv_cost(
 
     """
     if len(input_grid) != ndim:
-        raise ValueError(
-            f"input_grid has {len(input_grid)} axes; ndim is {ndim}.",
-        )
+        raise ValueError(f"input_grid has {len(input_grid)} axes; ndim is {ndim}.")
     output_grid = conv_output_grid(
         input_grid,
         kernel_size=kernel_size,

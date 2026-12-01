@@ -31,11 +31,7 @@ import numpy as np
 
 from priml.baselines.craftax.env import CraftaxEnv
 from priml.baselines.craftax.game.state import LOG_DTYPE
-from priml.baselines.craftax.rollout import (
-    FeatureSource,
-    Rollout,
-    Sampler,
-)
+from priml.baselines.craftax.rollout import FeatureSource, Rollout, Sampler
 
 
 if TYPE_CHECKING:

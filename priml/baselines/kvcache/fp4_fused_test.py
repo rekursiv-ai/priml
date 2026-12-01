@@ -133,14 +133,7 @@ def test_forward_rejects_packed_geometry_before_launch(shape: tuple[int, ...]) -
 
 def test_interpreted_kernel_reads_query_strides_and_real_packed_rows() -> None:
     pytest.importorskip("triton")
-    q, k, v = _cuda_case(
-        device="cpu",
-        batch=2,
-        seq=2,
-        heads=3,
-        channels=16,
-        length=3,
-    )
+    q, k, v = _cuda_case(device="cpu", batch=2, seq=2, heads=3, channels=16, length=3)
     storage = torch.empty((*q.shape[:-1], 2 * q.shape[-1]), dtype=q.dtype)
     storage[..., ::2] = q
     storage[..., 1::2] = -7
@@ -472,18 +465,8 @@ def _reference(
     """Attend with SDPA over the same rows dequantized out of band."""
     _, length, _, width = k.shape
     channels = 2 * (width - SCALE_COLUMNS)
-    key = _dequantized(
-        k,
-        end=length,
-        channels=channels,
-        dtype=torch.bfloat16,
-    )
-    value = _dequantized(
-        v,
-        end=length,
-        channels=channels,
-        dtype=torch.bfloat16,
-    )
+    key = _dequantized(k, end=length, channels=channels, dtype=torch.bfloat16)
+    value = _dequantized(v, end=length, channels=channels, dtype=torch.bfloat16)
     key = key.movedim(-3, -2)
     value = value.movedim(-3, -2)
     attn_mask = None

@@ -17,10 +17,7 @@ import torch
 from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.game.state import DEFAULT_MAX_TIMESTEPS
 from priml.baselines.craftax.rollout import TorchPhiloxSampler
-from priml.baselines.craftax.testing import (
-    tiny_board_policy,
-    tiny_policy,
-)
+from priml.baselines.craftax.testing import tiny_board_policy, tiny_policy
 from priml.baselines.craftax.train_step import CraftaxTrainStep
 from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.capture.branches import BranchFeeder

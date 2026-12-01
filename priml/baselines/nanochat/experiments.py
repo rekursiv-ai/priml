@@ -94,10 +94,7 @@ from priml.metrics.bits_per_byte import BitsPerByte
 from priml.model import softcap
 from priml.model.attention.flash4 import Flash4Attention
 from priml.model.attention.rope import HuggingFaceFrequencies
-from priml.model.attention.value_gated_attention import (
-    SdpaCausal,
-    ValueGatedAttention,
-)
+from priml.model.attention.value_gated_attention import SdpaCausal, ValueGatedAttention
 from priml.model.embedding import Embedding
 from priml.model.linear import Linear
 from priml.model.narrow_embedding import NarrowEmbedding
@@ -110,12 +107,7 @@ from priml.optimizers.parameter_filter import matching
 from priml.runtime import SingleProcess
 from priml.train.checkpointer import Checkpointer
 from priml.train.parallelism import NoParallel
-from priml.train.tracker import (
-    AsyncTracker,
-    FileTracker,
-    TrackerList,
-    WandbTracker,
-)
+from priml.train.tracker import AsyncTracker, FileTracker, TrackerList, WandbTracker
 from priml.train.train_loop import TrainLoop
 
 
@@ -141,14 +133,10 @@ class NanoChatLoop(TrainLoop):
         narrow before a field it is about to set.
         """
 
-        step: NanoChatTrainStep.Config = field(
-            default_factory=NanoChatTrainStep.Config,
-        )
+        step: NanoChatTrainStep.Config = field(default_factory=NanoChatTrainStep.Config)
         """Model, optimization, and the budget the schedules anneal over."""
 
-        dataset: NanoChatData.Config = field(
-            default_factory=NanoChatData.Config,
-        )
+        dataset: NanoChatData.Config = field(default_factory=NanoChatData.Config)
         """The corpus, packed into rows as the reference packs them."""
 
         @override
@@ -319,10 +307,7 @@ def exp000() -> NanoChatLoop.Config:
     wrapper = AsyncTracker.Config()
     wrapper.tracker = dashboard
     cfg.tracker = TrackerList.Config()
-    cfg.tracker.trackers = {
-        "metrics": FileTracker.Config(),
-        "wandb": wrapper,
-    }
+    cfg.tracker.trackers = {"metrics": FileTracker.Config(), "wandb": wrapper}
 
     return cfg
 
@@ -561,10 +546,7 @@ def exp007() -> NgramTrainLoop.Config:
     trigram.channels_in = 1_048_576
     trigram.inner = Embedding.Config(init_weight=torch.nn.init.zeros_)
     optimizer.select.append(
-        matching(
-            "embed.contexts.bigram.inner",
-            "embed.contexts.trigram.inner",
-        ),
+        matching("embed.contexts.bigram.inner", "embed.contexts.trigram.inner"),
     )
     return cfg
 
@@ -661,10 +643,7 @@ def exp009() -> NgramTrainLoop.Config:
     blocks: list[TransformerBlock.Config] = []
     for layer in range(model.num_layers):
         block = template.copy_tree()
-        assert isinstance(
-            block,
-            TransformerBlock.Config,
-        )
+        assert isinstance(block, TransformerBlock.Config)
         assert isinstance(block.attn, ValueGatedAttention.Config)
         block.attn.window = model.max_seq_len if layer in (3, 7) else 512
         blocks.append(block)
@@ -710,10 +689,7 @@ def exp010() -> NgramTrainLoop.Config:
     model.lm_head.dtype = None
     assert isinstance(model.block, list)
     for block in model.block:
-        assert isinstance(
-            block,
-            TransformerBlock.Config,
-        )
+        assert isinstance(block, TransformerBlock.Config)
         attention = CausalAttention.Config().update(block.attn)
         attention.norm_qk = RMSNorm.Config(eps=None)
         attention.norm_out = RMSNorm.Config(eps=None)
@@ -941,10 +917,7 @@ def exp014() -> NgramTrainLoop.Config:
     model = cfg.step.model
     assert isinstance(model.block, list)
     for block, expansion in zip(model.block, (2, 2, 3, 3, 5, 5, 6, 6), strict=True):
-        assert isinstance(
-            block,
-            TransformerBlock.Config,
-        )
+        assert isinstance(block, TransformerBlock.Config)
         assert isinstance(block.ffn, OutputNormFeedForward.Config)
         block.ffn.expansion = expansion
     # Inherited FFNScaledNorMuon now applies sqrt(4 / expansion) to FFN inputs.
@@ -1214,12 +1187,7 @@ def exp022() -> NgramTrainLoop.Config:
             tuple(
                 2
                 * int(
-                    torch.randint(
-                        hash_capacity // 2,
-                        (),
-                        generator=rng,
-                        device="cpu",
-                    ),
+                    torch.randint(hash_capacity // 2, (), generator=rng, device="cpu"),
                 )
                 + 1
                 for _ in row

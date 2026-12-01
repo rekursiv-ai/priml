@@ -10,13 +10,8 @@ import torch
 
 from priml.baselines.craftax.world_model.attention import VarlenAttention
 from priml.baselines.craftax.world_model.checkpoint import model_state
-from priml.baselines.craftax.world_model.checkpoint_test import (
-    smoke_on_flash4,
-)
-from priml.baselines.craftax.world_model.experiments import (
-    WorldModelLoop,
-    exp_smoke,
-)
+from priml.baselines.craftax.world_model.checkpoint_test import smoke_on_flash4
+from priml.baselines.craftax.world_model.experiments import WorldModelLoop, exp_smoke
 from priml.baselines.craftax.world_model.model import WorldModel
 from priml.baselines.craftax.world_model.scoring import (
     _declared_model,
@@ -31,9 +26,7 @@ from priml.model.attention.kernel import SdpaVarlen
 _HERE = "priml.baselines.craftax.world_model.scoring_test"
 
 
-def test_off_cuda_a_flash4_experiment_scores_in_float32_on_sdpa(
-    tmp_path: Path,
-) -> None:
+def test_off_cuda_a_flash4_experiment_scores_in_float32_on_sdpa(tmp_path: Path) -> None:
     checkpoint = _saved(tmp_path)
     model, config = load_trained(
         f"{_HERE}.smoke_on_flash4_in_bfloat16",

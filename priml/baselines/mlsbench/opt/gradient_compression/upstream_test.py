@@ -23,10 +23,7 @@ from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
     upstream as vision_upstream,
 )
-from priml.baselines.mlsbench.opt.gradient_compression import (
-    reference,
-    upstream,
-)
+from priml.baselines.mlsbench.opt.gradient_compression import reference, upstream
 
 
 if TYPE_CHECKING:

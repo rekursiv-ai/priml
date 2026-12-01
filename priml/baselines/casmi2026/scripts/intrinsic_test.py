@@ -240,10 +240,7 @@ def _boundary(
         ("rdkit.Chem.Crippen", {"MolLogP": partial(descriptor, result=float("nan"))}),
         (
             "rdkit.Chem.Scaffolds.MurckoScaffold",
-            {
-                "GetScaffoldForMol": scaffold,
-                "MakeScaffoldGeneric": generic,
-            },
+            {"GetScaffoldForMol": scaffold, "MakeScaffoldGeneric": generic},
         ),
     )
     for name, methods in modules:

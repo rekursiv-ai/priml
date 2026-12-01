@@ -224,10 +224,7 @@ class _SudokuBatches:
                     inputs,
                     labels,
                     spec=self.spec,
-                    generator=self._augmentation_generator(
-                        active_epoch,
-                        batch_index,
-                    ),
+                    generator=self._augmentation_generator(active_epoch, batch_index),
                 )
             self._next_batch = batch_index + 1
             yield {"media": inputs, "label": labels, "valid_count": valid}

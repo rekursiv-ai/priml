@@ -51,13 +51,7 @@ from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    nbytes,
-    traffic,
-)
+from priml.cost import Cost, cost, elementwise_cost, nbytes, traffic
 from priml.math.linear import cast_parameters_to_input
 from priml.model.attention.attention import Attention
 from priml.model.attention.rope import RoPE, rotation_cost
@@ -74,11 +68,7 @@ from priml.model.custom_types import (
 )
 from priml.model.embedding import Embedding
 from priml.model.grid_embedding import GridEmbedding, PredictionFeedback
-from priml.model.init import (
-    InitFn,
-    corrected_fan_in_normal,
-    corrected_unit_normal,
-)
+from priml.model.init import InitFn, corrected_fan_in_normal, corrected_unit_normal
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
 from priml.model.prefix import ComposedSparsePrefix, PrefixConfig
@@ -430,9 +420,7 @@ class GridSolver(nn.Module):
 
         # ``repeat`` builds independent copies, each finalized separately, so
         # every block draws its own weights in stack order.
-        self.reasoning = Sequential.Config(
-            elements=_checkpointed_blocks(config),
-        ).make()
+        self.reasoning = Sequential.Config(elements=_checkpointed_blocks(config)).make()
 
         self.prefix = config.prefix.make() if config.prefix is not None else None
         # After the prefix, before the latent inits: RoPEMixed draws its
@@ -757,10 +745,7 @@ def _grid_solver_cost(
     blocks = (
         stack.only("primal").tile(outer_cycles * forward_passes)
         + stack.only("adjoint").tile(grad_passes)
-        + Cost(
-            params=stack.params,
-            params_active=stack.params_active,
-        )
+        + Cost(params=stack.params, params_active=stack.params_active)
     )
     adds = elementwise_cost(
         primal=outer_cycles * forward_additions * rows * config.channels_in,
@@ -770,18 +755,8 @@ def _grid_solver_cost(
         rows=rows,
         dtype=dtype,
     )
-    head = cost(
-        config.head,
-        seq_len=sequence,
-        batch_size=batch_size,
-        dtype=dtype,
-    )
-    halt = cost(
-        halt_head_config,
-        seq_len=1,
-        batch_size=batch_size,
-        dtype=dtype,
-    )
+    head = cost(config.head, seq_len=sequence, batch_size=batch_size, dtype=dtype)
+    halt = cost(halt_head_config, seq_len=1, batch_size=batch_size, dtype=dtype)
     total = (
         cost(
             config.embedding,
@@ -801,12 +776,7 @@ def _grid_solver_cost(
         )
     )
     if config.prefix is not None:
-        total += cost(
-            config.prefix,
-            seq_len=1,
-            batch_size=batch_size,
-            dtype=dtype,
-        )
+        total += cost(config.prefix, seq_len=1, batch_size=batch_size, dtype=dtype)
         total += traffic(
             "primal",
             "selection",
@@ -822,12 +792,7 @@ def _grid_solver_cost(
         )
     total += Cost(bytes_state=nbytes(2 * config.channels_in, latent_dtype))
     if config.rope is not None:
-        total += cost(
-            config.rope,
-            seq_len=sequence,
-            batch_size=1,
-            dtype=dtype,
-        )
+        total += cost(config.rope, seq_len=sequence, batch_size=1, dtype=dtype)
         if isinstance(config.block, TransformerBlock.Config) and isinstance(
             config.block.attn,
             Attention.Config,
@@ -929,10 +894,7 @@ def _single_latent_halt_head() -> Linear.Config:
 
 def _single_latent_block() -> TransformerBlock.Config:
     block = TransformerBlock.Config(prenorm=False)
-    attention = Attention.Config(
-        channels_head=64,
-        init_weight=corrected_fan_in_normal,
-    )
+    attention = Attention.Config(channels_head=64, init_weight=corrected_fan_in_normal)
     attention.proj_qkv = Linear.Config(
         bias=False,
         init_weight=corrected_fan_in_normal,
@@ -1005,9 +967,7 @@ class SingleLatentGridSolver(GridSolver):
         block: Makeable[TensorModule] = field(default_factory=_single_latent_block)
         """Repeated post-norm token-mixing block and depthwise convolution."""
 
-        prefix: PrefixConfig | None = field(
-            default_factory=ComposedSparsePrefix.Config,
-        )
+        prefix: PrefixConfig | None = field(default_factory=ComposedSparsePrefix.Config)
         """Composed puzzle prefix; ``None`` disables task memory."""
 
         recurrence: RecurrenceConfig | None = field(
@@ -1096,9 +1056,7 @@ class SingleLatentGridSolver(GridSolver):
             self.halt_head.bias.fill_(config.halt_init_bias)
         self.prefix = config.prefix.make() if config.prefix is not None else None
         self.rope = config.rope.make() if config.rope is not None else None
-        self.reasoning = Sequential.Config(
-            elements=_checkpointed_blocks(config),
-        ).make()
+        self.reasoning = Sequential.Config(elements=_checkpointed_blocks(config)).make()
         latent_dtype = (
             config.forward_dtype
             if config.dtype_latent_init is None
@@ -1180,9 +1138,7 @@ def _validate_grid_solver_config(config: GridSolver.Config) -> None:
     if config.vocab_size < 1:
         raise ValueError("GridSolver requires vocab_size from the dataset.")
     if config.embedding.grid_len < 1:
-        raise ValueError(
-            "GridSolver requires embedding grid_shape from the dataset.",
-        )
+        raise ValueError("GridSolver requires embedding grid_shape from the dataset.")
     if config.rope is not None and not config.rope_grid_shape:
         raise ValueError("GridSolver requires rope_grid_shape from the dataset.")
     if config.rope is not None and math.prod(config.rope_grid_shape) != (

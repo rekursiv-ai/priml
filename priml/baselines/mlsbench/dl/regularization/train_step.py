@@ -15,10 +15,7 @@ from typing import TYPE_CHECKING, Protocol, override
 from configgle import Makeable, Makes2, PartialConfig
 
 from priml.baselines.mlsbench.dl.regularization.regularizers import zero
-from priml.baselines.mlsbench.dl.vision.train_step import (
-    LossContext,
-    VisionTrainStep,
-)
+from priml.baselines.mlsbench.dl.vision.train_step import LossContext, VisionTrainStep
 
 
 if TYPE_CHECKING:

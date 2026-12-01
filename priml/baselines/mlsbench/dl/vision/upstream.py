@@ -594,11 +594,7 @@ def upstream_batches(
     """
     train: Batches = []
     evaluation: Batches = []
-    with (
-        reference.seeded(reference.SEED),
-        reference.script_workers(),
-        forked_workers(),
-    ):
+    with reference.seeded(reference.SEED), reference.script_workers(), forked_workers():
         train_loader, test_loader = _loaders(
             script,
             num_workers=(

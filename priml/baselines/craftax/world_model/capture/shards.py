@@ -41,9 +41,7 @@ from priml.baselines.craftax.world_model.archive import (
     write_replay_shard,
 )
 from priml.baselines.craftax.world_model.index import floor_trace
-from priml.baselines.craftax.world_model.snapshots import (
-    snapshot_episode,
-)
+from priml.baselines.craftax.world_model.snapshots import snapshot_episode
 
 
 if TYPE_CHECKING:

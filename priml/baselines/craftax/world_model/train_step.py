@@ -36,10 +36,7 @@ import torch.distributed as dist
 
 from priml.baselines.craftax.world_model.batch import PackedBatch
 from priml.baselines.craftax.world_model.loss import ModalityLoss
-from priml.baselines.craftax.world_model.metric import (
-    counted_nll,
-    craftax_target_nll,
-)
+from priml.baselines.craftax.world_model.metric import counted_nll, craftax_target_nll
 from priml.baselines.craftax.world_model.model import (
     DecoderBlock,
     GlobalTransformer,
@@ -145,11 +142,7 @@ def muon_adamw(*, adamw_only: Sequence[str] = ()) -> CompositeOptimizer.Config:
     muon_heads.ensemble_dims = 1
     config = CompositeOptimizer.Config()
     config.optimizers = [adamw, muon, muon_heads]
-    config.select = [
-        excluding(complement(matrices), "proj_qkv"),
-        matrices,
-        heads,
-    ]
+    config.select = [excluding(complement(matrices), "proj_qkv"), matrices, heads]
     return config
 
 
@@ -347,10 +340,7 @@ class WorldModelTrainStep(TrainStep):
             state_dict["total_training_flops"],
             float,
         )
-        self.total_training_time = from_plain(
-            state_dict["total_training_time"],
-            float,
-        )
+        self.total_training_time = from_plain(state_dict["total_training_time"], float)
 
     def _update_metrics(self) -> dict[str, float | Tensor]:
         """Return the nanochat series for the update just taken."""

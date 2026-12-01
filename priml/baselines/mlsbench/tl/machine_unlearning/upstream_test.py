@@ -278,12 +278,7 @@ def test_main_runs_end_to_end_and_records_every_step(tmp_path: Path) -> None:
     assert untouched
     assert trace.initial.keys() == trace.pretrained.keys()
     assert not torch.equal(trace.initial["fc.weight"], trace.pretrained["fc.weight"])
-    assert trace.pretrain_settings == (
-        reference.TINY_PRETRAIN_EPOCHS,
-        0.1,
-        0.9,
-        5e-4,
-    )
+    assert trace.pretrain_settings == (reference.TINY_PRETRAIN_EPOCHS, 0.1, 0.9, 5e-4)
     # Three forget images in a batch of four: one step per epoch.
     assert len(trace.steps) == reference.TINY_UNLEARN_EPOCHS
     assert [s.position for s in trace.steps] == [(0, 0), (1, 0)]

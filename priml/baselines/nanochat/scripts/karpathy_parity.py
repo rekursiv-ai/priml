@@ -372,9 +372,7 @@ def copy_weights(theirs: nn.Module, ours: nn.Module, mapping: dict[str, str]) ->
     # compared, so every later "identical" would be silent about it.
     uncovered = sorted(set(src) - set(mapping.values()))
     if unmapped or absent or uncovered:
-        raise RuntimeError(
-            f"name map incomplete: {unmapped=} {absent=} {uncovered=}",
-        )
+        raise RuntimeError(f"name map incomplete: {unmapped=} {absent=} {uncovered=}")
     with torch.no_grad():
         for our_name, their_name in mapping.items():
             dst[our_name].copy_(src[their_name])
@@ -583,9 +581,7 @@ def main() -> int:
         )
 
     verdict = f"{failures} DIFFERENCE(S)" if failures else "BIT-IDENTICAL"
-    print(
-        f"\n{flags.steps} steps, FA3->SDPA (math backend) on both sides: {verdict}",
-    )
+    print(f"\n{flags.steps} steps, FA3->SDPA (math backend) on both sides: {verdict}")
     return 1 if failures else 0
 
 
@@ -927,13 +923,7 @@ def _compare_steps(
 
         their_loss.backward()
         our_loss.backward()
-        grad_problems = compare_all(
-            theirs,
-            ours.model,
-            mapping,
-            grads=True,
-            tag="grad",
-        )
+        grad_problems = compare_all(theirs, ours.model, mapping, grads=True, tag="grad")
 
         # Their schedules, from their own functions, exactly as their training
         # loop applies them (train.py:552-561). Ours applies its own inside

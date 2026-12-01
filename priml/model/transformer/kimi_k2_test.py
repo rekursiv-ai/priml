@@ -94,11 +94,7 @@ def canonical_config() -> KimiK2.Config:
 
 
 def test_kimi_k2_config_pprint() -> None:
-    assert_pprint_golden(
-        test_file=__file__,
-        name="kimi_k2",
-        config=canonical_config(),
-    )
+    assert_pprint_golden(test_file=__file__, name="kimi_k2", config=canonical_config())
 
 
 def test_kimi_k2_bfb() -> None:
@@ -328,9 +324,7 @@ class TestConfig:
         assert attn.channels_v_head == 2
 
     def test_parse_deepseek_v3(self):
-        cfg = KimiK2.Config.from_hf(
-            hf_config(model_type="deepseek_v3", q_lora_rank=16),
-        )
+        cfg = KimiK2.Config.from_hf(hf_config(model_type="deepseek_v3", q_lora_rank=16))
         assert _attn(cfg).q_lora_rank == 16
 
     def test_wrong_model_type(self):
@@ -409,9 +403,7 @@ class TestConfig:
 
     def test_yarn_scaling_defaults(self):
         cfg = KimiK2.Config.from_hf(
-            hf_config(
-                rope_scaling={"type": "yarn", "factor": 2.0},
-            ),
+            hf_config(rope_scaling={"type": "yarn", "factor": 2.0}),
         )
         rope = _attn(cfg).rope
         assert isinstance(rope, RoPE.Config)
@@ -561,11 +553,7 @@ class TestLoad:
             state_dict=Mock(return_value=_synth_hf(cfg)),
         )
         load_transformers_model = Mock(return_value=hf_model)
-        monkeypatch.setattr(
-            hub,
-            "load_transformers_model",
-            load_transformers_model,
-        )
+        monkeypatch.setattr(hub, "load_transformers_model", load_transformers_model)
 
         model = KimiK2.load("moonshotai/tiny-kimi", device="meta", dtype=torch.bfloat16)
 
@@ -588,9 +576,7 @@ class TestRemap:
         scoring_func: str,
         correction_bias: bool,
     ) -> None:
-        cfg = KimiK2.Config.from_hf(
-            hf_config(scoring_func=scoring_func),
-        )
+        cfg = KimiK2.Config.from_hf(hf_config(scoring_func=scoring_func))
         router = _router(cfg)
         if isinstance(router, SigmoidRouter.Config):
             router.use_correction_bias = correction_bias
@@ -995,10 +981,7 @@ def _build_hf_model(
     config.norm_topk_prob = True
     config.routed_scaling_factor = 1.0
     config._attn_implementation = "eager"
-    model = AutoModelForCausalLM.from_config(
-        config,
-        trust_remote_code=True,
-    )
+    model = AutoModelForCausalLM.from_config(config, trust_remote_code=True)
     return model.to(torch.float32).eval()
 
 

@@ -76,12 +76,7 @@ def test_adam_atan2_matches_external_package_golden() -> None:
         ),
     )
     param = golden["initial_param"].clone()
-    opt = AdamATan2(
-        [param],
-        lr=1e-3,
-        betas=(0.9, 0.95),
-        weight_decay=0.1,
-    )
+    opt = AdamATan2([param], lr=1e-3, betas=(0.9, 0.95), weight_decay=0.1)
 
     for grad in golden["grads"]:
         param.grad = grad.clone()
@@ -221,10 +216,7 @@ def test_zero_learning_rate_and_zero_moment_decays_are_valid() -> None:
     torch.testing.assert_close(parameter, torch.tensor([0.5, -0.25]))
     state = cast(dict[str, object], optimizer.state[parameter])
     torch.testing.assert_close(cast(Tensor, state["exp_avg"]), grad)
-    torch.testing.assert_close(
-        cast(Tensor, state["exp_avg_sq"]),
-        grad.square(),
-    )
+    torch.testing.assert_close(cast(Tensor, state["exp_avg_sq"]), grad.square())
 
 
 def test_full_weight_decay_scales_parameters_without_gradient_update() -> None:

@@ -27,12 +27,7 @@ from priml.baselines.convextok.program import (
     build_program,
     token_edges,
 )
-from priml.baselines.convextok.testing import (
-    TESTDATA,
-    Candidates,
-    Corpus,
-    Pretokens,
-)
+from priml.baselines.convextok.testing import TESTDATA, Candidates, Corpus, Pretokens
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -43,13 +38,7 @@ def test_program_matches_upstream_golden() -> None:
     candidates = json_loads((TESTDATA / "candidates.json").read_text(), Candidates)
     corpus = json_loads((TESTDATA / "corpus.json").read_text(), Corpus)
     built = build_program(
-        dict(
-            zip(
-                pretokens["pretokens"],
-                pretokens["frequencies"],
-                strict=True,
-            ),
-        ),
+        dict(zip(pretokens["pretokens"], pretokens["frequencies"], strict=True)),
         candidates["tokens"],
         budget=corpus["budget"],
     )
@@ -58,11 +47,9 @@ def test_program_matches_upstream_golden() -> None:
         vertices, columns = (
             int(size) for size in torch.from_numpy(golden["A_eq_shape"])
         )
-        assert [
-            built.num_token_edges,
-            built.num_byte_edges,
-            built.num_tokens,
-        ] == [int(size) for size in torch.from_numpy(golden["sizes"])]
+        assert [built.num_token_edges, built.num_byte_edges, built.num_tokens] == [
+            int(size) for size in torch.from_numpy(golden["sizes"])
+        ]
         assert built.num_vertices == vertices
         assert program.num_columns == columns
         crow = program.crow_indices.to(torch.int64)

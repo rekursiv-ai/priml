@@ -46,20 +46,10 @@ import re
 import subprocess
 import tempfile
 
-from priml.baselines.craftax.world_model.archive import (
-    ManifestLine,
-    read_manifest,
-)
-from priml.baselines.craftax.world_model.capture.control import (
-    check_halt,
-)
-from priml.baselines.craftax.world_model.capture.seeds import (
-    TRAIN,
-    VALIDATION,
-)
-from priml.baselines.craftax.world_model.capture.worker import (
-    shard_directory,
-)
+from priml.baselines.craftax.world_model.archive import ManifestLine, read_manifest
+from priml.baselines.craftax.world_model.capture.control import check_halt
+from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
+from priml.baselines.craftax.world_model.capture.worker import shard_directory
 
 
 def main() -> int:

@@ -122,11 +122,7 @@ def test_supplied_model_keeps_state_and_uses_the_placement_pipeline(
     assert len(optimized) == len(parameters)
     assert all(
         actual is expected_parameter
-        for actual, expected_parameter in zip(
-            optimized,
-            parameters,
-            strict=True,
-        )
+        for actual, expected_parameter in zip(optimized, parameters, strict=True)
     )
     assert torch.equal(torch.get_rng_state(), rng_before)
 
@@ -534,13 +530,8 @@ def test_autocast_cache_enabled_is_configurable(
     assert seen == [True], seen
 
 
-def test_call_eval_configures_autocast(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    step = _linear_step(
-        dtype_autocast=torch.bfloat16,
-        autocast_cache_enabled=True,
-    )
+def test_call_eval_configures_autocast(monkeypatch: pytest.MonkeyPatch) -> None:
+    step = _linear_step(dtype_autocast=torch.bfloat16, autocast_cache_enabled=True)
     seen: list[tuple[object, object, object]] = []
     orig = torch.amp.autocast
 
@@ -1062,9 +1053,7 @@ def test_preprocess_uses_non_blocking_transfer_for_cuda(
 
     assert isinstance(moved, Tensor)
     assert moved.device == torch.device("cpu")
-    assert calls == [
-        ((torch.device("cuda", 1),), {"non_blocking": True}),
-    ]
+    assert calls == [((torch.device("cuda", 1),), {"non_blocking": True})]
 
 
 def test_train_and_eval_losses_preserve_model_output() -> None:
@@ -1310,10 +1299,7 @@ class _StrictLinear(nn.Module):
 
 
 def test_train_on_output_passes_loss_only_keys_to_the_loss_alone() -> None:
-    step = _linear_step(
-        model=_StrictLinear.Config(),
-        loss=PartialConfig(_weighted_bce),
-    )
+    step = _linear_step(model=_StrictLinear.Config(), loss=PartialConfig(_weighted_bce))
     x = torch.randn(4, 2)
     result = step.train_on_output(
         step(x=x),

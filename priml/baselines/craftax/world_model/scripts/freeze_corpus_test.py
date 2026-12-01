@@ -9,21 +9,10 @@ from treekle import json_dumps
 
 import pytest
 
-from priml.baselines.craftax.world_model.archive import (
-    ManifestLine,
-    read_corpus,
-)
-from priml.baselines.craftax.world_model.capture.control import (
-    CaptureHaltedError,
-    halt,
-)
-from priml.baselines.craftax.world_model.capture.seeds import (
-    TRAIN,
-    VALIDATION,
-)
-from priml.baselines.craftax.world_model.capture.worker import (
-    shard_directory,
-)
+from priml.baselines.craftax.world_model.archive import ManifestLine, read_corpus
+from priml.baselines.craftax.world_model.capture.control import CaptureHaltedError, halt
+from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
+from priml.baselines.craftax.world_model.capture.worker import shard_directory
 from priml.baselines.craftax.world_model.scripts import freeze_corpus
 
 

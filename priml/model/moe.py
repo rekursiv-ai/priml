@@ -62,12 +62,7 @@ class TokenRouter(Protocol):
         """
         ...
 
-    def __call__(
-        self,
-        x: Tensor,
-        /,
-        **kwargs: object,
-    ) -> tuple[Tensor, Tensor, Tensor]:
+    def __call__(self, x: Tensor, /, **kwargs: object) -> tuple[Tensor, Tensor, Tensor]:
         """Return ``(weights, indices, logits)`` for one flat token batch."""
         ...
 
@@ -199,24 +194,9 @@ class Router(nn.Module):
                         output_groups=rows,
                         dtype=dt,
                     )
-                    + traffic(
-                        "primal",
-                        "elementwise",
-                        elements=rows,
-                        dtype=dt,
-                    )
-                    + traffic(
-                        "adjoint",
-                        "elementwise",
-                        elements=rows * 3,
-                        dtype=dt,
-                    )
-                    + traffic(
-                        "adjoint",
-                        "reduction",
-                        elements=rows * (k + 1),
-                        dtype=dt,
-                    )
+                    + traffic("primal", "elementwise", elements=rows, dtype=dt)
+                    + traffic("adjoint", "elementwise", elements=rows * 3, dtype=dt)
+                    + traffic("adjoint", "reduction", elements=rows * (k + 1), dtype=dt)
                 )
             return total
 
@@ -238,11 +218,7 @@ class Router(nn.Module):
         nn.init.kaiming_uniform_(self.gate.weight, a=5**0.5)
 
     @override
-    def forward(
-        self,
-        x: Tensor,
-        **kwargs: object,
-    ) -> tuple[Tensor, Tensor, Tensor]:
+    def forward(self, x: Tensor, **kwargs: object) -> tuple[Tensor, Tensor, Tensor]:
         """Return (weights, indices, logits).
 
         ``weights`` and ``indices`` are shape ``[T, top_k]``; ``logits``
@@ -355,11 +331,7 @@ class SoftmaxRouter(Router):
         self.jitter_noise = config.jitter_noise
 
     @override
-    def forward(
-        self,
-        x: Tensor,
-        **kwargs: object,
-    ) -> tuple[Tensor, Tensor, Tensor]:
+    def forward(self, x: Tensor, **kwargs: object) -> tuple[Tensor, Tensor, Tensor]:
         if self.training and self.jitter_noise > 0:
             x = x * torch.empty_like(x).uniform_(
                 1 - self.jitter_noise,
@@ -536,11 +508,7 @@ class SigmoidRouter(Router):
             self.e_score_correction_bias.zero_()
 
     @override
-    def forward(
-        self,
-        x: Tensor,
-        **kwargs: object,
-    ) -> tuple[Tensor, Tensor, Tensor]:
+    def forward(self, x: Tensor, **kwargs: object) -> tuple[Tensor, Tensor, Tensor]:
         weights, indices, logits = super().forward(x, **kwargs)
         return weights * self.routed_scaling_factor, indices, logits
 
@@ -870,13 +838,7 @@ class MoE(nn.Module):
         else:
             self._aux_loss = logits.new_zeros(())
 
-        y = self._dispatch_routed(
-            x_flat,
-            weights,
-            indices,
-            rows,
-            **kwargs,
-        )
+        y = self._dispatch_routed(x_flat, weights, indices, rows, **kwargs)
         for shared in self.shared_experts:
             shared_out = cast(Tensor, shared(x_flat, **kwargs))
             y = y + shared_out
@@ -934,11 +896,7 @@ class MoE(nn.Module):
         """Switch Transformer load-balancing loss (softmax routing only)."""
         t = logits.shape[0]
         probs = logits.softmax(dim=1)
-        counts = torch.zeros(
-            self.num_experts,
-            device=logits.device,
-            dtype=logits.dtype,
-        )
+        counts = torch.zeros(self.num_experts, device=logits.device, dtype=logits.dtype)
         for k in range(self.top_k):
             counts.scatter_add_(
                 0,

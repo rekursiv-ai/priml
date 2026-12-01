@@ -67,10 +67,7 @@ SCRIPT: Final = (
         "lr=0.1, momentum=0.9, weight_decay=5e-4",
         "lr=args.lr, momentum=args.momentum, weight_decay=args.weight_decay",
     )
-    .replace(
-        "    config = {",
-        "    criterion = nn.CrossEntropyLoss()\n    config = {",
-    )
+    .replace("    config = {", "    criterion = nn.CrossEntropyLoss()\n    config = {")
     .replace(
         "train_epoch(model, train_loader, optimizer, None, config)",
         "train_epoch(model, train_loader, criterion, optimizer, None, config)",

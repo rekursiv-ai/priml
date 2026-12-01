@@ -10,11 +10,7 @@ from torch import Tensor
 import pytest
 import torch
 
-from priml.baselines.craftax.world_model.dream import (
-    Rollout,
-    dream,
-    invalid_cells,
-)
+from priml.baselines.craftax.world_model.dream import Rollout, dream, invalid_cells
 from priml.baselines.craftax.world_model.engine import (
     Control,
     Engine,
@@ -22,9 +18,7 @@ from priml.baselines.craftax.world_model.engine import (
     StartResult,
 )
 from priml.baselines.craftax.world_model.schema import craftax_schema
-from priml.baselines.craftax.world_model.scripts.engine_checks import (
-    segment_prefix,
-)
+from priml.baselines.craftax.world_model.scripts.engine_checks import segment_prefix
 from priml.baselines.craftax.world_model.testing import (
     random_segment,
     row_zero_done,
@@ -206,10 +200,7 @@ def test_dream_feeds_a_policy_decoded_observations(
     flattens each frame (``codec_test`` checks the codec): the full schema's 152
     slots a frame, each sampled in turn, took 0.73 s on x86.
     """
-    monkeypatch.setattr(
-        "priml.baselines.craftax.world_model.dream.decode",
-        _flattened,
-    )
+    monkeypatch.setattr("priml.baselines.craftax.world_model.dream.decode", _flattened)
     engine = Engine(
         tiny_model(small_schema()),
         rows=2,

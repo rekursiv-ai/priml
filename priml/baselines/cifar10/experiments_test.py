@@ -278,10 +278,7 @@ def test_exp003_changes_only_evaluation() -> None:
 
 
 def test_exp004_changes_only_initialization() -> None:
-    assert _deltas(exp003(), exp004()) == {
-        "experiment_name",
-        "step.model.init_conv",
-    }
+    assert _deltas(exp003(), exp004()) == {"experiment_name", "step.model.init_conv"}
 
 
 def test_forks_do_not_mutate_their_parent() -> None:
@@ -353,9 +350,7 @@ def _flatten(config: DataclassInstance, prefix: str = "") -> dict[str, object]:
             # Record the class itself, so swapping in a different Config
             # registers as one change rather than a diff of every field.
             flat[dotted] = type(value)
-            flat.update(
-                _flatten(cast("DataclassInstance", value), prefix=f"{dotted}."),
-            )
+            flat.update(_flatten(cast("DataclassInstance", value), prefix=f"{dotted}."))
         else:
             flat[dotted] = value
     return flat

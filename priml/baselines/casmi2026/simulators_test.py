@@ -418,10 +418,7 @@ def test_weighted_walks_keep_isolated_atoms_and_smallest_parent_path() -> None:
     assert actual["x"].shape == (5, 5)
     assert torch.equal(actual["x"][:, :3], graph.features)
     assert torch.equal(actual["x"][:, 3], torch.zeros(5))
-    assert torch.equal(
-        actual["x"][:, 4],
-        torch.tensor([0.5, 0.25, 0.75, 0.5, 0.0]),
-    )
+    assert torch.equal(actual["x"][:, 4], torch.tensor([0.5, 0.25, 0.75, 0.5, 0.0]))
     assert actual["spatial_pos"][0].tolist() == [0, 1, 1, 2, 6]
     assert actual["spatial_pos"][4].tolist() == [6, 6, 6, 6, 0]
     assert actual["edge_input"][0, 3].tolist() == [[0, 1], [4, 5]]
@@ -875,13 +872,7 @@ def _manifest(
     format_version: int = 1,
 ) -> None:
     _ = (directory / "manifest.json").write_text(
-        json_dumps(
-            {
-                "rdkit": version,
-                "format_version": format_version,
-                "raw": False,
-            },
-        ),
+        json_dumps({"rdkit": version, "format_version": format_version, "raw": False}),
     )
 
 
@@ -1066,12 +1057,9 @@ class _NumericRoots:
         self.released = False
 
     def identity(self, smiles: str) -> tuple[str | None, int]:
-        return {
-            "a": ("a", 4),
-            "b": ("b", 5),
-            "c": ("c", 5),
-            "invalid": (None, 0),
-        }[smiles]
+        return {"a": ("a", 4), "b": ("b", 5), "c": ("c", 5), "invalid": (None, 0)}[
+            smiles
+        ]
 
     def batch(
         self,
@@ -2081,10 +2069,7 @@ class _SpentScheduling:
 def test_empty_input_geometry_and_load_failures_preserve_initial_publication(
     tmp_path: Path,
 ) -> None:
-    _write(
-        tmp_path,
-        admission_rows(),
-    )
+    _write(tmp_path, admission_rows())
     admission = SimulatorAdmissionTable(tmp_path)
     for batch_size, chunk_jobs in ((0, 3), (3, 0)):
         boundary = _Boundary(glacier=False)
@@ -2144,10 +2129,7 @@ def test_empty_input_geometry_and_load_failures_preserve_initial_publication(
 def test_deadline_epoch_includes_loading_and_missing_admission_is_explicit(
     tmp_path: Path,
 ) -> None:
-    _write(
-        tmp_path,
-        admission_rows(),
-    )
+    _write(tmp_path, admission_rows())
     admission = SimulatorAdmissionTable(tmp_path)
     boundary = _Boundary(glacier=False)
     clock = _Clock()
@@ -2191,10 +2173,7 @@ def test_deadline_epoch_includes_loading_and_missing_admission_is_explicit(
 def test_real_query_and_model_shape_failures_remain_per_molecule(
     tmp_path: Path,
 ) -> None:
-    _write(
-        tmp_path,
-        admission_rows(),
-    )
+    _write(tmp_path, admission_rows())
     admission = SimulatorAdmissionTable(tmp_path)
     malformed: SpectrumRequest = {
         **_molecules()[0].spectra[0],

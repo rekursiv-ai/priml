@@ -137,11 +137,7 @@ class PlanningPreparation:
             train_smiles=training_smiles(pool / "train_structs.parquet"),
             train_formula=cast(
                 "NDArray[np.int16]",
-                np.load(
-                    Path(config.train_formula),
-                    mmap_mode="r",
-                    allow_pickle=False,
-                ),
+                np.load(Path(config.train_formula), mmap_mode="r", allow_pickle=False),
             ),
             output=Path(config.output),
             inputs=_files(
@@ -276,9 +272,7 @@ class ProductPreparation:
         for name in ("pubchem", "dreams"):
             windows.extend(
                 from_plain(
-                    parquet.read_table(
-                        plan / f"{name}-requests.parquet",
-                    ).to_pylist(),
+                    parquet.read_table(plan / f"{name}-requests.parquet").to_pylist(),
                     list[WindowRequest],
                 ),
             )

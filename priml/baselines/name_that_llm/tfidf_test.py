@@ -119,10 +119,7 @@ def test_character_ngrams_keep_lone_whitespace_and_collapse_mixed_runs() -> None
 
 @pytest.mark.parametrize(
     ("minimum", "maximum", "message"),
-    argvalues=[
-        (0, None, "minimum document count"),
-        (1, 0, "maximum feature count"),
-    ],
+    argvalues=[(0, None, "minimum document count"), (1, 0, "maximum feature count")],
 )
 def test_vectorizer_rejects_invalid_feature_limits(
     minimum: int,

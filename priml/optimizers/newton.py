@@ -17,10 +17,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
 
-def compute_hessian(
-    loss: Tensor,
-    params: list[Tensor],
-) -> tuple[Tensor, Tensor]:
+def compute_hessian(loss: Tensor, params: list[Tensor]) -> tuple[Tensor, Tensor]:
     """Compute gradient and Hessian via autograd.
 
     Args:

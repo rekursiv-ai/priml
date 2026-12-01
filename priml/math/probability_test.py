@@ -530,11 +530,7 @@ def test_logit_pdf_passes_finite_logits_and_has_exact_jacobian() -> None:
     assert torch.isfinite(logits).all()
     assert torch.equal(logits[x <= 0], torch.zeros_like(logits[x <= 0]))
     assert torch.equal(logits[x >= 1], torch.zeros_like(logits[x >= 1]))
-    expected = torch.where(
-        (x > 0) & (x < 1),
-        1 / (x * (1 - x)),
-        torch.zeros_like(x),
-    )
+    expected = torch.where((x > 0) & (x < 1), 1 / (x * (1 - x)), torch.zeros_like(x))
     torch.testing.assert_close(result, expected, rtol=1e-12, atol=1e-12)
 
 
@@ -592,10 +588,7 @@ def test_random_logit_normal_uses_requested_location_and_scale(
 
     result = random_logit_normal(1, loc=loc, scale=scale, device=device)
 
-    torch.testing.assert_close(
-        result,
-        torch.sigmoid(normal * scale + loc).unsqueeze(0),
-    )
+    torch.testing.assert_close(result, torch.sigmoid(normal * scale + loc).unsqueeze(0))
     assert randn.call_args == call(1, 2, 3, dtype=scale.dtype, device=device)
 
 
@@ -700,9 +693,7 @@ def test_random_chi2_converter_receives_dtype_and_device(
     assert gamma.call_args.kwargs["rate"] == 0.5
 
 
-def test_student_t_default_location_and_scale(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_student_t_default_location_and_scale(monkeypatch: pytest.MonkeyPatch) -> None:
     df = torch.tensor([4.0, 8.0])
     normal = torch.tensor([[0.5, -1.0]])
     chi2 = torch.tensor([[2.0, 8.0]])
@@ -811,12 +802,7 @@ def test_categorical(use_logits: bool):
     for row in range(probs_t.shape[0]):
         for cat in range(probs_t.shape[1]):
             freq[row, cat] = (x[:, row] == cat).float().mean()
-    torch.testing.assert_close(
-        probs_t,
-        freq,
-        atol=1.5e-2,
-        rtol=0.12,
-    )
+    torch.testing.assert_close(probs_t, freq, atol=1.5e-2, rtol=0.12)
 
 
 def test_categorical_error():
@@ -855,10 +841,7 @@ def test_random_categorical_uses_cumulative_probability_boundaries(
 
     samples = random_categorical(5, probs=probabilities)
 
-    assert torch.equal(
-        samples,
-        torch.tensor([[0, 0], [1, 0], [2, 0], [2, 1], [2, 1]]),
-    )
+    assert torch.equal(samples, torch.tensor([[0, 0], [1, 0], [2, 0], [2, 1], [2, 1]]))
     assert rand.call_args == call(
         5,
         2,
@@ -987,13 +970,7 @@ def test_random_logit_normal_with_tuple():
 def test_log_cdf_truncated_normal() -> None:
     x = torch.tensor([-0.7, -0.3, 0.4, 1.1, 2.2], dtype=torch.float64)
     loc, scale, low, high = 0.4, 1.3, -0.7, 2.2
-    log_cdf = log_cdf_truncated_normal(
-        x,
-        loc=loc,
-        scale=scale,
-        low=low,
-        high=high,
-    )
+    log_cdf = log_cdf_truncated_normal(x, loc=loc, scale=scale, low=low, high=high)
     std_x = (x - loc) / scale
     std_low = torch.tensor((low - loc) / scale, dtype=x.dtype)
     std_high = torch.tensor((high - loc) / scale, dtype=x.dtype)
@@ -1033,10 +1010,7 @@ def test_ndtri_tail_matches_scipy() -> None:
     p=1e-10); tightening it past that is asserting precision the routine
     does not have, loosening it would let a real regression slip.
     """
-    p = torch.tensor(
-        [1e-10, 1e-6, 1e-3, 0.5, 1 - 1e-3, 1 - 1e-6],
-        dtype=torch.float64,
-    )
+    p = torch.tensor([1e-10, 1e-6, 1e-3, 0.5, 1 - 1e-3, 1 - 1e-6], dtype=torch.float64)
     got = ndtri(p)
     expected = torch.tensor(scipy_special.ndtri(p.numpy()), dtype=torch.float64)
     torch.testing.assert_close(got, expected, rtol=3e-9, atol=1e-7)
@@ -1049,10 +1023,7 @@ def test_log_gamma_correction_matches_scipy() -> None:
     got = log_gamma_correction(x)
     xn = x.numpy()
     stirling = (xn - 0.5) * np.log(xn) - xn + 0.5 * math.log(2 * math.pi)
-    expected = torch.tensor(
-        scipy_special.gammaln(xn) - stirling,
-        dtype=torch.float64,
-    )
+    expected = torch.tensor(scipy_special.gammaln(xn) - stirling, dtype=torch.float64)
     torch.testing.assert_close(got, expected, rtol=1e-10, atol=1e-12)
 
 
@@ -1418,12 +1389,7 @@ def test_random_sampling_forwards_requested_conversion_device(
         dtype_hint: torch.dtype | None = None,
     ) -> Tensor | tuple[Tensor, ...]:
         observed.append(device)
-        return real_convert(
-            *values,
-            dtype=dtype,
-            device=device,
-            dtype_hint=dtype_hint,
-        )
+        return real_convert(*values, dtype=dtype, device=device, dtype_hint=dtype_hint)
 
     monkeypatch.setattr(probability, "convert_to_tensor", convert)
     start = len(observed)
@@ -1492,9 +1458,7 @@ def test_categorical_batch_rows_are_independent(use_logits: bool) -> None:
     "probs",
     [[0.0, 0.0], [-1.0, 2.0], [math.nan, 1.0], [math.inf, 1.0]],
 )
-def test_categorical_invalid_probability_rows_propagate_nan(
-    probs: list[float],
-) -> None:
+def test_categorical_invalid_probability_rows_propagate_nan(probs: list[float]) -> None:
     result = random_categorical(2, probs=probs)
     assert result.shape == (2,)
 

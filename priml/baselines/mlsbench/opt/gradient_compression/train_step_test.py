@@ -12,11 +12,7 @@ from configgle import PartialConfig
 import pytest
 import torch
 
-from priml.baselines.mlsbench.dl.vision.train_step_test import (
-    batch,
-    sized,
-    tiny_config,
-)
+from priml.baselines.mlsbench.dl.vision.train_step_test import batch, sized, tiny_config
 from priml.baselines.mlsbench.opt.gradient_compression.compressors import (
     ErrorFeedback,
     top_k,

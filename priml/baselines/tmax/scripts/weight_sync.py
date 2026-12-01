@@ -148,12 +148,7 @@ class WeightSync:
             engines_awake = False
             api.ray.get([engine.sleep.remote() for engine in engines])
             refs = [
-                engine.update_weights.remote(
-                    names,
-                    dtype_names,
-                    shapes,
-                    packed=True,
-                )
+                engine.update_weights.remote(names, dtype_names, shapes, packed=True)
                 for engine in engines
             ]
             nccl.NCCLWeightTransferEngine.trainer_send_weights(

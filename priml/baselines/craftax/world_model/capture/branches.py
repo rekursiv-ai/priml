@@ -45,9 +45,7 @@ from priml.baselines.craftax.world_model.archive import (
 )
 from priml.baselines.craftax.world_model.capture.env import BranchStart
 from priml.baselines.craftax.world_model.capture.seeds import TRAIN
-from priml.baselines.craftax.world_model.snapshots import (
-    decode_snapshots,
-)
+from priml.baselines.craftax.world_model.snapshots import decode_snapshots
 
 
 if TYPE_CHECKING:

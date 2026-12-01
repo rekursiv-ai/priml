@@ -18,12 +18,7 @@ from priml.baselines.motor_imagery.custom_types import (
     KernelSize,
     SpatialConfig,
 )
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    traffic,
-)
+from priml.cost import Cost, cost, elementwise_cost, traffic
 from priml.math.custom_types import TensorFn
 from priml.model.conv import Conv2d
 from priml.model.custom_types import (
@@ -376,9 +371,7 @@ class ShallowConvNet(nn.Module):
         )
         """Overlapping temporal energy average."""
 
-        drop: Makeable[TensorFn] = field(
-            default_factory=lambda: Dropout.Config(p=0.5),
-        )
+        drop: Makeable[TensorFn] = field(default_factory=lambda: Dropout.Config(p=0.5))
         """Log-energy dropout."""
 
         proj_out: Makeable[TensorModule] = field(
@@ -849,12 +842,7 @@ def _activation(activation: ActivationFn) -> TensorFn:
     return activation
 
 
-def _size(
-    config: object,
-    *,
-    channels_in: int,
-    channels_out: int | None = None,
-) -> None:
+def _size(config: object, *, channels_in: int, channels_out: int | None = None) -> None:
     """Push a child's widths; one preserving its width takes ``channels_in``."""
     propagate_attr(config, "channels_in", channels_in, protocol=ChannelsIn)
     propagate_attr(
@@ -898,12 +886,11 @@ def _norm_activation_cost(
     batch_size: int,
     dtype: torch.dtype | None,
 ) -> Cost:
-    return cost(
-        norm,
-        seq_len=positions,
-        batch_size=batch_size,
+    return cost(norm, seq_len=positions, batch_size=batch_size, dtype=dtype) + cost(
+        activation,
+        channels=batch_size * channels * positions,
         dtype=dtype,
-    ) + cost(activation, channels=batch_size * channels * positions, dtype=dtype)
+    )
 
 
 def _pool_dropout_cost(

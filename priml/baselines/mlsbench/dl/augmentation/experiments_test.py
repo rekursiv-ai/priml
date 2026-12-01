@@ -111,10 +111,7 @@ def test_a_fork_changes_only_the_augmentation(
 
 @pytest.mark.parametrize(
     ("factory", "switch"),
-    [
-        (exp004, settings.resnet20_cifar10),
-        (exp008, settings.mobilenetv2_fmnist),
-    ],
+    [(exp004, settings.resnet20_cifar10), (exp008, settings.mobilenetv2_fmnist)],
     ids=["exp004", "exp008"],
 )
 def test_a_setting_fork_is_exp000_switched_and_renamed(

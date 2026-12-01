@@ -129,11 +129,7 @@ def dctnd(
       coefficients: DCT-II of the signal along specified axes.
 
     """
-    return _dctnd(
-        x,
-        axis=axis,
-        dct_fn=functools.partial(dct1d, normalize=normalize),
-    )
+    return _dctnd(x, axis=axis, dct_fn=functools.partial(dct1d, normalize=normalize))
 
 
 def idctnd(
@@ -153,11 +149,7 @@ def idctnd(
       signal: Reconstructed signal along specified axes.
 
     """
-    return _dctnd(
-        x,
-        axis=axis,
-        dct_fn=functools.partial(idct1d, normalize=normalize),
-    )
+    return _dctnd(x, axis=axis, dct_fn=functools.partial(idct1d, normalize=normalize))
 
 
 # --- Private implementation ---
@@ -181,10 +173,7 @@ def _dctnd(
     return y
 
 
-def _normalize_axes(
-    ndim: int,
-    axis: int | Sequence[int] | None,
-) -> list[int]:
+def _normalize_axes(ndim: int, axis: int | Sequence[int] | None) -> list[int]:
     if axis is None:
         return list(range(ndim))
     requested = [axis] if isinstance(axis, int) else axis

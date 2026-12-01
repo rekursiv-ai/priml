@@ -117,11 +117,7 @@ def test_cli_refuses_an_existing_stage_before_any_download(
 ) -> None:
     output = tmp_path / "raw"
     output.mkdir()
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["prepare_data", "--directory", str(output)],
-    )
+    monkeypatch.setattr(sys, "argv", ["prepare_data", "--directory", str(output)])
     with pytest.raises(FileExistsError, match="Refusing to merge"):
         main()
 

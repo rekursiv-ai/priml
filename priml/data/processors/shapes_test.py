@@ -597,11 +597,7 @@ def test_calc_resize_dimensions_basic():
     calc = CalcResizeDimensions(config)
 
     # Test 16:9 widescreen (1920x1080) - should match nearest aspect.
-    sample: CalcResizeDimensions.Input = {
-        "frames": 1,
-        "width": 1920,
-        "height": 1080,
-    }
+    sample: CalcResizeDimensions.Input = {"frames": 1, "width": 1920, "height": 1080}
     result = next(iter(calc(iter([sample]))))
 
     assert "target_frames" in result
@@ -615,10 +611,7 @@ def test_calc_resize_dimensions_basic():
 
 def test_calc_resize_dimensions_square():
     """Test CalcResizeDimensions handles square images."""
-    config = CalcResizeDimensions.Config(
-        square_resolutions=[240],
-        aspects=[1 / 1],
-    )
+    config = CalcResizeDimensions.Config(square_resolutions=[240], aspects=[1 / 1])
     calc = CalcResizeDimensions(config)
 
     sample: CalcResizeDimensions.Input = {"width": 1024, "height": 1024}
@@ -715,10 +708,7 @@ def test_calc_resize_dimensions_inf_dimensions():
 
 def test_calc_resize_dimensions_float_dimensions():
     """Test CalcResizeDimensions handles float dimensions."""
-    config = CalcResizeDimensions.Config(
-        square_resolutions=[240],
-        aspects=[16 / 9],
-    )
+    config = CalcResizeDimensions.Config(square_resolutions=[240], aspects=[16 / 9])
     calc = CalcResizeDimensions(config)
 
     # Finite floating-point metadata is accepted and converted to integer output.
@@ -746,11 +736,7 @@ def test_calc_resize_dimensions_preserves_frames():
     """Test CalcResizeDimensions preserves custom frame count."""
     calc = CalcResizeDimensions.Config().make()
 
-    sample: CalcResizeDimensions.Input = {
-        "frames": 30,
-        "width": 1920,
-        "height": 1080,
-    }
+    sample: CalcResizeDimensions.Input = {"frames": 30, "width": 1920, "height": 1080}
     result = next(iter(calc(iter([sample]))))
 
     assert result["target_frames"] == 30
@@ -908,10 +894,7 @@ def test_calc_resize_docstring_example_matches_the_defaults() -> None:
 
 
 def test_resize_dimensions_reports_exact_filter_reasons() -> None:
-    calc = CalcResizeDimensions.Config(
-        square_resolutions=[2],
-        aspects=[1.0],
-    ).make()
+    calc = CalcResizeDimensions.Config(square_resolutions=[2], aspects=[1.0]).make()
     malformed: list[CalcResizeDimensions.Input] = [
         {"frames": 2, "height": 2},
         {"frames": 2, "height": float("nan"), "width": 2},
@@ -1055,9 +1038,7 @@ def test_subsample_frames_rejects_both_nonpositive_limits() -> None:
             ValueError,
             match=f"max_num_keyframes must be positive; got {limit}\\.",
         ):
-            _ = SubsampleFramesViaBisection.Config(
-                max_num_keyframes=limit,
-            ).make()
+            _ = SubsampleFramesViaBisection.Config(max_num_keyframes=limit).make()
 
 
 def test_image_shape_statistics_accepts_one_quantile() -> None:
@@ -1242,11 +1223,7 @@ def test_image_shape_statistics_reports_exact_quantile_and_bucket_values(
     assert [
         (record.msg, record.args)
         for record in caplog.records
-        if record.msg
-        in (
-            "  %5.1f%%: %12.0f",
-            "  %5.1f%%: %8.4f",
-        )
+        if record.msg in ("  %5.1f%%: %12.0f", "  %5.1f%%: %8.4f")
     ] == [
         ("  %5.1f%%: %12.0f", (0.0, 64.0)),
         ("  %5.1f%%: %12.0f", (50.0, 101.0)),
