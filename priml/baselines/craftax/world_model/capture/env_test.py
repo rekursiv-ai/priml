@@ -167,12 +167,13 @@ def test_a_recording_row_reads_its_decisions_and_achievement_return(
     assert (env.decisions(0), env.returned(0)) == (2, 1.0)
 
 
-def test_random_play_records_what_replay_record_records(short: None) -> None:
+@eager(world=partial(tiny_world, timestep=DEFAULT_MAX_TIMESTEPS - 1))
+def test_random_play_records_what_replay_record_records() -> None:
     # Each action drawn among the legal ones by splitmix64 from the episode's
     # sampling seed, as replay.record draws; replay.record equals the reference
     # recordings (the parity suite checks it), so equal records here make this
-    # capture the reference's. Two rounds: each row resets into a second episode.
-    del short
+    # capture the reference's. Two rounds of one-decision episodes: each row
+    # resets into a second episode, its stream from its own seed.
     env = CaptureEnv(CaptureEnv.Config(num_envs=2), schedule=Schedule(budget=10**9))
     streams = [0, 0]
     finished: list[Captured] = []
@@ -255,25 +256,34 @@ def test_the_summary_counts_floors_and_achievements_from_the_episode(
     assert list(summary)[:5] == ["episode", "environment", "return", "death", "timeout"]
 
 
-def test_epsilon_one_replaces_every_action_by_a_legal_draw() -> None:
-    config = CaptureEnv.Config(num_envs=2, epsilon=1.0)
-    with eager(world=partial(tiny_world, timestep=DEFAULT_MAX_TIMESTEPS - 6)):
-        episodes = _play(
-            CaptureEnv(config, schedule=Schedule(budget=10**9)),
-            decisions=6,
-            episodes=2,
-        )
-        statuses = [replay.verify(episode) for episode in episodes]
-        again = _play(
-            CaptureEnv(config, schedule=Schedule(budget=10**9)),
-            decisions=6,
-            episodes=2,
-        )
-    for episode in episodes:
-        # The policy plays NOOP only; the override draws every action.
-        assert int((episode.actions != 0).sum()) > len(episode.actions) // 2
-    assert statuses == [replay.MATCHED] * 2
-    assert torch.equal(episodes[0].actions, again[0].actions)
+def test_epsilon_one_replaces_every_action_by_a_legal_draw(short: None) -> None:
+    # The policy plays NOOP; each decision the override draws once to pass its
+    # epsilon of 1, then picks among the legal actions, from the sampling seed.
+    del short
+    env = CaptureEnv(
+        CaptureEnv.Config(num_envs=2, epsilon=1.0),
+        schedule=Schedule(budget=10**9),
+    )
+    streams: list[int] = []
+    for e in range(2):
+        receipt = env.receipt(e)
+        assert receipt is not None
+        streams.append(receipt.sampling_seed)
+    drawn: list[list[int]] = [[], []]
+    finished: list[Captured] = []
+    while len(finished) < 2:
+        for e in range(2):
+            streams[e], _ = splitmix64(streams[e])
+            streams[e], pick = splitmix64(streams[e])
+            legal = env.action_mask[e].nonzero().flatten()
+            drawn[e].append(int(legal[pick % len(legal)]))
+        env.actions[:, 0] = 0.0
+        env.step_buffer(0)
+        finished += env.episodes()
+    for episode in finished:
+        row = from_plain(episode.summary["environment"], int)
+        assert episode.actions.tolist() == drawn[row]
+        assert replay.verify(episode) == replay.MATCHED
 
 
 def test_an_epsilon_range_draws_each_episodes_epsilon_into_its_summary(
@@ -321,17 +331,17 @@ def test_a_budget_drains_the_capture(short: None) -> None:
     assert ordinals == {0, 1, 2}
 
 
-def test_a_budget_of_one_decision_records_one_episode_per_environment_on_its_world(
-    short: None,
-) -> None:
+@eager(world=partial(tiny_world, timestep=DEFAULT_MAX_TIMESTEPS - 1))
+def test_a_budget_of_one_decision_records_one_episode_per_environment_on_its_world() -> (
+    None
+):
     # As a ghost pilot plays: rows reset in order at construction, so
     # environment ``i`` records ordinal ``i``, from world ``world_seeds[i]``,
-    # whichever of the two buffers steps first.
-    del short
+    # whichever of the two buffers steps first. Episodes of one decision.
     config = CaptureEnv.Config(num_envs=4, num_buffers=2, world_seeds=tuple(range(16)))
     env = CaptureEnv(config, schedule=Schedule(arm=2, budget=1))
     episodes: list[Captured] = []
-    for _ in range(2 * _DECISIONS):
+    for _ in range(2):
         for buffer in (1, 0):
             env.step_buffer(buffer)
         episodes += env.episodes()
@@ -366,19 +376,18 @@ def test_without_fixed_worlds_every_episode_plays_its_own_seed(short: None) -> N
         )
 
 
-# Random play on three rows over two worlds, one decision a poll, until 12
-# decisions have ended, so rows reset into their next episodes mid-capture.
+# Random play on three rows over two worlds, one decision a poll, in episodes of one
+# decision until 4 have ended, so rows reset into their next episodes mid-capture.
+@eager(world=partial(tiny_world, timestep=DEFAULT_MAX_TIMESTEPS - 1))
 def test_fixed_worlds_start_every_episode_from_its_worlds_state_and_stream(
     tmp_path: Path,
-    short: None,
 ) -> None:
-    del short
     worlds = (3, 11)
     config = RandomSource.Config(steps_per_poll=1)
     config.env.num_envs = 3
     config.env.world_seeds = worlds
     source = config.make()
-    source.start(schedule=Schedule(budget=12), run_dir=tmp_path)
+    source.start(schedule=Schedule(budget=4), run_dir=tmp_path)
     env = source.env
     assert env is not None
     starts = {seed: replay.save(*replay.reset_world(seed)) for seed in worlds}
@@ -400,8 +409,8 @@ def test_fixed_worlds_start_every_episode_from_its_worlds_state_and_stream(
     for episode, ordinal in zip(episodes, ordinals, strict=True):
         assert episode.receipt.world_seed == worlds[ordinal % len(worlds)]
         assert replay.verify(episode) == replay.MATCHED
-    # One start, a different action stream per episode.
-    assert len({bytes(e.actions.numpy()) for e in episodes}) == len(episodes)
+    # One start, a different action stream per episode: its sampling seed's.
+    assert len({e.receipt.sampling_seed for e in episodes}) == len(episodes)
 
 
 def test_a_branch_starts_from_its_parents_state_and_replays() -> None:
@@ -430,16 +439,16 @@ def test_a_branch_starts_from_its_parents_state_and_replays() -> None:
     assert status == replay.MATCHED
 
 
-def test_the_ports_rollout_captures_episodes_that_replay(short: None) -> None:
-    # One rollout of a tiny policy: every row's episode ends within its horizon.
-    del short
+@eager(world=partial(tiny_world, timestep=DEFAULT_MAX_TIMESTEPS - 1))
+def test_the_ports_rollout_captures_episodes_that_replay() -> None:
+    # One one-step rollout of a tiny policy: every row's one-decision episode ends.
     env = CaptureEnv(
         CaptureEnv.Config(num_envs=2, num_buffers=2),
         schedule=Schedule(budget=10**9),
     )
     torch.manual_seed(0)
     config = Rollout.Config()
-    config.horizon = _DECISIONS
+    config.horizon = 1
     config.num_slots = 1
     rollout = Rollout(
         config,

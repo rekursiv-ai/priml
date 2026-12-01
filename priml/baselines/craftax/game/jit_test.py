@@ -54,6 +54,37 @@ if TYPE_CHECKING:
     from numba.core.typing.templates import Signature
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
+_PACKAGE: Final = "priml.baselines.craftax"
+_KERNEL: Final = re.compile(
+    r"^@jit(?:_parallel)?[ \t]*(?:#[^\n]*)?\n(?:@[^\n]*\n)*def (\w+)",
+    re.MULTILINE,
+)
+"""A top-level kernel's name, as :func:`_kernels` finds it without parsing."""
+
+_IMPORT: Final = re.compile(
+    r"^from ([\w.]+) import (?:\(([^)]*)\)|(.*))$",
+    re.MULTILINE,
+)
+"""A ``from ... import`` statement's module and the text naming what it imports."""
+
+_CROSS_FILE_TREE: Final = {
+    "a.py": (
+        "from pkg.jit import jit\n\n\n@jit\ndef inner(x):\n    return x\n\n\n"
+        "@jit  # Cached.\ndef helper(x):\n    return inner(x)\n"
+    ),
+    "b.py": (
+        "from pkg.a import helper, inner\nfrom pkg.jit import jit, jit_parallel\n\n\n"
+        "@jit_parallel\n@staticmethod\ndef outer(x):\n    return inner(x)\n\n\n"
+        "@jit\ndef noted(x):\n    return helper(x)\n\n\n"
+        "def plain(x):\n    return inner(x)\n"
+    ),
+    "c.py": "from pkg.a import inner\n\n\ndef plain(x):\n    return inner(x)\n",
+    "game/d.py": (
+        "from pkg.a import inner\nfrom pkg.jit import jit\n\n\n"
+        "@jit\ndef in_game(x):\n    return inner(x)\n"
+    ),
+}
+"""Kernel files of a package ``pkg``: two calls in ``b`` cross into ``a``."""
 _ADD_ONE: Final = (
     "from priml.baselines.craftax.game.jit import jit\n\n\n"
     "@jit\ndef add_one(x: int) -> int:\n    return x + 1\n"
@@ -146,23 +177,20 @@ def test_the_source_stamp_covers_game_the_kernels_file_and_the_libm(
 
 def test_a_kernel_outside_game_calls_no_kernel_of_another_file_outside_game() -> None:
     """Its stamp covers ``game/`` and its own file, so such a callee could go stale."""
-    modules = _kernel_modules_outside_game()
-    kernels = {
-        module: {kernel.name for kernel in _kernels(tree)}
-        for module, tree in modules.items()
-    }
-    offenders: list[str] = []
-    for module, tree in modules.items():
-        imported = _imported_names(tree)
-        for kernel in _kernels(tree):
-            offenders += [
-                f"{module}.{kernel.name} calls {imported[node.func.id]}.{node.func.id}"
-                for node in ast.walk(kernel)
-                if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id in kernels.get(imported.get(node.func.id, ""), set())
-            ]
-    assert offenders == []
+    assert _cross_file_kernel_calls(_CWD.parent, package=_PACKAGE) == []
+
+
+def test_the_cross_file_check_finds_only_a_kernel_calling_another_files(
+    tmp_path: Path,
+) -> None:
+    # Same-file calls, plain callers, ``game/`` and files without kernels pass.
+    for name, text in _CROSS_FILE_TREE.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(text)
+    assert _cross_file_kernel_calls(tmp_path, package="pkg") == [
+        "pkg.b.outer calls pkg.a.inner",
+        "pkg.b.noted calls pkg.a.helper",
+    ]
 
 
 def test_every_kernel_is_cached_under_its_source_stamp(tmp_path: Path) -> None:
@@ -307,18 +335,41 @@ def test_a_prefetch_reads_a_records_line_and_types_no_other_argument() -> None:
     assert re.search(prefetched, str(builder.module))
 
 
-def _kernel_modules_outside_game() -> dict[str, ast.Module]:
-    """Parse every module of the port outside ``game/`` that defines a kernel."""
-    root = _CWD.parent
-    modules: dict[str, ast.Module] = {}
+# A file is parsed only when its ``from ... import`` text names another kernel file's
+# kernel: a call to it by name needs that import.
+def _cross_file_kernel_calls(root: Path, *, package: str) -> list[str]:
+    """Return each call a kernel outside ``game/`` makes to another such file's kernel."""
+    texts: dict[str, str] = {}
     for path in sorted(root.rglob("*.py")):
         parts = path.relative_to(root).with_suffix("").parts
-        if parts[0] == "game":
+        if parts[0] != "game" and b"@jit" in (data := path.read_bytes()):
+            texts[".".join((package, *parts))] = data.decode()
+    kernels = {
+        module: set(cast("list[str]", _KERNEL.findall(text)))
+        for module, text in texts.items()
+    }
+    offenders: list[str] = []
+    for module, text in texts.items():
+        if not any(
+            kernels.get(source, set()).intersection(re.findall(r"\w+", one or many))
+            for source, many, one in cast(
+                "list[tuple[str, str, str]]",
+                _IMPORT.findall(text),
+            )
+        ):
             continue
-        text = path.read_text(encoding="utf-8")
-        if "@jit" in text:
-            modules[".".join(("priml.baselines.craftax", *parts))] = ast.parse(text)
-    return modules
+        tree = ast.parse(text)
+        imported = _imported_names(tree)
+        foreign = {n for n, source in imported.items() if n in kernels.get(source, ())}
+        for kernel in _kernels(tree) if foreign else ():
+            offenders += [
+                f"{module}.{kernel.name} calls {imported[node.func.id]}.{node.func.id}"
+                for node in ast.walk(kernel)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in foreign
+            ]
+    return offenders
 
 
 def _kernels(tree: ast.Module) -> list[ast.FunctionDef]:

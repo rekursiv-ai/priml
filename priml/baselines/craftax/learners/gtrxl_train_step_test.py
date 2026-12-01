@@ -365,6 +365,7 @@ def _learner(*, num_minibatches: int = 2, num_passes: int = 2) -> TrajectoryWind
 def _tiny_step_config() -> CraftaxTrainStep.Config:
     """Return the GTrXL recipe on the tiny CPU pipeline: 4 environments, windows of 2."""
     config = tiny_train_step()
+    config.env.num_buffers = 1
     config.model = _policy(observation_size=OBS_SIZE, num_actions=ATN_DIM)
     config.optimizer = PartialConfig(ClippedAdam, lr=1e-3, eps=1e-5, max_grad_norm=1.0)
     learner = config.learner = TrajectoryWindows.Config()

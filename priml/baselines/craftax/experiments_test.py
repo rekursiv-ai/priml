@@ -77,6 +77,7 @@ from priml.baselines.craftax.testing import (
     host_agnostic_pipeline,
     multi_hot_embedding,
     optimizer_state,
+    portable_rollout,
     portable_uniform,
     tiny_board_policy,
 )
@@ -568,7 +569,7 @@ def test_exp010_at_test_size_builds_its_loop_and_evaluates_on_the_cpu(
     assert isinstance(learner, ShuffledTransitions.Config)
     learner.num_minibatches = 2
     config.step.env.num_envs = 2
-    config.step.env.num_buffers = 2
+    config.step.env.num_buffers = 1
     config.step.env.threads_per_buffer = 1
     config.step.env.spin_seconds = 0.0
     config.step.rollout.horizon = 1
@@ -622,43 +623,37 @@ def test_exp014_changes_only_the_budget_and_the_schedules_horizon() -> None:
 
 
 @eager(world=tiny_world)
-def test_exp010s_epoch_matches_its_golden() -> None:
-    """exp010's learner at test size from portable weights, an epoch, frozen.
+def test_exp010s_update_matches_its_golden() -> None:
+    """exp010's learner at test size from portable weights, one update, frozen.
 
-    Its rate, Adam behind the global clip, shuffled minibatches and exp009's
-    rules in fresh worlds, on 2 environments of 2 buffers, rollouts of 3 and
-    towers of one layer of 8: the epoch's rate, its mean loss terms and every
-    weight. One pass of two minibatches, not four of eight, as each update
-    costs 30 ms in host-agnostic numerics on x86; the loop is the passes'
-    own. exp011 and exp014 run the same code at another rate and budget,
-    which their delta tests pin. Built natively, as the portable draws
-    overwrite every weight the build draws: in host-agnostic numerics the
-    build cost a tenth of the test.
+    Adam behind the global clip over one minibatch of 4 agents' rollouts of 3
+    and their bootstrap row, drawn the same on every host, scored by towers of
+    one layer of 8: the update's mean loss terms and every weight. The rollout
+    that feeds the learner, exp009's rules and the schedule are the other
+    tests': exp010 at test size plays its loop, ``update_test`` collects and
+    learns shuffled minibatches, and ``rollout_test`` pins the rollout. Built
+    natively, as the portable draws overwrite every weight the build draws.
     """
-    step = _tiny_baseline_step(exp010()).make()
+    config = _tiny_baseline_step(exp010())
+    learner = config.learner
+    assert isinstance(learner, ShuffledTransitions.Config)
+    learner.num_minibatches = 1
+    step = config.make()
     with host_agnostic_pipeline():
         try:
             _fill_portable(step.model)
-            lines: list[str] = []
-            while step.global_step < step.total_steps:
-                result = step.train_step()
-                prefix = f"epoch {step.global_step:04d}"
-                metrics = result.get("metrics", {})
-                lines.append(f"{prefix} learning_rate {fp32(metrics['learning_rate'])}")
-                lines += [
-                    f"{prefix} {term} {fp32(value)}"
-                    for term, value in zip(
-                        TorchPPO.Config.LOSS_NAMES,
-                        result["model"],
-                        strict=True,
-                    )
-                ]
-                lines += [
-                    f"{prefix} parameter {parameter} {digest(value)}"
-                    for parameter, value in step.model.named_parameters()
-                ]
+            step.learner.begin_epoch(step, 0)
+            losses, _ = step.learner(step, portable_rollout(step))
         finally:
             step.close()
+    lines = [
+        f"update {term} {fp32(value)}"
+        for term, value in zip(TorchPPO.Config.LOSS_NAMES, losses, strict=True)
+    ]
+    lines += [
+        f"parameter {parameter} {digest(value)}"
+        for parameter, value in step.model.named_parameters()
+    ]
     assert_golden(test_file=__file__, name="exp010_tiny", lines=lines)
 
 
@@ -726,7 +721,7 @@ def test_exp013_at_test_size_builds_its_loop_and_evaluates_on_the_cpu(
     env = config.step.env
     assert isinstance(env, CraftaxEnv.Config)
     env.num_envs = 2
-    env.num_buffers = 2
+    env.num_buffers = 1
     env.threads_per_buffer = 1
     env.spin_seconds = 0.0
     config.step.num_minibatches = 2
@@ -795,7 +790,7 @@ def test_exp012_at_test_size_builds_its_loop_and_evaluates_on_the_cpu(
     assert isinstance(learner, ShuffledTrajectories.Config)
     learner.num_minibatches = 2
     config.step.env.num_envs = 2
-    config.step.env.num_buffers = 2
+    config.step.env.num_buffers = 1
     config.step.env.threads_per_buffer = 1
     config.step.env.spin_seconds = 0.0
     config.step.rollout.horizon = 1
@@ -901,12 +896,13 @@ def test_exp015_at_test_size_builds_its_loop_and_evaluates_on_the_cpu(
     assert isinstance(learner, TrajectoryWindows.Config)
     learner.num_passes = 2
     learner.num_minibatches = 2
-    learner.window = 2
+    learner.window = 1
     config.step.env.num_envs = 2
-    config.step.env.num_buffers = 2
+    config.step.env.num_buffers = 1
     config.step.env.threads_per_buffer = 1
     config.step.env.spin_seconds = 0.0
-    config.step.rollout.horizon = 2
+    # Windows of one step: the rollouts, an evaluation's included, play one step.
+    config.step.rollout.horizon = 1
     config.step.evaluation.num_episodes = 1
     config.max_steps = config.step.train_budget_steps = 2
     config.step.sampler = TorchPhiloxSampler.Config().update(
@@ -1293,8 +1289,8 @@ def _builds_and_evaluates(config: CraftaxTrainLoop | CraftaxPQNTrainLoop) -> Non
         loop.close()
 
 
-# exp003's recipe at test size: the board policy at width 8, 2 environments in 2
-# buffers of 2 pool worlds, no practice or stall cap, imitation of 2 rows, windows of
+# exp003's recipe at test size: the board policy at width 8, 2 environments in one
+# buffer from 2 pool worlds, no practice or stall cap, imitation of 2 rows, windows of
 # every agent over a horizon of 2, and the torch forms of the kernels.
 def _tiny_recipe_step(config: CraftaxTrainLoop) -> CraftaxTrainStep.Config:
     """Shrink a board recipe's step to the CPU."""
@@ -1302,7 +1298,7 @@ def _tiny_recipe_step(config: CraftaxTrainLoop) -> CraftaxTrainStep.Config:
     step.parallelism.device = "cpu"
     env = step.env
     env.num_envs = 2
-    env.num_buffers = 2
+    env.num_buffers = 1
     env.threads_per_buffer = 1
     env.spin_seconds = 0.0
     pool = env.restart
@@ -1338,7 +1334,7 @@ def _tiny_baseline_step(config: CraftaxTrainLoop) -> CraftaxTrainStep.Config:
     assert isinstance(model, ActorCritic.Config)
     model.channels_hidden = 8
     model.num_layers = 1
-    step.env.num_envs = 2
+    step.env.num_envs = 4
     step.env.num_buffers = 2
     step.env.threads_per_buffer = 1
     step.env.spin_seconds = 0.0

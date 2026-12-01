@@ -19,15 +19,17 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, is_dataclass
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 
+import copy
 import difflib
 import hashlib
+import math
 
-from configgle import InlineConfig
+from configgle import Fig, InlineConfig
 from torch import Tensor, nn
 from treekle.absent import ABSENT
 
@@ -47,7 +49,7 @@ from priml.baselines.craftax.model import (
 )
 from priml.baselines.craftax.policies.encoder import MLP, BoardEncoder
 from priml.baselines.craftax.rollout import StepGraph, TorchPhiloxSampler
-from priml.baselines.craftax.train_step import AgentWindows
+from priml.baselines.craftax.train_step import AgentWindows, LearnerRollout
 from priml.baselines.craftax.world_model.feature import (
     InitialWeights,
     Refill,
@@ -69,6 +71,7 @@ if TYPE_CHECKING:
 
     from priml.baselines.craftax.game.state import Array1, Array2
     from priml.baselines.craftax.train_step import CraftaxTrainStep
+    from priml.baselines.craftax.world_model.model import WorldModel
 
 
 @jit
@@ -215,6 +218,25 @@ def smoke_feature() -> WorldModelFeature.Config:
     config.hook_interval = 2
     config.dtype = torch.float32
     return config
+
+
+class SmokeWeights:
+    """:func:`smoke_feature`'s world model, built once a process and copied for each source.
+
+    The build finalizes ``exp_smoke``'s whole config and draws its ~300 weights:
+    30 ms on x86, a third of a test that makes a source. ``feature_test`` checks
+    ``InitialWeights`` itself.
+    """
+
+    class Config(Fig["SmokeWeights"]):
+        """Nothing to configure: the weights are :func:`smoke_feature`'s."""
+
+    def __init__(self, config: Config) -> None:
+        del config
+
+    def __call__(self) -> WorldModel:
+        """Return a copy of the model, at the seeded init and in eval mode."""
+        return copy.deepcopy(_smoke_model())
 
 
 def packed_observations(
@@ -372,6 +394,43 @@ def portable_uniform(*shape: int, bound: float, generator: torch.Generator) -> T
 
     """
     return (torch.rand(shape, generator=generator) * 2 - 1) * bound
+
+
+def portable_rollout(step: CraftaxTrainStep, *, seed: int = 7) -> LearnerRollout:
+    """Return a rollout of ``step``'s geometry, drawn the same on every host.
+
+    One row per decision of its horizon, and the bootstrap row: binary
+    observations, uniform legal actions near the uniform policy's log-probability,
+    so its importance ratios straddle the clip, and a carry drawn as the weights are.
+
+    Args:
+      step: The train step whose environments, horizon and policy set the shapes.
+      seed: The draws' generator seed.
+
+    Returns:
+      rollout: Agent-major, on the CPU.
+
+    """
+    generator = torch.Generator().manual_seed(seed)
+    agents, rows = step.env.num_envs, step.config.rollout.horizon + 1
+    width, actions = step.env.observations.shape[1], step.env.action_mask.shape[1]
+    carry = step.model.initial_state(agents)
+    return LearnerRollout(
+        observations=torch.randint(
+            2,
+            (agents, rows, width),
+            generator=generator,
+        ).float(),
+        actions=torch.randint(actions, (agents, rows), generator=generator).float(),
+        logprobs=portable_uniform(agents, rows, bound=0.4, generator=generator)
+        - math.log(actions),
+        rewards=portable_uniform(agents, rows, bound=1.0, generator=generator),
+        terminals=(torch.randint(4, (agents, rows), generator=generator) == 0).float(),
+        values=portable_uniform(agents, rows, bound=1.0, generator=generator),
+        action_mask=torch.ones(agents, rows, actions),
+        initial_states=portable_uniform(*carry.shape, bound=1.0, generator=generator),
+        branch_starts=torch.zeros(agents, dtype=torch.uint8),
+    )
 
 
 def forward_parameters(policy: nn.Module) -> list[tuple[str, nn.Parameter]]:
@@ -810,6 +869,12 @@ def _optimizer_names(model: Policy, optimizer: torch.optim.Optimizer) -> list[st
         for group in optimizer.param_groups
         for parameter in cast("list[Tensor]", group["params"])
     ]
+
+
+@cache
+def _smoke_model() -> WorldModel:
+    """Build :func:`smoke_feature`'s world model."""
+    return smoke_feature().weights.make()()
 
 
 def _sha256(payload: bytes) -> str:

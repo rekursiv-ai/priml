@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, cast
 
+import copy
 import io
 import math
 
@@ -257,18 +258,14 @@ def test_a_step_learning_from_shuffled_transitions_resumes_exactly() -> None:
     step = _make(config)
     try:
         step.train_step()
-        saved = io.BytesIO()
-        torch.save(step.state_dict(), saved)
+        # A copy, not a file: ``train_step_test`` reads a step's state back through
+        # ``torch.load``.
+        saved = copy.deepcopy(step.state_dict())
         expected = [step.train_step()["model"]]
         expected += [p.detach().clone() for p in step.model.parameters()]
         # The rollout keeps its bootstrap row.
         assert step.rollout.slots[0].observations.shape[0] == 3
-        step.load_state_dict(
-            cast(
-                dict[str, object],
-                torch.load(io.BytesIO(saved.getvalue()), weights_only=True),
-            ),
-        )
+        step.load_state_dict(saved)
         actual = [step.train_step()["model"]]
         actual += list(step.model.parameters())
     finally:
@@ -511,6 +508,7 @@ def _rollout(
 def _tiny_config() -> CraftaxTrainStep.Config:
     """Return exp010's learner on exp000's tiny CPU pipeline: two passes of two minibatches."""
     config = tiny_train_step()
+    config.env.num_buffers = 1
     model = config.model = ActorCritic.Config()
     model.observation_size = OBS_SIZE
     model.channels_hidden = 8

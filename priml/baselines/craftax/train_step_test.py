@@ -47,6 +47,7 @@ from priml.baselines.craftax.rollout import (
 )
 from priml.baselines.craftax.testing import (
     FakeEnv,
+    SmokeWeights,
     assert_golden,
     digest,
     fp32,
@@ -102,7 +103,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from priml.baselines.craftax.rollout import RolloutStorage
-    from priml.baselines.craftax.world_model.model import WorldModel
     from priml.train.custom_types import TrainStepOutput
 
 
@@ -351,8 +351,9 @@ def _train_step(config: CraftaxTrainStep.Config | None = None) -> CraftaxTrainSt
 
 # An epoch of the tiny pipeline at a horizon of 4 in two windows took 25 ms on x86;
 # here a one-step rollout is one window. The windows' tiling is checked by its own
-# tests. Two environments, one a buffer, from a pool of two worlds: each environment
-# step runs the game as Python.
+# tests. Two environments in one buffer, from a pool of two worlds: each environment
+# step runs the game as Python, and a second buffer's thread cost a quarter of a step's
+# life. One layer of 3, distinct from the 2 agents.
 def _quick(
     config: CraftaxTrainStep.Config,
     *,
@@ -361,6 +362,11 @@ def _quick(
 ) -> CraftaxTrainStep.Config:
     """Learn each short rollout of ``envs`` environments as one window of every agent."""
     config.env.num_envs = envs
+    config.env.num_buffers = 1
+    model = config.model
+    if isinstance(model, MinGRUPolicy.Config):
+        model.channels_hidden = 3
+        model.num_layers = 1
     pool = config.env.restart
     if isinstance(pool, WorldPool.Config):
         pool.num_worlds = 2
@@ -873,8 +879,9 @@ def test_the_joint_gradient_is_autograds_through_each_steps_own_context() -> Non
     proj.channels_in = 36  # The tiny world model's width.
     policy = config.make()
     reference_policy = copy.deepcopy(policy)
-    model = tiny_model(small_schema(), global_layers=2)
-    reference_model = copy.deepcopy(model).requires_grad_()
+    # The joint learner trains a copy of the model it is given, so the reference
+    # takes the model itself.
+    reference_model = tiny_model(small_schema(), global_layers=2).requires_grad_()
     contexts = random_contexts(
         torch.tensor(((1, 2), (2, 2), (1, 2))),
         torch.tensor(((1, 0), (0, 0), (1, 0))).bool(),
@@ -895,7 +902,7 @@ def test_the_joint_gradient_is_autograds_through_each_steps_own_context() -> Non
         features=stored.transpose(0, 1),
         contexts=contexts,
     )
-    joint = JointWorldModel(model, layers=2, replay=_small_bins().make())
+    joint = JointWorldModel(reference_model, layers=2, replay=_small_bins().make())
     _, _, gap = learn_joint_minibatch(policy, _objective(), minibatch, joint)
     # The stored features are scaled, so the gap is 1 - 1 / 1.25 of them.
     assert float(gap) == pytest.approx(0.2, abs=1e-6)
@@ -1105,8 +1112,7 @@ def test_a_joint_learner_replays_the_features_its_actor_read_at_the_same_weights
     with: published into the source, the actor's histories rebuilt under them
     for the second epoch. Within ``feature_test``'s 2e-6 of the engine's
     training forward, in float32 with masked attention, for both histories.
-    Two agents, one a buffer, from a pool of one world: each replays the full
-    schema's frames.
+    Two agents in one buffer: each replays the full schema's frames.
     """
     config = tiny_train_step()
     config.env.num_envs = 2
@@ -1233,33 +1239,8 @@ def _one_world(config: CraftaxTrainStep.Config) -> None:
 def _smoke_feature() -> WorldModelFeature.Config:
     """Return ``smoke_feature`` whose weights are copies of one build of its model."""
     config = smoke_feature()
-    config.weights = _SmokeWeights.Config()
+    config.weights = SmokeWeights.Config()
     return config
-
-
-class _SmokeWeights:
-    """``smoke_feature``'s world model, built once a process and copied for each source.
-
-    The build finalizes ``exp_smoke``'s whole config and draws its ~300 weights:
-    30 ms on x86, a third of a test that makes a source. ``feature_test`` checks
-    ``InitialWeights`` itself.
-    """
-
-    class Config(Fig["_SmokeWeights"]):
-        """Nothing to configure: the weights are ``smoke_feature``'s."""
-
-    def __init__(self, config: Config) -> None:
-        del config
-
-    def __call__(self) -> WorldModel:
-        """Return a copy of the model, at the seeded init and in eval mode."""
-        return copy.deepcopy(_smoke_model())
-
-
-@cache
-def _smoke_model() -> WorldModel:
-    """Build ``smoke_feature``'s world model."""
-    return smoke_feature().weights.make()()
 
 
 # The default micro-batches, 16,384 tokens of passes and 512 frames, are padded full:
@@ -1523,7 +1504,7 @@ class _LinearPolicy(nn.Module):
 
 def test_the_model_slot_takes_any_policy_the_actor_and_learner_can_call() -> None:
     """A policy that is not a MinGRU, without a carry, trains through the pipeline."""
-    config = tiny_train_step()
+    config = _quick(tiny_train_step())
     config.model = _LinearPolicy.Config()
     step = _train_step(config)
     try:
@@ -2158,14 +2139,7 @@ def test_a_checkpoint_loaded_after_the_capture_trains_as_the_uninterrupted_run(
 @pytest.fixture
 def exp009_step() -> Generator[CraftaxTrainStep]:
     """Own the fresh-world pipeline's initialization and worker lifetime."""
-    config = tiny_exp009_step()
-    config.env.num_envs = 2
-    config.env.num_buffers = 1
-    model = config.model
-    assert isinstance(model, MinGRUPolicy.Config)
-    model.channels_hidden = 2
-    model.num_layers = 1
-    config = _quick(config, horizon=2)
+    config = _quick(tiny_exp009_step(), horizon=2)
     config.train_budget_steps = 1
     with host_agnostic_pipeline():
         step = _train_step(config)

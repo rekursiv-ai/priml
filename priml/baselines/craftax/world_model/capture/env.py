@@ -376,7 +376,7 @@ class CaptureEnv:
             self._rows,
             start,
             stop,
-            -1 if stall is None else stall,
+            -1 if stall is None else stall,  # pragma: no mutate -- Negative is none.
             self.config.max_decisions,
             self.rules.max_timesteps,
             self._played,

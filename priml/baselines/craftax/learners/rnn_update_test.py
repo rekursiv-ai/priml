@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, cast
 
+import copy
 import io
 import math
 
@@ -30,6 +31,7 @@ from priml.baselines.craftax.testing import (
     fp32,
     host_agnostic_pipeline,
     packed_observations,
+    portable_rollout,
     portable_uniform,
     tiny_env,
     tiny_policy,
@@ -41,8 +43,6 @@ from priml.loss.policy_gradient import TorchPPO
 
 if TYPE_CHECKING:
     from torch import Tensor
-
-    from priml.train.custom_types import TrainStepOutput
 
 
 AGENTS: Final = 6
@@ -354,7 +354,7 @@ def test_a_rollout_without_the_bootstrap_row_is_refused_at_construction() -> Non
 
 @eager(world=tiny_world)
 def test_a_step_learning_from_shuffled_trajectories_resumes_exactly() -> None:
-    """Two epochs straight against a checkpoint after the first and one more.
+    """Epoch 1's checkpoint, loaded into the step after epoch 2: epoch 2 runs again.
 
     Each epoch's shuffles are of the two agents, two passes of two
     minibatches of one, over rollouts of 2 steps and the bootstrap row.
@@ -364,37 +364,29 @@ def test_a_step_learning_from_shuffled_trajectories_resumes_exactly() -> None:
     config.env.restart = WorldPool.Config(num_worlds=2)
     config.rollout.horizon = 2
     config.train_budget_steps = 2
-    straight = _make(config)
+    step = _make(config)
     try:
-        learner = straight.learner
+        learner = step.learner
         assert isinstance(learner, ShuffledTrajectories)
-        straight.train_step()
+        step.train_step()
         assert learner.order is not None
         assert torch.equal(
             learner.order,
             shuffles(seed=0, epoch=0, transitions=2, passes=2),
         )
-        saved = io.BytesIO()
-        torch.save(straight.state_dict(), saved)
-        expected = [straight.train_step()["model"]]
-        expected += [p.detach().clone() for p in straight.model.parameters()]
+        # A copy, not a file: ``train_step_test`` reads a step's state back through
+        # ``torch.load``.
+        saved = copy.deepcopy(step.state_dict())
+        expected = [step.train_step()["model"]]
+        expected += [p.detach().clone() for p in step.model.parameters()]
         # The rollout keeps its bootstrap row, and the GRU's carry moved on.
-        assert straight.rollout.slots[0].observations.shape[0] == 3
-        assert bool(straight.rollout.slots[0].initial_states.any())
+        assert step.rollout.slots[0].observations.shape[0] == 3
+        assert bool(step.rollout.slots[0].initial_states.any())
+        step.load_state_dict(saved)
+        actual = [step.train_step()["model"]]
+        actual += list(step.model.parameters())
     finally:
-        straight.close()
-    resumed = _make(config)
-    try:
-        resumed.load_state_dict(
-            cast(
-                dict[str, object],
-                torch.load(io.BytesIO(saved.getvalue()), weights_only=True),
-            ),
-        )
-        actual = [resumed.train_step()["model"]]
-        actual += list(resumed.model.parameters())
-    finally:
-        resumed.close()
+        step.close()
     assert all(torch.equal(a, b) for a, b in zip(actual, expected, strict=True))
     assert bool(torch.isfinite(actual[0]).all())
 
@@ -434,17 +426,17 @@ def test_captured_epochs_resume_exactly_on_the_gpu() -> None:
 
 
 @eager(world=tiny_world)
-def test_exp012s_epoch_matches_its_golden() -> None:
-    """exp012 at test size from portable seed-73 weights, an epoch, frozen.
+def test_exp012s_update_matches_its_golden() -> None:
+    """exp012 at test size from portable seed-73 weights, one update, frozen.
 
-    exp012's recipe -- its GRU, shuffled trajectories, Adam and its rules --
-    on a GRU of 8 with heads of one layer in 2 environments of horizon 2,
-    minibatches of 1 agent: the epoch's rate, mean losses and weights. One
-    pass, not the recipe's four, as for exp010's golden; the heads' second
-    layers and the init's distributions are ``rnn_test``'s. Built natively,
-    as the portable draws overwrite every
-    weight the build draws: in host-agnostic numerics the build cost a
-    third of the test.
+    exp012's recipe -- its GRU, shuffled trajectories and Adam -- on a GRU of
+    8 with heads of one layer, over 2 agents' rollouts of 2 and their
+    bootstrap row from a portable carry, minibatches of 1 agent: the update's
+    mean losses and weights. One pass, not the recipe's four, as for exp010's
+    golden; the heads' second layers and the init's distributions are
+    ``rnn_test``'s, and the rollout that feeds the learner is the actor's
+    tests' above. Built natively, as the portable draws overwrite every weight
+    the build draws.
     """
     config = exp012().step
     env = tiny_env()
@@ -472,9 +464,18 @@ def test_exp012s_epoch_matches_its_golden() -> None:
     with host_agnostic_pipeline():
         try:
             _fill_portable(step.model)
-            lines = _epoch_entries(step, step.train_step())
+            step.learner.begin_epoch(step, 0)
+            losses, _ = step.learner(step, portable_rollout(step))
         finally:
             step.close()
+    lines = [
+        f"update {name} {fp32(value)}"
+        for name, value in zip(TorchPPO.Config.LOSS_NAMES, losses, strict=True)
+    ]
+    lines += [
+        f"weight {name} {digest(value)}"
+        for name, value in step.model.named_parameters()
+    ]
     assert_golden(test_file=__file__, name="train_step_exp012_tiny", lines=lines)
 
 
@@ -492,21 +493,6 @@ def _fill_portable(model: ActorCriticRNN) -> None:
                     generator=generator,
                 ),
             )
-
-
-def _epoch_entries(step: CraftaxTrainStep, result: TrainStepOutput) -> list[str]:
-    """Digest one epoch: its rate, its mean loss terms, then every weight."""
-    prefix = f"epoch {step.global_step:04d}"
-    metrics = result.get("metrics", {})
-    lines = [f"{prefix} learning_rate {fp32(metrics['learning_rate'])}"]
-    lines += [
-        f"{prefix} {name} {fp32(value)}"
-        for name, value in zip(TorchPPO.Config.LOSS_NAMES, result["model"], strict=True)
-    ]
-    return lines + [
-        f"{prefix} weight {name} {digest(value)}"
-        for name, value in step.model.named_parameters()
-    ]
 
 
 # Returns the ``TorchPPO.Config.LOSS_NAMES`` terms, the total differentiable: the
@@ -712,6 +698,7 @@ def _window() -> CraftaxTrainStep.Config:
 def _tiny_config() -> CraftaxTrainStep.Config:
     """Return exp012's learner on exp000's tiny CPU pipeline: two passes of two minibatches."""
     config = tiny_train_step()
+    config.env.num_buffers = 1
     model = config.model = ActorCriticRNN.Config()
     model.observation_size = OBS_SIZE
     model.channels_hidden = 8

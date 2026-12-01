@@ -12,7 +12,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast, override
 
-import io
+import copy
 import math
 
 from configgle import Fig, PartialConfig
@@ -92,6 +92,20 @@ def test_the_loss_is_the_masked_cross_entropy_mean_over_the_branch() -> None:
     assert float(empty.detach()) == 0.0
     assert fresh.grad is not None
     assert torch.equal(fresh.grad, torch.zeros(HORIZON, 3))
+
+
+def test_the_loss_masks_its_steps_on_its_logits_device() -> None:
+    # A CUDA step's mask must be built beside its logits; meta tensors carry a
+    # device other than the CPU without data, so a CPU mask cannot meet them.
+    meta = torch.device("meta")
+    loss = imitation_loss(
+        torch.zeros(HORIZON, 3, device=meta),
+        torch.zeros(HORIZON, device=meta),
+        torch.ones(HORIZON, 3, device=meta),
+        torch.tensor(2, device=meta),
+        coefficient=0.01,
+    )
+    assert (loss.device, loss.shape) == (meta, torch.Size([]))
 
 
 def test_ingest_archives_the_legal_restored_branches_to_their_first_terminal() -> None:
@@ -351,18 +365,14 @@ def test_a_resumed_run_with_imitation_equals_an_uninterrupted_one() -> None:
     step = _make(config)
     try:
         _train(step)
-        saved = io.BytesIO()
-        torch.save(step.state_dict(), saved)
+        # A copy, not a file: ``train_step_test`` reads a step's state back through
+        # ``torch.load``.
+        saved = copy.deepcopy(step.state_dict())
         expected = [_train(step)]
         expected_state = {
             name: value.clone() for name, value in step.learner.state_dict().items()
         }
-        step.load_state_dict(
-            cast(
-                dict[str, object],
-                torch.load(io.BytesIO(saved.getvalue()), weights_only=True),
-            ),
-        )
+        step.load_state_dict(saved)
         actual = [_train(step)]
         actual_state = step.learner.state_dict()
     finally:
@@ -703,6 +713,7 @@ def _learner_rollout(step: CraftaxTrainStep) -> LearnerRollout:
 def _imitation_step() -> CraftaxTrainStep.Config:
     """Return the tiny step with imitation of rows 0-2 into an archive of 2."""
     config = tiny_train_step()
+    config.env.num_buffers = 1
     windows = config.learner
     assert isinstance(windows, AgentWindows.Config)
     imitation = windows.auxiliary = BranchImitation.Config()

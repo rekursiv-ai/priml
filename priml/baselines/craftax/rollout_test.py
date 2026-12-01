@@ -21,7 +21,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, cast, override
 
 import contextlib
-import copy
 import ctypes
 import functools
 import threading
@@ -65,6 +64,7 @@ from priml.baselines.craftax.rollout import (
 )
 from priml.baselines.craftax.testing import (
     FakeEnv,
+    SmokeWeights,
     assert_golden,
     digest,
     env_digests,
@@ -911,15 +911,16 @@ def test_replay_runs_on_the_graphs_stream_whatever_the_callers_is() -> None:
 
 
 @eager(world=tiny_world)
-def test_the_tiny_pipelines_first_two_rollouts_match_their_golden() -> None:
-    """The tiny pipeline's boot rollout and the next, frozen on every host.
+def test_the_tiny_pipelines_boot_rollout_matches_its_golden() -> None:
+    """The tiny pipeline's boot rollout, frozen on every host.
 
     exp000's recipe in its torch forms (the scan, the Philox sampler at seed
     73, a bf16 carry and bf16 storage), from portable seed-73 weights, plays 4
-    real environments in 2 buffers for two horizons of 2 into the two slots,
-    as training's boot rollout and first prefetch do before the learner moves
-    a weight. The golden holds every slot tensor with the carries and draw
-    counts after each rollout, then the environments.
+    real environments in 2 buffers for a horizon of 2 into its slot, as
+    training's boot rollout does. The golden holds the slot's tensors with the
+    carries and draw counts after it, then the environments. The rollouts after
+    it run the same code on from the carries it leaves, which the resume tests
+    of ``train_step_test`` pin.
     """
     config = tiny_train_step()
     config.rollout.horizon = 2
@@ -933,7 +934,7 @@ def _rollout_entries(
     *,
     device: torch.device,
 ) -> list[str]:
-    """Collect both slots from portable seed-73 weights; digest each, then the env."""
+    """Collect the boot slot from portable seed-73 weights; digest it, then the env."""
     policy = config.model.make()
     assert isinstance(policy, MinGRUPolicy)
     fill_portable(policy, seed=73)
@@ -947,17 +948,15 @@ def _rollout_entries(
         env=env,
         device=device,
     )
-    lines: list[str] = []
     try:
-        for slot in range(2):
-            rollout.collect(slot)
-            if device.type == "cuda":
-                # The slots and carries are written on the buffers' streams.
-                torch.cuda.synchronize()
-            lines += [
-                f"slot {slot} {name} {digest(value)}"
-                for name, value in rollout.state_dict(slot=slot).items()
-            ]
+        rollout.collect(0)
+        if device.type == "cuda":
+            # The slot and carries are written on the buffers' streams.
+            torch.cuda.synchronize()
+        lines = [
+            f"slot 0 {name} {digest(value)}"
+            for name, value in rollout.state_dict(slot=0).items()
+        ]
         return lines + env_digests(env)
     finally:
         rollout.close()
@@ -2454,7 +2453,8 @@ def test_a_joint_slot_stores_the_inputs_each_of_its_features_reads(
         assert rollout.histories is not None
         assert "obs" not in rollout.histories
         storage = rollout.collect(0)
-        old = copy.deepcopy(source.model)
+        # Replayed now, under the weights it was collected with.
+        replayed = _replayed_features(storage, source.model)
         _publish(source.model)
         rollout.rebuild_features()
         env.restore_slots[:2] = torch.tensor([2, 4], dtype=torch.int32)
@@ -2465,14 +2465,12 @@ def test_a_joint_slot_stores_the_inputs_each_of_its_features_reads(
         assert storage.context_anchored is not None
         assert restored.context_anchored is not None
         assert not (storage.context_anchored & restored.context_anchored).all()
-        for slot, model in ((storage, old), (restored, source.model)):
+        for slot, expected in (
+            (storage, replayed),
+            (restored, _replayed_features(restored, source.model)),
+        ):
             assert slot.features is not None
-            torch.testing.assert_close(
-                slot.features,
-                _replayed_features(slot, model),
-                rtol=0,
-                atol=2e-6,
-            )
+            torch.testing.assert_close(slot.features, expected, rtol=0, atol=2e-6)
         state = rollout.state_dict(slot=1)
         assert list(state)[-10:-1] == [
             "frame_cells",
@@ -2788,34 +2786,9 @@ def _featured(*, horizon: int, hook: int) -> tuple[Rollout, FakeEnv, MinGRUPolic
 def _world_model_feature() -> WorldModelFeature.Config:
     """Return the smoke feature hooked every 4 steps: rows re-prefill within a block."""
     config = smoke_feature()
-    config.weights = _SmokeWeights.Config()
+    config.weights = SmokeWeights.Config()
     config.hook_interval = 4
     return config
-
-
-class _SmokeWeights:
-    """``smoke_feature``'s world model, built once a process and copied for each source.
-
-    The build finalizes ``exp_smoke``'s whole config and draws its ~300 weights:
-    30 ms on x86, a third of a test that makes a source. ``feature_test`` checks
-    ``InitialWeights`` itself.
-    """
-
-    class Config(Fig["_SmokeWeights"]):
-        """Nothing to configure: the weights are ``smoke_feature``'s."""
-
-    def __init__(self, config: Config) -> None:
-        del config
-
-    def __call__(self) -> WorldModel:
-        """Return a copy of the model, at the seeded init and in eval mode."""
-        return copy.deepcopy(_smoke_model())
-
-
-@functools.cache
-def _smoke_model() -> WorldModel:
-    """Build ``smoke_feature``'s world model."""
-    return smoke_feature().weights.make()()
 
 
 # One buffer of 4 rows, whose rows 3 and 2 save entries 2 and 4 in the first rollout;

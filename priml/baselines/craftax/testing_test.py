@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import hashlib
+import math
 import threading
 
 from configgle import InlineConfig
@@ -211,6 +212,59 @@ def test_smoke_feature_is_a_float32_refill_over_the_smoke_world_model() -> None:
     assert isinstance(history, Refill.Config)
     assert (history.t_max, history.keep) == (16, 4)
     assert (config.layers, config.hook_interval, config.dtype) == (1, 2, torch.float32)
+
+
+def test_a_portable_rollout_has_its_steps_geometry_and_draws_alike() -> None:
+    # 2 agents, a horizon of 3 and its bootstrap row, 5 observation floats, 6
+    # actions, and a carry of one layer of 7; the golden pins every draw.
+    def initial_state(agents: int) -> Tensor:
+        return torch.zeros(1, agents, 7)
+
+    step = cast(
+        "CraftaxTrainStep",
+        SimpleNamespace(
+            env=SimpleNamespace(
+                num_envs=2,
+                observations=torch.zeros(2, 5),
+                action_mask=torch.zeros(2, 6),
+            ),
+            config=SimpleNamespace(rollout=SimpleNamespace(horizon=3)),
+            model=SimpleNamespace(initial_state=initial_state),
+        ),
+    )
+    rollout = testing.portable_rollout(step)
+    assert set(rollout.observations.unique().tolist()) == {0.0, 1.0}
+    assert int(rollout.actions.max()) < 6
+    assert bool(rollout.action_mask.all())
+    assert bool((rollout.logprobs + math.log(6)).abs().le(0.4).all())
+    assert rollout.branch_starts.dtype == torch.uint8
+    other = testing.portable_rollout(step, seed=8)
+    assert not torch.equal(rollout.values, other.values)
+    lines = [
+        f"{field.name} {testing.digest(cast(Tensor, getattr(rollout, field.name)))}"
+        for field in fields(rollout)
+        if getattr(rollout, field.name) is not None
+    ]
+    testing.assert_golden(test_file=__file__, name="portable_rollout", lines=lines)
+
+
+def test_smoke_weights_copy_one_build_of_the_smoke_world_model() -> None:
+    # It remembers its build: an earlier test's would hide this one's.
+    testing._smoke_model.cache_clear()
+    weights = testing.SmokeWeights.Config().make()
+    first, second = weights(), weights()
+    assert first is not second
+    built = {name: value.clone() for name, value in second.state_dict().items()}
+    assert built.keys() == first.state_dict().keys()
+    # A copy: training one source leaves the next one's weights as built.
+    with torch.no_grad():
+        for parameter in first.parameters():
+            parameter.add_(1)
+    assert all(torch.equal(second.state_dict()[name], built[name]) for name in built)
+    assert not any(
+        torch.equal(p, q)
+        for p, q in zip(first.parameters(), second.parameters(), strict=True)
+    )
 
 
 @pytest.mark.parametrize(
