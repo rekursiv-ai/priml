@@ -1,14 +1,13 @@
 epoch 0001 learning_rate 0x3b9af4a5 0.004728870932012796
-epoch 0001 policy_loss 0x3d18f3a4 0.037341728806495667
-epoch 0001 value_loss 0x3ab71400 0.001396775245666504
-epoch 0001 entropy 0x3fe4e5a9 1.788258671760559
-epoch 0001 total_loss 0x3d1be56a 0.03806058317422867
-epoch 0001 old_approx_kl 0x3a8c5300 0.0010705888271331787
-epoch 0001 approx_kl 0x368f0000 4.26173210144043e-06
+epoch 0001 policy_loss 0xbcb00823 -0.021488254889845848
+epoch 0001 value_loss 0x39f20000 0.000461578369140625
+epoch 0001 entropy 0x3fe495c7 1.7858208417892456
+epoch 0001 total_loss 0xbcb02d20 -0.021505892276763916
+epoch 0001 old_approx_kl 0xba047400 -0.0005052685737609863
+epoch 0001 approx_kl 0x35280000 6.258487701416016e-07
 epoch 0001 clipfrac 0x00000000 0.0
-epoch 0001 importance 0x3f7fba1e 0.9989336729049683
-epoch 0001 master embedding.weight torch.float32 (154, 16) eba70f48c2dbd8cc1de8606247ce9a576c20c8668c60f627715e3f18123f452a
-epoch 0001 master proj_in.weight torch.float32 (8, 1635) d46ef7bd868e6d66505766f5af8c99860a1e0a2385f61982c40e19892a20a93d
-epoch 0001 master proj_out.weight torch.float32 (44, 8) 8316ad019d3da016c7068729acc43e8da6db13217b1fb9635c99a1e9371cc052
-epoch 0001 master blocks.0.proj_gates.weight torch.float32 (24, 8) f5077890dff5bb985777855b6445fb691af10f38fb7d9229bea066e6ab2dde82
-epoch 0001 master blocks.1.proj_gates.weight torch.float32 (24, 8) 79ecbd738f21610ced48e24ca9625b838247114e3e3c6fdc998d151bcbef242a
+epoch 0001 importance 0x3f801094 1.0005059242248535
+epoch 0001 master embedding.weight torch.float32 (154, 16) a042a86000b0f2b40b33d012db7a8c453fe2a422facb45efe301ea2de6bc677b
+epoch 0001 master proj_in.weight torch.float32 (3, 1635) b2ca772ec77d1c49014df16af6d4ade4d3709fe6483138ce7750a4e4d9428060
+epoch 0001 master proj_out.weight torch.float32 (44, 3) 6fc055ec47c2f6a18518894466fd38f1da1edeefdaf43668b78afb2fac4b49a5
+epoch 0001 master blocks.0.proj_gates.weight torch.float32 (9, 3) 8159494b88b22881206b947164f2dd0a2fd56c2987a2b514034018e1e177cff0

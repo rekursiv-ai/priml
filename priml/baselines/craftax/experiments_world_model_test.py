@@ -32,7 +32,7 @@ from priml.baselines.craftax.experiments_world_model import (
 from priml.baselines.craftax.learners.imitation import BranchImitation
 from priml.baselines.craftax.model import MinGRUPolicy, NoEncoder
 from priml.baselines.craftax.rollout import TorchPhiloxSampler
-from priml.baselines.craftax.testing import config_deltas
+from priml.baselines.craftax.testing import SmokeWeights, config_deltas
 from priml.baselines.craftax.train_step import (
     AgentWindows,
     CraftaxTrainStep,
@@ -393,19 +393,18 @@ def _sole_feature_recipe() -> CraftaxTrainLoop:
     return config
 
 
-# Width 8 in one layer; 2 environments in 2 buffers of 2 pool worlds, without practice,
-# the stall cap or the previous action: the feature reads the rollout's own actions;
-# imitation of rows 0-1 into an archive of 2; windows of every agent over a horizon
-# of 2; the smoke world
-# model, float32, on exact windows of 4 decisions, its blocks 2 steps; the torch forms
-# of the kernels. No test builds its evaluation.
+# Width 8 in one layer; 2 environments in one buffer from 2 pool worlds, without
+# practice, the stall cap or the previous action: the feature reads the rollout's own
+# actions; imitation of rows 0-1 into an archive of 2; windows of every agent over a
+# horizon of 2; the smoke world model, float32, on exact windows of 4 decisions, its
+# blocks 2 steps; the torch forms of the kernels. No test builds its evaluation.
 def _tiny_sole_feature_step(config: CraftaxTrainLoop) -> CraftaxTrainStep.Config:
     """Shrink a sole-feature recipe's step to the CPU and put it on exact windows."""
     step = config.step
     step.parallelism.device = "cpu"
     env = step.env
     env.num_envs = 2
-    env.num_buffers = 2
+    env.num_buffers = 1
     env.threads_per_buffer = 1
     env.spin_seconds = 0.0
     pool = env.restart
@@ -436,8 +435,7 @@ def _tiny_sole_feature_step(config: CraftaxTrainLoop) -> CraftaxTrainStep.Config
     step.train_budget_steps = 2
     feature = step.feature
     assert isinstance(feature, WorldModelFeature.Config)
-    weights = feature.weights = InitialWeights.Config()
-    weights.experiment = "priml.baselines.craftax.world_model.experiments.exp_smoke"
+    feature.weights = SmokeWeights.Config()
     history = feature.history = Sliding.Config()
     history.decisions = 4
     feature.layers = 1

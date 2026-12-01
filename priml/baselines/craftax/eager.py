@@ -53,7 +53,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from functools import cache, lru_cache, partial
-from itertools import batched
+from itertools import pairwise
 from types import FunctionType
 from typing import TYPE_CHECKING, Final, Protocol, SupportsFloat, SupportsIndex, cast
 from unittest import mock
@@ -70,6 +70,7 @@ import numpy as np
 
 from priml.baselines.craftax import env
 from priml.baselines.craftax.game import jit, rules, step
+from priml.baselines.craftax.game.archive import FNV_PRIME
 from priml.baselines.craftax.game.rules import GRAVE_BLOCKS, LAND_BLOCKS
 from priml.baselines.craftax.game.state import (
     BOSS_SPAWN_TURNS,
@@ -85,7 +86,7 @@ from priml.baselines.craftax.game.state import (
 )
 from priml.baselines.craftax.game.step import Rules
 from priml.baselines.craftax.game.world_gen import generate_world_numba
-from priml.baselines.craftax.lib.arrays import ints, typed
+from priml.baselines.craftax.lib.arrays import typed
 
 
 if TYPE_CHECKING:
@@ -145,6 +146,12 @@ LADDER_UP: Final = (MAP_SIZE // 2, MAP_SIZE // 2 - 2)
 
 _DAYLIGHT: Final = rules.daylight_numba.py_func
 """The light at a timestep, by the recipe the daylight table is computed with."""
+
+_FNV_MASK: Final = 0xFFFF_FFFF_FFFF_FFFF
+"""The hash's 64-bit word: every product is masked to it."""
+
+_FNV_PERIOD: Final = 256
+"""Steps after which the hash's low byte is back where it began, over one repeated byte."""
 
 
 @contextmanager
@@ -447,22 +454,59 @@ def _fnv1a(data: NDArray[np.generic]) -> np.uint64:
 
 # A replay hashes one State several times over: the reset world before decision 0
 # twice and the last State once more, then each later replay of the record again.
-# A zero byte only multiplies by the prime, so a run of ``k`` of them multiplies by its
-# ``k``-th power at once: a tiny world's State is mostly zeros, its other bytes in a
-# few long runs.
+# A tiny world's State is mostly zeros, its other bytes mostly a few long runs of one
+# byte (grass, full light): each run is hashed whole by :func:`_fnv1a_repeat`.
 @lru_cache(maxsize=64)
 def _fnv1a_bytes(data: bytes) -> int:
     """Return the FNV-1a hash of ``data``, remembered for the same bytes."""
-    prime, mask = 1_099_511_628_211, 0xFFFF_FFFF_FFFF_FFFF
-    value, after = 1_469_598_103_934_665_603, 0
-    nonzero = np.frombuffer(data, np.uint8).astype(np.bool_)
-    edges = np.flatnonzero(np.diff(nonzero, prepend=False, append=False))
-    for start, stop in batched(ints(edges), 2):
-        value = value * pow(prime, start - after, mask + 1) & mask
-        for byte in data[start:stop]:
-            value = (value ^ byte) * prime & mask
-        after = stop
-    return value * pow(prime, len(data) - after, mask + 1) & mask
+    prime, mask = int(FNV_PRIME), _FNV_MASK
+    # ``ints`` reads one element a call: a State has about a thousand runs.
+    starts = (np.flatnonzero(np.diff(np.frombuffer(data, np.uint8))) + 1).tolist()
+    edges: list[int] = [0, *starts, len(data)] if data else []
+    value = 1_469_598_103_934_665_603
+    for start, stop in pairwise(edges):
+        byte, count = data[start], stop - start
+        if byte == 0:
+            value = value * pow(prime, count, mask + 1) & mask
+        elif (
+            count < 2 * _FNV_PERIOD
+        ):  # pragma: no mutate -- Both ways agree; this is faster.
+            for _ in range(count):
+                value = (value ^ byte) * prime & mask
+        else:
+            value = _fnv1a_repeat(value, byte=byte, count=count)
+    return value
+
+
+# XOR with a byte changes only the low byte of the hash, so a step adds
+# ``(low ^ byte) - low`` and then multiplies, and the next low byte depends on the low
+# byte alone. That map permutes the 256 low bytes, and each output bit reads only its own
+# and lower input bits, so every cycle's length is a power of two: 256 steps return any
+# low byte to itself (checked for every byte and low byte). 256 copies of a byte are then
+# one affine map of the hash, ``h -> h * prime**256 + offset``, squared as they repeat.
+def _fnv1a_repeat(value: int, *, byte: int, count: int) -> int:
+    """Return the FNV-1a hash ``value`` advanced over ``count`` copies of ``byte``."""
+    prime, mask = int(FNV_PRIME), _FNV_MASK
+    low = cycled = value & 0xFF
+    scale = 1
+    for _ in range(_FNV_PERIOD):
+        cycled = (cycled ^ byte) * prime & mask
+        scale = scale * prime & mask
+    offset = (cycled - low * scale) & mask
+    repeats, rest = divmod(count, _FNV_PERIOD)
+    # (a, c) then (b, d) is x -> a * b * x + b * c + d.
+    total_scale, total_offset = 1, 0
+    while repeats:
+        if repeats & 1:
+            total_scale = total_scale * scale & mask
+            total_offset = (total_offset * scale + offset) & mask
+        offset = (offset * scale + offset) & mask
+        scale = scale * scale & mask
+        repeats >>= 1
+    value = (value * total_scale + total_offset) & mask
+    for _ in range(rest):
+        value = (value ^ byte) * prime & mask
+    return value
 
 
 def _generator(

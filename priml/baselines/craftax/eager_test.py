@@ -79,9 +79,19 @@ def test_a_kernel_wraps_its_integers_on_any_thread_as_compiled_code_does() -> No
 
 @pytest.mark.parametrize(
     "data",
-    [b"", b"\x00", b"ghost", b"\x00\x00gh\x00\x00\x00ost\x00", bytes(range(256))],
+    [
+        b"",
+        b"\x00",
+        b"ghost",
+        b"\x00\x00gh\x00\x00\x00ost\x00",
+        bytes(range(256)),
+        # Runs walked by period: two end mid-period, one is whole; and a short run.
+        b"\x02" * 600 + b"\x00" * 3 + b"\xff" * 512 + b"g" * 65 + b"\x01" * 1_300,
+    ],
 )
 def test_the_python_hash_is_the_kernels(data: bytes) -> None:
+    # It remembers hashes by their bytes: an earlier test's would hide this one's.
+    eager_module._fnv1a_bytes.cache_clear()
     array = np.frombuffer(data, np.uint8)
     with np.errstate(over="ignore"):
         expected = replay.fnv1a_numba.py_func(array)

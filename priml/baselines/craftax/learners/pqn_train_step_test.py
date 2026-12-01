@@ -159,6 +159,7 @@ def _config(*, game: bool = False) -> CraftaxPQNTrainStep.Config:
     if game:
         env = tiny_env()
         env.num_envs = 2
+        env.num_buffers = 1
         parent = config.env
         assert isinstance(parent, CraftaxEnv.Config)
         env.rules = parent.rules
@@ -663,7 +664,10 @@ def test_the_loop_names_its_wandb_run_after_the_experiment() -> None:
 
 @eager(world=tiny_world)
 def test_finished_episodes_are_reported_once() -> None:
-    with _step(_config(game=True)) as step:
+    # One-step rollouts: every episode ends in the first, none in the second.
+    config = _config(game=True)
+    config.rollout.horizon = 1
+    with _step(config) as step:
         env = step.env
         assert isinstance(env, CraftaxEnv)
         env.states["player_health"][:] = 0.0

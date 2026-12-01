@@ -24,6 +24,7 @@ from priml.baselines.craftax.metric import CraftaxScore
 from priml.baselines.craftax.model import MinGRUPolicy
 from priml.baselines.craftax.rollout import Rollout, TorchPhiloxSampler
 from priml.baselines.craftax.testing import (
+    SmokeWeights,
     assert_golden,
     digest,
     fill_portable,
@@ -53,9 +54,10 @@ _HORIZON = 2
 
 # Each environment step runs the game as Python.
 def _env() -> CraftaxEnv.Config:
-    """Return :func:`tiny_env` at two environments, one a buffer, from two pool worlds."""
+    """Return :func:`tiny_env` at two environments in one buffer, from two pool worlds."""
     config = tiny_env()
     config.num_envs = 2
+    config.num_buffers = 1
     config.restart = WorldPool.Config(num_worlds=2)
     return config
 
@@ -247,10 +249,12 @@ def test_with_a_feature_an_evaluation_holds_one_history_per_environment_of_its_o
     So a recipe whose training caches fill the device evaluates on fewer
     environments: here 2, in 2 buffers, against :func:`tiny_env`'s 4.
     """
-    source = _RecordingFeature(smoke_feature().make())
+    feature = smoke_feature()
+    feature.weights = SmokeWeights.Config()
+    source = _RecordingFeature(feature.make())
     config = _config()
     assert config.env is not None
-    config.env.num_envs = 2
+    config.env.num_buffers = 2
     policy_config = tiny_policy()
     proj = policy_config.proj_feature = Linear.Config()
     proj.channels_in = source.width
