@@ -32,7 +32,11 @@ from priml.baselines.oscillator.experiments import (
     exp_smoke,
 )
 from priml.baselines.oscillator.forces import CorrectedOscillator
-from priml.baselines.oscillator.hidden import HiddenData, HiddenDomain, LibraryShooting
+from priml.baselines.oscillator.hidden import (
+    HiddenData,
+    HiddenDomain,
+    LibraryShooting,
+)
 from priml.baselines.oscillator.nonlinear import (
     HistoryAblation,
     KernelCorrection,

@@ -27,13 +27,21 @@ from priml.baselines.oscillator.delayed import (
     SignedHistory,
 )
 from priml.baselines.oscillator.discovery import SparseSimulator
-from priml.baselines.oscillator.forced import ForcedData, ForcedDomain, ForcedShooting
+from priml.baselines.oscillator.forced import (
+    ForcedData,
+    ForcedDomain,
+    ForcedShooting,
+)
 from priml.baselines.oscillator.forces import (
     CorrectedOscillator,
     PowerForce,
     WeightedForce,
 )
-from priml.baselines.oscillator.hidden import HiddenData, HiddenDomain, LibraryShooting
+from priml.baselines.oscillator.hidden import (
+    HiddenData,
+    HiddenDomain,
+    LibraryShooting,
+)
 from priml.baselines.oscillator.mechanisms import (
     CoupledDrag,
     SaturatingForce,
