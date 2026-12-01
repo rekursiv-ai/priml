@@ -18,16 +18,10 @@ from pathlib import Path
 import os
 
 
-__all__ = [
-    "resolve_working_dir",
-    "validated_output_path",
-]
+__all__ = ["resolve_working_dir", "validated_output_path"]
 
 
-def resolve_working_dir(
-    base_dir: Path | str | None,
-    working_dir: Path | str,
-) -> Path:
+def resolve_working_dir(base_dir: Path | str | None, working_dir: Path | str) -> Path:
     """Resolve a Config's ``working_dir`` against an optional ``base_dir``.
 
     The one path-composition rule every path-owning Config shares: when

@@ -48,10 +48,7 @@ class TestAsTensor:
         config = AsTensor.Config(device="cpu", exclude=["raw"])
         processor = _make_processor(config)
 
-        sample = {
-            "tensor": torch.randn(3, 4),
-            "raw": torch.randn(5, 6),
-        }
+        sample = {"tensor": torch.randn(3, 4), "raw": torch.randn(5, 6)}
         samples = processor(iter([sample]))
         result = next(samples)
 
@@ -132,10 +129,7 @@ class TestAsTensor:
         processor = _make_processor(config)
 
         sample = {
-            "embeddings": {
-                "image": torch.randn(128),
-                "text": torch.randn(256),
-            },
+            "embeddings": {"image": torch.randn(128), "text": torch.randn(256)},
             "label": 42,
         }
         samples = processor(iter([sample]))
@@ -338,9 +332,7 @@ class TestAsTensor:
             return tensor
 
         monkeypatch.setattr(torch.Tensor, "to", record_transfer)
-        processor = _make_processor(
-            AsTensor.Config(device="cpu", dtype=torch.float64),
-        )
+        processor = _make_processor(AsTensor.Config(device="cpu", dtype=torch.float64))
         result = next(processor(iter([{"label": [2, 3]}])))
 
         assert _tensor(result, "label").tolist() == [2, 3]
@@ -411,11 +403,7 @@ class TestAsTensor:
 
     def test_dtype_only_transfer_and_field_filtering(self):
         processor = _make_processor(AsTensor.Config(dtype=torch.float64))
-        sample = {
-            "before": [2, 3],
-            "raw": [4, 5],
-            "after": [6, 7],
-        }
+        sample = {"before": [2, 3], "raw": [4, 5], "after": [6, 7]}
 
         result = next(processor(iter([sample])))
 
@@ -426,9 +414,7 @@ class TestAsTensor:
         assert _tensor(result, "after").dtype == torch.float64
 
     def test_excluded_field_does_not_stop_later_fields(self):
-        processor = _make_processor(
-            AsTensor.Config(device="cpu", exclude=["raw"]),
-        )
+        processor = _make_processor(AsTensor.Config(device="cpu", exclude=["raw"]))
         sample = {"before": [2, 3], "raw": [4, 5], "after": [6, 7]}
 
         result = next(processor(iter([sample])))
@@ -440,20 +426,14 @@ class TestAsTensor:
     def test_nested_mapping_does_not_stop_later_fields(self):
         processor = _make_processor(AsTensor.Config(device="cpu"))
 
-        result = next(
-            processor(iter([{"nested": {"value": [1, 2]}, "later": [3, 4]}])),
-        )
+        result = next(processor(iter([{"nested": {"value": [1, 2]}, "later": [3, 4]}])))
 
         assert _nested_tensor(result, "nested", "value").tolist() == [1, 2]
         assert _tensor(result, "later").tolist() == [3, 4]
 
     def test_include_field_does_not_stop_later_fields(self):
-        processor = _make_processor(
-            AsTensor.Config(device="cpu", include=["after"]),
-        )
-        result = next(
-            processor(iter([{"before": [2, 3], "after": [6, 7]}])),
-        )
+        processor = _make_processor(AsTensor.Config(device="cpu", include=["after"]))
+        result = next(processor(iter([{"before": [2, 3], "after": [6, 7]}])))
 
         assert result["before"] == [2, 3]
         assert _tensor(result, "after").tolist() == [6, 7]
@@ -588,9 +568,7 @@ class TestStreamSync:
     def test_sync_and_cleanup(self):
         """Test stream synchronization and cleanup."""
         # Create sample with async transfer.
-        to_device = _make_processor(
-            AsTensor.Config(device="cuda", non_blocking=True),
-        )
+        to_device = _make_processor(AsTensor.Config(device="cuda", non_blocking=True))
         sample = {"tensor": torch.randn(3, 4)}
         transferred = next(to_device(iter([sample])))
 
@@ -626,10 +604,7 @@ class TestStreamSync:
 
     def test_invalid_stream_type(self):
         """Test error when field exists but isn't a Stream."""
-        sample = {
-            "tensor": torch.randn(3, 4),
-            "pending_tensorizations": "not_a_stream",
-        }
+        sample = {"tensor": torch.randn(3, 4), "pending_tensorizations": "not_a_stream"}
 
         config = StreamSync.Config()
         processor = _make_processor(config)
@@ -677,9 +652,7 @@ class TestAsTensorStreamSyncIntegration:
     def test_async_transfer_pipeline(self):
         """Test async transfer with explicit sync."""
         # Setup pipeline.
-        to_device = _make_processor(
-            AsTensor.Config(device="cuda", non_blocking=True),
-        )
+        to_device = _make_processor(AsTensor.Config(device="cuda", non_blocking=True))
         sync = _make_processor(StreamSync.Config())
 
         # Create sample.
@@ -742,9 +715,7 @@ class _Processor(Protocol):
     pin_memory: bool
 
 
-def _make_processor(
-    config: AsTensor.Config | StreamSync.Config,
-) -> _Processor:
+def _make_processor(config: AsTensor.Config | StreamSync.Config) -> _Processor:
     return cast(_Processor, config.make())
 
 

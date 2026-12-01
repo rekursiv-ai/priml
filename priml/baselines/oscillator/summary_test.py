@@ -96,9 +96,7 @@ def test_summary_rejects_invalid_bootstrap_settings(invalid: str) -> None:
 
 
 @pytest.mark.parametrize("baseline", ["dlinear", "zero"])
-def test_summary_averages_seeds_before_equal_weighting_families(
-    baseline: str,
-) -> None:
+def test_summary_averages_seeds_before_equal_weighting_families(baseline: str) -> None:
     summary_model = BenchmarkSummary.Config(resamples=20).make()
     records, expected = summary_inputs()
     for record in records:

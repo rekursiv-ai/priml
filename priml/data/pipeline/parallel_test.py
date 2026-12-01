@@ -12,11 +12,7 @@ from configgle import Fig
 
 import pytest
 
-from priml.data.pipeline.parallel import (
-    ParMap,
-    PrefetchBuffer,
-    _put_until_stopped,
-)
+from priml.data.pipeline.parallel import ParMap, PrefetchBuffer, _put_until_stopped
 
 
 if TYPE_CHECKING:
@@ -148,10 +144,7 @@ def test_threadpoolmap_speedup():
 
 
 def test_parmap_forwards_the_only_worker_exception() -> None:
-    parmap = ParMap.Config(
-        num_threads=1,
-        processors=[RaisingProcessor.Config()],
-    ).make()
+    parmap = ParMap.Config(num_threads=1, processors=[RaisingProcessor.Config()]).make()
 
     with pytest.raises(RuntimeError, match=r"^boom$"):
         list(parmap(_samples(1)))
@@ -427,10 +420,7 @@ def test_parmap_logs_zero_peaks_for_empty_threaded_input(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.INFO, logger="priml.data.pipeline.parallel")
-    parmap = ParMap.Config(
-        num_threads=1,
-        processors=[FlagProcessor.Config()],
-    ).make()
+    parmap = ParMap.Config(num_threads=1, processors=[FlagProcessor.Config()]).make()
 
     assert list(parmap(iter([]))) == []
 
@@ -520,9 +510,7 @@ def test_parmap_logs_unbounded_output_capacity(
     )
 
 
-def test_parmap_uses_configured_queue_bounds(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_parmap_uses_configured_queue_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
     real_queue = queue.Queue
     created: list[queue.Queue[dict[str, object] | None]] = []
 
@@ -543,9 +531,7 @@ def test_parmap_uses_configured_queue_bounds(
     assert [items.maxsize for items in created] == [1, 2]
 
 
-def test_parmap_uses_zero_for_unbounded_queues(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_parmap_uses_zero_for_unbounded_queues(monkeypatch: pytest.MonkeyPatch) -> None:
     real_queue = queue.Queue
     created: list[queue.Queue[dict[str, object] | None]] = []
 
@@ -755,9 +741,7 @@ def test_parmap_unbounded_input_does_not_block_the_feeder(
     )
 
 
-def test_parmap_limits_poison_pill_waits(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_parmap_limits_poison_pill_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     real_queue = queue.Queue
 
     class ObservedQueue(real_queue[dict[str, object] | None]):
@@ -911,10 +895,7 @@ def test_prefetchbuffer_producer_uses_a_daemon_thread(
         threads.append(thread)
         return thread
 
-    monkeypatch.setattr(
-        "priml.data.pipeline.parallel.threading.Thread",
-        make_thread,
-    )
+    monkeypatch.setattr("priml.data.pipeline.parallel.threading.Thread", make_thread)
     samples: list[TestSample] = [{"id": 0}, {"id": 1}]
 
     assert [
@@ -939,14 +920,8 @@ def test_parmap_uses_daemon_threads_for_workers_and_support_threads(
         threads.append(thread)
         return thread
 
-    monkeypatch.setattr(
-        "priml.data.pipeline.parallel.threading.Thread",
-        make_thread,
-    )
-    parmap = ParMap.Config(
-        num_threads=1,
-        processors=[FlagProcessor.Config()],
-    ).make()
+    monkeypatch.setattr("priml.data.pipeline.parallel.threading.Thread", make_thread)
+    parmap = ParMap.Config(num_threads=1, processors=[FlagProcessor.Config()]).make()
 
     assert list(parmap(_samples(1))) == [{"id": 0, "processed": True}]
     assert len(threads) == 3
@@ -985,10 +960,7 @@ def test_parmap_closed_before_iteration_and_twice_is_idempotent() -> None:
 
 
 def test_parmap_close_mid_threaded_iteration_is_idempotent() -> None:
-    parmap = ParMap.Config(
-        num_threads=2,
-        processors=[FlagProcessor.Config()],
-    ).make()
+    parmap = ParMap.Config(num_threads=2, processors=[FlagProcessor.Config()]).make()
     stream = parmap(_samples(4))
 
     first = next(stream)
@@ -1112,10 +1084,7 @@ def _capture_threads(monkeypatch: pytest.MonkeyPatch) -> list[threading.Thread]:
         threads.append(thread)
         return thread
 
-    monkeypatch.setattr(
-        "priml.data.pipeline.parallel.threading.Thread",
-        make_thread,
-    )
+    monkeypatch.setattr("priml.data.pipeline.parallel.threading.Thread", make_thread)
     return threads
 
 
@@ -1195,9 +1164,7 @@ def test_parmap_rejects_negative_thread_count() -> None:
 
 
 @pytest.mark.parametrize("poll_sec", [0.0, -1.0, float("nan")])
-def test_parmap_and_prefetchbuffer_reject_a_non_positive_poll(
-    poll_sec: float,
-) -> None:
+def test_parmap_and_prefetchbuffer_reject_a_non_positive_poll(poll_sec: float) -> None:
     with pytest.raises(ValueError, match=r"^poll_sec must be > 0; got"):
         ParMap.Config(poll_sec=poll_sec).make()
     with pytest.raises(ValueError, match=r"^poll_sec must be > 0; got"):

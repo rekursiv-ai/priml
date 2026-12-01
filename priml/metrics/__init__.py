@@ -9,10 +9,4 @@ from priml.metrics.topk import TopK
 from priml.metrics.utilization import Utilization
 
 
-__all__ = [
-    "BinaryAccuracy",
-    "BitsPerByte",
-    "MetricProtocol",
-    "TopK",
-    "Utilization",
-]
+__all__ = ["BinaryAccuracy", "BitsPerByte", "MetricProtocol", "TopK", "Utilization"]

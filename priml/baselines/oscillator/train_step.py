@@ -3,12 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import field
-from typing import (
-    TYPE_CHECKING,
-    Protocol,
-    TypedDict,
-    runtime_checkable,
-)
+from typing import TYPE_CHECKING, Protocol, TypedDict, runtime_checkable
 
 import math
 
@@ -317,13 +312,7 @@ class RidgeCorrection:
         self.feature_scale = features.std(dim=0, correction=0).clamp_min(1e-6)
         features = (features - self.feature_mean) / self.feature_scale
         targets = (
-            (
-                train.label
-                - simulator.forecast_history(
-                    train.media,
-                    steps=self.horizon,
-                )
-            )
+            (train.label - simulator.forecast_history(train.media, steps=self.horizon))
             .flatten(start_dim=1)
             .double()
         )
@@ -364,8 +353,4 @@ class RidgeCorrection:
         return self.simulator.forecast_history(
             media,
             steps=self.horizon,
-        ) + correction.reshape(
-            media.shape[0],
-            self.horizon,
-            media.shape[-1],
-        )
+        ) + correction.reshape(media.shape[0], self.horizon, media.shape[-1])

@@ -46,9 +46,7 @@ from priml.baselines.craftax.experiments import (
 )
 from priml.baselines.craftax.model import MinGRUPolicy
 from priml.baselines.craftax.train_step import ProgressSchedule
-from priml.baselines.craftax.world_model.experiments import (
-    exp001 as world_model_exp001,
-)
+from priml.baselines.craftax.world_model.experiments import exp001 as world_model_exp001
 from priml.baselines.craftax.world_model.feature import (
     Flash4CacheAttention,
     InitialWeights,
@@ -57,11 +55,7 @@ from priml.baselines.craftax.world_model.feature import (
 )
 from priml.math.schedules import warmup
 from priml.model.linear import Linear
-from priml.train.tracker import (
-    TrackerList,
-    WandbTracker,
-    unwrap_tracker_config,
-)
+from priml.train.tracker import TrackerList, WandbTracker, unwrap_tracker_config
 
 
 if TYPE_CHECKING:

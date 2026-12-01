@@ -17,11 +17,7 @@ from treekle import PlainTree, from_plain, json_loads
 import pytest
 import torch
 
-from priml.baselines.craftax.world_model.archive import (
-    Episode,
-    Receipt,
-    write_shard,
-)
+from priml.baselines.craftax.world_model.archive import Episode, Receipt, write_shard
 from priml.baselines.craftax.world_model.batch import Segment
 from priml.baselines.craftax.world_model.dream import Rollout, dream
 from priml.baselines.craftax.world_model.engine import (
@@ -32,15 +28,10 @@ from priml.baselines.craftax.world_model.engine import (
     Prefix,
     StartResult,
 )
-from priml.baselines.craftax.world_model.experiments import (
-    WorldModelLoop,
-    exp_smoke,
-)
+from priml.baselines.craftax.world_model.experiments import WorldModelLoop, exp_smoke
 from priml.baselines.craftax.world_model.schema import craftax_schema
 from priml.baselines.craftax.world_model.scripts import dream_eval
-from priml.baselines.craftax.world_model.scripts.engine_checks import (
-    segment_prefix,
-)
+from priml.baselines.craftax.world_model.scripts.engine_checks import segment_prefix
 from priml.baselines.craftax.world_model.testing import (
     random_segment,
     small_schema,

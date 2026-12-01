@@ -76,9 +76,7 @@ def torchvision_pipeline(
     with seeded(SEED):
         return torch.stack(
             [
-                pipeline(
-                    Image.fromarray(image.permute(1, 2, 0).squeeze(-1).numpy()),
-                )
+                pipeline(Image.fromarray(image.permute(1, 2, 0).squeeze(-1).numpy()))
                 for image in batch
             ],
         )
@@ -135,10 +133,7 @@ def test_randaugment_matches_torchvision() -> None:
         num_magnitude_bins=31,
         **statistics(),
     )
-    want = torchvision_pipeline(
-        [transforms.RandAugment(num_ops=2, magnitude=9)],
-        batch,
-    )
+    want = torchvision_pipeline([transforms.RandAugment(num_ops=2, magnitude=9)], batch)
     assert torch.equal(got, want)
 
 
@@ -180,10 +175,7 @@ def test_randaugment_on_grayscale_matches_torchvision_on_l_images() -> None:
         num_magnitude_bins=31,
         **statistics(),
     )
-    want = torchvision_pipeline(
-        [transforms.RandAugment(num_ops=2, magnitude=9)],
-        batch,
-    )
+    want = torchvision_pipeline([transforms.RandAugment(num_ops=2, magnitude=9)], batch)
     assert got.shape == (64, 3, 8, 10)
     assert torch.equal(got, want)
 

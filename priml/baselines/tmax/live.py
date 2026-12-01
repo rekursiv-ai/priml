@@ -58,10 +58,7 @@ class ExportsHFState(Protocol):
 class LiveTMaxRolloutData(TMaxRolloutData):
     """Collect one TMax update immediately before each learner update."""
 
-    class Config(
-        Makes["LiveTMaxRolloutData"],
-        TMaxRolloutData.Config,
-    ):
+    class Config(Makes["LiveTMaxRolloutData"], TMaxRolloutData.Config):
         """Recorded-data settings plus the pinned live TMax runtime."""
 
         runner: RunnerConfig = field(default_factory=RunnerConfig)
@@ -164,10 +161,7 @@ class LiveTMaxRolloutData(TMaxRolloutData):
                 node_ip=api.ray._private.services.get_node_ip_address(),  # noqa: SLF001 -- Upstream's Ray node-IP API.
                 port=api.utils.find_free_port(),
             )
-            self._writer = RolloutWriter(
-                runner.output_dir,
-                runner.run_name,
-            )
+            self._writer = RolloutWriter(runner.output_dir, runner.run_name)
             committed = self._writer.committed_live_steps(runner.records_per_update)
             cursor = self._next_step
             while cursor in committed:
@@ -219,9 +213,7 @@ class LiveTMaxRolloutData(TMaxRolloutData):
         if self._writer is None or self._session is None:
             raise RuntimeError("Live TMax runtime is not initialized.")
         runner = self.live_config.runner
-        complete = self._writer.committed_live_steps(
-            runner.records_per_update,
-        )
+        complete = self._writer.committed_live_steps(runner.records_per_update)
         if self._next_step in complete:
             records = _records_from_payload(
                 self._writer.records_for_step(
@@ -267,10 +259,7 @@ class LiveTMaxRolloutData(TMaxRolloutData):
         if is_rank_zero():
             if self._weight_sync is None:
                 raise RuntimeError("Live TMax weight sync is not initialized.")
-            self._weight_sync(
-                state.items(),
-                model_step=self._step.global_step,
-            )
+            self._weight_sync(state.items(), model_step=self._step.global_step)
         self._synced_model_step = self._step.global_step
         del state
 

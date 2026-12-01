@@ -82,11 +82,7 @@ FORKS: Final = {
 """Each baseline fork, its setting's summing parent, and the fields it sets."""
 
 
-MULTITASK_SLOTS: Final = (
-    "dataset",
-    "metrics_eval",
-    "step",
-)
+MULTITASK_SLOTS: Final = ("dataset", "metrics_eval", "step")
 """Where the multitask recipe differs from the vision one: data, heads, metrics.
 
 ``step`` covers the two-head model and the combination; the trunk is pinned

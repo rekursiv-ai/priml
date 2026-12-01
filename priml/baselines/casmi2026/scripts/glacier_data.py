@@ -14,9 +14,7 @@ import numpy as np
 from priml.baselines.casmi2026.custom_types import AtomicRow
 from priml.baselines.casmi2026.isolated import SIMULATOR_RDKIT, SIMULATOR_SYMBOLS
 from priml.baselines.casmi2026.scripts.atomic_data import prepare_graphs
-from priml.baselines.casmi2026.scripts.graph_properties import (
-    atom_properties,
-)
+from priml.baselines.casmi2026.scripts.graph_properties import atom_properties
 from priml.baselines.casmi2026.scripts.manifest import (
     input_digests,
     source_digests,

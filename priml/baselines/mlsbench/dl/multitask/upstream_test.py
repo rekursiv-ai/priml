@@ -406,10 +406,7 @@ def test_a_setting_is_traced_per_variant_and_its_vgg_trained_two_updates(
     tmp_path: Path,
 ) -> None:
     variants = scripts(tmp_path)
-    traces, record, lockstep = upstream.upstream_setting(
-        variants,
-        "vgg16bn-cifar100mt",
-    )
+    traces, record, lockstep = upstream.upstream_setting(variants, "vgg16bn-cifar100mt")
     assert list(traces) == list(variants)
     prefix = "settings/vgg16bn-cifar100mt/"
     assert record[f"{prefix}schedule/lr"].shape == (200,)

@@ -143,13 +143,7 @@ def test_ffcv_pipeline_configs_pin_order_and_reference_parameters() -> None:
     assert (
         train_batcher.field_names
         == eval_batcher.field_names
-        == [
-            "media",
-            "crop",
-            "target_height",
-            "target_width",
-            "label",
-        ]
+        == ["media", "crop", "target_height", "target_width", "label"]
     )
     assert train_batcher.drop_remainder is True
     assert eval_batcher.drop_remainder is False
@@ -269,11 +263,7 @@ def test_deit_pipeline_configs_pin_augmentation_order_and_outputs() -> None:
     assert (
         train_rename.mappings
         == eval_rename.mappings
-        == {
-            "media_tensor": "image",
-            "label": "label",
-            "*": None,
-        }
+        == {"media_tensor": "image", "label": "label", "*": None}
     )
     train_tensor = next(
         processor

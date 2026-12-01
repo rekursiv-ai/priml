@@ -26,12 +26,7 @@ from priml.baselines.craftax.world_model.archive import (
     write_replay_shard,
     write_shard,
 )
-from priml.baselines.craftax.world_model.batch import (
-    Kind,
-    PackedBatch,
-    Segment,
-    pack,
-)
+from priml.baselines.craftax.world_model.batch import Kind, PackedBatch, Segment, pack
 from priml.baselines.craftax.world_model.data import (
     CorpusSampler,
     EpisodeCache,

@@ -29,11 +29,7 @@ logger = logging.getLogger(__name__)
 _ShapeKey = tuple[tuple[int, ...] | None, ...]
 
 
-__all__ = [
-    "BATCHED_FIELDS_KEY",
-    "Batcher",
-    "Unbatcher",
-]
+__all__ = ["BATCHED_FIELDS_KEY", "Batcher", "Unbatcher"]
 
 
 BATCHED_FIELDS_KEY: Final = "_batched_fields"
@@ -428,10 +424,7 @@ class Unbatcher:
             if isinstance(
                 dict_value,
                 (Tensor, np.ndarray),
-            ) and self._has_batch_dimension(
-                dict_value,
-                size,
-            ):
+            ) and self._has_batch_dimension(dict_value, size):
                 output_dict[dict_key] = dict_value[idx]
             else:
                 output_dict[dict_key] = dict_value

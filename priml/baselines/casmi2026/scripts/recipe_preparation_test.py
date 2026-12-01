@@ -199,9 +199,7 @@ def test_product_job_joins_complete_sid_pool_proposal_and_window_coverage(
     assert None not in generated
     assert parquet.read_table(
         Path(config.output) / "generated-requests.parquet",
-    ).column(
-        "smiles",
-    ).to_pylist() == list(generated)
+    ).column("smiles").to_pylist() == list(generated)
     requests = (
         parquet.read_table(Path(config.output) / "candidate-requests.parquet")
         .column("smiles")

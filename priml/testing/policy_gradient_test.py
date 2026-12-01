@@ -59,11 +59,7 @@ def test_random_minibatch_seed_replays_the_same_draws() -> None:
     action_mask = (torch.rand(2, 3, 43, generator=generator) > 0.2).bfloat16()
     action_mask[..., 0] = 1
     actions = (
-        torch.multinomial(
-            action_mask.float().reshape(-1, 43),
-            1,
-            generator=generator,
-        )
+        torch.multinomial(action_mask.float().reshape(-1, 43), 1, generator=generator)
         .reshape(2, 3)
         .float()
     )
@@ -89,11 +85,7 @@ def test_random_minibatch_uses_strict_probability_boundaries(
     rand_draws = 0
     randn_draws = 0
 
-    def rand(
-        *shape: int,
-        generator: torch.Generator,
-        device: str,
-    ) -> torch.Tensor:
+    def rand(*shape: int, generator: torch.Generator, device: str) -> torch.Tensor:
         nonlocal rand_draws
         del generator
         rand_draws += 1
@@ -258,10 +250,7 @@ def test_rule_outputs_requests_owned_cpu_copies(
 
     monkeypatch.setattr(torch.Tensor, "to", to)
 
-    rule_outputs(
-        TorchPPO.Config().make(),
-        portable_minibatch(rows=2, horizon=3),
-    )
+    rule_outputs(TorchPPO.Config().make(), portable_minibatch(rows=2, horizon=3))
 
     cpu_transfers = [transfer for transfer in transfers if transfer[0] == ("cpu",)]
     assert cpu_transfers == [(("cpu",), {"copy": True})] * 8

@@ -18,10 +18,7 @@ from priml.baselines.sudoku.search import (
     run_search,
     select_pin_candidates,
 )
-from priml.baselines.sudoku.testing import (
-    sudoku_solution,
-    tiny_recursion_config,
-)
+from priml.baselines.sudoku.testing import sudoku_solution, tiny_recursion_config
 from priml.baselines.sudoku.views import IDENTITY_DIGITS
 
 
@@ -333,12 +330,7 @@ def test_grid_acceptance_and_group_counts_pin_validity_rules() -> None:
         False,
         False,
     ]
-    assert _violated_group_counts(predictions, groups).tolist() == [
-        0.0,
-        3.0,
-        3.0,
-        3.0,
-    ]
+    assert _violated_group_counts(predictions, groups).tolist() == [0.0, 3.0, 3.0, 3.0]
 
 
 def test_pin_search_acceptance_records_exact_winning_path() -> None:
@@ -479,11 +471,7 @@ def test_accepted_grids_rejects_each_invalid_grid_and_preserves_valid_solution()
     mismatched_given[0] = 3
     predictions = torch.stack((solution, duplicate, blank, mismatched_given))
 
-    accepted = accepted_grids(
-        predictions,
-        media,
-        sudoku_group_indices(SudokuSpec()),
-    )
+    accepted = accepted_grids(predictions, media, sudoku_group_indices(SudokuSpec()))
 
     assert accepted.tolist() == [True, False, False, False]
 
@@ -586,10 +574,7 @@ def test_run_pin_search_fast_uses_root_and_child_selector_widths(
 
     def rollout(boards: Tensor, rows: Tensor) -> tuple[Tensor, Tensor]:
         del rows
-        return (
-            base_logits.expand(len(boards), -1, -1),
-            torch.zeros(len(boards)),
-        )
+        return (base_logits.expand(len(boards), -1, -1), torch.zeros(len(boards)))
 
     run_pin_search_fast(
         rollout,
@@ -636,11 +621,7 @@ def test_run_pin_search_fast_preserves_device_dtypes_and_conversions(
         arange_calls.append(kwargs.get("device", missing))
         return arange(*args, **kwargs)
 
-    def record_to(
-        self: Tensor,
-        *args: object,
-        **kwargs: object,
-    ) -> Tensor:
+    def record_to(self: Tensor, *args: object, **kwargs: object) -> Tensor:
         to_calls.append((args, kwargs))
         return tensor_to(self, *args, **kwargs)
 
@@ -682,10 +663,7 @@ def test_run_pin_search_fast_preserves_device_dtypes_and_conversions(
 
     assert found.tolist() == [True, True]
     assert depth_used.tolist() == [1, 2]
-    assert zero_calls == [
-        (torch.int64, media.device),
-        (torch.bool, media.device),
-    ]
+    assert zero_calls == [(torch.int64, media.device), (torch.bool, media.device)]
     assert full_calls == [(torch.int64, media.device)]
     assert arange_calls == [media.device, media.device]
     assert to_calls == [((torch.int64,), {})] * 4
@@ -791,10 +769,7 @@ def test_group_violations_token_normalization_matches_clamp() -> None:
         .float()
     )
 
-    assert torch.equal(
-        _violated_group_counts(predictions, groups),
-        expected_violations,
-    )
+    assert torch.equal(_violated_group_counts(predictions, groups), expected_violations)
 
 
 def test_group_violations_and_acceptance_enforce_sudoku_token_rules() -> None:
@@ -828,11 +803,9 @@ def test_group_violations_and_acceptance_enforce_sudoku_token_rules() -> None:
     ]
     mismatched_given = media[:1].clone()
     mismatched_given[0, 0] = 3
-    assert accepted_grids(
-        solution.unsqueeze(0),
-        mismatched_given,
-        groups,
-    ).tolist() == [False]
+    assert accepted_grids(solution.unsqueeze(0), mismatched_given, groups).tolist() == [
+        False,
+    ]
     ten_token = torch.where(solution == 10)[0][0]
     invalid_digit = solution.clone()
     invalid_digit[ten_token] = 11
@@ -849,11 +822,7 @@ def test_group_violations_and_acceptance_enforce_sudoku_token_rules() -> None:
     )
     given_two = torch.zeros_like(solution).unsqueeze(0)
     given_two[0, two_token] = 2
-    assert accepted_grids(
-        alternate_two.unsqueeze(0),
-        given_two,
-        groups,
-    ).tolist() == [
+    assert accepted_grids(alternate_two.unsqueeze(0), given_two, groups).tolist() == [
         False,
     ]
     invalid_given = torch.zeros_like(solution).unsqueeze(0)
@@ -861,11 +830,7 @@ def test_group_violations_and_acceptance_enforce_sudoku_token_rules() -> None:
     assert accepted_grids(solution.unsqueeze(0), invalid_given, groups).tolist() == [
         True,
     ]
-    alternate = torch.where(
-        solution == 10,
-        9,
-        torch.where(solution == 9, 10, solution),
-    )
+    alternate = torch.where(solution == 10, 9, torch.where(solution == 9, 10, solution))
     ten_givens = torch.zeros_like(solution).unsqueeze(0)
     ten_givens[0, solution == 10] = 10
     assert accepted_grids(alternate.unsqueeze(0), ten_givens, groups).tolist() == [

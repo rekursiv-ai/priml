@@ -92,10 +92,7 @@ class TestTimer:
     def test_timer_elapsed_time(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test that elapsed time is recorded correctly."""
         readings = iter((10.0, 10.25))
-        monkeypatch.setattr(
-            "priml.logger.time.perf_counter",
-            lambda: next(readings),
-        )
+        monkeypatch.setattr("priml.logger.time.perf_counter", lambda: next(readings))
         timer = Timer("test")
         with timer:
             pass
@@ -111,10 +108,7 @@ class TestTimer:
         assert timer.description == "Timer"
         assert timer.start == timer.stop == timer.elapsed == 0
 
-        with (
-            patch.object(time, "perf_counter", side_effect=(10.0, 12.34567)),
-            timer,
-        ):
+        with patch.object(time, "perf_counter", side_effect=(10.0, 12.34567)), timer:
             pass
 
         assert timer.start == 10.0
@@ -132,10 +126,7 @@ class TestTimer:
 
     def test_timer_exception_propagation(self) -> None:
         """Test that exceptions are re-raised (line 53)."""
-        with (
-            pytest.raises(ValueError, match="test error"),
-            Timer("failing operation"),
-        ):
+        with pytest.raises(ValueError, match="test error"), Timer("failing operation"):
             raise ValueError("test error")
 
     def test_timer_custom_level(self, caplog: pytest.LogCaptureFixture) -> None:

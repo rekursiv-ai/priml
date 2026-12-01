@@ -74,10 +74,7 @@ from priml.baselines.craftax.world_model.model import (
     multi_hot_board,
     to_autocast_dtype,
 )
-from priml.baselines.craftax.world_model.train_step import (
-    WorldModelTrainStep,
-    wsd,
-)
+from priml.baselines.craftax.world_model.train_step import WorldModelTrainStep, wsd
 from priml.model.attention.flash4 import Flash4Varlen
 from priml.model.attention.kernel import SdpaVarlen
 from priml.model.custom_types import ChannelsInOutConfig
@@ -87,12 +84,7 @@ from priml.optimizers import CompositeOptimizer, FusedAdamW
 from priml.runtime import MultiProcess, SingleProcess
 from priml.train.custom_types import TrackerProtocol
 from priml.train.parallelism import DataParallel, NoParallel
-from priml.train.tracker import (
-    AsyncTracker,
-    FileTracker,
-    TrackerList,
-    WandbTracker,
-)
+from priml.train.tracker import AsyncTracker, FileTracker, TrackerList, WandbTracker
 from priml.train.train_loop import TrainLoop
 
 

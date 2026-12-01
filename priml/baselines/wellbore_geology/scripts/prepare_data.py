@@ -23,10 +23,7 @@ import io
 import logging
 import shutil
 
-from priml.baselines.wellbore_geology.data import (
-    discover_wells,
-    read_numeric_csv,
-)
+from priml.baselines.wellbore_geology.data import discover_wells, read_numeric_csv
 from priml.baselines.wellbore_geology.pipeline import WellboreStudy
 from priml.paths import validated_output_path
 

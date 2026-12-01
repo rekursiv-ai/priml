@@ -34,14 +34,9 @@ import torch
 
 from priml.baselines.craftax.world_model.baselines import report, tally
 from priml.baselines.craftax.world_model.batch import PackedBatch
-from priml.baselines.craftax.world_model.experiments import (
-    WorldModelLoop,
-)
+from priml.baselines.craftax.world_model.experiments import WorldModelLoop
 from priml.baselines.craftax.world_model.model import WorldModel
-from priml.baselines.craftax.world_model.scoring import (
-    autocast,
-    load_trained,
-)
+from priml.baselines.craftax.world_model.scoring import autocast, load_trained
 from priml.paths import validated_output_path
 
 

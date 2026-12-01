@@ -86,10 +86,7 @@ def test_the_bytes_and_boxes_are_consumed() -> None:
         allocated.append(tensor)
         return tensor
 
-    with patch(
-        "priml.data.processors.decode_batch.torch.empty",
-        side_effect=allocate,
-    ):
+    with patch("priml.data.processors.decode_batch.torch.empty", side_effect=allocate):
         out = _run(DecodeCropResizeBatch.Config(), _batch([(0, 0, 8, 8)]))
 
     image = _tensor(out, "image")
@@ -145,10 +142,7 @@ def test_flip_mirrors_each_image_with_probability_p() -> None:
     always = DecodeCropResizeBatch.Config()
     always.flip_p = 1.0
     plain = _tensor(_run(DecodeCropResizeBatch.Config(), _batch(crops)), "image")
-    with patch(
-        "priml.data.processors.decode_batch.cv2.flip",
-        wraps=cv2.flip,
-    ) as flip:
+    with patch("priml.data.processors.decode_batch.cv2.flip", wraps=cv2.flip) as flip:
         flipped = _tensor(_run(always, _batch(crops)), "image")
 
     assert flip.call_args is not None
@@ -158,10 +152,7 @@ def test_flip_mirrors_each_image_with_probability_p() -> None:
 
 def test_zero_random_draw_does_not_flip_at_zero_probability() -> None:
     crop: Crop = (0, 0, 40, 64)
-    with patch(
-        "priml.data.processors.decode_batch.random.random",
-        return_value=0.0,
-    ):
+    with patch("priml.data.processors.decode_batch.random.random", return_value=0.0):
         image = _tensor(
             _run(DecodeCropResizeBatch.Config(flip_p=0.0), _batch([crop])),
             "image",

@@ -234,9 +234,7 @@ def test_builder_expands_bins_into_physical_rows_sidecars_and_lookups() -> None:
     prior = {
         well: RelativeSurface(
             values=np.zeros(11, dtype=np.float32),
-            diagnostics={
-                "geo_nbr_distance": (np.arange(11) / 16).astype(np.float32),
-            },
+            diagnostics={"geo_nbr_distance": (np.arange(11) / 16).astype(np.float32)},
         )
         for well in ("bravo", "alpha")
     }
@@ -653,10 +651,7 @@ def test_surface_smoothing_keeps_short_wells_and_fits_each_well_separately() -> 
             rows=PredictionRows(
                 well_ids=("long", "short", *("long",) * 6, "short"),
                 submit_indices=np.arange(9, dtype=np.int64),
-                tvt=np.asarray(
-                    [quadratic[0], 7, *quadratic[1:], -3],
-                    dtype=np.float32,
-                ),
+                tvt=np.asarray([quadratic[0], 7, *quadratic[1:], -3], dtype=np.float32),
                 z=np.zeros(9, dtype=np.float32),
                 target=None,
             ),
@@ -1020,11 +1015,7 @@ def test_complete_arrow_round_trip_preserves_all_column_bits(
         (table.rows.submit_indices, table.rows.tvt, table.rows.z, table.rows.target),
         strict=True,
     ):
-        np.testing.assert_array_equal(
-            actual,
-            expected,
-            strict=True,
-        )
+        np.testing.assert_array_equal(actual, expected, strict=True)
     assert list(restored.diagnostics) == list(table.diagnostics)
     for name in table.diagnostics:
         np.testing.assert_array_equal(

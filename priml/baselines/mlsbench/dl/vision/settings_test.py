@@ -29,10 +29,7 @@ if TYPE_CHECKING:
 
 @pytest.mark.parametrize(
     ("switch", "dataset"),
-    [
-        (settings.vgg16bn_cifar100, "cifar100"),
-        (settings.mobilenetv2_fmnist, "fmnist"),
-    ],
+    [(settings.vgg16bn_cifar100, "cifar100"), (settings.mobilenetv2_fmnist, "fmnist")],
 )
 def test_a_setting_changes_only_the_network_and_the_dataset(
     switch: Callable[[VisionTrainLoop], VisionTrainLoop],

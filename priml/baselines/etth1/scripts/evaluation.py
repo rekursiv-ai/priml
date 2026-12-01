@@ -92,10 +92,7 @@ def main() -> int:
         checkpoint = checkpoint / f"step_{from_plain(best['step'], int):08d}.pt"
     protected.append(checkpoint)
     output_path = (
-        validated_output_path(
-            flags.output,
-            protected=protected,
-        )
+        validated_output_path(flags.output, protected=protected)
         if flags.output is not None
         else None
     )

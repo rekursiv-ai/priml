@@ -277,10 +277,7 @@ def test_arc_grid_conversion_and_hash_pin_representation() -> None:
         grid_hash(converted)
         == "a750ba5a2068b0397c923082fade87163159a5825e65dc7e5e13e2874b939119"
     )
-    with pytest.raises(
-        ValueError,
-        match=re.escape("ARC grid colors must be in 0..9."),
-    ):
+    with pytest.raises(ValueError, match=re.escape("ARC grid colors must be in 0..9.")):
         arc_grid_to_np([[0, 256]], max_grid=3)
     with pytest.raises(
         ValueError,
@@ -289,10 +286,7 @@ def test_arc_grid_conversion_and_hash_pin_representation() -> None:
         arc_grid_to_np([[0, 1, 2, 3]], max_grid=3)
     with pytest.raises(ValueError, match=re.escape("Expected grid.ndim == 2.")):
         grid_hash(np.array([1, 2], dtype=np.uint8))
-    with pytest.raises(
-        ValueError,
-        match=re.escape("Expected grid.dtype == np.uint8."),
-    ):
+    with pytest.raises(ValueError, match=re.escape("Expected grid.dtype == np.uint8.")):
         grid_hash(np.array([[1, 2]], dtype=np.int64))
 
 

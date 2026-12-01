@@ -35,9 +35,7 @@ def export_tokenizer(learned: Sequence[str], *, split_pattern: str) -> Tokenizer
             "Learned pieces span two or more bytes; single bytes are built in.",
         )
     tokenizer = Tokenizer(
-        models.Unigram(
-            [(piece, -1.0) for piece in [*bytes_in_order, *learned]],
-        ),
+        models.Unigram([(piece, -1.0) for piece in [*bytes_in_order, *learned]]),
     )
     tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
         [

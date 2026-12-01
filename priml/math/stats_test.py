@@ -395,11 +395,7 @@ def test_pca_power_zero_tol_uses_only_endpoint_rayleigh_estimates(
         return (basis * (sigma @ basis)).sum(dim=0)
 
     estimates = Mock(side_effect=rayleigh)
-    monkeypatch.setattr(
-        "priml.math.stats._rayleigh",
-        estimates,
-        raising=False,
-    )
+    monkeypatch.setattr("priml.math.stats._rayleigh", estimates, raising=False)
     pca_power(_power_input(), num_iters=4, tol=0.0)
     assert estimates.call_count == 2
 
@@ -448,10 +444,7 @@ def test_pca_power_convergence_keeps_column_reductions(
 def test_pca_power_convergence_uses_a_strict_tolerance_boundary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    bases = (
-        torch.eye(2),
-        torch.tensor([[1.0, 0.0], [1.0, 0.0]]),
-    )
+    bases = (torch.eye(2), torch.tensor([[1.0, 0.0], [1.0, 0.0]]))
     calls = 0
 
     def qr(matrix: Tensor) -> tuple[Tensor, Tensor]:
@@ -477,10 +470,7 @@ def test_pca_accepts_injected_decompose():
     """A partial binds the power iteration's knobs without touching ``pca``."""
     torch.manual_seed(7)
     x = torch.randn(100, 8)
-    vals, vecs = pca(
-        x,
-        decompose=functools.partial(pca_power, num_iters=50, tol=1e-6),
-    )
+    vals, vecs = pca(x, decompose=functools.partial(pca_power, num_iters=50, tol=1e-6))
     assert vals.shape == (8,)
     assert vecs.shape == (8, 8)
 
@@ -803,12 +793,7 @@ def test_entropy_logits_mean_all_to_all_normalizes_multi_axis_events():
     log_q = torch.log_softmax(y.reshape(2, 3, 20), dim=-1).reshape_as(y)
     log_mean_q = torch.logsumexp(log_q, dim=(0, 1)) - math.log(6)
     expected = -(mean_p * log_mean_q).sum(dim=event_dims)
-    actual = entropy_logits_mean_all_to_all(
-        x,
-        y,
-        dim=event_dims,
-        dim_mean=None,
-    )
+    actual = entropy_logits_mean_all_to_all(x, y, dim=event_dims, dim_mean=None)
     assert torch.equal(actual, expected)
 
 
@@ -840,10 +825,7 @@ def test_entropy_logits_mean_all_to_all_forwards_world_size(
     partial = torch.logsumexp(log_q, dim=1, keepdim=True)
     log_mean_q = torch.logsumexp(torch.stack((partial, partial + 0.5)), dim=0)
     log_mean_q -= math.log(6)
-    torch.testing.assert_close(
-        actual,
-        -(mean_p * log_mean_q).sum(dim=-1, keepdim=True),
-    )
+    torch.testing.assert_close(actual, -(mean_p * log_mean_q).sum(dim=-1, keepdim=True))
 
 
 def test_entropy_logits_mean_all_to_all_preserves_middle_mean_axis():
@@ -865,11 +847,7 @@ def test_entropy_logits_mean_all_to_all_preserves_middle_mean_axis():
 
 def test_jsd_nonleading_ensemble_and_event_dims():
     logits = torch.tensor(
-        [
-            [[0.0, 1.0], [2.0, 0.0]],
-            [[1.0, 0.0], [0.0, 2.0]],
-            [[2.0, 1.0], [1.0, 0.0]],
-        ],
+        [[[0.0, 1.0], [2.0, 0.0]], [[1.0, 0.0], [0.0, 2.0]], [[2.0, 1.0], [1.0, 0.0]]],
     )
     logp = torch.log_softmax(logits, dim=2)
     probs = logp.exp()
@@ -934,10 +912,7 @@ def test_householder_qr_reconstructs_rectangular_matrix_and_preserves_metadata(
     torch.testing.assert_close(q.T @ q, torch.eye(3, dtype=torch.float64))
     assert q.dtype == mat.dtype
     assert q.device == mat.device
-    assert eye.call_args_list[0].kwargs == {
-        "device": mat.device,
-        "dtype": mat.dtype,
-    }
+    assert eye.call_args_list[0].kwargs == {"device": mat.device, "dtype": mat.dtype}
 
 
 def test_householder_qr_sign_choice_avoids_cancellation():
@@ -954,10 +929,7 @@ def test_householder_qr_sign_choice_avoids_cancellation():
 
 def test_householder_qr_uses_strict_scaled_zero_threshold():
     epsilon = torch.finfo(torch.float32).eps
-    matrix = torch.tensor(
-        [[epsilon, 0.0, 0.0], [0.0, 0.0, 0.0]],
-        dtype=torch.float32,
-    )
+    matrix = torch.tensor([[epsilon, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float32)
     _, r = _householder_qr(matrix)
     expected = torch.tensor(
         [[-epsilon, 0.0, 0.0], [0.0, 0.0, 0.0]],

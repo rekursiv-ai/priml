@@ -28,10 +28,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 
-__all__ = [
-    "BatchedEnvironmentProtocol",
-    "EnvironmentStep",
-]
+__all__ = ["BatchedEnvironmentProtocol", "EnvironmentStep"]
 
 
 class EnvironmentStep(Protocol):

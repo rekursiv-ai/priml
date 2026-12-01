@@ -14,10 +14,7 @@ import pytest
 import torch
 
 from priml.baselines.mlsbench.tl.machine_unlearning import reference
-from priml.baselines.mlsbench.tl.machine_unlearning.experiments import (
-    exp000,
-    exp004,
-)
+from priml.baselines.mlsbench.tl.machine_unlearning.experiments import exp000, exp004
 from priml.baselines.mlsbench.tl.machine_unlearning.unlearning import (
     seed_like_the_reference,
 )

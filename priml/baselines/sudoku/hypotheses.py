@@ -179,10 +179,7 @@ class HypothesisRecursion(LatentRecursion):
 
         """
         block = self.reasoning[0]
-        if not isinstance(block, TransformerBlock) or not isinstance(
-            block.ffn,
-            SwiGLU,
-        ):
+        if not isinstance(block, TransformerBlock) or not isinstance(block.ffn, SwiGLU):
             raise TypeError(
                 "HypothesisRecursion requires a TransformerBlock with a SwiGLU FFN.",
             )

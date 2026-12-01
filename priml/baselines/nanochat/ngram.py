@@ -17,12 +17,7 @@ from torch.nn import functional
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    traffic,
-)
+from priml.cost import Cost, cost, elementwise_cost, traffic
 from priml.kernel import jit_kernel
 from priml.model.embedding import Embedding
 from priml.model.narrow_embedding import NarrowEmbedding

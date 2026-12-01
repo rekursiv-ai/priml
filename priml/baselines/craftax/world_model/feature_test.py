@@ -766,12 +766,7 @@ def test_after_new_weights_a_rebuilt_engine_reads_every_context_under_them(
             layers=2,
             windows=[windows[row][t] for row in range(rows) for t in times],
         )
-        torch.testing.assert_close(
-            got[:, times].flatten(0, 1),
-            want,
-            rtol=0,
-            atol=2e-6,
-        )
+        torch.testing.assert_close(got[:, times].flatten(0, 1), want, rtol=0, atol=2e-6)
 
 
 def test_last_decisions_hold_each_contexts_frames_and_the_actions_before_them() -> None:
@@ -886,11 +881,7 @@ def test_trained_weights_restore_the_checkpoint(
 
 @pytest.mark.parametrize(
     ("t_max", "keep", "hook", "match"),
-    [
-        (16, 4, 5, "hook_interval=5"),
-        (16, 0, 1, "keep=0"),
-        (16, 9, 1, "keep=9"),
-    ],
+    [(16, 4, 5, "hook_interval=5"), (16, 0, 1, "keep=0"), (16, 9, 1, "keep=9")],
 )
 def test_a_window_that_cannot_hold_a_block_is_refused(
     t_max: int,

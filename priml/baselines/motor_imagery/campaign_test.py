@@ -50,11 +50,7 @@ from priml.model.pool import AvgPool2d
 from priml.optimizers.lr_schedule import RecursiveCosine
 from priml.runtime import SingleProcess, runtime_initialized
 from priml.testing.bfb import host_agnostic_numerics, portable_half_precision
-from priml.testing.golden import (
-    NativeDraws,
-    PinnedRandom,
-    read_tensors,
-)
+from priml.testing.golden import NativeDraws, PinnedRandom, read_tensors
 from priml.timer import CheckpointableStepTimer
 from priml.train.ema import EMA
 
@@ -85,10 +81,7 @@ def test_training_before_the_next_ensemble_constructor_changes_initial_state() -
             models: list[torch.nn.Module] = []
             records: list[dict[str, Tensor]] = []
             before: list[Tensor] = []
-            with (
-                host_agnostic_numerics(),
-                torch.no_grad(),
-            ):
+            with host_agnostic_numerics(), torch.no_grad():
                 for config in cfg.ensemble:
                     before.append(torch.get_rng_state())
                     model = _build_cpu(config)
@@ -298,12 +291,7 @@ def test_synthetic_input_reconstructs_the_original_trial_fixtures() -> None:
         for index in range(4)
     ]
     expected_testing = [
-        Trial(
-            subject="S008",
-            trial_id=0,
-            label=-1,
-            windows=expected_testing_windows,
-        ),
+        Trial(subject="S008", trial_id=0, label=-1, windows=expected_testing_windows),
     ]
     for actual, expected in (
         (first_training, expected_training),
@@ -754,18 +742,11 @@ def test_cpu_construction_preserves_complete_model_and_random_state(
     config.channels_hidden = 2
     if isinstance(config, (MultiScaleEEGNet.Config, AttentionEEGNet.Config)):
         config.channels_projection = 2
-    with (
-        torch.device("cpu"),
-        host_agnostic_numerics(),
-        PinnedRandom() as pins,
-    ):
+    with torch.device("cpu"), host_agnostic_numerics(), PinnedRandom() as pins:
         expected = model_record(config.make(), prefix="model")
         expected.update(random_record(pins))
         expected["rng"] = torch.get_rng_state()
-    with (
-        host_agnostic_numerics(),
-        PinnedRandom() as pins,
-    ):
+    with host_agnostic_numerics(), PinnedRandom() as pins:
         with torch.device(default):
             model = _build_cpu(config)
         actual = model_record(model, prefix="model")
@@ -1003,9 +984,7 @@ def test_campaign_rejects_missing_data_and_passthrough_arguments(
         campaign.run("--unknown")
 
 
-def test_actual_priml_loop_matches_the_step_golden(
-    tmp_path: Path,
-) -> None:
+def test_actual_priml_loop_matches_the_step_golden(tmp_path: Path) -> None:
     cfg = exp_smoke()
     # The full-cohort loop never evaluates, so its draws match the train/ golden's.
     cfg.validation.runtime = SingleProcess.Config(device="cpu")
@@ -1018,10 +997,7 @@ def test_actual_priml_loop_matches_the_step_golden(
     model_cfg.channels_in = 3
     model_cfg.num_samples = 100
     model_cfg.channels_hidden = model_cfg.channels_projection = 2
-    with (
-        host_agnostic_numerics(),
-        PinnedRandom() as pins,
-    ):
+    with host_agnostic_numerics(), PinnedRandom() as pins:
         model = model_cfg.make()
         # Every network's Conv2d requires a singleton input plane; labels are binary.
         media = torch.arange(4 * 3 * 100).reshape(4, 3, 100).float() / 100
@@ -1185,10 +1161,7 @@ def test_fixed_validation_people_are_the_only_fold_and_remain_disjoint(
     cfg.make().run()
     state = cast(
         "dict[str, Tensor]",
-        torch.load(
-            Path(cfg.working_dir) / "fold-0.pt",
-            weights_only=True,
-        ),
+        torch.load(Path(cfg.working_dir) / "fold-0.pt", weights_only=True),
     )
     assert set(state["best_trials"].tolist()) == {1, 3}
     assert {path.name for path in Path(cfg.working_dir).glob("fold-*.pt")} == {

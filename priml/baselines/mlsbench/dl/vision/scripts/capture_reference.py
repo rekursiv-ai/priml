@@ -264,10 +264,7 @@ def compare_task_settings(
             spec = reference.SETTINGS[setting]
             if spec.dataset == "cifar100":
                 continue
-            batches = upstream.upstream_batches(
-                scripts[pristine],
-                dataset=spec.dataset,
-            )
+            batches = upstream.upstream_batches(scripts[pristine], dataset=spec.dataset)
             decoded = reference.decode_batches(
                 batches[0],
                 config=spec.experiment().dataset,
@@ -563,10 +560,7 @@ def compare_full_size(
 
 # The two networks name their layers differently; the order is the same, and is itself
 # part of what is compared.
-def compare_states(
-    theirs: dict[str, Tensor],
-    ours: dict[str, Tensor],
-) -> list[str]:
+def compare_states(theirs: dict[str, Tensor], ours: dict[str, Tensor]) -> list[str]:
     """Compare two states tensor by tensor in registration order.
 
     Args:
@@ -619,9 +613,7 @@ def compare_lockstep(
         ours: list[dict[str, Tensor]] = []
         _ = run(name, states=ours)
         if len(ours) != len(theirs):
-            report.append(
-                f"lockstep/{name}: {len(ours)} updates against {len(theirs)}",
-            )
+            report.append(f"lockstep/{name}: {len(ours)} updates against {len(theirs)}")
         # Not strict: a count mismatch is reported above, and the updates both
         # runs made are still compared.
         for index, (want, got) in enumerate(zip(theirs, ours, strict=False), start=1):

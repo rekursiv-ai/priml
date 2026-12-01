@@ -380,11 +380,7 @@ class SwiGLU(nn.Module):
             # With a norm the branch is ``factor(g) * norm(g * x)``, so the
             # nonlinearity paid for is the factor alone; without one, the act.
             nonlinearity = FACTORS[self.act] if self.norm is not None else self.act
-            act = cost(
-                nonlinearity,
-                channels=self.channels_hidden * rows,
-                dtype=dt,
-            )
+            act = cost(nonlinearity, channels=self.channels_hidden * rows, dtype=dt)
             # Each product is one multiply forward and two backward.
             products = int(self.gate) + int(self.norm is not None)
             scalar = elementwise_cost(
@@ -592,8 +588,6 @@ class _SwiGLUParallel(ParallelStyle):
                     output_layouts=Shard(-1),
                     use_local_output=False,
                 ),
-                "down_proj": RowwiseParallel(
-                    input_layouts=Shard(-1),
-                ),
+                "down_proj": RowwiseParallel(input_layouts=Shard(-1)),
             },
         )

@@ -60,9 +60,7 @@ from priml.baselines.craftax.world_model.capture.control import (
     halt,
     started,
 )
-from priml.baselines.craftax.world_model.snapshots import (
-    verify_snapshots,
-)
+from priml.baselines.craftax.world_model.snapshots import verify_snapshots
 from priml.paths import resolve_working_dir
 
 
@@ -223,10 +221,7 @@ class ReplayVerifier:
         self.log.parent.mkdir(parents=True, exist_ok=True)
         self.verified: set[str] = (
             {
-                from_plain(
-                    json_loads(text, dict[str, object])["shard"],
-                    str,
-                )
+                from_plain(json_loads(text, dict[str, object])["shard"], str)
                 for text in self.log.read_text().splitlines()
             }
             if self.log.exists()

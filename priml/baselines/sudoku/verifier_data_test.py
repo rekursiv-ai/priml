@@ -223,9 +223,7 @@ def _rebind_digest(harvest: Path) -> None:
         "dict[str, list[dict[str, object]]]",
         json.loads(manifest.read_text()),
     )
-    fields["shards"][0]["sha256"] = file_sha256(
-        harvest / "shard-00000.npz",
-    )
+    fields["shards"][0]["sha256"] = file_sha256(harvest / "shard-00000.npz")
     manifest.write_text(json.dumps(fields))
 
 

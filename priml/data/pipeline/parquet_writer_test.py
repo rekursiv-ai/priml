@@ -15,10 +15,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
-from priml.data.pipeline.parquet_writer import (
-    BufferProcessor,
-    ParquetMergeWriter,
-)
+from priml.data.pipeline.parquet_writer import BufferProcessor, ParquetMergeWriter
 from priml.data.processors.fields import FieldRenameKeys
 
 
@@ -29,10 +26,7 @@ if TYPE_CHECKING:
 def test_field_remapper_rename():
     """Test renaming fields."""
     remapper = FieldRenameKeys.Config(
-        mappings={
-            "original_width": "width",
-            "original_height": "height",
-        },
+        mappings={"original_width": "width", "original_height": "height"},
     ).make()
 
     samples: list[dict[str, object]] = [
@@ -48,9 +42,7 @@ def test_field_remapper_rename():
 
 def test_field_remapper_missing_field():
     """Test that missing source fields are handled gracefully."""
-    remapper = FieldRenameKeys.Config(
-        mappings={"original_width": "width"},
-    ).make()
+    remapper = FieldRenameKeys.Config(mappings={"original_width": "width"}).make()
 
     samples: list[dict[str, object]] = [{"other_field": 100}]
 
@@ -62,9 +54,7 @@ def test_field_remapper_missing_field():
 
 def test_field_copier_copies_fields():
     """Test copying fields to new names (same as rename but keeps both)."""
-    remapper = FieldRenameKeys.Config(
-        mappings={"source": "target"},
-    ).make()
+    remapper = FieldRenameKeys.Config(mappings={"source": "target"}).make()
 
     samples: list[dict[str, object]] = [{"source": "value"}]
     results = list(remapper(iter(samples)))
@@ -74,13 +64,9 @@ def test_field_copier_copies_fields():
 
 def test_field_remapper_overwrite_existing():
     """Test that rename overwrites existing fields."""
-    remapper = FieldRenameKeys.Config(
-        mappings={"source": "target"},
-    ).make()
+    remapper = FieldRenameKeys.Config(mappings={"source": "target"}).make()
 
-    samples: list[dict[str, object]] = [
-        {"source": "new_value", "target": "old_value"},
-    ]
+    samples: list[dict[str, object]] = [{"source": "new_value", "target": "old_value"}]
     results = list(remapper(iter(samples)))
 
     assert results[0]["target"] == "new_value"
@@ -114,10 +100,7 @@ def test_parquet_merge_writer_logs_each_write_phase(
     parquet_path = tmp_path / "test.parquet"
     pq.write_table(pa.table({"key": ["a", "b"]}), parquet_path)
 
-    ParquetMergeWriter.Config().make().write(
-        parquet_path,
-        {"a": {"new_field": 10}},
-    )
+    ParquetMergeWriter.Config().make().write(parquet_path, {"a": {"new_field": 10}})
 
     assert [record.getMessage() for record in caplog.records] == [
         "ParquetMergeWriter: Writing 1 samples to test.parquet",

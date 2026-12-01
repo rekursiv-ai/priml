@@ -7,10 +7,7 @@ marks its rows as branches.
 
 from __future__ import annotations
 
-from typing import (
-    Final,
-    cast,
-)
+from typing import Final, cast
 
 import math
 

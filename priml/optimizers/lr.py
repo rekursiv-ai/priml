@@ -68,10 +68,7 @@ def remember_initial_lrs(optimizers: Iterable[HasParamGroups]) -> None:
             _remember_initial_lr(group)
 
 
-def apply_lr_scale(
-    optimizers: Iterable[HasParamGroups],
-    scale: float,
-) -> None:
+def apply_lr_scale(optimizers: Iterable[HasParamGroups], scale: float) -> None:
     """Apply an LR multiplier to optimizer groups.
 
     Takes the narrowest shape it uses rather than ``torch.optim.Optimizer``:

@@ -24,10 +24,7 @@ from priml.baselines.nanochat.model import (
     OutputNormFeedForward,
     ScaledSoftCap,
 )
-from priml.baselines.nanochat.optimizers import (
-    BiasCorrectedRMSProp,
-    FFNScaledNorMuon,
-)
+from priml.baselines.nanochat.optimizers import BiasCorrectedRMSProp, FFNScaledNorMuon
 from priml.baselines.nanochat.train_step import (
     NanoChatTrainStep,
     matrix_parameters,
@@ -73,10 +70,7 @@ def test_reference_metric_accepts_single_byte_denominators(
     )
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda: 1)
-    assert metric.compute() == {
-        "bpb": 6 / math.log(2),
-        "literal_bpb": 6 / math.log(2),
-    }
+    assert metric.compute() == {"bpb": 6 / math.log(2), "literal_bpb": 6 / math.log(2)}
 
 
 def test_reference_metric_refuses_a_sharded_evaluation_at_its_first_batch(
@@ -257,10 +251,7 @@ def test_bounded_loss_requires_a_matching_symmetric_readout(capped: bool) -> Non
         config.make()
 
 
-@pytest.mark.parametrize(
-    "step_type",
-    [NanoChatTrainStep, train_step.NgramTrainStep],
-)
+@pytest.mark.parametrize("step_type", [NanoChatTrainStep, train_step.NgramTrainStep])
 def test_loading_is_charged_to_the_update_it_feeds(
     step_type: type[NanoChatTrainStep],
 ) -> None:

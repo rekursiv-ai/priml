@@ -19,9 +19,7 @@ from priml.baselines.mlsbench.dl.multitask import reference
 from priml.baselines.mlsbench.dl.multitask.data import COARSE_OF_FINE
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
-from priml.baselines.mlsbench.dl.vision.upstream_test import (
-    assert_port_record_joins,
-)
+from priml.baselines.mlsbench.dl.vision.upstream_test import assert_port_record_joins
 from priml.testing.golden import mismatches, read_tensors
 
 
@@ -30,9 +28,7 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
-    from priml.baselines.mlsbench.dl.multitask.experiments import (
-        MultiTaskTrainLoop,
-    )
+    from priml.baselines.mlsbench.dl.multitask.experiments import MultiTaskTrainLoop
     from priml.baselines.mlsbench.dl.multitask.train_step import MultiTaskStep
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -60,10 +56,7 @@ def test_every_combination_matches_its_script_on_fixed_losses() -> None:
 
 
 def test_the_superclass_map_matches_the_script() -> None:
-    assert_exact(
-        stored("data/"),
-        {"data/coarse_of_fine": torch.tensor(COARSE_OF_FINE)},
-    )
+    assert_exact(stored("data/"), {"data/coarse_of_fine": torch.tensor(COARSE_OF_FINE)})
 
 
 def test_the_schedule_and_best_accuracy_match_the_script() -> None:
@@ -159,9 +152,7 @@ def test_two_updates_at_each_setting_match_the_script(key: str) -> None:
         pytest.param("vgg16bn-cifar100mt", marks=pytest.mark.compute_training),
     ],
 )
-def test_each_settings_full_networks_and_recipe_match_the_script(
-    setting: str,
-) -> None:
+def test_each_settings_full_networks_and_recipe_match_the_script(setting: str) -> None:
     assert_exact(
         stored_settings(f"settings/{setting}/"),
         reference.setting_record(setting),

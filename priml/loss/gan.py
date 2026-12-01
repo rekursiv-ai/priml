@@ -9,11 +9,7 @@ from torch import nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    reduction_cost,
-    traffic,
-)
+from priml.cost import Cost, reduction_cost, traffic
 
 
 if TYPE_CHECKING:

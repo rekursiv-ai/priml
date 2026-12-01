@@ -14,10 +14,7 @@ from priml.baselines.tmax.data import TMaxRolloutData
 from priml.baselines.tmax.live import LiveTMaxRolloutData, _records_from_payload
 from priml.baselines.tmax.rollouts import RolloutRecord
 from priml.baselines.tmax.scripts.rollout_writer import RolloutWriter
-from priml.baselines.tmax.scripts.runner import (
-    CollectionSession,
-    RunnerConfig,
-)
+from priml.baselines.tmax.scripts.runner import CollectionSession, RunnerConfig
 from priml.baselines.tmax.scripts.weight_sync import WeightSync
 
 
@@ -55,15 +52,9 @@ def _records(step: int) -> list[RolloutRecord]:
     ]
 
 
-def test_live_loader_syncs_between_updates(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_live_loader_syncs_between_updates(monkeypatch: pytest.MonkeyPatch) -> None:
     # The new policy reaches the engines before the next update is collected.
-    runner = RunnerConfig(
-        num_updates=2,
-        num_prompts=1,
-        samples_per_prompt=2,
-    )
+    runner = RunnerConfig(num_updates=2, num_prompts=1, samples_per_prompt=2)
     config = LiveTMaxRolloutData.Config(
         working_dir="/unused",
         records_per_update=2,
@@ -181,10 +172,7 @@ def test_live_resume_rejects_a_cursor_that_disagrees_with_the_learner() -> None:
     )
     data = config.make()
     data.bind_step(
-        cast(
-            "TrainStepProtocol",
-            SimpleNamespace(pad_token_id=0, global_step=2),
-        ),
+        cast("TrainStepProtocol", SimpleNamespace(pad_token_id=0, global_step=2)),
     )
     data.load_state_dict({"next_step": 3})
     with pytest.raises(ValueError, match="cursor does not match"):
@@ -201,10 +189,7 @@ def test_live_runtime_rejects_a_different_prompt_group_size() -> None:
     )
     data = config.make()
     data.bind_step(
-        cast(
-            "TrainStepProtocol",
-            SimpleNamespace(pad_token_id=0, global_step=0),
-        ),
+        cast("TrainStepProtocol", SimpleNamespace(pad_token_id=0, global_step=0)),
     )
     with pytest.raises(ValueError, match="num_samples_per_prompt"):
         data._ensure_runtime()
@@ -233,9 +218,7 @@ def test_live_runtime_primes_prompts_after_the_weight_sync(
         return SimpleNamespace(
             ray=SimpleNamespace(
                 _private=SimpleNamespace(
-                    services=SimpleNamespace(
-                        get_node_ip_address=lambda: "127.0.0.1",
-                    ),
+                    services=SimpleNamespace(get_node_ip_address=lambda: "127.0.0.1"),
                 ),
             ),
             utils=SimpleNamespace(find_free_port=lambda: 29_500),
@@ -249,9 +232,7 @@ def test_live_runtime_primes_prompts_after_the_weight_sync(
             events.append(f"restore-loader-{state['position']}")
 
         return SimpleNamespace(
-            iter_dataloader=SimpleNamespace(
-                load_state_dict=load_state_dict,
-            ),
+            iter_dataloader=SimpleNamespace(load_state_dict=load_state_dict),
         )
 
     class _WeightSync:
@@ -318,10 +299,7 @@ def test_live_runtime_primes_prompts_after_the_weight_sync(
     )
     data = config.make()
     data.bind_step(
-        cast(
-            "TrainStepProtocol",
-            SimpleNamespace(pad_token_id=0, global_step=0),
-        ),
+        cast("TrainStepProtocol", SimpleNamespace(pad_token_id=0, global_step=0)),
     )
     data.load_state_dict({"next_step": 0, "prompt_loader": {"position": 9}})
     monkeypatch.setattr(data, "_sync_latest_policy", sync_initial)
@@ -407,11 +385,7 @@ def test_live_replays_committed_step_without_priming(
     def fail_prime(*_args: object) -> None:
         pytest.fail("replay must not prime")
 
-    monkeypatch.setattr(
-        live,
-        "prime_prompts",
-        fail_prime,
-    )
+    monkeypatch.setattr(live, "prime_prompts", fail_prime)
     assert data._records_for_next_step() == _records(0)
 
 
@@ -466,11 +440,7 @@ def test_live_primes_once_and_commits_captured_cursor(
     def prime(*_args: object) -> None:
         primes.append(1)
 
-    monkeypatch.setattr(
-        live,
-        "prime_prompts",
-        prime,
-    )
+    monkeypatch.setattr(live, "prime_prompts", prime)
 
     def records_for_update(
         session: CollectionSession,
@@ -483,11 +453,7 @@ def test_live_primes_once_and_commits_captured_cursor(
         assert max_result_age_steps == runner.async_steps
         return [cast("dict[str, object]", asdict(record)) for record in _records(step)]
 
-    monkeypatch.setattr(
-        live,
-        "records_for_update",
-        records_for_update,
-    )
+    monkeypatch.setattr(live, "records_for_update", records_for_update)
 
     data._records_for_next_step()
     data._next_step = 1
@@ -821,9 +787,7 @@ def test_load_state_dict_accepts_a_checkpoint_without_a_prompt_cursor() -> None:
     assert data._prompt_loader_state is None
 
 
-def test_live_config_rejects_a_non_live_config(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_live_config_rejects_a_non_live_config(monkeypatch: pytest.MonkeyPatch) -> None:
     data = _live_data()
     monkeypatch.setattr(data, "config", TMaxRolloutData.Config(working_dir="/unused"))
     with pytest.raises(TypeError, match="non-live config"):

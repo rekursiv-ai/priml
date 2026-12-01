@@ -416,9 +416,7 @@ def test_composed_sparse_prefix_builds_padded_prefix(residual_gate: bool) -> Non
 
 
 @pytest.mark.parametrize("gated", [False, True])
-def test_composed_prefix_matches_nonzero_closed_form_and_gradients(
-    gated: bool,
-) -> None:
+def test_composed_prefix_matches_nonzero_closed_form_and_gradients(gated: bool) -> None:
     """Check nonzero FiLM, slot, sparse residual, gate, and gradient paths."""
     config = ComposedSparsePrefix.Config(channels_out=21, num_tokens=2)
     config.forward_dtype = torch.float32
@@ -496,17 +494,7 @@ def test_composed_prefix_matches_nonzero_closed_form_and_gradients(
     slots = composition.slot_embeddings.expand(3, -1, -1, -1)
     # CategorySlotFiLM.forward mirrors the released single-head slot layout;
     # widening this gather would test a different stored-state geometry.
-    indices = (
-        inputs["slot_permutation"]
-        .unsqueeze(1)
-        .unsqueeze(-1)
-        .expand(
-            -1,
-            1,
-            -1,
-            2,
-        )
-    )
+    indices = inputs["slot_permutation"].unsqueeze(1).unsqueeze(-1).expand(-1, 1, -1, 2)
     slots = torch.gather(slots, 2, indices)
     colorperm = torch.cat(
         [composition.slot_base.expand(3, -1), slots.flatten(start_dim=2).squeeze(1)],

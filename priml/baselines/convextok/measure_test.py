@@ -25,19 +25,11 @@ import pytest
 import torch
 
 from priml.baselines.convextok.export import export_tokenizer
-from priml.baselines.convextok.measure import (
-    MAXRSS_UNIT_BYTES,
-    MeasuredFit,
-    Metrics,
-)
+from priml.baselines.convextok.measure import MAXRSS_UNIT_BYTES, MeasuredFit, Metrics
 from priml.baselines.convextok.prepare import ConvexTokPreparation, Fit
 from priml.baselines.convextok.prepare_test import fixture_config
 from priml.baselines.convextok.program import LinearProgram
-from priml.baselines.convextok.testing import (
-    TESTDATA,
-    Pretokens,
-    Vocab,
-)
+from priml.baselines.convextok.testing import TESTDATA, Pretokens, Vocab
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -102,10 +94,9 @@ def test_known_solution_pins_objective_infeasibility_and_diff(tmp_path: Path) ->
         set(json_loads((TESTDATA / "vocab.json").read_text(), Vocab)["det"])
         - set(pre_tokenizers.ByteLevel.alphabet()),
     )
-    export_tokenizer(
-        learned,
-        split_pattern=config.preparation.split_pattern,
-    ).save(str(reference))
+    export_tokenizer(learned, split_pattern=config.preparation.split_pattern).save(
+        str(reference),
+    )
     config.preparation.presolve = None
     config.preparation.solver = _Zeros.Config()
     config.reference = Path("/reference.json")
@@ -327,12 +318,7 @@ def _npz(name: str) -> np.lib.npyio.NpzFile:
     return loaded
 
 
-def _golden_matrix(
-    golden: np.lib.npyio.NpzFile,
-    *,
-    name: str,
-    rows: int,
-) -> Tensor:
+def _golden_matrix(golden: np.lib.npyio.NpzFile, *, name: str, rows: int) -> Tensor:
     """Upstream's SciPy CSR block, dense, independent of ``build_program``."""
     indptr, indices, data = (
         torch.from_numpy(golden[f"{name}_{part}"])

@@ -49,19 +49,14 @@ from priml.baselines.casmi2026.scripts import (
     rdkit_backend,
     reaction_data,
 )
-from priml.baselines.casmi2026.scripts.derivation_chemistry import (
-    DerivationChemistry,
-)
+from priml.baselines.casmi2026.scripts.derivation_chemistry import DerivationChemistry
 from priml.baselines.casmi2026.scripts.derivatives import (
     Derivative,
     DerivativeGenerator,
 )
 from priml.baselines.casmi2026.scripts.graph_properties import atom_properties
 from priml.baselines.casmi2026.scripts.products import unique_products
-from priml.baselines.casmi2026.scripts.rdkit_backend import (
-    Chemistry,
-    MolecularContext,
-)
+from priml.baselines.casmi2026.scripts.rdkit_backend import Chemistry, MolecularContext
 from priml.baselines.casmi2026.testing import (
     identity_fingerprints,
     identity_rows,
@@ -418,9 +413,7 @@ def test_identity_types_partial_failures_and_restricted_numpy_loading(
         IdentityTable.Config(working_dir=tmp_path).make()
 
 
-def test_complete_provided_pool_and_library_state(
-    tmp_path: Path,
-) -> None:
+def test_complete_provided_pool_and_library_state(tmp_path: Path) -> None:
     counts = np.array([3, 7, 4, 5, 7, 1, 6, 4, 5], dtype=np.int32)
     offsets = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
     np.save(tmp_path / "spec_off.npy", offsets)
@@ -765,10 +758,7 @@ def test_merging_keeps_the_stronger_near_duplicate_then_caps_by_intensity() -> N
     assert _merged([([10, 10.004, 20], [1, 2, 4])]) == later
     assert _merged([([10, 10.004], [2, 1])]) == [[10.0], [1.0]]
     # Each spectrum normalizes by its own base peak before the two merge.
-    assert _merged([([10], [2]), ([10.003, 30], [4, 8])]) == [
-        [10.0, 30.0],
-        [1.0, 1.0],
-    ]
+    assert _merged([([10], [2]), ([10.003, 30], [4, 8])]) == [[10.0, 30.0], [1.0, 1.0]]
     assert _merged([([10, 20, 30], [1, 3, 2])], maximum=1) == [[20.0], [1.0]]
     assert _merged([([3, 4], [0, 0])]) == _merged([]) == [[], []]
 
@@ -967,12 +957,7 @@ class _Extra:
         pass
 
     def GetBitInfoMap(self) -> dict[int, list[tuple[int, int]]]:  # noqa: N802 -- Mirrors the library.
-        return {
-            10: [(0, 0), (1, 0)],
-            11: [(0, 1)],
-            12: [(0, 3)],
-            13: [(1, 2)],
-        }
+        return {10: [(0, 0), (1, 0)], 11: [(0, 1)], 12: [(0, 3)], 13: [(1, 2)]}
 
 
 class _Morgan:
@@ -1427,10 +1412,7 @@ def test_explicit_vocabulary_and_application_provenance_keep_each_actual_attempt
     def observe(item: Chem.Mol, rule: Reaction, limit: int, count: int) -> None:
         calls.append((library.MolToSmiles(item), rule.name, limit, count))
 
-    generator = DerivativeGenerator(
-        rules=reaction_rules()[:1],
-        on_application=observe,
-    )
+    generator = DerivativeGenerator(rules=reaction_rules()[:1], on_application=observe)
     assert derive(generator, "parent", delta=15.9949146196, max_reactions=1) == [
         Derivative(smiles="parentA", plan=(0,)),
         Derivative(smiles="parentB", plan=(0,)),
@@ -1867,10 +1849,7 @@ def test_each_group_contributes_its_first_product_once_per_canonical_name() -> N
 
 def test_the_cap_counts_accepted_products_and_zero_still_admits_the_first() -> None:
     groups = [("invalid",), ("A",), ("B",), ("C",)]
-    assert unique_products(groups, canonical=_name, limit=2) == [
-        ("A", "a"),
-        ("B", "b"),
-    ]
+    assert unique_products(groups, canonical=_name, limit=2) == [("A", "a"), ("B", "b")]
     assert unique_products(groups, canonical=_name, limit=0) == [("A", "a")]
     assert unique_products([], canonical=_name, limit=3) == []
 

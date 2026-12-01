@@ -95,12 +95,7 @@ def test_exp000_matches_its_golden_config() -> None:
     # The public export drops the monorepo prefix from every class path, so each
     # is five characters shorter there; at width 80 the ``module_types`` tuple
     # wraps only here. 81 is the narrowest width that renders the public golden.
-    assert_pprint_golden(
-        test_file=__file__,
-        name="exp000",
-        config=exp000(),
-        width=81,
-    )
+    assert_pprint_golden(test_file=__file__, name="exp000", config=exp000(), width=81)
 
 
 def test_exp000_names_the_artifact_backed_cluster_recipe() -> None:
@@ -119,9 +114,7 @@ def test_exp000_names_the_artifact_backed_cluster_recipe() -> None:
     assert isinstance(config.runtime, MultiProcess.Config)
     assert config.runtime.process_group_timeout_sec == 72_000
     assert isinstance(config.dataset, LiveTMaxRolloutData.Config)
-    assert config.dataset.working_dir == Path(
-        "/opt/scratch/runs/tmax/exp000/rollouts",
-    )
+    assert config.dataset.working_dir == Path("/opt/scratch/runs/tmax/exp000/rollouts")
     assert config.dataset.runner.output_dir == config.dataset.working_dir
     assert config.step.export_dir == Path("/opt/scratch/runs/tmax/exp000/export")
     assert config.dataset.records_per_update == 256
@@ -281,10 +274,7 @@ def test_live_data_cannot_escape_the_run_directory(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [
-        ("active_sampling", False),
-        ("filter_zero_std_samples", False),
-    ],
+    [("active_sampling", False), ("filter_zero_std_samples", False)],
 )
 def test_live_data_filter_settings_must_match_the_runner(
     field: str,

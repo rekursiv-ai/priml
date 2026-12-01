@@ -197,10 +197,7 @@ def test_field_set_values_preserves_original():
 def test_field_rename_keys_basic():
     """Test renaming fields."""
     remapper = FieldRenameKeys.Config(
-        mappings={
-            "original_width": "width",
-            "original_height": "height",
-        },
+        mappings={"original_width": "width", "original_height": "height"},
     ).make()
 
     samples = [
@@ -226,7 +223,7 @@ def test_field_rename_keys_delete():
 
     samples = [
         dict[str, object](
-            {"_tar_handle": "handle", "temp_field": 123, "keep": "value"},
+            {"_tar_handle": "handle", "temp_field": 123, "keep": "value"}
         ),
     ]
 
@@ -273,9 +270,7 @@ def test_field_rename_keys_overwrite_existing():
 
 
 def test_field_rename_keys_glob_is_skipped_wherever_it_appears():
-    remapper = FieldRenameKeys.Config(
-        mappings={"*": None, "keep": "renamed"},
-    ).make()
+    remapper = FieldRenameKeys.Config(mappings={"*": None, "keep": "renamed"}).make()
 
     sample: dict[str, object] = {"keep": "value", "drop": "other"}
     result = next(remapper(iter([sample])))
@@ -297,11 +292,7 @@ def test_field_rename_keys_glob_is_not_a_literal_source():
 def test_field_rename_keys_glob_delete_all_unmapped():
     """Test using '*': None to delete all unmapped fields."""
     remapper = FieldRenameKeys.Config(
-        mappings={
-            "media_tensor": "media",
-            "caption": "caption",
-            "*": None,
-        },
+        mappings={"media_tensor": "media", "caption": "caption", "*": None},
     ).make()
 
     samples = [
@@ -325,11 +316,7 @@ def test_field_rename_keys_glob_delete_all_unmapped():
 def test_field_rename_keys_glob_with_none_mapping():
     """Test glob pattern with explicit None mapping."""
     remapper = FieldRenameKeys.Config(
-        mappings={
-            "keep_field": "renamed_field",
-            "explicit_delete": None,
-            "*": None,
-        },
+        mappings={"keep_field": "renamed_field", "explicit_delete": None, "*": None},
     ).make()
 
     samples = [
@@ -351,10 +338,7 @@ def test_field_rename_keys_glob_with_none_mapping():
 def test_field_rename_keys_glob_missing_source():
     """Test glob pattern when mapped source field doesn't exist."""
     remapper = FieldRenameKeys.Config(
-        mappings={
-            "nonexistent": "target",
-            "*": None,
-        },
+        mappings={"nonexistent": "target", "*": None},
     ).make()
 
     samples = [dict[str, object]({"field1": "value1", "field2": "value2"})]
@@ -380,16 +364,11 @@ def test_field_rename_keys_rename_same_name():
 def test_field_rename_keys_multiple_sources_same_target():
     """Test multiple source fields mapping to the same target (last wins)."""
     remapper = FieldRenameKeys.Config(
-        mappings={
-            "source1": "target",
-            "source2": "target",
-        },
+        mappings={"source1": "target", "source2": "target"},
     ).make()
 
     samples = [
-        dict[str, object](
-            {"source1": "first", "source2": "second", "other": "keep"},
-        ),
+        dict[str, object]({"source1": "first", "source2": "second", "other": "keep"}),
     ]
 
     results = list(remapper(iter(samples)))
@@ -492,11 +471,7 @@ def test_field_rename_keys_multiple_samples():
 def test_field_rename_keys_delete_multiple_fields():
     """Test deleting multiple fields."""
     remapper = FieldRenameKeys.Config(
-        mappings={
-            "delete1": None,
-            "delete2": None,
-            "delete3": None,
-        },
+        mappings={"delete1": None, "delete2": None, "delete3": None},
     ).make()
 
     samples = [

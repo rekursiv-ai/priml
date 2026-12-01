@@ -534,11 +534,7 @@ def test_flatten_record_walks_nested_state_and_skips_named_keys() -> None:
 
 def test_put_steps_stacks_uniform_quantities() -> None:
     out: dict[str, Tensor] = {}
-    put_steps(
-        out,
-        "train",
-        [{"loss": torch.tensor([0.5 * i, 1.0])} for i in range(3)],
-    )
+    put_steps(out, "train", [{"loss": torch.tensor([0.5 * i, 1.0])} for i in range(3)])
     assert list(out) == ["train/loss"]
     assert out["train/loss"].shape == (3, 2)
 
@@ -771,11 +767,7 @@ def test_a_failed_rewrite_leaves_the_golden_as_it_was(
 def test_a_golden_part_waits_for_the_lock_another_writer_holds(tmp_path: Path) -> None:
     path = tmp_path / "g.pt"
     done = threading.Event()
-    writer = threading.Thread(
-        target=_mint_then_signal,
-        args=(path, done),
-        daemon=True,
-    )
+    writer = threading.Thread(target=_mint_then_signal, args=(path, done), daemon=True)
     with golden.locked_directory(tmp_path):
         writer.start()
         assert not done.wait(0.05)
@@ -845,9 +837,7 @@ def test_expect_golden_mismatch_blocks_regeneration(
     assert path.read_bytes() == before
 
 
-def test_expect_golden_mismatch_requires_the_message_to_match(
-    tmp_path: Path,
-) -> None:
+def test_expect_golden_mismatch_requires_the_message_to_match(tmp_path: Path) -> None:
     path = tmp_path / "testdata" / "g.pt"
     record = _record()
     with pytest.raises(AssertionError, match="Missing golden minted"):
@@ -1057,11 +1047,7 @@ def test_text_golden_uses_utf8_for_disk_io(
     monkeypatch.setattr(Path, "read_text", track_read)
 
     regenerate.override(monkeypatch, golden=True)
-    assert_text_golden(
-        test_file=str(test_file),
-        name="disk",
-        rendered="value",
-    )
+    assert_text_golden(test_file=str(test_file), name="disk", rendered="value")
     assert writes == [{"encoding": "utf-8"}]
     assert reads == [{"encoding": "utf-8"}]
 
@@ -1081,9 +1067,7 @@ def test_pack_requests_maximum_index_compression(
     assert levels == [9]
 
 
-def test_read_tensors_wraps_invalid_pack_error_with_path(
-    tmp_path: Path,
-) -> None:
+def test_read_tensors_wraps_invalid_pack_error_with_path(tmp_path: Path) -> None:
     path = tmp_path / "foreign.pt"
     torch.save({"float32": torch.ones(2)}, path)
     with pytest.raises(

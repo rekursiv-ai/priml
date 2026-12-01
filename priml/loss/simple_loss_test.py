@@ -12,13 +12,7 @@ import torch
 
 from priml.cost import MEASURES, Cost, Kernel, Phase, cost
 from priml.loss.custom_types import SimpleLossFn
-from priml.loss.simple_loss import (
-    SimpleLoss,
-    bce_with_logits,
-    cross_entropy,
-    l1,
-    mse,
-)
+from priml.loss.simple_loss import SimpleLoss, bce_with_logits, cross_entropy, l1, mse
 from priml.loss.weighted_loss import WeightedSum
 from priml.testing.cost import assert_cost_matches_torch
 
@@ -120,10 +114,7 @@ def test_simple_loss_missing_target():
 
 def test_simple_loss_mse():
     """Test SimpleLoss with MSE loss function."""
-    cfg = SimpleLoss.Config(
-        loss_fn=functional.mse_loss,
-        target_key="target",
-    )
+    cfg = SimpleLoss.Config(loss_fn=functional.mse_loss, target_key="target")
     loss = cfg.make()
 
     prediction = torch.tensor([[1.0, 2.0], [3.0, 4.0]])

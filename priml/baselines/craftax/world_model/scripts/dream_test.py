@@ -18,22 +18,13 @@ from priml.baselines.craftax.world_model.archive import (
     write_corpus,
     write_shard,
 )
-from priml.baselines.craftax.world_model.capture.seeds import (
-    TRAIN,
-    VALIDATION,
-)
+from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
 from priml.baselines.craftax.world_model.dream import Rollout
-from priml.baselines.craftax.world_model.experiments import (
-    WorldModelLoop,
-    exp_smoke,
-)
+from priml.baselines.craftax.world_model.experiments import WorldModelLoop, exp_smoke
 from priml.baselines.craftax.world_model.model import WorldModel
 from priml.baselines.craftax.world_model.schema import craftax_schema
 from priml.baselines.craftax.world_model.scripts import dream
-from priml.baselines.craftax.world_model.testing import (
-    small_schema,
-    tiny_model,
-)
+from priml.baselines.craftax.world_model.testing import small_schema, tiny_model
 
 
 def test_sample_real_draws_only_the_split_and_arms_asked_for(tmp_path: Path) -> None:

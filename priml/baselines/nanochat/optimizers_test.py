@@ -488,12 +488,7 @@ def test_sparse_cpu_reference_receives_int64_indices() -> None:
     parameter = torch.ones(2, 3)
     scalars = {
         name: torch.tensor(value)
-        for name, value in (
-            ("step", 1),
-            ("lr", 0.1),
-            ("beta2", 0.9),
-            ("eps", 1e-8),
-        )
+        for name, value in (("step", 1), ("lr", 0.1), ("beta2", 0.9), ("eps", 1e-8))
     }
     with patch.object(optimizers, "_sparse_rmsprop_reference") as reference:
         optimizers.sparse_rmsprop_rows(
@@ -957,9 +952,7 @@ def test_rowwise_rmsprop_reduces_only_the_last_dimension() -> None:
     )
     denominator = (
         expected_moment / (1 - beta2 ** torch.tensor(1.0))
-    ).sqrt() + torch.tensor(
-        config.eps,
-    )
+    ).sqrt() + torch.tensor(config.eps)
     expected = parameter.detach().clone()
     expected.sub_(gradient / denominator * torch.tensor(config.lr))
     parameter.grad = gradient
@@ -1029,12 +1022,8 @@ def test_rmsprop_dense_decay_and_update_match_hand_calculation() -> None:
     parameter.grad = gradient
     expected = parameter.detach().clone()
     moment = gradient.square()
-    expected.mul_(
-        1 - torch.tensor(optimizer.param_groups[0]["lr"]) * torch.tensor(0.1),
-    )
-    expected.sub_(
-        gradient / (moment.sqrt() + torch.tensor(2.0)) * torch.tensor(0.25),
-    )
+    expected.mul_(1 - torch.tensor(optimizer.param_groups[0]["lr"]) * torch.tensor(0.1))
+    expected.sub_(gradient / (moment.sqrt() + torch.tensor(2.0)) * torch.tensor(0.25))
     optimizer.step()
     assert torch.equal(parameter, expected)
     assert torch.equal(

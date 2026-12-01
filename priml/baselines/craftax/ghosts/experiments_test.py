@@ -12,17 +12,13 @@ from typing import TYPE_CHECKING
 from priml.baselines.craftax.experiments import exp004
 from priml.baselines.craftax.ghosts import experiments
 from priml.baselines.craftax.model import MinGRUPolicy
-from priml.baselines.craftax.world_model.capture.source import (
-    PolicySource,
-)
+from priml.baselines.craftax.world_model.capture.source import PolicySource
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from priml.baselines.craftax.world_model.capture.worker import (
-        CaptureWorker,
-    )
+    from priml.baselines.craftax.world_model.capture.worker import CaptureWorker
 
 
 PILOTS = (experiments.pilot_early, experiments.pilot_medium, experiments.pilot_high)
@@ -51,10 +47,7 @@ def test_pilots_play_64_episodes_on_each_of_pool_worlds_0_to_15() -> None:
     assert {e.world_seeds for e in envs} == {tuple(range(16))}
     assert {(e.num_envs, e.num_buffers) for e in envs} == {(1_024, 4)}
     assert {(c.root, c.generation) for c in configs} == {
-        (
-            Path("/opt/scratch/artifacts/craftax/ghosts/capture/pilot"),
-            0,
-        ),
+        (Path("/opt/scratch/artifacts/craftax/ghosts/capture/pilot"), 0),
     }
 
 

@@ -307,7 +307,7 @@ conv_momentum: float = 0.6  # Bad -- noise on every adamw run
 ns_steps: int = 3  # Bad -- noise on every adamw run
 
 optimizer: Makeable[Callable[..., Optimizer]] = field(  # Good -- one slot
-    default_factory=CompositeOptimizer.Config,
+    default_factory=CompositeOptimizer.Config
 )
 ```
 
@@ -361,9 +361,7 @@ The rename is a symptom; check what the parent builds before renaming anything.
 rms_norm_eps: float = 1e-6
 ...
 self.kv_a_layernorm = RMSNorm.Config(  # hardcoded in __init__
-    channels_in=config.kv_lora_rank,
-    eps=config.rms_norm_eps,
-    elementwise_affine=True,
+    channels_in=config.kv_lora_rank, eps=config.rms_norm_eps, elementwise_affine=True
 ).make()
 
 # Good -- the norm is the node. The scalar disappears with it.
@@ -510,7 +508,7 @@ A repeated sub-module is a template or a list (`model/transformer/transformer.py
 
 ```python
 block: Makeable[nn.Module] | list[Makeable[nn.Module]] = field(
-    default_factory=TransformerBlock.Config,
+    default_factory=TransformerBlock.Config
 )
 """Block template (broadcast num_layers times) or explicit per-layer list."""
 ```
@@ -728,11 +726,7 @@ from priml.testing.golden import assert_pprint_golden
 
 
 def test_sandwich_config_pprint() -> None:
-    assert_pprint_golden(
-        test_file=__file__,
-        name="sandwich",
-        config=Sandwich.Config(),
-    )
+    assert_pprint_golden(test_file=__file__, name="sandwich", config=Sandwich.Config())
 ```
 
 The harness finalizes the config and forces `hide_default_values=False`, so the

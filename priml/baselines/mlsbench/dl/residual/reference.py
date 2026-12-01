@@ -37,17 +37,9 @@ from priml.baselines.mlsbench.dl.residual.experiments import (
     exp010,
     exp011,
 )
-from priml.baselines.mlsbench.dl.residual.upstream import (
-    BLOCKS,
-    FEATURES,
-    block_run,
-)
+from priml.baselines.mlsbench.dl.residual.upstream import BLOCKS, FEATURES, block_run
 from priml.baselines.mlsbench.dl.vision import reference
-from priml.baselines.mlsbench.dl.vision.model import (
-    BasicBlock,
-    ResNet,
-    sized_blocks,
-)
+from priml.baselines.mlsbench.dl.vision.model import BasicBlock, ResNet, sized_blocks
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import rng_fingerprint
 from priml.train.parallelism import NoParallel

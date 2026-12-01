@@ -14,9 +14,7 @@ import torch
 
 from priml.baselines.mlsbench.dl.initialization import reference
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
-from priml.baselines.mlsbench.dl.vision.upstream_test import (
-    assert_port_record_joins,
-)
+from priml.baselines.mlsbench.dl.vision.upstream_test import assert_port_record_joins
 from priml.testing.golden import mismatches, read_tensors
 
 

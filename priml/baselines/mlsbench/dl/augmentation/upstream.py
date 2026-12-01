@@ -152,12 +152,7 @@ def pipelines(
     )
 
 
-def upstream_pipeline(
-    pipeline: _Pipeline,
-    images: Tensor,
-    *,
-    seed: int,
-) -> Tensor:
+def upstream_pipeline(pipeline: _Pipeline, images: Tensor, *, seed: int) -> Tensor:
     """Run a pipeline on each image in turn, from one seed of the global generator.
 
     Args:

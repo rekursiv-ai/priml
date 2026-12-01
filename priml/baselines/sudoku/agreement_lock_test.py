@@ -144,20 +144,16 @@ def test_agreement_lock_refuses_misaligned_member_passes(
     skewed_member: int,
     message: str,
 ) -> None:
-    lock = _subset_lock(
-        tmp_path,
-        monkeypatch,
-        _FakeSearch(skewed_member=skewed_member),
-    )
+    lock = _subset_lock(tmp_path, monkeypatch, _FakeSearch(skewed_member=skewed_member))
     with pytest.raises(RuntimeError, match=message):
         lock.run()
 
 
 def test_modal_grid_breaks_ties_to_the_first_member() -> None:
     grid = torch.arange(2 * 81).reshape(2, 81) % 9 + 2
-    assert modal_grid_predictions(
-        torch.stack((grid[:2], grid[:2].flip(0), grid[:2])),
-    )[1].tolist() == [0, 0]
+    assert modal_grid_predictions(torch.stack((grid[:2], grid[:2].flip(0), grid[:2])))[
+        1
+    ].tolist() == [0, 0]
     with pytest.raises(ValueError, match=r"\[members, puzzles, cells\]"):
         modal_grid_predictions(torch.zeros(2, 81))
 

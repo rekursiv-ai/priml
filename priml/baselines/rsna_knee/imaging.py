@@ -234,15 +234,11 @@ class AnchorConsensus:
             affine = cast("NDArray[np.float64]", affines[index])
             center, count = self._centroid(np.max(probability[1:4], axis=0))
             if center is not None:
-                points.append(
-                    affine @ np.array([center[1], center[0], 1.0]),
-                )
+                points.append(affine @ np.array([center[1], center[0], 1.0]))
                 weights.append(count)
             center, count = self._centroid(cast("NDArray[np.float32]", probability[0]))
             if center is not None and count >= self.config.patella_slice_min_pixels:
-                patella_points.append(
-                    affine @ np.array([center[1], center[0], 1.0]),
-                )
+                patella_points.append(affine @ np.array([center[1], center[0], 1.0]))
                 patella_weights.append(count)
         mass, patella_mass = sum(weights), sum(patella_weights)
         if mass < self.config.mass_min:
@@ -1214,14 +1210,7 @@ def evaluation_rows(
 
 def _same_input(first: NativeSeries, second: NativeSeries) -> bool:
     return (
-        (
-            first.plane,
-            first.slot,
-            first.side,
-            first.fluid,
-            first.fat,
-            first.window,
-        )
+        (first.plane, first.slot, first.side, first.fluid, first.fat, first.window)
         == (
             second.plane,
             second.slot,
@@ -1445,11 +1434,7 @@ class FluidMeasure:
                             cv2.MORPH_ELLIPSE,
                             (2 * radius + 1, 2 * radius + 1),
                         )
-                        opened[index] = cv2.morphologyEx(
-                            plane,
-                            cv2.MORPH_OPEN,
-                            kernel,
-                        )
+                        opened[index] = cv2.morphologyEx(plane, cv2.MORPH_OPEN, kernel)
                 volume = float(
                     (opened.reshape(len(opened), -1).sum(1) * spacing**2).sum()
                     * best.spacing

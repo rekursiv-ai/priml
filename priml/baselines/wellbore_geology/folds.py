@@ -775,10 +775,9 @@ def _labels(
     centers: NDArray[np.float64],
 ) -> NDArray[np.int64]:
     norms = cast("NDArray[np.float64]", np.einsum("ij,ij->i", centers, centers))
-    return np.argmin(
-        -2 * (points @ centers.T) + norms[None, :],
-        axis=1,
-    ).astype(np.int64)
+    return np.argmin(-2 * (points @ centers.T) + norms[None, :], axis=1).astype(
+        np.int64,
+    )
 
 
 def _nearest(

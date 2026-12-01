@@ -43,11 +43,7 @@ def _write_archive(path: Path, payloads: dict[str, bytes]) -> None:
 @pytest.mark.parametrize("use_mmap", [True, False], ids=["mmap", "standard"])
 def test_shared_reader_contract(tmp_path: Path, use_mmap: bool) -> None:
     path = tmp_path / "samples.tar"
-    payloads = {
-        "sample_0.bin": b"zero",
-        "sample_1.bin": b"one",
-        "sample_2.bin": b"two",
-    }
+    payloads = {"sample_0.bin": b"zero", "sample_1.bin": b"one", "sample_2.bin": b"two"}
     _write_archive(path, payloads)
 
     with TarFileHandle(path, use_mmap=use_mmap) as handle:

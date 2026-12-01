@@ -289,10 +289,7 @@ def test_nonpositive_wall_caps_are_rejected(seconds: float) -> None:
         WellboreFoldLoop(config.finalized())
 
 
-@pytest.mark.parametrize(
-    ("epochs", "accumulation"),
-    [(0, 1), (1, 0), (0.5, 1)],
-)
+@pytest.mark.parametrize(("epochs", "accumulation"), [(0, 1), (1, 0), (0.5, 1)])
 def test_epoch_and_accumulation_counts_must_be_positive(
     epochs: float,
     accumulation: int,
@@ -407,10 +404,7 @@ class RecordingLoader(WellLoader):
 
     def __init__(self, config: WellLoader.Config) -> None:
         self.config = config
-        self.loader = DataLoader[dict[str, object]](
-            [],
-            pin_memory=config.pin_memory,
-        )
+        self.loader = DataLoader[dict[str, object]]([], pin_memory=config.pin_memory)
         dataset = config.dataset.copy_tree()
         dataset.observations = InlineConfig(EmptyFoldObservations)
         dataset.transform.paths = dataset.transform.images = None

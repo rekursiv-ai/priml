@@ -8,12 +8,7 @@ from typing_extensions import TypedDict
 from torch import Tensor
 
 
-__all__ = [
-    "LossOutput",
-    "Reduction",
-    "SimpleLossFn",
-    "TokenLoss",
-]
+__all__ = ["LossOutput", "Reduction", "SimpleLossFn", "TokenLoss"]
 
 
 class LossOutput(TypedDict, extra_items=Tensor):

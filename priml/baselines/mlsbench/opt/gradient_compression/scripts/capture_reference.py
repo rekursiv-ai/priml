@@ -39,10 +39,7 @@ from priml.baselines.mlsbench.dl.vision import (
     upstream as vision_upstream,
 )
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
-from priml.baselines.mlsbench.opt.gradient_compression import (
-    reference,
-    upstream,
-)
+from priml.baselines.mlsbench.opt.gradient_compression import reference, upstream
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import mismatches
 

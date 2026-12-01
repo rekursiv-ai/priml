@@ -68,11 +68,7 @@ class DerivativeGenerator:
             products = self._compiled[rule.name].RunReactants((molecule,))
         except Exception:  # noqa: BLE001 -- The scientific extension can raise arbitrary reaction errors.
             products = ()
-        unique = unique_products(
-            products,
-            canonical=_canonical,
-            limit=max_products,
-        )
+        unique = unique_products(products, canonical=_canonical, limit=max_products)
         if self.on_application is not None:
             self.on_application(molecule, rule, max_products, len(unique))
         return [product for product, _ in unique]

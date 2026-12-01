@@ -28,10 +28,7 @@ from priml.baselines.wellbore_geology.inference import (
     SingleFamilyPrediction,
     SurfaceSmoothing,
 )
-from priml.baselines.wellbore_geology.particles import (
-    ParticleCache,
-    ParticlePrior,
-)
+from priml.baselines.wellbore_geology.particles import ParticleCache, ParticlePrior
 from priml.baselines.wellbore_geology.pipeline import WellboreStudy
 from priml.baselines.wellbore_geology.recipes import (
     Family,
@@ -181,9 +178,7 @@ def test_production_exp000_model_depth() -> None:
     assert [
         _model(family).unet.backbone.network.blocks_per_stage
         for family in exp000().families
-    ] == [
-        (3, 3, 27, 3),
-    ] * 6
+    ] == [(3, 3, 27, 3)] * 6
 
 
 def test_exp000_declares_every_native_family_and_ninety_models() -> None:

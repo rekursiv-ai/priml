@@ -12,10 +12,7 @@ from treekle import json_loads
 import numpy as np
 import pytest
 
-from priml.baselines.casmi2026.isolated import (
-    ELEMENT_MASSES,
-    second_neutral_mass,
-)
+from priml.baselines.casmi2026.isolated import ELEMENT_MASSES, second_neutral_mass
 from priml.baselines.casmi2026.scripts.second_library import (
     formula_mass,
     prepare_second_library,

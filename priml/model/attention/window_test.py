@@ -61,12 +61,7 @@ def test_window_sizes_always_end_long() -> None:
 
 def test_layer_window_flattens_nested_depth_index() -> None:
     assert (
-        layer_window(
-            depth_index=((1, 2), (1, 2)),
-            max_seq_len=64,
-            pattern="SSSL",
-        )
-        == 64
+        layer_window(depth_index=((1, 2), (1, 2)), max_seq_len=64, pattern="SSSL") == 64
     )
 
 
@@ -149,26 +144,14 @@ def test_zero_window_admits_only_current_key() -> None:
 
 def test_combined_mask_without_window_preserves_causal_flag() -> None:
     q = torch.zeros(2, 4, 3, 5)
-    mask, is_causal = combined_mask(
-        q,
-        q,
-        is_causal=True,
-        attn_mask=None,
-        window=-1,
-    )
+    mask, is_causal = combined_mask(q, q, is_causal=True, attn_mask=None, window=-1)
     assert mask is None
     assert is_causal is True
 
 
 def test_combined_window_mask_disables_kernel_causal_flag() -> None:
     q = torch.zeros(2, 4, 3, 5)
-    mask, is_causal = combined_mask(
-        q,
-        q,
-        is_causal=True,
-        attn_mask=None,
-        window=1,
-    )
+    mask, is_causal = combined_mask(q, q, is_causal=True, attn_mask=None, window=1)
     assert mask is not None
     assert mask.tolist() == [
         [0.0, float("-inf"), float("-inf"), float("-inf")],

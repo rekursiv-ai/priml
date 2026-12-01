@@ -21,12 +21,7 @@ from priml.baselines.convextok.rounding import (
     deterministic_rounding,
     integral_rounding,
 )
-from priml.baselines.convextok.testing import (
-    TESTDATA,
-    Candidates,
-    Corpus,
-    Vocab,
-)
+from priml.baselines.convextok.testing import TESTDATA, Candidates, Corpus, Vocab
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -44,10 +39,9 @@ def test_rounding_matches_upstream_golden(
     rounding: RoundingFn,
     scheme: Literal["det", "bias", "all_ones"],
 ) -> None:
-    candidates = json_loads(
-        (TESTDATA / "candidates.json").read_text(),
-        Candidates,
-    )["tokens"]
+    candidates = json_loads((TESTDATA / "candidates.json").read_text(), Candidates)[
+        "tokens"
+    ]
     budget = json_loads((TESTDATA / "corpus.json").read_text(), Corpus)["budget"]
     with _npz("program.npz") as program:
         token_edges, byte_edges, _ = (

@@ -21,13 +21,8 @@ import numpy as np
 import torch
 
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
-from priml.baselines.mlsbench.tl.poison_robust_learning import (
-    reference,
-    upstream,
-)
-from priml.baselines.mlsbench.tl.poison_robust_learning.data import (
-    flipped_labels,
-)
+from priml.baselines.mlsbench.tl.poison_robust_learning import reference, upstream
+from priml.baselines.mlsbench.tl.poison_robust_learning.data import flipped_labels
 from priml.testing.golden import read_tensors
 
 

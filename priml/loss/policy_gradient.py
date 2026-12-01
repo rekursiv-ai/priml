@@ -113,10 +113,7 @@ def clipped_policy_loss(
     )
     value = (
         0.5
-        * torch.maximum(
-            (values - targets) ** 2,
-            (clipped_values - targets) ** 2,
-        ).mean()
+        * torch.maximum((values - targets) ** 2, (clipped_values - targets) ** 2).mean()
     )
 
     return ClippedPolicyLoss(

@@ -38,10 +38,7 @@ def test_conv_swiglu_reset_initializes_its_convolution() -> None:
 
 @pytest.mark.parametrize("kernel_size", [2, 3])
 @pytest.mark.parametrize("short_conv", [depthwise_conv, depthwise_shift])
-def test_conv_swiglu_cost_matches_torch(
-    short_conv: object,
-    kernel_size: int,
-) -> None:
+def test_conv_swiglu_cost_matches_torch(short_conv: object, kernel_size: int) -> None:
     """Shifted taps cost elementwise work; the convolution adds matmul work."""
     config = ConvSwiGLU.Config(
         channels_in=4,
@@ -98,9 +95,7 @@ def test_depthwise_conv_casts_bfloat_weights_and_restores_input_dtype(
     else:
         padded = nn.functional.pad(channel_first, (1, 1))
     expected = (
-        nn.functional.silu(
-            conv(padded.to(conv.weight.dtype))[..., : x.shape[1]],
-        )
+        nn.functional.silu(conv(padded.to(conv.weight.dtype))[..., : x.shape[1]])
         .transpose(1, 2)
         .to(x.dtype)
     )

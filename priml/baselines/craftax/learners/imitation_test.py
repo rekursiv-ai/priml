@@ -10,12 +10,7 @@ from __future__ import annotations
 
 from functools import partial
 from pathlib import Path
-from typing import (
-    TYPE_CHECKING,
-    Final,
-    cast,
-    override,
-)
+from typing import TYPE_CHECKING, Final, cast, override
 
 import io
 import math
@@ -27,10 +22,7 @@ import pytest
 import torch
 
 from priml.baselines.craftax.eager import eager, tiny_world
-from priml.baselines.craftax.learners.imitation import (
-    BranchImitation,
-    imitation_loss,
-)
+from priml.baselines.craftax.learners.imitation import BranchImitation, imitation_loss
 from priml.baselines.craftax.model import MinGRUPolicy
 from priml.baselines.craftax.rollout import PhiloxSampler
 from priml.baselines.craftax.testing import (

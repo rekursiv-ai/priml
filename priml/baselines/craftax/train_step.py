@@ -60,16 +60,8 @@ import torch
 from priml.baselines.craftax.env import CraftaxEnv
 from priml.baselines.craftax.evaluation import Evaluation
 from priml.baselines.craftax.game.state import LOG_DTYPE
-from priml.baselines.craftax.metric import (
-    LOG_FIELDS,
-    aggregate_logs,
-    report_metrics,
-)
-from priml.baselines.craftax.model import (
-    MinGRUPolicy,
-    Policy,
-    PolicyConfig,
-)
+from priml.baselines.craftax.metric import LOG_FIELDS, aggregate_logs, report_metrics
+from priml.baselines.craftax.model import MinGRUPolicy, Policy, PolicyConfig
 from priml.baselines.craftax.rollout import (
     CAPTURE_LOCK,
     FeatureSource,

@@ -20,9 +20,7 @@ import sys
 
 import torch
 
-from priml.baselines.mlsbench.dl.regularization import (
-    reference,
-)
+from priml.baselines.mlsbench.dl.regularization import reference
 from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
     upstream,
@@ -55,9 +53,7 @@ SETTING: Final = Path("tasks/dl-regularization/scripts/resnet56_cifar100.sh")
 
 SETTING_SCRIPTS: Final = {
     "vgg16bn-cifar100": Path("tasks/dl-regularization/scripts/vgg16bn_cifar100.sh"),
-    "mobilenetv2-fmnist": Path(
-        "tasks/dl-regularization/scripts/mobilenetv2_fmnist.sh",
-    ),
+    "mobilenetv2-fmnist": Path("tasks/dl-regularization/scripts/mobilenetv2_fmnist.sh"),
 }
 """Launch script of each other setting, keyed as the vision ``SETTINGS``."""
 

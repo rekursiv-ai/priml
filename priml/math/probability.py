@@ -102,11 +102,7 @@ def weyl_randint(
 
 
 # Adapted from tensorflow/probability.
-def pdf_normal(
-    x: Tensorable,
-    loc: Tensorable = 0.0,
-    scale: Tensorable = 1.0,
-) -> Tensor:
+def pdf_normal(x: Tensorable, loc: Tensorable = 0.0, scale: Tensorable = 1.0) -> Tensor:
     """PDF of a normal distribution.
 
     Args:
@@ -123,11 +119,7 @@ def pdf_normal(
 
 
 # Adapted from tensorflow/probability.
-def cdf_normal(
-    x: Tensorable,
-    loc: Tensorable = 0.0,
-    scale: Tensorable = 1.0,
-) -> Tensor:
+def cdf_normal(x: Tensorable, loc: Tensorable = 0.0, scale: Tensorable = 1.0) -> Tensor:
     """CDF of a normal distribution.
 
     Args:
@@ -165,11 +157,7 @@ def quantile_normal(
     return ndtri(p) * scale + loc
 
 
-def pdf_uniform(
-    x: Tensorable,
-    low: Tensorable = 0.0,
-    high: Tensorable = 1.0,
-) -> Tensor:
+def pdf_uniform(x: Tensorable, low: Tensorable = 0.0, high: Tensorable = 1.0) -> Tensor:
     """PDF of a uniform distribution.
 
     Args:
@@ -189,11 +177,7 @@ def pdf_uniform(
     return torch.where((x >= low) & (x < high), 1.0 / safe_span, 0.0)
 
 
-def cdf_uniform(
-    x: Tensorable,
-    low: Tensorable = 0.0,
-    high: Tensorable = 1.0,
-) -> Tensor:
+def cdf_uniform(x: Tensorable, low: Tensorable = 0.0, high: Tensorable = 1.0) -> Tensor:
     """CDF of a uniform distribution.
 
     Args:
@@ -433,10 +417,7 @@ def log_cdf_truncated_normal(
     log_cdf = logsubexp(
         torch.special.log_ndtr(std_x),
         torch.special.log_ndtr(std_low),
-    ) - logsubexp(
-        torch.special.log_ndtr(std_high),
-        torch.special.log_ndtr(std_low),
-    )
+    ) - logsubexp(torch.special.log_ndtr(std_high), torch.special.log_ndtr(std_low))
     at_one = torch.where(high < low, x <= high, x >= high)
     step = torch.where(at_one, 0.0, -math.inf)
     return torch.where(interior, log_cdf, step)
@@ -512,10 +493,7 @@ def quantile_student_t(p: Tensorable, *, df: int) -> Tensor:
     return centered.sign() * (df * middle.tan().square()).sqrt()
 
 
-def pdf_logit_distribution(
-    x: Tensorable,
-    base_pdf: TensorableFn,
-) -> Tensor:
+def pdf_logit_distribution(x: Tensorable, base_pdf: TensorableFn) -> Tensor:
     """Density of Y = sigmoid(X) at y, given density of X.
 
     Args:
@@ -543,10 +521,7 @@ def pdf_logit_distribution(
     return torch.where(inside, pdf, 0.0)
 
 
-def cdf_logit_distribution(
-    x: Tensorable,
-    base_cdf: TensorableFn,
-) -> Tensor:
+def cdf_logit_distribution(x: Tensorable, base_cdf: TensorableFn) -> Tensor:
     """CDF of Y = sigmoid(X), given CDF of X.
 
     Args:
@@ -566,10 +541,7 @@ def cdf_logit_distribution(
     return torch.where(inside, cdf, x >= 1)
 
 
-def quantile_logit_distribution(
-    x: Tensorable,
-    base_quantile: TensorableFn,
-) -> Tensor:
+def quantile_logit_distribution(x: Tensorable, base_quantile: TensorableFn) -> Tensor:
     """Quantile function of Y = sigmoid(X), given quantile of X.
 
     Args:
@@ -646,11 +618,7 @@ def random_chi2(
 
     """
     df_tensor = convert_to_tensor(df, dtype=dtype, device=device)
-    return random_gamma(
-        *samples_size,
-        concentration=0.5 * df_tensor,
-        rate=0.5,
-    )
+    return random_gamma(*samples_size, concentration=0.5 * df_tensor, rate=0.5)
 
 
 # Adapted from tensorflow_probability:
@@ -996,11 +964,7 @@ def lbeta(x: Tensorable, y: Tensorable) -> Tensor:
     one_large = torch.lgamma(x) + log_gamma_difference(x, y)
     # Both small.
     small = torch.lgamma(x) + torch.lgamma(y) - torch.lgamma(x + y)
-    return torch.where(
-        x >= 8,
-        two_large,
-        torch.where(y >= 8, one_large, small),
-    )
+    return torch.where(x >= 8, two_large, torch.where(y >= 8, one_large, small))
 
 
 def _weyl_unit(offset: int, count: int) -> Tensor:

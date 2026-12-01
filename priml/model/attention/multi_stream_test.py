@@ -16,16 +16,9 @@ import torch
 
 from priml.cost import Cost, cost
 from priml.math.probability import weyl_randn
-from priml.model.attention.attention import (
-    Attention,
-    AttentionProjections,
-)
+from priml.model.attention.attention import Attention, AttentionProjections
 from priml.model.attention.flash4 import Flash4Attention
-from priml.model.attention.kernel import (
-    SdpaFused,
-    SdpaNaive,
-    attention_kernel_cost,
-)
+from priml.model.attention.kernel import SdpaFused, SdpaNaive, attention_kernel_cost
 from priml.model.attention.kvcache import (
     KVCache,  # Used in preallocated cache test.
 )
@@ -195,15 +188,8 @@ def test_multi_stream_init_weight_reaches_both_projection_groups() -> None:
 
 
 def test_multi_stream_rejects_unresolved_head_geometry() -> None:
-    with pytest.raises(
-        ValueError,
-        match=r"channels_in=8 not divisible by num_heads=3",
-    ):
-        MultiStreamAttention.Config(
-            channels_in=8,
-            num_heads=3,
-            channels_head=-1,
-        ).make()
+    with pytest.raises(ValueError, match=r"channels_in=8 not divisible by num_heads=3"):
+        MultiStreamAttention.Config(channels_in=8, num_heads=3, channels_head=-1).make()
 
 
 def test_multi_stream_uncausal_single_stream_stays_uncausal() -> None:
@@ -513,12 +499,7 @@ def test_multi_stream_no_cache_returns_tuple():
 
 
 def test_multi_stream_preserves_leading_dimensions() -> None:
-    def identity_kernel(
-        q: Tensor,
-        k: Tensor,
-        v: Tensor,
-        **kwargs: object,
-    ) -> Tensor:
+    def identity_kernel(q: Tensor, k: Tensor, v: Tensor, **kwargs: object) -> Tensor:
         del k, v, kwargs
         return q
 
@@ -536,21 +517,13 @@ def test_multi_stream_preserves_leading_dimensions() -> None:
 
     outputs = attention(xs)
 
-    for output, x, projection in zip(
-        outputs,
-        xs,
-        attention.proj_qkvs,
-        strict=True,
-    ):
+    for output, x, projection in zip(outputs, xs, attention.proj_qkvs, strict=True):
         q = projection(x).split([2, 2, 2], dim=-2)[0]
         torch.testing.assert_close(output, q.flatten(-2))
 
 
 def test_multi_stream_causal_requires_single_stream():
-    with pytest.raises(
-        ValueError,
-        match=r"^causal=True requires num_streams=1\.$",
-    ):
+    with pytest.raises(ValueError, match=r"^causal=True requires num_streams=1\.$"):
         MultiStreamAttention.Config(
             channels_in=64,
             num_heads=4,
@@ -717,12 +690,7 @@ def test_explicit_stream_uses_its_fallback_for_external_factors() -> None:
 def test_internal_rope_positions_use_input_device(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def identity_kernel(
-        q: Tensor,
-        k: Tensor,
-        v: Tensor,
-        **kwargs: object,
-    ) -> Tensor:
+    def identity_kernel(q: Tensor, k: Tensor, v: Tensor, **kwargs: object) -> Tensor:
         del k, v, kwargs
         return q
 
@@ -755,12 +723,7 @@ def test_internal_rope_positions_use_input_device(
 
 
 def test_cached_internal_rope_uses_each_cache_offset() -> None:
-    def identity_kernel(
-        q: Tensor,
-        k: Tensor,
-        v: Tensor,
-        **kwargs: object,
-    ) -> Tensor:
+    def identity_kernel(q: Tensor, k: Tensor, v: Tensor, **kwargs: object) -> Tensor:
         del k, v, kwargs
         return q
 
@@ -802,12 +765,7 @@ def test_cached_internal_rope_uses_each_cache_offset() -> None:
 
 
 def test_multi_stream_internal_rope_uses_sequence_axis_with_leading_dims() -> None:
-    def identity_kernel(
-        q: Tensor,
-        k: Tensor,
-        v: Tensor,
-        **kwargs: object,
-    ) -> Tensor:
+    def identity_kernel(q: Tensor, k: Tensor, v: Tensor, **kwargs: object) -> Tensor:
         del k, v, kwargs
         return q
 
@@ -864,10 +822,7 @@ def _recording_multi_stream_attention(
 
 
 def test_joint_kv_geometry_and_output_width() -> None:
-    attention, calls = _recording_multi_stream_attention(
-        num_heads=4,
-        num_heads_kv=2,
-    )
+    attention, calls = _recording_multi_stream_attention(num_heads=4, num_heads_kv=2)
     xs = [torch.randn(2, 3, 12), torch.randn(2, 5, 12)]
 
     outputs = attention(xs)
@@ -915,10 +870,7 @@ def test_causal_override_requires_a_single_stream_like_the_config() -> None:
     attention, calls = _recording_multi_stream_attention()
     xs = [torch.randn(2, 3, 12), torch.randn(2, 5, 12)]
 
-    with pytest.raises(
-        ValueError,
-        match=r"^is_causal=True requires num_streams=1\.$",
-    ):
+    with pytest.raises(ValueError, match=r"^is_causal=True requires num_streams=1\.$"):
         attention(xs, is_causal=True)
 
     assert calls == []
@@ -1008,12 +960,7 @@ def test_explicit_query_and_kv_dimensions_remain_stream_specific() -> None:
 
 
 def test_multi_stream_attention_concatenates_context_across_leading_dims() -> None:
-    def context_kernel(
-        q: Tensor,
-        k: Tensor,
-        v: Tensor,
-        **kwargs: object,
-    ) -> Tensor:
+    def context_kernel(q: Tensor, k: Tensor, v: Tensor, **kwargs: object) -> Tensor:
         del kwargs
         return q + k.mean(dim=-3, keepdim=True) + v.mean(dim=-3, keepdim=True)
 
@@ -1103,10 +1050,7 @@ def test_tensor_parallel_fused_attention_rejects_dtensor_weights(
     if explicit_streams:
         config.streams = [AttentionProjections.Config(), AttentionProjections.Config()]
     attention = config.make()
-    monkeypatch.setattr(
-        "priml.model.attention.multi_stream.DTensor",
-        nn.Parameter,
-    )
+    monkeypatch.setattr("priml.model.attention.multi_stream.DTensor", nn.Parameter)
 
     with pytest.raises(RuntimeError) as exc_info:
         attention.assert_tensor_parallel_compatible()
@@ -1127,10 +1071,7 @@ def test_tensor_parallel_naive_attention_accepts_dtensor_weights(
         num_streams=2,
         attn_kernel=SdpaNaive.Config(),
     ).make()
-    monkeypatch.setattr(
-        "priml.model.attention.multi_stream.DTensor",
-        nn.Parameter,
-    )
+    monkeypatch.setattr("priml.model.attention.multi_stream.DTensor", nn.Parameter)
 
     attention.assert_tensor_parallel_compatible()
 

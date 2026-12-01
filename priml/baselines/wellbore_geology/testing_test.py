@@ -123,12 +123,7 @@ def test_tiny_native_geometry_preserves_all_stages_and_complete_input_shapes(
             == 2
         )
         assert _model(family).unet.channels_hidden == (2, 3, 4, 5)
-        assert _model(family).unet.backbone.network.blocks_per_stage == (
-            1,
-            1,
-            1,
-            1,
-        )
+        assert _model(family).unet.backbone.network.blocks_per_stage == (1, 1, 1, 1)
         assert _model(family).kernel_size == 1
         stages = _model(family).unet.backbone.network.stage
         assert isinstance(stages, list)
@@ -176,12 +171,7 @@ def test_tiny_wells_map_to_sorted_six_decimal_centroids(tmp_path: Path) -> None:
 def test_collect_every_field_and_one_ulp_including_float64() -> None:
     fp32 = torch.tensor([1.0, -2.0, 0.0])
     fp64 = torch.tensor([1.0, 2.0], dtype=torch.float64)
-    expected = {
-        "fp32": fp32,
-        "fp64": fp64,
-        "missing": 3,
-        "shape": torch.zeros(2, 3),
-    }
+    expected = {"fp32": fp32, "fp64": fp64, "missing": 3, "shape": torch.zeros(2, 3)}
     actual = {
         "fp32": torch.nextafter(fp32, torch.tensor(float("inf"))),
         "fp64": torch.nextafter(fp64, torch.tensor(float("inf"))),

@@ -63,21 +63,14 @@ from priml.baselines.craftax.world_model.archive import (
     read_corpus,
     read_summaries,
 )
-from priml.baselines.craftax.world_model.batch import (
-    PackedBatch,
-    Segment,
-    pack,
-)
+from priml.baselines.craftax.world_model.batch import PackedBatch, Segment, pack
 from priml.baselines.craftax.world_model.index import (
     STRATA,
     ShardIndex,
     decision_strata,
     load_index,
 )
-from priml.baselines.craftax.world_model.snapshots import (
-    ReplayCache,
-    replay_episodes,
-)
+from priml.baselines.craftax.world_model.snapshots import ReplayCache, replay_episodes
 from priml.paths import resolve_working_dir
 from priml.runtime import get_device
 from priml.timer import CheckpointableStepTimer

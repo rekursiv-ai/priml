@@ -380,9 +380,7 @@ class QwenHeads:
             )
             probabilities += head.predict_proba(
                 scaler.transform(predict[:, layer]),
-            ) / len(
-                self.config.layers,
-            )
+            ) / len(self.config.layers)
             self.fitted.append((scaler, head))
         return probabilities
 
@@ -514,11 +512,7 @@ class LogBlend:
         terms = [
             weight
             * np.log(
-                np.clip(
-                    probabilities[name],
-                    a_min=config.minimum_probability,
-                    a_max=1,
-                ),
+                np.clip(probabilities[name], a_min=config.minimum_probability, a_max=1),
             )
             for name, weight in config.weights.items()
         ]

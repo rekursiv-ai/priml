@@ -175,10 +175,7 @@ def test_broadcast_sequences_pairs_scalars_against_sequences() -> None:
 
 def test_broadcast_sequences_rejects_incompatible_lengths() -> None:
     """Mismatched lengths are a caller error, not a truncation."""
-    with pytest.raises(
-        ValueError,
-        match=r"^Incompatible lengths: \[2, 3\]\.$",
-    ):
+    with pytest.raises(ValueError, match=r"^Incompatible lengths: \[2, 3\]\.$"):
         _ = broadcast_sequences([1, 2], [10, 20, 30])
 
 
@@ -200,10 +197,7 @@ def test_multiple_keeps_the_tensor_dtype_it_was_given() -> None:
         scaled = ceil_multiple(torch.ones(3, dtype=dtype), 2.0)
         assert isinstance(scaled, Tensor)
         assert scaled.dtype == dtype
-    half = ceil_multiple(
-        torch.tensor([1.1, 2.1], dtype=torch.float16),
-        np.float64(2.5),
-    )
+    half = ceil_multiple(torch.tensor([1.1, 2.1], dtype=torch.float16), np.float64(2.5))
     assert isinstance(half, Tensor)
     assert half.dtype == torch.float16
     torch.testing.assert_close(half, torch.tensor([2.5, 2.5], dtype=torch.float16))

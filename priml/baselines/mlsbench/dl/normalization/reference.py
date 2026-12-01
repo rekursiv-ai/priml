@@ -30,10 +30,7 @@ from priml.baselines.mlsbench.dl.normalization.experiments import (
     exp011,
 )
 from priml.baselines.mlsbench.dl.normalization.norms import GroupNorm
-from priml.baselines.mlsbench.dl.normalization.upstream import (
-    GROUP_CHANNELS,
-    norm_run,
-)
+from priml.baselines.mlsbench.dl.normalization.upstream import GROUP_CHANNELS, norm_run
 from priml.baselines.mlsbench.dl.vision import reference
 from priml.baselines.mlsbench.dl.vision.model import ResNet
 from priml.testing.bfb import host_agnostic_numerics

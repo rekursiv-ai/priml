@@ -60,10 +60,7 @@ def test_signal_dumps_rotate_but_keep_archived_steps(
     )
 
 
-@pytest.mark.parametrize(
-    "template",
-    ["{global_step}_{left", "{global_step}_right}"],
-)
+@pytest.mark.parametrize("template", ["{global_step}_{left", "{global_step}_right}"])
 def test_signal_dump_skips_paths_with_partial_placeholders(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -170,10 +167,7 @@ def test_signal_dump_archive_preserves_rows_grids_and_steps(
         assert archive["n_changes"].tolist() == [300, 301]
         assert (
             archive["q_halt_steps"].tolist()
-            == np.asarray(
-                [[0.1, 0.2], [0.3, 0.4]],
-                dtype=np.float32,
-            ).tolist()
+            == np.asarray([[0.1, 0.2], [0.3, 0.4]], dtype=np.float32).tolist()
         )
         assert archive["correct_step"].dtype == np.uint8
         assert archive["correct_step"].tolist() == [[1, 0], [0, 1]]
@@ -189,10 +183,7 @@ def test_signal_dump_continues_past_missing_prediction_grid(
     path = tmp_path / "signals.npz"
     arrays_written: dict[str, NDArray[np.generic]] = {}
 
-    def save_arrays(
-        output: str | Path,
-        **arrays: NDArray[np.generic],
-    ) -> None:
+    def save_arrays(output: str | Path, **arrays: NDArray[np.generic]) -> None:
         arrays_written.update(arrays)
         assert output == path
         path.write_bytes(b"npz")
@@ -472,9 +463,7 @@ def test_signal_dump_writes_and_prunes_only_on_rank_zero(
     assert [path.name for path in tmp_path.iterdir()] == ["signals_1.npz"]
 
 
-def test_keep_one_signal_dump_and_archive_every_step(
-    tmp_path: Path,
-) -> None:
+def test_keep_one_signal_dump_and_archive_every_step(tmp_path: Path) -> None:
     payload = SignalDumpPayload(rows=[], grids={}, steps=[], pass_ks=(1,))
     tracker = SignalDumpTracker.Config(
         working_dir=str(tmp_path / "signals_{global_step}.npz"),

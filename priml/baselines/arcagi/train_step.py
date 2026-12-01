@@ -48,11 +48,7 @@ from priml.baselines.sudoku.act import (
 )
 from priml.loss.act import ACTLoss
 from priml.loss.custom_types import Reduction, TokenLoss
-from priml.loss.token import (
-    CrossEntropyTokens,
-    MeanOverActive,
-    MeanOverBatch,
-)
+from priml.loss.token import CrossEntropyTokens, MeanOverActive, MeanOverBatch
 from priml.math.schedules import constant
 from priml.model.grid_solver import GridSolver, SingleLatentGridSolver
 from priml.model.prefix import SparsePuzzleEmbedding
@@ -386,9 +382,7 @@ class PooledActTrainStep(TrainStep):
                 "model.compile_core to compile the recurrent core instead.",
             )
         if config.accumulate_grad_batches != 1:
-            raise ValueError(
-                "PooledActTrainStep requires accumulate_grad_batches=1.",
-            )
+            raise ValueError("PooledActTrainStep requires accumulate_grad_batches=1.")
         if config.skip_step_on_nonfinite_grad:
             raise ValueError(
                 "PooledActTrainStep does not support skip_step_on_nonfinite_grad.",
@@ -816,12 +810,7 @@ class PooledActTrainStep(TrainStep):
         """Run work between seating and the forward; a no-op here."""
         del active
 
-    def _advance_pool(
-        self,
-        *,
-        out: ForwardOutput,
-        active: Tensor,
-    ) -> None:
+    def _advance_pool(self, *, out: ForwardOutput, active: Tensor) -> None:
         """Store carried latents and release slots using this forward's halt."""
         pool = self.pool
         pool.update_carry(z_slow=out.z_slow, z_fast=out.z_fast, active=active)
@@ -1025,13 +1014,7 @@ class PooledActTrainStep(TrainStep):
         for index in range(self.pool.config.max_steps):
             if feedback is not None:
                 self.net.set_feedback(feedback)
-            out = self.net(
-                media,
-                z_slow,
-                z_fast,
-                collect_intermediates=False,
-                **kwargs,
-            )
+            out = self.net(media, z_slow, z_fast, collect_intermediates=False, **kwargs)
             z_slow, z_fast = out.z_slow, out.z_fast
             rollout.record(
                 out.logits,
@@ -1146,9 +1129,7 @@ def _accuracy_metrics(
     """Cell, exact, and halt accuracy plus depth over the ``scored`` slots."""
     is_correct, loss_counts, correct = correctness
     n = scored.sum().clamp(min=1)
-    per_cell = (is_correct.float() / loss_counts.clamp_min(1).unsqueeze(-1)).sum(
-        dim=-1,
-    )
+    per_cell = (is_correct.float() / loss_counts.clamp_min(1).unsqueeze(-1)).sum(dim=-1)
     return {
         "cell_accuracy": torch.where(scored, per_cell, torch.zeros_like(correct)).sum()
         / n,

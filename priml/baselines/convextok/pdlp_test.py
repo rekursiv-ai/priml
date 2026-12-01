@@ -402,13 +402,7 @@ def test_projected_primal_and_dual_updates() -> None:
     objective = torch.tensor([1.0, -1.0])
     aty = torch.tensor([0.5, 2.0])
     bounds = (torch.tensor([0.0, -1.0]), torch.tensor([1.0, 3.0]))
-    primal, reduced_cost, reflected_x = _primal_update(
-        x,
-        objective,
-        aty,
-        bounds,
-        0.5,
-    )
+    primal, reduced_cost, reflected_x = _primal_update(x, objective, aty, bounds, 0.5)
     torch.testing.assert_close(primal, torch.tensor([1.0, 3.0]))
     torch.testing.assert_close(reduced_cost, torch.tensor([-1.5, -1.0]))
     torch.testing.assert_close(reflected_x, torch.tensor([0.0, 4.0]))
@@ -569,11 +563,7 @@ def test_termination_masks_infinite_row_bounds() -> None:
 
 
 def test_halpern_update_interpolates_anchor() -> None:
-    result = _halpern_update(
-        torch.tensor([2.0, -1.0]),
-        torch.tensor([-2.0, 3.0]),
-        0.75,
-    )
+    result = _halpern_update(torch.tensor([2.0, -1.0]), torch.tensor([-2.0, 3.0]), 0.75)
     torch.testing.assert_close(result, torch.tensor([1.0, 0.0]))
 
 

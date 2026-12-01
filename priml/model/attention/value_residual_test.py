@@ -48,10 +48,7 @@ def test_value_residual_attention_forward_variants_and_cost() -> None:
 
 
 def test_value_residual_rejects_nondivisible_heads() -> None:
-    with pytest.raises(
-        ValueError,
-        match=r"^channels must be divisible by heads$",
-    ):
+    with pytest.raises(ValueError, match=r"^channels must be divisible by heads$"):
         ValueResidualAttention.Config(channels=8, heads=3).make()
 
 

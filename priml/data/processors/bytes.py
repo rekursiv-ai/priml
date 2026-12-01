@@ -159,11 +159,7 @@ class GetBytesFromFile:
                 # Yielded with a reason rather than dropped: every sibling
                 # reports what it could not handle, and a silently vanished
                 # sample is missing from the filter accounting too.
-                add_filter_reason(
-                    sample,
-                    "GetBytesFromFile",
-                    f"unreadable: {error}",
-                )
+                add_filter_reason(sample, "GetBytesFromFile", f"unreadable: {error}")
             yield sample
 
 
@@ -403,13 +399,7 @@ class CropDuringDecodeImage:
             if fields is None:
                 yield sample
                 continue
-            (
-                media_bytes,
-                fmt,
-                height,
-                width,
-                crop,
-            ) = fields
+            (media_bytes, fmt, height, width, crop) = fields
 
             floor = (
                 (sample.get("target_height", 0), sample.get("target_width", 0))
@@ -468,13 +458,7 @@ class CropDuringDecodeImage:
         self,
         sample: CropDuringDecodeImage.Output,
     ) -> (
-        tuple[
-            bytes,
-            str,
-            int,
-            int,
-            tuple[int, int] | tuple[int, int, int, int] | None,
-        ]
+        tuple[bytes, str, int, int, tuple[int, int] | tuple[int, int, int, int] | None]
         | None
     ):
         """Extract and validate required fields for image processing."""
@@ -584,11 +568,7 @@ class CropDuringDecodeImage:
                 errors.append(f"{ext}_decode_failed")
                 continue
 
-            except (
-                OSError,
-                ValueError,
-                RuntimeError,
-            ) as e:
+            except (OSError, ValueError, RuntimeError) as e:
                 errors.append(f"{ext}_{type(e).__name__}:{str(e)[:50]}")
                 continue
 

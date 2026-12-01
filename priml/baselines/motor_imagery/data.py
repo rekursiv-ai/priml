@@ -132,11 +132,7 @@ class Preprocessing:
         size = self.config.window_size
         windows = [
             values[start : start + size].T
-            for start in range(
-                0,
-                len(values) - size + 1,
-                self.config.window_step,
-            )
+            for start in range(0, len(values) - size + 1, self.config.window_step)
         ]
         if pad_short and not windows:
             padded = np.zeros((size, values.shape[-1]))
@@ -146,12 +142,7 @@ class Preprocessing:
             return np.empty((0, values.shape[-1], size), dtype=np.float64)
         return np.array(windows)
 
-    def read(
-        self,
-        paths: Sequence[Path],
-        *,
-        labelled: bool,
-    ) -> list[Trial]:
+    def read(self, paths: Sequence[Path], *, labelled: bool) -> list[Trial]:
         """Segment named CSV electrodes between consecutive nonempty markers.
 
         Args:
@@ -293,12 +284,7 @@ class WindowData:
           loader: Complete validation batches without shuffling.
 
         """
-        return _Loader(
-            DataLoader(
-                self.eval_dataset,
-                batch_size=self.config.batch_size,
-            ),
-        )
+        return _Loader(DataLoader(self.eval_dataset, batch_size=self.config.batch_size))
 
     def state_dict(self) -> Mapping[str, object]:
         """Return completed epoch progress; mid-epoch resume is unsupported."""
@@ -458,11 +444,7 @@ def _causal_filter(
     return output
 
 
-def _tensor_dataset(
-    trials: list[Trial],
-    *,
-    shape: Sequence[int] = (),
-) -> TensorDataset:
+def _tensor_dataset(trials: list[Trial], *, shape: Sequence[int] = ()) -> TensorDataset:
     if not trials:
         return TensorDataset(
             torch.empty((0, *shape), device="cpu"),

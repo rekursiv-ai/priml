@@ -54,16 +54,9 @@ from priml.baselines.craftax.world_model.archive import (
     read_manifest,
     write_corpus,
 )
-from priml.baselines.craftax.world_model.capture.control import (
-    check_halt,
-)
-from priml.baselines.craftax.world_model.capture.seeds import (
-    TRAIN,
-    VALIDATION,
-)
-from priml.baselines.craftax.world_model.capture.worker import (
-    shard_directory,
-)
+from priml.baselines.craftax.world_model.capture.control import check_halt
+from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
+from priml.baselines.craftax.world_model.capture.worker import shard_directory
 
 
 def main() -> int:

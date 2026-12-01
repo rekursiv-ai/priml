@@ -129,11 +129,7 @@ def write_plan(
         _table(
             destination / f"{name}-requests.parquet",
             rows=[
-                {
-                    "molecule_id": row.molecule_id,
-                    "row": row.row,
-                    "smiles": row.smiles,
-                }
+                {"molecule_id": row.molecule_id, "row": row.row, "smiles": row.smiles}
                 for row in windows
             ],
             fields=("molecule_id", "row", "smiles"),

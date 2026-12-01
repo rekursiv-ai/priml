@@ -72,9 +72,7 @@ class LayerActivationCheckpointing:
 
         """
         if config.interval < 1:
-            raise ValueError(
-                f"interval must be >= 1, got {config.interval}",
-            )
+            raise ValueError(f"interval must be >= 1, got {config.interval}")
         self.interval = config.interval
         self.reentrant = config.reentrant
 
@@ -438,17 +436,7 @@ def _quantized_conv2d_backward(
     ctx: _ConvContext,
     /,
     *grad_outputs: Tensor,
-) -> tuple[
-    Tensor,
-    Tensor,
-    Tensor | None,
-    None,
-    None,
-    None,
-    None,
-    None,
-    None,
-]:
+) -> tuple[Tensor, Tensor, Tensor | None, None, None, None, None, None, None]:
     """Compute convolution gradients from the saved activation."""
     (grad_output,) = grad_outputs
     saved = ctx.saved_tensors
@@ -461,9 +449,7 @@ def _quantized_conv2d_backward(
         )
         # Dequantize to the original input dtype (not hardcoded
         # fp32) so the backward matmuls stay dtype-consistent.
-        input = input_q.to(ctx.input_dtype) * ctx.scale[0].to(
-            ctx.input_dtype,
-        )
+        input = input_q.to(ctx.input_dtype) * ctx.scale[0].to(ctx.input_dtype)
     else:
         input, weight, bias = (
             saved[0],
@@ -493,17 +479,7 @@ def _quantized_conv2d_backward(
     )
     grad_bias = grad_output.sum([0, 2, 3]) if bias is not None else None
 
-    return (
-        grad_input,
-        grad_weight,
-        grad_bias,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
+    return (grad_input, grad_weight, grad_bias, None, None, None, None, None, None)
 
 
 def _pack_quantized(

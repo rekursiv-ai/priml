@@ -44,11 +44,7 @@ def test_act_loss_matches_source_order_values_and_gradients() -> None:
         dtype=torch.float64,
         requires_grad=True,
     )
-    stable = torch.where(
-        logits < 0,
-        1 / (1 - logits + 1e-30),
-        logits + 1,
-    )
+    stable = torch.where(logits < 0, 1 / (1 - logits + 1e-30), logits + 1)
     log_probabilities = (stable / stable.sum(dim=-1, keepdim=True)).log()
     counted = labels != -100
     safe_labels = labels.masked_fill(~counted, 0)

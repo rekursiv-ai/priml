@@ -154,9 +154,7 @@ def prepare(
     if num_puzzles < 1:
         raise ValueError(f"--num-puzzles must be >= 1; got {num_puzzles}.")
     if copies_per_puzzle < 0:
-        raise ValueError(
-            f"--copies-per-puzzle must be >= 0; got {copies_per_puzzle}.",
-        )
+        raise ValueError(f"--copies-per-puzzle must be >= 0; got {copies_per_puzzle}.")
     spec = spec if spec is not None else SudokuData.Config().spec
     out = validated_output_path(
         directory if directory is not None else default_directory(),
@@ -229,12 +227,7 @@ def _build_split(
     finally:
         if downloaded is not None:
             downloaded.unlink(missing_ok=True)
-    logger.info(
-        "sudoku %r: %d puzzles -> %d rows",
-        split,
-        len(bounds) - 1,
-        bounds[-1],
-    )
+    logger.info("sudoku %r: %d puzzles -> %d rows", split, len(bounds) - 1, bounds[-1])
 
 
 def _check_existing(marker: Path, *, build: _Build) -> None:
@@ -339,11 +332,7 @@ def _grid(text: str, *, spec: SudokuSpec, where: str = "") -> NDArray[np.int64]:
 
 # Digits arrive as 0-9 with 0 meaning empty; the model's vocabulary reserves 0 for
 # padding, so everything shifts up by one: 0 pad, 1 empty, 2-10 digits.
-def _tokenize(
-    grids: list[NDArray[np.int64]],
-    *,
-    spec: SudokuSpec,
-) -> NDArray[np.int64]:
+def _tokenize(grids: list[NDArray[np.int64]], *, spec: SudokuSpec) -> NDArray[np.int64]:
     """Stack digit grids and shift into the token vocabulary."""
     stacked = np.stack(grids).reshape(len(grids), -1)
     digits = spec.vocab_size - 2
@@ -441,12 +430,7 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         default=1_000,
         help="transformed copies written per kept training puzzle",
     )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=42,
-        help="seeds the whole build",
-    )
+    parser.add_argument("--seed", type=int, default=42, help="seeds the whole build")
 
 
 class _Flags(Protocol):

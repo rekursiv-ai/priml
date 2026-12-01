@@ -37,9 +37,7 @@ from priml.baselines.mlsbench.tl.machine_unlearning.methods import (
     NegativeGradient,
     Scrub,
 )
-from priml.baselines.mlsbench.tl.machine_unlearning.unlearning import (
-    MachineUnlearning,
-)
+from priml.baselines.mlsbench.tl.machine_unlearning.unlearning import MachineUnlearning
 from priml.model.swiglu import relu
 
 

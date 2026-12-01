@@ -15,12 +15,7 @@ import pytest
 import torch
 
 from priml.baselines.craftax.eager import eager, tiny_world
-from priml.baselines.craftax.env import (
-    BossFightReward,
-    CraftaxEnv,
-    StallCap,
-    WorldPool,
-)
+from priml.baselines.craftax.env import BossFightReward, CraftaxEnv, StallCap, WorldPool
 from priml.baselines.craftax.evaluation import Evaluation
 from priml.baselines.craftax.game.state import LOG_DTYPE
 from priml.baselines.craftax.learners.practice import FrontierPractice
@@ -318,11 +313,7 @@ def test_exp009s_short_evaluation_matches_its_golden() -> None:
         policy = config.model.make()
         lines = ["# from-scratch: the policy's own init under torch seed 0"]
         lines += _score_entries(config.evaluation, policy, episodes=2, ticks=1)
-    assert_golden(
-        test_file=__file__,
-        name="evaluation_exp009_tiny_short",
-        lines=lines,
-    )
+    assert_golden(test_file=__file__, name="evaluation_exp009_tiny_short", lines=lines)
 
 
 class _RecordingFeature:

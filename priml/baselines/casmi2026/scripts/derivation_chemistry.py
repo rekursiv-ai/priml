@@ -48,10 +48,7 @@ class DerivationChemistry:
         )
         self._compiled: dict[str, ChemicalReaction] = {}
 
-    def environments(
-        self,
-        molecule: Chem.Mol,
-    ) -> dict[int, tuple[int, int, int]]:
+    def environments(self, molecule: Chem.Mol) -> dict[int, tuple[int, int, int]]:
         """Return every atom's complete unfolded radius-one/two/three environment.
 
         Args:

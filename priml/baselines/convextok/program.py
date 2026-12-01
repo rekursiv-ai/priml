@@ -170,11 +170,7 @@ def build_program(
         row_lower=torch.cat(
             [
                 flow,
-                torch.full(
-                    (shape.token_edges + 1,),
-                    -math.inf,
-                    dtype=torch.float64,
-                ),
+                torch.full((shape.token_edges + 1,), -math.inf, dtype=torch.float64),
             ],
         ),
         row_upper=torch.cat(
@@ -185,11 +181,7 @@ def build_program(
             ],
         ),
         objective=torch.cat(
-            [
-                weights[edge_owner],
-                weights[byte_owner],
-                torch.zeros(shape.tokens),
-            ],
+            [weights[edge_owner], weights[byte_owner], torch.zeros(shape.tokens)],
         ),
         lower=torch.zeros(shape.columns, dtype=torch.float64),
         upper=torch.ones(shape.columns, dtype=torch.float64),

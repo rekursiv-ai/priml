@@ -23,10 +23,7 @@ def test_each_group_contributes_its_first_product_once_per_canonical_name() -> N
 
 def test_the_cap_counts_accepted_products_and_zero_still_admits_the_first() -> None:
     groups = [("invalid",), ("A",), ("B",), ("C",)]
-    assert unique_products(groups, canonical=_name, limit=2) == [
-        ("A", "a"),
-        ("B", "b"),
-    ]
+    assert unique_products(groups, canonical=_name, limit=2) == [("A", "a"), ("B", "b")]
     assert unique_products(groups, canonical=_name, limit=0) == [("A", "a")]
     assert unique_products([], canonical=_name, limit=3) == []
 

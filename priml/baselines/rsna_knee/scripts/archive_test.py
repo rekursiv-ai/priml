@@ -496,9 +496,7 @@ def test_directory_must_list_every_declared_entry(
         index_archive("https://example.test/archive", working_dir=tmp_path)
 
 
-def test_resumed_member_is_verified_against_its_directory_entry(
-    tmp_path: Path,
-) -> None:
+def test_resumed_member_is_verified_against_its_directory_entry(tmp_path: Path) -> None:
     payload = b"resumed pixels"
     member = ZipInfo("a.dcm")
     member.file_size, member.CRC = len(payload), zlib.crc32(payload)

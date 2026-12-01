@@ -126,11 +126,7 @@ class _RuntimeAwareModel(nn.Module):
         self.linear = nn.Linear(in_features, out_features)
 
     @override
-    def forward(
-        self,
-        media: Tensor,
-        **_kwargs: object,
-    ) -> Tensor:
+    def forward(self, media: Tensor, **_kwargs: object) -> Tensor:
         """Forward pass."""
         return self.linear(media)
 
@@ -1093,10 +1089,7 @@ def test_a_resume_with_nothing_left_to_do_says_so(
         assert finished.args == (20, 20, loop.working_dir)
 
 
-@pytest.mark.parametrize(
-    "case",
-    [(True, 0, False), (True, 1, True), (False, 1, False)],
-)
+@pytest.mark.parametrize("case", [(True, 0, False), (True, 1, True), (False, 1, False)])
 def test_nothing_to_train_warning_requires_rank_zero_and_completed_step(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -1156,9 +1149,7 @@ def test_fresh_run_refuses_to_overwrite_existing_checkpoints(seeded_checkpoints:
             cfg.make()
 
 
-def test_rewind_resume_refuses_to_overwrite_newer_checkpoints(
-    seeded_checkpoints: Path,
-):
+def test_rewind_resume_refuses_to_overwrite_newer_checkpoints(seeded_checkpoints: Path):
     """Resuming an older step is refused when later saves would clobber newer.
 
     Orthogonal to resume: resuming step 10 then training to 20 would mint
@@ -1540,11 +1531,7 @@ def test_train_loop_initializes_runtime_before_model_init(
     loop = config.make()
     loop.train()
 
-    assert runtime_events == [
-        "runtime_initialize",
-        "model_init",
-        "runtime_destroy",
-    ]
+    assert runtime_events == ["runtime_initialize", "model_init", "runtime_destroy"]
 
 
 def test_train_loop_skips_runtime_init_when_caller_already_initialized(
@@ -1618,10 +1605,7 @@ def test_train_loop_releases_runtime_when_init_raises(
 
     # The runtime must have been initialized AND torn down even though the
     # construction failed mid-way.
-    assert runtime_events == [
-        "runtime_initialize",
-        "runtime_destroy",
-    ]
+    assert runtime_events == ["runtime_initialize", "runtime_destroy"]
 
 
 class TestFinalize:
@@ -1630,10 +1614,7 @@ class TestFinalize:
         cfg.study_name = "my_project/"
         cfg.experiment_name = "exp000"
         cfg.checkpointer = Checkpointer.Config()
-        cfg.phase_timer = PhaseTimer.Config(
-            base_dir="/",
-            working_dir="/explicit/child",
-        )
+        cfg.phase_timer = PhaseTimer.Config(base_dir="/", working_dir="/explicit/child")
 
         finalized = cfg.finalize()
 
@@ -1707,10 +1688,7 @@ class TestFinalize:
         cfg = TrainLoop.Config()
         cfg.study_name = "my_project/"
         cfg.experiment_name = "exp000"
-        cfg.checkpointer = Checkpointer.Config(
-            base_dir="/",
-            working_dir="/custom/dir",
-        )
+        cfg.checkpointer = Checkpointer.Config(base_dir="/", working_dir="/custom/dir")
         finalized = cfg.finalize()
         assert isinstance(finalized.checkpointer, Checkpointer.Config)
         assert finalized.checkpointer.working_dir == Path("/custom/dir")
@@ -2783,11 +2761,7 @@ def test_eval_error_recovery_skips_checkpoint_io_only_for_multirank(
         "maybe_save",
         functools.partial(_record_maybe_save, calls),
     )
-    monkeypatch.setattr(
-        checkpointer,
-        "save",
-        functools.partial(_record_save, calls),
-    )
+    monkeypatch.setattr(checkpointer, "save", functools.partial(_record_save, calls))
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: world_size)
 
@@ -3225,9 +3199,7 @@ def test_complete_update_still_writes_terminal_checkpoint_and_resumes() -> None:
         assert resumed.step.global_step == 1
 
 
-def test_train_step_logs_gpu_memory_to_tracker(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_train_step_logs_gpu_memory_to_tracker(monkeypatch: pytest.MonkeyPatch) -> None:
     """A run on a CUDA device logs that device's memory peaks."""
     with tempfile.TemporaryDirectory() as tmp:
         config = _make_simple_loop_config(tmp)
@@ -3290,11 +3262,7 @@ def test_train_step_omits_gpu_memory_on_a_cpu_run(
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     # Torch 2.11 probes CUDA directly; newer optimizers use the accelerator API.
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(
-        torch.accelerator,
-        "current_accelerator",
-        current_accelerator,
-    )
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", current_accelerator)
     with tempfile.TemporaryDirectory() as tmp:
         config = _make_simple_loop_config(tmp)
         config.checkpointer = None
@@ -4160,9 +4128,7 @@ def test_eval_only_forces_one_final_eval_with_extras() -> None:
     assert isinstance(payload["eval/time"], float)
 
 
-def test_load_state_dict_can_skip_rng_restore(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_load_state_dict_can_skip_rng_restore(monkeypatch: pytest.MonkeyPatch) -> None:
     """Eval-only checkpoint scoring can load state without restoring RNG."""
     calls: list[object] = []
 
@@ -4198,9 +4164,7 @@ def test_load_state_dict_can_skip_rng_restore(
 
 
 def test_file_tracker_writes_json_with_explicit_context(tmp_path: Path) -> None:
-    tracker = FileTracker.Config(
-        working_dir=tmp_path / "final_metrics.json",
-    ).make()
+    tracker = FileTracker.Config(working_dir=tmp_path / "final_metrics.json").make()
 
     tracker.log_metrics(
         {
@@ -4462,10 +4426,7 @@ def test_model_torch_seed_matches_source_seed_and_keeps_each_rank_stream(
     step.loss = PartialConfig(_cross_entropy)
     step.parallelism = NoParallel.Config(device="cpu")
     step.compile = None
-    config = TrainLoop.Config(
-        step=step,
-        dataset=_WarmupDataset.Config(),
-    )
+    config = TrainLoop.Config(step=step, dataset=_WarmupDataset.Config())
     config.checkpointer = None
     config.max_steps = 0
     config.seed = 13
@@ -4833,9 +4794,7 @@ def test_the_loop_closes_a_closeable_dataset_when_training_raises(
     assert dataset.closes == 1
 
 
-def test_constructor_failure_closes_an_acquired_dataset(
-    tmp_path: Path,
-) -> None:
+def test_constructor_failure_closes_an_acquired_dataset(tmp_path: Path) -> None:
     """Close an acquired dataset when later loop setup fails."""
     before = _ClosingDataset.closes_total
     config = _closing_loop_config(str(tmp_path))
@@ -5788,12 +5747,7 @@ class _GeneratorDataset:
         del state_dict
 
 
-def _generator_loop(
-    tmp: Path,
-    *,
-    endless: bool,
-    max_epochs: float,
-) -> TrainLoop:
+def _generator_loop(tmp: Path, *, endless: bool, max_epochs: float) -> TrainLoop:
     config = _make_simple_loop_config(
         str(tmp),
         dataset=_GeneratorDataset.Config(endless=endless),

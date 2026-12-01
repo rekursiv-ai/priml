@@ -27,11 +27,7 @@ from configgle import Fig
 import numpy as np
 
 from priml.baselines.craftax.evaluation import Played
-from priml.baselines.craftax.game.state import (
-    LOG_DTYPE,
-    Achievement,
-    env_log,
-)
+from priml.baselines.craftax.game.state import LOG_DTYPE, Achievement, env_log
 
 
 if TYPE_CHECKING:

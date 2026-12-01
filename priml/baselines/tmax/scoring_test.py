@@ -284,18 +284,11 @@ def test_the_fp32_head_casts_its_operands_before_the_matmul() -> None:
             fp32_head=True,
         )
     logits = hidden[:, :-1].float() @ weight.float()
-    expected = torch.gather(
-        logits,
+    expected = torch.gather(logits, -1, labels.unsqueeze(-1)).squeeze(
         -1,
-        labels.unsqueeze(-1),
-    ).squeeze(-1) - torch.logsumexp(logits, dim=-1)
+    ) - torch.logsumexp(logits, dim=-1)
     assert scores.dtype == torch.float32
-    torch.testing.assert_close(
-        scores,
-        expected,
-        rtol=0.0,
-        atol=0.0,
-    )
+    torch.testing.assert_close(scores, expected, rtol=0.0, atol=0.0)
 
 
 def test_the_fp32_head_projects_a_tied_head_through_the_embedding() -> None:
@@ -320,18 +313,11 @@ def test_the_fp32_head_projects_a_tied_head_through_the_embedding() -> None:
             fp32_head=True,
         )
     logits = hidden[:, :-1].float() @ weight.float()
-    expected = torch.gather(
-        logits,
+    expected = torch.gather(logits, -1, labels.unsqueeze(-1)).squeeze(
         -1,
-        labels.unsqueeze(-1),
-    ).squeeze(-1) - torch.logsumexp(logits, dim=-1)
+    ) - torch.logsumexp(logits, dim=-1)
     assert scores.dtype == torch.float32
-    torch.testing.assert_close(
-        scores,
-        expected,
-        rtol=0.0,
-        atol=0.0,
-    )
+    torch.testing.assert_close(scores, expected, rtol=0.0, atol=0.0)
 
 
 def test_the_fp32_head_rejects_a_model_without_a_head() -> None:

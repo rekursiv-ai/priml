@@ -895,11 +895,7 @@ class SecondSearch:
             begin, end = offsets.item(index), offsets.item(index + 1)
             masses[begin:end] = mass
             weights[begin:end] = intensity
-        return PeakStore(
-            offsets=offsets,
-            mz=masses,
-            intensity=weights,
-        )
+        return PeakStore(offsets=offsets, mz=masses, intensity=weights)
 
     def score(
         self,

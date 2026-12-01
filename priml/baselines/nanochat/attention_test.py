@@ -758,10 +758,7 @@ def test_qk_cuda_adapters_launch_with_expected_geometry(
     assert k_grad.is_contiguous()
     assert backward.arguments["n_rows"] == 64
     assert backward.arguments["geometry"] == (8, 4)
-    backward_constants = cast(
-        tuple[float, int, bool],
-        backward.arguments["constants"],
-    )
+    backward_constants = cast(tuple[float, int, bool], backward.arguments["constants"])
     assert backward_constants == (1.1920928955078125e-07, 8, True)
     assert type(backward_constants[1]) is int
     backward_buffers = cast(tuple[Tensor, ...], backward.arguments["buffers"])

@@ -34,9 +34,7 @@ from priml.baselines.mlsbench.tl.backdoor_defense.defenses import (
     SpectralSignature,
 )
 from priml.baselines.mlsbench.tl.backdoor_defense.poison import PoisonedData
-from priml.baselines.mlsbench.tl.backdoor_defense.train_loop import (
-    BackdoorTrainLoop,
-)
+from priml.baselines.mlsbench.tl.backdoor_defense.train_loop import BackdoorTrainLoop
 from priml.baselines.mlsbench.tl.backdoor_defense.triggers import blend
 
 

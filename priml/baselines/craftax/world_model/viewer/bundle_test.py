@@ -213,9 +213,7 @@ def test_token_records_hold_cells_then_little_endian_aux() -> None:
     )
 
 
-def test_write_bundle_records_payload_digests_and_absent_fields(
-    tmp_path: Path,
-) -> None:
+def test_write_bundle_records_payload_digests_and_absent_fields(tmp_path: Path) -> None:
     stream = two_decisions()
     real = stream.cells.clone()
     real[2, 5, 0] = 9

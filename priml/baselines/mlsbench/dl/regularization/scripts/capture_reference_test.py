@@ -148,10 +148,7 @@ def test_a_pristine_regularizer_that_returns_is_reported(tmp_path: Path) -> None
 
 def test_the_batch_size_is_the_settings_for_both_loaders() -> None:
     argv = ["script.py", "--batch-size", "128", "--lr", "0.1"]
-    assert torch.equal(
-        reference.setting_batch_size(argv),
-        reference.port_batch_size(),
-    )
+    assert torch.equal(reference.setting_batch_size(argv), reference.port_batch_size())
 
 
 def test_main_prints_the_report_and_writes_nothing_when_something_differs(

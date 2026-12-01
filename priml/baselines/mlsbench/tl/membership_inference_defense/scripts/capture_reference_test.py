@@ -15,10 +15,7 @@ from priml.baselines.mlsbench.dl.vision import (
 from priml.baselines.mlsbench.dl.vision.scripts import (
     capture_reference as vision_capture_reference,
 )
-from priml.baselines.mlsbench.tl.membership_inference_defense import (
-    reference,
-    upstream,
-)
+from priml.baselines.mlsbench.tl.membership_inference_defense import reference, upstream
 from priml.baselines.mlsbench.tl.membership_inference_defense.scripts import (
     capture_reference,
 )
@@ -61,10 +58,7 @@ def test_capture_assembles_both_sides_into_one_report(
     """Every run is a stand-in; the runs themselves are tested elsewhere."""
     variants = {"pristine": object(), "relaxloss": object()}
     zero = {"w": torch.zeros(1)}
-    lockstep = (
-        {"lockstep/x/loss": torch.zeros(2)},
-        [zero] * reference.LOCKSTEP_EPOCHS,
-    )
+    lockstep = ({"lockstep/x/loss": torch.zeros(2)}, [zero] * reference.LOCKSTEP_EPOCHS)
     stand_ins: dict[tuple[object, str], object] = {
         (upstream, "variants"): returning_any(variants),
         (upstream, "trace_main"): returning_any(upstream.Trace()),
@@ -84,23 +78,15 @@ def test_capture_assembles_both_sides_into_one_report(
         (vision_upstream, "tiny_setting_record"): returning_any(
             {"settings/x/train": torch.zeros(2)},
         ),
-        (reference, "pipeline_record"): returning_any(
-            {"pipeline/x": torch.ones(2)},
-        ),
-        (reference, "port_record"): returning_any(
-            {"defense/x": torch.ones(2)},
-        ),
+        (reference, "pipeline_record"): returning_any({"pipeline/x": torch.ones(2)}),
+        (reference, "port_record"): returning_any({"defense/x": torch.ones(2)}),
         (reference, "lockstep_record"): _states_of_zeros,
         (vision_capture_reference, "shared_scores"): returning_any(["scores: shared"]),
     }
     for (module, name), value in stand_ins.items():
         monkeypatch.setattr(module, name, value)
     captured = capture_reference.capture(tmp_path, tmp_path)
-    assert set(captured.record) == {
-        "defense/x",
-        "settings/x/train",
-        "lockstep/x/loss",
-    }
+    assert set(captured.record) == {"defense/x", "settings/x/train", "lockstep/x/loss"}
     assert captured.sites == {"reference": {"a": 1}, "port": {"b": 2}}
     assert captured.report == [
         "recipe: differs",
@@ -200,14 +186,10 @@ def test_the_upstream_record_holds_every_fixed_input_key_the_golden_does(
     }
     assert set(record) == fixed
     pipelines = capture_reference.upstream_pipelines(variants["pristine"])
-    assert set(pipelines) == set(
-        reference.pipeline_record(),
-    )
+    assert set(pipelines) == set(reference.pipeline_record())
 
 
-def test_compare_initial_names_a_split_or_network_that_differs(
-    tmp_path: Path,
-) -> None:
+def test_compare_initial_names_a_split_or_network_that_differs(tmp_path: Path) -> None:
     script = scripts(tmp_path)["pristine"]
     key = next(iter(reference.SETTINGS))
     setting, factory = reference.SETTINGS[key]

@@ -69,10 +69,7 @@ def test_weighted_sum_different_weights():
 
 def test_weighted_sum_single_loss():
     """Test WeightedSum with single loss."""
-    cfg = WeightedSum.Config(
-        fns=[DummyLoss.Config(value=5.0)],
-        weights=[2.0],
-    )
+    cfg = WeightedSum.Config(fns=[DummyLoss.Config(value=5.0)], weights=[2.0])
     loss = cfg.make()
 
     result = loss()
@@ -117,10 +114,7 @@ def test_weighted_sum_zero_weight():
 
 def test_weighted_sum_accepts_plain_callable_loss() -> None:
     """LOSSOPT-011: composing non-nn.Module callables (SimpleLoss) must work."""
-    cfg = WeightedSum.Config(
-        fns=[SimpleLoss.Config()],
-        weights=[1.0],
-    )
+    cfg = WeightedSum.Config(fns=[SimpleLoss.Config()], weights=[1.0])
     loss = cfg.make()
 
     prediction = torch.zeros(3)

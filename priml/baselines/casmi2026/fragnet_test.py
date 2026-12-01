@@ -34,10 +34,7 @@ from priml.baselines.casmi2026.fragnet import (
     stage_b_features,
     stage_b_names,
 )
-from priml.baselines.casmi2026.isolated import (
-    IDENTITY_RDKIT,
-    SIMULATOR_RDKIT,
-)
+from priml.baselines.casmi2026.isolated import IDENTITY_RDKIT, SIMULATOR_RDKIT
 
 
 if TYPE_CHECKING:
@@ -45,10 +42,7 @@ if TYPE_CHECKING:
 
     from numpy.typing import NDArray
 
-    from priml.baselines.casmi2026.custom_types import (
-        FragnetRecord,
-        SpectrumRequest,
-    )
+    from priml.baselines.casmi2026.custom_types import FragnetRecord, SpectrumRequest
 
 
 def test_complete_reader_preserves_duplicates_invalid_rows_and_local_bonds(
@@ -62,11 +56,7 @@ def test_complete_reader_preserves_duplicates_invalid_rows_and_local_bonds(
         assert columns == ["smiles", "parsed", "valid"]
         return original(path, columns=columns)
 
-    monkeypatch.setattr(
-        fragnet,
-        "parquet",
-        types.SimpleNamespace(read_table=projected),
-    )
+    monkeypatch.setattr(fragnet, "parquet", types.SimpleNamespace(read_table=projected))
     _write(tmp_path)
     table = FragnetTable(tmp_path)
     assert table.row(1) is None
@@ -387,12 +377,7 @@ def test_categorical_boundaries_and_nitrogen_oxygen_saturation() -> None:
         (51.0, 4),
         (float("inf"), 0),
     ):
-        values = categorical_fields(
-            rows,
-            np.full(10, 100.0),
-            mode=-1,
-            energy=energy,
-        )
+        values = categorical_fields(rows, np.full(10, 100.0), mode=-1, energy=energy)
         assert values["ce"].tolist() == [category] * 10
         assert values["mode"].tolist() == [0] * 10
         assert values["ft"].tolist() == [0, 1, 2, 3, 0, 1, 2, 3, 0, 1]
@@ -412,12 +397,7 @@ def test_categorical_boundaries_and_nitrogen_oxygen_saturation() -> None:
         rows[5][:3],
         rows[6][:3],
     )
-    values = categorical_fields(
-        small,
-        np.array([0.25, 0.0, 0.25]),
-        mode=0,
-        energy=30.0,
-    )
+    values = categorical_fields(small, np.array([0.25, 0.0, 0.25]), mode=0, energy=30.0)
     assert values["mode"].tolist() == [0, 0, 0]
     assert values["frac"].tolist() == [3, 4, 9]
 

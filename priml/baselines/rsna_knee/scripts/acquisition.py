@@ -18,10 +18,7 @@ import subprocess
 from configgle import Fig
 from treekle import json_dumps, to_plain
 
-from priml.baselines.rsna_knee.imaging import (
-    dicom_files,
-    is_dicom_member,
-)
+from priml.baselines.rsna_knee.imaging import dicom_files, is_dicom_member
 from priml.baselines.rsna_knee.scripts.archive import (
     VerifiedFile,
     fetch_member,
@@ -110,12 +107,7 @@ class Acquisition:
             raise ValueError("Acquisition output directory contains protected inputs.")
         manifests = {
             name: validated_output_path(working_dir / name, protected=protected)
-            for name in (
-                RECEIPT,
-                SELECTED_FILES,
-                VERIFIED_FILES,
-                SERIES_FILES,
-            )
+            for name in (RECEIPT, SELECTED_FILES, VERIFIED_FILES, SERIES_FILES)
         }
         working_dir.mkdir(parents=True, exist_ok=True)
         receipt = manifests[RECEIPT]

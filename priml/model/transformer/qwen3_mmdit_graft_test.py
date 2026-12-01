@@ -101,10 +101,7 @@ def test_load_freeze_and_step_recipe(tmp_path: Path) -> None:
     config = canonical_config()
     tokens = torch.tensor([[1, 0], [0, 1]])
     modality = torch.randn(2, 3, config.channels_in)
-    masks = _language_only_masks(
-        tokens.shape[1],
-        modality=modality.shape[1],
-    )
+    masks = _language_only_masks(tokens.shape[1], modality=modality.shape[1])
     optimizer = torch.optim.SGD(graft.parameters(), lr=0.1)
     # Two steps, not one: the fresh modality FFN starts with a zero down
     # projection, so its up projection receives an exactly zero gradient until
@@ -125,9 +122,7 @@ def test_load_freeze_and_step_recipe(tmp_path: Path) -> None:
 
 
 def test_load_rejects_other_qwen_families(tmp_path: Path) -> None:
-    (tmp_path / "config.json").write_text(
-        json.dumps(hf_config(model_type="qwen3_moe")),
-    )
+    (tmp_path / "config.json").write_text(json.dumps(hf_config(model_type="qwen3_moe")))
     torch.save({}, tmp_path / "pytorch_model.bin")
     with pytest.raises(ValueError, match="model_type"):
         Qwen3MMDiTGraft.load(tmp_path)

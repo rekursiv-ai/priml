@@ -161,11 +161,7 @@ def test_define_proxies_binds_each_struct_to_its_handle_and_fields() -> None:
         ),
         call(core._IVecHandle, core.IVecType, ["data", "len"]),
         call(core._DVecHandle, core.DVecType, ["data", "len"]),
-        call(
-            core._CoreHandle,
-            core.CoreType,
-            [name for name, _ in core._CORE_FIELDS],
-        ),
+        call(core._CoreHandle, core.CoreType, [name for name, _ in core._CORE_FIELDS]),
     ]
 
 

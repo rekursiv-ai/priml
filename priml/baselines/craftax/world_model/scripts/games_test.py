@@ -18,16 +18,10 @@ import pytest
 from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.game.state import DEFAULT_MAX_TIMESTEPS
 from priml.baselines.craftax.world_model import replay
-from priml.baselines.craftax.world_model.archive import (
-    Episode,
-    write_shard,
-)
+from priml.baselines.craftax.world_model.archive import Episode, write_shard
 from priml.baselines.craftax.world_model.scripts import games
 from priml.baselines.craftax.world_model.viewer import policy_view
-from priml.baselines.craftax.world_model.viewer.exact import (
-    Manifest,
-    read_manifest,
-)
+from priml.baselines.craftax.world_model.viewer.exact import Manifest, read_manifest
 
 
 if TYPE_CHECKING:

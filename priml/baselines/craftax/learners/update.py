@@ -51,10 +51,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from priml.baselines.craftax.model import Policy
-    from priml.baselines.craftax.train_step import (
-        CraftaxTrainStep,
-        LearnerRollout,
-    )
+    from priml.baselines.craftax.train_step import CraftaxTrainStep, LearnerRollout
 
 
 def shuffles(*, seed: int, epoch: int, transitions: int, passes: int) -> Tensor:
@@ -269,11 +266,7 @@ class ShuffledTransitions:
             step.optimizer.step()
         return total / minibatches.shape[0], {}
 
-    def loss(
-        self,
-        step: LearnerStep,
-        rollout: LearnerRollout,
-    ) -> tuple[Tensor, Tensor]:
+    def loss(self, step: LearnerStep, rollout: LearnerRollout) -> tuple[Tensor, Tensor]:
         """Score the rollout's first ``size`` transitions, unshuffled, without the backward.
 
         Args:

@@ -3,14 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import (
-    TYPE_CHECKING,
-    Final,
-    Literal,
-    Protocol,
-    cast,
-    runtime_checkable,
-)
+from typing import TYPE_CHECKING, Final, Literal, Protocol, cast, runtime_checkable
 
 import math
 import re
@@ -408,16 +401,10 @@ def test_a_rope_lattice_must_cover_the_grid() -> None:
     assert config.make().rope is not None
 
 
-@pytest.mark.parametrize(
-    ("slow_cycles", "fast_cycles"),
-    [(0, 1), (1, 0)],
-)
+@pytest.mark.parametrize(("slow_cycles", "fast_cycles"), [(0, 1), (1, 0)])
 def test_cycle_counts_must_be_positive(slow_cycles: int, fast_cycles: int) -> None:
     with pytest.raises(ValueError, match="must be >= 1"):
-        DeepRecurrence.Config(
-            slow_cycles=slow_cycles,
-            fast_cycles=fast_cycles,
-        ).make()
+        DeepRecurrence.Config(slow_cycles=slow_cycles, fast_cycles=fast_cycles).make()
 
 
 def test_one_fast_cycle_is_valid() -> None:
@@ -514,18 +501,8 @@ def test_grid_solver_cost_respects_recurrence_execution_counts() -> None:
         batch_size=batch_size,
         dtype=dtype,
     )
-    head = cost(
-        config.head,
-        seq_len=sequence,
-        batch_size=batch_size,
-        dtype=dtype,
-    )
-    halt = cost(
-        _halt_head(config),
-        seq_len=1,
-        batch_size=batch_size,
-        dtype=dtype,
-    )
+    head = cost(config.head, seq_len=sequence, batch_size=batch_size, dtype=dtype)
+    halt = cost(_halt_head(config), seq_len=1, batch_size=batch_size, dtype=dtype)
     expected_primal = (
         _flops(embedding, "primal")
         + _flops(stack, "primal") * recurrence.slow_cycles * recurrence.forward_passes
@@ -644,20 +621,14 @@ def test_single_latent_finalize_preserves_injected_child_values() -> None:
     embedding = GridEmbedding.Config(grid_shape=(2,), embed_scale=2.0)
     embedding.token_table = Embedding.Config(lookup_dtype=torch.float32)
     config.embedding = embedding
-    prefix = ComposedSparsePrefix.Config(
-        channels_out=8,
-        forward_dtype=torch.float32,
-    )
+    prefix = ComposedSparsePrefix.Config(channels_out=8, forward_dtype=torch.float32)
     prefix.residual.dtype = torch.float32
     prefix.residual.dtype_scale = torch.float32
     config.prefix = prefix
     ffn = SwiGLU.Config(channels_in=8, channels_out=8, channels_hidden=4)
     ffn.middle = SequenceConv1d.Config(
         conv=Conv1d.Config(
-            channels_in=4,
-            channels_out=4,
-            groups=1,
-            dtype=torch.float32,
+            channels_in=4, channels_out=4, groups=1, dtype=torch.float32
         ),
     )
     config.block = TransformerBlock.Config(
@@ -899,12 +870,7 @@ def test_single_latent_cost_uses_actual_recurrence_passes(recurrent: bool) -> No
         dtype=dtype,
     )
     head = cost(config.head, seq_len=sequence, batch_size=batch_size, dtype=dtype)
-    halt = cost(
-        config.halt_head,
-        seq_len=1,
-        batch_size=batch_size,
-        dtype=dtype,
-    )
+    halt = cost(config.halt_head, seq_len=1, batch_size=batch_size, dtype=dtype)
     expected_primal = (
         _flops(embedding, "primal")
         + _flops(stack, "primal") * outer * forward_passes
@@ -1140,12 +1106,7 @@ class _AutogradNode(Protocol):
 
 def _graph_size(slow_cycles: int) -> int:
     """Count the autograd nodes reachable from one forward's loss."""
-    config = _config(
-        recurrent=True,
-        channels_in=16,
-        vocab_size=11,
-        grid_shape=(81,),
-    )
+    config = _config(recurrent=True, channels_in=16, vocab_size=11, grid_shape=(81,))
     assert isinstance(config.recurrence, DeepRecurrence.Config)
     config.recurrence.slow_cycles = slow_cycles
     torch.manual_seed(0)
@@ -1171,12 +1132,7 @@ def _graph_size(slow_cycles: int) -> int:
 
 def _carried_magnitude(*, prenorm: bool) -> float:
     """Largest carried-latent value after three recurrent steps."""
-    config = _config(
-        recurrent=True,
-        channels_in=16,
-        vocab_size=11,
-        grid_shape=(81,),
-    )
+    config = _config(recurrent=True, channels_in=16, vocab_size=11, grid_shape=(81,))
     assert isinstance(config.recurrence, DeepRecurrence.Config)
     config.recurrence.slow_cycles = 4
     config.block = TransformerBlock.Config(prenorm=prenorm)
@@ -1401,12 +1357,7 @@ def test_latent_init_preserves_dtype_and_variance(dtype: torch.dtype) -> None:
     # Latent initialization has a fixed singleton sample axis.
     expected = torch.empty(1, 257, dtype=dtype)
     torch.manual_seed(0)
-    truncated_normal(
-        expected,
-        std=1.0,
-        depth_index=(),
-        variance_correction=True,
-    )
+    truncated_normal(expected, std=1.0, depth_index=(), variance_correction=True)
     config = GridSolver.Config()
     config.channels_in = 257
     config.dtype_latent_init = dtype
@@ -1419,31 +1370,12 @@ def test_lattice_positions_include_prefix_offsets_and_device() -> None:
     positions = lattice_positions(8, grid_shape=(2, 3), device=torch.device("cpu"))
     assert torch.equal(
         positions,
-        torch.tensor(
-            [
-                [0, 0],
-                [0, 1],
-                [2, 0],
-                [2, 1],
-                [2, 2],
-                [3, 0],
-                [3, 1],
-                [3, 2],
-            ],
-        ),
+        torch.tensor([[0, 0], [0, 1], [2, 0], [2, 1], [2, 2], [3, 0], [3, 1], [3, 2]]),
     )
-    three_axes = lattice_positions(
-        26,
-        grid_shape=(2, 3, 4),
-        device=torch.device("cpu"),
-    )
+    three_axes = lattice_positions(26, grid_shape=(2, 3, 4), device=torch.device("cpu"))
     assert torch.equal(three_axes[:2], torch.tensor([[0, 0, 0], [0, 0, 1]]))
     assert (
-        lattice_positions(
-            8,
-            grid_shape=(2, 3),
-            device=torch.device("meta"),
-        ).device.type
+        lattice_positions(8, grid_shape=(2, 3), device=torch.device("meta")).device.type
         == "meta"
     )
 
@@ -1457,10 +1389,7 @@ def test_two_latent_refine_forwards_rotary_factors_to_every_mix() -> None:
     factors = (torch.ones(2), torch.zeros(2))
     received: list[tuple[Tensor, Tensor] | None] = []
 
-    def mix(
-        z: Tensor,
-        cos_sin: tuple[Tensor, Tensor] | None,
-    ) -> Tensor:
+    def mix(z: Tensor, cos_sin: tuple[Tensor, Tensor] | None) -> Tensor:
         received.append(cos_sin)
         return z + 1
 
@@ -1502,11 +1431,7 @@ def test_lattice_position_factories_receive_exact_dtype_and_device(
     positions = lattice_positions(8, grid_shape=(2, 3), device=device)
     assert positions.device == device
     assert positions.dtype is torch.long
-    assert arange_kwargs == [
-        {"device": device},
-        {"device": device},
-        {"device": device},
-    ]
+    assert arange_kwargs == [{"device": device}, {"device": device}, {"device": device}]
     assert zeros_kwargs == [{"dtype": torch.long, "device": device}]
     one_axis = lattice_positions(6, grid_shape=(6,), device=device)
     assert one_axis.device == device
@@ -1530,11 +1455,7 @@ def test_cos_sin_uses_the_first_rotary_factors_block(
     factors = (torch.ones(3, 2), torch.zeros(3, 2))
     calls: list[tuple[int, torch.device]] = []
 
-    def build_factors(
-        seq_len: int,
-        *,
-        device: torch.device,
-    ) -> tuple[Tensor, Tensor]:
+    def build_factors(seq_len: int, *, device: torch.device) -> tuple[Tensor, Tensor]:
         calls.append((seq_len, device))
         return factors
 
@@ -1571,11 +1492,7 @@ def test_model_initial_buffers_are_explicitly_persistent(
     original_buffer = nn.Buffer
     persistent_flags: list[bool] = []
 
-    def track_buffer(
-        tensor: Tensor | None = None,
-        *,
-        persistent: bool,
-    ) -> Tensor:
+    def track_buffer(tensor: Tensor | None = None, *, persistent: bool) -> Tensor:
         persistent_flags.append(persistent)
         return original_buffer(
             torch.empty(0) if tensor is None else tensor,
@@ -1590,9 +1507,7 @@ def test_model_initial_buffers_are_explicitly_persistent(
 
 
 @pytest.mark.parametrize("halt_outputs", [1, 2])
-def test_core_returns_the_first_halt_output_with_batch_axis(
-    halt_outputs: int,
-) -> None:
+def test_core_returns_the_first_halt_output_with_batch_axis(halt_outputs: int) -> None:
     config = _config(channels_in=4, vocab_size=11)
     config.block = Identity.Config()
     config.halt_outputs = halt_outputs
@@ -1624,10 +1539,7 @@ def test_core_forwards_rotary_factors_to_each_mix(
     factors = (torch.ones(6, 2), torch.zeros(6, 2))
     received: list[tuple[Tensor, Tensor] | None] = []
 
-    def mix(
-        z: Tensor,
-        cos_sin: tuple[Tensor, Tensor] | None,
-    ) -> Tensor:
+    def mix(z: Tensor, cos_sin: tuple[Tensor, Tensor] | None) -> Tensor:
         received.append(cos_sin)
         return z
 
@@ -1745,9 +1657,7 @@ def test_embed_forwards_prefix_keyword_arguments(
     assert torch.equal(embedded[:, :3], torch.full((2, 3, 4), 7.0))
 
 
-def test_compiled_mix_forwards_rotary_factors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_compiled_mix_forwards_rotary_factors(monkeypatch: pytest.MonkeyPatch) -> None:
     received: list[tuple[Tensor, tuple[Tensor, Tensor] | None]] = []
 
     def compile_eager(
@@ -1829,9 +1739,7 @@ def test_model_parameter_count_log_uses_exact_millions_divisor(
     monkeypatch.setattr(grid_solver.logger, "info", record)
     network = _config().make()
     parameter_count = sum(parameter.numel() for parameter in network.parameters())
-    assert records == [
-        ("model parameters: %.2fM", (parameter_count / 1e6,)),
-    ]
+    assert records == [("model parameters: %.2fM", (parameter_count / 1e6,))]
 
 
 def test_rotary_changes_recurrent_model_output() -> None:

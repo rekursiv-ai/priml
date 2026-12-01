@@ -465,9 +465,7 @@ def test_diffusion_loss_cost_counts_the_complete_batch() -> None:
         target_rectified_flow,
         elements=2 * 3 * 4 * 5,
         samples=2,
-    ) + _per_sample(
-        config,
-    ).tile(2)
+    ) + _per_sample(config).tile(2)
     assert measured == expected
     assert measured.params == 0
     assert measured["flops", "matmul"].sum() == 0

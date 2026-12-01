@@ -17,11 +17,7 @@ from treekle import from_plain, json_loads
 import numpy as np
 import torch
 
-from priml.baselines.casmi2026.chemistry import (
-    IdentityTable,
-    PeakStore,
-    SecondSearch,
-)
+from priml.baselines.casmi2026.chemistry import IdentityTable, PeakStore, SecondSearch
 from priml.baselines.casmi2026.custom_types import (
     Analog,
     CandidateMatrix,
@@ -271,9 +267,7 @@ def predict_second(
         if result is not None:
             outputs.append(result)
     if merged:
-        masses, values = peaks.merge(
-            [(item.mass, item.intensity) for item in spectra],
-        )
+        masses, values = peaks.merge([(item.mass, item.intensity) for item in spectra])
         precursor = from_plain(
             cast(object, np.median([item.precursor for item in spectra])),
             float,
@@ -2095,10 +2089,7 @@ class SimulationRows:
           rows: Aligned double feature, target and simulation-class arrays.
 
         """
-        with cast(
-            "np.lib.npyio.NpzFile[np.generic]",
-            np.load(path),
-        ) as arrays:
+        with cast("np.lib.npyio.NpzFile[np.generic]", np.load(path)) as arrays:
             data = np.asarray(arrays["X"], dtype=np.float64)
             labels = np.asarray(arrays["Y"], dtype=np.float64)
             groups = np.asarray(arrays[group_column], dtype=np.float64)
@@ -2248,14 +2239,10 @@ class SecondBank:
         model: SecondFPNet.Config = field(default_factory=SecondFPNet.Config)
         """Architecture of every checkpoint; its widths are verified against each file."""
 
-        single: list[LocalFile.Config] = field(
-            default_factory=list[LocalFile.Config],
-        )
+        single: list[LocalFile.Config] = field(default_factory=list[LocalFile.Config])
         """Pinned single-spectrum checkpoints in source encounter order."""
 
-        merged: list[LocalFile.Config] = field(
-            default_factory=list[LocalFile.Config],
-        )
+        merged: list[LocalFile.Config] = field(default_factory=list[LocalFile.Config])
         """Pinned merged-spectrum checkpoints in source encounter order."""
 
         peaks: SecondPeaks.Config = field(default_factory=SecondPeaks.Config)
@@ -2548,14 +2535,7 @@ def _analog_evidence(
     candidates: NDArray[np.float32],
     analogs: NDArray[np.float32] | None,
     similarity: NDArray[np.float32],
-) -> tuple[
-    FloatArray,
-    FloatArray,
-    FloatArray,
-    FloatArray,
-    FloatArray,
-    float,
-]:
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray, float]:
     if analogs is None or not len(similarity):
         empty = np.zeros(len(candidates), np.float32)
         return empty, empty, empty, empty, empty, 0.0

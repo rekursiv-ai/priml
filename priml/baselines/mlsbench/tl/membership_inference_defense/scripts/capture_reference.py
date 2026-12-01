@@ -40,16 +40,9 @@ from priml.baselines.mlsbench.dl.vision import (
 )
 from priml.baselines.mlsbench.dl.vision.draws import recorded_draws
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
-from priml.baselines.mlsbench.tl.membership_inference_defense import (
-    reference,
-    upstream,
-)
-from priml.baselines.mlsbench.tl.membership_inference_defense.data import (
-    member_split,
-)
-from priml.baselines.mlsbench.tl.membership_inference_defense.experiments import (
-    exp000,
-)
+from priml.baselines.mlsbench.tl.membership_inference_defense import reference, upstream
+from priml.baselines.mlsbench.tl.membership_inference_defense.data import member_split
+from priml.baselines.mlsbench.tl.membership_inference_defense.experiments import exp000
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import mismatches
 
@@ -162,10 +155,7 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
     report += mismatches(upstream_pipelines(pristine), reference.pipeline_record())
     report += mismatches(record, reference.port_record(scratch))
     report += capture_reference.compare_lockstep(lockstep, run=_PortLockstep(scratch))
-    sites = {
-        "reference": upstream_sites(pristine),
-        "port": port_sites(scratch),
-    }
+    sites = {"reference": upstream_sites(pristine), "port": port_sites(scratch)}
     report += check_sites(sites["reference"], sites["port"])
     report += capture_reference.shared_scores(
         record,

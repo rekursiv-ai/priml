@@ -7,11 +7,7 @@ from typing import cast
 import numpy as np
 import pytest
 
-from priml.baselines.craftax.game.state import (
-    MAP_SIZE,
-    NUM_LEVELS,
-    Action,
-)
+from priml.baselines.craftax.game.state import MAP_SIZE, NUM_LEVELS, Action
 from priml.baselines.craftax.ghosts.layout import (
     ACHIEVEMENT_COLUMNS,
     ESCAPE_COLUMNS,

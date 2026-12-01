@@ -304,13 +304,9 @@ class EMA:
 
         """
         if not math.isfinite(config.decay) or config.decay < 0 or config.decay > 1:
-            raise ValueError(
-                f"decay must be in [0, 1], got {config.decay}",
-            )
+            raise ValueError(f"decay must be in [0, 1], got {config.decay}")
         if config.update_every < 1:
-            raise ValueError(
-                f"update_every must be >= 1, got {config.update_every}",
-            )
+            raise ValueError(f"update_every must be >= 1, got {config.update_every}")
         if config.update_after_step < 0:
             raise ValueError(
                 f"update_after_step must be >= 0, got {config.update_after_step}",
@@ -509,10 +505,7 @@ class EMA:
 
         """
         if not self._initialized:
-            return {
-                "global_step": self.global_step,
-                "local_step": self.local_step,
-            }
+            return {"global_step": self.global_step, "local_step": self.local_step}
         if self.shadow_model is not None:
             return {
                 "shadow_model": _clone_module_state(self.shadow_model.state_dict()),

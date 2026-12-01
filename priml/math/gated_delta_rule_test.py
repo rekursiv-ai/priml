@@ -29,10 +29,7 @@ def _reference(name: str) -> Callable[..., tuple[Tensor, Tensor | None]]:
     pytest.importorskip("transformers")
     kernel = cast(object, getattr(modeling_qwen3_5, name))
     if isinstance(kernel, nn.Module):
-        kernel = cast(
-            object,
-            inspect.getclosurevars(kernel.forward).nonlocals["func"],
-        )
+        kernel = cast(object, inspect.getclosurevars(kernel.forward).nonlocals["func"])
     assert callable(kernel)
     return cast(Callable[..., tuple[Tensor, Tensor | None]], inspect.unwrap(kernel))
 

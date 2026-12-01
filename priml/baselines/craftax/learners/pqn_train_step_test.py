@@ -47,12 +47,7 @@ from priml.baselines.craftax.testing import (
     tiny_env,
 )
 from priml.math.advantage import q_lambda_targets
-from priml.train.tracker import (
-    AsyncTracker,
-    FileTracker,
-    TrackerList,
-    WandbTracker,
-)
+from priml.train.tracker import AsyncTracker, FileTracker, TrackerList, WandbTracker
 
 
 if TYPE_CHECKING:
@@ -760,10 +755,7 @@ def test_exp013s_step_trains_and_evaluates_on_the_gpu() -> None:
     config.parallelism.device = "cuda"
     sampler = config.sampler
     assert isinstance(sampler, EpsilonGreedy.Config)
-    sampler.sampler = PhiloxSampler.Config().update(
-        sampler.sampler,
-        skip_missing=True,
-    )
+    sampler.sampler = PhiloxSampler.Config().update(sampler.sampler, skip_missing=True)
     with _step(config) as step:
         result = step.train_step()
         assert math.isfinite(float(result["loss"]))
@@ -783,10 +775,7 @@ def test_exp013s_step_trains_and_evaluates_on_the_gpu() -> None:
 
 def _moments(step: CraftaxPQNTrainStep) -> dict[str, Tensor]:
     """Return the optimizer's per-parameter state, keyed by parameter index and name."""
-    state = cast(
-        "dict[int, dict[str, Tensor]]",
-        step.optimizer.state_dict()["state"],
-    )
+    state = cast("dict[int, dict[str, Tensor]]", step.optimizer.state_dict()["state"])
     return {
         f"{index}.{name}": value
         for index, entry in state.items()

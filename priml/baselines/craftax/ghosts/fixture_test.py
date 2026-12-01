@@ -231,11 +231,7 @@ def test_a_ladder_out_of_reach_is_refused() -> None:
     for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
         state.map[0, 10 + dr, 10 + dc] = BlockType.WATER
     with pytest.raises(ValueError, match="out of reach"):
-        fixture._toward(
-            state,
-            ladder=np.array([10, 10], np.int64),
-            take=Action.DESCEND,
-        )
+        fixture._toward(state, ladder=np.array([10, 10], np.int64), take=Action.DESCEND)
 
 
 def test_a_random_decision_is_a_legal_action_drawn_by_splitmix64() -> None:

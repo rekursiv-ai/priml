@@ -304,9 +304,7 @@ def test_skip_nonfinite_gradient_preserves_weights_and_advances_step() -> None:
     "field",
     ["train_budget_steps", "train_budget_sec", "train_budget_epochs"],
 )
-def test_step_honors_the_shared_schedule_budget_horizons(
-    field: str,
-) -> None:
+def test_step_honors_the_shared_schedule_budget_horizons(field: str) -> None:
     cfg = linear_step_config()
     setattr(cfg, field, 10)
     step = cfg.make()
@@ -331,10 +329,7 @@ def test_three_training_epochs_match_golden(
     cfg.channels_hidden = 2
     if isinstance(cfg, (MultiScaleEEGNet.Config, AttentionEEGNet.Config)):
         cfg.channels_projection = 2
-    with (
-        host_agnostic_numerics(),
-        PinnedRandom() as pins,
-    ):
+    with host_agnostic_numerics(), PinnedRandom() as pins:
         step_cfg = RecordingStep.Config()
         step_cfg.update(source_step(cfg, epochs=3))
         step = step_cfg.make()

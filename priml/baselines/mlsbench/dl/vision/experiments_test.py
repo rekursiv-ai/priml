@@ -19,10 +19,7 @@ import torch
 
 from priml.baselines.mlsbench.dl.vision import experiments
 from priml.baselines.mlsbench.dl.vision.data import Cifar100Data
-from priml.baselines.mlsbench.dl.vision.experiments import (
-    VisionTrainLoop,
-    exp000,
-)
+from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop, exp000
 from priml.baselines.mlsbench.dl.vision.metrics import BestAccuracy
 from priml.baselines.mlsbench.dl.vision.mobilenet import MobileNetV2
 from priml.baselines.mlsbench.dl.vision.model import ResNet
@@ -31,10 +28,7 @@ from priml.baselines.mlsbench.dl.vision.settings import (
     resnet110_cifar100,
     vgg16bn_cifar100,
 )
-from priml.baselines.mlsbench.dl.vision.train_step import (
-    VisionTrainStep,
-    cross_entropy,
-)
+from priml.baselines.mlsbench.dl.vision.train_step import VisionTrainStep, cross_entropy
 from priml.baselines.mlsbench.dl.vision.vgg import VGG16BN
 from priml.runtime import SingleProcess
 from priml.testing.golden import assert_pprint_golden

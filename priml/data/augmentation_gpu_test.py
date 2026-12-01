@@ -6,12 +6,7 @@ import pytest
 import torch
 
 from priml.data import augmentation_gpu
-from priml.data.augmentation_gpu import (
-    cutout,
-    flip_lr,
-    pad_crop_flip,
-    random_crop,
-)
+from priml.data.augmentation_gpu import cutout, flip_lr, pad_crop_flip, random_crop
 
 
 def test_flip_lr_shape():
@@ -198,12 +193,7 @@ def test_cutout_uses_random_top_left_and_clips_at_edges(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
-    starts = iter(
-        (
-            torch.tensor([[[[0]]], [[[2]]]]),
-            torch.tensor([[[[0]]], [[[2]]]]),
-        ),
-    )
+    starts = iter((torch.tensor([[[[0]]], [[[2]]]]), torch.tensor([[[[0]]], [[[2]]]])))
 
     def record_randint(*args: object, **kwargs: object) -> torch.Tensor:
         calls.append((args, kwargs))
@@ -246,9 +236,7 @@ def test_random_crop_uses_each_axis_and_batch_offset(
     assert torch.equal(out, torch.stack((images[0, :, 1:4, :3], images[1, :, :3, 1:4])))
 
 
-def test_flip_lr_flips_only_selected_images(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_flip_lr_flips_only_selected_images(monkeypatch: pytest.MonkeyPatch) -> None:
     def fixed_rand(size: int, *, device: torch.device) -> torch.Tensor:
         assert size == 2
         assert device == torch.device("cpu")
@@ -315,11 +303,7 @@ def test_augmentation_random_factories_keep_input_device(
         devices.append(device)
         return randint(low, high, size, device=device)
 
-    def record_rand(
-        size: int,
-        *,
-        device: torch.device | None = None,
-    ) -> torch.Tensor:
+    def record_rand(size: int, *, device: torch.device | None = None) -> torch.Tensor:
         devices.append(device)
         return rand(size, device=device)
 

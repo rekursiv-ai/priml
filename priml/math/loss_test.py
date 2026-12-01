@@ -306,25 +306,13 @@ def test_log_stablemax_differs_from_probability_normalization() -> None:
     """Measure the source operation-order gap before adding an injected path."""
     logits = torch.tensor(
         [
-            [
-                [-2.0, 0.5, 3.0, -0.25],
-                [1.0, -4.0, 0.25, 2.0],
-                [0.0, 2.0, -1.0, 0.5],
-            ],
-            [
-                [3.0, -2.0, 0.25, 1.5],
-                [-0.5, 2.0, 1.0, -3.0],
-                [1.25, 0.5, -2.5, 3.5],
-            ],
+            [[-2.0, 0.5, 3.0, -0.25], [1.0, -4.0, 0.25, 2.0], [0.0, 2.0, -1.0, 0.5]],
+            [[3.0, -2.0, 0.25, 1.5], [-0.5, 2.0, 1.0, -3.0], [1.25, 0.5, -2.5, 3.5]],
         ],
         dtype=torch.float64,
         requires_grad=True,
     )
-    stable = torch.where(
-        logits < 0,
-        1 / (1 - logits + 1e-30),
-        logits + 1,
-    )
+    stable = torch.where(logits < 0, 1 / (1 - logits + 1e-30), logits + 1)
     expected = (stable / stable.sum(dim=-1, keepdim=True)).log()
 
     assert not torch.equal(log_stablemax(logits), expected)
@@ -334,25 +322,13 @@ def test_log_stablemax_via_probabilities_matches_values_and_gradients() -> None:
     """Normalize stablemax values before taking logs, including gradients."""
     logits = torch.tensor(
         [
-            [
-                [-2.0, 0.5, 3.0, -0.25],
-                [1.0, -4.0, 0.25, 2.0],
-                [0.0, 2.0, -1.0, 0.5],
-            ],
-            [
-                [3.0, -2.0, 0.25, 1.5],
-                [-0.5, 2.0, 1.0, -3.0],
-                [1.25, 0.5, -2.5, 3.5],
-            ],
+            [[-2.0, 0.5, 3.0, -0.25], [1.0, -4.0, 0.25, 2.0], [0.0, 2.0, -1.0, 0.5]],
+            [[3.0, -2.0, 0.25, 1.5], [-0.5, 2.0, 1.0, -3.0], [1.25, 0.5, -2.5, 3.5]],
         ],
         dtype=torch.float64,
         requires_grad=True,
     )
-    stable = torch.where(
-        logits < 0,
-        1 / (1 - logits + 1e-30),
-        logits + 1,
-    )
+    stable = torch.where(logits < 0, 1 / (1 - logits + 1e-30), logits + 1)
     expected = (stable / stable.sum(dim=-1, keepdim=True)).log()
 
     actual = log_stablemax_via_probabilities(logits)
@@ -371,11 +347,7 @@ def test_log_stablemax_via_probabilities_has_finite_fp32_second_derivatives() ->
         requires_grad=True,
     )
     safe_negative = torch.where(logits < 0, logits, torch.zeros_like(logits))
-    stable = torch.where(
-        logits < 0,
-        1 / (1 - safe_negative + 1e-30),
-        logits + 1,
-    )
+    stable = torch.where(logits < 0, 1 / (1 - safe_negative + 1e-30), logits + 1)
     expected = (stable / stable.sum(dim=-1, keepdim=True)).log()
 
     actual = log_stablemax_via_probabilities(logits)
@@ -399,16 +371,8 @@ def test_stablemax_cross_entropy_injects_its_log_normalizer() -> None:
     """Apply a caller-selected stablemax normalizer before target gathering."""
     logits = torch.tensor(
         [
-            [
-                [-2.0, 0.5, 3.0, -0.25],
-                [1.0, -4.0, 0.25, 2.0],
-                [0.0, 2.0, -1.0, 0.5],
-            ],
-            [
-                [3.0, -2.0, 0.25, 1.5],
-                [-0.5, 2.0, 1.0, -3.0],
-                [1.25, 0.5, -2.5, 3.5],
-            ],
+            [[-2.0, 0.5, 3.0, -0.25], [1.0, -4.0, 0.25, 2.0], [0.0, 2.0, -1.0, 0.5]],
+            [[3.0, -2.0, 0.25, 1.5], [-0.5, 2.0, 1.0, -3.0], [1.25, 0.5, -2.5, 3.5]],
         ],
         dtype=torch.float64,
     )
@@ -512,9 +476,7 @@ def test_stablemax_cross_entropy_explicit_valid_mask_overrides_ignore() -> None:
 
 
 def test_scalar_smoothing_forwards_weight_ignore_and_reduction() -> None:
-    logits = torch.tensor(
-        [[0.0, 1.0, 2.0], [2.0, 1.0, 0.0], [1.0, 3.0, 2.0]],
-    )
+    logits = torch.tensor([[0.0, 1.0, 2.0], [2.0, 1.0, 0.0], [1.0, 3.0, 2.0]])
     target = torch.tensor([2, 9, 0])
     weight = torch.tensor([0.5, 1.5, 2.0])
 

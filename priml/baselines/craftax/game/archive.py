@@ -42,10 +42,7 @@ import numpy as np
 
 from priml.baselines.craftax.game.jit import clampi_numba, jit
 from priml.baselines.craftax.game.rng import rand_r_numba
-from priml.baselines.craftax.game.step import (
-    observe_numba,
-    write_previous_action_numba,
-)
+from priml.baselines.craftax.game.step import observe_numba, write_previous_action_numba
 
 
 if TYPE_CHECKING:

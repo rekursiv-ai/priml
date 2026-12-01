@@ -965,10 +965,7 @@ def propagate_primal(s: Core) -> None:
 
 
 @njit(cache=True, error_model="numpy")
-def parallel_hashes(
-    s: Core,
-    columns: bool,
-) -> tuple[IBuf, IBuf, IBuf]:
+def parallel_hashes(s: Core, columns: bool) -> tuple[IBuf, IBuf, IBuf]:
     """Hash every active row of A (or column, via AT) for parallel detection.
 
     ``bulk.sort_rows`` then orders the rows as PSLP's sort does.
@@ -1037,17 +1034,7 @@ def remove_parallel_cols(s: Core, cols: IBuf) -> None:
 @njit(cache=True, error_model="numpy")
 def reduced_arrays(
     s: Core,
-) -> tuple[
-    IBuf,
-    IBuf,
-    FBuf,
-    FBuf,
-    FBuf,
-    FBuf,
-    FBuf,
-    FBuf,
-    float,
-]:
+) -> tuple[IBuf, IBuf, FBuf, FBuf, FBuf, FBuf, FBuf, FBuf, float]:
     """Return the cleaned program (populate_presolved_problem).
 
     Views into the state, not copies: nothing mutates it after problem_clean,
@@ -1265,12 +1252,7 @@ def _retrieve_sub_col(
 
 
 @njit(cache=True, error_model="numpy")
-def _retrieve_fix_col_inf(
-    sol: FBuf,
-    idx: IBuf,
-    vals: FBuf,
-    start: int,
-) -> None:
+def _retrieve_fix_col_inf(sol: FBuf, idx: IBuf, vals: FBuf, start: int) -> None:
     n_rows = int(vals[start])
     extreme = vals[start + 1]
     to_pos_inf = idx[start] > 0
@@ -1294,12 +1276,7 @@ def _retrieve_fix_col_inf(
 
 
 @njit(cache=True, error_model="numpy")
-def _retrieve_parallel_col(
-    sol: FBuf,
-    idx: IBuf,
-    vals: FBuf,
-    start: int,
-) -> None:
+def _retrieve_parallel_col(sol: FBuf, idx: IBuf, vals: FBuf, start: int) -> None:
     j, k, tag_j, tag_k = idx[start], idx[start + 1], idx[start + 2], idx[start + 3]
     lb_j, ub_j, lb_k, ub_k, ratio = vals[start : start + 5]
     x_new = sol[j]
@@ -2010,12 +1987,7 @@ def _parallel_groups(
 
 
 @njit(cache=True, error_model="numpy")
-def _parallel_in_bin(
-    mat: Matrix,
-    bin_rows: IBuf,
-    members: IVec,
-    starts: IVec,
-) -> None:
+def _parallel_in_bin(mat: Matrix, bin_rows: IBuf, members: IVec, starts: IVec) -> None:
     """find_parallel_rows_in_bin: rows parallel to the bin's first, then the first."""
     first = bin_rows[0]
     s1, len1 = mat.start[first], mat.end[first] - mat.start[first]

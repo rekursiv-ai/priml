@@ -87,14 +87,8 @@ def test_a_uint8_sample_survives_the_round_trip() -> None:
     """
     x = torch.randint(0, 256, (3, 2, 4, 5), dtype=torch.uint8)
     with (
-        patch(
-            "priml.data.processors.resize.rgb2float",
-            wraps=rgb2float,
-        ) as to_float,
-        patch(
-            "priml.data.processors.resize.float2rgb",
-            wraps=float2rgb,
-        ) as to_uint8,
+        patch("priml.data.processors.resize.rgb2float", wraps=rgb2float) as to_float,
+        patch("priml.data.processors.resize.float2rgb", wraps=float2rgb) as to_uint8,
     ):
         out = _run(Interpolate.Config(), x, (4, 5))
 
@@ -203,11 +197,7 @@ def test_bilinear_resize_honors_alignment_and_antialias() -> None:
         "target_height": 4,
         "target_width": 3,
     }
-    config = Interpolate.Config(
-        mode="bilinear",
-        align_corners=True,
-        antialias=True,
-    )
+    config = Interpolate.Config(mode="bilinear", align_corners=True, antialias=True)
 
     result = next(iter(config.make()(iter([sample]))))
 

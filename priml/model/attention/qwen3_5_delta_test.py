@@ -12,10 +12,7 @@ import torch
 
 from priml.model.attention import qwen3_5_delta
 from priml.model.attention.gated_delta_net import GatedDeltaNet
-from priml.model.attention.qwen3_5_delta import (
-    Qwen35GatedDeltaNet,
-    Qwen35RMSNormGated,
-)
+from priml.model.attention.qwen3_5_delta import Qwen35GatedDeltaNet, Qwen35RMSNormGated
 from priml.model.norm import CenteredRMSNorm, RMSNorm
 from priml.testing.bfb import portable_half_precision
 from priml.testing.cost import assert_cost_matches_torch
@@ -126,13 +123,7 @@ def test_delta_cache_continuation_and_serialization(tmp_path: Path) -> None:
     assert isinstance(reference_layer, LinearAttentionCacheLayerMixin)
     for length in (2, 1, 3, 1):
         x = torch.randn(2, length, 8)
-        expected_output = cast(
-            object,
-            reference(
-                x,
-                cache=reference_cache,
-            ),
-        )
+        expected_output = cast(object, reference(x, cache=reference_cache))
         expected = hf_tensor(expected_output)
         layer_cache = _layer_cache(native, cache)
         actual = native(x, cache=layer_cache)
@@ -180,11 +171,7 @@ def test_delta_forward_forwards_additional_keyword_arguments(
     x = torch.randn(2, 3, 8)
     attention_mask = torch.ones(2, 3)
     layer_cache = _layer_cache(native, cache)
-    output = native(
-        x,
-        cache=layer_cache,
-        attention_mask=attention_mask,
-    )
+    output = native(x, cache=layer_cache, attention_mask=attention_mask)
     assert output is x
     assert len(calls) == 1
     observed_x, forwarded = calls[0]
@@ -317,10 +304,7 @@ def test_delta_cache_matches_projection_and_recurrence_dtypes(autocast: bool) ->
     assert cache["recurrent_state"].dtype == torch.float32
 
 
-@pytest.mark.parametrize(
-    "eps",
-    [0.0, -1.0, float("nan"), float("inf"), float("-inf")],
-)
+@pytest.mark.parametrize("eps", [0.0, -1.0, float("nan"), float("inf"), float("-inf")])
 def test_delta_norm_rejects_nonpositive_or_nonfinite_eps(eps: float) -> None:
     config = Qwen35RMSNormGated.Config()
     config.channels_in = 3
@@ -392,22 +376,10 @@ def test_delta_ordinary_norm_omits_gate_projection() -> None:
         == projection_params
     )
     gated_cost = (
-        gated_config.copy_tree()
-        .finalize()
-        .cost(
-            seq_len=2,
-            batch_size=1,
-            dtype=None,
-        )
+        gated_config.copy_tree().finalize().cost(seq_len=2, batch_size=1, dtype=None)
     )
     ordinary_cost = (
-        ordinary_config.copy_tree()
-        .finalize()
-        .cost(
-            seq_len=2,
-            batch_size=1,
-            dtype=None,
-        )
+        ordinary_config.copy_tree().finalize().cost(seq_len=2, batch_size=1, dtype=None)
     )
     projection_products = 2 * projection_params
     assert gated_cost.params - ordinary_cost.params == projection_params

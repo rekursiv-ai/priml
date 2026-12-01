@@ -266,10 +266,7 @@ def test_tiny_board_policy_is_the_documented_test_size() -> None:
     assert (
         encoder.status.block.channels_hidden,
         encoder.board.spatial.channels_hidden,
-    ) == (
-        4,
-        5,
-    )
+    ) == (4, 5)
     assert encoder.board.multiscale.channels_hidden == 7
     assert injection.channels_hidden == 3
     assert auxiliary.coefficient == 0.1
@@ -497,9 +494,7 @@ def test_fake_env_pins_its_rows_only_where_cuda_is(
     """Pinned rows where CUDA is: each allocation asks for pinning exactly then."""
     pins: list[bool] = []
 
-    def recording(
-        real: Callable[..., Tensor],
-    ) -> Callable[..., Tensor]:
+    def recording(real: Callable[..., Tensor]) -> Callable[..., Tensor]:
         def make(
             *shape: int,
             dtype: torch.dtype | None = None,
@@ -707,11 +702,7 @@ def _golden_dir(tmp_path: Path, *, minted: bool) -> str:
     return str(tmp_path / "probe_test.py")
 
 
-def _set_overwrite(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    overwrite: bool,
-) -> None:
+def _set_overwrite(monkeypatch: pytest.MonkeyPatch, *, overwrite: bool) -> None:
     """Make ``--regenerate-golden`` read as ``overwrite`` for this test."""
     regenerate.override(monkeypatch, golden=overwrite)
 

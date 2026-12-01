@@ -7,14 +7,7 @@ and omit future annotations, which makes the formatter remove those quotes.
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
-from typing import (
-    TYPE_CHECKING,
-    Final,
-    Protocol,
-    cast,
-    overload,
-    override,
-)
+from typing import TYPE_CHECKING, Final, Protocol, cast, overload, override
 
 import math
 
@@ -214,9 +207,7 @@ class BiasCorrectedRMSProp(Optimizer):
                     continue
                 self.scalars["step"].fill_(step_count)
                 self.scalars["lr"].fill_(from_plain(group_values["lr"], float))
-                self.scalars["beta2"].fill_(
-                    from_plain(group_values["beta2"], float),
-                )
+                self.scalars["beta2"].fill_(from_plain(group_values["beta2"], float))
                 self.scalars["eps"].fill_(from_plain(group_values["eps"], float))
                 self.scalars["weight_decay"].fill_(
                     from_plain(group_values["weight_decay"], float),

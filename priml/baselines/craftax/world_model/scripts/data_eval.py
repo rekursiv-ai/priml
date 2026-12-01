@@ -58,14 +58,8 @@ from priml.baselines.craftax.world_model.metric import (
     craftax_target_nll,
 )
 from priml.baselines.craftax.world_model.model import WorldModel
-from priml.baselines.craftax.world_model.scoring import (
-    autocast,
-    load_trained,
-)
-from priml.baselines.craftax.world_model.scripts.data_stats import (
-    frame_ids,
-    repeats,
-)
+from priml.baselines.craftax.world_model.scoring import autocast, load_trained
+from priml.baselines.craftax.world_model.scripts.data_stats import frame_ids, repeats
 from priml.paths import validated_output_path
 
 

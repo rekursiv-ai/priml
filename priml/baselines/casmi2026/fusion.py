@@ -1078,10 +1078,7 @@ class GapGraphTable:
 
     def __init__(self, config: Config) -> None:
         root = Path(config.working_dir)
-        header = json_loads(
-            (root / "manifest.json").read_text(),
-            PreparationHeader,
-        )
+        header = json_loads((root / "manifest.json").read_text(), PreparationHeader)
         if header["format_version"] != 1 or header["rdkit"] != IDENTITY_RDKIT:
             raise ValueError(f"Gap graphs require format 1 and RDKit {IDENTITY_RDKIT}.")
         rows = from_plain(

@@ -28,10 +28,7 @@ import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.vision import reference, upstream
-from priml.baselines.mlsbench.dl.vision.data import (
-    Cifar100Data,
-    normalize,
-)
+from priml.baselines.mlsbench.dl.vision.data import Cifar100Data, normalize
 from priml.baselines.mlsbench.dl.vision.model import ResNet
 from priml.testing.golden import mismatches, read_tensors, write_tensors
 
@@ -545,12 +542,7 @@ def test_main_is_traced_for_every_epoch(tmp_path: Path) -> None:
     assert trace.settings["momentum"] == 0.9
     assert trace.settings["weight_decay"] == 5e-4
     assert trace.settings["initial_lr"] == 0.1
-    assert list(trace.state) == [
-        "conv.weight",
-        "conv.bias",
-        "fc.weight",
-        "fc.bias",
-    ]
+    assert list(trace.state) == ["conv.weight", "conv.bias", "fc.weight", "fc.bias"]
     assert trace.draws.shape == (8,)
 
 

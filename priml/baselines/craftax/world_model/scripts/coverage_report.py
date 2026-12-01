@@ -37,14 +37,8 @@ from priml.baselines.craftax.world_model.archive import (
     read_manifest,
     write_corpus,
 )
-from priml.baselines.craftax.world_model.capture.control import (
-    check_halt,
-)
-from priml.baselines.craftax.world_model.coverage import (
-    Coverage,
-    load_coverage,
-    report,
-)
+from priml.baselines.craftax.world_model.capture.control import check_halt
+from priml.baselines.craftax.world_model.coverage import Coverage, load_coverage, report
 from priml.baselines.craftax.world_model.index import load_index
 from priml.paths import validated_output_path
 
@@ -136,12 +130,7 @@ def build_report(
         index_seconds.append(time.monotonic() - clock)
         clock = time.monotonic()
         parts.append(
-            load_coverage(
-                directory,
-                line,
-                coverage_dir=cache_dir,
-                workers=workers,
-            ),
+            load_coverage(directory, line, coverage_dir=cache_dir, workers=workers),
         )
         coverage_seconds.append(time.monotonic() - clock)
     clock = time.monotonic()

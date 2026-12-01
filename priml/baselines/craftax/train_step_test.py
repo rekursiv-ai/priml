@@ -77,10 +77,7 @@ from priml.baselines.craftax.train_step import (
     minibatch_offsets,
     score_minibatch,
 )
-from priml.baselines.craftax.world_model.context import (
-    ContextReplay,
-    JointWorldModel,
-)
+from priml.baselines.craftax.world_model.context import ContextReplay, JointWorldModel
 from priml.baselines.craftax.world_model.feature import (
     FeatureEngine,
     Sliding,
@@ -2188,11 +2185,7 @@ def test_exp009s_epoch_matches_its_golden(exp009_step: CraftaxTrainStep) -> None
     """
     lines = ["# from-scratch: the policy's own init under torch seed 0"]
     lines += _epochs(exp009_step)
-    assert_golden(
-        test_file=__file__,
-        name="train_step_exp009_tiny",
-        lines=lines,
-    )
+    assert_golden(test_file=__file__, name="train_step_exp009_tiny", lines=lines)
 
 
 # The step loads them as exp000 does, from its ``checkpoint``.

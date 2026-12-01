@@ -204,9 +204,7 @@ def test_the_joint_world_model_copies_the_feature_source_for_the_replay(
     monkeypatch.setattr(
         joint_speed,
         "InitialWeights",
-        SimpleNamespace(
-            Config=partial(PartialConfig, copy.deepcopy, x=twenty_layers),
-        ),
+        SimpleNamespace(Config=partial(PartialConfig, copy.deepcopy, x=twenty_layers)),
     )
     monkeypatch.setattr(joint_speed, "Flash4Varlen", SdpaVarlen)
     flags = _flags(compile=compiled)

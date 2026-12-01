@@ -49,11 +49,7 @@ def test_mlp_mixer_forward_accepts_messages_and_rejects_positional_extras():
 
 def test_mlp_mixer_block_config_pprint() -> None:
     config = MLPMixerBlock.Config(channels_in=4, seq_len=2)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="mlp_mixer_block",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="mlp_mixer_block", config=config)
 
 
 def test_mlp_mixer_block_bfb() -> None:
@@ -103,12 +99,7 @@ def test_mlp_mixer_block_cost_uses_each_childs_concrete_rows() -> None:
         seq_len=2,
         batch_size=1,
         dtype=None,
-    ) + cost(
-        finalized.norm_channel,
-        seq_len=2,
-        batch_size=1,
-        dtype=None,
-    )
+    ) + cost(finalized.norm_channel, seq_len=2, batch_size=1, dtype=None)
     token = 2 * (2 * 3) + 3 * 2  # up_proj is twice the hidden width when gated.
     channel = 4 * (2 * 5) + 5 * 4
     assert model_cost["flops", "primal", "matmul"].sum() == 3 * 2 * (

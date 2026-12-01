@@ -25,13 +25,7 @@ from priml.model.init import (
 from priml.model.linear import EnsembleLinear, Linear
 from priml.model.mlpmixer import MLPMixerBlock
 from priml.model.moe import MoE, Router, SigmoidRouter, SoftmaxRouter
-from priml.model.norm import (
-    BatchNorm,
-    BatchNorm2d,
-    GroupNorm,
-    LayerNorm,
-    RMSNorm,
-)
+from priml.model.norm import BatchNorm, BatchNorm2d, GroupNorm, LayerNorm, RMSNorm
 from priml.model.patchify import Patchify, Unpatchify
 from priml.model.sequential import Sequential
 from priml.model.special import Identity, Skip

@@ -13,10 +13,7 @@ import sys
 
 import torch
 
-from priml.baselines.mlsbench.dl.normalization import (
-    reference,
-    upstream,
-)
+from priml.baselines.mlsbench.dl.normalization import reference, upstream
 from priml.baselines.mlsbench.dl.normalization.scripts import capture_reference
 from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
@@ -82,18 +79,12 @@ def test_capture_assembles_both_sides_into_one_report(
         (upstream, "upstream_setting_lockstep"): {
             "s/x": ({"settings/s/lockstep/x/loss": torch.zeros(2)}, [zero] * 2),
         },
-        (reference, "settings_record"): {
-            "settings/s/lockstep/x/loss": torch.ones(2),
-        },
+        (reference, "settings_record"): {"settings/s/lockstep/x/loss": torch.ones(2)},
     }
     for (module, name), value in stand_ins.items():
         monkeypatch.setattr(module, name, returning(value))
     monkeypatch.setattr(reference, "lockstep_record", stand_in_lockstep)
-    monkeypatch.setattr(
-        reference,
-        "setting_lockstep_record",
-        stand_in_lockstep,
-    )
+    monkeypatch.setattr(reference, "setting_lockstep_record", stand_in_lockstep)
     captured = capture_reference.capture(tmp_path, tmp_path)
     assert set(captured.record) == {
         "norm/x",

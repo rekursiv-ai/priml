@@ -19,11 +19,7 @@ import torch
 
 from priml.baselines.craftax.testing import fill_portable
 from priml.baselines.craftax.world_model.attention import VarlenAttention
-from priml.baselines.craftax.world_model.batch import (
-    Kind,
-    Segment,
-    pack_windows,
-)
+from priml.baselines.craftax.world_model.batch import Kind, Segment, pack_windows
 from priml.baselines.craftax.world_model.engine import (
     Control,
     Decision,
@@ -33,10 +29,7 @@ from priml.baselines.craftax.world_model.engine import (
     StartResult,
 )
 from priml.baselines.craftax.world_model.loss import cell_nll, scalar_nll
-from priml.baselines.craftax.world_model.model import (
-    DecoderBlock,
-    WorldModel,
-)
+from priml.baselines.craftax.world_model.model import DecoderBlock, WorldModel
 from priml.baselines.craftax.world_model.schema import done_id
 from priml.baselines.craftax.world_model.scripts.engine_checks import (
     forced_control,

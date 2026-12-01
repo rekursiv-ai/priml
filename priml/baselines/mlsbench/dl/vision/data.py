@@ -181,10 +181,7 @@ class Cifar100Data:
             if self._live is not None
             else self._pending_loader_state
         )
-        return {
-            "loader": loader_state,
-            "timer_epoch": self.timer_epoch.state_dict(),
-        }
+        return {"loader": loader_state, "timer_epoch": self.timer_epoch.state_dict()}
 
     def load_state_dict(self, state_dict: Mapping[str, object]) -> None:
         """Restore the pass count and the position inside the active pass.

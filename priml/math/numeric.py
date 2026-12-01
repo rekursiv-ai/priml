@@ -1059,10 +1059,7 @@ def safe_log(input: Tensorable) -> Tensor:
     return torch.where(valid, torch.log(x), fallback)
 
 
-def safe_xlogy(
-    input: Tensorable,
-    other: Tensorable,
-) -> Tensor:
+def safe_xlogy(input: Tensorable, other: Tensorable) -> Tensor:
     """X log(y) that returns 0 instead of NaN when x == 0.
 
     Adapted from tensorflow/probability.

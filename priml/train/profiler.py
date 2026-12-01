@@ -546,12 +546,7 @@ class PhaseTimer:
         if self._summary_published:
             return metrics
         self._summary_published = True
-        self._publish_metrics(
-            metrics,
-            tracker,
-            step=step,
-            event="phase_timing_summary",
-        )
+        self._publish_metrics(metrics, tracker, step=step, event="phase_timing_summary")
         return metrics
 
     def log_summary(self) -> None:
@@ -675,11 +670,7 @@ class PhaseTimer:
             if self._stack:
                 self._stack[-1].child_sec += elapsed
             if self._enabled:
-                self._record_timing(
-                    path,
-                    elapsed,
-                    max(0.0, elapsed - frame.child_sec),
-                )
+                self._record_timing(path, elapsed, max(0.0, elapsed - frame.child_sec))
             if narrate_rank:
                 logger.info("[phase] %s: %.4fs", path, elapsed)
 

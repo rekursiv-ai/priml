@@ -9,11 +9,7 @@ checkpointer are exercised together.
 
 from dataclasses import fields, is_dataclass
 from pathlib import Path
-from typing import (
-    Final,
-    Protocol,
-    cast,
-)
+from typing import Final, Protocol, cast
 
 import re
 
@@ -32,9 +28,7 @@ from priml.baselines.craftax.world_model.archive import (
     write_shard,
 )
 from priml.baselines.craftax.world_model.attention import VarlenAttention
-from priml.baselines.craftax.world_model.batch import (
-    PackedBatch,
-)
+from priml.baselines.craftax.world_model.batch import PackedBatch
 from priml.baselines.craftax.world_model.data import (
     EvalSpans,
     ReplayStream,
@@ -57,9 +51,7 @@ from priml.baselines.craftax.world_model.experiments import (
     exp020,
     exp_smoke,
 )
-from priml.baselines.craftax.world_model.grid_encoder import (
-    GridConvEncoder,
-)
+from priml.baselines.craftax.world_model.grid_encoder import GridConvEncoder
 from priml.baselines.craftax.world_model.metric import (
     CraftaxBitsPerByte,
     NanochatSeries,
@@ -89,12 +81,7 @@ from priml.testing.golden import assert_pprint_golden
 from priml.train.activation import DefaultActivationStorage
 from priml.train.custom_types import TrainStepOutput
 from priml.train.parallelism import DataParallel, NoParallel
-from priml.train.tracker import (
-    AsyncTracker,
-    FileTracker,
-    TrackerList,
-    WandbTracker,
-)
+from priml.train.tracker import AsyncTracker, FileTracker, TrackerList, WandbTracker
 
 
 class _Experiment(Protocol):
@@ -386,10 +373,7 @@ def test_exp012_trains_exp010s_decisions_and_warms_up_over_the_same_ones() -> No
     windows = [c.dataset.windows * c.step.accumulate_grad_batches for c in (base, fork)]
     assert [
         w * c.dataset.t_g // 2 for w, c in zip(windows, (base, fork), strict=True)
-    ] == [
-        32_768,
-        16_384,
-    ]
+    ] == [32_768, 16_384]
     assert fork.max_steps * windows[1] == pytest.approx(
         base.max_steps * windows[0],
         rel=1e-3,
@@ -447,10 +431,7 @@ def test_the_grid_encoders_depthwise_kernels_train_with_adamw_matrices_with_muon
 
 @pytest.mark.parametrize(
     ("factory", "name", "group"),
-    [
-        (exp001, "exp001", "exp001"),
-        (exp010, "exp010-s0", "exp010"),
-    ],
+    [(exp001, "exp001", "exp001"), (exp010, "exp010-s0", "exp010")],
 )
 def test_wandb_runs_are_named_after_their_experiment_and_seed(
     factory: _Experiment,

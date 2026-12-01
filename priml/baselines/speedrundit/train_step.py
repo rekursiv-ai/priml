@@ -55,11 +55,7 @@ class SpeedrunTrainStep(TrainStep):
         ema: Makeable[EMAProtocol] = field(
             default_factory=lambda: cast(
                 Makeable[EMAProtocol],
-                EMA.Config(
-                    decay=0.9999,
-                    track_buffers=False,
-                    shadow_kind="param_dict",
-                ),
+                EMA.Config(decay=0.9999, track_buffers=False, shadow_kind="param_dict"),
             ),
         )
         """Exponential moving average of the student's parameters.

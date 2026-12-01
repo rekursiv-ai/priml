@@ -686,9 +686,7 @@ def init_layers(
 
 # A shared template would be mutated once per block and every block would end up
 # carrying the last stage's width, so each position gets its own copy.
-def sized_blocks(
-    config: ResNet.Config,
-) -> list[list[tuple[Makeable[nn.Module], int]]]:
+def sized_blocks(config: ResNet.Config) -> list[list[tuple[Makeable[nn.Module], int]]]:
     """Size one copy of the block template per position and pair it with its stride.
 
     Args:

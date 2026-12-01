@@ -37,9 +37,7 @@ from typing import Self, override
 
 from configgle import Makes, PartialConfig
 
-from priml.baselines.mlsbench.dl.classification_loss.losses import (
-    label_smoothing,
-)
+from priml.baselines.mlsbench.dl.classification_loss.losses import label_smoothing
 from priml.baselines.mlsbench.dl.vision import experiments, settings
 from priml.baselines.mlsbench.dl.vision.mobilenet import MobileNetV2
 from priml.baselines.mlsbench.dl.vision.train_step import VisionTrainStep
@@ -54,9 +52,7 @@ from priml.baselines.mlsbench.tl.membership_inference_defense.defenses import (
 from priml.baselines.mlsbench.tl.membership_inference_defense.metrics import (
     MembershipInference,
 )
-from priml.baselines.mlsbench.tl.membership_inference_defense.schedules import (
-    multistep,
-)
+from priml.baselines.mlsbench.tl.membership_inference_defense.schedules import multistep
 from priml.model.swiglu import relu
 from priml.train.train_loop import TrainLoop
 

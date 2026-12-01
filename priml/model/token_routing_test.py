@@ -22,10 +22,7 @@ def test_select_tokens_keeps_all_or_returns_original_ids() -> None:
 
 @pytest.mark.parametrize("ratio", [-0.1, 1.0])
 def test_select_tokens_rejects_invalid_ratio(ratio: float) -> None:
-    with pytest.raises(
-        ValueError,
-        match=r"^drop_ratio must be in \[0, 1\)$",
-    ):
+    with pytest.raises(ValueError, match=r"^drop_ratio must be in \[0, 1\)$"):
         select_tokens(torch.zeros(2, 3, 4), ratio)
 
 

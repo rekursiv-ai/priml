@@ -209,10 +209,7 @@ def test_main_executes_reference_script_and_reports_summary(
     assert compile_mock.call_args.args[1] == str(root / "train.py")
     assert print_mock.call_args_list[5] == call("device:    CPU test", flush=True)
     import_prepare.assert_called_once_with(corpus)
-    assert get_device_name.call_args_list == [
-        ((0,), {}),
-        ((0,), {}),
-    ]
+    assert get_device_name.call_args_list == [((0,), {}), ((0,), {})]
     output = capsys.readouterr().out
     assert f"upstream:  {root}/train.py" in output
     assert f"corpus:    {corpus}" in output

@@ -46,28 +46,13 @@ from treekle import PlainTree
 
 import torch
 
-from priml.baselines.craftax.world_model.archive import (
-    read_corpus,
-    read_summaries,
-)
-from priml.baselines.craftax.world_model.batch import (
-    Segment,
-    pack_windows,
-)
+from priml.baselines.craftax.world_model.archive import read_corpus, read_summaries
+from priml.baselines.craftax.world_model.batch import Segment, pack_windows
 from priml.baselines.craftax.world_model.capture.seeds import VALIDATION
-from priml.baselines.craftax.world_model.checkpoint import (
-    load_world_model,
-)
-from priml.baselines.craftax.world_model.engine import (
-    Control,
-    Engine,
-    Prefix,
-)
+from priml.baselines.craftax.world_model.checkpoint import load_world_model
+from priml.baselines.craftax.world_model.engine import Control, Engine, Prefix
 from priml.baselines.craftax.world_model.model import WorldModel
-from priml.baselines.craftax.world_model.scoring import (
-    autocast,
-    load_trained,
-)
+from priml.baselines.craftax.world_model.scoring import autocast, load_trained
 from priml.baselines.craftax.world_model.session import Session, Stream
 from priml.baselines.craftax.world_model.snapshots import replay_episodes
 from priml.math.probability import gumbel_max

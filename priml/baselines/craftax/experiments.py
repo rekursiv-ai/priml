@@ -81,11 +81,7 @@ from priml.baselines.craftax.model import (
     MinGRUPolicy,
 )
 from priml.baselines.craftax.policies.actor_critic import ActorCritic
-from priml.baselines.craftax.policies.encoder import (
-    MLP,
-    BoardEncoder,
-    ConvNextTrunk,
-)
+from priml.baselines.craftax.policies.encoder import MLP, BoardEncoder, ConvNextTrunk
 from priml.baselines.craftax.policies.gtrxl import GTrXLPolicy
 from priml.baselines.craftax.policies.pqn import EpsilonGreedy
 from priml.baselines.craftax.policies.rnn import ActorCriticRNN

@@ -21,13 +21,7 @@ from priml.optimizers.parameter_filter import complement, everything, matching
 from priml.runtime import best_device
 from priml.train import ema as ema_module
 from priml.train.checkpointer import Checkpointer
-from priml.train.ema import (
-    EMA,
-    NoEMA,
-    _clone_module_state,
-    _StateDict,
-    karras_decay,
-)
+from priml.train.ema import EMA, NoEMA, _clone_module_state, _StateDict, karras_decay
 
 
 if TYPE_CHECKING:
@@ -653,9 +647,7 @@ def test_ema_param_dict_excludes_buffers() -> None:
     assert "weight" in ema.shadow_params
 
 
-def test_ema_param_dict_round_trips_under_dtensor(
-    single_rank_group: None,
-) -> None:
+def test_ema_param_dict_round_trips_under_dtensor(single_rank_group: None) -> None:
     """param_dict shadow clones LOCAL shards (no module deepcopy) for DTensor.
 
     A deepcopy-clone shadow breaks under ``fully_shard``; the param-dict
@@ -667,9 +659,7 @@ def test_ema_param_dict_round_trips_under_dtensor(
     model = nn.Linear(3, 2, bias=False)
     with torch.no_grad():
         model.weight.copy_(torch.arange(6, dtype=torch.float32).reshape(2, 3))
-        model.weight = nn.Parameter(
-            distribute_tensor(model.weight, mesh, [Shard(0)]),
-        )
+        model.weight = nn.Parameter(distribute_tensor(model.weight, mesh, [Shard(0)]))
 
     ema = EMA.Config(decay=0.5, shadow_kind="param_dict").make()
     ema(model)  # Must NOT deepcopy the sharded module.

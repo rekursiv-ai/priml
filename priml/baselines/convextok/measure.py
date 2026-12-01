@@ -200,9 +200,7 @@ class MeasuredFit:
             **_solution_metrics(fit),
             **_vocabulary_metrics(tokenizer, reference=config.reference),
         }
-        (output / "metrics.json").write_text(
-            json.dumps(metrics, indent=2) + "\n",
-        )
+        (output / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
 
 
 def _solution_metrics(fit: Fit) -> _SolutionMetrics:

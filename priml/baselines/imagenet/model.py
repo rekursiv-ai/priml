@@ -168,10 +168,7 @@ class TorchvisionResNet(nn.Module):
 
 def _is_costed_layer(module: nn.Module) -> bool:
     """Leaves, plus the containers that do work of their own (blur, residual add)."""
-    residual = (
-        resnet.BasicBlock,
-        resnet.Bottleneck,
-    )
+    residual = (resnet.BasicBlock, resnet.Bottleneck)
     return isinstance(module, (BlurPoolConv2d, *residual)) or not any(
         True for _ in module.children()
     )
@@ -258,10 +255,7 @@ def _layer_cost(
         )
     if isinstance(module, nn.Flatten):
         return Cost()
-    if isinstance(
-        module,
-        (resnet.BasicBlock, resnet.Bottleneck),
-    ):
+    if isinstance(module, (resnet.BasicBlock, resnet.Bottleneck)):
         # The block's own work is the residual add; its layers hook themselves.
         return elementwise_cost(
             primal=out.numel(),

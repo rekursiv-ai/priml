@@ -31,11 +31,7 @@ from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
-from priml.testing.bfb import (
-    assert_bfb_against_golden,
-    bfb_devices,
-    move_to_device,
-)
+from priml.testing.bfb import assert_bfb_against_golden, bfb_devices, move_to_device
 from priml.testing.cost import assert_cost_matches_torch
 from priml.testing.golden import assert_pprint_golden
 
@@ -84,11 +80,7 @@ def test_transformer_block_postnorm():
 def test_transformer_block_cached(prenorm: bool) -> None:
     m = TransformerBlock.Config(
         channels_in=64,
-        attn=Attention.Config(
-            num_heads=4,
-            channels_head=16,
-            causal=True,
-        ),
+        attn=Attention.Config(num_heads=4, channels_head=16, causal=True),
         prenorm=prenorm,
         depth_index=((0, 1),),
     ).make()
@@ -124,10 +116,7 @@ def test_a_checkpointed_block_with_a_cache_writes_each_key_once() -> None:
 
 
 def test_transformer_block_forwards_cache_to_open_attention_kwargs() -> None:
-    model = TransformerBlock.Config(
-        channels_in=16,
-        attn=Linear.Config(16, 16),
-    ).make()
+    model = TransformerBlock.Config(channels_in=16, attn=Linear.Config(16, 16)).make()
 
     output = model(torch.randn(2, 3, 16), cache={})
     assert output.shape == (2, 3, 16)
@@ -138,13 +127,7 @@ class _CachedAttention(torch.nn.Module):
         pass
 
     @override
-    def forward(
-        self,
-        x: torch.Tensor,
-        *,
-        cache: object,
-        marker: str,
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, cache: object, marker: str) -> torch.Tensor:
         assert marker == "forwarded"
         assert cache == {}
         return torch.full_like(x, 2)
@@ -165,9 +148,7 @@ class _MarkerModule(torch.nn.Module):
 
 
 @pytest.mark.parametrize("prenorm", [True, False])
-def test_transformer_block_cached_forwards_kwargs_and_residuals(
-    prenorm: bool,
-) -> None:
+def test_transformer_block_cached_forwards_kwargs_and_residuals(prenorm: bool) -> None:
     model = TransformerBlock.Config(
         channels_in=4,
         attn=Attention.Config(num_heads=2, channels_head=2),
@@ -243,10 +224,7 @@ def test_transformer_block_cached_leaves_a_memory_alone() -> None:
         cache=alloc_layer_cache(block, batch=3, max_seq=7),
         memory=memory,
     )
-    without = block(
-        x,
-        cache=alloc_layer_cache(block, batch=3, max_seq=7),
-    )
+    without = block(x, cache=alloc_layer_cache(block, batch=3, max_seq=7))
     torch.testing.assert_close(with_memory, without)
 
 
@@ -282,10 +260,7 @@ def test_transformer_block_config_refuses_to_invent_attention_dimensions() -> No
     A stack sizing shared rotary factors or value tables off one layer would
     otherwise build them to a width the attention never stated.
     """
-    unheaded = TransformerBlock.Config(
-        channels_in=16,
-        attn=Linear.Config(16, 16),
-    )
+    unheaded = TransformerBlock.Config(channels_in=16, attn=Linear.Config(16, 16))
     with pytest.raises(AttributeError, match="num_heads"):
         _ = unheaded.num_heads
     with pytest.raises(AttributeError, match="channels_head"):
@@ -352,10 +327,7 @@ def test_transformer_block_preserves_explicit_child_configuration() -> None:
     config = TransformerBlock.Config(
         channels_in=16,
         norm1=RMSNorm.Config(channels_in=7, channels_out=7),
-        ffn=SwiGLU.Config(
-            shard="rowwise",
-            depth_index=((1, 2),),
-        ),
+        ffn=SwiGLU.Config(shard="rowwise", depth_index=((1, 2),)),
     )
 
     finalized = config.copy_tree().finalize()

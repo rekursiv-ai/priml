@@ -25,10 +25,7 @@ from priml.baselines.craftax.world_model.archive import (
     write_corpus,
     write_shard,
 )
-from priml.baselines.craftax.world_model.capture.seeds import (
-    TRAIN,
-    VALIDATION,
-)
+from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
 from priml.baselines.craftax.world_model.model import WorldModel
 from priml.baselines.craftax.world_model.scripts import engine_checks
 from priml.baselines.craftax.world_model.testing import (

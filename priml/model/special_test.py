@@ -146,12 +146,7 @@ def test_dropout2d_matches_torch_and_costs_one_mask_per_channel() -> None:
         seq_len=20,
         batch_size=2,
         dtype=dtype,
-    ) == dropout_cost(
-        0.25,
-        elements=120,
-        masks=6,
-        dtype=dtype,
-    )
+    ) == dropout_cost(0.25, elements=120, masks=6, dtype=dtype)
 
 
 def test_inplace_dropout_preserves_storage_and_complete_gradient() -> None:
@@ -279,20 +274,12 @@ def test_dropout_disabled_and_constant_zero_modes_draw_no_mask(
 
 def test_identity_config_pprint() -> None:
     config = Identity.Config(channels_in=4)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="identity",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="identity", config=config)
 
 
 def test_skip_config_pprint() -> None:
     config = Skip.Config(inner=Linear.Config(4, 4))
-    assert_pprint_golden(
-        test_file=__file__,
-        name="skip",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="skip", config=config)
 
 
 def test_identity_bfb() -> None:

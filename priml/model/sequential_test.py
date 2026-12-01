@@ -33,11 +33,7 @@ def test_spatial_cost_accounts_for_a_global_pool_before_an_affine() -> None:
         channels_in=3,
         channels_out=7,
         elements=[
-            ConvNeXt.Config(
-                channels_in=3,
-                channels_hidden=(5,),
-                blocks_per_stage=(1,),
-            ),
+            ConvNeXt.Config(channels_in=3, channels_hidden=(5,), blocks_per_stage=(1,)),
             Linear.Config(5, 7),
         ],
     )
@@ -53,11 +49,7 @@ def test_spatial_cost_accounts_for_a_global_pool_before_an_affine() -> None:
 
 def test_sequential_config_pprint() -> None:
     config = Sequential.Config(elements=Linear.Config(4, 4), repeat=2)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="sequential",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="sequential", config=config)
 
 
 def test_sequential_bfb() -> None:
@@ -104,9 +96,7 @@ def test_depth_index_propagation():
 
 def test_depth_propagation_nested():
     """Depth propagates through inner Sequential to Linear."""
-    block = Sequential.Config(
-        elements=[Linear.Config(2, 3), Linear.Config(3, 2)],
-    )
+    block = Sequential.Config(elements=[Linear.Config(2, 3), Linear.Config(3, 2)])
     seq = Sequential.Config(elements=block, repeat=4).make()
     for i, inner in enumerate(seq):
         assert isinstance(inner, Sequential)
@@ -201,23 +191,13 @@ def test_skip_with_ffn():
 
 
 def test_sequential_of_norms_and_linear():
-    m = Sequential.Config(
-        elements=[
-            RMSNorm.Config(64),
-            Linear.Config(64, 128),
-        ],
-    ).make()
+    m = Sequential.Config(elements=[RMSNorm.Config(64), Linear.Config(64, 128)]).make()
     x = torch.randn(2, 8, 64)
     assert m(x).shape == (2, 8, 128)
 
 
 def test_sequential_reset():
-    m = Sequential.Config(
-        elements=[
-            Linear.Config(2, 3),
-            Linear.Config(3, 2),
-        ],
-    ).make()
+    m = Sequential.Config(elements=[Linear.Config(2, 3), Linear.Config(3, 2)]).make()
     m.reset_parameters()
 
 

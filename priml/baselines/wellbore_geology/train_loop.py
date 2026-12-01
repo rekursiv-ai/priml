@@ -11,14 +11,8 @@ from configgle import Fig, Makeable, Makes
 
 import torch
 
-from priml.baselines.wellbore_geology.custom_types import (
-    BatchLoader,
-    ScheduleHorizon,
-)
-from priml.baselines.wellbore_geology.data import (
-    FoldObservations,
-    WellLoader,
-)
+from priml.baselines.wellbore_geology.custom_types import BatchLoader, ScheduleHorizon
+from priml.baselines.wellbore_geology.data import FoldObservations, WellLoader
 from priml.baselines.wellbore_geology.metrics import PooledRMSE
 from priml.baselines.wellbore_geology.train_step import WellboreTrainStep
 from priml.metrics.custom_types import MetricProtocol
@@ -197,9 +191,7 @@ class WellboreFoldLoop(EpochTrainLoop):
 
     def __init__(self, config: Config) -> None:
         if math.isnan(config.max_time) or config.max_time <= 0:
-            raise ValueError(
-                "Training wall cap must be positive or positive infinity.",
-            )
+            raise ValueError("Training wall cap must be positive or positive infinity.")
         if min(config.max_epochs, config.step.accumulate_grad_batches) < 1:
             raise ValueError("Epoch and accumulation counts must be positive.")
         if (

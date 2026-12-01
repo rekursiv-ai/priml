@@ -24,10 +24,7 @@ from priml.baselines.speedrundit.latent_codec import (
     ScaleGroups,
 )
 from priml.baselines.speedrundit.scripts import benchmark_codec, prepare_data
-from priml.baselines.speedrundit.scripts.prepare_data_test import (
-    _imagenet,
-    _source,
-)
+from priml.baselines.speedrundit.scripts.prepare_data_test import _imagenet, _source
 from priml.model.ae.latent_norm import ScaleLatents
 
 
@@ -164,11 +161,7 @@ def test_run_decodes_images_and_scores_them_with_alexnet_lpips(
         "dataset_config",
         partial(_config, _source(tmp_path)),
     )
-    monkeypatch.setattr(
-        benchmark_codec,
-        "candidates",
-        _float32_only,
-    )
+    monkeypatch.setattr(benchmark_codec, "candidates", _float32_only)
     monkeypatch.setattr(
         benchmark_codec,
         "lpips",

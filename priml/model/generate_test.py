@@ -128,9 +128,7 @@ def test_sample_greedy_uses_vocabulary_axis() -> None:
     assert torch.equal(tokens, torch.tensor([[[4], [0], [1]], [[2], [3], [4]]]))
 
 
-def test_sample_top_k_filters_vocab_and_caps_k(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_sample_top_k_filters_vocab_and_caps_k(monkeypatch: pytest.MonkeyPatch) -> None:
     logits = torch.tensor(
         [
             [
@@ -155,28 +153,17 @@ def test_sample_top_k_filters_vocab_and_caps_k(
     monkeypatch.setattr(torch, "multinomial", capture)
     tokens = _sample(logits, temperature=1.0, top_k=4, top_p=1.0)
     assert tokens.shape == (2, 3, 1)
-    assert torch.equal(
-        (probabilities[-1] > 0).sum(dim=-1),
-        torch.full((2, 3), 4),
-    )
+    assert torch.equal((probabilities[-1] > 0).sum(dim=-1), torch.full((2, 3), 4))
 
     _sample(logits, temperature=1.0, top_k=0, top_p=1.0)
-    assert torch.equal(
-        (probabilities[-1] > 0).sum(dim=-1),
-        torch.full((2, 3), 5),
-    )
+    assert torch.equal((probabilities[-1] > 0).sum(dim=-1), torch.full((2, 3), 5))
 
     tokens = _sample(logits, temperature=1.0, top_k=1, top_p=1.0)
     assert torch.equal(tokens, torch.tensor([[[4], [0], [1]], [[2], [3], [4]]]))
-    assert torch.equal(
-        probabilities[-1].sum(dim=-1),
-        torch.ones((2, 3)),
-    )
+    assert torch.equal(probabilities[-1].sum(dim=-1), torch.ones((2, 3)))
 
 
-def test_sample_applies_top_p_before_sampling(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_sample_applies_top_p_before_sampling(monkeypatch: pytest.MonkeyPatch) -> None:
     logits = torch.tensor(
         [
             [
@@ -201,10 +188,7 @@ def test_sample_applies_top_p_before_sampling(
     monkeypatch.setattr(torch, "multinomial", capture)
     _sample(logits, temperature=1.0, top_k=0, top_p=0.7)
 
-    assert torch.equal(
-        (probabilities[0] > 0).sum(dim=-1),
-        torch.full((2, 3), 2),
-    )
+    assert torch.equal((probabilities[0] > 0).sum(dim=-1), torch.full((2, 3), 2))
 
 
 def test_sample_temperature_scales_rank_three_logits(
@@ -396,10 +380,7 @@ def test_generate_rejects_prompt_and_generation_over_cache_capacity() -> None:
 def test_generate_rejects_prompt_longer_than_cache() -> None:
     model = _Transformer()
 
-    with pytest.raises(
-        ValueError,
-        match=r"prompt length 3 exceeds max_seq_len=2\.",
-    ):
+    with pytest.raises(ValueError, match=r"prompt length 3 exceeds max_seq_len=2\."):
         generate(model=model, prompt_ids=torch.tensor([[0, 1, 2]]), max_seq_len=2)
 
     assert model.block.attn.cache is None
@@ -547,14 +528,7 @@ class _Attention(nn.Module):
         return self.cache
 
     @override
-    def forward(
-        self,
-        x: Tensor,
-        /,
-        *,
-        cache: object,
-        **kwargs: object,
-    ) -> Tensor:
+    def forward(self, x: Tensor, /, *, cache: object, **kwargs: object) -> Tensor:
         del cache, kwargs
         return x
 
@@ -566,13 +540,7 @@ class _Block(nn.Module):
         self.seen_caches: list[LayerCache] = []
 
     @override
-    def forward(
-        self,
-        x: Tensor,
-        *,
-        cache: LayerCache,
-        **kwargs: object,
-    ) -> Tensor:
+    def forward(self, x: Tensor, *, cache: LayerCache, **kwargs: object) -> Tensor:
         del kwargs
         self.seen_caches.append(cache)
         return x
@@ -582,13 +550,7 @@ class _NoAttn(nn.Module):
     """A block holding no cached attention, so the shared cache has no slot."""
 
     @override
-    def forward(
-        self,
-        x: Tensor,
-        *,
-        cache: object,
-        **kwargs: object,
-    ) -> Tensor:
+    def forward(self, x: Tensor, *, cache: object, **kwargs: object) -> Tensor:
         del kwargs
         return x
 

@@ -714,12 +714,7 @@ def test_round_trip_cost_adds_only_pixel_and_posterior_maps() -> None:
         input_grid=6,
         batch_size=batch,
         dtype=torch.float32,
-    ) + cost(
-        config.decoder,
-        input_grid=3,
-        batch_size=batch,
-        dtype=torch.float32,
-    )
+    ) + cost(config.decoder, input_grid=3, batch_size=batch, dtype=torch.float32)
     expected: dict[tuple[object, ...], int] = {
         ("flops", "primal", "elementwise", torch.float32): (
             2 * pixels_in + 6 * latents + 4 * pixels_out

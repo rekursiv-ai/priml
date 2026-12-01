@@ -137,10 +137,7 @@ class SupportsLT(Protocol):
         ...
 
 
-def argsort(
-    x: Sequence[SupportsLT],
-    descending: bool = False,
-) -> list[int]:
+def argsort(x: Sequence[SupportsLT], descending: bool = False) -> list[int]:
     """Return the indices that would sort x, stably.
 
     Args:

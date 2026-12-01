@@ -13,11 +13,7 @@ from priml.baselines.mlsbench.dl.residual.blocks import (
     PreActivationBlock,
     StochasticDepthBlock,
 )
-from priml.baselines.mlsbench.dl.vision.model import (
-    BasicBlock,
-    ResNet,
-    sized_blocks,
-)
+from priml.baselines.mlsbench.dl.vision.model import BasicBlock, ResNet, sized_blocks
 from priml.baselines.mlsbench.dl.vision.reference import seeded
 from priml.testing.cost import assert_cost_matches_torch
 

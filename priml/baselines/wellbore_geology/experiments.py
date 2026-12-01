@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from priml.baselines.wellbore_geology.inference import (
-    SingleFamilyPrediction,
-)
+from priml.baselines.wellbore_geology.inference import SingleFamilyPrediction
 from priml.baselines.wellbore_geology.pipeline import WellboreStudy
 from priml.baselines.wellbore_geology.recipes import (
     _model,

@@ -74,11 +74,7 @@ def test_mixed_cache_weights_only_roundtrip_resumes_exactly(
         if split_gate_projection:
             assert reference_cache is not None
             expected = hf_logits(
-                reference(
-                    tokens,
-                    cache=reference_cache,
-                    use_cache=True,
-                ),
+                reference(tokens, cache=reference_cache, use_cache=True),
             )
             assert torch.equal(actual, expected)
     state = cache_state_dict(cache)
@@ -99,11 +95,7 @@ def test_mixed_cache_weights_only_roundtrip_resumes_exactly(
     if split_gate_projection:
         assert reference_cache is not None
         expected = hf_logits(
-            reference(
-                continuation,
-                cache=reference_cache,
-                use_cache=True,
-            ),
+            reference(continuation, cache=reference_cache, use_cache=True),
         )
         assert torch.equal(actual, expected)
     else:
@@ -399,10 +391,7 @@ def test_cache_state_rejects_bool_full_attention_metadata(name: str) -> None:
             torch.zeros(2, 3, 4, 5, dtype=torch.float32),
             torch.zeros(2, 3, 4, 5, dtype=torch.float64),
         ),
-        (
-            torch.zeros(2, 3, 4, 5),
-            torch.zeros(2, 3, 4, 5, device="meta"),
-        ),
+        (torch.zeros(2, 3, 4, 5), torch.zeros(2, 3, 4, 5, device="meta")),
     ],
 )
 def test_cache_restore_rejects_invalid_kv_layout_or_dtype(

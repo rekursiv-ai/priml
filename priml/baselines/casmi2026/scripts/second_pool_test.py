@@ -116,11 +116,7 @@ def test_fingerprints_pack_selected_bits_and_mark_failed_rows_invalid(
     tmp_path: Path,
     column: str,
 ) -> None:
-    source = _smiles_file(
-        tmp_path,
-        column,
-        ["A", None, "bad", "B", "A", "boom"],
-    )
+    source = _smiles_file(tmp_path, column, ["A", None, "bad", "B", "A", "boom"])
     bits = _bits_file(tmp_path, _SELECTED)
     output = tmp_path / "out"
     prepare_second_fingerprints(

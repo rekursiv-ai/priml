@@ -16,9 +16,7 @@ from configgle import Fig
 
 from priml.data.custom_types import FilterableSample
 from priml.data.filtering import add_filter_reason
-from priml.data.processors.utils import (
-    compute_keyframes_as_progressive_bisection,
-)
+from priml.data.processors.utils import compute_keyframes_as_progressive_bisection
 from priml.math.basic import ceil_div
 
 
@@ -165,10 +163,7 @@ class ImageShapeStatistics:
 
         # Basic quantiles on effective resolution (sqrt of pixel area)
         percentiles = [100.0 * i / self.quantiles for i in range(self.quantiles + 1)]
-        res_quantiles: NDArray[np.float64] = np.percentile(
-            effective_res,
-            percentiles,
-        )
+        res_quantiles: NDArray[np.float64] = np.percentile(effective_res, percentiles)
 
         logger.info(
             "Effective resolution %ss (round(sqrt(width * height))):",
@@ -240,10 +235,7 @@ class ImageShapeStatistics:
 
         # Basic quantiles.
         percentiles = [100.0 * i / self.quantiles for i in range(self.quantiles + 1)]
-        aspect_quantiles: NDArray[np.float64] = np.percentile(
-            ratios,
-            percentiles,
-        )
+        aspect_quantiles: NDArray[np.float64] = np.percentile(ratios, percentiles)
 
         logger.info("\nAspect ratio %ss (width / height):", self._quantile_name)
         aspect_values = cast(list[float], aspect_quantiles.tolist())
@@ -340,9 +332,7 @@ class CalcResizeDimensions:
     """
 
     class Config(Fig["CalcResizeDimensions"]):
-        square_resolutions: list[int] = field(
-            default_factory=lambda: [120, 160, 240],
-        )
+        square_resolutions: list[int] = field(default_factory=lambda: [120, 160, 240])
         """Geometric-mean side lengths defining pixel-area buckets."""
 
         aspects: list[float] = field(
@@ -489,28 +479,16 @@ class CalcResizeDimensions:
 
         # Check for None values.
         if height is None or width is None:
-            add_filter_reason(
-                sample,
-                type(self).__name__,
-                "missing_dimensions",
-            )
+            add_filter_reason(sample, type(self).__name__, "missing_dimensions")
             return None
 
         # NaN and inf are checked before int conversion, which cannot handle them.
         if math.isnan(frames) or math.isnan(height) or math.isnan(width):
-            add_filter_reason(
-                sample,
-                type(self).__name__,
-                "nan_dimensions",
-            )
+            add_filter_reason(sample, type(self).__name__, "nan_dimensions")
             return None
 
         if math.isinf(frames) or math.isinf(height) or math.isinf(width):
-            add_filter_reason(
-                sample,
-                type(self).__name__,
-                "inf_dimensions",
-            )
+            add_filter_reason(sample, type(self).__name__, "inf_dimensions")
             return None
 
         # Checked after ``int()``: a fractional 0.5 passes ``> 0`` and then

@@ -68,11 +68,7 @@ class VarlenAttention(AttentionProjections):
 
     """
 
-    class Config(
-        Makes["VarlenAttention"],
-        AttentionProjections.Config,
-        kw_only=False,
-    ):
+    class Config(Makes["VarlenAttention"], AttentionProjections.Config, kw_only=False):
         """``causal`` is fixed True; the kernel slot picks FA4 or the reference."""
 
         _: KW_ONLY

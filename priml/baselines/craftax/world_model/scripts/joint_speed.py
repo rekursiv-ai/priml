@@ -69,10 +69,7 @@ from priml.baselines.craftax.world_model.feature import (
     InitialWeights,
     WorldModelFeature,
 )
-from priml.baselines.craftax.world_model.model import (
-    FrameEncoder,
-    WorldModel,
-)
+from priml.baselines.craftax.world_model.model import FrameEncoder, WorldModel
 from priml.baselines.craftax.world_model.schema import craftax_schema
 from priml.loss.policy_gradient import PPO
 from priml.model.attention.flash4 import Flash4Varlen

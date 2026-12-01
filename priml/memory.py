@@ -285,11 +285,7 @@ def shares_storage_for_compile(x: Tensor, y: Tensor) -> Tensor:
     # can just call the plain function. On the input's device: a custom op
     # returning a tensor elsewhere fails its own schema check once inductor
     # places the result.
-    return torch.tensor(
-        shares_storage(x, y),
-        dtype=torch.bool,
-        device=x.device,
-    )
+    return torch.tensor(shares_storage(x, y), dtype=torch.bool, device=x.device)
 
 
 # The device rides along because each one allocates from its own pointers: a CUDA

@@ -42,14 +42,8 @@ from priml.baselines.craftax.world_model.capture.control import (
     halt,
     started,
 )
-from priml.baselines.craftax.world_model.capture.env import (
-    Captured,
-    Schedule,
-)
-from priml.baselines.craftax.world_model.capture.seeds import (
-    TRAIN,
-    VALIDATION,
-)
+from priml.baselines.craftax.world_model.capture.env import Captured, Schedule
+from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
 from priml.baselines.craftax.world_model.capture.source import (
     CaptureError,
     PolicySource,

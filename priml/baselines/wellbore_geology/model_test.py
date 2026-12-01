@@ -42,10 +42,7 @@ from priml.model.pool import AvgPool2d
 from priml.model.sequential import Sequential
 from priml.model.special import Activation, Dropout
 from priml.model.swiglu import SwiGLU, gelu, relu, silu
-from priml.testing.bfb import (
-    host_agnostic_numerics,
-    portable_half_precision,
-)
+from priml.testing.bfb import host_agnostic_numerics, portable_half_precision
 from priml.testing.cost import assert_cost_matches_torch
 from priml.testing.golden import assert_tensor_golden
 
@@ -151,12 +148,7 @@ def test_decoder_costs_follow_rectangular_skip_geometry(concatenate: bool) -> No
 
 @pytest.mark.parametrize(
     ("activation", "primal", "adjoint"),
-    [
-        (silu, 5, 5),
-        (gelu, 5, 11),
-        (negative, 1, 1),
-        (relu, 1, 1),
-    ],
+    [(silu, 5, 5), (gelu, 5, 11), (negative, 1, 1), (relu, 1, 1)],
 )
 def test_activation_cost_uses_the_shared_elementwise_convention(
     activation: TensorFn,
@@ -789,9 +781,7 @@ def native_cpu_convolutions() -> Generator[None]:
         ConvNormAct.Config(),
         ResidualBlock.Config(skip=Conv2d.Config(kernel_size=1)),
         ConcatUp.Config(channels_skip=2),
-        PosteriorUNet.Config(
-            channels_hidden=(2, 3, 4, 5),
-        ),
+        PosteriorUNet.Config(channels_hidden=(2, 3, 4, 5)),
     ],
 )
 @pytest.mark.parametrize(("channels_in", "channels_out"), [(3, -1), (-1, 5), (3, 7)])

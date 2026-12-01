@@ -57,15 +57,9 @@ from treekle import PlainTree, ReadError, from_plain
 import numpy as np
 import torch
 
-from priml.baselines.craftax.game.state import (
-    NUM_ACHIEVEMENTS,
-    OBS_TILE_CHANNELS,
-)
+from priml.baselines.craftax.game.state import NUM_ACHIEVEMENTS, OBS_TILE_CHANNELS
 from priml.baselines.craftax.lib.arrays import ints, typed
-from priml.baselines.craftax.world_model.archive import (
-    Episode,
-    ManifestLine,
-)
+from priml.baselines.craftax.world_model.archive import Episode, ManifestLine
 from priml.baselines.craftax.world_model.index import (
     FLOOR_AUX,
     FLOORS,
@@ -74,10 +68,7 @@ from priml.baselines.craftax.world_model.index import (
     save_tensors,
     shard_key,
 )
-from priml.baselines.craftax.world_model.schema import (
-    craftax_schema,
-    number_id,
-)
+from priml.baselines.craftax.world_model.schema import craftax_schema, number_id
 from priml.baselines.craftax.world_model.snapshots import replay_episodes
 
 

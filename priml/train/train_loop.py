@@ -47,9 +47,7 @@ if TYPE_CHECKING:
 
     from priml.timer import CheckpointableStepTimer
 
-from priml.custom_types import (
-    HasNormalizedWorkingDirPattern,
-)
+from priml.custom_types import HasNormalizedWorkingDirPattern
 from priml.math.distributed import collective_device
 from priml.math.seed import (
     RngState,
@@ -895,10 +893,7 @@ class TrainLoop:
         )
         if not log_step:
             return
-        self.phase_timer.publish_interval(
-            self.tracker,
-            step=self.step.global_step,
-        )
+        self.phase_timer.publish_interval(self.tracker, step=self.step.global_step)
 
         loss = step_results["loss"].mean().detach()
         raw_step_metrics = step_results.get("metrics", {})
@@ -909,10 +904,7 @@ class TrainLoop:
         ]
         step_metric_keys = [key for key, _ in tensor_metrics]
         reduced_values = torch.stack(
-            [
-                loss,
-                *(value.mean().detach() for _, value in tensor_metrics),
-            ],
+            [loss, *(value.mean().detach() for _, value in tensor_metrics)],
         )
         if dist.is_initialized():
             dist.all_reduce(reduced_values)
@@ -1230,11 +1222,7 @@ class TrainLoop:
                 ):
                     metric.update(model_output, **batch, step_sec=batch_dt)
                     for extra_output, extra_batch in extra_votes:
-                        metric.update(
-                            extra_output,
-                            **extra_batch,
-                            step_sec=batch_dt,
-                        )
+                        metric.update(extra_output, **extra_batch, step_sec=batch_dt)
                 self._record_cuda_timing(f"eval_metric_{name}_update", cuda_events)
 
             if narrate and num_batches % log_every == 0:

@@ -14,10 +14,7 @@ import sys
 
 import torch
 
-from priml.baselines.mlsbench.dl.lr_schedule import (
-    reference,
-    upstream,
-)
+from priml.baselines.mlsbench.dl.lr_schedule import reference, upstream
 from priml.baselines.mlsbench.dl.lr_schedule.scripts import capture_reference
 from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
@@ -84,9 +81,7 @@ def test_capture_assembles_both_sides_into_one_report(
             "draws/exp000": torch.zeros(8),
         },
         (vision_reference, "loader_batches"): ([[moved]], [[batch]]),
-        (reference, "settings_port_record"): {
-            "settings/s/schedule/x": torch.ones(2),
-        },
+        (reference, "settings_port_record"): {"settings/s/schedule/x": torch.ones(2)},
         (vision_capture_reference, "compare_task_settings"): (
             {"settings/s/x/train": torch.zeros(2)},
             ["settings/s/x/state: differs"],
@@ -95,11 +90,7 @@ def test_capture_assembles_both_sides_into_one_report(
     for (module, name), value in stand_ins.items():
         monkeypatch.setattr(module, name, returning(value))
     monkeypatch.setattr(reference, "lockstep_record", stand_in_lockstep)
-    monkeypatch.setattr(
-        reference,
-        "setting_lockstep_record",
-        stand_in_lockstep,
-    )
+    monkeypatch.setattr(reference, "setting_lockstep_record", stand_in_lockstep)
     captured = capture_reference.capture(tmp_path, tmp_path)
     assert set(captured.record) == {
         "schedule/x",

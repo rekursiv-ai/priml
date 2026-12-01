@@ -74,10 +74,7 @@ def test_complete_model_output_scores_its_first_entry(tmp_path: Path) -> None:
         [[0, 3, 2, 0, 0, 0, 0], [0, 3, 2, 0, 0, 0, 0]],
         dtype=torch.float32,
     )
-    batch = {
-        "sid": torch.tensor([0, 0]),
-        "neutral_mass": torch.tensor([100.0, 100.0]),
-    }
+    batch = {"sid": torch.tensor([0, 0]), "neutral_mass": torch.tensor([100.0, 100.0])}
     metric = metric_config(tmp_path).make()
     metric.update((logits, torch.zeros(2, 10)), **batch)
     expected = metric_config(tmp_path).make()

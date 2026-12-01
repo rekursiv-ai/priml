@@ -25,11 +25,7 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-)
+from priml.cost import Cost, cost, elementwise_cost
 from priml.model.attention.attention import AttentionProjections
 from priml.model.attention.multi_stream import (
     MultiStreamAttention,

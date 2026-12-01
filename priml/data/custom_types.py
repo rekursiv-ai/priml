@@ -12,12 +12,7 @@ if TYPE_CHECKING:
     from priml.timer import CheckpointableStepTimer
 
 
-__all__ = [
-    "DatasetProtocol",
-    "FilterableSample",
-    "Processor",
-    "Source",
-]
+__all__ = ["DatasetProtocol", "FilterableSample", "Processor", "Source"]
 
 
 class FilterableSample(TypedDict, total=False):

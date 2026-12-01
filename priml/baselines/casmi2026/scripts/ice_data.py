@@ -82,10 +82,7 @@ def prepare_ice_graphs(
     destination.mkdir(parents=True, exist_ok=False)
     chemistry = IceChemistry(version, directory=destination)
     source = parquet.read_table(input_path)
-    values = from_plain(
-        source.column("smiles").to_pylist(),
-        list[str | None],
-    )
+    values = from_plain(source.column("smiles").to_pylist(), list[str | None])
     schema = pa.schema(
         [
             ("input_smiles", pa.string()),

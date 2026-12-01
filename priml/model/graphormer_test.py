@@ -327,13 +327,7 @@ def test_cost_matches_torch_execution_including_hop_products() -> None:
         features, bias, spatial, degrees, paths = values
         graph, nodes = cast(
             tuple[Tensor, Tensor],
-            module(
-                features,
-                bias=bias,
-                spatial=spatial,
-                degrees=degrees,
-                paths=paths,
-            ),
+            module(features, bias=bias, spatial=spatial, degrees=degrees, paths=paths),
         )
         return torch.cat([graph[:, None], nodes], dim=1)
 

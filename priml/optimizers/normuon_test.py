@@ -133,14 +133,8 @@ def test_same_shape_parameters_step_together() -> None:
 
 
 def test_update_has_exact_bfloat16_state_and_cautious_decay() -> None:
-    stacked_grads = torch.tensor(
-        [[[1.0, 0.0], [0.0, 1.0]]],
-        dtype=torch.bfloat16,
-    )
-    stacked_params = torch.tensor(
-        [[[1.0, -2.0], [-3.0, 4.0]]],
-        dtype=torch.bfloat16,
-    )
+    stacked_grads = torch.tensor([[[1.0, 0.0], [0.0, 1.0]]], dtype=torch.bfloat16)
+    stacked_params = torch.tensor([[[1.0, -2.0], [-3.0, 4.0]]], dtype=torch.bfloat16)
     momentum_buffer = torch.zeros_like(stacked_grads)
     # _normuon_update stores one second moment per reduced row or column.
     second_moment = torch.zeros((1, 2, 1), dtype=torch.bfloat16)
@@ -228,10 +222,7 @@ def test_rectangular_update_matches_exact_reference_values() -> None:
 
 def test_batched_tall_update_matches_exact_reference_values() -> None:
     stacked_grads = torch.tensor(
-        [
-            [[1.0, 2.0], [0.0, 3.0], [4.0, 1.0]],
-            [[2.0, 0.0], [1.0, 3.0], [2.0, 5.0]],
-        ],
+        [[[1.0, 2.0], [0.0, 3.0], [4.0, 1.0]], [[2.0, 0.0], [1.0, 3.0], [2.0, 5.0]]],
     )
     stacked_params = torch.tensor(
         [
@@ -477,10 +468,7 @@ _INVALID: Final[list[tuple[str, _Build, str]]] = [
     [(build, message) for _, build, message in _INVALID],
     ids=[name for name, _, _ in _INVALID],
 )
-def test_invalid_hyperparameters_are_rejected(
-    build: _Build,
-    message: str,
-) -> None:
+def test_invalid_hyperparameters_are_rejected(build: _Build, message: str) -> None:
     """Each bound would otherwise fail deep in an update, or not at all."""
     with pytest.raises(ValueError, match=message):
         build(_parameters((4, 4)))

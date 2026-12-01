@@ -252,10 +252,7 @@ def _read_class_tar(
 
     # Iterate images in this class. Close the extracted fileobj when done;
     # tarfile.open(fileobj=...) does not take ownership of it.
-    with (
-        closing(class_tar_file),
-        tarfile.open(fileobj=class_tar_file) as class_tar,
-    ):
+    with closing(class_tar_file), tarfile.open(fileobj=class_tar_file) as class_tar:
         for image_member in class_tar.getmembers():
             if not image_member.isfile():
                 continue

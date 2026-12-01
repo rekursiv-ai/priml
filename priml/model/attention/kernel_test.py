@@ -50,15 +50,9 @@ class _Kernel(nn.Module):
 
 
 @pytest.mark.parametrize("config", [SdpaFused.Config(), SdpaNaive.Config()])
-def test_kernel_config_pprint(
-    config: SdpaFused.Config | SdpaNaive.Config,
-) -> None:
+def test_kernel_config_pprint(config: SdpaFused.Config | SdpaNaive.Config) -> None:
     name = "sdpa_fused" if isinstance(config, SdpaFused.Config) else "sdpa_naive"
-    assert_pprint_golden(
-        test_file=__file__,
-        name=name,
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name=name, config=config)
 
 
 def test_sdpa_fused_forward():
@@ -155,9 +149,7 @@ def test_cached_kernel_matches_independent_prefix_means(
 ) -> None:
     # Zero scores give uniform weights over the permitted cached suffix/prefix.
     values = (
-        torch.stack(
-            [torch.full((3, 5), value) for value in (0.0, 0.0, 12.0, 20.0)],
-        )
+        torch.stack([torch.full((3, 5), value) for value in (0.0, 0.0, 12.0, 20.0)])
         .unsqueeze(0)
         .expand(2, -1, -1, -1)
     )
@@ -480,10 +472,7 @@ def test_sdpa_varlen_flattens_any_leading_axes_into_rows() -> None:
     q, k, v = (torch.randn(2, 8, 3, 4) for _ in range(3))
     kernel = SdpaVarlen.Config().make()
     rows = kernel(q, k, v, cu_seqlens=cu_seqlens)
-    nested = kernel(
-        *(t.unflatten(0, (1, 2)) for t in (q, k, v)),
-        cu_seqlens=cu_seqlens,
-    )
+    nested = kernel(*(t.unflatten(0, (1, 2)) for t in (q, k, v)), cu_seqlens=cu_seqlens)
     torch.testing.assert_close(nested, rows.unflatten(0, (1, 2)))
 
 

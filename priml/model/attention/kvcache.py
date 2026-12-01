@@ -8,11 +8,7 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.model.custom_types import (
-    DepthIndex,
-    HasDepthIndex,
-    is_cached_attention,
-)
+from priml.model.custom_types import DepthIndex, HasDepthIndex, is_cached_attention
 
 
 if TYPE_CHECKING:
@@ -203,14 +199,10 @@ def alloc_layer_cache(
         if not is_cached_attention(module):
             continue
         if not isinstance(module, HasDepthIndex):
-            raise TypeError(
-                f"Cached attention {name} has no depth_index.",
-            )
+            raise TypeError(f"Cached attention {name} has no depth_index.")
         key = module.depth_index
         if not key:
-            raise ValueError(
-                f"Cached attention {name} has an empty depth_index.",
-            )
+            raise ValueError(f"Cached attention {name} has an empty depth_index.")
         if key in result:
             raise ValueError(
                 f"Duplicate depth_index {key}: {owners[key]!r} and {name!r}.",

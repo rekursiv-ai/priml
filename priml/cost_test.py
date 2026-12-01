@@ -112,20 +112,14 @@ def test_cost_rejects_invalid_owned_counts(field: str, value: object) -> None:
 
 def test_partial_keys_slice_and_drop_the_fixed_leading_axes() -> None:
     t = _t()
-    assert t["flops", "primal"].cells == {
-        ("matmul", BF): 60,
-        ("elementwise", F32): 4,
-    }
+    assert t["flops", "primal"].cells == {("matmul", BF): 60, ("elementwise", F32): 4}
     assert t["flops", "adjoint", "matmul"].cells == {(BF,): 120}
     assert t["flops"].params == 0
 
 
 def test_axes_are_named_by_their_values_in_any_order() -> None:
     t = _t()
-    assert t["flops", "matmul"].cells == {
-        ("primal", BF): 60,
-        ("adjoint", BF): 120,
-    }
+    assert t["flops", "matmul"].cells == {("primal", BF): 60, ("adjoint", BF): 120}
     assert t[I64].cells == {("bytes", "adjoint", "selection"): 2}
     assert t[F32].sum() == 4
 
@@ -161,11 +155,7 @@ def test_a_slice_keeps_its_axes_whether_or_not_it_holds_cells() -> None:
 
 def test_empty_sub_table_transforms_preserve_removed_axes() -> None:
     table = Cost()[BF]
-    for transformed in (
-        table.only("primal"),
-        table.relabel("adjoint"),
-        table.tile(2),
-    ):
+    for transformed in (table.only("primal"), table.relabel("adjoint"), table.tile(2)):
         assert transformed["flops"].sum() == 0
         with pytest.raises(KeyError):
             _ = transformed[BF]
@@ -245,19 +235,14 @@ def test_intensity_is_a_separate_float_reporting_table() -> None:
     )
     ratio = intensity(c)
     assert ratio["primal", "matmul", BF] == 15
-    assert ratio["matmul", BF].cells == {
-        ("primal",): 15.0,
-        ("adjoint",): 30.0,
-    }
+    assert ratio["matmul", BF].cells == {("primal",): 15.0, ("adjoint",): 30.0}
     assert ratio["primal", "selection", I64] == 0.0
     assert all(isinstance(value, float) for value in ratio.cells.values())
     assert intensity(Cost())["primal", "matmul", BF] == 0.0
 
 
 def test_intensity_of_work_without_traffic_is_infinite() -> None:
-    result = intensity(
-        Cost(cells={("flops", "primal", "sort", BF): 5}),
-    )
+    result = intensity(Cost(cells={("flops", "primal", "sort", BF): 5}))
     assert result["primal", "sort", BF] == math.inf
 
 
@@ -339,11 +324,7 @@ def test_cost_add_sums_cells_and_ownership() -> None:
         params_active=2,
         bytes_state=7,
     )
-    b = Cost(
-        cells={("flops", "primal", "matmul", F32): 10},
-        params=4,
-        params_active=3,
-    )
+    b = Cost(cells={("flops", "primal", "matmul", F32): 10}, params=4, params_active=3)
     assert a + b == Cost(
         cells={("flops", "primal", "matmul", F32): 11},
         params=7,
@@ -367,13 +348,7 @@ def test_tile_scales_work_by_rows_and_ownership_by_copies() -> None:
 
 
 def test_matmul_cost_counts_the_whole_invocation_in_integers() -> None:
-    c = matmul_cost(
-        channels_in=2,
-        channels_out=3,
-        bias=True,
-        rows=4,
-        dtype=BF,
-    )
+    c = matmul_cost(channels_in=2, channels_out=3, bias=True, rows=4, dtype=BF)
     assert c["flops", "primal", "matmul", BF] == 48
     assert c["flops", "adjoint", "matmul", BF] == 96
     assert c["flops", "primal", "elementwise", BF] == 12
@@ -478,14 +453,7 @@ def test_dtype_defaults_to_the_torch_default() -> None:
 
 
 def test_elementwise_and_reduction_costs_carry_the_dtype() -> None:
-    ew = elementwise_cost(
-        primal=28,
-        adjoint=44,
-        channels=5,
-        params=3,
-        rows=4,
-        dtype=BF,
-    )
+    ew = elementwise_cost(primal=28, adjoint=44, channels=5, params=3, rows=4, dtype=BF)
     assert ew["flops", "primal", "elementwise", BF] == 28
     assert ew["flops", "adjoint", "elementwise", BF] == 44
     assert ew["flops", "adjoint", "reduction", BF] == 9
@@ -679,9 +647,7 @@ def test_equal_costs_hash_alike_and_zero_cells_do_not_change_the_hash() -> None:
         params=3,
     )
     assert hash(a) == hash(b)
-    assert hash(a) != hash(
-        Cost(cells={("flops", "primal", "matmul", BF): 2}),
-    )
+    assert hash(a) != hash(Cost(cells={("flops", "primal", "matmul", BF): 2}))
 
 
 def test_repr_is_a_grid_with_totals() -> None:
@@ -718,12 +684,7 @@ def test_repr_intensity_total_divides_totals_instead_of_adding_ratios() -> None:
         },
     )
     assert repr(c).splitlines()[-1].split() == ["total", "180", "16", "11.25"]
-    assert repr(c[BF]).splitlines()[-1].split() == [
-        "total",
-        "180",
-        "16",
-        "11.25",
-    ]
+    assert repr(c[BF]).splitlines()[-1].split() == ["total", "180", "16", "11.25"]
     assert repr(c["primal"]).splitlines()[-1].split() == ["matmul", "60", "4", "15"]
 
 
@@ -736,9 +697,7 @@ def test_sudoku_cost_repr_includes_derived_intensity() -> None:
 
 
 def test_report_repr_renders_float_reporting_cells() -> None:
-    text = repr(
-        Report(cells={("h100", BF, "intensity", "matmul"): 989 / 3.35}),
-    )
+    text = repr(Report(cells={("h100", BF, "intensity", "matmul"): 989 / 3.35}))
     assert "intensity" in text
     assert "295.2" in text
 
@@ -882,10 +841,7 @@ def test_grid_drops_globally_empty_measure_columns() -> None:
     text = _grid({("flops", BF): 0, ("bytes", F32): 1})
     lines = [line.split() for line in text.splitlines()]
     assert lines[0] == ["bytes"]
-    assert sorted(lines[1:-1]) == [
-        ["torch.bfloat16", "-"],
-        ["torch.float32", "1"],
-    ]
+    assert sorted(lines[1:-1]) == [["torch.bfloat16", "-"], ["torch.float32", "1"]]
     assert lines[-1] == ["total", "1"]
 
 
@@ -929,14 +885,8 @@ def test_repr_of_a_slice_drops_the_fixed_axes_and_the_empty_table_says_so() -> N
         "              bf16",
         "primal matmul    3",
     ]
-    assert repr(c["flops", BF]).splitlines()[1:] == [
-        "       matmul",
-        "primal      3",
-    ]
-    assert repr(c["flops", "primal", "matmul"]).splitlines()[1:] == [
-        " bf16",
-        "    3",
-    ]
+    assert repr(c["flops", BF]).splitlines()[1:] == ["       matmul", "primal      3"]
+    assert repr(c["flops", "primal", "matmul"]).splitlines()[1:] == [" bf16", "    3"]
     assert repr(Cost()).splitlines()[1] == "(empty)"
 
 
@@ -1013,15 +963,13 @@ def test_utilization_treats_missing_bandwidth_as_zero() -> None:
 
 
 def test_utilization_handles_off_roofline_dtypes_and_memory_bound_work() -> None:
-    no_dtype_peak = Cost(
-        cells={("flops", "primal", "matmul", torch.complex64): 10},
-    )
+    no_dtype_peak = Cost(cells={("flops", "primal", "matmul", torch.complex64): 10})
     assert (
-        utilization(
-            no_dtype_peak,
-            device="h100",
-            duration_sec=2,
-        )["primal", "matmul", torch.complex64]
+        utilization(no_dtype_peak, device="h100", duration_sec=2)[
+            "primal",
+            "matmul",
+            torch.complex64,
+        ]
         == math.inf
     )
 
@@ -1227,11 +1175,7 @@ def test_a_partial_of_a_costed_function_keeps_its_cost() -> None:
         return torch.relu(x - threshold).square()
 
     bound = functools.partial(shifted, threshold=0.75)
-    assert cost(bound, channels=4, dtype=F32) == cost(
-        shifted,
-        channels=4,
-        dtype=F32,
-    )
+    assert cost(bound, channels=4, dtype=F32) == cost(shifted, channels=4, dtype=F32)
 
 
 def test_cost_prefers_a_cost_method_on_a_partial_over_the_function_registry() -> None:

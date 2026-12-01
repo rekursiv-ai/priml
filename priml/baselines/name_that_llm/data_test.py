@@ -19,18 +19,9 @@ from priml.data.folds import grouped_folds
 @pytest.mark.parametrize(
     ("counts", "expected"),
     argvalues=[
-        (
-            (2, 4, 5, 7),
-            [list(range(11, 18)), list(range(6, 11)), list(range(6))],
-        ),
-        (
-            (4, 4, 4, 4),
-            [[4, 5, 6, 7, 12, 13, 14, 15], [0, 1, 2, 3, 8, 9, 10, 11]],
-        ),
-        (
-            (3, 6, 3, 6, 3, 6),
-            [list(range(18, 27)), list(range(9, 18)), list(range(9))],
-        ),
+        ((2, 4, 5, 7), [list(range(11, 18)), list(range(6, 11)), list(range(6))]),
+        ((4, 4, 4, 4), [[4, 5, 6, 7, 12, 13, 14, 15], [0, 1, 2, 3, 8, 9, 10, 11]]),
+        ((3, 6, 3, 6, 3, 6), [list(range(18, 27)), list(range(9, 18)), list(range(9))]),
     ],
 )
 def test_grouped_folds_assign_whole_groups_largest_first(
@@ -44,10 +35,7 @@ def test_grouped_folds_assign_whole_groups_largest_first(
     folds = grouped_folds(groups, count=len(expected))
     assert [valid.tolist() for _, valid in folds] == expected
     for train, valid in folds:
-        assert np.array_equal(
-            train,
-            a2=np.setdiff1d(np.arange(len(groups)), ar2=valid),
-        )
+        assert np.array_equal(train, a2=np.setdiff1d(np.arange(len(groups)), ar2=valid))
 
 
 @pytest.mark.parametrize("count", argvalues=[0, 1, 7])

@@ -15,11 +15,7 @@ import torch
 
 from priml.cost import Cost, elementwise_cost, matmul_cost, traffic
 from priml.math.diffusion.conditioning import timestep_embedding
-from priml.model.custom_types import (
-    ChannelsInOut,
-    ChannelsOut,
-    WeightedTensorModule,
-)
+from priml.model.custom_types import ChannelsInOut, ChannelsOut, WeightedTensorModule
 from priml.model.embedding import Embedding
 from priml.model.init import kaiming_uniform, normal
 from priml.model.linear import Linear
@@ -313,11 +309,7 @@ class ResettableProjection(WeightedTensorModule, Protocol):
         ...
 
 
-class WeightedProjectionConfig(
-    Makeable[ResettableProjection],
-    ChannelsInOut,
-    Protocol,
-):
+class WeightedProjectionConfig(Makeable[ResettableProjection], ChannelsInOut, Protocol):
     """Injectable weighted projection with explicit width and cost contracts."""
 
     def cost(
@@ -414,10 +406,7 @@ class CategorySlotFiLM(nn.Module):
                 projection
                 + embeddings
                 + formula
-                + Cost(
-                    params=table_params,
-                    params_active=active,
-                )
+                + Cost(params=table_params, params_active=active)
             )
 
     def __init__(self, config: Config) -> None:
@@ -509,12 +498,7 @@ class CategorySlotFiLM(nn.Module):
             slot_permutation.long()
             .unsqueeze(1)
             .unsqueeze(-1)
-            .expand(
-                -1,
-                1,
-                -1,
-                self.slot_dim,
-            )
+            .expand(-1, 1, -1, self.slot_dim)
         )
         permuted_slots = torch.gather(slots, 2, slot_indices).flatten(start_dim=2)
         base = self.slot_base.unsqueeze(0).expand(batch_size, -1, -1)

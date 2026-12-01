@@ -201,12 +201,7 @@ def build_harbor_command(config: EvalConfig) -> list[str]:
       command: The ``harbor run`` argv.
 
     """
-    command = [
-        "uv",
-        "run",
-        "--frozen",
-        "--no-sync",
-    ]
+    command = ["uv", "run", "--frozen", "--no-sync"]
     if config.environment.casefold() == "daytona":
         command.extend(["--with", f"daytona=={DAYTONA_VERSION}"])
     command.extend(
@@ -302,12 +297,7 @@ def run(
             stderr=subprocess.STDOUT,
         )
         try:
-            wait_for_server(
-                config.port,
-                config.served_name,
-                server=server,
-                sleep=sleep,
-            )
+            wait_for_server(config.port, config.served_name, server=server, sleep=sleep)
             harbor = run_command(
                 build_harbor_command(config),
                 cwd=config.tmax_root,
@@ -316,11 +306,7 @@ def run(
             )
             _require_success(harbor)
             # Copy Harbor's trials before computing metrics from them.
-            shutil.copytree(
-                config.job_dir,
-                output_dir,
-                dirs_exist_ok=True,
-            )
+            shutil.copytree(config.job_dir, output_dir, dirs_exist_ok=True)
             config.metrics_path.parent.mkdir(parents=True, exist_ok=True)
             stats = run_command(
                 build_stats_command(config),
@@ -535,11 +521,7 @@ def _require_metrics(path: Path) -> None:
 
 def _checkpoint_identity(checkpoint_files: Mapping[str, str]) -> str:
     """Return a digest of the checkpoint file hashes."""
-    canonical = json.dumps(
-        checkpoint_files,
-        separators=(",", ":"),
-        sort_keys=True,
-    )
+    canonical = json.dumps(checkpoint_files, separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -671,11 +653,7 @@ def _write_provenance(
 ) -> None:
     """Write the inputs and status used to guard job reuse."""
     payload = _evaluation_identity(config, checkpoint_files)
-    payload.update(
-        {
-            "status": status,
-        },
-    )
+    payload.update({"status": status})
     if error is not None:
         payload["error"] = error
     target = config.provenance_path

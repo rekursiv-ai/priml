@@ -256,18 +256,8 @@ class GGNN(nn.Module):
                     flops=rows * width if edges else 0,
                     dtype=dtype,
                 )
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=6 * edges,
-                    dtype=torch.int64,
-                )
-                + traffic(
-                    "adjoint",
-                    "selection",
-                    elements=3 * edges,
-                    dtype=torch.int64,
-                )
+                + traffic("primal", "selection", elements=6 * edges, dtype=torch.int64)
+                + traffic("adjoint", "selection", elements=3 * edges, dtype=torch.int64)
             )
             repeated = step.tile(steps)
             if steps == 0:

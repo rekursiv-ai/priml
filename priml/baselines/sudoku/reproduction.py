@@ -574,9 +574,7 @@ class Reproduction:
         )
         run_dir = resolve_working_dir(
             base,
-            str(cfg.verifier.run_dir).format(
-                experiment_name=cfg.verifier_names[index],
-            ),
+            str(cfg.verifier.run_dir).format(experiment_name=cfg.verifier_names[index]),
         )
         return run_dir / "checkpoints" / f"step_{cfg.verifier.max_steps:08d}.pt"
 

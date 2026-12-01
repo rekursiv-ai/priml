@@ -310,24 +310,14 @@ def test_the_cost_prices_every_stage_at_the_policys_dtype() -> None:
     narrow_config = _config()
     narrow_config.dtype = torch.bfloat16
     narrow = (
-        narrow_config.copy_tree()
-        .finalize()
-        .cost(
-            seq_len=4,
-            batch_size=2,
-            dtype=None,
-        )
+        narrow_config.copy_tree().finalize().cost(seq_len=4, batch_size=2, dtype=None)
     )
     # The bus's dtype is unread: the policy runs at its own.
     wide = (
         _config()
         .copy_tree()
         .finalize()
-        .cost(
-            seq_len=4,
-            batch_size=2,
-            dtype=torch.bfloat16,
-        )
+        .cost(seq_len=4, batch_size=2, dtype=torch.bfloat16)
     )
     assert (narrow.bytes_state, wide.bytes_state) == (2 * 2 * CARRY, 4 * 2 * CARRY)
     assert (

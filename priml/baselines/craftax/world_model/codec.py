@@ -32,10 +32,7 @@ from treekle import from_plain
 
 import torch
 
-from priml.baselines.craftax.world_model.schema import (
-    craftax_schema,
-    number_id,
-)
+from priml.baselines.craftax.world_model.schema import craftax_schema, number_id
 
 
 def encode(obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -197,10 +194,7 @@ def _tables(device: torch.device) -> _Tables:
             obs_names=tuple(field.name for field in fields) * schema.cell_slots + names,
             cell_channel=torch.arange(len(fields)),
             cell_limit=limit.to(torch.uint8),
-            cell_float=cell_float.where(
-                torch.arange(256) < limit[:, None],
-                torch.nan,
-            ),
+            cell_float=cell_float.where(torch.arange(256) < limit[:, None], torch.nan),
             aux_field=torch.arange(len(names)),
             aux_scale=torch.tensor(
                 [float(_aux_scale(name)) for name in names],

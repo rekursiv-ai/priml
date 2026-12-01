@@ -88,10 +88,7 @@ def test_main_configures_info_logging(
     monkeypatch.setattr(logging, "basicConfig", record_basic_config)
     prepared: list[Path] = []
     monkeypatch.setattr(prepare_data, "prepare", prepared.append)
-    monkeypatch.setattr(
-        "sys.argv",
-        ["prepare_data", "--directory", str(tmp_path)],
-    )
+    monkeypatch.setattr("sys.argv", ["prepare_data", "--directory", str(tmp_path)])
     assert prepare_data.main() == 0
     assert calls == [{"level": logging.INFO, "format": "%(message)s"}]
     assert prepared == [tmp_path]

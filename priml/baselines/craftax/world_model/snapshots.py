@@ -55,10 +55,7 @@ from priml.baselines.craftax.world_model.archive import (
     token_frame,
 )
 from priml.baselines.craftax.world_model.batch import Segment
-from priml.baselines.craftax.world_model.index import (
-    floor_trace,
-    trace_strata,
-)
+from priml.baselines.craftax.world_model.index import floor_trace, trace_strata
 from priml.lib import zstd_compat
 
 
@@ -123,10 +120,7 @@ def decode_snapshots(
     return [
         replay.Snapshot(
             decision=(k + 1) * stride,
-            state=replay.xor_bytes(
-                raw[k * size : (k + 1) * size],
-                right=base.state,
-            ),
+            state=replay.xor_bytes(raw[k * size : (k + 1) * size], right=base.state),
         )
         for k in range(len(raw) // size)
     ]

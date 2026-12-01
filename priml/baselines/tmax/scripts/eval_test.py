@@ -260,10 +260,7 @@ def test_daytona_preflight_runs_before_vllm_starts(
     """Check Daytona's API key before starting vLLM."""
     monkeypatch.delenv("DAYTONA_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="DAYTONA_API_KEY"):
-        eval_module.run(
-            _config(tmp_path),
-            popen=_fails("must not start vLLM"),
-        )
+        eval_module.run(_config(tmp_path), popen=_fails("must not start vLLM"))
 
 
 def test_daytona_preflight_requires_the_optional_package(
@@ -287,17 +284,12 @@ def test_daytona_preflight_requires_the_optional_package(
         )
 
 
-def test_existing_job_must_match_the_checkpoint_identity(
-    tmp_path: Path,
-) -> None:
+def test_existing_job_must_match_the_checkpoint_identity(tmp_path: Path) -> None:
     """A reused job name must use the checkpoint recorded in its manifest."""
     config = _config(tmp_path)
     checkpoint_files = eval_module._checkpoint_files(config.checkpoint)
     identity = eval_module._checkpoint_identity(checkpoint_files)
-    bound = replace(
-        config,
-        served_model_name=f"{config.served_name}-{identity}",
-    )
+    bound = replace(config, served_model_name=f"{config.served_name}-{identity}")
     bound.provenance_path.parent.mkdir(parents=True)
     eval_module._write_provenance(
         bound,
@@ -309,10 +301,7 @@ def test_existing_job_must_match_the_checkpoint_identity(
     (config.checkpoint / "config.json").write_text('{"changed": true}')
 
     with pytest.raises(ValueError, match="different inputs"):
-        eval_module.run(
-            config,
-            popen=_fails("must not start vLLM"),
-        )
+        eval_module.run(config, popen=_fails("must not start vLLM"))
 
 
 def test_eval_config_rejects_invalid_parallelism(tmp_path: Path) -> None:
@@ -511,10 +500,7 @@ def test_server_readiness_rejects_an_exited_process() -> None:
         def poll(self) -> int:
             return 1
 
-    server = cast(
-        subprocess.Popen[bytes],
-        cast(object, _Exited()),
-    )
+    server = cast(subprocess.Popen[bytes], cast(object, _Exited()))
     with pytest.raises(RuntimeError, match="exited"):
         wait_for_server(
             8008,
@@ -525,15 +511,9 @@ def test_server_readiness_rejects_an_exited_process() -> None:
 
 
 _INVALID_COUNTS: tuple[tuple[Callable[[EvalConfig], EvalConfig], str], ...] = (
-    (
-        lambda c: replace(c, data_parallel_size=0),
-        "data_parallel_size and n_concurrent",
-    ),
+    (lambda c: replace(c, data_parallel_size=0), "data_parallel_size and n_concurrent"),
     (lambda c: replace(c, n_attempts=0), "n_attempts must be positive"),
-    (
-        lambda c: replace(c, max_format_errors=0),
-        "max_format_errors must be positive",
-    ),
+    (lambda c: replace(c, max_format_errors=0), "max_format_errors must be positive"),
     (lambda c: replace(c, n_tasks=0), "n_tasks must be positive"),
     (
         lambda c: replace(c, tensor_parallel_size=0),
@@ -542,10 +522,7 @@ _INVALID_COUNTS: tuple[tuple[Callable[[EvalConfig], EvalConfig], str], ...] = (
 )
 
 
-@pytest.mark.parametrize(
-    ("overrides", "match"),
-    _INVALID_COUNTS,
-)
+@pytest.mark.parametrize(("overrides", "match"), _INVALID_COUNTS)
 def test_eval_config_rejects_invalid_counts(
     tmp_path: Path,
     overrides: Callable[[EvalConfig], EvalConfig],

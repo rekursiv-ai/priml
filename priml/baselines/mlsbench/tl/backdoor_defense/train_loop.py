@@ -54,9 +54,7 @@ class BackdoorTrainLoop(EpochTrainLoop):
         dataset: PoisonedData.Config = field(default_factory=PoisonedData.Config)
         """Prepared tensors with a backdoor planted in part of the training split."""
 
-        defense: Makeable[BackdoorDefense] = field(
-            default_factory=MaxConfidence.Config,
-        )
+        defense: Makeable[BackdoorDefense] = field(default_factory=MaxConfidence.Config)
         """Scores every training image from the victim's features and logits."""
 
         filter_multiplier: float = 1.5

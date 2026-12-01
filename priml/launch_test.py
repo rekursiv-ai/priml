@@ -125,12 +125,7 @@ def test_main_is_record_decorated() -> None:
 def test_main_success(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test successful execution of main()."""
     # Set up command line arguments.
-    test_args = [
-        "prog",
-        "priml.launch_test.mock_experiment",
-        "--extra",
-        "arg",
-    ]
+    test_args = ["prog", "priml.launch_test.mock_experiment", "--extra", "arg"]
     monkeypatch.setattr(sys, "argv", test_args)
 
     # Run main.
@@ -188,13 +183,7 @@ def test_main_not_job_protocol(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_main_with_unparsed_args(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that unparsed arguments are passed to job.run()."""
-    test_args = [
-        "prog",
-        "priml.launch_test.mock_experiment",
-        "--foo",
-        "bar",
-        "--baz",
-    ]
+    test_args = ["prog", "priml.launch_test.mock_experiment", "--foo", "bar", "--baz"]
     monkeypatch.setattr(sys, "argv", test_args)
 
     # Just verify it runs successfully with extra args - the important
@@ -336,11 +325,7 @@ def test_main_stamps_identity_and_doc_only_when_unset(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     _captured_identity.clear()
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["prog", "priml.launch_test.stamped_experiment"],
-    )
+    monkeypatch.setattr(sys, "argv", ["prog", "priml.launch_test.stamped_experiment"])
     with caplog.at_level("INFO", logger="priml.launch"):
         main()
     assert _captured_identity == [("", "stamped_experiment", "")]
@@ -383,11 +368,7 @@ def test_main_logs_the_repr_of_a_config_without_pformat(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["prog", "priml.launch_test.inline_experiment"],
-    )
+    monkeypatch.setattr(sys, "argv", ["prog", "priml.launch_test.inline_experiment"])
     with caplog.at_level("INFO", logger="priml.launch"):
         main()
     assert "InlineConfig(" in caplog.text
@@ -435,11 +416,7 @@ def test_main_logs_the_repr_of_a_non_fig_config(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["prog", "priml.launch_test.bare_experiment"],
-    )
+    monkeypatch.setattr(sys, "argv", ["prog", "priml.launch_test.bare_experiment"])
     with caplog.at_level("INFO", logger="priml.launch"):
         main()
     assert (

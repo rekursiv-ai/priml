@@ -477,10 +477,10 @@ def replay_frames(
             [creatures for _, creatures, _ in slept],
             health_dtype(),
         ).reshape(-1),
-        sleep_facings=np.array(
-            [facing for _, _, facing in slept],
-            np.uint8,
-        ).reshape(-1, OBS_ROWS * OBS_COLS),
+        sleep_facings=np.array([facing for _, _, facing in slept], np.uint8).reshape(
+            -1,
+            OBS_ROWS * OBS_COLS,
+        ),
     )
 
 
@@ -721,13 +721,7 @@ def _sleep_frames(
             _before(frame, health, facings, states)
             _after(frame, state)
             taken.append((frame, health, facings))
-        _, done = play_numba(
-            state,
-            rng,
-            env_stats(stats, 0),
-            Action.NOOP.value,
-            ticked,
-        )
+        _, done = play_numba(state, rng, env_stats(stats, 0), Action.NOOP.value, ticked)
         ticks += 1
     if states.tobytes() != after[0].tobytes() or rng.tobytes() != after[1].tobytes():
         raise ValueError(
@@ -736,10 +730,7 @@ def _sleep_frames(
     return ticks, taken
 
 
-def _renamed(
-    tree: MutablePlainTree,
-    rename: Callable[[str], str],
-) -> MutablePlainTree:
+def _renamed(tree: MutablePlainTree, rename: Callable[[str], str]) -> MutablePlainTree:
     """Return ``tree`` with every object key passed through ``rename``."""
     if isinstance(tree, dict):
         return {rename(key): _renamed(value, rename) for key, value in tree.items()}

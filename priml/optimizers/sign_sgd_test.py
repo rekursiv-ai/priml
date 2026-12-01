@@ -43,10 +43,7 @@ def single_rank_group(tmp_path: Path) -> Generator[None, None, None]:
 
 def _force_aggregation(monkeypatch: pytest.MonkeyPatch) -> None:
     """Force aggregation over the real single-rank group's collectives."""
-    monkeypatch.setattr(
-        "priml.optimizers.sign_sgd._is_distributed",
-        lambda: True,
-    )
+    monkeypatch.setattr("priml.optimizers.sign_sgd._is_distributed", lambda: True)
 
 
 def _sparse_group(
@@ -70,11 +67,7 @@ def test_sign_sgd_updates_sparse_embedding_buffers() -> None:
     local_weights = torch.zeros(3, 4, requires_grad=True)
     local_ids = torch.tensor([2, 4, 1], dtype=torch.int32)
     local_weights.grad = torch.tensor(
-        [
-            [0.1, -0.2, 0.0, 0.4],
-            [0.3, 0.2, 0.0, -0.1],
-            [-0.5, 0.0, 0.7, 0.2],
-        ],
+        [[0.1, -0.2, 0.0, 0.4], [0.3, 0.2, 0.0, -0.1], [-0.5, 0.0, 0.7, 0.2]],
     )
     expected = weights.clone()
     opt = SignSGD(
@@ -112,19 +105,11 @@ def test_sign_sgd_steps_externally_accumulated_sparse_rows() -> None:
     local_weights = torch.zeros(2, 4, requires_grad=True)
     local_ids = torch.zeros(2, dtype=torch.int32)
     grad_rows = torch.tensor(
-        [
-            [0.1, -0.2, 0.0, 0.4],
-            [0.3, 0.2, 0.0, -0.1],
-            [-0.5, 0.0, 0.7, 0.2],
-        ],
+        [[0.1, -0.2, 0.0, 0.4], [0.3, 0.2, 0.0, -0.1], [-0.5, 0.0, 0.7, 0.2]],
     )
     grad_ids = torch.tensor([2, 2, 4], dtype=torch.int32)
     expected = weights.clone()
-    opt = SignSGD(
-        [weights, local_weights, local_ids],
-        lr=0.1,
-        weight_decay=0.5,
-    )
+    opt = SignSGD([weights, local_weights, local_ids], lr=0.1, weight_decay=0.5)
 
     opt.step_sparse_embedding(grad_rows, grad_ids)
 
@@ -456,11 +441,7 @@ def test_aggregated_sparse_step_matches_the_local_rule(
     local_weights = torch.zeros(3, 4, requires_grad=True)
     local_ids = torch.tensor([2, 2, 4], dtype=torch.int32)
     local_weights.grad = torch.tensor(
-        [
-            [0.1, -0.2, 0.0, 0.4],
-            [0.3, 0.2, 0.0, -0.1],
-            [-0.5, 0.0, 0.7, 0.2],
-        ],
+        [[0.1, -0.2, 0.0, 0.4], [0.3, 0.2, 0.0, -0.1], [-0.5, 0.0, 0.7, 0.2]],
     )
     expected = weights.clone()
     opt = SignSGD(
@@ -505,12 +486,7 @@ def test_optimizer_routes_sparse_groups_without_collectives_when_disabled(
     torch.testing.assert_close(
         weights,
         torch.tensor(
-            [
-                [0.5, 1.5, 1.0],
-                [1.0, 1.0, 1.0],
-                [1.5, 0.5, 1.0],
-                [1.0, 1.0, 1.0],
-            ],
+            [[0.5, 1.5, 1.0], [1.0, 1.0, 1.0], [1.5, 0.5, 1.0], [1.0, 1.0, 1.0]],
         ),
     )
 
@@ -645,12 +621,7 @@ def test_sparse_distributed_step_rejects_noncontiguous_params() -> None:
             "the index-write below would be silently discarded\\."
         ),
     ):
-        _sparse_distributed_step(
-            weights,
-            local_weights.grad,
-            lr=0.1,
-            weight_decay=0.0,
-        )
+        _sparse_distributed_step(weights, local_weights.grad, lr=0.1, weight_decay=0.0)
 
 
 def test_is_distributed_requires_an_initialized_multi_rank_group(
@@ -726,9 +697,7 @@ def test_distributed_dense_update_combines_rows_from_each_rank(
     )
     torch.testing.assert_close(
         parameter,
-        torch.tensor(
-            [[-0.1, 1.0], [1.9, 2.6], [3.7, 4.4], [6.0, 7.0], [8.0, 9.0]],
-        ),
+        torch.tensor([[-0.1, 1.0], [1.9, 2.6], [3.7, 4.4], [6.0, 7.0], [8.0, 9.0]]),
     )
 
 
@@ -814,11 +783,7 @@ def test_sparse_embedding_step_requires_ids_gather_work(
 ) -> None:
     monkeypatch.setattr("priml.optimizers.sign_sgd._is_distributed", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda: 2)
-    monkeypatch.setattr(
-        dist,
-        "all_gather",
-        Mock(side_effect=[Mock(), None]),
-    )
+    monkeypatch.setattr(dist, "all_gather", Mock(side_effect=[Mock(), None]))
 
     with pytest.raises(ValueError, match=r"^Expected ids_work is not None\.$"):
         _sparse_embedding_step(
@@ -862,12 +827,7 @@ def test_sparse_embedding_step_defaults_to_distributed_aggregation(
     torch.testing.assert_close(
         weights,
         torch.tensor(
-            [
-                [-0.1, 1.05, 1.9],
-                [2.95, 3.7, 4.75],
-                [6.0, 7.0, 8.0],
-                [9.0, 10.0, 11.0],
-            ],
+            [[-0.1, 1.05, 1.9], [2.95, 3.7, 4.75], [6.0, 7.0, 8.0], [9.0, 10.0, 11.0]],
         ),
     )
 

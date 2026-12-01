@@ -58,11 +58,7 @@ def pack_search_rows(
     """
     b = result.final_predictions.shape[0]
     if solution_visited is None:
-        solution_visited = torch.zeros(
-            b,
-            dtype=torch.bool,
-            device=result.scores.device,
-        )
+        solution_visited = torch.zeros(b, dtype=torch.bool, device=result.scores.device)
     candidate_count = result.scored.to(torch.int64) + result.nodes
     return torch.cat(
         [

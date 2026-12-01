@@ -139,12 +139,7 @@ def record_sampling(loader: Loader) -> dict[str, Tensor]:
     return record
 
 
-def record_training(
-    subject: Subject,
-    *,
-    rank: int,
-    clip: float,
-) -> dict[str, Tensor]:
+def record_training(subject: Subject, *, rank: int, clip: float) -> dict[str, Tensor]:
     """Record three updates, the trained state, then a resumed update.
 
     Args:

@@ -75,10 +75,7 @@ def prepare_admission(
         for batch in parquet.ParquetFile(input_path).iter_batches(
             batch_size=batch_rows,
         ):
-            values = from_plain(
-                batch.column("smiles").to_pylist(),
-                list[str],
-            )
+            values = from_plain(batch.column("smiles").to_pylist(), list[str])
             rows = [chemistry.row(value) for value in values]
             writer.write_table(Table.from_pylist(rows, schema=schema))
             total += len(rows)

@@ -214,13 +214,9 @@ def learned_checkpoint_rollout_rows(
     if not checkpoints:
         raise ValueError("checkpoints must contain at least one ACT step.")
     if tuple(sorted(set(checkpoints))) != checkpoints:
-        raise ValueError(
-            f"checkpoints must be strictly increasing, got {checkpoints}.",
-        )
+        raise ValueError(f"checkpoints must be strictly increasing, got {checkpoints}.")
     if checkpoints[0] < 1 or checkpoints[-1] > max_steps:
-        raise ValueError(
-            f"checkpoints {checkpoints} must lie within 1..{max_steps}.",
-        )
+        raise ValueError(f"checkpoints {checkpoints} must lie within 1..{max_steps}.")
     puzzle_identifiers = step_kwargs.get("puzzle_identifiers")
     if puzzle_identifiers is not None:
         puzzle_identifiers = puzzle_identifiers[rows]

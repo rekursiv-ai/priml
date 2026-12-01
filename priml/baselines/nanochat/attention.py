@@ -17,17 +17,8 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.baselines.nanochat.ngram import (
-    NgramSource,
-    ngram_mix,
-)
-from priml.cost import (
-    Cost,
-    cost,
-    matmul_cost,
-    reduction_cost,
-    traffic,
-)
+from priml.baselines.nanochat.ngram import NgramSource, ngram_mix
+from priml.cost import Cost, cost, matmul_cost, reduction_cost, traffic
 from priml.kernel import jit_kernel
 from priml.model.attention.rope import rotate_conjugate
 from priml.model.attention.value_gated_attention import ValueGatedAttention
@@ -76,9 +67,7 @@ class CausalAttention(ValueGatedAttention):
         trigram: bool = False
         """Build a gate reading the third gate-width slice of the input."""
 
-        norm_out: Makeable[TensorModule] = field(
-            default_factory=Identity.Config,
-        )
+        norm_out: Makeable[TensorModule] = field(default_factory=Identity.Config)
         """Per-head output normalization, preceding the head gate."""
 
         @override

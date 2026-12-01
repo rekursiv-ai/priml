@@ -11,11 +11,7 @@ the recipe runs' encoders, at full size, are checked by the parity suite
 from __future__ import annotations
 
 from pathlib import Path
-from typing import (
-    TYPE_CHECKING,
-    Final,
-    cast,
-)
+from typing import TYPE_CHECKING, Final, cast
 
 from torch import Tensor, nn
 from torch.nn import functional

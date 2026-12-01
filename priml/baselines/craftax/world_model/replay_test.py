@@ -6,11 +6,7 @@ checks hold here without it.
 
 from __future__ import annotations
 
-from typing import (
-    TYPE_CHECKING,
-    Final,
-    cast,
-)
+from typing import TYPE_CHECKING, Final, cast
 
 import dataclasses
 
@@ -37,10 +33,7 @@ from priml.baselines.craftax.world_model.archive import (
     read_shard,
     write_shard,
 )
-from priml.baselines.craftax.world_model.schema import (
-    craftax_schema,
-    number_id,
-)
+from priml.baselines.craftax.world_model.schema import craftax_schema, number_id
 
 
 if TYPE_CHECKING:
@@ -401,10 +394,7 @@ def test_origin_of_a_later_decision_steps_from_a_snapshot(episode: Episode) -> N
         episode,
         decision=_STRIDE + 2,
         snapshot=snapshot,
-    ) == replay.origin(
-        episode,
-        decision=_STRIDE + 2,
-    )
+    ) == replay.origin(episode, decision=_STRIDE + 2)
     with pytest.raises(ValueError, match="decision"):
         replay.origin(episode, decision=len(episode.actions))
 

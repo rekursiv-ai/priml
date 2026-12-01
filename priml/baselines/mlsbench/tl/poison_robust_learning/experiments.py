@@ -47,9 +47,7 @@ from priml.baselines.mlsbench.tl.poison_robust_learning.losses import (
     generalized_ce,
     symmetric_ce,
 )
-from priml.baselines.mlsbench.tl.poison_robust_learning.metrics import (
-    PoisonRobustness,
-)
+from priml.baselines.mlsbench.tl.poison_robust_learning.metrics import PoisonRobustness
 from priml.model.custom_types import ChannelsOut
 from priml.model.swiglu import relu
 from priml.train.train_loop import TrainLoop

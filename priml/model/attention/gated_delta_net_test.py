@@ -63,11 +63,7 @@ def test_gated_delta_net_config_pprint() -> None:
         channels_k_head=8,
         channels_v_head=8,
     )
-    assert_pprint_golden(
-        test_file=__file__,
-        name="gated_delta_net",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="gated_delta_net", config=config)
 
 
 def test_gated_delta_net_mismatched_widths_reject_at_make() -> None:
@@ -304,10 +300,7 @@ def test_gated_delta_net_bfb(device: str) -> None:
             .make()
             .to(device)
         ),
-        build_input=lambda: move_to_device(
-            weyl_randn(2, 3, 8),
-            device=device,
-        ),
+        build_input=lambda: move_to_device(weyl_randn(2, 3, 8), device=device),
         seed=0,
         run=lambda m, x: first_tensor(m(x)),  # pyright: ignore[reportAny] -- the test helper accepts the model's untyped tuple output.
     )
@@ -347,9 +340,7 @@ def test_gated_delta_net_cost_is_projections_conv_and_state_update() -> None:
     # The q/k L2 norms sum each key row once each way, per value head.
     assert model_cost["flops", "primal", "reduction"].sum() == 2 * 4 * (
         8 - 1
-    ) + norm_reduction(
-        finalized,
-    )
+    ) + norm_reduction(finalized)
     norm_cost = cost(
         finalized.norm,
         seq_len=1,
@@ -423,11 +414,7 @@ def test_delta_traffic_counts_shared_weights_once_per_invocation() -> None:
     weights = 8 * 14 + 8 * 6 + 2 * 8 * 2 + 6 * 8 + 14 * 4
     assert (
         4 * one["bytes", "primal", "matmul"].sum()
-        - batch[
-            "bytes",
-            "primal",
-            "matmul",
-        ].sum()
+        - batch["bytes", "primal", "matmul"].sum()
         == 3 * torch.bfloat16.itemsize * weights
     )
     assert batch["matmul", torch.float32] == one["matmul", torch.float32].tile(4)
@@ -444,11 +431,7 @@ def test_delta_traffic_counts_shared_weights_once_per_invocation() -> None:
     assert padded["flops", "matmul"].sum() > full["flops", "matmul"].sum()
     assert (
         padded["bytes", "primal", "matmul"].sum()
-        > full[
-            "bytes",
-            "primal",
-            "matmul",
-        ].sum()
+        > full["bytes", "primal", "matmul"].sum()
     )
 
 

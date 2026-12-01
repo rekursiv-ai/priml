@@ -7,32 +7,19 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from priml.baselines.craftax.world_model import (
-    experiments as world_model_experiments,
-)
+from priml.baselines.craftax.world_model import experiments as world_model_experiments
 from priml.baselines.craftax.world_model.capture import experiments
-from priml.baselines.craftax.world_model.capture.branches import (
-    BranchFeeder,
-)
-from priml.baselines.craftax.world_model.capture.source import (
-    PolicySource,
-)
+from priml.baselines.craftax.world_model.capture.branches import BranchFeeder
+from priml.baselines.craftax.world_model.capture.source import PolicySource
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from priml.baselines.craftax.world_model.capture.worker import (
-        CaptureWorker,
-    )
+    from priml.baselines.craftax.world_model.capture.worker import CaptureWorker
 
 
-ARMS = (
-    experiments.arm0,
-    experiments.arm1,
-    experiments.arm2,
-    experiments.arm3,
-)
+ARMS = (experiments.arm0, experiments.arm1, experiments.arm2, experiments.arm3)
 V2_FRESH = (
     experiments.arm0_v2,
     experiments.arm1_v2,

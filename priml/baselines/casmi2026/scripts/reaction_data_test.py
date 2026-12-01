@@ -49,9 +49,7 @@ def _sanitize(molecule: _Structure) -> None:
         raise ValueError("Invalid reaction product.")
 
 
-def _run_reactants(
-    molecules: tuple[_Structure],
-) -> tuple[tuple[_Structure, ...], ...]:
+def _run_reactants(molecules: tuple[_Structure]) -> tuple[tuple[_Structure, ...], ...]:
     molecule = molecules[0]
     return tuple(
         (_Structure(name=name), _Structure(name="unused coproduct"))
@@ -120,11 +118,7 @@ def test_reaction_asset_writer_keeps_all_requests_outputs_and_provenance(
     )
     output = tmp_path / "reactions"
     with patch.object(reaction_data, "DerivativeGenerator", side_effect=construct):
-        reaction_data.prepare_reactions(
-            source,
-            output=output,
-            chemistry=_Preparation(),
-        )
+        reaction_data.prepare_reactions(source, output=output, chemistry=_Preparation())
     assert parquet.read_table(output / "requests.parquet").to_pylist() == [
         normalize_request(from_plain(row, ReactionRequest)) for row in requests
     ]
@@ -187,11 +181,7 @@ def test_reaction_asset_writer_keeps_all_requests_outputs_and_provenance(
         patch.object(reaction_data, "DerivativeGenerator", side_effect=construct),
         pytest.raises(FileExistsError),
     ):
-        reaction_data.prepare_reactions(
-            source,
-            output=output,
-            chemistry=_Preparation(),
-        )
+        reaction_data.prepare_reactions(source, output=output, chemistry=_Preparation())
 
 
 def test_match_operation_records_plans_without_products(
@@ -218,10 +208,7 @@ def test_match_operation_records_plans_without_products(
     assert parquet.read_table(tmp_path / "out" / "products.parquet").num_rows == 0
 
 
-@pytest.mark.parametrize(
-    "rule",
-    [-1, len(reaction_rules()) + 5],
-)
+@pytest.mark.parametrize("rule", [-1, len(reaction_rules()) + 5])
 def test_apply_rule_outside_the_vocabulary_is_rejected(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

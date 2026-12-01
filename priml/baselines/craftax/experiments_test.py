@@ -47,10 +47,7 @@ from priml.baselines.craftax.experiments import (
     exp015,
     exp_smoke,
 )
-from priml.baselines.craftax.game.state import (
-    ACTION_OBS_SIZE,
-    SYMBOLIC_OBS_SIZE,
-)
+from priml.baselines.craftax.game.state import ACTION_OBS_SIZE, SYMBOLIC_OBS_SIZE
 from priml.baselines.craftax.learners.gtrxl_train_step import TrajectoryWindows
 from priml.baselines.craftax.learners.imitation import BranchImitation
 from priml.baselines.craftax.learners.pqn_train_step import (
@@ -70,10 +67,7 @@ from priml.baselines.craftax.policies.pqn import (
     PreviousAction,
 )
 from priml.baselines.craftax.policies.rnn import ActorCriticRNN
-from priml.baselines.craftax.rollout import (
-    PhiloxSampler,
-    TorchPhiloxSampler,
-)
+from priml.baselines.craftax.rollout import PhiloxSampler, TorchPhiloxSampler
 from priml.baselines.craftax.testing import (
     assert_golden,
     config_deltas,
@@ -102,12 +96,7 @@ from priml.optimizers.fused_muon import FusedMuon
 from priml.runtime import SingleProcess
 from priml.testing.golden import assert_pprint_golden
 from priml.train.checkpointer import Checkpointer
-from priml.train.tracker import (
-    AsyncTracker,
-    FileTracker,
-    TrackerList,
-    WandbTracker,
-)
+from priml.train.tracker import AsyncTracker, FileTracker, TrackerList, WandbTracker
 
 
 if TYPE_CHECKING:
@@ -471,10 +460,7 @@ def test_exp_smoke_trains_and_leaves_none_of_its_steps_threads_behind(
     config.step.model.block.scan = TorchScan.Config()
     windows = config.step.learner
     assert isinstance(windows, AgentWindows.Config)
-    windows.objective = TorchPPO.Config().update(
-        windows.objective,
-        skip_missing=True,
-    )
+    windows.objective = TorchPPO.Config().update(windows.objective, skip_missing=True)
     config.step.env.num_envs = 2
     config.step.env.spin_seconds = 0.0
     config.step.rollout.horizon = 1

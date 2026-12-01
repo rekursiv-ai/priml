@@ -19,10 +19,7 @@ from priml.baselines.mlsbench.dl.vision import (
     reference,
     upstream as vision_upstream,
 )
-from priml.baselines.mlsbench.dl.vision.upstream_test import (
-    SCRIPT,
-    SETTINGS_SCRIPT,
-)
+from priml.baselines.mlsbench.dl.vision.upstream_test import SCRIPT, SETTINGS_SCRIPT
 from priml.testing.golden import read_tensors
 
 

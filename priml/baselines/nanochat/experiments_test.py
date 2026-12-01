@@ -34,10 +34,7 @@ from priml.baselines.nanochat.experiments import NanoChatLoop, NgramTrainLoop
 from priml.baselines.nanochat.model import MemoryNanoChatLM
 from priml.baselines.nanochat.ngram import NgramEmbedding
 from priml.baselines.nanochat.optimizers import BiasCorrectedRMSProp
-from priml.baselines.nanochat.train_step import (
-    NanoChatTrainStep,
-    nanochat_optimizer,
-)
+from priml.baselines.nanochat.train_step import NanoChatTrainStep, nanochat_optimizer
 from priml.cost import cost
 from priml.metrics.bits_per_byte import BitsPerByte
 from priml.model.attention.flash4 import Flash4Attention
@@ -54,12 +51,7 @@ from priml.runtime import SingleProcess
 from priml.testing.golden import assert_pprint_golden
 from priml.train.checkpointer import Checkpointer
 from priml.train.parallelism import NoParallel
-from priml.train.tracker import (
-    AsyncTracker,
-    FileTracker,
-    TrackerList,
-    WandbTracker,
-)
+from priml.train.tracker import AsyncTracker, FileTracker, TrackerList, WandbTracker
 
 
 if TYPE_CHECKING:
@@ -336,12 +328,7 @@ def test_the_reference_kernel_prices_like_the_portable_one() -> None:
         seq_len=16,
         batch_size=1,
         dtype=None,
-    ) == cost(
-        fork.step.model.finalize(),
-        seq_len=16,
-        batch_size=1,
-        dtype=None,
-    )
+    ) == cost(fork.step.model.finalize(), seq_len=16, batch_size=1, dtype=None)
 
 
 def test_exp001_changes_only_the_kernel() -> None:
@@ -918,9 +905,7 @@ def test_exp013_keeps_the_original_mixer_filter_exact() -> None:
     assert optimizer.select[4] == matching("mix.original", "mix.gate_scales")
 
 
-def test_exp014_rejects_a_block_count_mismatch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_exp014_rejects_a_block_count_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
     parent = experiments.exp013()
     assert isinstance(parent.step.model.block, list)
     parent.step.model.block.pop()

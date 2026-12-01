@@ -69,9 +69,7 @@ def test_selection_poisons_at_least_one_image() -> None:
     assert len(picked) == 1
 
 
-def test_the_dataset_relabels_its_poisoned_images_to_the_target(
-    tmp_path: Path,
-) -> None:
+def test_the_dataset_relabels_its_poisoned_images_to_the_target(tmp_path: Path) -> None:
     data = poisoned(tmp_path)
     assert int(data.is_poison.sum()) == 2
     assert (data.train_label[data.is_poison] == 0).all()

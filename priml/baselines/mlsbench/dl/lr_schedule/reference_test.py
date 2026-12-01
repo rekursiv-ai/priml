@@ -167,9 +167,7 @@ def test_the_golden_bites_on_one_ulp() -> None:
     port = {"schedule/cosine": reference.schedule_record()["schedule/cosine"]}
     assert [
         line.split(":")[0] for line in mismatches({"schedule/cosine": rate}, port)
-    ] == [
-        "schedule/cosine",
-    ]
+    ] == ["schedule/cosine"]
 
 
 def test_the_port_record_joins_every_part_the_golden_holds(

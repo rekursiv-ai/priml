@@ -21,17 +21,9 @@ from priml.baselines.craftax.world_model.archive import (
     write_replay_shard,
     write_shard,
 )
-from priml.baselines.craftax.world_model.capture.control import (
-    CaptureHaltedError,
-    halt,
-)
-from priml.baselines.craftax.world_model.capture.seeds import (
-    TRAIN,
-    VALIDATION,
-)
-from priml.baselines.craftax.world_model.capture.worker import (
-    shard_directory,
-)
+from priml.baselines.craftax.world_model.capture.control import CaptureHaltedError, halt
+from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
+from priml.baselines.craftax.world_model.capture.worker import shard_directory
 from priml.baselines.craftax.world_model.scripts import gather
 
 
@@ -179,9 +171,7 @@ def test_an_unpublished_torn_copy_is_replaced(tmp_path: Path) -> None:
     read_shard(copied, line)
 
 
-def test_another_capture_of_a_worker_is_refused_before_any_copy(
-    tmp_path: Path,
-) -> None:
+def test_another_capture_of_a_worker_is_refused_before_any_copy(tmp_path: Path) -> None:
     source, destination = tmp_path / "source", tmp_path / "destination"
     _publish(source, arm=2, decisions=5)
     _publish(source, decisions=3)

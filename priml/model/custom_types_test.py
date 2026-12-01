@@ -53,11 +53,7 @@ def test_custom_types_public_contract() -> None:
             f"  nested ((1, 4), (3, 12)): {flatten_depth_index(((1, 4), (3, 12)))}",
         ],
     )
-    assert_text_golden(
-        test_file=__file__,
-        name="custom_types",
-        rendered=rendered,
-    )
+    assert_text_golden(test_file=__file__, name="custom_types", rendered=rendered)
 
 
 def test_custom_types_bfb() -> None:
@@ -65,12 +61,7 @@ def test_custom_types_bfb() -> None:
         golden_dir=_CWD / "testdata",
         golden_name="custom_types",
         build_module=_FlattenDepthIndex,
-        build_input=lambda: torch.tensor(
-            [
-                [[0, 2], [1, 3]],
-                [[1, 2], [2, 3]],
-            ],
-        ),
+        build_input=lambda: torch.tensor([[[0, 2], [1, 3]], [[1, 2], [2, 3]]]),
         seed=0,
     )
 
@@ -178,10 +169,7 @@ class _Widths:
     channels_out: int = -1
 
 
-@pytest.mark.parametrize(
-    ("channels_in", "channels_out"),
-    [(-1, 8), (8, -1), (8, 8)],
-)
+@pytest.mark.parametrize(("channels_in", "channels_out"), [(-1, 8), (8, -1), (8, 8)])
 def test_infer_same_width_fills_the_missing_side(
     channels_in: int,
     channels_out: int,
@@ -200,14 +188,7 @@ def test_infer_same_width_rejects_two_different_widths() -> None:
 class _CachedStub:
     """Implements every cache-protocol method with inert bodies."""
 
-    def __call__(
-        self,
-        x: Tensor,
-        /,
-        *,
-        cache: object,
-        **kwargs: object,
-    ) -> None:
+    def __call__(self, x: Tensor, /, *, cache: object, **kwargs: object) -> None:
         del x, cache, kwargs
 
     def alloc_kv_cache(

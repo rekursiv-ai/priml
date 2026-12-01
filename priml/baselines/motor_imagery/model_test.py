@@ -15,10 +15,7 @@ from priml.baselines.motor_imagery.model import (
     MultiScaleEEGNet,
     ShallowConvNet,
 )
-from priml.baselines.motor_imagery.testing import (
-    compare_record,
-    model_record,
-)
+from priml.baselines.motor_imagery.testing import compare_record, model_record
 from priml.cost import Cost, cost
 from priml.model.conv import Conv2d
 from priml.model.linear import Linear
@@ -351,10 +348,7 @@ def test_constructor_dummy_updates_every_batch_norm_running_buffer(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
 ) -> None:
     cfg = _small(model_type)
-    with (
-        host_agnostic_numerics(),
-        PinnedRandom(),
-    ):
+    with host_agnostic_numerics(), PinnedRandom():
         model = cfg.make()
     norms = [part for part in model.modules() if isinstance(part, torch.nn.BatchNorm2d)]
     assert norms
@@ -378,10 +372,7 @@ def test_constructor_dummy_updates_every_batch_norm_running_buffer(
 def test_model_init_and_forward_match_golden(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
 ) -> None:
-    with (
-        host_agnostic_numerics(),
-        PinnedRandom(),
-    ):
+    with host_agnostic_numerics(), PinnedRandom():
         model = _small(model_type).make()
         record = model_record(model, prefix="init")
         model.eval()

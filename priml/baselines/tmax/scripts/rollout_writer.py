@@ -76,9 +76,7 @@ class RolloutWriter:
 
     def _load_shards(self) -> None:
         """Load complete records and retain a recoverable final torn write."""
-        shards = sorted(
-            self.directory.glob(f"{self.run_name}_rollouts_*.jsonl"),
-        )
+        shards = sorted(self.directory.glob(f"{self.run_name}_rollouts_*.jsonl"))
         for shard_index, shard in enumerate(shards):
             payload = shard.read_bytes()
             lines = payload.splitlines(keepends=True)
@@ -183,9 +181,7 @@ class RolloutWriter:
                 )
                 or (not shard_path.exists() and offset != 0)
             ):
-                raise ValueError(
-                    f"Invalid live rollout write intent {pending_path}.",
-                )
+                raise ValueError(f"Invalid live rollout write intent {pending_path}.")
             if step in self._pending:
                 raise ValueError(
                     f"Duplicate live rollout write intent for step {step}.",
@@ -363,9 +359,7 @@ class RolloutWriter:
                 f"frontier {first_missing_step}: {invalid_pending}.",
             )
 
-        shards = sorted(
-            self.directory.glob(f"{self.run_name}_rollouts_*.jsonl"),
-        )
+        shards = sorted(self.directory.glob(f"{self.run_name}_rollouts_*.jsonl"))
         order = {path: index for index, path in enumerate(shards)}
         candidates = [
             (order[path], offset, path)
@@ -413,9 +407,7 @@ class RolloutWriter:
                 pending_path.unlink(missing_ok=True)
                 self._pending.pop(step)
                 removed_metadata = True
-        for temporary in self.directory.glob(
-            f"{self.run_name}_live_step_*.json.tmp",
-        ):
+        for temporary in self.directory.glob(f"{self.run_name}_live_step_*.json.tmp"):
             temporary.unlink()
             removed_metadata = True
         if candidates or recovered or removed_metadata:
@@ -446,9 +438,7 @@ class RolloutWriter:
         incomplete = {
             step for step, indices in self._indices.items() if indices != expected
         }
-        shards = sorted(
-            self.directory.glob(f"{self.run_name}_rollouts_*.jsonl"),
-        )
+        shards = sorted(self.directory.glob(f"{self.run_name}_rollouts_*.jsonl"))
         order = {path: index for index, path in enumerate(shards)}
         candidates = [
             (order[path], offset, path)
@@ -505,9 +495,7 @@ class RolloutWriter:
             for record in records
         ]
         if any(record_step != step for record_step, _ in keys):
-            raise ValueError(
-                f"Step {step} received records belonging to another step.",
-            )
+            raise ValueError(f"Step {step} received records belonging to another step.")
         duplicates = sorted(self._written.intersection(keys))
         if duplicates:
             raise ValueError(

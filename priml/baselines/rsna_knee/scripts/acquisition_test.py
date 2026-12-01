@@ -82,9 +82,7 @@ class _UnreadablePayload(httpx.SyncByteStream):
 
 
 @pytest.fixture
-def _isolated_cli_authentication(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _isolated_cli_authentication(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(subprocess, "run", _token)
     original = httpx.Client
 
@@ -199,11 +197,7 @@ def test_full_acquisition_verifies_series_before_publication(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     caplog.set_level(logging.INFO, logger="httpx")
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        partial(_token, authenticated=authenticated),
-    )
+    monkeypatch.setattr(subprocess, "run", partial(_token, authenticated=authenticated))
     raw = BytesIO()
     with ZipFile(raw, "w") as writer:
         writer.writestr(f"train_images/train/series/a{suffix}", b"pixel-a")
@@ -691,10 +685,7 @@ def _denied(request: httpx.Request, *, mode: str) -> httpx.Response:
     if mode == "redirect":
         return httpx.Response(200)
     if mode == "insecure":
-        return httpx.Response(
-            302,
-            headers={"Location": "http://example.test/secret"},
-        )
+        return httpx.Response(302, headers={"Location": "http://example.test/secret"})
     if mode == "loop":
         return httpx.Response(302, headers={"Location": str(request.url)})
     if mode == "no_location":

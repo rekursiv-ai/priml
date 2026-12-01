@@ -18,11 +18,7 @@ from configgle import Makeable, PartialConfig
 from priml.baselines.mlsbench.dl.vision.data import Cifar100Data
 from priml.baselines.mlsbench.dl.vision.experiments import check_reference_loop
 from priml.baselines.mlsbench.dl.vision.train_step import VisionTrainStep
-from priml.train.epoch_loop import (
-    EpochLoopConfig,
-    EvalEpochs,
-    first_periodic_and_last,
-)
+from priml.train.epoch_loop import EpochLoopConfig, EvalEpochs, first_periodic_and_last
 
 
 _StepT_co = TypeVar(
@@ -39,10 +35,7 @@ _DataT_co = TypeVar(
 )
 
 
-class VisionLoop(
-    EpochLoopConfig[_StepT_co, _DataT_co],
-    Generic[_StepT_co, _DataT_co],
-):
+class VisionLoop(EpochLoopConfig[_StepT_co, _DataT_co], Generic[_StepT_co, _DataT_co]):
     """The vision step, prepared CIFAR tensors and the evaluation policy.
 
     Generic over the step and dataset configs. A task narrows either by

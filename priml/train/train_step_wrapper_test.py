@@ -339,10 +339,7 @@ def test_the_schedule_scales_the_rate_the_recipe_was_tuned_at() -> None:
     Scaling the live rate would compound: a schedule at 0.5 applied twice
     would leave the run at a quarter of its rate rather than half.
     """
-    learnable = _scheduled(
-        train_budget_steps=10,
-        lr_schedule=PartialConfig(linear),
-    )
+    learnable = _scheduled(train_budget_steps=10, lr_schedule=PartialConfig(linear))
     learnable.timer_step.global_count = 5
     learnable.apply_learning_rate()
     assert learnable.optimizer.param_groups[0]["lr"] == pytest.approx(0.5)

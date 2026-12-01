@@ -227,9 +227,7 @@ class CaptureInputs:
         return {name: trace.draws}
 
 
-def test_the_method_record_joins_every_variant(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_the_method_record_joins_every_variant(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(reference, "method_lockstep", fake_lockstep)
     assert set(reference.method_record()) == {
         f"methods/{name}" for name in reference.VARIANTS

@@ -19,11 +19,7 @@ def test_balanced_accuracy_is_mean_recall_not_row_accuracy() -> None:
 
 def test_missing_class_cannot_silently_change_the_metric() -> None:
     with pytest.raises(ValueError, match="every class"):
-        balanced_accuracy(
-            np.array([0, 0]),
-            predictions=np.array([0, 0]),
-            classes=3,
-        )
+        balanced_accuracy(np.array([0, 0]), predictions=np.array([0, 0]), classes=3)
 
 
 if __name__ == "__main__":

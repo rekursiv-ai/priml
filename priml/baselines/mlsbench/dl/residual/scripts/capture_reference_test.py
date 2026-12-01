@@ -15,10 +15,7 @@ import sys
 
 import torch
 
-from priml.baselines.mlsbench.dl.residual import (
-    reference,
-    upstream,
-)
+from priml.baselines.mlsbench.dl.residual import reference, upstream
 from priml.baselines.mlsbench.dl.residual.scripts import capture_reference
 from priml.baselines.mlsbench.dl.residual.upstream_test import write_clone
 from priml.baselines.mlsbench.dl.vision import (
@@ -63,11 +60,7 @@ def passes(fill: float) -> tuple[Batches, Batches]:
     return [[batch]], [[batch]]
 
 
-def port_lockstep(
-    name: str,
-    *,
-    states: list[dict[str, Tensor]],
-) -> dict[str, Tensor]:
+def port_lockstep(name: str, *, states: list[dict[str, Tensor]]) -> dict[str, Tensor]:
     """Stand in for the port's lockstep: one tensor per state."""
     states += [{"w": torch.zeros(2)} for _ in range(vision_reference.STEPS)]
     return {f"lockstep/{name}/loss": torch.zeros(2)}

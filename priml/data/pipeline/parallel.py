@@ -23,10 +23,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-__all__ = [
-    "ParMap",
-    "PrefetchBuffer",
-]
+__all__ = ["ParMap", "PrefetchBuffer"]
 
 
 class ParMap:
@@ -138,12 +135,8 @@ class ParMap:
 
         run = _ParMapRun(
             processors=self.processors,
-            input_queue=queue.Queue(
-                maxsize=max(self.max_input_queue_size, 0),
-            ),
-            output_queue=queue.Queue(
-                maxsize=max(self.max_output_queue_size, 0),
-            ),
+            input_queue=queue.Queue(maxsize=max(self.max_input_queue_size, 0)),
+            output_queue=queue.Queue(maxsize=max(self.max_output_queue_size, 0)),
             poll_sec=self.poll_sec,
         )
         threads = [
@@ -367,12 +360,7 @@ class _ParMapRun:
         """
         for worker in workers:
             worker.join()
-        _put_until_stopped(
-            self.output_queue,
-            _END,
-            self.consumer_closed,
-            self.poll_sec,
-        )
+        _put_until_stopped(self.output_queue, _END, self.consumer_closed, self.poll_sec)
 
     def drain(self) -> Iterator[dict[str, object]]:
         """Yield worker results until the end marker; raise the first failure.
@@ -446,12 +434,7 @@ class _PrefetchRun:
             self.error.append(e)
         finally:
             self.buffer_ready.set()
-            _put_until_stopped(
-                self.items,
-                _END,
-                self.consumer_closed,
-                self.poll_sec,
-            )
+            _put_until_stopped(self.items, _END, self.consumer_closed, self.poll_sec)
 
     def drain(self) -> Iterator[dict[str, object]]:
         """Yield buffered samples until the end marker; raise an upstream failure.

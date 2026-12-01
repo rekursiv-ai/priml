@@ -10,12 +10,7 @@ import pytest
 import torch
 
 from priml.cost import cost, map_cost, set_cost
-from priml.model.resnet import (
-    ResNet,
-    ResNetBlock,
-    ResNetStage,
-    relu_inplace,
-)
+from priml.model.resnet import ResNet, ResNetBlock, ResNetStage, relu_inplace
 from priml.model.swiglu import relu
 from priml.testing.cost import assert_cost_matches_torch
 

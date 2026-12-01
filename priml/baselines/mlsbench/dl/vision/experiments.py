@@ -23,10 +23,7 @@ from configgle import Makes, PartialConfig
 from priml.baselines.mlsbench.dl.vision.data import Cifar100Data
 from priml.baselines.mlsbench.dl.vision.metrics import BestAccuracy
 from priml.baselines.mlsbench.dl.vision.model import ResNet
-from priml.baselines.mlsbench.dl.vision.train_step import (
-    VisionTrainStep,
-    cross_entropy,
-)
+from priml.baselines.mlsbench.dl.vision.train_step import VisionTrainStep, cross_entropy
 from priml.train.train_loop import TrainLoop
 
 

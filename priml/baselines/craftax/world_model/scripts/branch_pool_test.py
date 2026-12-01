@@ -18,9 +18,7 @@ from priml.baselines.craftax.world_model.archive import (
     write_corpus,
     write_replay_shard,
 )
-from priml.baselines.craftax.world_model.capture.branches import (
-    read_pool,
-)
+from priml.baselines.craftax.world_model.capture.branches import read_pool
 from priml.baselines.craftax.world_model.scripts import branch_pool
 
 

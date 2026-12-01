@@ -139,9 +139,7 @@ def _ensemble_tp_worker(result_dir_str: str, mesh: DeviceMesh) -> None:
 
 
 @pytest.mark.network_huggingface
-def test_ensemble_linear_sharded_equals_dense_tp2(
-    warm_pools: WarmPoolGetter,
-) -> None:
+def test_ensemble_linear_sharded_equals_dense_tp2(warm_pools: WarmPoolGetter) -> None:
     """#302: ensemble-dim ParallelStyle makes sharded output == dense (tp=2)."""
     pool = warm_pools({"dp": 1, "tp": 2})
     with tempfile.TemporaryDirectory() as tmp:
@@ -236,10 +234,7 @@ def _meta_tp_worker(result_dir_str: str, mesh: DeviceMesh) -> None:
 
 
 def _swiglu() -> tuple[nn.Module, Tensor]:
-    config = SwiGLU.Config(
-        channels_in=32,
-        shard="colwise",
-    )
+    config = SwiGLU.Config(channels_in=32, shard="colwise")
     return config.make(), torch.randn(2, 5, 32)
 
 

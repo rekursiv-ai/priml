@@ -19,10 +19,7 @@ from priml.baselines.tmax.objective import (
 
 def test_importance_ratio_is_unclamped() -> None:
     """Keep the full probability ratio instead of applying PPO's clip."""
-    ratio = importance_ratio(
-        torch.tensor([-0.1, -10.0]),
-        torch.tensor([-0.2, -10.5]),
-    )
+    ratio = importance_ratio(torch.tensor([-0.1, -10.0]), torch.tensor([-0.2, -10.5]))
     torch.testing.assert_close(ratio, torch.exp(torch.tensor([0.1, 0.5])))
 
 

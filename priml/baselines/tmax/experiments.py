@@ -52,14 +52,10 @@ class TMaxTrainLoop(TrainLoop):
     ):
         """Configure PriML training with TMax rollout data."""
 
-        step: TMaxDPPOTrainStep.Config = field(
-            default_factory=TMaxDPPOTrainStep.Config,
-        )
+        step: TMaxDPPOTrainStep.Config = field(default_factory=TMaxDPPOTrainStep.Config)
         """Qwen3.5 model and DPPO objective."""
 
-        dataset: TMaxRolloutData.Config = field(
-            default_factory=TMaxRolloutData.Config,
-        )
+        dataset: TMaxRolloutData.Config = field(default_factory=TMaxRolloutData.Config)
         """TMax rollouts and packed training rows."""
 
         @override

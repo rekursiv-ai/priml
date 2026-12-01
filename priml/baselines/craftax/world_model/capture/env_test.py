@@ -47,13 +47,8 @@ from priml.baselines.craftax.world_model.capture.seeds import (
     episode_seed,
     splitmix64,
 )
-from priml.baselines.craftax.world_model.capture.source import (
-    RandomSource,
-)
-from priml.baselines.craftax.world_model.index import (
-    FLOOR_AUX,
-    floor_trace,
-)
+from priml.baselines.craftax.world_model.capture.source import RandomSource
+from priml.baselines.craftax.world_model.index import FLOOR_AUX, floor_trace
 
 
 if TYPE_CHECKING:

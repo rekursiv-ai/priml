@@ -769,10 +769,7 @@ def reduction_cost(
     dt = resolve_dtype(dtype)
     return Cost(
         cells={
-            ("flops", phase, "reduction", dt): max(
-                0,
-                input_elements - output_groups,
-            ),
+            ("flops", phase, "reduction", dt): max(0, input_elements - output_groups),
             ("bytes", phase, "reduction", dt): nbytes(
                 input_elements + output_groups,
                 dt,
@@ -1263,10 +1260,7 @@ def _key(
     *placed: tuple[int | None, object],
 ) -> tuple[object, ...]:
     """Assemble a cell key from row labels plus the measure and column axes."""
-    parts = {
-        **fixed,
-        **{index: value for index, value in placed if index is not None},
-    }
+    parts = {**fixed, **{index: value for index, value in placed if index is not None}}
     return tuple(parts[i] for i in range(width))
 
 

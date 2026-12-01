@@ -45,11 +45,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
     from PIL import Image
 
-    from priml.baselines.mlsbench.dl.vision.upstream import (
-        Batches,
-        Lockstep,
-        Upstream,
-    )
+    from priml.baselines.mlsbench.dl.vision.upstream import Batches, Lockstep, Upstream
 
 DRIVER: Final = Path(
     "harbor/tasks-docker/mls-bench__security-backdoor-defense/tests/meta/pristine"

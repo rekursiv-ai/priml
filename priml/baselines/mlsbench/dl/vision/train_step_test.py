@@ -222,10 +222,7 @@ def test_eval_loss_runs_the_network_in_evaluation_mode() -> None:
     result = step.eval_loss(**data)
     step.model.eval()
     with torch.no_grad():
-        assert torch.equal(
-            result["model"],
-            cast(Tensor, step.model(data["media"])),
-        )
+        assert torch.equal(result["model"], cast(Tensor, step.model(data["media"])))
 
 
 def test_the_schedule_horizon_must_be_finite() -> None:
@@ -314,12 +311,7 @@ class DoubledStep(VisionTrainStep):
         label: Tensor,
         context: LossContext,
     ) -> Tensor:
-        return 2 * super().objective(
-            logits,
-            media=media,
-            label=label,
-            context=context,
-        )
+        return 2 * super().objective(logits, media=media, label=label, context=context)
 
 
 def test_the_objective_is_what_the_update_backpropagates() -> None:

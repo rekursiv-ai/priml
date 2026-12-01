@@ -423,10 +423,7 @@ class TMaxRolloutData:
                 else record
                 for record in records
             ]
-        _validate_artifact(
-            records,
-            group_size=self.config.num_samples_per_prompt,
-        )
+        _validate_artifact(records, group_size=self.config.num_samples_per_prompt)
         self._records_cache = records
         return records
 
@@ -505,9 +502,7 @@ def _pad_scoring_segments(row: PackedRow, count: int) -> PackedRow:
         response_mask=torch.cat(
             (row.response_mask, row.response_mask.new_zeros(2 * missing)),
         ),
-        prompt_mask=torch.cat(
-            (row.prompt_mask, row.prompt_mask.new_ones(2 * missing)),
-        ),
+        prompt_mask=torch.cat((row.prompt_mask, row.prompt_mask.new_ones(2 * missing))),
         rollout_sample_ids=torch.cat(
             (
                 row.rollout_sample_ids,
@@ -523,9 +518,7 @@ def _pad_scoring_segments(row: PackedRow, count: int) -> PackedRow:
                 row.vllm_logprobs.new_full((2 * missing,), float("nan")),
             ),
         ),
-        advantages=torch.cat(
-            (row.advantages, row.advantages.new_zeros(2 * missing)),
-        ),
+        advantages=torch.cat((row.advantages, row.advantages.new_zeros(2 * missing))),
         dones=torch.cat((row.dones, row.dones.new_zeros(2 * missing))),
         packed_seq_lens=row.packed_seq_lens + (2,) * missing,
         original_responses=row.original_responses + ((),) * missing,
@@ -564,11 +557,7 @@ def _read_masks(path: Path | str | None) -> dict[tuple[int, int], tuple[int, ...
             try:
                 origin = f"{path}:{line_number}"
                 key = (
-                    parse_json_integer(
-                        payload["step"],
-                        origin=origin,
-                        field="step",
-                    ),
+                    parse_json_integer(payload["step"], origin=origin, field="step"),
                     parse_json_integer(
                         payload["sample_idx"],
                         origin=origin,
@@ -590,11 +579,7 @@ def _read_masks(path: Path | str | None) -> dict[tuple[int, int], tuple[int, ...
     return masks
 
 
-def _validate_artifact(
-    records: Sequence[RolloutRecord],
-    *,
-    group_size: int,
-) -> None:
+def _validate_artifact(records: Sequence[RolloutRecord], *, group_size: int) -> None:
     """Validate grouping and ordering before any update is produced."""
     seen: set[tuple[int, int]] = set()
     previous_key: tuple[int, int] | None = None
@@ -625,10 +610,7 @@ def _validate_artifact(
                 "lexicographic file order.",
             )
         sample_indices = [record.sample_idx for record in group]
-        for offset, (before, after) in enumerate(
-            pairwise(sample_indices),
-            start=1,
-        ):
+        for offset, (before, after) in enumerate(pairwise(sample_indices), start=1):
             if after <= before:
                 raise ValueError(
                     f"{location}: group {key} sample_idx at record "
@@ -641,10 +623,7 @@ def _validate_artifact(
 class _RolloutBatches:
     """Re-iterable view of one dataset's recorded rollout updates."""
 
-    def __init__(
-        self,
-        iterator: Callable[[], Iterator[dict[str, object]]],
-    ) -> None:
+    def __init__(self, iterator: Callable[[], Iterator[dict[str, object]]]) -> None:
         self.iterator = iterator
 
     def __iter__(self) -> Iterator[dict[str, object]]:

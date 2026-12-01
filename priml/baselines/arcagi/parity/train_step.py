@@ -33,13 +33,7 @@ from priml.model.grid_embedding import GridEmbedding
 from priml.model.grid_solver import GridConfig, GridSolver
 from priml.model.prefix import PrefixConfig, SparsePuzzleEmbedding
 from priml.model.recurrence import DeepRecurrence, RecurrenceConfig
-from priml.optimizers import (
-    AdamATan2,
-    SignSGD,
-    apply_lr_scale,
-    learning_rate,
-    lr_scale,
-)
+from priml.optimizers import AdamATan2, SignSGD, apply_lr_scale, learning_rate, lr_scale
 from priml.train.grad_clip import clip_grad_norm_
 
 

@@ -34,11 +34,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
 
-_RINGS = {
-    PASSIVE_RING: (9, 196),
-    HOSTILE_RING: (81, 196),
-    BOSS_RING: (-1, 37),
-}
+_RINGS = {PASSIVE_RING: (9, 196), HOSTILE_RING: (81, 196), BOSS_RING: (-1, 37)}
 """Each ring's ``(min_exclusive, max_exclusive)``, as ``spawn_mobs`` passes them in C."""
 
 
@@ -57,10 +53,7 @@ def _c_list(
         bits = typed(states[terrain], np.uint64).item(0, level, row) & ~int(
             state.mob_bits[level, row],
         )
-        for col in range(
-            max(pc - limit, 0),
-            min(pc + limit, MAP_SIZE - 1) + 1,
-        ):
+        for col in range(max(pc - limit, 0), min(pc + limit, MAP_SIZE - 1) + 1):
             distance2 = (row - pr) * (row - pr) + (col - pc) * (col - pc)
             if bits >> col & 1 and band[0] < distance2 < band[1]:
                 cells.append((row, col))
@@ -115,10 +108,9 @@ def test_interpreted_spawn_branches_keep_ring_terrain_occupancy_and_order() -> N
     assert not isinstance(spawn_row_cells_numba, Dispatcher)
     assert not isinstance(column_span_numba, Dispatcher)
     assert column_span_numba(-2, 1) == np.uint64(0b11)
-    assert column_span_numba(
-        MAP_SIZE - 2,
-        MAP_SIZE + 1,
-    ) == np.uint64(3 << (MAP_SIZE - 2))
+    assert column_span_numba(MAP_SIZE - 2, MAP_SIZE + 1) == np.uint64(
+        3 << (MAP_SIZE - 2),
+    )
     assert column_span_numba(2, 1) == 0
 
     states = new_states(1)
@@ -127,102 +119,38 @@ def test_interpreted_spawn_branches_keep_ring_terrain_occupancy_and_order() -> N
     level = 3
     states[0]["spawn_land"][level, 32] = sum(1 << col for col in (0, 6, 15, 16))
     states[0]["mob_bits"][level, 32] = np.uint64(1 << 6)
-    assert (
-        count_spawn_cells_numba(
-            state,
-            level,
-            PASSIVE_RING,
-            False,
-            False,
-        )
-        == 1
+    assert count_spawn_cells_numba(state, level, PASSIVE_RING, False, False) == 1
+    assert select_spawn_cell_numba(state, level, PASSIVE_RING, False, False, 0) == (
+        32,
+        15,
     )
-    assert select_spawn_cell_numba(
-        state,
-        level,
-        PASSIVE_RING,
-        False,
-        False,
-        0,
-    ) == (32, 15)
-    assert select_spawn_cell_numba(
-        state,
-        level,
-        PASSIVE_RING,
-        False,
-        False,
-        1,
-    ) == (-1, -1)
+    assert select_spawn_cell_numba(state, level, PASSIVE_RING, False, False, 1) == (
+        -1,
+        -1,
+    )
 
     states[0]["player_position"] = (32, 32)
     states[0]["spawn_water"][level, 31] = np.uint64((1 << 42) | (1 << 44) | (1 << 45))
     states[0]["spawn_water"][level, 32] = np.uint64(1 << 45)
     states[0]["mob_bits"][level, 31] = np.uint64(1 << 42)
-    assert (
-        count_spawn_cells_numba(
-            state,
-            level,
-            HOSTILE_RING,
-            False,
-            True,
-        )
-        == 3
+    assert count_spawn_cells_numba(state, level, HOSTILE_RING, False, True) == 3
+    assert select_spawn_cell_numba(state, level, HOSTILE_RING, False, True, 0) == (
+        31,
+        44,
     )
-    assert select_spawn_cell_numba(
-        state,
-        level,
-        HOSTILE_RING,
-        False,
-        True,
-        0,
-    ) == (31, 44)
-    assert select_spawn_cell_numba(
-        state,
-        level,
-        HOSTILE_RING,
-        False,
-        True,
-        1,
-    ) == (31, 45)
-    assert select_spawn_cell_numba(
-        state,
-        level,
-        HOSTILE_RING,
-        False,
-        True,
-        2,
-    ) == (32, 45)
+    assert select_spawn_cell_numba(state, level, HOSTILE_RING, False, True, 1) == (
+        31,
+        45,
+    )
+    assert select_spawn_cell_numba(state, level, HOSTILE_RING, False, True, 2) == (
+        32,
+        45,
+    )
 
     states[0]["spawn_grave"][level, 32] = np.uint64((1 << 38) | (1 << 39))
-    assert (
-        count_spawn_cells_numba(
-            state,
-            level,
-            BOSS_RING,
-            True,
-            False,
-        )
-        == 1
-    )
-    assert select_spawn_cell_numba(
-        state,
-        level,
-        BOSS_RING,
-        True,
-        False,
-        0,
-    ) == (32, 38)
-    assert (
-        spawn_row_cells_numba(
-            state,
-            level,
-            BOSS_RING,
-            True,
-            False,
-            39,
-        )
-        == 0
-    )
+    assert count_spawn_cells_numba(state, level, BOSS_RING, True, False) == 1
+    assert select_spawn_cell_numba(state, level, BOSS_RING, True, False, 0) == (32, 38)
+    assert spawn_row_cells_numba(state, level, BOSS_RING, True, False, 39) == 0
 
 
 @pytest.fixture(autouse=True)

@@ -11,17 +11,8 @@ import numpy as np
 import pytest
 import torch
 
-from priml.baselines.name_that_llm.experiments import (
-    exp000,
-    exp001,
-    exp002,
-    exp_smoke,
-)
-from priml.baselines.name_that_llm.model import (
-    CenteredHeads,
-    QwenHeads,
-    SvmBranch,
-)
+from priml.baselines.name_that_llm.experiments import exp000, exp001, exp002, exp_smoke
+from priml.baselines.name_that_llm.model import CenteredHeads, QwenHeads, SvmBranch
 from priml.baselines.name_that_llm.scripts.prepare_data import prepare_data
 from priml.baselines.name_that_llm.testing import (
     NumericalTrace,

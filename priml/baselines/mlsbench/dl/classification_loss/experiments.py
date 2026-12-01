@@ -38,9 +38,7 @@ from priml.baselines.mlsbench.dl.classification_loss.losses import (
     poly,
 )
 from priml.baselines.mlsbench.dl.vision import settings
-from priml.baselines.mlsbench.dl.vision.experiments import (
-    exp000 as vision_exp000,
-)
+from priml.baselines.mlsbench.dl.vision.experiments import exp000 as vision_exp000
 
 
 if TYPE_CHECKING:

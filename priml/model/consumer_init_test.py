@@ -273,10 +273,7 @@ def _build_composite(*, kind: str) -> nn.Module:
         for block in config.block:
             assert isinstance(block, TransformerBlock.Config)
             attn = block.attn
-            assert isinstance(
-                attn,
-                (Attention.Config, MultiHeadLatentAttention.Config),
-            )
+            assert isinstance(attn, (Attention.Config, MultiHeadLatentAttention.Config))
             attn.init_weight = kaiming_uniform
             if isinstance(attn, MultiHeadLatentAttention.Config):
                 for projection in (

@@ -71,9 +71,7 @@ def test_evaluate_accuracy_counts_argmax_hits_and_keeps_top_probabilities() -> N
     # Labels 0, 2, 2, 3, 1 against predictions 0, 1, 2, 3, 0: three hits.
     assert accuracy == 3 / 5
     probs = (
-        torch.cat(
-            [torch.softmax(logits[:2], dim=1), torch.softmax(logits[2:], dim=1)],
-        )
+        torch.cat([torch.softmax(logits[:2], dim=1), torch.softmax(logits[2:], dim=1)])
         .max(dim=1)
         .values
     )

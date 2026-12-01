@@ -77,14 +77,10 @@ class Cifar10TrainLoop(
     reach a field it is about to set.
     """
 
-    step: Cifar10TrainStep.Config = field(
-        default_factory=Cifar10TrainStep.Config,
-    )
+    step: Cifar10TrainStep.Config = field(default_factory=Cifar10TrainStep.Config)
     """Model, optimization, and augmentation."""
 
-    dataset: Cifar10Data.Config = field(
-        default_factory=Cifar10Data.Config,
-    )
+    dataset: Cifar10Data.Config = field(default_factory=Cifar10Data.Config)
     """Prepared CIFAR-10 tensors, served from device memory."""
 
 

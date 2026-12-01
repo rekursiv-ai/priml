@@ -11,6 +11,4 @@ from __future__ import annotations
 from priml.lib.testing.runner import test_main
 
 
-__all__ = [
-    "test_main",
-]
+__all__ = ["test_main"]

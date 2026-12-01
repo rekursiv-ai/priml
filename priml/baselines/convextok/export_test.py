@@ -15,12 +15,7 @@ from treekle import json_loads
 import pytest
 
 from priml.baselines.convextok.export import export_tokenizer
-from priml.baselines.convextok.testing import (
-    TESTDATA,
-    Corpus,
-    HeldoutTokens,
-    Vocab,
-)
+from priml.baselines.convextok.testing import TESTDATA, Corpus, HeldoutTokens, Vocab
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -34,10 +29,7 @@ def test_held_out_text_segments_as_upstream() -> None:
         if token not in alphabet
     ]
     corpus = json_loads((TESTDATA / "corpus.json").read_text(), Corpus)
-    tokenizer = export_tokenizer(
-        learned,
-        split_pattern=corpus["split_pattern"],
-    )
+    tokenizer = export_tokenizer(learned, split_pattern=corpus["split_pattern"])
     texts = corpus["heldout"]
     golden = json_loads((TESTDATA / "heldout_tokens.json").read_text(), HeldoutTokens)[
         "tokens"

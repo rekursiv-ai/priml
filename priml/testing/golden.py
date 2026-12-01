@@ -499,10 +499,7 @@ def mismatches(
         elif not tensor_bits_equal(want, got):
             different = (
                 (_tensor_bytes(want) != _tensor_bytes(got))
-                .reshape(
-                    want.numel(),
-                    want.element_size(),
-                )
+                .reshape(want.numel(), want.element_size())
                 .any(dim=1)
             )
             diagnostic = (

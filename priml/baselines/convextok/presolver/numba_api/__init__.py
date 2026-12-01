@@ -8,12 +8,7 @@ declarations type it as its Python function, and bind only its own imports.
 from numba import njit, prange
 from numba.core.dispatcher import Dispatcher
 from numba.core.types import StructRef, float64, int32, int64, uint8
-from numba.experimental.structref import (
-    StructRefProxy,
-    define_proxy,
-    new,
-    register,
-)
+from numba.experimental.structref import StructRefProxy, define_proxy, new, register
 from numba.np.ufunc.parallel import get_num_threads, set_num_threads
 
 

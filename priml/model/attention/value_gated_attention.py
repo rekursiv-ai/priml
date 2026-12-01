@@ -404,9 +404,7 @@ class ValueGatedAttention(nn.Module):
         # the gate indexes into the layer input. A nonpositive extent is torch's
         # to reject (STYLE.md "Let the leaf complain").
         if config.channels_head % 2:
-            raise ValueError(
-                f"channels_head must be even; got {config.channels_head}.",
-            )
+            raise ValueError(f"channels_head must be even; got {config.channels_head}.")
         if config.num_heads == -1:
             raise ValueError(
                 f"channels_in={config.channels_in} is not divisible by "

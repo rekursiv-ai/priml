@@ -53,15 +53,8 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
         ("rope_mixed", RoPEMixed.Config(8)),
     ],
 )
-def test_rope_config_pprint(
-    name: str,
-    config: Fig[object],
-) -> None:
-    assert_pprint_golden(
-        test_file=__file__,
-        name=name,
-        config=config,
-    )
+def test_rope_config_pprint(name: str, config: Fig[object]) -> None:
+    assert_pprint_golden(test_file=__file__, name=name, config=config)
 
 
 def test_rope_1d():
@@ -107,10 +100,7 @@ def _rotate_reference(x: Tensor, cos: Tensor, sin: Tensor, interleave: bool) -> 
         x0 = pairs[..., 0]
         x1 = pairs[..., 1]
         return (
-            torch.stack(
-                [x0 * cos - x1 * sin, x1 * cos + x0 * sin],
-                dim=-1,
-            )
+            torch.stack([x0 * cos - x1 * sin, x1 * cos + x0 * sin], dim=-1)
             .reshape(shape)
             .to(dtype)
         )
@@ -118,10 +108,7 @@ def _rotate_reference(x: Tensor, cos: Tensor, sin: Tensor, interleave: bool) -> 
     x0 = pairs[..., 0, :]
     x1 = pairs[..., 1, :]
     return (
-        torch.stack(
-            [x0 * cos - x1 * sin, x1 * cos + x0 * sin],
-            dim=-2,
-        )
+        torch.stack([x0 * cos - x1 * sin, x1 * cos + x0 * sin], dim=-2)
         .reshape(shape)
         .to(dtype)
     )
@@ -673,9 +660,10 @@ def test_the_two_builders_differ_only_in_precision():
         channels=64,
         device=device,
     )
-    hugging_face, _ = HuggingFaceFrequencies(
-        HuggingFaceFrequencies.Config(),
-    )(channels=64, device=device)
+    hugging_face, _ = HuggingFaceFrequencies(HuggingFaceFrequencies.Config())(
+        channels=64,
+        device=device,
+    )
     assert float(((geometric - hugging_face).abs() / geometric).max()) < 2e-7
 
 
@@ -744,14 +732,7 @@ def test_frequency_table_bfb(device: str, name: str, frequencies: object) -> Non
     assert_bfb_against_golden(
         golden_dir=_CWD / "testdata",
         golden_name=name,
-        build_module=lambda: (
-            RoPE.Config(
-                2,
-                frequencies=frequencies,
-            )
-            .make()
-            .to(device)
-        ),
+        build_module=lambda: RoPE.Config(2, frequencies=frequencies).make().to(device),
         build_input=lambda: torch.arange(2),
         seed=0,
         run=lambda module, positions: torch.cat(cast(RoPE, module)(positions), dim=-1),
@@ -874,12 +855,7 @@ def test_rope_cost_prices_an_explicit_table_list_once_each() -> None:
         seq_len=1,
         batch_size=1,
         dtype=None,
-    ) == plain + cost(
-        _LearnedTable.Config(),
-        seq_len=1,
-        batch_size=1,
-        dtype=None,
-    )
+    ) == plain + cost(_LearnedTable.Config(), seq_len=1, batch_size=1, dtype=None)
 
 
 def test_rope_mixed_cost_scales_factors_per_head_and_tables_once() -> None:
@@ -907,11 +883,7 @@ def test_rope_mixed_cost_scales_factors_per_head_and_tables_once() -> None:
         learned.params
         == sum(
             p.numel()
-            for p in RoPEMixed.Config(
-                8,
-                num_heads=heads,
-                learnable=True,
-            )
+            for p in RoPEMixed.Config(8, num_heads=heads, learnable=True)
             .make()
             .parameters()
         )
@@ -929,14 +901,7 @@ def test_rope_mixed_cost_scales_factors_per_head_and_tables_once() -> None:
         RoPEMixed.Config(8, num_heads=2),
         RoPEMixed.Config(8, num_heads=2, learnable=True),
     ],
-    ids=[
-        "rope",
-        "geometric",
-        "yarn",
-        "summed_axes",
-        "mixed",
-        "mixed_learnable",
-    ],
+    ids=["rope", "geometric", "yarn", "summed_axes", "mixed", "mixed_learnable"],
 )
 def test_rope_cost_matches_torch(config: RoPE.Config) -> None:
     """Every rotary is elementwise: torch counts no matmul, and the params agree.
@@ -1296,12 +1261,7 @@ def test_rope_list_frequencies_expand_a_single_explicit_axis() -> None:
 
 
 def test_learned_frequency_cost_has_exact_cells() -> None:
-    result = _learned_frequency_cost(
-        rows=3,
-        outputs=5,
-        params=2,
-        dtype=torch.float16,
-    )
+    result = _learned_frequency_cost(rows=3, outputs=5, params=2, dtype=torch.float16)
     assert result == Cost(
         cells={
             ("flops", "adjoint", "elementwise", torch.float16): 81,
@@ -1419,10 +1379,7 @@ def test_rope_rejects_zero_base() -> None:
 def test_rope_rejects_disagreeing_axis_mscales() -> None:
     config = RoPE.Config(
         [8, 8],
-        frequencies=[
-            HuggingFaceFrequencies.Config(),
-            YarnScaling.Config(factor=32.0),
-        ],
+        frequencies=[HuggingFaceFrequencies.Config(), YarnScaling.Config(factor=32.0)],
     )
     with pytest.raises(ValueError, match=r"^frequency tables disagree on mscale \("):
         _ = config.make()
@@ -1621,9 +1578,7 @@ def test_yarn_from_hf_rejects_conflicting_aliases() -> None:
         {"rope_parameters": {"rope_type": "default", "rope_theta": 1e6}},
     ],
 )
-def test_yarn_from_hf_is_none_for_an_unscaled_rotary(
-    config: dict[str, object],
-) -> None:
+def test_yarn_from_hf_is_none_for_an_unscaled_rotary(config: dict[str, object]) -> None:
     assert YarnScaling.Config.from_hf(config) is None
 
 

@@ -43,10 +43,7 @@ def test_content_shape_uses_top_left_color_extent() -> None:
     assert build_spatial_eval._content_shape(
         np.zeros(16, dtype=np.int64),
         spec=spec,
-    ) == (
-        0,
-        0,
-    )
+    ) == (0, 0)
 
 
 def test_forward_spatial_scales_pads_and_marks_eos(

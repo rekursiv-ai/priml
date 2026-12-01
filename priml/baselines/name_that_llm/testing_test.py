@@ -271,9 +271,7 @@ def test_return_dispatch_preserves_actual_fit_state_and_unwind(
         model = (
             StandardScaler.Config()
             .make()
-            .fit(
-                np.arange(15, dtype=np.float64).reshape(3, 5),
-            )
+            .fit(np.arange(15, dtype=np.float64).reshape(3, 5))
         )
     finally:
         sys.setprofile(previous)
@@ -307,18 +305,12 @@ def test_trace_records_sigmoid_calibration_under_its_class_name() -> None:
     model = (
         SigmoidCalibration.Config()
         .make()
-        .fit(
-            np.arange(7, dtype=np.float64),
-            targets=np.array([0, 1, 0, 1, 0, 1, 0]),
-        )
+        .fit(np.arange(7, dtype=np.float64), targets=np.array([0, 1, 0, 1, 0, 1, 0]))
     )
     trace = NumericalTrace()
     trace._observe(model)
     assert trace.counts == {"SigmoidCalibration": 1}
-    assert set(trace.record) == {
-        "SigmoidCalibration/0/a_",
-        "SigmoidCalibration/0/b_",
-    }
+    assert set(trace.record) == {"SigmoidCalibration/0/a_", "SigmoidCalibration/0/b_"}
     assert trace.record["SigmoidCalibration/0/a_"].item() == model.a_
     assert trace.record["SigmoidCalibration/0/b_"].item() == model.b_
 

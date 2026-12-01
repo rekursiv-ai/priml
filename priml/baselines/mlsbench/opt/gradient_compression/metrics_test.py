@@ -7,9 +7,7 @@ from torch.nn import functional
 import pytest
 import torch
 
-from priml.baselines.mlsbench.opt.gradient_compression.metrics import (
-    MeanCrossEntropy,
-)
+from priml.baselines.mlsbench.opt.gradient_compression.metrics import MeanCrossEntropy
 
 
 def test_the_mean_is_over_images_not_batches() -> None:

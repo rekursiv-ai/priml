@@ -71,25 +71,13 @@ class MovingAverage(nn.Module):
         if config.kernel_size <= 0 or config.kernel_size % 2 == 0:
             raise ValueError("Moving-average kernel_size must be positive and odd.")
         self.kernel_size = config.kernel_size
-        self.avg = nn.AvgPool1d(
-            kernel_size=config.kernel_size,
-            stride=1,
-            padding=0,
-        )
+        self.avg = nn.AvgPool1d(kernel_size=config.kernel_size, stride=1, padding=0)
 
     @override
     def forward(self, x: Tensor) -> Tensor:
         """Apply endpoint-padded moving averaging."""
-        front = x[:, 0:1, :].repeat(
-            1,
-            (self.kernel_size - 1) // 2,
-            1,
-        )
-        end = x[:, -1:, :].repeat(
-            1,
-            (self.kernel_size - 1) // 2,
-            1,
-        )
+        front = x[:, 0:1, :].repeat(1, (self.kernel_size - 1) // 2, 1)
+        end = x[:, -1:, :].repeat(1, (self.kernel_size - 1) // 2, 1)
 
         x = torch.cat([front, x, end], dim=1)
         x = self.avg(x.permute(0, 2, 1))
@@ -154,10 +142,7 @@ class SeriesDecomposition(nn.Module):
         self.moving_average = config.moving_average.make()
 
     @override
-    def forward(
-        self,
-        x: Tensor,
-    ) -> tuple[Tensor, Tensor]:
+    def forward(self, x: Tensor) -> tuple[Tensor, Tensor]:
         """Return residual seasonal component and moving-average trend."""
         moving_mean = cast(Tensor, self.moving_average(x))
         residual = x - moving_mean

@@ -82,12 +82,7 @@ class Timer:
         del exc_type, exc_val, exc_tb
         self.stop = time.perf_counter()
         self.elapsed = self.stop - self.start
-        self.logger.log(
-            self.level,
-            "%s: %.4f seconds",
-            self.description,
-            self.elapsed,
-        )
+        self.logger.log(self.level, "%s: %.4f seconds", self.description, self.elapsed)
 
 
 class CustomFormatter(logging.Formatter):
@@ -149,10 +144,7 @@ class CustomFormatter(logging.Formatter):
 
     @override
     def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
-        stamp = dt.datetime.fromtimestamp(
-            record.created,
-            tz=dt.UTC,
-        ).astimezone()
+        stamp = dt.datetime.fromtimestamp(record.created, tz=dt.UTC).astimezone()
         return stamp.strftime(datefmt or self.datefmt or "")
 
 

@@ -22,11 +22,7 @@ from configgle import Makes
 
 import torch
 
-from priml.baselines.mlsbench.dl.vision.data import (
-    Cifar100Data,
-    EvalLoader,
-    normalize,
-)
+from priml.baselines.mlsbench.dl.vision.data import Cifar100Data, EvalLoader, normalize
 
 
 if TYPE_CHECKING:

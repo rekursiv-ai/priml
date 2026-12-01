@@ -43,9 +43,7 @@ def split_optimizer(model: nn.Module) -> CompositeOptimizer:
     """Route the model's matrices to Muon and its vectors to SGD."""
     matrix = [p for p in model.parameters() if p.ndim >= 2]
     vector = [p for p in model.parameters() if p.ndim == 1]
-    return CompositeOptimizer(
-        [torch.optim.SGD(vector, lr=0.1), Muon(matrix, lr=0.1)],
-    )
+    return CompositeOptimizer([torch.optim.SGD(vector, lr=0.1), Muon(matrix, lr=0.1)])
 
 
 @runtime_checkable
@@ -648,10 +646,7 @@ class _EditProgram(WeightProgramming):
 class _ObservingProgram(WeightProgramming):
     """Records requires_grad and epoch state during lifecycle."""
 
-    class Config(
-        Makes["Callable[..., _ObservingProgram]"],
-        WeightProgramming.Config,
-    ):
+    class Config(Makes["Callable[..., _ObservingProgram]"], WeightProgramming.Config):
         """Observing programmer."""
 
     @override
@@ -692,10 +687,7 @@ class _ObservingProgram(WeightProgramming):
 class _FailingProgram(WeightProgramming):
     """Raises during program_weights for failure-restoration tests."""
 
-    class Config(
-        Makes["Callable[..., _FailingProgram]"],
-        WeightProgramming.Config,
-    ):
+    class Config(Makes["Callable[..., _FailingProgram]"], WeightProgramming.Config):
         """Failing programmer."""
 
     @override
@@ -711,10 +703,7 @@ class _FailingProgram(WeightProgramming):
 class _SequencedProgram(WeightProgramming):
     """Return incrementing call counts per step."""
 
-    class Config(
-        Makes["Callable[..., _SequencedProgram]"],
-        WeightProgramming.Config,
-    ):
+    class Config(Makes["Callable[..., _SequencedProgram]"], WeightProgramming.Config):
         """Sequenced programmer."""
 
     @override
@@ -799,10 +788,7 @@ class _TensorMetricProgram(WeightProgramming):
 class _NoChangeProgram(WeightProgramming):
     """Returns updated=False without modifying parameters."""
 
-    class Config(
-        Makes["Callable[..., _NoChangeProgram]"],
-        WeightProgramming.Config,
-    ):
+    class Config(Makes["Callable[..., _NoChangeProgram]"], WeightProgramming.Config):
         """No-change programmer."""
 
     @override
@@ -821,10 +807,7 @@ def test_mixed_recipe_routes_the_non_scorer_complement_to_sgd() -> None:
     model.add_module("body", nn.Linear(3, 4))
     model.add_module("embedding", nn.Embedding(5, 3))
     model.add_module("scorer", nn.Linear(4, 2))
-    model.register_parameter(
-        "frozen",
-        nn.Parameter(torch.ones(6), requires_grad=False),
-    )
+    model.register_parameter("frozen", nn.Parameter(torch.ones(6), requires_grad=False))
     sgd = PartialConfig(torch.optim.SGD)
     sgd.lr = 0.001
     config = CompositeOptimizer.Config()
@@ -1088,10 +1071,7 @@ def test_programming_output_keeps_both_member_namespaces() -> None:
 
     output = optimizer.programming_output
     assert output.updated
-    assert output.metrics == {
-        "programming/0/call": 2.0,
-        "programming/1/call": 2.0,
-    }
+    assert output.metrics == {"programming/0/call": 2.0, "programming/1/call": 2.0}
 
 
 def test_programmer_add_param_group_through_composite() -> None:

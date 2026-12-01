@@ -21,11 +21,7 @@ from priml.baselines.mlsbench.dl.vision import reference
 from priml.baselines.mlsbench.dl.vision.data import Cifar100Data, normalize
 from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop, exp000
 from priml.baselines.mlsbench.dl.vision.mobilenet import MobileNetV2
-from priml.baselines.mlsbench.dl.vision.model import (
-    BasicBlock,
-    GlobalAvgPool,
-    ResNet,
-)
+from priml.baselines.mlsbench.dl.vision.model import BasicBlock, GlobalAvgPool, ResNet
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
 from priml.baselines.mlsbench.dl.vision.vgg import VGG16BN
 from priml.testing.golden import mismatches, read_tensors
@@ -134,9 +130,7 @@ def test_every_setting_this_script_runs_is_captured() -> None:
 
 
 @pytest.mark.parametrize("name", reference.CAPTURED)
-def test_each_settings_network_builds_and_runs_like_the_reference(
-    name: str,
-) -> None:
+def test_each_settings_network_builds_and_runs_like_the_reference(name: str) -> None:
     expected = {
         k: v
         for k, v in read_tensors(_DATA / "reference_settings.pt").items()

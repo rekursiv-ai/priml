@@ -383,14 +383,7 @@ class CachedAttention[CacheT](Protocol):
     real block; read the attribute with a plain ``getattr`` instead.
     """
 
-    def __call__(
-        self,
-        x: Tensor,
-        /,
-        *,
-        cache: LayerCache,
-        **kwargs: object,
-    ) -> Tensor:
+    def __call__(self, x: Tensor, /, *, cache: LayerCache, **kwargs: object) -> Tensor:
         """Apply the attention while reading and updating ``cache``."""
         ...
 
@@ -576,11 +569,7 @@ class ChannelsInOut(ChannelsIn, ChannelsOut, Protocol):
 
 
 @runtime_checkable
-class ChannelsInOutConfig(
-    Makeable[_ModuleT_co],
-    ChannelsInOut,
-    Protocol[_ModuleT_co],
-):
+class ChannelsInOutConfig(Makeable[_ModuleT_co], ChannelsInOut, Protocol[_ModuleT_co]):
     """A config with input/output widths that builds a tensor module."""
 
 

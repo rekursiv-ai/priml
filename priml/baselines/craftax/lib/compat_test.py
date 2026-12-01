@@ -169,10 +169,7 @@ def test_the_exact_muon_reproduces_its_golden() -> None:
     ]
     with host_agnostic_numerics():
         record = _muon_record(optimizer, parameters, order=order, steps=steps)
-    assert_tensor_golden(
-        _CWD / "testdata" / "exact_muon_tiny.pt",
-        record,
-    )
+    assert_tensor_golden(_CWD / "testdata" / "exact_muon_tiny.pt", record)
 
 
 def test_the_sum_kernels_jit_their_bodies_once_with_the_shared_tree() -> None:

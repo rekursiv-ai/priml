@@ -24,10 +24,7 @@ def test_running_the_entry_point_exits_with_the_comparison_status(
 ) -> None:
     monkeypatch.setattr(comparison, "main", _exit_code)
     with pytest.raises(SystemExit) as raised:
-        runpy.run_path(
-            str(_THIS.with_name("compare.py")),
-            run_name="__main__",
-        )
+        runpy.run_path(str(_THIS.with_name("compare.py")), run_name="__main__")
     assert raised.value.code == 7
 
 

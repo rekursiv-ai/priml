@@ -246,14 +246,8 @@ def test_value_gated_attention_reset_initializes_affine_qk_norms() -> None:
 @pytest.mark.parametrize(
     ("config", "match"),
     [
-        (
-            ValueGatedAttention.Config(channels_in=16, channels_head=7),
-            "must be even",
-        ),
-        (
-            ValueGatedAttention.Config(channels_in=15, channels_head=8),
-            "not divisible",
-        ),
+        (ValueGatedAttention.Config(channels_in=16, channels_head=7), "must be even"),
+        (ValueGatedAttention.Config(channels_in=15, channels_head=8), "not divisible"),
         (
             ValueGatedAttention.Config(
                 channels_in=16,
@@ -313,12 +307,7 @@ def test_value_gated_attention_cost_is_projections_gate_and_the_kernel() -> None
     )
     finalized = config.copy_tree().finalize()
     model_cost = finalized.cost(seq_len=32, batch_size=1, dtype=None)
-    kernel = attention_kernel_cost(
-        seq_len=32,
-        dtype=None,
-        num_heads=2,
-        channels_head=8,
-    )
+    kernel = attention_kernel_cost(seq_len=32, dtype=None, num_heads=2, channels_head=8)
     projections = 3 * 16 * 16 + 16 * 16
     gate = 4 * 2
     assert kernel["flops", "primal", "matmul"].sum() == 4 * 2 * 32 * 8 * 32
@@ -458,11 +447,7 @@ def test_value_attention_counts_weights_once_and_preserves_window() -> None:
     batch = config.cost(seq_len=8, batch_size=4, dtype=torch.bfloat16)
     assert (
         4 * one["bytes", "primal", "matmul"].sum()
-        - batch[
-            "bytes",
-            "primal",
-            "matmul",
-        ].sum()
+        - batch["bytes", "primal", "matmul"].sum()
         == 3 * torch.bfloat16.itemsize * one.params
     )
     wide = config.cost(seq_len=8, batch_size=4, dtype=None)

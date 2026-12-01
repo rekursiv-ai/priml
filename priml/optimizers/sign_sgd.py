@@ -78,11 +78,7 @@ def _sparse_distributed_step(
         ids_padded[: local_ids.numel()] = local_ids
         grads_padded[: local_ids.numel()] = grad_flat[local_ids]
 
-    all_ids = torch.empty(
-        world_size * max_count,
-        device=p.device,
-        dtype=torch.long,
-    )
+    all_ids = torch.empty(world_size * max_count, device=p.device, dtype=torch.long)
     all_grads = torch.empty(
         world_size * max_count,
         grad_flat.shape[1],

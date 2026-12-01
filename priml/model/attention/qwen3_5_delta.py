@@ -11,10 +11,7 @@ from torch.nn import functional
 
 import torch
 
-from priml.cost import (
-    Cost,
-    elementwise_cost,
-)
+from priml.cost import Cost, elementwise_cost
 from priml.math.gated_delta_rule import (
     chunk_gated_delta_rule,
     recurrent_gated_delta_rule,
@@ -112,11 +109,7 @@ class Qwen35RMSNormGated(nn.Module):
         """
         del kwargs
         dtype = x.dtype
-        x = functional.rms_norm(
-            x.float(),
-            self.weight.shape,
-            eps=self.eps,
-        )
+        x = functional.rms_norm(x.float(), self.weight.shape, eps=self.eps)
         x = self.weight * x.to(dtype)
         return (x * functional.silu(gate.float())).to(dtype)
 
@@ -198,9 +191,7 @@ class Qwen35GatedDeltaNet(GatedDeltaNet):
         query = query.reshape(batch, sequence, -1, self.channels_k_head)
         key = key.reshape(batch, sequence, -1, self.channels_k_head)
         value = value.reshape(batch, sequence, -1, self.channels_v_head)
-        g = -self.A_log.float().exp() * functional.softplus(
-            a.float() + self.dt_bias,
-        )
+        g = -self.A_log.float().exp() * functional.softplus(a.float() + self.dt_bias)
         repeats = self.num_heads_v // self.num_heads_k
         if repeats > 1:
             query = query.repeat_interleave(repeats, dim=2)
@@ -230,10 +221,7 @@ class Qwen35GatedDeltaNet(GatedDeltaNet):
         if z is None:
             output = self.norm(output)
         else:
-            output = self.norm(
-                output,
-                gate=z.reshape(-1, self.channels_v_head),
-            )
+            output = self.norm(output, gate=z.reshape(-1, self.channels_v_head))
         return self.proj_out(output.reshape(batch, sequence, value_width)).reshape(
             shape,
         )

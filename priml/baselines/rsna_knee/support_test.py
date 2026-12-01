@@ -35,10 +35,7 @@ from priml.baselines.rsna_knee.inference import (
     ReleasedState,
 )
 from priml.baselines.rsna_knee.model import R7, Raptor, ReleasedVNet
-from priml.baselines.rsna_knee.train_loop import (
-    DicomPreparation,
-    PreparedStudies,
-)
+from priml.baselines.rsna_knee.train_loop import DicomPreparation, PreparedStudies
 from priml.model.coatnet import CoAtNet, CoAtStage
 from priml.model.convnext import ConvNeXt
 from priml.model.custom_types import ChannelsInOutConfig
@@ -219,14 +216,8 @@ def study_series() -> list[list[tuple[int, bytes]]]:
     image = np.arange(6 * 8, dtype=np.uint16).reshape(6, 8)
     layouts = (
         ((0.0, 1.0, 0.0, 0.0, 0.0, -1.0), [(32.6, -10.0, 20.0), (33.6, -10.0, 20.0)]),
-        (
-            (1.0, 0.0, 0.0, 0.0, 0.0, -1.0),
-            [(-20.0, float(y), 20.0) for y in range(4)],
-        ),
-        (
-            (1.0, 0.0, 0.0, 0.0, 1.0, 0.0),
-            [(-20.0, -10.0, 1.5 * z) for z in range(4)],
-        ),
+        ((1.0, 0.0, 0.0, 0.0, 0.0, -1.0), [(-20.0, float(y), 20.0) for y in range(4)]),
+        ((1.0, 0.0, 0.0, 0.0, 1.0, 0.0), [(-20.0, -10.0, 1.5 * z) for z in range(4)]),
     )
     series: list[list[tuple[int, bytes]]] = []
     for index, (orientation, positions) in enumerate(layouts):
@@ -370,11 +361,7 @@ def postprocess_assets(directory: Path) -> R7Postprocess.Config:
     config.fluid_file.path = directory / "fluid.json"
     config.state_file.path = directory / "state.json"
     Path(config.spec_file.path).write_text(json_dumps(spec))
-    feature: dict[str, object] = {
-        "weights": [1.0],
-        "lines": [{}],
-        "combine": "logit",
-    }
+    feature: dict[str, object] = {"weights": [1.0], "lines": [{}], "combine": "logit"}
     Path(config.fluid_file.path).write_text(
         json_dumps(
             {

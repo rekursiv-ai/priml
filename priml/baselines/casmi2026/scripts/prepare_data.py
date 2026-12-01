@@ -31,37 +31,24 @@ from priml.baselines.casmi2026.scripts.admission import prepare_admission
 from priml.baselines.casmi2026.scripts.analog_data import prepare_analog
 from priml.baselines.casmi2026.scripts.atomic_data import prepare_graphs
 from priml.baselines.casmi2026.scripts.derivation_data import prepare_derivations
-from priml.baselines.casmi2026.scripts.engine_identity import (
-    prepare_engine_identity,
-)
-from priml.baselines.casmi2026.scripts.fragment_gap_data import (
-    prepare_fragment_gap,
-)
+from priml.baselines.casmi2026.scripts.engine_identity import prepare_engine_identity
+from priml.baselines.casmi2026.scripts.fragment_gap_data import prepare_fragment_gap
 from priml.baselines.casmi2026.scripts.fragnet_data import prepare_fragnet
 from priml.baselines.casmi2026.scripts.glacier_data import prepare_glacier_graphs
 from priml.baselines.casmi2026.scripts.ice_data import prepare_ice_graphs
 from priml.baselines.casmi2026.scripts.identity_data import prepare_identity
 from priml.baselines.casmi2026.scripts.intrinsic import prepare_intrinsic
-from priml.baselines.casmi2026.scripts.main_fragments import (
-    prepare_main_fragments,
-)
+from priml.baselines.casmi2026.scripts.main_fragments import prepare_main_fragments
 from priml.baselines.casmi2026.scripts.manifest import (
     input_digests,
     source_digests,
     write_manifest,
 )
 from priml.baselines.casmi2026.scripts.pubchem_data import prepare_pubchem
-from priml.baselines.casmi2026.scripts.rdkit_backend import (
-    Chemistry,
-    MolecularContext,
-)
+from priml.baselines.casmi2026.scripts.rdkit_backend import Chemistry, MolecularContext
 from priml.baselines.casmi2026.scripts.reaction_data import prepare_reactions
-from priml.baselines.casmi2026.scripts.second_fragments import (
-    prepare_second_fragments,
-)
-from priml.baselines.casmi2026.scripts.second_library import (
-    prepare_second_library,
-)
+from priml.baselines.casmi2026.scripts.second_fragments import prepare_second_fragments
+from priml.baselines.casmi2026.scripts.second_library import prepare_second_library
 from priml.baselines.casmi2026.scripts.second_pool import (
     prepare_second_fingerprints,
     prepare_second_pool,
@@ -433,18 +420,8 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         ("admission", prepare_admission, True, ADMISSION_DIR),
         ("ice", prepare_ice_graphs, True, ICE_ROOT_DIR),
         ("glacier", prepare_glacier_graphs, True, GLACIER_ROOT_DIR),
-        (
-            "fragment-gap",
-            prepare_fragment_gap,
-            False,
-            FRAGMENT_GAP_DIR,
-        ),
-        (
-            "identity",
-            prepare_identity,
-            False,
-            IDENTITY_DIR,
-        ),
+        ("fragment-gap", prepare_fragment_gap, False, FRAGMENT_GAP_DIR),
+        ("identity", prepare_identity, False, IDENTITY_DIR),
         ("engine-identity", prepare_engine_identity, False, None),
     ):
         batched = _command(

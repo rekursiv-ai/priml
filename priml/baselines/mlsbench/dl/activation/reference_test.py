@@ -16,9 +16,7 @@ from priml.baselines.mlsbench.dl.activation import reference
 from priml.baselines.mlsbench.dl.activation.experiments import exp000
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
-from priml.baselines.mlsbench.dl.vision.upstream_test import (
-    assert_port_record_joins,
-)
+from priml.baselines.mlsbench.dl.vision.upstream_test import assert_port_record_joins
 from priml.testing.golden import mismatches, read_tensors
 
 
@@ -227,9 +225,7 @@ def test_the_port_record_joins_every_part_the_golden_holds(
     assert_port_record_joins(
         reference,
         monkeypatch,
-        {
-            reference: {"lockstep_record": "lockstep/{}/", "draws_record": "draws/"},
-        },
+        {reference: {"lockstep_record": "lockstep/{}/", "draws_record": "draws/"}},
     )
 
 

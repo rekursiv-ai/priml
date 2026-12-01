@@ -37,10 +37,7 @@ def _published_payload() -> dict[str, object]:
     )
 
 
-def _read_written(
-    tmp_path: Path,
-    payload: dict[str, object],
-) -> list[RolloutRecord]:
+def _read_written(tmp_path: Path, payload: dict[str, object]) -> list[RolloutRecord]:
     """Write and parse one temporary rollout record."""
     path = tmp_path / "rollouts.jsonl"
     path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
@@ -72,10 +69,7 @@ def test_group_advantages_matches_the_recorded_advantage_fixture() -> None:
     group = groups[0]
     actual = group_advantages(
         cast(list[float], group["reward"]),
-        num_samples_per_prompt=cast(
-            int,
-            payload["num_samples_per_prompt_rollout"],
-        ),
+        num_samples_per_prompt=cast(int, payload["num_samples_per_prompt_rollout"]),
         advantage_fn=centered_advantages,
     )
     torch.testing.assert_close(actual, torch.tensor(group["advantage"]))
@@ -212,11 +206,7 @@ def test_integer_fields_accept_integral_floats_and_preserve_large_ints(
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [
-        ("reward", True),
-        ("reward", float("nan")),
-        ("advantage", float("inf")),
-    ],
+    [("reward", True), ("reward", float("nan")), ("advantage", float("inf"))],
 )
 def test_floating_fields_reject_bool_and_nonfinite(
     tmp_path: Path,
@@ -278,10 +268,7 @@ def test_group_advantages_applies_the_injected_baseline_per_group() -> None:
         num_samples_per_prompt=3,
         advantage_fn=lambda grouped: grouped - grouped[:, :1],
     )
-    torch.testing.assert_close(
-        advantages,
-        torch.tensor([0.0, 1.0, 2.0, 0.0, 1.0, 2.0]),
-    )
+    torch.testing.assert_close(advantages, torch.tensor([0.0, 1.0, 2.0, 0.0, 1.0, 2.0]))
 
 
 def test_packing_rejects_a_mismatched_advantage_count() -> None:

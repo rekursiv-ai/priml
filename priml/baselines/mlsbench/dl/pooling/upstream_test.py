@@ -20,9 +20,7 @@ from priml.baselines.mlsbench.dl.vision import (
     reference,
     upstream as vision_upstream,
 )
-from priml.baselines.mlsbench.dl.vision.upstream_test import (
-    SCRIPT as VISION_SCRIPT,
-)
+from priml.baselines.mlsbench.dl.vision.upstream_test import SCRIPT as VISION_SCRIPT
 
 
 if TYPE_CHECKING:
@@ -125,14 +123,8 @@ def test_fixed_inputs_are_distinct_and_signed() -> None:
 def test_each_variant_carries_its_baselines_pool(tmp_path: Path) -> None:
     variants = scripts(tmp_path)
     assert list(variants) == ["avg", *upstream.EDITED]
-    pristine = upstream.pooled(
-        cast(Script, variants["avg"]).CustomPool(),
-        "avg",
-    )
-    doubled = upstream.pooled(
-        cast(Script, variants["avg_max"]).CustomPool(),
-        "avg_max",
-    )
+    pristine = upstream.pooled(cast(Script, variants["avg"]).CustomPool(), "avg")
+    doubled = upstream.pooled(cast(Script, variants["avg_max"]).CustomPool(), "avg_max")
     assert torch.equal(doubled["pool/avg_max/value"], pristine["pool/avg/value"] * 2)
     assert "pool/avg/param_grad" not in pristine
 
@@ -151,11 +143,7 @@ def test_lockstep_records_two_updates_with_the_scripts_pool(tmp_path: Path) -> N
     trace = vision_upstream.trace_main(variants["gem"])
     record, states = upstream.upstream_lockstep(variants["gem"], "gem", trace)
     assert record["lockstep/gem/loss"].shape == (reference.STEPS,)
-    assert record["lockstep/gem/probe"].shape == (
-        reference.STEPS,
-        2,
-        reference.CLASSES,
-    )
+    assert record["lockstep/gem/probe"].shape == (reference.STEPS, 2, reference.CLASSES)
     assert len(states) == reference.STEPS
     assert "pool.p" in states[0]
     assert not torch.equal(states[0]["pool.p"], states[1]["pool.p"])

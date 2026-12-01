@@ -54,9 +54,7 @@ from priml.baselines.mlsbench.tl.poison_robust_learning.losses import (
     generalized_ce,
     symmetric_ce,
 )
-from priml.baselines.mlsbench.tl.poison_robust_learning.metrics import (
-    PoisonRobustness,
-)
+from priml.baselines.mlsbench.tl.poison_robust_learning.metrics import PoisonRobustness
 from priml.model.swiglu import relu
 from priml.testing.golden import assert_pprint_golden
 
@@ -161,11 +159,7 @@ def test_a_fork_changes_only_the_loss(
 
 @pytest.mark.parametrize(
     "forks",
-    [
-        (exp002, exp003, exp004),
-        (exp007, exp008, exp009),
-        (exp012, exp013, exp014),
-    ],
+    [(exp002, exp003, exp004), (exp007, exp008, exp009), (exp012, exp013, exp014)],
     ids=["exp000", "exp005", "exp010"],
 )
 def test_each_loss_carries_the_baselines_settings(

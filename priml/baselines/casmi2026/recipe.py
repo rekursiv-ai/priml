@@ -43,12 +43,7 @@ from priml.baselines.casmi2026.custom_types import (
     ReactionHeader,
     SpectrumRequest,
 )
-from priml.baselines.casmi2026.dreams import (
-    DreamsStore,
-    MainBank,
-    TailAudit,
-    safe_tail,
-)
+from priml.baselines.casmi2026.dreams import DreamsStore, MainBank, TailAudit, safe_tail
 from priml.baselines.casmi2026.fragnet import FragnetTable, StageA
 from priml.baselines.casmi2026.fusion import (
     PLACEHOLDER,
@@ -1470,11 +1465,7 @@ class MainAssets:
         )
         fingerprints = load_array(Path(config.fingerprints), np.uint8, mmap=True)
         if (
-            fingerprints.shape
-            != (
-                len(train_smiles),
-                (len(pool.bits) + 7) // 8,
-            )
+            fingerprints.shape != (len(train_smiles), (len(pool.bits) + 7) // 8)
             or library.smiles != train_smiles
         ):
             raise ValueError(
@@ -2086,9 +2077,7 @@ class PublicRecipe:
         )
         """Strict independent raw keys, formulas and official metric identities."""
 
-        graphs: Makeable[GapGraphs] = field(
-            default_factory=GapGraphTable.Config,
-        )
+        graphs: Makeable[GapGraphs] = field(default_factory=GapGraphTable.Config)
         """Strict complete prepared graph rows for the final fragment-gap fallback."""
 
         fragment_gap: Makeable[FragmentGap] = field(default_factory=FragmentGap.Config)
@@ -2566,9 +2555,7 @@ def _gap_scores(
         second, query = engine[mid], queries[mid]
         candidates = [
             value
-            for value in dict.fromkeys(
-                [*first, *second.smiles],
-            )
+            for value in dict.fromkeys([*first, *second.smiles])
             if value and value != PLACEHOLDER
         ]
         if len(candidates) < 2:

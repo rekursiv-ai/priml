@@ -17,10 +17,7 @@ import sys
 import pytest
 import torch
 
-from priml.baselines.mlsbench.dl.augmentation import (
-    reference,
-    upstream,
-)
+from priml.baselines.mlsbench.dl.augmentation import reference, upstream
 from priml.baselines.mlsbench.dl.augmentation.scripts import capture_reference
 from priml.baselines.mlsbench.dl.augmentation.upstream_test import write_clone
 from priml.baselines.mlsbench.dl.vision import (
@@ -109,11 +106,7 @@ def test_capture_assembles_both_sides_into_one_report(
     )
     monkeypatch.setattr(reference, "port_record", returning(stored))
     monkeypatch.setattr(reference, "lockstep_record", port_lockstep)
-    monkeypatch.setattr(
-        reference,
-        "loader_batches",
-        returning(passes(1.0)),
-    )
+    monkeypatch.setattr(reference, "loader_batches", returning(passes(1.0)))
     monkeypatch.setattr(upstream, "upstream_batches", returning(passes(0.0)))
     monkeypatch.setattr(
         vision_capture_reference,
@@ -305,9 +298,7 @@ def test_compare_pipeline_reports_pixels_and_the_census_of_a_policy(
     assert census == [f"reference {key}: {k} never reached" for k in gaps] + [
         f"{key}: operation counts differ",
     ]
-    assert calls.named("source_images") == [
-        ((setting, reference.PIPELINE_IMAGES), {}),
-    ]
+    assert calls.named("source_images") == [((setting, reference.PIPELINE_IMAGES), {})]
     assert calls.named("upstream_pipeline") == [
         ((TRAIN, source), {"seed": vision_reference.SEED}),
     ]
@@ -337,11 +328,7 @@ def test_compare_test_pipeline_normalizes_the_prepared_images(
         mean=torch.tensor(config.mean),
         std=torch.tensor(config.std),
     )
-    monkeypatch.setattr(
-        reference,
-        "source_images",
-        calls.returning("images", images),
-    )
+    monkeypatch.setattr(reference, "source_images", calls.returning("images", images))
     monkeypatch.setattr(upstream, "pipelines", calls.returning("pipelines", ("x", "t")))
     monkeypatch.setattr(
         upstream,
@@ -351,9 +338,7 @@ def test_compare_test_pipeline_normalizes_the_prepared_images(
     script = SCRIPTS["pad_crop_flip"]
     assert capture_reference.compare_test_pipeline(script, setting) == []
     assert calls.named("pipelines") == [((script,), {"dataset": "fmnist"})]
-    assert calls.named("images") == [
-        ((setting, reference.PIPELINE_IMAGES), {}),
-    ]
+    assert calls.named("images") == [((setting, reference.PIPELINE_IMAGES), {})]
     ((arguments, keywords),) = calls.named("upstream_pipeline")
     assert arguments[0] == "t"
     assert arguments[1] is images
@@ -411,9 +396,7 @@ def test_compare_pipelines_counts_the_census_and_matches_the_test_pipeline(
     monkeypatch.setattr(reference, "classified", summed)
     report, census, record = capture_reference.compare_pipelines(scripts)
     assert (report, census) == ([], [])
-    assert calls.named("pipeline_images") == [
-        ((reference.PIPELINE_IMAGES,), {}),
-    ]
+    assert calls.named("pipeline_images") == [((reference.PIPELINE_IMAGES,), {})]
     assert torch.equal(record["augment/test/logits"], test.sum())
     monkeypatch.setattr(reference, "op_census", lambda: counting({}))
     _, census, _ = capture_reference.compare_pipelines(scripts)

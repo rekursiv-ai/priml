@@ -22,10 +22,7 @@ from priml.baselines.craftax.world_model.codec import (
     encode,
     tokens_and_flags,
 )
-from priml.baselines.craftax.world_model.schema import (
-    craftax_schema,
-    number_id,
-)
+from priml.baselines.craftax.world_model.schema import craftax_schema, number_id
 from priml.baselines.craftax.world_model.testing import played_frames
 
 

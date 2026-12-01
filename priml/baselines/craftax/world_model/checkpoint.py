@@ -11,9 +11,7 @@ from configgle.launch import resolve_config
 import torch
 
 from priml.baselines.craftax.world_model.model import WorldModel
-from priml.baselines.craftax.world_model.train_step import (
-    WorldModelTrainStep,
-)
+from priml.baselines.craftax.world_model.train_step import WorldModelTrainStep
 from priml.model.attention.flash4 import Flash4Varlen
 from priml.model.attention.kernel import SdpaVarlen
 

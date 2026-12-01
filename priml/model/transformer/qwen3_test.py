@@ -82,11 +82,7 @@ def canonical_config() -> Qwen3.Config:
 
 
 def test_qwen3_config_pprint() -> None:
-    assert_pprint_golden(
-        test_file=__file__,
-        name="qwen3",
-        config=canonical_config(),
-    )
+    assert_pprint_golden(test_file=__file__, name="qwen3", config=canonical_config())
 
 
 def test_qwen3_bfb() -> None:
@@ -235,10 +231,7 @@ class TestConfig:
 
     @pytest.mark.parametrize("field_name", ["num_key_value_heads", "head_dim"])
     def test_explicit_zero_head_geometry_rejected(self, field_name: str):
-        with pytest.raises(
-            ValueError,
-            match=rf"{field_name} must be > 0, got 0\.",
-        ):
+        with pytest.raises(ValueError, match=rf"{field_name} must be > 0, got 0\."):
             Qwen3.Config.from_hf(hf_config(**{field_name: 0}))
 
     def test_nested_rope_parameters_accept_numeric_text(self):
@@ -255,10 +248,7 @@ class TestConfig:
         rope_theta: int | None,
     ) -> None:
         """A wrongly typed field is caller input, never a silent default."""
-        cfg = hf_config(
-            rope_theta=rope_theta,
-            rope_parameters=["not", "an", "object"],
-        )
+        cfg = hf_config(rope_theta=rope_theta, rope_parameters=["not", "an", "object"])
         with pytest.raises(ReadError):
             Qwen3.Config.from_hf(cfg)
 
@@ -279,10 +269,7 @@ class TestConfig:
                 },
                 "Only default rotary frequencies are supported.",
             ),
-            (
-                {"attention_bias": True},
-                "Attention projection biases are unsupported.",
-            ),
+            ({"attention_bias": True}, "Attention projection biases are unsupported."),
             (
                 {"use_sliding_window": True, "sliding_window": 4096},
                 "Sliding-window attention is unsupported.",
@@ -373,10 +360,7 @@ class TestConfig:
         "overrides",
         [{"hidden_size": 0}, {"num_attention_heads": 0}],
     )
-    def test_invalid_architecture_still_prints(
-        self,
-        overrides: dict[str, int],
-    ) -> None:
+    def test_invalid_architecture_still_prints(self, overrides: dict[str, int]) -> None:
         """A degenerate width renders; building it is torch's to refuse."""
         config = Qwen3.Config.from_hf(hf_config(**overrides))
 
@@ -585,11 +569,7 @@ class TestLoad:
             state_dict=Mock(return_value=synth_hf_state_dict(cfg)),
         )
         load_transformers_model = Mock(return_value=hf_model)
-        monkeypatch.setattr(
-            hub,
-            "load_transformers_model",
-            load_transformers_model,
-        )
+        monkeypatch.setattr(hub, "load_transformers_model", load_transformers_model)
 
         Qwen3.load("Qwen/tiny-qwen", dtype=torch.float32)
 
@@ -765,10 +745,7 @@ def test_importing_parity_module_preserves_global_determinism(
             algorithms_enabled,
             warn_only=warn_only_enabled,
         )
-        spec = util.spec_from_file_location(
-            "_qwen3_hf_import_probe",
-            __file__,
-        )
+        spec = util.spec_from_file_location("_qwen3_hf_import_probe", __file__)
         assert spec is not None
         assert spec.loader is not None
         module = util.module_from_spec(spec)
@@ -813,11 +790,7 @@ def test_parity_test_restores_process_state_when_setup_fails(
         )
         monkeypatch.setattr(torch.backends.cudnn, "is_available", cudnn_available)
         monkeypatch.setattr(torch.cuda, "is_available", cuda_available)
-        monkeypatch.setattr(
-            torch.backends.cuda,
-            "enable_flash_sdp",
-            enable_flash_sdp,
-        )
+        monkeypatch.setattr(torch.backends.cuda, "enable_flash_sdp", enable_flash_sdp)
         monkeypatch.setattr(
             torch.backends.cuda,
             "enable_mem_efficient_sdp",

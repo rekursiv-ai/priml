@@ -12,18 +12,8 @@ from torch.nn import functional
 
 import torch
 
-from priml.cost import (
-    Cost,
-    elementwise_cost,
-    matmul_cost,
-    reduction_cost,
-    traffic,
-)
-from priml.model.attention.window import (
-    causal_chunk_mask,
-    combined_mask,
-    segment_mask,
-)
+from priml.cost import Cost, elementwise_cost, matmul_cost, reduction_cost, traffic
+from priml.model.attention.window import causal_chunk_mask, combined_mask, segment_mask
 
 
 def attention_kernel_cost(

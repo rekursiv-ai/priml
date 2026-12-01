@@ -23,14 +23,8 @@ else:
     # Every schema reader imports this module; only the program helpers need these.
     np = lazy_import("numpy")
     torch = lazy_import("torch")
-    LinearProgram = lazy_import(
-        "priml.baselines.convextok.program",
-        "LinearProgram",
-    )
-    build_program = lazy_import(
-        "priml.baselines.convextok.program",
-        "build_program",
-    )
+    LinearProgram = lazy_import("priml.baselines.convextok.program", "LinearProgram")
+    build_program = lazy_import("priml.baselines.convextok.program", "build_program")
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -85,9 +79,7 @@ def fixture_program() -> LinearProgram:
     """
     pretokens = json_loads((TESTDATA / "pretokens.json").read_text(), Pretokens)
     return build_program(
-        dict(
-            zip(pretokens["pretokens"], pretokens["frequencies"], strict=True),
-        ),
+        dict(zip(pretokens["pretokens"], pretokens["frequencies"], strict=True)),
         json_loads((TESTDATA / "candidates.json").read_text(), Candidates)["tokens"],
         budget=json_loads((TESTDATA / "corpus.json").read_text(), Corpus)["budget"],
     ).program

@@ -440,11 +440,7 @@ def test_complete_visible_well_needs_no_support() -> None:
     result = (
         GeographicPrior.Config()
         .make()
-        .build(
-            [],
-            queries=[complete],
-            leave_one_out=False,
-        )[well.well_id]
+        .build([], queries=[complete], leave_one_out=False)[well.well_id]
     )
     surface = complete.known_depth + complete.z
     np.testing.assert_array_equal(result.values, surface - surface[-1:])

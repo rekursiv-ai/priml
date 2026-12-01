@@ -319,10 +319,7 @@ def test_main_preparation_filters_before_normalizing() -> None:
 
 
 @pytest.mark.parametrize("trained", [False, True])
-@pytest.mark.parametrize(
-    "dtype",
-    [None, torch.float16, torch.bfloat16],
-)
+@pytest.mark.parametrize("dtype", [None, torch.float16, torch.bfloat16])
 def test_dreams_precision_recipe_preserves_training_only_under_bfloat16(
     trained: bool,
     dtype: torch.dtype | None,
@@ -527,10 +524,7 @@ def test_positive_subdalton_targets_use_the_optional_store(tmp_path: Path) -> No
 def test_tail_assertions_reject_extension_contract_violations() -> None:
     # These source assertions guard safe_extend's output, whose normal path caps
     # and deduplicates before returning. Inject a faulty boundary to reach them.
-    for candidates in (
-        [f"id/{index}" for index in range(26)],
-        ["id/0", "id/0"],
-    ):
+    for candidates in ([f"id/{index}" for index in range(26)], ["id/0", "id/0"]):
         with (
             patch.object(dreams, "safe_extend", return_value=candidates),
             pytest.raises(AssertionError),

@@ -33,10 +33,7 @@ MODES: Final[tuple[Mode, ...]] = (
 """Every :data:`Mode`, in parametrize order."""
 
 
-def test_reject_missing_gather(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_reject_missing_gather(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Reject rank-local scoring with the same global-ballot comparator."""
     _manifest(tmp_path)
     ports = [_local_metric(tmp_path), _local_metric(tmp_path)]

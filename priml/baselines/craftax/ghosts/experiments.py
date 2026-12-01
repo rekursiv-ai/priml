@@ -62,15 +62,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from priml.baselines.craftax.experiments import exp002, exp003, exp004, exp005
-from priml.baselines.craftax.world_model.capture.source import (
-    PolicySource,
-)
-from priml.baselines.craftax.world_model.capture.verify import (
-    ReplayVerifier,
-)
-from priml.baselines.craftax.world_model.capture.worker import (
-    CaptureWorker,
-)
+from priml.baselines.craftax.world_model.capture.source import PolicySource
+from priml.baselines.craftax.world_model.capture.verify import ReplayVerifier
+from priml.baselines.craftax.world_model.capture.worker import CaptureWorker
 
 
 def pilot_early() -> CaptureWorker.Config:

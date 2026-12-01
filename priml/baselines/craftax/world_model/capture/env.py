@@ -90,10 +90,7 @@ from priml.baselines.craftax.game.world_gen import (
     generate_world_numba,
 )
 from priml.baselines.craftax.lib.arrays import ints
-from priml.baselines.craftax.world_model.archive import (
-    FloorTrace,
-    Receipt,
-)
+from priml.baselines.craftax.world_model.archive import FloorTrace, Receipt
 from priml.baselines.craftax.world_model.capture.seeds import (
     TRAIN,
     episode_seed,
@@ -343,10 +340,7 @@ class CaptureEnv:
         # starts at its index.
         self.rngs = np.arange(count, dtype=np.uint32)
         self.failure = ""
-        self._rows = _rows(
-            self,
-            chunk=config.chunk_decisions,
-        )
+        self._rows = _rows(self, chunk=config.chunk_decisions)
         self._played = Rules()
         self._branches = branches
         self._lock = threading.Lock()
@@ -486,10 +480,7 @@ class CaptureEnv:
                     np.int64,
                 ),
             ),
-            floors=_floor_trace(
-                floors,
-                died=done.item(-1) and tokens.item(-1) == -1,
-            ),
+            floors=_floor_trace(floors, died=done.item(-1) and tokens.item(-1) == -1),
             summary=_summary(
                 episode,
                 floors=[*ints(floors), state.player_level],

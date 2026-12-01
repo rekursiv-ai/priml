@@ -9,22 +9,14 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    reduction_cost,
-    traffic,
-)
+from priml.cost import Cost, cost, reduction_cost, traffic
 from priml.math.custom_types import TensorableFn
 from priml.math.diffusion.schedule import (
     compute_log_alpha,
     log_sigma_from_log_snr_per_rectified_flow,
     log_snr_from_log_time_per_truncnormicdf,
 )
-from priml.math.diffusion.target import (
-    TargetFn,
-    target_rectified_flow,
-)
+from priml.math.diffusion.target import TargetFn, target_rectified_flow
 from priml.math.numeric import safe_log
 
 
@@ -123,12 +115,7 @@ class DiffusionLoss(nn.Module):
                     flops=5 * elements,
                     dtype=dt,
                 )
-                + cost(
-                    self.target_fn,
-                    dtype=dt,
-                    elements=elements,
-                    samples=batch_size,
-                )
+                + cost(self.target_fn, dtype=dt, elements=elements, samples=batch_size)
                 + reduction_cost(
                     input_elements=elements,
                     output_groups=batch_size,
@@ -222,9 +209,7 @@ class DiffusionLoss(nn.Module):
         if predict is None:
             raise ValueError("Expected predict is not None.")
 
-        loss = ((target - predict) ** 2).mean(
-            dim=list(range(-x0.ndim + 1, 0)),
-        )
+        loss = ((target - predict) ** 2).mean(dim=list(range(-x0.ndim + 1, 0)))
 
         # Min-SNR-γ weighting: multiply loss by min(SNR, γ) / SNR.
         # In log-space: weight = exp(min(log_snr, log(γ)) - log_snr).

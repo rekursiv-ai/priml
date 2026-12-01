@@ -85,10 +85,7 @@ from priml.baselines.wellbore_geology.testing import (
     write_study_inputs,
 )
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.golden import (
-    assert_tensor_golden,
-    mismatches,
-)
+from priml.testing.golden import assert_tensor_golden, mismatches
 
 
 if TYPE_CHECKING:
@@ -1846,10 +1843,7 @@ def feature_well() -> WellRecord:
 
 @pytest.mark.parametrize("transpose", [False, True])
 def test_probability_image_is_correctly_rounded_float32_log1p(transpose: bool) -> None:
-    values = np.asarray(
-        [[0, 0.01, 0.1, 0.2, 0.5], [1, 2, 3, 5, 10]],
-        dtype=np.float32,
-    )
+    values = np.asarray([[0, 0.01, 0.1, 0.2, 0.5], [1, 2, 3, 5, 10]], dtype=np.float32)
     if transpose:
         values = values.T
     original = values.copy()
@@ -2013,9 +2007,7 @@ def test_prepared_well_casts_columns_anchors_the_prior_and_owns_the_cache(
     # The prior is relative to the last visible surface point, row 31.
     anchor = np.float32(
         cast("np.float64", raw.horizontal["TVT_input"][31]),
-    ) + np.float32(
-        cast("np.float64", raw.horizontal["Z"][31]),
-    )
+    ) + np.float32(cast("np.float64", raw.horizontal["Z"][31]))
     np.testing.assert_array_equal(
         prepared.horizontal["geo_s_rel_prior_abs"],
         anchor + prior.values,
@@ -3000,10 +2992,7 @@ def test_flat_drift_noise_leaves_the_paired_curve_unchanged(
 
 def test_shifted_nan_pattern_zero_fills_a_region_without_finite_gamma() -> None:
     query = augmentation_well(prefix=32, suffix=1001, well_id="query")
-    query = replace(
-        query,
-        reference_gamma=np.full_like(query.reference_gamma, np.nan),
-    )
+    query = replace(query, reference_gamma=np.full_like(query.reference_gamma, np.nan))
     config = _reversal_config()
     config.shift_probability = 1
     config.reverse_probability = 0

@@ -96,12 +96,7 @@ from priml.baselines.craftax.game.state import (
 
 
 if TYPE_CHECKING:
-    from priml.baselines.craftax.game.state import (
-        Array1,
-        Array2,
-        EnvState,
-        Records,
-    )
+    from priml.baselines.craftax.game.state import Array1, Array2, EnvState, Records
 
 
 OCTAVES: Final = 1
@@ -448,10 +443,7 @@ DUNGEON_LEVEL_CONFIGS: Final = np.array(
 
 _LAVA_LIGHT_KERNEL: Final = cast(
     "Array2[np.float32]",
-    np.array(
-        [[0.2, 0.7, 0.2], [0.7, 1.0, 0.7], [0.2, 0.7, 0.2]],
-        dtype=np.float32,
-    ),
+    np.array([[0.2, 0.7, 0.2], [0.7, 1.0, 0.7], [0.2, 0.7, 0.2]], dtype=np.float32),
 )
 """How much light a lava tile sheds on itself and its eight neighbours."""
 

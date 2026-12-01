@@ -20,11 +20,7 @@ from torch import Tensor
 import torch
 
 from priml.baselines.craftax.world_model.codec import decode
-from priml.baselines.craftax.world_model.engine import (
-    Engine,
-    Policy,
-    Prefix,
-)
+from priml.baselines.craftax.world_model.engine import Engine, Policy, Prefix
 from priml.baselines.craftax.world_model.schema import FrameSchema
 
 

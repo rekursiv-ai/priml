@@ -30,11 +30,7 @@ from torch import Tensor
 import torch
 
 from priml.baselines.convextok.program import LinearProgram
-from priml.baselines.convextok.scaling import (
-    ScaledProgram,
-    bound_norm,
-    scale_program,
-)
+from priml.baselines.convextok.scaling import ScaledProgram, bound_norm, scale_program
 from priml.baselines.convextok.spmv import CsrMatrix
 from priml.baselines.convextok.step_size import initial_step_size
 
@@ -131,9 +127,7 @@ class Pdlp:
                 f"ruiz_iterations must be nonnegative; got {config.ruiz_iterations}.",
             )
         if math.isnan(config.tolerance) or config.tolerance < 0:
-            raise ValueError(
-                f"tolerance must be nonnegative; got {config.tolerance}.",
-            )
+            raise ValueError(f"tolerance must be nonnegative; got {config.tolerance}.")
         self.config = config
 
     def __call__(self, program: LinearProgram) -> PdlpResult:

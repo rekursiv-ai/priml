@@ -79,10 +79,7 @@ def test_center_crop_resizes_short_axis_and_centers_both_axes() -> None:
 
 @pytest.mark.parametrize(
     ("source_size", "resized_size", "crop_box"),
-    [
-        ((14, 8), (7, 4), (1, 0, 5, 4)),
-        ((8, 14), (4, 7), (0, 1, 4, 5)),
-    ],
+    [((14, 8), (7, 4), (1, 0, 5, 4)), ((8, 14), (4, 7), (0, 1, 4, 5))],
 )
 def test_center_crop_floors_odd_center_offsets(
     source_size: tuple[int, int],

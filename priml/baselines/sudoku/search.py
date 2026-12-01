@@ -858,10 +858,9 @@ def _empty_result(media: Tensor) -> SearchResult:
 def _violated_group_counts(preds: Tensor, groups: Tensor) -> Tensor:
     """``[B]`` violated-27-group count at ``preds`` argmax (label-free)."""
     group_tokens = preds[:, groups]
-    group_tokens = torch.maximum(
-        group_tokens,
-        torch.zeros_like(group_tokens),
-    ).clamp(max=10)
+    group_tokens = torch.maximum(group_tokens, torch.zeros_like(group_tokens)).clamp(
+        max=10,
+    )
     sorted_tokens = group_tokens.sort(dim=2).values
     duplicate_digits = (
         (sorted_tokens[..., 1:] == sorted_tokens[..., :-1])

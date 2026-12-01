@@ -121,10 +121,7 @@ def _text_table(documents: list[str]) -> Table:
 
 def _write_shard(root: Path, index: int, documents: list[str]) -> None:
     """Write one parquet shard holding the given documents."""
-    parquet.write_table(
-        _text_table(documents),
-        root / f"shard_{index:05d}.parquet",
-    )
+    parquet.write_table(_text_table(documents), root / f"shard_{index:05d}.parquet")
 
 
 def _load_array(path: Path) -> np.ndarray:
@@ -287,10 +284,7 @@ def test_document_fit_caps_each_row_then_stops_at_character_budget(
     corpus: Path,
 ) -> None:
     shards = [corpus / "shard_00000.parquet", corpus / "shard_00001.parquet"]
-    assert list(_documents(shards, max_chars=7, doc_cap=4)) == [
-        "docu",
-        "docu",
-    ]
+    assert list(_documents(shards, max_chars=7, doc_cap=4)) == ["docu", "docu"]
 
 
 def test_staged_shards_preserve_requested_order_and_name_missing_inputs(
@@ -389,10 +383,7 @@ def test_fit_vocabulary_records_and_reuses_exact_artifacts(
     # `rustbpe` logs its merge progress too when the root level admits INFO. Set
     # first: the last ``set_level`` also fixes the capture handler's level.
     caplog.set_level("WARNING", logger="rustbpe")
-    caplog.set_level(
-        "INFO",
-        logger="priml.baselines.nanochat.scripts.prepare_data",
-    )
+    caplog.set_level("INFO", logger="priml.baselines.nanochat.scripts.prepare_data")
     prepare_data._fit_vocabulary(
         [shard],
         out=output,
@@ -475,9 +466,7 @@ def test_fit_vocabulary_records_and_reuses_exact_artifacts(
     assert not list(output.glob("*.partial"))
 
 
-def test_fit_vocabulary_checks_its_unicode_round_trip_probe(
-    tmp_path: Path,
-) -> None:
+def test_fit_vocabulary_checks_its_unicode_round_trip_probe(tmp_path: Path) -> None:
     shard = tmp_path / "shard_00000.parquet"
     shard.touch()
     output = tmp_path / "tokenizer"
@@ -587,10 +576,7 @@ def test_fit_vocabulary_rebuilds_when_the_byte_table_is_missing(
     shard = tmp_path / "shard_00000.parquet"
     parquet.write_table(_text_table(["small corpus for refitting"]), shard)
     output = tmp_path / "tokenizer"
-    caplog.set_level(
-        "INFO",
-        logger="priml.baselines.nanochat.scripts.prepare_data",
-    )
+    caplog.set_level("INFO", logger="priml.baselines.nanochat.scripts.prepare_data")
     prepare_data._fit_vocabulary(
         [shard],
         out=output,
@@ -644,15 +630,8 @@ def test_document_batches_respect_shards_row_groups_and_refill_size(
 ) -> None:
     first = tmp_path / "shard_00000.parquet"
     second = tmp_path / "shard_00002.parquet"
-    for path, documents in (
-        (first, ["a", "b", "c", "d", "e"]),
-        (second, ["f", "g"]),
-    ):
-        parquet.write_table(
-            _text_table(documents),
-            path,
-            row_group_size=3,
-        )
+    for path, documents in ((first, ["a", "b", "c", "d", "e"]), (second, ["f", "g"])):
+        parquet.write_table(_text_table(documents), path, row_group_size=3)
     config = RowPreparation.Config()
     config.raw_dir = tmp_path
     config.train_shard_indices = (0, 2)
@@ -849,12 +828,7 @@ def test_training_handoff_preserves_config_and_uses_priml(
             launch_training(config, save_checkpoint=save_checkpoint)
     process.assert_called_once()
     command = cast(list[str], process.call_args.args[0])
-    assert command == [
-        sys.executable,
-        "-m",
-        "priml",
-        "prepared_experiment.experiment",
-    ]
+    assert command == [sys.executable, "-m", "priml", "prepared_experiment.experiment"]
     assert process.call_args.kwargs["cwd"] == config.working_dir
     assert process.call_args.kwargs["check"] is True
     assert process.call_args.kwargs["env"] == {
@@ -929,9 +903,7 @@ def test_online_milestones_use_their_prepared_corpus(
     assert training.dataset.val_shard == 7
 
 
-def test_the_builtin_experiment_ladder_includes_both_endpoints(
-    tmp_path: Path,
-) -> None:
+def test_the_builtin_experiment_ladder_includes_both_endpoints(tmp_path: Path) -> None:
     preparation = donor_unigram16k().make()
     first = preparation.training_config(
         "exp004",
@@ -970,20 +942,14 @@ def test_the_builtin_experiment_ladder_includes_both_endpoints(
         assert str(error.value) == f"Unknown NanoChat experiment: {unknown}."
 
 
-def test_training_config_rejects_factory_with_wrong_config_type(
-    tmp_path: Path,
-) -> None:
+def test_training_config_rejects_factory_with_wrong_config_type(tmp_path: Path) -> None:
     class FactoryModule:
         @classmethod
         def bad(cls) -> object:
             return object()
 
     with (
-        patch.object(
-            importlib,
-            "import_module",
-            return_value=FactoryModule(),
-        ),
+        patch.object(importlib, "import_module", return_value=FactoryModule()),
         pytest.raises(TypeError) as error,
     ):
         Preparation(Preparation.Config()).training_config(
@@ -1070,9 +1036,7 @@ def test_the_tokenizer_slot_takes_a_shard_fitted_recipe(tmp_path: Path) -> None:
 # Marked: it runs every preparation stage end to end, fetch to verify, then
 # moves the result and verifies it again; each stage has its own unit tests.
 @pytest.mark.compute_large_fixture
-def test_preparation_builds_and_relocates(
-    tmp_path: Path,
-) -> None:
+def test_preparation_builds_and_relocates(tmp_path: Path) -> None:
     config = Preparation.Config()
     config.working_dir = tmp_path / "first"
     raw = tmp_path / "source"
@@ -1220,9 +1184,7 @@ def test_reference_archive_uses_recorded_batch_size_and_both_tokenizers(
 ) -> None:
     reference_dir = tmp_path / "reference"
     reference_dir.mkdir()
-    (reference_dir / "PACKED_EVAL_MANIFEST.json").write_text(
-        '{"eval_batch_size": 3}',
-    )
+    (reference_dir / "PACKED_EVAL_MANIFEST.json").write_text('{"eval_batch_size": 3}')
     (reference_dir / "tokenizer.pkl").write_bytes(pickle.dumps(_reference()))
     np.save(reference_dir / "eval_x.npy", array([[257, 97]], dtype=int64))
     np.save(reference_dir / "eval_y.npy", array([[97, 98]], dtype=int64))
@@ -1587,10 +1549,7 @@ def _reference() -> tiktoken.Encoding:
     return tiktoken.Encoding(
         name="tiny",
         pat_str=r".+",
-        mergeable_ranks={
-            **{bytes([i]): i for i in range(256)},
-            b"abcd": 256,
-        },
+        mergeable_ranks={**{bytes([i]): i for i in range(256)}, b"abcd": 256},
         special_tokens={"<|reserved_0|>": 257},
     )
 
@@ -1631,10 +1590,7 @@ def test_fragment_does_not_add_postprocessor_special_tokens() -> None:
     )
     assert (
         encode_fragment(b"ab", tokenizer=backend)
-        == backend.encode(
-            "ab",
-            add_special_tokens=False,
-        ).ids
+        == backend.encode("ab", add_special_tokens=False).ids
     )
 
 
@@ -2080,9 +2036,7 @@ def test_corpus_build_moves_donor_and_copies_validation(tmp_path: Path) -> None:
     config.make().build()
 
     train = (
-        parquet.read_table(
-            config.working_dir / "shard_00000.parquet",
-        )
+        parquet.read_table(config.working_dir / "shard_00000.parquet")
         .column("text")
         .to_pylist()
     )
@@ -2137,12 +2091,7 @@ def test_row_preparation_build_creates_layout_then_runs_each_stage(
             "validated_output_path",
             wraps=validated_output_path,
         ) as validate,
-        patch.object(
-            Path,
-            "mkdir",
-            autospec=True,
-            side_effect=Path.mkdir,
-        ) as mkdir,
+        patch.object(Path, "mkdir", autospec=True, side_effect=Path.mkdir) as mkdir,
         patch.object(RowPreparation, "_training") as training,
         patch.object(RowPreparation, "_evaluation") as evaluation,
         patch.object(RowPreparation, "_manifests") as manifests,
@@ -2190,11 +2139,7 @@ def test_preparation_reference_passes_exact_stream_arguments_and_saves_outputs(
     stream = iter([batch])
 
     with (
-        patch.object(
-            Tokenizer,
-            "from_directory",
-            return_value=encoder,
-        ) as load,
+        patch.object(Tokenizer, "from_directory", return_value=encoder) as load,
         patch.object(prepare_data, "PackedTokenStream", return_value=stream) as packed,
         patch.object(prepare_data, "write_mapping") as write_mapping,
         patch.object(prepare_data, "build_reference_eval") as build_eval,
@@ -2218,10 +2163,7 @@ def test_preparation_reference_passes_exact_stream_arguments_and_saves_outputs(
     assert arguments["tokenizer"] is encoder
     token_bytes = arguments["token_bytes"]
     assert isinstance(token_bytes, Tensor)
-    assert torch.equal(
-        token_bytes,
-        torch.from_numpy(encoder.token_bytes),
-    )
+    assert torch.equal(token_bytes, torch.from_numpy(encoder.token_bytes))
     assert arguments["batch_size"] == 3
     assert arguments["max_seq_len"] == 5
     assert arguments["buffer_size"] == 7
@@ -2328,10 +2270,7 @@ def test_row_preparation_evaluation_saves_batches_and_byte_tables(
     assert arguments["max_batches"] == 1
     token_bytes = arguments["token_bytes"]
     assert isinstance(token_bytes, torch.Tensor)
-    assert torch.equal(
-        token_bytes,
-        torch.from_numpy(encoder.token_bytes),
-    )
+    assert torch.equal(token_bytes, torch.from_numpy(encoder.token_bytes))
     loaded_eval_x = _load_array(tmp_path / "eval_x.npy")
     loaded_eval_y = _load_array(tmp_path / "eval_y.npy")
     assert loaded_eval_x.dtype == np.dtype(np.uint16)
@@ -2394,11 +2333,7 @@ def test_row_preparation_manifests_capture_loader_geometry(tmp_path: Path) -> No
             "priml.baselines.nanochat.scripts.prepare_data.load",
             wraps=load,
         ) as load_mock,
-        patch.object(
-            prepare_data,
-            "write_mapping",
-            side_effect=record_mapping,
-        ),
+        patch.object(prepare_data, "write_mapping", side_effect=record_mapping),
     ):
         RowPreparation(config)._manifests(tmp_path, encoder=encoder)
 
@@ -2536,10 +2471,7 @@ def test_row_training_flushes_uint16_rows_and_logs_progress(
     encoded = encoder.encode_batch(["x"])[0]
     assert prepare_data.TRAINING_PROGRESS_INTERVAL == 20_000
     monkeypatch.setattr(prepare_data, "TRAINING_PROGRESS_INTERVAL", 5)
-    caplog.set_level(
-        "INFO",
-        logger="priml.baselines.nanochat.scripts.prepare_data",
-    )
+    caplog.set_level("INFO", logger="priml.baselines.nanochat.scripts.prepare_data")
 
     with patch.object(
         prepare_data,
@@ -2620,11 +2552,7 @@ def test_preparation_dump_manifest_tracks_config_and_stages_by_output(
     changed_destination = tmp_path / "missing" / "intermediate" / "changed.tar"
     original_pformat = Preparation.Config.pformat
 
-    def pformat(
-        self: Preparation.Config,
-        *,
-        hide_default_values: bool,
-    ) -> str:
+    def pformat(self: Preparation.Config, *, hide_default_values: bool) -> str:
         assert hide_default_values is False
         return original_pformat(self, hide_default_values=hide_default_values)
 
@@ -2677,15 +2605,9 @@ def test_preparation_dump_manifest_tracks_config_and_stages_by_output(
     assert error.value.args == (destination,)
 
 
-def test_documents_stops_when_the_character_budget_is_reached(
-    tmp_path: Path,
-) -> None:
+def test_documents_stops_when_the_character_budget_is_reached(tmp_path: Path) -> None:
     shard = tmp_path / "shard.parquet"
-    parquet.write_table(
-        _text_table(["ab", "cd", "ef"]),
-        shard,
-        row_group_size=1,
-    )
+    parquet.write_table(_text_table(["ab", "cd", "ef"]), shard, row_group_size=1)
 
     assert list(_documents([shard], max_chars=4, doc_cap=2)) == ["ab", "cd"]
 
@@ -2711,10 +2633,7 @@ def test_download_logs_url_and_records_its_receipt(
     url = _PINNED + "shard_00000.parquet"
     corpus = CorpusPreparation.Config()
     corpus.shard_sha256 = {0: _sha256(b"payload")}
-    caplog.set_level(
-        "INFO",
-        logger="priml.baselines.nanochat.scripts.prepare_data",
-    )
+    caplog.set_level("INFO", logger="priml.baselines.nanochat.scripts.prepare_data")
     with patch(
         "priml.baselines.nanochat.scripts.prepare_data.request.urlopen",
         return_value=io.BytesIO(b"payload"),
@@ -2758,9 +2677,7 @@ def test_donor_unigram16k_pins_source_ids_and_every_other_field() -> None:
     assert config == expected
 
 
-def test_prepare_uses_training_prefix_plus_one_heldout_shard(
-    tmp_path: Path,
-) -> None:
+def test_prepare_uses_training_prefix_plus_one_heldout_shard(tmp_path: Path) -> None:
     with (
         patch.object(
             prepare_data,
@@ -2793,10 +2710,7 @@ def test_prepare_uses_default_recipe_and_directory(
 ) -> None:
     directory = tmp_path / "missing-parent" / "prepared"
     shards = [tmp_path / f"shard_{index:05d}.parquet" for index in range(8)]
-    caplog.set_level(
-        "INFO",
-        logger="priml.baselines.nanochat.scripts.prepare_data",
-    )
+    caplog.set_level("INFO", logger="priml.baselines.nanochat.scripts.prepare_data")
     with (
         patch.object(
             prepare_data,
@@ -2854,10 +2768,7 @@ def test_prepare_accepts_one_character_tokenizer_budgets(tmp_path: Path) -> None
     ("kwargs", "expected_message"),
     [
         ({"num_train_shards": 0}, "num_train_shards must be positive; got 0."),
-        (
-            {"vocab_size": 16},
-            "vocab_size must exceed the 16 reserved tokens; got 16.",
-        ),
+        ({"vocab_size": 16}, "vocab_size must exceed the 16 reserved tokens; got 16."),
         (
             {"tokenizer_train_chars": 0},
             (
@@ -2881,10 +2792,7 @@ def test_prepare_rejects_nonpositive_or_reserved_only_recipe(
 ) -> None:
     with (
         patch.object(prepare_data, "_download") as download,
-        pytest.raises(
-            ValueError,
-            match=expected_message,
-        ) as error,
+        pytest.raises(ValueError, match=expected_message) as error,
     ):
         prepare_data.prepare(tmp_path, **kwargs)
     assert str(error.value) == expected_message
@@ -2925,9 +2833,7 @@ def test_fetch_file_requires_https_before_creating_paths(tmp_path: Path) -> None
     assert not destination.parent.exists()
 
 
-def test_fetch_file_downloads_once_and_validates_cached_source(
-    tmp_path: Path,
-) -> None:
+def test_fetch_file_downloads_once_and_validates_cached_source(tmp_path: Path) -> None:
     destination = tmp_path / "nested" / "file.bin"
     response = b"payload"
     with patch.object(
@@ -2948,9 +2854,7 @@ def test_fetch_file_downloads_once_and_validates_cached_source(
     open_url.assert_called_once_with("https://example.test/file", timeout=120)
     assert destination.read_bytes() == response
     assert (
-        destination.with_name("file.bin.source-url").read_text(
-            encoding="utf-8",
-        )
+        destination.with_name("file.bin.source-url").read_text(encoding="utf-8")
         == "https://example.test/file"
     )
     with pytest.raises(ValueError, match="Cached source does not match"):
@@ -2992,9 +2896,7 @@ def test_build_reference_eval_writes_both_archives_and_protects_sources(
 ) -> None:
     reference_dir = tmp_path / "reference"
     reference_dir.mkdir()
-    (reference_dir / "PACKED_EVAL_MANIFEST.json").write_text(
-        '{"eval_batch_size": 2}',
-    )
+    (reference_dir / "PACKED_EVAL_MANIFEST.json").write_text('{"eval_batch_size": 2}')
     (reference_dir / "tokenizer.pkl").write_bytes(pickle.dumps(_reference()))
     np.save(reference_dir / "eval_x.npy", np.array([[256, 65]], dtype=np.int64))
     np.save(reference_dir / "eval_y.npy", np.array([[65, 66]], dtype=np.int64))
@@ -3023,12 +2925,7 @@ def test_build_reference_eval_writes_both_archives_and_protects_sources(
             "priml.baselines.nanochat.scripts.prepare_data.validated_output_path",
             wraps=validated_output_path,
         ) as validate,
-        patch.object(
-            Path,
-            "mkdir",
-            autospec=True,
-            side_effect=Path.mkdir,
-        ) as mkdir,
+        patch.object(Path, "mkdir", autospec=True, side_effect=Path.mkdir) as mkdir,
         patch.object(
             prepare_data,
             "prepare_reference_rows",
@@ -3066,10 +2963,7 @@ def test_build_reference_eval_writes_both_archives_and_protects_sources(
     )
     assert [
         call.args for call in convert_mock.call_args_list if call.args[1] is int
-    ] == [
-        (2, int),
-        (2, int),
-    ]
+    ] == [(2, int), (2, int)]
     validate.assert_called_once_with(
         destination,
         protected=[reference_dir, unigram_path],
@@ -3107,12 +3001,8 @@ def test_build_reference_eval_writes_both_archives_and_protects_sources(
 def test_build_reference_eval_rejects_wrong_pickled_type(tmp_path: Path) -> None:
     reference_dir = tmp_path / "reference"
     reference_dir.mkdir()
-    (reference_dir / "PACKED_EVAL_MANIFEST.json").write_text(
-        '{"eval_batch_size": 1}',
-    )
-    (reference_dir / "tokenizer.pkl").write_bytes(
-        pickle.dumps("not encoding"),
-    )
+    (reference_dir / "PACKED_EVAL_MANIFEST.json").write_text('{"eval_batch_size": 1}')
+    (reference_dir / "tokenizer.pkl").write_bytes(pickle.dumps("not encoding"))
     with pytest.raises(TypeError) as error:
         prepare_data.build_reference_eval(
             reference_dir=reference_dir,
@@ -3248,38 +3138,24 @@ def test_main_dump_and_regular_stages_dispatch_without_training(
         monkeypatch,
         ["--stage", "dump", "--directory", str(tmp_path), "--output", "bundle.tar"],
     )
-    monkeypatch.setattr(
-        Preparation.Config,
-        "make",
-        Mock(return_value=preparation),
-    )
+    monkeypatch.setattr(Preparation.Config, "make", Mock(return_value=preparation))
     basic_config = Mock()
     monkeypatch.setattr(logging, "basicConfig", basic_config)
 
     assert prepare_data.main() == 0
 
-    basic_config.assert_called_once_with(
-        level=logging.INFO,
-        format="%(message)s",
-    )
+    basic_config.assert_called_once_with(level=logging.INFO, format="%(message)s")
     dump.assert_called_once_with(Path("bundle.tar"))
     run.assert_not_called()
     training_config.assert_not_called()
 
     basic_config.reset_mock()
     _main_config(monkeypatch, ["--stage", "verify", "--directory", str(tmp_path)])
-    monkeypatch.setattr(
-        Preparation.Config,
-        "make",
-        Mock(return_value=preparation),
-    )
+    monkeypatch.setattr(Preparation.Config, "make", Mock(return_value=preparation))
 
     assert prepare_data.main() == 0
 
-    basic_config.assert_called_once_with(
-        level=logging.INFO,
-        format="%(message)s",
-    )
+    basic_config.assert_called_once_with(level=logging.INFO, format="%(message)s")
     run.assert_called_once_with("verify")
     training_config.assert_not_called()
 
@@ -3308,11 +3184,7 @@ def test_main_train_forwards_options_and_launches(
     )
     dump, run, training_config = Mock(), Mock(), Mock()
     preparation = SimpleNamespace(dump=dump, run=run, training_config=training_config)
-    monkeypatch.setattr(
-        Preparation.Config,
-        "make",
-        Mock(return_value=preparation),
-    )
+    monkeypatch.setattr(Preparation.Config, "make", Mock(return_value=preparation))
     pprint = Mock()
     training = SimpleNamespace(pprint=pprint)
     training_config.return_value = training
@@ -3458,10 +3330,7 @@ def test_corpus_build_deduplicates_moves_donors_and_preserves_sources(
         3: ["heldout"],
     }
     for shard, texts in original.items():
-        parquet.write_table(
-            _text_table(texts),
-            raw / f"shard_{shard:05d}.parquet",
-        )
+        parquet.write_table(_text_table(texts), raw / f"shard_{shard:05d}.parquet")
     config = CorpusPreparation.Config()
     config.raw_dir = raw
     config.working_dir = tmp_path / "nested" / "prepared"
@@ -3485,9 +3354,7 @@ def test_corpus_build_deduplicates_moves_donors_and_preserves_sources(
         "donor-b",
         "duplicate",
     ]
-    assert _text_column(prepared / "shard_00002.parquet") == [
-        "keep-two",
-    ]
+    assert _text_column(prepared / "shard_00002.parquet") == ["keep-two"]
     for shard, texts in original.items():
         source = raw / f"shard_{shard:05d}.parquet"
         if shard == 3:
@@ -3625,10 +3492,7 @@ def test_fetch_cached_source_mismatch_message_is_exact(tmp_path: Path) -> None:
     )
     url = "https://example.test/new.parquet"
 
-    with pytest.raises(
-        ValueError,
-        match=r"^Cached source does not match ",
-    ) as error:
+    with pytest.raises(ValueError, match=r"^Cached source does not match ") as error:
         prepare_data.fetch_file(url, destination=destination, sha256=_sha256(b"cached"))
 
     assert str(error.value) == (
@@ -3771,10 +3635,7 @@ def test_main_passes_the_unmodified_multiline_script_description(
         formatter_class: type[argparse.HelpFormatter],
     ) -> argparse.ArgumentParser:
         descriptions.append(description)
-        return real_parser(
-            description=description,
-            formatter_class=formatter_class,
-        )
+        return real_parser(description=description, formatter_class=formatter_class)
 
     monkeypatch.setattr(
         prepare_data,
@@ -3851,10 +3712,7 @@ def test_launch_training_emits_exact_recipe_text_and_explicit_config_format(
         hide_default_values: bool = True,
     ) -> str:
         format_options.append(hide_default_values)
-        return original_pformat(
-            instance,
-            hide_default_values=hide_default_values,
-        )
+        return original_pformat(instance, hide_default_values=hide_default_values)
 
     monkeypatch.setattr(NgramTrainLoop.Config, "pformat", record_pformat)
     monkeypatch.setattr(subprocess, "run", Mock())
@@ -3921,10 +3779,7 @@ def test_encode_fragment_reports_unknown_token_exactly() -> None:
 def test_encode_fragment_reports_changed_bytes_exactly() -> None:
     alphabet = byte_alphabet()
     altered = dict(alphabet)
-    altered[ord("a")], altered[ord("b")] = (
-        altered[ord("b")],
-        altered[ord("a")],
-    )
+    altered[ord("a")], altered[ord("b")] = (altered[ord("b")], altered[ord("a")])
     tokenizer = _unigram()
     encoded = tokenizer.encode("a", add_special_tokens=False)
 
@@ -4040,10 +3895,7 @@ def test_corpus_build_preserves_source_safety_and_parquet_recipe(
     config.donor_destination_shards = 1
     config.row_group_size = 2
     config.compression = "zstd"
-    caplog.set_level(
-        "INFO",
-        logger="priml.baselines.nanochat.scripts.prepare_data",
-    )
+    caplog.set_level("INFO", logger="priml.baselines.nanochat.scripts.prepare_data")
 
     with (
         patch.object(
@@ -4056,11 +3908,7 @@ def test_corpus_build_preserves_source_safety_and_parquet_recipe(
             "TemporaryDirectory",
             wraps=tempfile.TemporaryDirectory,
         ) as temporary_directory,
-        patch.object(
-            parquet,
-            "write_table",
-            wraps=parquet.write_table,
-        ) as write_table,
+        patch.object(parquet, "write_table", wraps=parquet.write_table) as write_table,
     ):
         CorpusPreparation(config).build()
         CorpusPreparation(config).build()
@@ -4096,9 +3944,7 @@ def test_corpus_build_preserves_source_safety_and_parquet_recipe(
     ]
 
 
-def test_corpus_build_names_a_selected_noncanonical_donor(
-    tmp_path: Path,
-) -> None:
+def test_corpus_build_names_a_selected_noncanonical_donor(tmp_path: Path) -> None:
     raw = tmp_path / "raw"
     raw.mkdir()
     _write_shard(raw, 0, ["duplicate", "duplicate", "keep"])
@@ -4194,11 +4040,7 @@ def test_training_config_leaves_absent_reference_evaluation_unchanged(
     factory_module.__dict__["exp022"] = lambda: config
 
     with (
-        patch.object(
-            importlib,
-            "import_module",
-            return_value=factory_module,
-        ),
+        patch.object(importlib, "import_module", return_value=factory_module),
         patch.object(RowPreparation, "verify"),
     ):
         training = preparation.training_config(

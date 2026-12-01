@@ -22,9 +22,7 @@ import torch
 from priml.baselines.mlsbench.dl.vision import reference
 from priml.baselines.mlsbench.dl.vision.data import Cifar100Data, normalize
 from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop
-from priml.baselines.mlsbench.dl.vision.train_step import (
-    LossContext,
-)
+from priml.baselines.mlsbench.dl.vision.train_step import LossContext
 from priml.baselines.mlsbench.dl.weighting.data import (
     LongTailCifar100Data,
     long_tail_indices,

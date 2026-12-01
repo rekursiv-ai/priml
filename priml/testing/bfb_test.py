@@ -669,10 +669,7 @@ def test_bfb_rejects_non_cpu_module(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        "priml.testing.bfb._module_device",
-        _fake_cuda_module_device,
-    )
+    monkeypatch.setattr("priml.testing.bfb._module_device", _fake_cuda_module_device)
 
     with pytest.raises(ValueError, match="CPU-only") as error:
         assert_bfb_against_golden(
@@ -695,10 +692,7 @@ def test_bfb_rejects_non_cpu_module_on_replay(
         build_module=_build_min_linear,
         build_input=_build_min_input,
     )
-    monkeypatch.setattr(
-        "priml.testing.bfb._module_device",
-        _fake_cuda_module_device,
-    )
+    monkeypatch.setattr("priml.testing.bfb._module_device", _fake_cuda_module_device)
 
     with pytest.raises(ValueError, match="CPU-only") as error:
         assert_bfb_against_golden(
@@ -830,10 +824,7 @@ def test_bfb_restores_process_state_after_success(
             build_input=_build_min_input,
         )
 
-        _assert_torch_process_state_equal(
-            _capture_torch_process_state(),
-            expected,
-        )
+        _assert_torch_process_state_equal(_capture_torch_process_state(), expected)
     finally:
         _restore_torch_process_state(original)
 
@@ -864,10 +855,7 @@ def test_bfb_restores_process_state_after_runner_failure(
                 run=_raise_runner_failure,
             )
 
-        _assert_torch_process_state_equal(
-            _capture_torch_process_state(),
-            expected,
-        )
+        _assert_torch_process_state_equal(_capture_torch_process_state(), expected)
     finally:
         _restore_torch_process_state(original)
 
@@ -1479,10 +1467,7 @@ _NONARITHMETIC_PROBES: Final[dict[str, TensorFn]] = {
     "stack": lambda a: torch.stack([a, a.flip(0)]),
     "clone": lambda a: a.clone(),
     "copy_": lambda a: torch.empty_like(a).copy_(a),
-    "_to_copy": lambda a: cast(
-        Tensor,
-        torch.ops.aten._to_copy(a, dtype=a.dtype),
-    ),
+    "_to_copy": lambda a: cast(Tensor, torch.ops.aten._to_copy(a, dtype=a.dtype)),
     "fill_": lambda a: a.clone().fill_(0.123),
     "to": lambda a: a.to(torch.float32),
     "where": lambda a: torch.where(a > 0, a, a.flip(0)),
@@ -1611,13 +1596,7 @@ def _divergent_allowlisted_single_tensor_ops() -> set[str]:
             if not isinstance(r64, Tensor) or r64.layout != torch.strided:
                 continue
             equal = torch.equal(r32, r64.float())
-        except (
-            RuntimeError,
-            TypeError,
-            AttributeError,
-            IndexError,
-            ValueError,
-        ):
+        except (RuntimeError, TypeError, AttributeError, IndexError, ValueError):
             continue
         if not equal:
             divergent.add(name)
@@ -1648,11 +1627,7 @@ def test_no_allowlisted_op_is_width_divergent() -> None:
 # A tensorless sampler (``randn``) has no float32 argument to see, so it is caught by
 # its float32 result instead. ``wrap=False`` traces a call that is responsible for
 # entering ``host_agnostic_numerics`` itself.
-def _f32_leaking_ops(
-    run: Callable[[], object],
-    *,
-    wrap: bool = True,
-) -> set[str]:
+def _f32_leaking_ops(run: Callable[[], object], *, wrap: bool = True) -> set[str]:
     """Names of non-allowlisted ops that still compute in float32 under the harness."""
     leaks: set[str] = set()
 
@@ -1736,11 +1711,7 @@ class _DrawsAtConstruction(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.lin = nn.Linear(4, 3)
-        self.register_buffer(
-            "phase",
-            torch.randn(18)[:3].sin(),
-            persistent=False,
-        )
+        self.register_buffer("phase", torch.randn(18)[:3].sin(), persistent=False)
 
     @override
     def forward(self, input: Tensor) -> Tensor:
@@ -1850,11 +1821,7 @@ def test_convolution_adds_bias_after_accumulating_products(
     # Unit axes repeat the same _unfused_convolution cancellation at every position.
     x = (
         channels.reshape(1, 5, *((1,) * dimensions))
-        .expand(
-            2,
-            5,
-            *((4,) * dimensions),
-        )
+        .expand(2, 5, *((4,) * dimensions))
         .clone()
     )
     w = torch.ones((5, 3) if transposed else (3, 5))
@@ -1864,10 +1831,7 @@ def test_convolution_adds_bias_after_accumulating_products(
         w[:, [0, 2]] *= 2.0**40
     w = (
         w.reshape(*w.shape, *((1,) * dimensions))
-        .expand(
-            *w.shape,
-            *((2,) * dimensions),
-        )
+        .expand(*w.shape, *((2,) * dimensions))
         .clone()
     )
     bias = torch.arange(3, dtype=torch.float32)
@@ -1958,9 +1922,7 @@ def test_affine_matmul_adds_bias_after_accumulating_products(
     ],
     ids=["log_softmax", "softmax"],
 )
-def test_softmax_backward_rounds_like_separate_ops(
-    op: OpOverload[..., object],
-) -> None:
+def test_softmax_backward_rounds_like_separate_ops(op: OpOverload[..., object]) -> None:
     """Softmax backwards run as separate correctly-rounded ops under the harness.
 
     Their float64 kernels fuse ``grad - out * sum(grad)`` differently per vector
@@ -2229,10 +2191,7 @@ def test_host_agnostic_numerics_loads_float32_checkpoints(tmp_path: Path) -> Non
     path = tmp_path / "state.pt"
     torch.save({"weight": saved}, path)
     with host_agnostic_numerics():
-        loaded = from_plain(
-            _torch_load(path, weights_only=True),
-            dict[str, Tensor],
-        )
+        loaded = from_plain(_torch_load(path, weights_only=True), dict[str, Tensor])
     assert torch.equal(loaded["weight"], saved)
 
 
@@ -2718,10 +2677,7 @@ def test_assert_equal_reports_an_unsigned_integer_difference() -> None:
 
 
 def test_assert_equal_reports_exact_int64_extreme_difference() -> None:
-    with pytest.raises(
-        AssertionError,
-        match=r"max_abs_diff=18446744073709551615",
-    ):
+    with pytest.raises(AssertionError, match=r"max_abs_diff=18446744073709551615"):
         _assert_equal(
             torch.tensor([torch.iinfo(torch.int64).min]),
             torch.tensor([torch.iinfo(torch.int64).max]),
@@ -3044,12 +3000,7 @@ def test_load_golden_accepts_custom_input_objects(tmp_path: Path) -> None:
     path = tmp_path / "custom.pt"
     value = _CustomGoldenInput(23)
     torch.save(
-        {
-            "input": value,
-            "output": torch.ones(2),
-            "seed": 0,
-            "state_shapes": "",
-        },
+        {"input": value, "output": torch.ones(2), "seed": 0, "state_shapes": ""},
         path,
     )
     payload = load_golden(path)
@@ -3170,11 +3121,7 @@ def test_load_golden_passes_explicit_weights_only_policy(
         weights_only: bool,
     ) -> object:
         calls.append(((), {"weights_only": weights_only}))
-        return original_load(
-            file,
-            map_location=map_location,
-            weights_only=weights_only,
-        )
+        return original_load(file, map_location=map_location, weights_only=weights_only)
 
     monkeypatch.setattr(torch, "load", load_spy)
 
@@ -3208,11 +3155,7 @@ def test_stored_pre_states_uses_explicit_weights_only_policy(
         weights_only: bool,
     ) -> object:
         calls.append(((), {"weights_only": weights_only}))
-        return original_load(
-            file,
-            map_location=map_location,
-            weights_only=weights_only,
-        )
+        return original_load(file, map_location=map_location, weights_only=weights_only)
 
     monkeypatch.setattr(torch, "load", load_spy)
 
@@ -3220,9 +3163,7 @@ def test_stored_pre_states_uses_explicit_weights_only_policy(
     assert calls == [((), {"weights_only": False})]
 
 
-def test_seed_bfb_constructs_default_generator(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_seed_bfb_constructs_default_generator(monkeypatch: pytest.MonkeyPatch) -> None:
     generator_type = torch.Generator
     calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
@@ -3242,10 +3183,7 @@ def test_ordered_converts_integer_patterns_to_int64(
     original_to = Tensor.to
     calls: list[tuple[object, ...]] = []
 
-    def to_spy(
-        tensor: Tensor,
-        dtype: torch.dtype | None = None,
-    ) -> Tensor:
+    def to_spy(tensor: Tensor, dtype: torch.dtype | None = None) -> Tensor:
         if tensor.dtype is torch.int32:
             calls.append((dtype,))
         return original_to(tensor, dtype=dtype)
@@ -3565,10 +3503,7 @@ def test_default_runner_reports_exact_non_tensor_error(tmp_path: Path) -> None:
         ),
     ],
 )
-def test_output_dtype_diagnostic(
-    dtype: torch.dtype,
-    message: str,
-) -> None:
+def test_output_dtype_diagnostic(dtype: torch.dtype, message: str) -> None:
     with pytest.raises(TypeError) as error:
         _assert_portable_output_dtype(torch.zeros(2, dtype=dtype))
     assert str(error.value) == message
@@ -3744,13 +3679,7 @@ def test_plan_records_write_positions_dtype_position_and_float_factories() -> No
             "exp": aten.exp.default,
             "rand": aten.rand.default,
         }.items()
-    } == {
-        "randn": True,
-        "normal": True,
-        "arange": True,
-        "exp": False,
-        "rand": False,
-    }
+    } == {"randn": True, "normal": True, "arange": True, "exp": False, "rand": False}
 
 
 def test_a_plain_op_runs_as_called_whatever_the_name_tables_say(
@@ -3768,11 +3697,7 @@ def test_a_plain_op_runs_as_called_whatever_the_name_tables_say(
 @pytest.mark.parametrize(
     ("func", "args", "kwargs"),
     [
-        (
-            torch.ops.aten.dot.default,
-            (torch.arange(3), torch.arange(3)),
-            {},
-        ),
+        (torch.ops.aten.dot.default, (torch.arange(3), torch.arange(3)), {}),
         (
             torch.ops.aten.native_group_norm.default,
             (torch.linspace(-1.0, 1.0, 24).reshape(2, 3, 4), None, None, 2, 3, 4, 1),
@@ -4047,11 +3972,7 @@ def test_run_unfused_addmm_reads_keyword_and_partial_operands() -> None:
         (),
         {"self": bias, "mat1": left, "mat2": right},
     )
-    partial_result = _run_unfused(
-        addmm,
-        (bias,),
-        {"mat1": left, "mat2": right},
-    )
+    partial_result = _run_unfused(addmm, (bias,), {"mat1": left, "mat2": right})
     assert isinstance(keyword_result, Tensor)
     assert isinstance(partial_result, Tensor)
     assert torch.equal(keyword_result, expected)
@@ -4095,23 +4016,14 @@ def test_unfused_convolution_validates_and_adds_bias_after_convolution() -> None
         "groups": 1,
     }
     # conv1d bias broadcasts over the production batch and sequence axes.
-    expected = torch.nn.functional.conv1d(image, weight, None) + bias.reshape(
-        1,
-        3,
-        1,
-    )
+    expected = torch.nn.functional.conv1d(image, weight, None) + bias.reshape(1, 3, 1)
     keyword = _unfused_convolution(
         conv,
         (image, weight),
         {**options, "bias": bias},
         bias=bias,
     )
-    positional = _unfused_convolution(
-        conv,
-        (image, weight, bias),
-        options,
-        bias=bias,
-    )
+    positional = _unfused_convolution(conv, (image, weight, bias), options, bias=bias)
     assert torch.equal(keyword, expected)
     assert torch.equal(positional, expected)
 
@@ -4272,11 +4184,7 @@ def test_run_unfused_inplace_affine_op_returns_and_updates_bias(name: str) -> No
         product = product.sum(dim=0)
     expected = alpha * product + beta * original
     func = cast("OpOverload[..., object]", getattr(torch.ops.aten, name + "_").default)
-    result = _run_unfused(
-        func,
-        (bias, left, right),
-        {"alpha": alpha, "beta": beta},
-    )
+    result = _run_unfused(func, (bias, left, right), {"alpha": alpha, "beta": beta})
     assert result is bias
     assert torch.equal(bias, expected)
 
@@ -4646,10 +4554,7 @@ def test_run_unfused_addmm_activation_uses_named_operands() -> None:
     )
     assert isinstance(result, torch.Tensor)
     assert result.shape == (2, 3)
-    expected = cast(
-        Tensor,
-        op(bias, left, right, beta=0.5, alpha=0.25, use_gelu=True),
-    )
+    expected = cast(Tensor, op(bias, left, right, beta=0.5, alpha=0.25, use_gelu=True))
     assert torch.equal(result, expected)
 
 
@@ -4831,13 +4736,7 @@ def test_inplace_baddbmm_keyword_dispatch_validates_and_writes_back(
     result = _run_unfused(
         torch.ops.aten.baddbmm_.default,
         (),
-        {
-            "self": bias,
-            "batch1": left,
-            "batch2": right,
-            "alpha": 0.5,
-            "beta": 1.0,
-        },
+        {"self": bias, "batch1": left, "batch2": right, "alpha": 0.5, "beta": 1.0},
     )
     assert result is bias
     assert torch.equal(bias, sentinel)
@@ -4914,10 +4813,7 @@ def test_legacy_batch_norm_keeps_complete_running_state(training: bool) -> None:
 
 
 def test_convolution_weight_gradient_keeps_cancellation_terms() -> None:
-    terms = torch.tensor(
-        [2.0**53, 1.0, 1.0, -(2.0**53), 0.0],
-        dtype=torch.float64,
-    )
+    terms = torch.tensor([2.0**53, 1.0, 1.0, -(2.0**53), 0.0], dtype=torch.float64)
     media = torch.zeros(2, 3, 4, 5, dtype=torch.float64)
     media[0, :, 0] = terms
     # A pointwise convolution has unit kernel axes by definition.
@@ -4964,10 +4860,7 @@ def test_convolution_backward_preserves_native_requests_and_other_outputs(
         tuple[Tensor | None, Tensor | None, Tensor | None],
         operation(*arguments, output_mask=mask),
     )
-    with (
-        BackwardRequests() as requests,
-        host_agnostic_numerics(),
-    ):
+    with BackwardRequests() as requests, host_agnostic_numerics():
         actual = cast(
             tuple[Tensor | None, Tensor | None, Tensor | None],
             operation(*arguments, output_mask=mask)
@@ -5022,10 +4915,7 @@ def test_convolution_backward_replaces_only_the_2d_weight_reduction(
 
 def test_weightless_adjoint_retains_the_default_path() -> None:
     media = torch.ones(2, 3, 4, 6, requires_grad=True)
-    with (
-        BackwardRequests() as requests,
-        host_agnostic_numerics(),
-    ):
+    with BackwardRequests() as requests, host_agnostic_numerics():
         # conv2d uses unit kernel axes for the pointwise adjoint dispatch case.
         torch.nn.functional.conv2d(media, torch.ones(5, 3, 1, 1)).sum().backward()
     assert requests.masks == [(True, False, False)]
@@ -5182,9 +5072,7 @@ def _refuse(*args: object, **kwargs: object) -> object:
 _CONVOLUTION_BACKWARD: Final = torch.ops.aten.convolution_backward.default
 
 
-def _convolution_backward_arguments(
-    dtype: torch.dtype,
-) -> tuple[object, ...]:
+def _convolution_backward_arguments(dtype: torch.dtype) -> tuple[object, ...]:
     """Return a weight-gradient request with every geometry argument off its default."""
     # Stride (2, 1), padding (1, 0), dilation (1, 2) over a [6, 12] image and a
     # [2, 4] kernel leave a [4, 6] output.

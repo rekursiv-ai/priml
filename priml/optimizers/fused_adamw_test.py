@@ -10,11 +10,7 @@ from torch import Tensor
 import pytest
 import torch
 
-from priml.optimizers.fused_adamw import (
-    FusedAdamW,
-    _adamw_update,
-    _compiled_update,
-)
+from priml.optimizers.fused_adamw import FusedAdamW, _adamw_update, _compiled_update
 
 
 if TYPE_CHECKING:
@@ -63,13 +59,7 @@ def test_one_step_matches_the_longhand_arithmetic() -> None:
     # Eager: this asserts the arithmetic, which is the same either way, and
     # Dynamo traces the step on first use for 10s that is never cached. What
     # compiling changes is the last bits, which the goldens pin.
-    FusedAdamW(
-        [parameter],
-        lr=0.6,
-        betas=(0.8, 0.95),
-        eps=1e-10,
-        compile=False,
-    ).step()
+    FusedAdamW([parameter], lr=0.6, betas=(0.8, 0.95), eps=1e-10, compile=False).step()
 
     expected = _reference(
         initial,

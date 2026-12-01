@@ -768,11 +768,7 @@ def test_series_forward_images_notes_and_close() -> None:
     series.log_images("samples", ["image"], 3)
     series.log_notes("note")
     series.close()
-    assert recorder.events == [
-        ("images", "samples", 3),
-        ("notes", "note"),
-        ("close",),
-    ]
+    assert recorder.events == [("images", "samples", 3), ("notes", "note"), ("close",)]
 
 
 if __name__ == "__main__":

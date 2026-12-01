@@ -137,10 +137,7 @@ def test_enter_kills_started_children_when_a_later_start_fails() -> None:
     fake_ctx.Queue = MagicMock()
     pool = WorkerPool(WorkerPool.Config(mesh_dims={"r": 5}))
     with (
-        patch(
-            "priml.distributed.testing.tm.get_context",
-            return_value=fake_ctx,
-        ),
+        patch("priml.distributed.testing.tm.get_context", return_value=fake_ctx),
         # A persistent spawn failure exhausts the retries and surfaces as a
         # rendezvous error chaining the underlying OSError.
         pytest.raises(
@@ -289,9 +286,7 @@ def test_call_retries_then_raises_on_persistent_ack_timeout(
 
 
 @pytest.mark.compute_distributed
-def test_enter_recovers_from_a_port_collision(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_enter_recovers_from_a_port_collision(monkeypatch: pytest.MonkeyPatch) -> None:
     """A port stolen in the find_free_port TOCTOU window is re-picked, not hung.
 
     Reproduces the intermittent-timeout root cause deterministically: the first
@@ -440,10 +435,7 @@ def test_rendezvous_times_out_when_no_rank_acks(
     monkeypatch.setattr(WorkerPool, "_RENDEZVOUS_TIMEOUT", timedelta(0))
     ready: queue_mod.Queue[int] = queue_mod.Queue()
 
-    with pytest.raises(
-        TimeoutError,
-        match=r"^rendezvous timed out: 0/2 ranks ready$",
-    ):
+    with pytest.raises(TimeoutError, match=r"^rendezvous timed out: 0/2 ranks ready$"):
         WorkerPool(WorkerPool.Config(mesh_dims={"r": 2}))._await_ready(
             [cast(PoolWorker, alive)],
             cast("tm.Queue[int]", ready),
@@ -548,9 +540,11 @@ def test_await_ready_accepts_ack_with_less_than_one_second_remaining(
     ready: queue_mod.Queue[int] = queue_mod.Queue()
     ready.put(0)
 
-    WorkerPool(
-        WorkerPool.Config(mesh_dims={"r": 1}),
-    )._await_ready([], cast("tm.Queue[int]", ready), 1)
+    WorkerPool(WorkerPool.Config(mesh_dims={"r": 1}))._await_ready(
+        [],
+        cast("tm.Queue[int]", ready),
+        1,
+    )
 
     assert ready.empty()
 
@@ -561,9 +555,11 @@ def test_await_ready_counts_each_rank_ack() -> None:
     ready.put(1)
     ready.put(2)
 
-    WorkerPool(
-        WorkerPool.Config(mesh_dims={"r": 3}),
-    )._await_ready([], cast("tm.Queue[int]", ready), 3)
+    WorkerPool(WorkerPool.Config(mesh_dims={"r": 3}))._await_ready(
+        [],
+        cast("tm.Queue[int]", ready),
+        3,
+    )
 
     assert ready.empty()
 
@@ -621,11 +617,7 @@ def test_respawn_tears_down_the_degraded_pool_before_spawning(
 
 @pytest.mark.parametrize(
     ("cuda_available", "cuda_device_count", "expected_backend"),
-    [
-        (False, 0, "gloo"),
-        (True, 6, "cpu:gloo,cuda:nccl"),
-        (True, 1, "gloo"),
-    ],
+    [(False, 0, "gloo"), (True, 6, "cpu:gloo,cuda:nccl"), (True, 1, "gloo")],
 )
 def test_worker_configures_cpu_mesh_and_acknowledges_completion(
     tmp_path: Path,
@@ -828,11 +820,7 @@ def test_do_something_gathers_its_rank_across_the_tp_group(
     assert torch.equal(
         torch.stack(outputs),
         torch.tensor(
-            [
-                [4.0, 4.0, 4.0, 4.0],
-                [5.0, 5.0, 5.0, 5.0],
-                [6.0, 6.0, 6.0, 6.0],
-            ],
+            [[4.0, 4.0, 4.0, 4.0], [5.0, 5.0, 5.0, 5.0], [6.0, 6.0, 6.0, 6.0]],
             dtype=torch.float32,
         ),
     )

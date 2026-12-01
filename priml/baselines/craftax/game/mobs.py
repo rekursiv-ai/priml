@@ -276,9 +276,10 @@ def spawn_mobs_numba(state: EnvState, rng: Array1[np.uint32]) -> int:
     try_melee = melee_count < MAX_MELEE_MOBS and rng_f32_numba(
         rng,
     ) < melee_chance * np.float32(coeff)
-    try_ranged = ranged_count < MAX_RANGED_MOBS and rng_f32_numba(
-        rng,
-    ) < SPAWN_CHANCES[level, 2] * np.float32(coeff)
+    try_ranged = ranged_count < MAX_RANGED_MOBS and rng_f32_numba(rng) < SPAWN_CHANCES[
+        level,
+        2,
+    ] * np.float32(coeff)
     undefined = 0
     hostile_ring = BOSS_RING if boss else HOSTILE_RING
     if try_passive:

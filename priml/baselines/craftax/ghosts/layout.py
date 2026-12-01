@@ -19,11 +19,7 @@ from numpy.typing import NDArray
 
 import numpy as np
 
-from priml.baselines.craftax.game.state import (
-    MAP_SIZE,
-    NUM_LEVELS,
-    Action,
-)
+from priml.baselines.craftax.game.state import MAP_SIZE, NUM_LEVELS, Action
 
 
 if TYPE_CHECKING:

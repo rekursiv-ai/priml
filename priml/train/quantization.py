@@ -188,10 +188,7 @@ def _check_float8_available() -> tuple[bool, str]:
     compute_version = cc_major * 10 + cc_minor
 
     if compute_version < 89:
-        return (
-            False,
-            f"Float8 requires SM89+ (H100, 5090). Found SM{compute_version}",
-        )
+        return (False, f"Float8 requires SM89+ (H100, 5090). Found SM{compute_version}")
 
     return True, ""
 

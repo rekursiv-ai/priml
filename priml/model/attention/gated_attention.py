@@ -12,13 +12,7 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    matmul_cost,
-    nbytes,
-)
+from priml.cost import Cost, cost, elementwise_cost, matmul_cost, nbytes
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.kvcache import KVCache
 from priml.model.attention.rope import rotate_activation_dtype, rotation_cost
@@ -333,11 +327,7 @@ class GatedAttention(nn.Module):
         shape = (*x.shape[:-1], -1, self.channels_head)
         q, gate = (
             self.proj_q(x)
-            .reshape(
-                *x.shape[:-1],
-                self.num_heads,
-                2 * self.channels_head,
-            )
+            .reshape(*x.shape[:-1], self.num_heads, 2 * self.channels_head)
             .chunk(2, dim=-1)
         )
         q = self.norm_q(q)

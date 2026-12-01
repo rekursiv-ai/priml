@@ -12,12 +12,7 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    traffic,
-)
+from priml.cost import Cost, cost, elementwise_cost, traffic
 from priml.math.custom_types import TensorFn
 from priml.model.conv import Conv2d, ConvTranspose2d
 from priml.model.custom_types import ChannelsIn, TensorModule, propagate_attr
@@ -72,18 +67,12 @@ class ConvNorm(nn.Module):
         _: KW_ONLY
 
         conv: Conv2d.Config = field(
-            default_factory=lambda: Conv2d.Config(
-                kernel_size=5,
-                padding=2,
-                bias=True,
-            ),
+            default_factory=lambda: Conv2d.Config(kernel_size=5, padding=2, bias=True),
         )
         """Spatial projection and its initializer."""
 
         norm: Makeable[TensorModule] = field(
-            default_factory=lambda: BatchNorm2d.Config(
-                elementwise_affine=True,
-            ),
+            default_factory=lambda: BatchNorm2d.Config(elementwise_affine=True),
         )
         """Normalization after the spatial projection."""
 
@@ -213,9 +202,7 @@ class VNetInput(nn.Module):
 
     @override
     def forward(self, x: Tensor) -> Tensor:
-        return self.activation(
-            self.layer(x) + x.repeat([1, self.repeats, 1, 1]),
-        )
+        return self.activation(self.layer(x) + x.repeat([1, self.repeats, 1, 1]))
 
 
 class VNetDown(nn.Module):
@@ -256,10 +243,7 @@ class VNetDown(nn.Module):
                 input_grid=grid,
                 batch_size=batch_size,
                 dtype=dtype,
-            ).tile(
-                self.num_layers,
-                copies=self.num_layers,
-            )
+            ).tile(self.num_layers, copies=self.num_layers)
             total += cost(
                 self.activation,
                 channels=rows * self.channels_out,
@@ -396,10 +380,7 @@ class VNetUp(nn.Module):
                 input_grid=grid,
                 batch_size=batch_size,
                 dtype=dtype,
-            ).tile(
-                self.num_layers,
-                copies=self.num_layers,
-            )
+            ).tile(self.num_layers, copies=self.num_layers)
             total += cost(
                 self.activation,
                 channels=rows * 2 * self.channels_skip,
@@ -456,9 +437,7 @@ class VNetUp(nn.Module):
         """Transposed convolution for learned spatial upsampling."""
 
         norm: Makeable[TensorModule] = field(
-            default_factory=lambda: BatchNorm2d.Config(
-                elementwise_affine=True,
-            ),
+            default_factory=lambda: BatchNorm2d.Config(elementwise_affine=True),
         )
         """Normalization after transposed convolution."""
 
@@ -578,11 +557,7 @@ class VNetOutput(nn.Module):
         """Normalized output-width spatial convolution."""
 
         proj: Conv2d.Config = field(
-            default_factory=lambda: Conv2d.Config(
-                kernel_size=1,
-                padding=0,
-                bias=True,
-            ),
+            default_factory=lambda: Conv2d.Config(kernel_size=1, padding=0, bias=True),
         )
         """Final pointwise projection."""
 

@@ -180,10 +180,7 @@ def test_prepare_writes_ragged_masses_graphs_and_manifest(tmp_path: Path) -> Non
     assert manifest["rdkit"] == IDENTITY_RDKIT
     assert manifest["max_breaks"] == 2
     assert manifest["max_bonds"] == 34
-    assert set(manifest["generator"]) == {
-        "second_fragments.py",
-        "rdkit_backend.py",
-    }
+    assert set(manifest["generator"]) == {"second_fragments.py", "rdkit_backend.py"}
     assert list(manifest["inputs"]) == [str(source.resolve())]
 
 

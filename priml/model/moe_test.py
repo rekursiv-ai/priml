@@ -241,11 +241,7 @@ def test_moe_dispatch_forwards_expert_kwargs():
     weights = torch.tensor([[0.25, 0.75], [0.5, 0.5], [0.75, 0.25]])
     indices = torch.tensor([[0, 1], [1, 0], [0, 1]])
 
-    with mock.patch.object(
-        torch,
-        "arange",
-        wraps=torch.arange,
-    ) as arange:
+    with mock.patch.object(torch, "arange", wraps=torch.arange) as arange:
         result = model._dispatch_routed(x, weights, indices, 3, scale=3)
 
     assert torch.equal(result, torch.full((3, 2), 3.0))
@@ -386,11 +382,7 @@ def test_sigmoid_routing_shared_experts_and_bias():
     """Sigmoid + shared experts + correction bias (DSV3/Kimi-K2 config)."""
     m = MoE.Config(
         channels_in=32,
-        router=SigmoidRouter.Config(
-            num_experts=8,
-            top_k=2,
-            routed_scaling_factor=2.5,
-        ),
+        router=SigmoidRouter.Config(num_experts=8, top_k=2, routed_scaling_factor=2.5),
         num_shared_experts=1,
     ).make()
     # The slot is typed by what MoE needs of a router; this test built the
@@ -490,12 +482,7 @@ def test_group_topk_masks_inactive_groups():
     """8 experts / 2 groups / topk_group=1 keeps only one group alive."""
     m = MoE.Config(
         channels_in=32,
-        router=SigmoidRouter.Config(
-            num_experts=8,
-            top_k=1,
-            n_group=2,
-            topk_group=1,
-        ),
+        router=SigmoidRouter.Config(num_experts=8, top_k=1, n_group=2, topk_group=1),
     ).make()
     assert isinstance(m.router, SigmoidRouter)
     bias = m.router.e_score_correction_bias
@@ -535,20 +522,12 @@ def test_group_topk_uses_the_two_largest_scores_per_group():
 
 def test_router_config_pprint() -> None:
     config = SoftmaxRouter.Config(channels_in=4, num_experts=2, top_k=1)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="router",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="router", config=config)
 
 
 def test_sigmoid_router_config_pprint() -> None:
     config = SigmoidRouter.Config(channels_in=4, num_experts=2, top_k=1)
-    assert_pprint_golden(
-        test_file=__file__,
-        name="sigmoid_router",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="sigmoid_router", config=config)
 
 
 def test_moe_config_pprint() -> None:
@@ -556,11 +535,7 @@ def test_moe_config_pprint() -> None:
         channels_in=4,
         router=SoftmaxRouter.Config(num_experts=2, top_k=1),
     )
-    assert_pprint_golden(
-        test_file=__file__,
-        name="moe",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="moe", config=config)
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
@@ -721,12 +696,7 @@ def test_moe_cost_does_not_price_an_unused_shared_expert() -> None:
     config.make()
     assert (
         config.finalize()
-        .cost(
-            seq_len=1,
-            batch_size=1,
-            dtype=None,
-            expert_rows=(1, 1, 0, 0, 0, 0, 0, 0),
-        )
+        .cost(seq_len=1, batch_size=1, dtype=None, expert_rows=(1, 1, 0, 0, 0, 0, 0, 0))
         .params
         > 0
     )

@@ -238,9 +238,7 @@ class FrozenQwen:
             block.ffn.split_gate_projection = self.config.split_gate_projection
             block.norm1 = self.config.norm.copy_tree().update(block.norm1)
             block.norm2 = self.config.norm.copy_tree().update(block.norm2)
-            block.attn.norm_qk = self.config.norm.copy_tree().update(
-                block.attn.norm_qk,
-            )
+            block.attn.norm_qk = self.config.norm.copy_tree().update(block.attn.norm_qk)
         assert isinstance(config.proj_out, Sequential.Config)
         assert isinstance(config.proj_out.elements, list)
         config.proj_out.elements[0] = self.config.norm.copy_tree().update(

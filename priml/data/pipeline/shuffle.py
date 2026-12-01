@@ -12,9 +12,7 @@ import random
 from configgle import Fig
 
 
-__all__ = [
-    "ShuffleBuffer",
-]
+__all__ = ["ShuffleBuffer"]
 
 
 class ShuffleBuffer:

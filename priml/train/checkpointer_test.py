@@ -145,11 +145,7 @@ def test_save_logs_size_and_duration(
 ) -> None:
     """A successful save reports path, on-disk size, and duration (telemetry)."""
     perf_counter_values = iter((10.0, 12.0))
-    monkeypatch.setattr(
-        time,
-        "perf_counter",
-        lambda: next(perf_counter_values),
-    )
+    monkeypatch.setattr(time, "perf_counter", lambda: next(perf_counter_values))
     ckpt = Checkpointer(
         Checkpointer.Config(working_dir=temp_checkpoint_dir, save_every=1),
     )
@@ -351,11 +347,7 @@ def test_sync_storer_distributed_write_forwards_state_and_callback(
         events.append("save")
 
     perf_counter_values = iter((20.0, 22.0))
-    monkeypatch.setattr(
-        time,
-        "perf_counter",
-        lambda: next(perf_counter_values),
-    )
+    monkeypatch.setattr(time, "perf_counter", lambda: next(perf_counter_values))
     monkeypatch.setattr(checkpointer, "_has_dtensor", has_dtensor)
     monkeypatch.setattr(state_dict_saver, "save", save)
     with caplog.at_level("INFO"):
@@ -769,9 +761,7 @@ def test_a_best_record_is_ignored_when_no_metric_is_configured(
     assert plain.best_step is None
 
 
-def test_a_best_record_for_the_other_mode_is_ignored(
-    temp_checkpoint_dir: Path,
-) -> None:
+def test_a_best_record_for_the_other_mode_is_ignored(temp_checkpoint_dir: Path) -> None:
     first = _best_checkpointer(temp_checkpoint_dir, best_mode="max")
     assert first.on_eval(_DictTarget({}), 50, {"accuracy": 0.9})
     resumed = _best_checkpointer(temp_checkpoint_dir, best_mode="min")
@@ -999,9 +989,7 @@ def test_on_eval_min_mode_saves_on_decrease(temp_checkpoint_dir: Path) -> None:
     assert ckpt.available_steps() == [7, 28]
 
 
-def test_on_eval_missing_metric_names_available_keys(
-    temp_checkpoint_dir: Path,
-) -> None:
+def test_on_eval_missing_metric_names_available_keys(temp_checkpoint_dir: Path) -> None:
     ckpt = _best_checkpointer(temp_checkpoint_dir)
     with pytest.raises(KeyError, match=r"accuracy.*total_loss"):
         ckpt.on_eval(_DictTarget({}), 7, {"total_loss": 1.0})
@@ -1410,10 +1398,7 @@ def test_async_storage_roundtrip(
     storage.flush()
     assert storage.is_complete(path)
     loaded: dict[str, object] = {
-        **storage.read(
-            path,
-            {"x": torch.zeros(3, dtype=torch.long)},
-        ),
+        **storage.read(path, {"x": torch.zeros(3, dtype=torch.long)}),
     }
     value = loaded["x"]
     assert isinstance(value, Tensor)
@@ -1463,10 +1448,7 @@ def test_plain_file_load_uses_receiver_placement(temp_checkpoint_dir: Path) -> N
 
     path = temp_checkpoint_dir / "step_00000000.pt"
     with torch.cuda.device(0):
-        SyncLocalStateDictStorer().write(
-            path,
-            {"x": torch.ones(4, device="cuda")},
-        )
+        SyncLocalStateDictStorer().write(path, {"x": torch.ones(4, device="cuda")})
 
     class PlacementTarget(_DictTarget):
         """Places CPU-staged state on the receiver's selected CUDA device."""
@@ -1492,9 +1474,7 @@ def test_plain_file_load_uses_receiver_placement(temp_checkpoint_dir: Path) -> N
     assert torch.equal(placed.cpu(), torch.ones(4))
 
 
-def test_plain_read_preserves_cpu_rng_state(
-    temp_checkpoint_dir: Path,
-) -> None:
+def test_plain_read_preserves_cpu_rng_state(temp_checkpoint_dir: Path) -> None:
     """A ``.pt`` load must keep the torch RNG blob a CPU ``ByteTensor``.
 
     ``torch.get_rng_state()`` returns a CPU ``uint8`` tensor; ``torch.set_rng_state``
@@ -1506,10 +1486,7 @@ def test_plain_read_preserves_cpu_rng_state(
     torch.save({"rng": {"torch": rng}, "weight": torch.zeros(3)}, path)
 
     loaded: dict[str, object] = {
-        **_read_checkpoint(
-            path,
-            {"rng": {"torch": torch.get_rng_state()}},
-        ),
+        **_read_checkpoint(path, {"rng": {"torch": torch.get_rng_state()}}),
     }
 
     rng_state = cast(dict[str, object], loaded["rng"])
@@ -1563,10 +1540,7 @@ def test_async_storage_state_safe_to_mutate_after_write(
     storage.write(path, {"x": src})
     src.add_(100)  # Mutate after write returns.
     loaded: dict[str, object] = {
-        **storage.read(
-            path,
-            {"x": torch.zeros(3, dtype=torch.long)},
-        ),
+        **storage.read(path, {"x": torch.zeros(3, dtype=torch.long)}),
     }
     value = loaded["x"]
     assert isinstance(value, Tensor)
@@ -1718,9 +1692,7 @@ def test_distributed_overwrite_invalidates_old_marker_for_fresh_readers(
     (path / "stale_shard" / "0.distcp").write_bytes(b"prior payload")
     state: StateDict = {
         "x": distribute_tensor(
-            torch.ones(2),
-            init_device_mesh("cpu", (1,)),
-            [Shard(0)],
+            torch.ones(2), init_device_mesh("cpu", (1,)), [Shard(0)]
         ),
     }
     future: Future[object] = Future()
@@ -1833,9 +1805,7 @@ def test_marker_invalidation_error_reaches_every_rank_before_payloads(
     marker.write_bytes(b"prior snapshot")
     state: StateDict = {
         "x": distribute_tensor(
-            torch.ones(2),
-            init_device_mesh("cpu", (1,)),
-            [Shard(0)],
+            torch.ones(2), init_device_mesh("cpu", (1,)), [Shard(0)]
         ),
     }
     unlinks: list[Path] = []

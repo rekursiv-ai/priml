@@ -88,14 +88,10 @@ class ReceiptAdoption:
         for name in (SELECTED_FILES, VERIFIED_FILES, SERIES_FILES):
             shutil.copyfile(config.source_dir / name, output / name)
         (output / ORIGINAL_RECEIPT).write_bytes(original)
-        (output / TRANSFER).write_text(
-            json_dumps(provenance, indent=2) + "\n",
-        )
+        (output / TRANSFER).write_text(json_dumps(provenance, indent=2) + "\n")
         receipt["input_dir"] = str(config.input_dir.resolve())
         receipt["transfer_source_receipt_sha256"] = source_digest
-        (output / RECEIPT).write_text(
-            json_dumps(receipt, indent=2) + "\n",
-        )
+        (output / RECEIPT).write_text(json_dumps(receipt, indent=2) + "\n")
 
 
 def adopt_receipt() -> ReceiptAdoption.Config:

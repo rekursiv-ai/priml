@@ -12,11 +12,7 @@ from torch.distributed.tensor import DTensor
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    nbytes,
-)
+from priml.cost import Cost, cost, nbytes
 from priml.model.attention.attention import (
     AttentionProjections,
     _infer_head_dims,
@@ -108,9 +104,7 @@ class MultiStreamAttention(nn.Module):
         norm_out: Makeable[TensorModule] | None = None
         """Optional norm applied to attention output before proj_out."""
 
-        attn_kernel: Makeable[AttentionKernel] = field(
-            default_factory=SdpaFused.Config,
-        )
+        attn_kernel: Makeable[AttentionKernel] = field(default_factory=SdpaFused.Config)
         """Attention kernel (SdpaFused or SdpaNaive)."""
 
         init_weight: InitFn = kaiming_uniform

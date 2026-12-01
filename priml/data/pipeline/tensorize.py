@@ -17,10 +17,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 
-__all__ = [
-    "AsTensor",
-    "StreamSync",
-]
+__all__ = ["AsTensor", "StreamSync"]
 
 
 class AsTensor:

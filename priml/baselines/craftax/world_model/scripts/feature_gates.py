@@ -46,14 +46,9 @@ from torch.nn import functional
 
 import torch
 
-from priml.baselines.craftax.world_model.archive import (
-    read_corpus,
-    read_summaries,
-)
+from priml.baselines.craftax.world_model.archive import read_corpus, read_summaries
 from priml.baselines.craftax.world_model.capture.seeds import VALIDATION
-from priml.baselines.craftax.world_model.checkpoint import (
-    load_world_model,
-)
+from priml.baselines.craftax.world_model.checkpoint import load_world_model
 from priml.baselines.craftax.world_model.codec import decode
 from priml.baselines.craftax.world_model.feature import (
     CacheAttention,
@@ -66,10 +61,7 @@ from priml.baselines.craftax.world_model.feature import (
 )
 from priml.baselines.craftax.world_model.model import WorldModel
 from priml.baselines.craftax.world_model.snapshots import replay_episodes
-from priml.baselines.craftax.world_model.testing import (
-    final_hidden,
-    window_segment,
-)
+from priml.baselines.craftax.world_model.testing import final_hidden, window_segment
 from priml.paths import validated_output_path
 
 

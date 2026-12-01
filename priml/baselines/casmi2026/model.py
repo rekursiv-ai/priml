@@ -401,10 +401,7 @@ class FPNet(ReleasedModel):
         """Fuse the mass, neutral-loss and intensity embeddings of each peak."""
 
         adduct: Embedding.Config = field(
-            default_factory=lambda: Embedding.Config(
-                60,
-                init_weight=nn.init.normal_,
-            ),
+            default_factory=lambda: Embedding.Config(60, init_weight=nn.init.normal_),
         )
         """Adduct vocabulary from the pinned reference's ADDUCT_LIST."""
 
@@ -670,10 +667,7 @@ class FPNet(ReleasedModel):
         ) + self.adduct(ad)
         x = torch.cat([global_token.unsqueeze(1), peaks], 1)
         pad = torch.cat(
-            [
-                torch.zeros(mz.shape[0], 1, dtype=torch.bool, device=pad.device),
-                pad,
-            ],
+            [torch.zeros(mz.shape[0], 1, dtype=torch.bool, device=pad.device), pad],
             1,
         )
         for block in self.blocks:
@@ -1121,13 +1115,7 @@ class DreamAttention(nn.Module):
             _ = self.attention.proj_out.weight.copy_(packed[3 * width :])
 
     @override
-    def forward(
-        self,
-        input: Tensor,
-        *,
-        bias: Tensor,
-        query_mask: Tensor,
-    ) -> Tensor:
+    def forward(self, input: Tensor, *, bias: Tensor, query_mask: Tensor) -> Tensor:
         attention: TensorModule = self.attention
         return self.dropout(attention(input, attn_mask=bias, query_mask=query_mask))
 
@@ -1212,10 +1200,7 @@ def released_ffn() -> Sequential.Config:
       config: The second-pass feed-forward, then one dropout on the update.
 
     """
-    elements: list[Makeable[TensorModule]] = [
-        DreamFFN.Config(),
-        Dropout.Config(p=0.1),
-    ]
+    elements: list[Makeable[TensorModule]] = [DreamFFN.Config(), Dropout.Config(p=0.1)]
     return Sequential.Config(elements=elements)
 
 
@@ -2240,10 +2225,7 @@ class FormulaEncoding(nn.Module):
                 token
                 # The absolute-sine table is a frozen Parameter, not a buffer;
                 # constructor sin/abs work is not repeated by a lookup.
-                + Cost(
-                    params=self.max_count * width,
-                    params_active=normal_rows * width,
-                )
+                + Cost(params=self.max_count * width, params_active=normal_rows * width)
                 + traffic(
                     "primal",
                     "selection",
@@ -2286,12 +2268,7 @@ class FormulaEncoding(nn.Module):
                     elements=2 * oversized * width,
                     dtype=output_dtype,
                 )
-                + traffic(
-                    "adjoint",
-                    "selection",
-                    elements=entries,
-                    dtype=torch.bool,
-                )
+                + traffic("adjoint", "selection", elements=entries, dtype=torch.bool)
             )
             if counts_dtype != torch.int64:
                 total += traffic(
@@ -2299,12 +2276,7 @@ class FormulaEncoding(nn.Module):
                     "selection",
                     elements=entries,
                     dtype=counts_dtype,
-                ) + traffic(
-                    "primal",
-                    "selection",
-                    elements=entries,
-                    dtype=torch.int64,
-                )
+                ) + traffic("primal", "selection", elements=entries, dtype=torch.int64)
             if token_dtype != output_dtype:
                 total += traffic(
                     "adjoint",
@@ -2468,12 +2440,7 @@ class GraphConditions(nn.Module):
                     + (half if rows else 0)
                     + (self.collision_channels if missing_collision else 0),
                 )
-                + traffic(
-                    "primal",
-                    "elementwise",
-                    elements=rows,
-                    dtype=input_dtype,
-                )
+                + traffic("primal", "elementwise", elements=rows, dtype=input_dtype)
                 + traffic(
                     "primal",
                     "elementwise",
@@ -2505,12 +2472,7 @@ class GraphConditions(nn.Module):
                     elements=rows * self.channels_out,
                     dtype=output_dtype,
                 )
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=2 * rows,
-                    dtype=torch.int64,
-                )
+                + traffic("primal", "selection", elements=2 * rows, dtype=torch.int64)
                 + traffic(
                     "primal",
                     "elementwise",
@@ -2524,12 +2486,7 @@ class GraphConditions(nn.Module):
                     "selection",
                     elements=2 * rows,
                     dtype=index_dtype,
-                ) + traffic(
-                    "primal",
-                    "selection",
-                    elements=2 * rows,
-                    dtype=torch.int64,
-                )
+                ) + traffic("primal", "selection", elements=2 * rows, dtype=torch.int64)
             if input_requires_grad:
                 # Only CE is differentiable: categorical indices and every
                 # physical table are frozen. Broadcasting CE reduces half waves.
@@ -4293,9 +4250,7 @@ class GraphIntensity(SharedRootModel):
         """Frozen physical adduct, collision and instrument context."""
 
         encoder: MoleculeEncoder.Config = field(
-            default_factory=lambda: MoleculeEncoder.Config(
-                messages=released_ggnn(),
-            ),
+            default_factory=lambda: MoleculeEncoder.Config(messages=released_ggnn()),
         )
         """Shared root and fragment encoder, with four recurrent steps."""
 
@@ -4471,11 +4426,7 @@ class GraphIntensity(SharedRootModel):
         )
         difference = batch.root_forms[:, None, :] - batch.fragment_forms
         hidden = torch.cat(
-            [
-                hidden,
-                self.formula(batch.fragment_forms),
-                self.formula(difference),
-            ],
+            [hidden, self.formula(batch.fragment_forms), self.formula(difference)],
             dim=-1,
         )
         hidden = self.intermediate(hidden)
@@ -4557,13 +4508,7 @@ def attribute_bins(
     admitted = (
         valid.long()
         .new_zeros((batch, outputs, num_buckets))
-        .scatter_reduce(
-            -1,
-            inverse,
-            valid.long(),
-            "amax",
-            include_self=False,
-        )
+        .scatter_reduce(-1, inverse, valid.long(), "amax", include_self=False)
         .bool()
     )
     binned = binned.sigmoid().masked_fill(~admitted, 0)

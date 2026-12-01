@@ -10,10 +10,7 @@ from numpy.typing import NDArray
 import numpy as np
 import torch
 
-from priml.baselines.convextok.presolver.core import (
-    EXTRA_MEMORY_RATIO,
-    EXTRA_ROW_SPACE,
-)
+from priml.baselines.convextok.presolver.core import EXTRA_MEMORY_RATIO, EXTRA_ROW_SPACE
 from priml.baselines.convextok.presolver.custom_typings import IBuf
 
 
@@ -43,9 +40,7 @@ def transpose_slots(
       n_alloc: Allocated slots, 2 per entry plus 4 per column.
 
     """
-    row_starts = torch.from_numpy(np.asarray(starts[:-1], dtype=np.int64)).to(
-        device,
-    )
+    row_starts = torch.from_numpy(np.asarray(starts[:-1], dtype=np.int64)).to(device)
     row_ends = torch.from_numpy(np.asarray(ends[:-1], dtype=np.int64)).to(device)
     lengths = row_ends - row_starts
     live = _live_positions(row_starts, lengths)

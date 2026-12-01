@@ -85,11 +85,7 @@ def is_jit(value: object) -> TypeIs[jit.JITFunction[..., object]]:
 
 # The interpreter matches a constexpr only by its bare name; postponed annotations
 # spell it ``language.constexpr``.
-def _normalize_bare_constexpr(
-    ty: object,
-    *,
-    normalize: Callable[[object], str],
-) -> str:
+def _normalize_bare_constexpr(ty: object, *, normalize: Callable[[object], str]) -> str:
     return normalize(
         ty.strip("'").removeprefix("language.") if isinstance(ty, str) else ty,
     )

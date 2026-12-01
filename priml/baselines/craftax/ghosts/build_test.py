@@ -22,20 +22,10 @@ import pytest
 import torch
 
 from priml.baselines.craftax.eager import eager, tiny_world
-from priml.baselines.craftax.game.state import (
-    NUM_LEVELS,
-    env_state,
-)
+from priml.baselines.craftax.game.state import NUM_LEVELS, env_state
 from priml.baselines.craftax.ghosts import build
-from priml.baselines.craftax.ghosts.build import (
-    TierGhosts,
-    read_pool,
-    write_site,
-)
-from priml.baselines.craftax.ghosts.extract import (
-    TIMELINE,
-    Ghost,
-)
+from priml.baselines.craftax.ghosts.build import TierGhosts, read_pool, write_site
+from priml.baselines.craftax.ghosts.extract import TIMELINE, Ghost
 from priml.baselines.craftax.ghosts.layout import (
     EpisodeEntry,
     GroupFile,
@@ -59,18 +49,9 @@ from priml.baselines.craftax.ghosts.sets import (
 from priml.baselines.craftax.ghosts.testing import made_ghost
 from priml.baselines.craftax.lib.arrays import ints
 from priml.baselines.craftax.world_model import replay
-from priml.baselines.craftax.world_model.archive import (
-    Episode,
-    Receipt,
-    write_shard,
-)
-from priml.baselines.craftax.world_model.capture.seeds import (
-    TRAIN,
-    VALIDATION,
-)
-from priml.baselines.craftax.world_model.capture.worker import (
-    shard_directory,
-)
+from priml.baselines.craftax.world_model.archive import Episode, Receipt, write_shard
+from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
+from priml.baselines.craftax.world_model.capture.worker import shard_directory
 
 
 if TYPE_CHECKING:
@@ -333,9 +314,7 @@ def test_a_pinned_win_too_long_to_play_unbroken_fails_the_build(
         )
 
 
-def test_timelines_sum_the_shown_episodes_activity(
-    site: tuple[Path, Manifest],
-) -> None:
+def test_timelines_sum_the_shown_episodes_activity(site: tuple[Path, Manifest]) -> None:
     out, manifest = site
     every = manifest.tiers[0].sets[0]
     assert [t.count for t in every.timelines] == [1, 3]

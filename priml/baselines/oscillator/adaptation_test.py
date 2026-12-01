@@ -293,11 +293,7 @@ def test_training_uses_configured_compiler() -> None:
     def passthrough(model: torch.nn.Module) -> torch.nn.Module:
         return model
 
-    with mock.patch.object(
-        torch,
-        "compile",
-        side_effect=passthrough,
-    ) as compile_model:
+    with mock.patch.object(torch, "compile", side_effect=passthrough) as compile_model:
         cfg.step.compile = PartialConfig(torch.compile)
         method = cfg.make()
         method.fit(windows, validation=windows, dynamics=data.dynamics)

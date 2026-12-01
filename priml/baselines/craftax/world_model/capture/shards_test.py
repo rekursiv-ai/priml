@@ -27,9 +27,7 @@ from priml.baselines.craftax.world_model.archive import (
 )
 from priml.baselines.craftax.world_model.capture import shards
 from priml.baselines.craftax.world_model.capture.env import Captured
-from priml.baselines.craftax.world_model.capture.shards import (
-    ShardWriter,
-)
+from priml.baselines.craftax.world_model.capture.shards import ShardWriter
 from priml.baselines.craftax.world_model.index import floor_trace
 from priml.baselines.craftax.world_model.snapshots import (
     replay_episodes,
@@ -42,10 +40,7 @@ if TYPE_CHECKING:
     from concurrent.futures import Future
     from pathlib import Path
 
-    from priml.baselines.craftax.world_model.archive import (
-        Episode,
-        ReplayEpisode,
-    )
+    from priml.baselines.craftax.world_model.archive import Episode, ReplayEpisode
 
 
 _DECISIONS: Final = 1

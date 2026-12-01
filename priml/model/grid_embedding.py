@@ -30,13 +30,7 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    reduction_cost,
-    traffic,
-)
+from priml.cost import Cost, cost, elementwise_cost, reduction_cost, traffic
 from priml.model.custom_types import ChannelsIn, ChannelsOut, HasResetParameters
 from priml.model.embedding import Embedding
 from priml.model.init import (
@@ -212,12 +206,8 @@ class FactoredPositions(nn.Module):
         )
         num_boxes = (rows // box_rows) * (cols // box_cols)
         width = config.channels_out
-        self.embed_pos_row = nn.Parameter(
-            torch.empty(rows, width, dtype=torch.float32),
-        )
-        self.embed_pos_col = nn.Parameter(
-            torch.empty(cols, width, dtype=torch.float32),
-        )
+        self.embed_pos_row = nn.Parameter(torch.empty(rows, width, dtype=torch.float32))
+        self.embed_pos_col = nn.Parameter(torch.empty(cols, width, dtype=torch.float32))
         self.embed_pos_box = nn.Parameter(
             torch.empty(num_boxes, width, dtype=torch.float32),
         )
@@ -575,24 +565,14 @@ def _token_table(config: GridEmbedding.Config) -> Embedding.Config:
 
 # The initializer's std is divided by ``sqrt(channels_out)`` because the caller
 # multiplies by that factor at runtime; the two cancel to ``init_std``.
-def _table(
-    num_embeddings: int,
-    *,
-    channels_out: int,
-    init_std: float,
-) -> nn.Parameter:
+def _table(num_embeddings: int, *, channels_out: int, init_std: float) -> nn.Parameter:
     """Return a learned table whose REALIZED std is ``init_std`` after rescaling."""
     w = torch.empty(num_embeddings, channels_out, dtype=torch.float32)
     _initialize_table_(w, init_std=init_std, channels_out=channels_out)
     return nn.Parameter(w)
 
 
-def _initialize_table_(
-    table: Tensor,
-    *,
-    init_std: float,
-    channels_out: int,
-) -> None:
+def _initialize_table_(table: Tensor, *, init_std: float, channels_out: int) -> None:
     """Draw an FP32 table initialization and copy it into owned storage."""
     with torch.no_grad():
         initial = (

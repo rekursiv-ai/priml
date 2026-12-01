@@ -39,15 +39,8 @@ from priml.baselines.casmi2026.dreams import (
     keep_count,
     modal_adduct,
 )
-from priml.baselines.casmi2026.dreams_test import (
-    checkpoint_config,
-    source_checkpoint,
-)
-from priml.baselines.casmi2026.fragnet import (
-    FragnetTable,
-    StageA,
-    stage_b_names,
-)
+from priml.baselines.casmi2026.dreams_test import checkpoint_config, source_checkpoint
+from priml.baselines.casmi2026.fragnet import FragnetTable, StageA, stage_b_names
 from priml.baselines.casmi2026.isolated import (
     ELEMENT_MASSES,
     HYDROGEN_MASS,
@@ -232,13 +225,7 @@ def test_identical_structures_relate_on_every_channel() -> None:
 
 
 def test_structures_exclude_donors_and_cap_invalid_formula_distance() -> None:
-    blank = structure(
-        (),
-        (),
-        hashes=(0,) * 8,
-        numbers=(0,) * 8,
-        formula=(-1,),
-    )
+    blank = structure((), (), hashes=(0,) * 8, numbers=(0,) * 8, formula=(-1,))
     values = analog_structure_features(
         [propanol(), propanol()],
         analogs=[ethanol(), replace(blank, graph=None)],
@@ -801,12 +788,7 @@ def test_tree_asset_rejects_pickled_runtime_objects(tmp_path: Path) -> None:
 def test_each_booster_must_declare_the_complete_ranker_feature_order(
     tmp_path: Path,
 ) -> None:
-    payload = pickle.dumps(
-        {
-            "features": ["wrong"],
-            "boosters": [ranker_text(0)],
-        },
-    )
+    payload = pickle.dumps({"features": ["wrong"], "boosters": [ranker_text(0)]})
     path = tmp_path / "ranker.pkl"
     _ = path.write_bytes(payload)
     with pytest.raises(ValueError, match="feature"):
@@ -826,11 +808,7 @@ class PreparedPaths:
             identities or {},
         )
 
-    def paths(
-        self,
-        parent_smiles: str,
-        combo: Combo,
-    ) -> tuple[ProposalPath, ...]:
+    def paths(self, parent_smiles: str, combo: Combo) -> tuple[ProposalPath, ...]:
         """Require a staged pair, including an explicitly empty tuple."""
         return self.rows[parent_smiles, combo]
 
@@ -1013,12 +991,7 @@ def test_support_identity_routes_keep_generated_duplicates_and_known_invalid_key
         known_invalid=(None, None),
     )
     routes: tuple[
-        tuple[
-            Combo | None,
-            Literal["pool", "gen"],
-            Literal["smi", "key"],
-            str | None,
-        ],
+        tuple[Combo | None, Literal["pool", "gen"], Literal["smi", "key"], str | None],
         ...,
     ] = (
         (("a",), "pool", "smi", "pool"),
@@ -1118,22 +1091,14 @@ def test_prior_asset_pin_preserves_all_tables_and_metadata_without_runtime_objec
     path = tmp_path / "prior.pkl"
     path.write_bytes(pickle.dumps(tables))
     seal = hashlib.sha256(path.read_bytes()).hexdigest()
-    loaded = DerivationPriors.load(
-        path,
-        expected_sha256=seal,
-        proposals=proposals,
-    )
+    loaded = DerivationPriors.load(path, expected_sha256=seal, proposals=proposals)
     assert loaded.tables == tables
     assert loaded.proposals is proposals
     assert loaded.p_site("a", (4, 5, 6)) == (
         2.0 + 2.0 * ((3.0 + 2.0 * 0.2) / (30.0 + 2.0))
     ) / (20.0 + 2.0)
     with pytest.raises(RuntimeError, match="hashes to"):
-        _ = DerivationPriors.load(
-            path,
-            expected_sha256="invalid",
-            proposals=proposals,
-        )
+        _ = DerivationPriors.load(path, expected_sha256="invalid", proposals=proposals)
     path.write_bytes(pickle.dumps(Path("forbidden-runtime-object")))
     with pytest.raises(pickle.UnpicklingError, match="plain data"):
         _ = DerivationPriors.load(
@@ -1221,10 +1186,7 @@ def test_complete_paths_keep_invalids_multiplicity_zero_pairs_and_missing_errors
     ):
         with pytest.raises(KeyError, match="unstaged"):
             _ = call()
-    for altered in (
-        [{**requests[0], "terminal_count": 1}, requests[1]],
-        [requests[1]],
-    ):
+    for altered in ([{**requests[0], "terminal_count": 1}, requests[1]], [requests[1]]):
         parquet.write_table(Table.from_pylist(altered), tmp_path / "requests.parquet")
         with pytest.raises(
             ValueError,
@@ -1254,9 +1216,7 @@ def test_complete_paths_keep_invalids_multiplicity_zero_pairs_and_missing_errors
         {"format_version": 2, "rdkit": IDENTITY_RDKIT},
         {"format_version": 1, "rdkit": SIMULATOR_RDKIT},
     ):
-        _ = (tmp_path / "manifest.json").write_text(
-            json_dumps(altered_header),
-        )
+        _ = (tmp_path / "manifest.json").write_text(json_dumps(altered_header))
         with pytest.raises(
             ValueError,
             match=r"^Derivation data requires format 1 and RDKit 2026\.03\.3\.$",
@@ -1740,10 +1700,7 @@ def test_subformulas_enumerate_bounded_hydrogens_and_score_their_peaks() -> None
     for formula, query in (("NaCl", peaks), ("CH4", peaks[:0])):
         assert (
             main_subformula_features(formula, peaks=query, max_out=10).tolist()
-            == [
-                0.0,
-            ]
-            * 4
+            == [0.0] * 4
         )
 
 
@@ -2540,9 +2497,7 @@ def test_seen_keys_are_logged_before_missing_properties_and_mass_checks() -> Non
     assert [
         (row.parent, row.similarity, row.combo, row.kind, row.how, row.identity)
         for row in result.logs
-    ] == [
-        (0, 0.75, ("first", "second"), "pool", "key", "seen"),
-    ]
+    ] == [(0, 0.75, ("first", "second"), "pool", "key", "seen")]
 
 
 class _SeenProducts:

@@ -111,13 +111,7 @@ class WorkerPool:
             for rank in range(world_size):
                 p: BaseProcess = ctx.Process(
                     target=type(self).worker,
-                    args=(
-                        rank,
-                        self.mesh_dims,
-                        port,
-                        queue,
-                        ack_queue,
-                    ),
+                    args=(rank, self.mesh_dims, port, queue, ack_queue),
                     kwargs={"ready_queue": ready_queue},
                 )
                 p.start()

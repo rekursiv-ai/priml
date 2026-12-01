@@ -54,14 +54,10 @@ class ACTLoss:
     class Config(Makes["ACTLoss"], Fig["ACTLoss"]):
         """Token-loss, halt-loss, and ignore-label settings."""
 
-        token_loss: Makeable[TokenLoss] = field(
-            default_factory=StablemaxTokens.Config,
-        )
+        token_loss: Makeable[TokenLoss] = field(default_factory=StablemaxTokens.Config)
         """Per-token loss; default keeps float64 accumulation."""
 
-        halt_loss: Makeable[SimpleLoss] = field(
-            default_factory=_summed_halt_loss,
-        )
+        halt_loss: Makeable[SimpleLoss] = field(default_factory=_summed_halt_loss)
         """Simple summed BCE for source-compatible halt supervision."""
 
         ignore_index: int = -100
@@ -112,11 +108,7 @@ class ACTLoss:
             raise ValueError("ACTLoss expects active with shape [B].")
 
         counted = (labels != self.ignore_index) & active.unsqueeze(-1)
-        token_loss = self.token_loss(
-            logits,
-            labels,
-            ignore_index=self.ignore_index,
-        )
+        token_loss = self.token_loss(logits, labels, ignore_index=self.ignore_index)
         token_loss = torch.where(counted, token_loss, torch.zeros_like(token_loss))
         loss_counts = counted.sum(dim=1)
         normalized_tokens = token_loss / loss_counts.clamp_min(1)[:, None]

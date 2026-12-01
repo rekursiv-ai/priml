@@ -12,13 +12,7 @@ from torch.nn import functional
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    matmul_cost,
-    traffic,
-)
+from priml.cost import Cost, cost, elementwise_cost, matmul_cost, traffic
 from priml.math.custom_types import TensorFn
 from priml.model.custom_types import (
     PreservesGrid,
@@ -314,11 +308,7 @@ class Identity(nn.Identity):
 class Skip(ReadPassthroughMixin, nn.Module, passthrough="inner"):
     """Residual connection: output = x + inner(x, ...)."""
 
-    class Config(
-        ReadWritePassthroughMixin,
-        Fig["Skip"],
-        passthrough="inner",
-    ):
+    class Config(ReadWritePassthroughMixin, Fig["Skip"], passthrough="inner"):
         inner: Makeable[TensorModule] | None = None
         """Submodule to wrap with a residual connection."""
 

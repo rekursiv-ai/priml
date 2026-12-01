@@ -79,13 +79,7 @@ def test_grid_passes_requested_device_to_linspace(
         device: torch.device | str | None = None,
     ) -> torch.Tensor:
         kwargs.update(dtype=dtype, device=device)
-        return original_linspace(
-            start,
-            end,
-            steps=steps,
-            dtype=dtype,
-            device=device,
-        )
+        return original_linspace(start, end, steps=steps, dtype=dtype, device=device)
 
     monkeypatch.setattr(torch, "linspace", linspace)
     grid = euler_maruyama_grid(2, device=torch.device("cpu"))

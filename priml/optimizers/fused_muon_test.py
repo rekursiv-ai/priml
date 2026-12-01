@@ -297,13 +297,7 @@ def test_the_fused_cuda_step_matches_the_torch_stages() -> None:
                     config.ns_coefficients,
                 )
                 scale = aspect_scale(update.shape)
-            apply_update(
-                torch.empty_like(update),
-                master,
-                update,
-                lr=rate,
-                scale=scale,
-            )
+            apply_update(torch.empty_like(update), master, update, lr=rate, scale=scale)
         for ours, theirs in zip(optimizer.master_weights, masters, strict=True):
             torch.testing.assert_close(ours, theirs, rtol=1e-6, atol=1e-5)
         for ours, theirs in zip(optimizer.momentum_buffers, momenta, strict=True):
@@ -361,11 +355,7 @@ def test_group_scalars_rounds_float_rate_and_requires_scalar_values() -> None:
     assert result == (float(torch.tensor(rate, dtype=torch.float32)), 0.5, 1e-7)
 
     for name in ("lr", "momentum", "eps"):
-        group: dict[str, object] = {
-            "lr": rate,
-            "momentum": 0.5,
-            "eps": 1e-7,
-        }
+        group: dict[str, object] = {"lr": rate, "momentum": 0.5, "eps": 1e-7}
         group[name] = None
         with pytest.raises(TypeError):
             _group_scalars(group)
@@ -385,11 +375,7 @@ def test_fused_apply_requires_a_device_rate() -> None:
 def test_cuda_wrappers_execute_their_torch_reference_stages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def run_nesterov(
-        *args: object,
-        grid: tuple[int, ...],
-        **kwargs: object,
-    ) -> None:
+    def run_nesterov(*args: object, grid: tuple[int, ...], **kwargs: object) -> None:
         gradient, buffer, update, coefficient, momentum, count = cast(
             tuple[Tensor, Tensor, Tensor, Tensor, float, int],
             args,
@@ -403,11 +389,7 @@ def test_cuda_wrappers_execute_their_torch_reference_stages(
             nesterov(gradient, buffer, coefficient=coefficient, momentum=momentum),
         )
 
-    def run_normalize(
-        *args: object,
-        grid: tuple[int, ...],
-        **kwargs: object,
-    ) -> None:
+    def run_normalize(*args: object, grid: tuple[int, ...], **kwargs: object) -> None:
         matrix, output, norm, eps, count = cast(
             tuple[Tensor, Tensor, Tensor, float, int],
             args,
@@ -419,11 +401,7 @@ def test_cuda_wrappers_execute_their_torch_reference_stages(
         assert (count, block, num_warps) == (matrix.numel(), 1024, 4)
         output.copy_(normalize(matrix, norm=norm, eps=eps))
 
-    def run_apply(
-        *args: object,
-        grid: tuple[int, ...],
-        **kwargs: object,
-    ) -> None:
+    def run_apply(*args: object, grid: tuple[int, ...], **kwargs: object) -> None:
         update, master, parameter, lr, scale, count = cast(
             tuple[Tensor, Tensor, Tensor, Tensor, float, int],
             args,

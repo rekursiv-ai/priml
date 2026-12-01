@@ -29,10 +29,7 @@ if TYPE_CHECKING:
 
     import pyarrow as pa
 
-    from priml.baselines.casmi2026.custom_types import (
-        IdentityRow,
-        MetricIdentity,
-    )
+    from priml.baselines.casmi2026.custom_types import IdentityRow, MetricIdentity
 else:
     from wrapt import lazy_import
 
@@ -225,10 +222,7 @@ def prepare_identity(
     with parquet.ParquetWriter(destination / "molecules.parquet", schema) as writer:
         for batch in source.iter_batches(batch_size=batch_rows, columns=["smiles"]):
             rows: list[dict[str, object]] = []
-            for value in from_plain(
-                batch.column(0).to_pylist(),
-                list[str],
-            ):
+            for value in from_plain(batch.column(0).to_pylist(), list[str]):
                 row, fingerprint = chemistry.record(value)
                 rows.append(dict(row))
                 fingerprints[index] = fingerprint

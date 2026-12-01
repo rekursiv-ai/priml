@@ -586,10 +586,7 @@ def test_sieve_tail_search_preserves_non_escalated_policy() -> None:
 def test_modal_tail_preserves_dtype_sentinel_and_survivor_order() -> None:
     first = torch.full((3, 5), 2, dtype=torch.float32)
     second = torch.full((2, 5), 3, dtype=torch.float32)
-    collected = [
-        (torch.tensor([0, 1, 2]), first),
-        (torch.tensor([1, 2]), second),
-    ]
+    collected = [(torch.tensor([0, 1, 2]), first), (torch.tensor([1, 2]), second)]
     result = _modal_tail(collected, torch.tensor([2, 1, 3]))
 
     assert result.dtype == torch.float32
@@ -634,12 +631,7 @@ def test_qsel_grids_keep_each_puzzles_highest_q_hypothesis(
     with monkeypatch.context() as patch:
         for start in starts:
             patch.setattr(model, "init_z", partial(_fixed_start, slow, start))
-            out, _ = family_rollout(
-                model,
-                media,
-                step_kwargs={},
-                max_steps=2,
-            )
+            out, _ = family_rollout(model, media, step_kwargs={}, max_steps=2)
             expected_grids.append(out["logits"].argmax(dim=-1))
             expected_q.append(out["q_halt"].float())
     pick = torch.stack(expected_q).argmax(dim=0)
@@ -754,10 +746,7 @@ def test_fitted_sieve_roots_an_unrooted_member_at_scratch(
         del fit, config
         raise _FitAttemptedError
 
-    monkeypatch.setattr(
-        "priml.baselines.sudoku.sieve.resolve_working_dir",
-        resolve,
-    )
+    monkeypatch.setattr("priml.baselines.sudoku.sieve.resolve_working_dir", resolve)
     monkeypatch.setattr(VerifierFit, "__init__", fit_init)
     with pytest.raises(_FitAttemptedError):
         cfg.make().run()

@@ -261,11 +261,7 @@ class TarFileHandle:
         """Build a name -> (data_offset, size, TarInfo) index over every member."""
         with tarfile.open(self.path) as tar:
             for member in tar.getmembers():
-                self._index[member.name] = (
-                    member.offset_data,
-                    member.size,
-                    member,
-                )
+                self._index[member.name] = (member.offset_data, member.size, member)
 
     def _get_tarfile(self) -> tarfile.TarFile:
         """Get thread-local tarfile handle (standard mode only)."""

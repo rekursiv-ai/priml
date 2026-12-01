@@ -9,10 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from priml.baselines.wellbore_geology.data import (
-    ExpandPrediction,
-    PredictionRows,
-)
+from priml.baselines.wellbore_geology.data import ExpandPrediction, PredictionRows
 from priml.baselines.wellbore_geology.metrics import PooledRMSE
 
 
@@ -38,10 +35,7 @@ def _meta(count: int, target: list[float]) -> dict[str, object]:
 
 def test_rmse_pools_rows_instead_of_averaging_batches() -> None:
     metric = _metric()
-    metric.update(
-        torch.tensor([[2.0, 4.0, 2.0]]),
-        meta=[_meta(3, [1.0, 2.0, 5.0])],
-    )
+    metric.update(torch.tensor([[2.0, 4.0, 2.0]]), meta=[_meta(3, [1.0, 2.0, 5.0])])
     saved = metric.state_dict()
     metric.reset()
     with pytest.raises(ValueError, match="scored rows"):

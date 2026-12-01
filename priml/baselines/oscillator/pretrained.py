@@ -78,10 +78,7 @@ class ModelFiles:
     def __init__(self, config: Config) -> None:
         self.config = config
         self.directory = config.directory.expanduser().resolve()
-        record = json_loads(
-            (self.directory / "source.json").read_text(),
-            AssetManifest,
-        )
+        record = json_loads((self.directory / "source.json").read_text(), AssetManifest)
         if (
             record["model_id"] != config.model_id
             or record["revision"] != config.revision
@@ -264,7 +261,5 @@ class PretrainedForecast:
         result = self.pipeline(media, horizon=self.horizon)
         expected = (len(media), self.horizon, STATE_CHANNELS)
         if result.shape != expected:
-            raise ValueError(
-                "The pretrained forecast must match the target geometry.",
-            )
+            raise ValueError("The pretrained forecast must match the target geometry.")
         return result

@@ -271,9 +271,7 @@ def test_clamps_check_low_before_high_like_c() -> None:
         np.float32(0.25),
         np.float32(0.0),
         np.float32(1.0),
-    ) == np.float32(
-        0.25,
-    )
+    ) == np.float32(0.25)
 
 
 @pytest.mark.parametrize(
@@ -319,9 +317,7 @@ def _kernel_modules_outside_game() -> dict[str, ast.Module]:
             continue
         text = path.read_text(encoding="utf-8")
         if "@jit" in text:
-            modules[".".join(("priml.baselines.craftax", *parts))] = ast.parse(
-                text,
-            )
+            modules[".".join(("priml.baselines.craftax", *parts))] = ast.parse(text)
     return modules
 
 

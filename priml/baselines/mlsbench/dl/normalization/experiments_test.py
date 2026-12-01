@@ -88,10 +88,7 @@ def test_a_fork_changes_only_the_norm(
     factory: ExperimentFactory[VisionTrainLoop],
     parent: ExperimentFactory[VisionTrainLoop],
 ) -> None:
-    assert changed_fields(parent(), factory()) == {
-        "experiment_name",
-        "step.model.norm",
-    }
+    assert changed_fields(parent(), factory()) == {"experiment_name", "step.model.norm"}
 
 
 def test_exp004_is_exp000_at_resnet110_depth() -> None:

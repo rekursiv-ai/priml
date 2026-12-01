@@ -271,11 +271,7 @@ def test_attention_inner_width_decoupled_from_residual():
     ``proj_outs`` map inner -> residual. The block builds and forwards.
     """
     cfg = _cfg()
-    cfg.attn = MultiStreamAttention.Config(
-        channels_in=64,
-        num_heads=4,
-        channels_head=8,
-    )
+    cfg.attn = MultiStreamAttention.Config(channels_in=64, num_heads=4, channels_head=8)
     m = cfg.make()
     assert m.attn.proj_outs[0].weight.shape == (64, 4 * 8)
     y0, y1 = m([torch.randn(2, 8, 64), torch.randn(2, 12, 64)])
@@ -351,12 +347,7 @@ def test_native_stream_loading_matches_transformer_and_freezes_independently() -
     mixed = cfg.make()
     randomize_parameters(mixed, seed=11, std=0.2)
     mixed.load_stream(0, source=source)
-    frozen = [
-        mixed.norms1[0],
-        mixed.norms2[0],
-        mixed.ffns[0],
-        mixed.attn.streams[0],
-    ]
+    frozen = [mixed.norms1[0], mixed.norms2[0], mixed.ffns[0], mixed.attn.streams[0]]
     for module in frozen:
         module.requires_grad_(False)
     state = mixed.state_dict()
@@ -380,10 +371,7 @@ def test_native_stream_loading_matches_transformer_and_freezes_independently() -
     assert ffn1.up_proj.weight.grad.abs().sum() > 0
     torch.optim.SGD(mixed.parameters(), lr=0.1).step()
     assert torch.equal(before["ffns.0.up_proj.weight"], ffn0.up_proj.weight)
-    assert not torch.equal(
-        before["ffns.1.up_proj.weight"],
-        ffn1.up_proj.weight,
-    )
+    assert not torch.equal(before["ffns.1.up_proj.weight"], ffn1.up_proj.weight)
 
 
 def test_mixed_conditioning_has_no_unconditioned_parameters() -> None:

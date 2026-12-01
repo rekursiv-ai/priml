@@ -114,12 +114,7 @@ def lazy_assume_constant_result[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
 
 
 @lazy_assume_constant_result
-def trace_compile(
-    key: str,
-    *,
-    max_compiles: int = -1,
-    always_log: bool = False,
-) -> int:
+def trace_compile(key: str, *, max_compiles: int = -1, always_log: bool = False) -> int:
     """Track and optionally limit recompilations. Safe to call from compiled code.
 
     Call this inside a compiled function to record each (re)compilation.

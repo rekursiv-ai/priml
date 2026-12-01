@@ -66,10 +66,7 @@ class TestLazyTorchCompile:
     def test_parameterized_decorator(self) -> None:
         calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
-        def _tracking_compile(
-            *args: object,
-            **kwargs: object,
-        ) -> Callable[..., object]:
+        def _tracking_compile(*args: object, **kwargs: object) -> Callable[..., object]:
             calls.append((args, kwargs))
             return _identity
 
@@ -108,10 +105,7 @@ class TestLazyTorchCompile:
 
 class TestLazyAssumeConstantResult:
     def test_defers_and_calls(self) -> None:
-        with patch(
-            "priml.compile.torch.compiler.assume_constant_result",
-            _identity,
-        ):
+        with patch("priml.compile.torch.compiler.assume_constant_result", _identity):
 
             @lazy_assume_constant_result
             def f(x: int) -> int:

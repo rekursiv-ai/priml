@@ -308,16 +308,10 @@ def test_logits_weigh_the_single_and_merged_populations_equally() -> None:
     assert logits.tolist() == [4.0, 2.0]
 
 
-def _screen_inputs(
-    tmp_path: Path,
-) -> tuple[PubChemStore, PubChemTable, CandidatePool]:
+def _screen_inputs(tmp_path: Path) -> tuple[PubChemStore, PubChemTable, CandidatePool]:
     write_pubchem_table(tmp_path, rows=chemistry_rows())
     write_store(tmp_path)
-    return (
-        PubChemStore.load(tmp_path),
-        PubChemTable(tmp_path),
-        tiny_pubchem_pool(),
-    )
+    return (PubChemStore.load(tmp_path), PubChemTable(tmp_path), tiny_pubchem_pool())
 
 
 def test_run_requires_exactly_two_models(tmp_path: Path) -> None:
@@ -406,13 +400,7 @@ def test_run_converts_integer_precursors_in_double_precision_and_names_the_query
 
     monkeypatch.setattr(PubChemScreen, "probe", probe)
     spectra: list[SpectrumRequest] = [
-        {
-            "mz": [25.0],
-            "it": [1.0],
-            "prec": 2**62,
-            "adduct": "[M+2H]2+",
-            "mode": 1,
-        },
+        {"mz": [25.0], "it": [1.0], "prec": 2**62, "adduct": "[M+2H]2+", "mode": 1},
     ]
     with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
         result = screen.run(
@@ -494,9 +482,7 @@ def test_prepared_rows_require_every_field_and_preserve_first_duplicate(
         "ecfp4_bits": 4096,
     }
     for name, value in (("raw_bits", 16_552), ("ecfp4_bits", 4095)):
-        (tmp_path / "manifest.json").write_text(
-            json_dumps(header | {name: value}),
-        )
+        (tmp_path / "manifest.json").write_text(json_dumps(header | {name: value}))
         with pytest.raises(
             ValueError,
             match=r"^PubChem data requires complete",
@@ -711,13 +697,7 @@ def test_pubchem_pool_and_popularity_promotions_keep_full_precision(
     pool = replace(pool, packed=np.array([[0b11100000]] * 3, np.uint8))
     logits = np.array([1e8, 1, -1e8, 0, 0, 0, 0], np.float32)
     assert (
-        best_pool_fz(
-            pool,
-            target=100.0,
-            logits=logits,
-            ppm=10.0,
-            fallback_ppm=30.0,
-        )
+        best_pool_fz(pool, target=100.0, logits=logits, ppm=10.0, fallback_ppm=30.0)
         == 1.0
     )
     write_pubchem_table(tmp_path, rows=chemistry_rows())
@@ -753,9 +733,7 @@ def test_pubchem_pool_and_popularity_promotions_keep_full_precision(
     assert result[4].get("top_pop") == 1.0 + 2**-11
 
 
-def test_screening_edges_keep_the_mask_union_and_limit(
-    tmp_path: Path,
-) -> None:
+def test_screening_edges_keep_the_mask_union_and_limit(tmp_path: Path) -> None:
     strings = write_pubchem_table(tmp_path, rows=chemistry_rows())
     raw = np.zeros((len(strings), 16_551), np.uint8)
     raw[strings.index("CCN"), :3] = 1

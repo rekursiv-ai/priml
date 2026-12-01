@@ -21,13 +21,8 @@ from torch import Tensor
 import torch
 
 from priml.baselines.mlsbench.dl.vision import reference
-from priml.baselines.mlsbench.dl.vision.data import (
-    normalize,
-    pad_crop_flip_normalize,
-)
-from priml.baselines.mlsbench.dl.vision.train_step import (
-    LossContext,
-)
+from priml.baselines.mlsbench.dl.vision.data import normalize, pad_crop_flip_normalize
+from priml.baselines.mlsbench.dl.vision.train_step import LossContext
 from priml.baselines.mlsbench.tl.membership_inference_defense.data import (
     SPLITS,
     member_split,

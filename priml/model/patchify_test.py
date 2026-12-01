@@ -22,30 +22,19 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 
 def test_patchify_config_pprint() -> None:
     config = Patchify.Config(channels_in=2, patch_size=[2, 3])
-    assert_pprint_golden(
-        test_file=__file__,
-        name="patchify",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="patchify", config=config)
 
 
 def test_unpatchify_config_pprint() -> None:
     config = Unpatchify.Config(channels_out=2, patch_size=[2, 3])
-    assert_pprint_golden(
-        test_file=__file__,
-        name="unpatchify",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="unpatchify", config=config)
 
 
 def test_patchify_bfb() -> None:
     assert_bfb_against_golden(
         golden_dir=_CWD / "testdata",
         golden_name="patchify",
-        build_module=lambda: Patchify.Config(
-            channels_in=2,
-            patch_size=[2, 3],
-        ).make(),
+        build_module=lambda: Patchify.Config(channels_in=2, patch_size=[2, 3]).make(),
         build_input=lambda: weyl_randn(2, 3, 4, 6),
         seed=0,
     )
@@ -93,26 +82,15 @@ def test_patchify_channels():
 
     ucfg = Unpatchify.Config(channels_out=3, patch_size=[2, 3]).finalize()
     assert ucfg.channels_in == 18
-    reverse_unpatch = Unpatchify.Config(
-        channels_in=18,
-        patch_size=[2, 3],
-    ).finalize()
+    reverse_unpatch = Unpatchify.Config(channels_in=18, patch_size=[2, 3]).finalize()
     assert reverse_unpatch.channels_out == 3
 
 
 def test_patchify_rejects_inconsistent_channel_boundaries() -> None:
     with pytest.raises(ValueError, match="channels_out=47 must equal"):
-        Patchify.Config(
-            channels_in=3,
-            channels_out=47,
-            patch_size=[2, 3],
-        ).finalize()
+        Patchify.Config(channels_in=3, channels_out=47, patch_size=[2, 3]).finalize()
     with pytest.raises(ValueError, match="channels_in=47 must equal"):
-        Unpatchify.Config(
-            channels_in=47,
-            channels_out=3,
-            patch_size=[2, 3],
-        ).finalize()
+        Unpatchify.Config(channels_in=47, channels_out=3, patch_size=[2, 3]).finalize()
 
 
 def test_patchify_rejects_channels_indivisible_by_patch() -> None:

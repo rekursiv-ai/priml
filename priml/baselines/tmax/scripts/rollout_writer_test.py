@@ -174,9 +174,7 @@ def test_an_intent_offset_past_the_shard_end_is_refused(tmp_path: Path) -> None:
         RolloutWriter(tmp_path, "mock")
 
 
-def test_intent_loading_checks_duplicates_by_step(
-    tmp_path: Path,
-) -> None:
+def test_intent_loading_checks_duplicates_by_step(tmp_path: Path) -> None:
     writer = RolloutWriter(tmp_path, "mock")
     _write_json(
         _intent(tmp_path, 1),
@@ -216,10 +214,7 @@ def test_incomplete_steps_refuse_an_interrupted_final_record(tmp_path: Path) -> 
     "field",
     ["records_per_update", "sample_indices", "prompt_loader_state_after"],
 )
-def test_a_marker_with_a_broken_contract_is_refused(
-    tmp_path: Path,
-    field: str,
-) -> None:
+def test_a_marker_with_a_broken_contract_is_refused(tmp_path: Path, field: str) -> None:
     writer = RolloutWriter(tmp_path, "mock")
     writer.write_live(0, _records(0), prompt_loader_state_after={"position": 1})
     marker = json_loads(_marker(tmp_path, 0).read_bytes(), dict[str, object])

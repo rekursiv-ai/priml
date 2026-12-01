@@ -56,10 +56,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from priml.baselines.craftax.game.state import Array1, EnvState, Records
-    from priml.baselines.craftax.game.world_gen import (
-        DungeonConfig,
-        SmoothGenConfig,
-    )
+    from priml.baselines.craftax.game.world_gen import DungeonConfig, SmoothGenConfig
 
 
 @pytest.fixture(autouse=True)

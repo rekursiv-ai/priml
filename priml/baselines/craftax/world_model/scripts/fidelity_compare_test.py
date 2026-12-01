@@ -15,16 +15,9 @@ import pytest
 
 from priml.baselines.craftax.world_model.metric import MODALITIES
 from priml.baselines.craftax.world_model.schema import craftax_schema
-from priml.baselines.craftax.world_model.scripts import (
-    fidelity,
-    fidelity_compare,
-)
-from priml.baselines.craftax.world_model.scripts.dream_eval_test import (
-    without_decoding,
-)
-from priml.baselines.craftax.world_model.scripts.fidelity_test import (
-    validation_corpus,
-)
+from priml.baselines.craftax.world_model.scripts import fidelity, fidelity_compare
+from priml.baselines.craftax.world_model.scripts.dream_eval_test import without_decoding
+from priml.baselines.craftax.world_model.scripts.fidelity_test import validation_corpus
 from priml.baselines.craftax.world_model.testing import tiny_model
 
 

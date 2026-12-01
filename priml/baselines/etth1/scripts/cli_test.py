@@ -24,10 +24,7 @@ def test_module_entry_point(
 ) -> None:
     monkeypatch.setattr(sys, "argv", [script, argument])
     with pytest.raises(SystemExit) as result:
-        runpy.run_module(
-            f"priml.baselines.etth1.scripts.{script}",
-            run_name="__main__",
-        )
+        runpy.run_module(f"priml.baselines.etth1.scripts.{script}", run_name="__main__")
     assert result.value.code == status
     captured = capsys.readouterr()
     assert "usage:" in captured.out + captured.err

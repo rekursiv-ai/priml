@@ -11,10 +11,7 @@ import pytest
 
 from priml.baselines.mlsbench.dl.vision.data import Cifar100Data
 from priml.baselines.mlsbench.dl.vision.experiments import exp000
-from priml.baselines.mlsbench.dl.vision.experiments_test import (
-    shrink,
-    write_dataset,
-)
+from priml.baselines.mlsbench.dl.vision.experiments_test import shrink, write_dataset
 from priml.baselines.mlsbench.dl.vision.train_loop import VisionLoop
 from priml.baselines.mlsbench.dl.vision.train_step import VisionTrainStep
 from priml.train.epoch_loop import EpochTrainLoop, first_periodic_and_last

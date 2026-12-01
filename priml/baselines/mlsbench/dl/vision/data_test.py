@@ -466,13 +466,7 @@ class _FakeFashionMNIST:
 
     # Square: data.resized, which prepare calls, resizes only square images.
     data: ClassVar = (
-        (torch.arange(3 * 28 * 28) * 37 % 251)
-        .to(torch.uint8)
-        .reshape(
-            3,
-            28,
-            28,
-        )
+        (torch.arange(3 * 28 * 28) * 37 % 251).to(torch.uint8).reshape(3, 28, 28)
     )
     targets: ClassVar = torch.tensor([4, 0, 9])
 

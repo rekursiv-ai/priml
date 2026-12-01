@@ -18,11 +18,7 @@ import torch
 
 from priml.baselines.convextok import scaling
 from priml.baselines.convextok.program import LinearProgram
-from priml.baselines.convextok.scaling import (
-    _divide_by_root,
-    bound_norm,
-    scale_program,
-)
+from priml.baselines.convextok.scaling import _divide_by_root, bound_norm, scale_program
 
 
 def test_divide_by_root_divides_positive_unit_and_preserves_zero() -> None:
@@ -35,10 +31,7 @@ def test_divide_by_root_divides_positive_unit_and_preserves_zero() -> None:
 
 
 def test_ruiz_and_pock_chambolle_use_row_and_column_scales_in_order() -> None:
-    scaled = scale_program(
-        _program([[2.0, 1.0], [0.0, 8.0]]),
-        ruiz_iterations=2,
-    )
+    scaled = scale_program(_program([[2.0, 1.0], [0.0, 8.0]]), ruiz_iterations=2)
     row_scale = torch.ones(2, dtype=torch.float64)
     column_scale = torch.ones(2, dtype=torch.float64)
     values = torch.tensor([2.0, 1.0, 8.0], dtype=torch.float64)
@@ -71,11 +64,7 @@ def test_zero_column_scale_replaces_both_variable_bounds(
         return torch.zeros_like(scale)
 
     monkeypatch.setattr(scaling, "_divide_by_root", zero_scale)
-    program = _program(
-        [[1.0, 0.0], [0.0, 1.0]],
-        lower=[2.0, 3.0],
-        upper=[4.0, 5.0],
-    )
+    program = _program([[1.0, 0.0], [0.0, 1.0]], lower=[2.0, 3.0], upper=[4.0, 5.0])
     scaled = scale_program(program, ruiz_iterations=0)
     assert scaled.column_scale.tolist() == [0.0, 0.0]
     assert scaled.program.lower.tolist() == [0.0, 0.0]
@@ -286,9 +275,7 @@ def _program(
     return LinearProgram(
         crow_indices=torch.cat(
             [torch.zeros(1, dtype=torch.int64), counts.cumsum(0)],
-        ).to(
-            torch.int32,
-        ),
+        ).to(torch.int32),
         col_indices=entry_columns.to(torch.int32),
         values=matrix[entry_rows, entry_columns],
         num_columns=columns,

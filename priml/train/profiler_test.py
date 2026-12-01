@@ -311,16 +311,11 @@ class TestPhaseTimerEnabled:
     ) -> None:
         timer = _phase_timer_config(enabled=True).make()
         timer._start_time = 100.0
-        monkeypatch.setattr(
-            "priml.train.profiler.time.perf_counter",
-            lambda: 110.0,
-        )
+        monkeypatch.setattr("priml.train.profiler.time.perf_counter", lambda: 110.0)
 
         assert timer.summary()["total"] == 10.0
 
-    def test_timing_metrics_flatten_paths_without_double_counting(
-        self,
-    ) -> None:
+    def test_timing_metrics_flatten_paths_without_double_counting(self) -> None:
         timer = _phase_timer_config(enabled=True).make()
 
         assert timer._timing_metrics(
@@ -383,10 +378,7 @@ class TestPhaseTimerEnabled:
         tracker = _TrackerMock()
         timer.reset_interval()
         timer._interval_started_at = 100.0
-        monkeypatch.setattr(
-            "priml.train.profiler.time.perf_counter",
-            lambda: 110.0,
-        )
+        monkeypatch.setattr("priml.train.profiler.time.perf_counter", lambda: 110.0)
         timer.record("train_batch_fetch", 1.0)
         timer.record("train_step", 2.0)
         timer.record("train_step", 3.0)
@@ -430,10 +422,7 @@ class TestPhaseTimerEnabled:
         timer = _phase_timer_config(enabled=True).make()
         tracker = _TrackerMock()
         timer._start_time = 100.0
-        monkeypatch.setattr(
-            "priml.train.profiler.time.perf_counter",
-            lambda: 110.0,
-        )
+        monkeypatch.setattr("priml.train.profiler.time.perf_counter", lambda: 110.0)
         timer.record("train_step", 3.0)
         timer.record("train_step", 2.0)
 
@@ -491,10 +480,7 @@ class TestPhaseTimerLogging:
         timer._start_time = 109.5
         timer._phases.update({"alpha": 0.25, "beta": 0.15})
         timer._counts.update({"alpha": 2, "beta": 1})
-        monkeypatch.setattr(
-            "priml.train.profiler.time.perf_counter",
-            lambda: 110.0,
-        )
+        monkeypatch.setattr("priml.train.profiler.time.perf_counter", lambda: 110.0)
 
         with caplog.at_level(logging.INFO):
             timer.log_summary()
@@ -520,10 +506,7 @@ class TestPhaseTimerLogging:
         timer._start_time = 100.0
         timer._phases["phase"] = 1.0
         timer._counts["phase"] = 1
-        monkeypatch.setattr(
-            "priml.train.profiler.time.perf_counter",
-            lambda: 100.0,
-        )
+        monkeypatch.setattr("priml.train.profiler.time.perf_counter", lambda: 100.0)
 
         with caplog.at_level(logging.INFO):
             timer.log_summary()
@@ -569,10 +552,7 @@ class TestPhaseTimerHeartbeat:
         with timer.phase("slow"):
             assert heartbeats.seen.wait(5)
 
-    def test_no_heartbeat_for_fast_phase(
-        self,
-        caplog: pytest.LogCaptureFixture,
-    ):
+    def test_no_heartbeat_for_fast_phase(self, caplog: pytest.LogCaptureFixture):
         timer = _phase_timer_config(heartbeat_interval_sec=0.5).make()
         with caplog.at_level(logging.INFO), timer.phase("fast"):
             pass
@@ -632,14 +612,8 @@ class TestPhaseTimerHeartbeat:
             del interval, callback
             return timer
 
-        monkeypatch.setattr(
-            "priml.train.profiler.threading.Timer",
-            make_timer,
-        )
-        monkeypatch.setattr(
-            "priml.train.profiler.time.perf_counter",
-            lambda: 102.0,
-        )
+        monkeypatch.setattr("priml.train.profiler.threading.Timer", make_timer)
+        monkeypatch.setattr("priml.train.profiler.time.perf_counter", lambda: 102.0)
         heartbeat = _PhaseHeartbeat("work", start=100.0, interval_sec=1.0)
 
         assert heartbeat._stopped is False
@@ -1091,10 +1065,7 @@ class TestTorchProfilingWorkingDir:
 
     def test_explicit_path_working_dir_is_literal(self, tmp_path: Path) -> None:
         working_dir = tmp_path / "profiling"
-        config = TorchProfiler.Config(
-            torch_profile=False,
-            working_dir=working_dir,
-        )
+        config = TorchProfiler.Config(torch_profile=False, working_dir=working_dir)
 
         assert config.make().working_dir == working_dir
 
@@ -1259,10 +1230,7 @@ class TestTorchProfilerWindow:
             profiling.on_step_end(2)
 
         fake.cuda.memory._record_memory_history.assert_has_calls(
-            [
-                call(),
-                call(enabled=None),
-            ],
+            [call(), call(enabled=None)],
         )
         assert fake.cuda.memory._record_memory_history.call_count == 3
         assert fake.cuda.memory._dump_snapshot.call_count == 2
@@ -1295,11 +1263,7 @@ class TestTorchProfilerWindow:
 
     @pytest.mark.parametrize(
         ("ranks", "rank", "suffix"),
-        [
-            (None, 3, "_rank_3"),
-            ([0], 0, ""),
-            ([0, 1], 1, "_rank_1"),
-        ],
+        [(None, 3, "_rank_3"), ([0], 0, ""), ([0, 1], 1, "_rank_1")],
         ids=["all_ranks", "single_rank", "several_ranks"],
     )
     def test_rank_suffix_disambiguates_multi_rank_traces(
@@ -1420,10 +1384,7 @@ class TestPhaseTimerCudaPaths:
 
 
 class TestTorchProfilerCleanup:
-    def test_completed_window_cleanup_does_not_stop_again(
-        self,
-        tmp_path: Path,
-    ) -> None:
+    def test_completed_window_cleanup_does_not_stop_again(self, tmp_path: Path) -> None:
         """Cleanup must not stop an already-stopped profiler again."""
         config = TorchProfiler.Config(
             torch_profile=False,

@@ -28,9 +28,7 @@ from priml.baselines.motor_imagery.data import (
     subject_id,
     write_submission,
 )
-from priml.baselines.motor_imagery.testing import (
-    source_preprocessing,
-)
+from priml.baselines.motor_imagery.testing import source_preprocessing
 
 
 if TYPE_CHECKING:
@@ -144,11 +142,7 @@ def test_notch_zeroes_its_center_and_passes_dc_and_nyquist(
     quality: float,
     sample_rate: float,
 ) -> None:
-    numerator, denominator = _notch(
-        center_hz,
-        quality=quality,
-        sample_rate=sample_rate,
-    )
+    numerator, denominator = _notch(center_hz, quality=quality, sample_rate=sample_rate)
     assert numerator[0] == numerator[2]
     assert denominator[0] == 1
     assert denominator[1] == numerator[1]
@@ -324,9 +318,7 @@ def test_csv_inference_pads_short_cues_and_rejects_missing_cues(tmp_path: Path) 
 
 def test_loaders_and_checkpoint_contract() -> None:
     cfg = WindowData.Config()
-    trials = [
-        Trial(subject="S002", trial_id=0, label=1, windows=torch.zeros(5, 3, 7)),
-    ]
+    trials = [Trial(subject="S002", trial_id=0, label=1, windows=torch.zeros(5, 3, 7))]
     cfg.batch_size = 2
     dataset = WindowData(cfg.finalized(), trials=trials)
     loader = dataset.train_dataloader()

@@ -31,9 +31,7 @@ from priml.baselines.mlsbench.dl.regularization.experiments import (
     exp010,
     exp011,
 )
-from priml.baselines.mlsbench.dl.regularization.train_step import (
-    RegularizedTrainStep,
-)
+from priml.baselines.mlsbench.dl.regularization.train_step import RegularizedTrainStep
 from priml.baselines.mlsbench.dl.vision import (
     experiments as vision_experiments,
     settings,

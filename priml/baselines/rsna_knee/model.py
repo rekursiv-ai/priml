@@ -723,19 +723,14 @@ class R7(nn.Module):
             span,
             [0, 1],
             [0, 2],
-        ) / counts.clamp_min(
-            1,
-        )
+        ) / counts.clamp_min(1)
         plane_series = (
             torch.einsum(membership, [0, 1, 2], meta[..., 7].float(), [0, 1], [0, 2])
             / counts.clamp_min(1)
         ).round()
         extents = series_means * span_series[..., None]
         planes = [
-            extents.masked_fill(
-                ~(plane_series == plane)[..., None],
-                0.0,
-            ).amax(1)
+            extents.masked_fill(~(plane_series == plane)[..., None], 0.0).amax(1)
             for plane in (0, 1, 2)
         ]
         sagittal, coronal, axial = planes
@@ -1019,12 +1014,7 @@ class FindingAttention(nn.Module):
             attention = rows * findings
             pooled = batch_size * findings * width
             return (
-                cost(
-                    config.norm,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
+                cost(config.norm, seq_len=seq_len, batch_size=batch_size, dtype=dtype)
                 + cost(
                     config.proj_in,
                     seq_len=seq_len,
@@ -1489,9 +1479,7 @@ class ImageNetEncoder(nn.Module):
     """Load an acquired ImageNet checkpoint, removing only its final classifier."""
 
     class Config(Fig["ImageNetEncoder"]):
-        backbone: Makeable[nn.Module] = field(
-            default_factory=TinyConvNeXt.Config,
-        )
+        backbone: Makeable[nn.Module] = field(default_factory=TinyConvNeXt.Config)
         """ConvNeXt architecture before its ImageNet classifier is removed."""
 
         base_dir: Path | str | None = None

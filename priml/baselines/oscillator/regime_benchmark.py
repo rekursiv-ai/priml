@@ -82,9 +82,7 @@ class RegimeFamily:
         """Result label, not an implementation selector."""
 
         domain: DynamicsDomain.Config | HiddenDomain.Config | ForcedDomain.Config = (
-            field(
-                default_factory=DynamicsDomain.Config,
-            )
+            field(default_factory=DynamicsDomain.Config)
         )
         """Coefficients sampled after the observed change."""
 

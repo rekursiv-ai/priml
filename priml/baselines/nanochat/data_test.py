@@ -127,10 +127,7 @@ def corpus(tmp_path: Path) -> Path:
         pat_str=r".",
         mergeable_ranks=ranks,
         special_tokens={
-            name: len(ranks) + index
-            for index, name in enumerate(
-                RESERVED,
-            )
+            name: len(ranks) + index for index, name in enumerate(RESERVED)
         },
     )
     directory = tmp_path / "tokenizer"
@@ -148,10 +145,7 @@ def corpus(tmp_path: Path) -> Path:
     np.save(directory / "token_bytes.npy", lengths)
     (directory / "tokenizer_recipe.json").write_text(
         json.dumps(
-            {
-                "bos_token": BOS,
-                "token_bytes_sha256": token_bytes_fingerprint(lengths),
-            },
+            {"bos_token": BOS, "token_bytes_sha256": token_bytes_fingerprint(lengths)},
         ),
     )
     # Lengths 1..8 encoded as repeated distinct characters, so a row states
@@ -420,12 +414,7 @@ def test_the_byte_table_travels_with_the_batch(corpus: Path) -> None:
     assert batch["token_bytes"].shape == (VOCAB,)
     # Reserved tokens carry no bytes, which is what keeps document boundaries
     # out of the denominator.
-    assert (
-        int(
-            batch["token_bytes"][-len(RESERVED) :].sum(),
-        )
-        == 0
-    )
+    assert int(batch["token_bytes"][-len(RESERVED) :].sum()) == 0
 
 
 def test_an_evaluation_extent_that_is_not_whole_batches_is_rejected(
@@ -444,9 +433,7 @@ def test_zero_evaluation_extent_is_rejected(corpus: Path) -> None:
         _data(corpus, eval_tokens=0)
 
 
-def test_sub_batch_evaluation_extent_uses_whole_batch_diagnostic(
-    corpus: Path,
-) -> None:
+def test_sub_batch_evaluation_extent_uses_whole_batch_diagnostic(corpus: Path) -> None:
     with pytest.raises(
         ValueError,
         match=r"^eval_tokens=1 must be positive and a whole number of eval batches of 32 tokens; otherwise the reported score covers a different token count than it names\.$",
@@ -632,9 +619,7 @@ def test_a_negative_byte_length_is_rejected(corpus: Path) -> None:
 
 
 def test_a_fractional_byte_table_is_rejected(corpus: Path) -> None:
-    lengths = _load_array(corpus / "tokenizer" / "token_bytes.npy").astype(
-        np.float64,
-    )
+    lengths = _load_array(corpus / "tokenizer" / "token_bytes.npy").astype(np.float64)
     lengths[3] = 1.5
     np.save(corpus / "tokenizer" / "token_bytes.npy", lengths)
 
@@ -647,9 +632,7 @@ def test_a_fractional_byte_table_is_rejected(corpus: Path) -> None:
     )
 
 
-def test_a_byte_table_with_the_wrong_vocabulary_size_is_rejected(
-    corpus: Path,
-) -> None:
+def test_a_byte_table_with_the_wrong_vocabulary_size_is_rejected(corpus: Path) -> None:
     lengths = _load_array(corpus / "tokenizer" / "token_bytes.npy")[:-1]
     _refingerprint(corpus / "tokenizer", lengths)
 
@@ -716,9 +699,7 @@ def test_a_missing_vocabulary_names_the_preparer(tmp_path: Path) -> None:
     )
 
 
-def test_a_missing_tokenizer_artifact_rejects_a_partial_directory(
-    corpus: Path,
-) -> None:
+def test_a_missing_tokenizer_artifact_rejects_a_partial_directory(corpus: Path) -> None:
     (corpus / "tokenizer" / "tokenizer.pkl").unlink()
     with pytest.raises(FileNotFoundError) as error:
         Tokenizer.from_directory(corpus / "tokenizer")
@@ -778,12 +759,7 @@ def test_a_nonpositive_size_is_rejected_by_name(
 
 
 def test_minimum_valid_packing_sizes_are_accepted(corpus: Path) -> None:
-    dataset = _data(
-        corpus,
-        buffer_size=1,
-        train_buffer_size=1,
-        max_seq_len=2,
-    )
+    dataset = _data(corpus, buffer_size=1, train_buffer_size=1, max_seq_len=2)
     assert next(iter(dataset.train_dataloader()))["media"].shape == (2, 2)
 
 
@@ -819,11 +795,7 @@ def test_tokenizer_forwards_the_thread_count() -> None:
             return [[0] for _ in texts]
 
     encoding = cast(tiktoken.Encoding, EncodingSpy())
-    tokenizer = Tokenizer(
-        encoding,
-        bos_token=BOS,
-        token_bytes=np.array([1, 1, 0]),
-    )
+    tokenizer = Tokenizer(encoding, bos_token=BOS, token_bytes=np.array([1, 1, 0]))
     assert tokenizer.encode_batch(["a", "b"]) == [[2, 0], [2, 0]]
     assert calls == [(["a", "b"], 8)]
 
@@ -893,14 +865,8 @@ def prepared_config(tmp_path: Path) -> NanoChatData.Config:
         "buffer_size": 1000,
         "documents_per_refill": 128,
         "byte_tables": {
-            "primary": {
-                "file": "token_bytes_primary.npy",
-                "total_on_eval_y": SEQ,
-            },
-            "literal": {
-                "file": "token_bytes_literal.npy",
-                "total_on_eval_y": 14,
-            },
+            "primary": {"file": "token_bytes_primary.npy", "total_on_eval_y": SEQ},
+            "literal": {"file": "token_bytes_literal.npy", "total_on_eval_y": 14},
             "scored_positions": 7,
         },
     }
@@ -1104,12 +1070,8 @@ def test_prepared_manifest_batches_match_nonunit_eval_batch_geometry(
     eval_directory = evaluation_path.parent
     np.save(eval_directory / "eval_x.npy", inputs)
     np.save(eval_directory / "eval_y.npy", targets)
-    primary = _load_array(eval_directory / "token_bytes_primary.npy").astype(
-        np.int64,
-    )
-    literal = _load_array(eval_directory / "token_bytes_literal.npy").astype(
-        np.int64,
-    )
+    primary = _load_array(eval_directory / "token_bytes_primary.npy").astype(np.int64)
+    literal = _load_array(eval_directory / "token_bytes_literal.npy").astype(np.int64)
     byte_tables = from_plain(evaluation_manifest["byte_tables"], dict[str, object])
     primary_table = from_plain(byte_tables["primary"], dict[str, object])
     primary_table["total_on_eval_y"] = int(primary[targets].sum(dtype=np.int64))
@@ -1236,10 +1198,7 @@ def test_archive_replay_without_checksum_pins(
     assert all(isinstance(mask, torch.Tensor) for mask in score_masks)
     assert [
         mask.tolist() for mask in score_masks if isinstance(mask, torch.Tensor)
-    ] == [
-        [[True, True, True], [True, False, False]],
-        [[True, True, False]],
-    ]
+    ] == [[[True, True, True], [True, False, False]], [[True, True, False]]]
     assert [b["token_bytes"].dtype for b in batches] == [torch.int32, torch.int32]
     assert [b["valid_count"] for b in batches] == [2, 1]
     assert [b.get("evaluation_batches") for b in batches] == [2, 2]
@@ -1288,10 +1247,7 @@ def test_reference_geometry_must_match_model(
 
 
 @pytest.mark.parametrize("vocab_size", [1, VOCAB])
-def test_reference_vocab_mismatch_is_rejected(
-    corpus: Path,
-    vocab_size: int,
-) -> None:
+def test_reference_vocab_mismatch_is_rejected(corpus: Path, vocab_size: int) -> None:
     path = corpus / "reference.npz"
     _write_reference_archive(path)
     reference = ReferenceEvaluation.Config(path=path)
@@ -1348,10 +1304,7 @@ def test_reference_loader_leaves_training_unchanged(corpus: Path) -> None:
     )
     reference = ReferenceEvaluation.Config()
     reference.path = path
-    changed = _data(
-        corpus,
-        reference_evaluation=reference,
-    )
+    changed = _data(corpus, reference_evaluation=reference)
     original_train = next(iter(data.train_dataloader()))
     changed_train = next(iter(changed.train_dataloader()))
     assert torch.equal(original_train["media"], changed_train["media"])
@@ -1359,11 +1312,7 @@ def test_reference_loader_leaves_training_unchanged(corpus: Path) -> None:
     assert len(replay) == 1
     assert torch.equal(replay[0]["media"], torch.tensor(inputs))
     assert replay[0].get("reference_bytes") == int(counts.sum())
-    changed_meta = _data(
-        corpus,
-        device="meta",
-        reference_evaluation=reference,
-    )
+    changed_meta = _data(corpus, device="meta", reference_evaluation=reference)
     meta_batch = next(iter(changed_meta.eval_dataloader()))
     assert meta_batch["media"].device.type == "meta"
     assert meta_batch["label"].device.type == "meta"
@@ -1374,10 +1323,7 @@ def test_prepared_data_requires_both_manifests(corpus: Path) -> None:
     config = NanoChatData.Config()
     config.prepared_train_manifest = corpus / "missing.json"
     config.device = "cpu"
-    with pytest.raises(
-        ValueError,
-        match=r"^Prepared data requires both manifests\.$",
-    ):
+    with pytest.raises(ValueError, match=r"^Prepared data requires both manifests\.$"):
         config.make()
 
 
@@ -1503,11 +1449,7 @@ def test_manifest_coercers_reject_missing_required_values() -> None:
 
 def test_prepared_byte_table_is_contiguous_int64(tmp_path: Path) -> None:
     np.save(tmp_path / "bytes.npy", np.array([1, 2, 3], dtype=np.int16))
-    table = data._byte_table(
-        tmp_path,
-        metadata={"file": "bytes.npy"},
-        vocab=3,
-    )
+    table = data._byte_table(tmp_path, metadata={"file": "bytes.npy"}, vocab=3)
     assert table.dtype == np.dtype(np.int64)
     assert table.flags.c_contiguous
     np.testing.assert_array_equal(table, np.array([1, 2, 3], dtype=np.int64))
@@ -1532,11 +1474,7 @@ def test_byte_table_load_explicitly_disables_pickle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     np.save(tmp_path / "bytes.npy", np.arange(3, dtype=np.int64))
-    expected = data._byte_table(
-        tmp_path,
-        metadata={"file": "bytes.npy"},
-        vocab=3,
-    )
+    expected = data._byte_table(tmp_path, metadata={"file": "bytes.npy"}, vocab=3)
     loader = _NumpyLoadSpy(expected)
     monkeypatch.setattr(np, "load", loader)
     data._byte_table(tmp_path, metadata={"file": "bytes.npy"}, vocab=3)
@@ -1655,10 +1593,7 @@ def test_packed_transfer_pins_nonblocking_argument(
         device=torch.device("meta"),
         max_batches=1,
     )
-    _patch_row_pairs(
-        monkeypatch,
-        [(torch.ones((2, 3)), torch.zeros((2, 3)))],
-    )
+    _patch_row_pairs(monkeypatch, [(torch.ones((2, 3)), torch.zeros((2, 3)))])
     original_copy = torch.Tensor.copy_
     copy_kwargs: list[dict[str, object]] = []
 
@@ -1669,11 +1604,7 @@ def test_packed_transfer_pins_nonblocking_argument(
         non_blocking: bool = False,
     ) -> torch.Tensor:
         copy_kwargs.append({"non_blocking": non_blocking})
-        return original_copy(
-            tensor,
-            source,
-            non_blocking=non_blocking,
-        )
+        return original_copy(tensor, source, non_blocking=non_blocking)
 
     monkeypatch.setattr(torch.Tensor, "copy_", copy)
     batch = next(iter(stream._packed()))
@@ -1880,10 +1811,7 @@ def test_serial_cuda_copy_uses_the_nonblocking_pinned_transfer(
         device=torch.device("meta"),
         max_batches=1,
     )
-    _patch_row_pairs(
-        monkeypatch,
-        [(torch.ones((2, 3)), torch.zeros((2, 3)))],
-    )
+    _patch_row_pairs(monkeypatch, [(torch.ones((2, 3)), torch.zeros((2, 3)))])
 
     batch = next(iter(stream))
 
@@ -1973,10 +1901,7 @@ def test_cuda_serial_stream_does_not_refill_a_slot_under_copy(
         max_batches=2,
     )
     first = torch.arange(6).reshape(2, 3)
-    _patch_row_pairs(
-        monkeypatch,
-        [(first, first + 6), (first + 100, first + 106)],
-    )
+    _patch_row_pairs(monkeypatch, [(first, first + 6), (first + 100, first + 106)])
     batches = iter(stream._packed())
     # Holds the device queue so the first copy runs only after the host has
     # moved on to stage the second batch.
@@ -1987,9 +1912,7 @@ def test_cuda_serial_stream_does_not_refill_a_slot_under_copy(
     assert media.cpu().tolist() == first.tolist()
 
 
-def test_unpinned_prefetched_copy_is_blocking(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_unpinned_prefetched_copy_is_blocking(monkeypatch: pytest.MonkeyPatch) -> None:
     """Only a pinned slot is fenced, so only a pinned slot may copy asynchronously."""
     stream = data.PackedTokenStream(
         paths=[],
@@ -2001,10 +1924,7 @@ def test_unpinned_prefetched_copy_is_blocking(
         device=torch.device("meta"),
         max_batches=1,
     )
-    _patch_row_pairs(
-        monkeypatch,
-        [(torch.ones((2, 3)), torch.zeros((2, 3)))],
-    )
+    _patch_row_pairs(monkeypatch, [(torch.ones((2, 3)), torch.zeros((2, 3)))])
     original_copy = torch.Tensor.copy_
     copy_kwargs: list[dict[str, object]] = []
 
@@ -2015,11 +1935,7 @@ def test_unpinned_prefetched_copy_is_blocking(
         non_blocking: bool = False,
     ) -> torch.Tensor:
         copy_kwargs.append({"non_blocking": non_blocking})
-        return original_copy(
-            tensor,
-            source,
-            non_blocking=non_blocking,
-        )
+        return original_copy(tensor, source, non_blocking=non_blocking)
 
     monkeypatch.setattr(torch.Tensor, "copy_", copy)
     stream.prefetch = True
@@ -2074,21 +1990,14 @@ def test_row_pair_buffer_pins_integer_dtype_and_cpu_device(
         calls.append((size, kwargs))
         if pin_memory is None:
             return original_empty(size, dtype=dtype, device=device)
-        return original_empty(
-            size,
-            dtype=dtype,
-            device=device,
-            pin_memory=pin_memory,
-        )
+        return original_empty(size, dtype=dtype, device=device, pin_memory=pin_memory)
 
     monkeypatch.setattr(torch, "empty", record_empty)
     inputs, targets = next(stream._row_pairs())
 
     assert inputs.dtype == targets.dtype == torch.long
     assert inputs.device == targets.device == torch.device("cpu")
-    assert calls == [
-        ((2, 4), {"dtype": torch.long, "device": "cpu"}),
-    ]
+    assert calls == [((2, 4), {"dtype": torch.long, "device": "cpu"})]
 
 
 def test_row_pairs_refills_only_below_buffer_limit(
@@ -2274,10 +2183,7 @@ def test_reference_validation_rejects_malformed_fields(
         ReferenceEvaluation.Config(path=path).make()
 
 
-@pytest.mark.parametrize(
-    "shape",
-    [(2,), (0, 2)],
-)
+@pytest.mark.parametrize("shape", [(2,), (0, 2)])
 def test_reference_validation_requires_nonempty_rank_two_inputs(
     tmp_path: Path,
     shape: tuple[int, ...],
@@ -2361,9 +2267,7 @@ def test_reference_validation_accepts_singleton_batch_and_byte_totals(
     assert score_mask.device.type == "meta"
 
 
-def test_reference_batches_reject_a_different_model_vocabulary(
-    tmp_path: Path,
-) -> None:
+def test_reference_batches_reject_a_different_model_vocabulary(tmp_path: Path) -> None:
     path = tmp_path / "reference.npz"
     np.savez(
         path,
@@ -2407,10 +2311,7 @@ def test_reference_validation_accepts_zero_tokens_and_byte_counts(
     batches = list(
         ReferenceEvaluation.Config(path=path)
         .make()
-        .batches(
-            device="cpu",
-            vocab_size=3,
-        ),
+        .batches(device="cpu", vocab_size=3),
     )
     assert len(batches) == 1
     assert batches[0]["media"].tolist() == [[0, 1, 2], [2, 0, 1]]
@@ -2435,11 +2336,7 @@ def test_reference_loader_disables_pickle(
         vocab_size=3,
         bos_token_id=2,
     )
-    archive = np.lib.npyio.NpzFile(
-        path.open("rb"),
-        own_fid=True,
-        allow_pickle=False,
-    )
+    archive = np.lib.npyio.NpzFile(path.open("rb"), own_fid=True, allow_pickle=False)
     loader = _NumpyLoadSpy(archive)
     monkeypatch.setattr(np, "load", loader)
     ReferenceEvaluation.Config(path=path).make()
@@ -2494,12 +2391,7 @@ def test_host_buffer_allocations_pin_shape_dtype_and_device(
         calls.append((size, kwargs))
         if pin_memory is None:
             return original_empty(size, dtype=dtype, device=device)
-        return original_empty(
-            size,
-            dtype=dtype,
-            device=device,
-            pin_memory=pin_memory,
-        )
+        return original_empty(size, dtype=dtype, device=device, pin_memory=pin_memory)
 
     monkeypatch.setattr(torch, "empty", record_empty)
     batch = next(iter(stream))
@@ -2712,11 +2604,7 @@ def test_cpu_serial_stream_skips_redundant_device_copy(
         non_blocking: bool = False,
     ) -> torch.Tensor:
         copied.append(True)
-        return original_copy(
-            self,
-            source,
-            non_blocking=non_blocking,
-        )
+        return original_copy(self, source, non_blocking=non_blocking)
 
     monkeypatch.setattr(torch.Tensor, "copy_", record_copy)
     next(iter(stream))

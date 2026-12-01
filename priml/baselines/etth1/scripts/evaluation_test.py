@@ -93,13 +93,7 @@ def test_evaluation_uses_selected_recipe(
     monkeypatch.setattr(
         sys,
         "argv",
-        [
-            "evaluate",
-            "--experiment",
-            name,
-            "--checkpoint",
-            str(checkpoint),
-        ],
+        ["evaluate", "--experiment", name, "--checkpoint", str(checkpoint)],
     )
     assert evaluation.main() == 0
     report = json_loads(capsys.readouterr().out, dict[str, object])
@@ -134,9 +128,7 @@ def test_selector_must_name_validation_loss(
         evaluation.main()
 
 
-def test_experiment_must_build_an_etth1_loop(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_experiment_must_build_an_etth1_loop(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(experiments, "exp000", ReferenceLinear.Config)
     _set_argv(monkeypatch, "--checkpoint", "unused.pt")
     with pytest.raises(TypeError, match="ETTh1 experiment"):

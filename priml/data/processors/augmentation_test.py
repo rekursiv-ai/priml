@@ -108,10 +108,7 @@ def test_random_resized_crop_uses_drawn_scale_ratio_and_offsets(
 
     monkeypatch.setattr(random, "uniform", uniform)
     monkeypatch.setattr(random, "randint", randint)
-    sample: GetRandomResizedCropBoxFromDimensions.Input = {
-        "height": 80,
-        "width": 120,
-    }
+    sample: GetRandomResizedCropBoxFromDimensions.Input = {"height": 80, "width": 120}
     processor = GetRandomResizedCropBoxFromDimensions.Config(
         size=(12, 18),
         scale=(0.25, 0.75),
@@ -153,10 +150,7 @@ def test_random_resized_crop_handles_exact_size_and_zero_area(
         scale=scale,
         ratio=(1.0, 1.0),
     ).make()
-    sample: GetRandomResizedCropBoxFromDimensions.Input = {
-        "height": 80,
-        "width": 80,
-    }
+    sample: GetRandomResizedCropBoxFromDimensions.Input = {"height": 80, "width": 80}
 
     result = next(iter(processor(iter([sample]))))
 
@@ -168,10 +162,7 @@ def test_random_resized_crop_handles_exact_size_and_zero_area(
 
 @pytest.mark.parametrize(
     ("ratio", "expected"),
-    [
-        (4.0, (2, 0, 2, 8)),
-        (0.25, (0, 3, 6, 2)),
-    ],
+    [(4.0, (2, 0, 2, 8)), (0.25, (0, 3, 6, 2))],
     ids=["rounded-height-zero", "rounded-width-zero"],
 )
 def test_random_resized_crop_rejects_a_zero_sized_candidate(
@@ -200,15 +191,7 @@ def test_random_resized_crop_rejects_a_zero_sized_candidate(
     samples: list[GetRandomResizedCropBoxFromDimensions.Input] = [
         {"height": 6, "width": 8},
     ]
-    result = next(
-        iter(
-            processor(
-                iter(
-                    samples,
-                ),
-            ),
-        ),
-    )
+    result = next(iter(processor(iter(samples))))
 
     assert result.get("crop") == expected
     assert integer_ranges == []
@@ -237,15 +220,7 @@ def test_random_resized_crop_accepts_a_one_pixel_crop(
     samples: list[GetRandomResizedCropBoxFromDimensions.Input] = [
         {"height": 1, "width": 1},
     ]
-    result = next(
-        iter(
-            processor(
-                iter(
-                    samples,
-                ),
-            ),
-        ),
-    )
+    result = next(iter(processor(iter(samples))))
 
     assert result.get("crop") == (0, 0, 1, 1)
     assert integer_ranges == [(0, 0), (0, 0)]
@@ -268,10 +243,7 @@ def test_center_crop_box_takes_the_centered_square_for_a_square_target() -> None
 
 
 def test_center_crop_uses_configured_fraction_of_the_fitted_box() -> None:
-    processor = GetCenterCropBoxFromDimensions.Config(
-        size=(12, 18),
-        ratio=0.5,
-    ).make()
+    processor = GetCenterCropBoxFromDimensions.Config(size=(12, 18), ratio=0.5).make()
     sample: GetCenterCropBoxFromDimensions.Input = {"height": 81, "width": 121}
 
     result = next(iter(processor(iter([sample]))))
@@ -288,24 +260,12 @@ def test_crop_processors_continue_after_samples_missing_dimensions() -> None:
         {"height": 50},
         {"height": 80, "width": 120},
     ]
-    random_results = list(
-        random_crop(
-            iter(
-                samples,
-            ),
-        ),
-    )
+    random_results = list(random_crop(iter(samples)))
     samples_2: list[GetCenterCropBoxFromDimensions.Input] = [
         {"width": 50},
         {"height": 80, "width": 120},
     ]
-    center_results = list(
-        center_crop(
-            iter(
-                samples_2,
-            ),
-        ),
-    )
+    center_results = list(center_crop(iter(samples_2)))
 
     assert "crop" not in random_results[0]
     assert random_results[1].get("crop") is not None
@@ -406,10 +366,7 @@ def test_color_jitter_and_random_erasing_transform_only_present_media() -> None:
     erase = RandomErasing.Config(p=1.0, scale=(0.5, 0.5), ratio=(1.0, 1.0), value=0.0)
     to_jitter: list[ColorJitter.Input] = [{"media_tensor": x}, {}]
     # RandomErasing takes a [C, T, H, W] clip; one frame keeps the count per channel.
-    to_erase: list[RandomErasing.Input] = [
-        {"media_tensor": torch.ones(3, 1, 8, 9)},
-        {},
-    ]
+    to_erase: list[RandomErasing.Input] = [{"media_tensor": torch.ones(3, 1, 8, 9)}, {}]
 
     jittered = list(jitter.make()(iter(to_jitter)))
     erased = list(erase.make()(iter(to_erase)))
@@ -521,12 +478,8 @@ def test_normalize_honors_custom_statistics_and_output_dtype() -> None:
     )
     processor = config.make()
     image = torch.arange(120, dtype=torch.uint8).reshape(3, 2, 4, 5)
-    samples: list[Normalize.Input] = [
-        {"media_tensor": image},
-    ]
-    normalized = next(
-        iter(processor(iter(samples))),
-    )
+    samples: list[Normalize.Input] = [{"media_tensor": image}]
+    normalized = next(iter(processor(iter(samples))))
     # Channel statistics broadcast across the four spatial axes by contract.
     mean = torch.tensor([0.2, 0.4, 0.6], dtype=torch.float64).view(3, 1, 1, 1)
     std = torch.tensor([0.1, 0.3, 0.5], dtype=torch.float64).view(3, 1, 1, 1)
@@ -542,12 +495,8 @@ def test_normalize_keeps_cached_statistics_and_output_on_configured_device() -> 
     processor = config.make()
     image = torch.zeros(3, 2, 4, 5, dtype=torch.uint8)
 
-    samples: list[Normalize.Input] = [
-        {"media_tensor": image},
-    ]
-    result = next(
-        iter(processor(iter(samples))),
-    )
+    samples: list[Normalize.Input] = [{"media_tensor": image}]
+    result = next(iter(processor(iter(samples))))
 
     assert processor.bias.device.type == "meta"
     assert processor.scale.device.type == "meta"
@@ -680,9 +629,7 @@ def test_mixup_includes_probability_boundary_and_uses_batch_permutation(
     )
 
 
-def test_mixup_switch_boundary_selects_mixup(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_mixup_switch_boundary_selects_mixup(monkeypatch: pytest.MonkeyPatch) -> None:
     random_draws = iter([0.0, 0.5])
     beta_calls: list[tuple[float, float]] = []
 
@@ -772,11 +719,7 @@ def test_cutmix_clips_a_corner_box_to_image_bounds(
 
     monkeypatch.setattr(random, "randint", draw_zero)
     monkeypatch.setattr(torch, "randperm", _swap_pair)
-    config = MixupCutmix.Config(
-        num_classes=2,
-        label_smoothing=0.0,
-        switch_prob=1.0,
-    )
+    config = MixupCutmix.Config(num_classes=2, label_smoothing=0.0, switch_prob=1.0)
 
     result = next(iter(config.make()(iter([_mixup_batch()]))))
 
@@ -797,7 +740,7 @@ def test_mixup_cutmix_only_smooths_labels_when_not_mixing(
     monkeypatch.setattr(random, "random", lambda: 0.9)
     skipped = next(
         iter(
-            MixupCutmix.Config(num_classes=4, prob=0.5).make()(iter([_mixup_batch()])),
+            MixupCutmix.Config(num_classes=4, prob=0.5).make()(iter([_mixup_batch()]))
         ),
     )
     image, label = _mixed(skipped)
@@ -1005,10 +948,7 @@ def test_center_crop_rejects_nan_and_nonpositive_ratios(ratio: float) -> None:
 
 
 def test_rand_augment_validates_media_after_a_missing_sample() -> None:
-    samples: list[RandAugment.Input] = [
-        {},
-        {"media_tensor": torch.zeros(3, 2, 4, 5)},
-    ]
+    samples: list[RandAugment.Input] = [{}, {"media_tensor": torch.zeros(3, 2, 4, 5)}]
     processor = RandAugment.Config().make()
     outputs = processor(iter(samples))
 

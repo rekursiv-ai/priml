@@ -19,10 +19,7 @@ from treekle import PlainTree
 import torch
 
 from priml.baselines.craftax.world_model.batch import PackedBatch
-from priml.baselines.craftax.world_model.model import (
-    WorldModel,
-    WorldModelLogits,
-)
+from priml.baselines.craftax.world_model.model import WorldModel, WorldModelLogits
 
 
 @torch.no_grad()

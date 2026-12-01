@@ -93,14 +93,8 @@ def _write_small_puzzle_split(root: Path, name: str = "train") -> None:
     (split / "dataset.json").write_text(
         json.dumps({"ignore_label_id": 0, "blank_identifier_id": 9}),
     )
-    np.save(
-        split / "all__inputs.npy",
-        np.arange(48, dtype=np.int16).reshape(12, 4) + 2,
-    )
-    np.save(
-        split / "all__labels.npy",
-        np.arange(48, dtype=np.int16).reshape(12, 4) + 2,
-    )
+    np.save(split / "all__inputs.npy", np.arange(48, dtype=np.int16).reshape(12, 4) + 2)
+    np.save(split / "all__labels.npy", np.arange(48, dtype=np.int16).reshape(12, 4) + 2)
     np.save(split / "all__puzzle_indices.npy", np.array([0, 2, 5, 9, 12]))
     np.save(split / "all__group_indices.npy", np.array([0, 2, 3, 4]))
     np.save(split / "all__puzzle_identifiers.npy", np.array([1, 2, 3, 4]))
@@ -435,10 +429,7 @@ def test_existing_load_puzzle_dataset_rejects_adjacent_empty_group(
     tmp_path: Path,
 ) -> None:
     _write_small_puzzle_split(tmp_path)
-    np.save(
-        tmp_path / "train" / "all__group_indices.npy",
-        np.array([0, 2, 2, 4]),
-    )
+    np.save(tmp_path / "train" / "all__group_indices.npy", np.array([0, 2, 2, 4]))
 
     with pytest.raises(ValueError, match=r"empty group \(zero puzzles\)"):
         load_puzzle_dataset(tmp_path, "train")
@@ -518,14 +509,8 @@ def _write_split(root: Path, name: str = "train") -> None:
     (split / "dataset.json").write_text(
         json.dumps({"ignore_label_id": 0, "blank_identifier_id": 9}),
     )
-    np.save(
-        split / "all__inputs.npy",
-        np.arange(48, dtype=np.int16).reshape(12, 4) + 2,
-    )
-    np.save(
-        split / "all__labels.npy",
-        np.arange(48, dtype=np.int16).reshape(12, 4) + 2,
-    )
+    np.save(split / "all__inputs.npy", np.arange(48, dtype=np.int16).reshape(12, 4) + 2)
+    np.save(split / "all__labels.npy", np.arange(48, dtype=np.int16).reshape(12, 4) + 2)
     np.save(split / "all__puzzle_indices.npy", np.array([0, 2, 5, 9, 12]))
     np.save(split / "all__group_indices.npy", np.array([0, 2, 3, 4]))
     np.save(split / "all__puzzle_identifiers.npy", np.array([1, 2, 3, 4]))
@@ -580,10 +565,7 @@ def test_load_puzzle_dataset_caps_beyond_rows_without_inventing_boundary(
 
 def test_load_puzzle_dataset_rejects_adjacent_empty_group(tmp_path: Path) -> None:
     _write_split(tmp_path)
-    np.save(
-        tmp_path / "train" / "all__group_indices.npy",
-        np.array([0, 2, 2, 4]),
-    )
+    np.save(tmp_path / "train" / "all__group_indices.npy", np.array([0, 2, 2, 4]))
     with pytest.raises(ValueError, match=r"empty group \(zero puzzles\)"):
         load_puzzle_dataset(tmp_path, "train")
 
@@ -701,22 +683,13 @@ def test_load_puzzle_dataset_preserves_unmodified_array_storage(
 
     monkeypatch.setattr(arc_data, "_load_int32", load_array)
     loaded = load_puzzle_dataset(tmp_path, "train")
-    assert np.shares_memory(
-        loaded["puzzle_indices"],
-        arrays["all__puzzle_indices.npy"],
-    )
-    assert np.shares_memory(
-        loaded["group_indices"],
-        arrays["all__group_indices.npy"],
-    )
+    assert np.shares_memory(loaded["puzzle_indices"], arrays["all__puzzle_indices.npy"])
+    assert np.shares_memory(loaded["group_indices"], arrays["all__group_indices.npy"])
     assert np.shares_memory(
         loaded["puzzle_identifiers"],
         arrays["all__puzzle_identifiers.npy"],
     )
-    assert np.shares_memory(
-        loaded["spatial_tags"],
-        arrays["all__spatial_tags.npy"],
-    )
+    assert np.shares_memory(loaded["spatial_tags"], arrays["all__spatial_tags.npy"])
 
 
 def test_load_puzzle_dataset_normalizes_index_and_sidecar_dtypes(
@@ -922,10 +895,7 @@ def _write_helper_arc_split(
         '{"ignore_label_id":255,"blank_identifier_id":0}',
     )
     np.save(split / "all__inputs.npy", np.arange(24, dtype=np.int32).reshape(6, 4))
-    np.save(
-        split / "all__labels.npy",
-        np.arange(24, dtype=np.int32).reshape(6, 4) + 30,
-    )
+    np.save(split / "all__labels.npy", np.arange(24, dtype=np.int32).reshape(6, 4) + 30)
     np.save(split / "all__puzzle_indices.npy", np.array([0, 2, 5, 6], dtype=np.int64))
     np.save(split / "all__group_indices.npy", np.array([0, 2, 3], dtype=np.int64))
     np.save(
@@ -1127,10 +1097,7 @@ def test_puzzle_collate_constructs_padding_tags_with_dtype_and_device(
         call for call in tensor.call_args_list if call.args == ([1, 0, 0],)
     ]
     assert len(padding_calls) == 1
-    assert padding_calls[0].kwargs == {
-        "dtype": torch.int64,
-        "device": loader.device,
-    }
+    assert padding_calls[0].kwargs == {"dtype": torch.int64, "device": loader.device}
 
 
 def test_puzzle_to_device_requests_int32_contiguous_materialization(
@@ -1219,9 +1186,7 @@ def test_puzzle_eval_iteration_requests_int64_identity_order(
     )
 
 
-def test_puzzle_train_iteration_stops_after_exact_full_plan(
-    tmp_path: Path,
-) -> None:
+def test_puzzle_train_iteration_stops_after_exact_full_plan(tmp_path: Path) -> None:
     _write_small_puzzle_split(tmp_path, "train")
     split = tmp_path / "train"
     np.save(split / "all__inputs.npy", np.arange(8, dtype=np.int32).reshape(2, 4))
@@ -1481,10 +1446,7 @@ def _g00_puzzle_batches(
     np.save(split / "all__labels.npy", labels)
     np.save(split / "all__puzzle_indices.npy", np.array([0, 2, 4, 6]))
     np.save(split / "all__group_indices.npy", np.array([0, 2, 3]))
-    np.save(
-        split / "all__puzzle_identifiers.npy",
-        np.array([1, 2, 3], dtype=np.int32),
-    )
+    np.save(split / "all__puzzle_identifiers.npy", np.array([1, 2, 3], dtype=np.int32))
     np.save(
         split / "all__spatial_tags.npy",
         np.array([[2, 1, 0], [3, 0, 1], [4, 1, 1]], dtype=np.int32),
@@ -1616,9 +1578,7 @@ def test_iter_parquet_rows_streams_typed_v2_rows(tmp_path: Path) -> None:
     assert got[0]["offline_augs"] == ["", "dih|1||colorperm|0312456789"]
 
 
-def test_reader_counts_rows_and_stored_augmentation_descriptors(
-    tmp_path: Path,
-) -> None:
+def test_reader_counts_rows_and_stored_augmentation_descriptors(tmp_path: Path) -> None:
     path = _write(
         tmp_path / "counts.parquet",
         rows=[
@@ -1757,18 +1717,10 @@ def test_training_view_rejects_a_pair_without_an_output(tmp_path: Path) -> None:
         ("", 0, tuple(range(9))),
         ("dih|7", 7, tuple(range(9))),
         ("colorperm|0312456789", 0, (2, 0, 1, 3, 4, 5, 6, 7, 8)),
-        (
-            "dih|3||colorperm|0312456789",
-            3,
-            (2, 0, 1, 3, 4, 5, 6, 7, 8),
-        ),
+        ("dih|3||colorperm|0312456789", 3, (2, 0, 1, 3, 4, 5, 6, 7, 8)),
     ],
 )
-def test_parse_offline_aug(
-    aug: str,
-    dih: int,
-    slots: tuple[int, ...],
-) -> None:
+def test_parse_offline_aug(aug: str, dih: int, slots: tuple[int, ...]) -> None:
     """Parse each supported offline view into its dihedral and color slots."""
     assert parse_offline_aug(aug) == (dih, slots)
 
@@ -2053,10 +2005,7 @@ def test_path_order_duplicate_task_identity_and_multiplicity(tmp_path: Path) -> 
         tmp_path / "first.parquet",
         rows=[
             _row(
-                "shared",
-                train=[_pair([[1]], out=[[2]])],
-                test=[],
-                augs=["", "dih|1"],
+                "shared", train=[_pair([[1]], out=[[2]])], test=[], augs=["", "dih|1"]
             ),
         ],
     )
@@ -2196,9 +2145,7 @@ def test_empty_eval_rows_do_not_stop_later_id_registration(tmp_path: Path) -> No
     """Continue task and view registration after rows without test pairs."""
     train_path = _write(
         tmp_path / "train.parquet",
-        rows=[
-            _row("train-task", train=[_pair([[1]], out=[[2]])], test=[], augs=[""]),
-        ],
+        rows=[_row("train-task", train=[_pair([[1]], out=[[2]])], test=[], augs=[""])],
     )
     eval_path = _write(
         tmp_path / "eval.parquet",
@@ -2237,11 +2184,7 @@ def test_sources_and_eval_share_one_parquet_read(
     original_reader = read_parquet_source
     read_paths: list[Path] = []
 
-    def counted_reader(
-        source_path: Path,
-        *,
-        max_grid_size: int,
-    ) -> ParquetSourceData:
+    def counted_reader(source_path: Path, *, max_grid_size: int) -> ParquetSourceData:
         read_paths.append(source_path)
         return original_reader(source_path, max_grid_size=max_grid_size)
 
@@ -2262,9 +2205,7 @@ def test_distinct_eval_source_uses_configured_grid_filter(tmp_path: Path) -> Non
     """Apply the configured canvas limit when loading a distinct eval file."""
     train_path = _write(
         tmp_path / "train-small-canvas.parquet",
-        rows=[
-            _row("train", train=[_pair([[1]], out=[[2]])], test=[], augs=[""]),
-        ],
+        rows=[_row("train", train=[_pair([[1]], out=[[2]])], test=[], augs=[""])],
     )
     eval_path = _write(
         tmp_path / "eval-small-canvas.parquet",
@@ -2357,9 +2298,7 @@ def test_selected_targetless_test_fails_with_source_context(tmp_path: Path) -> N
         cfg.make()
 
 
-def test_pair_metadata_retains_task_local_index_after_filtering(
-    tmp_path: Path,
-) -> None:
+def test_pair_metadata_retains_task_local_index_after_filtering(tmp_path: Path) -> None:
     """Retain original task-local pair indexes after grid filtering."""
     oversized = [[1] * 31]
     path = _write(
@@ -2367,14 +2306,8 @@ def test_pair_metadata_retains_task_local_index_after_filtering(
         rows=[
             _row(
                 "task",
-                train=[
-                    _pair(oversized, out=[[2]]),
-                    _pair([[3]], out=[[4]]),
-                ],
-                test=[
-                    _pair(oversized, out=[[5]]),
-                    _pair([[6]], out=[[7]]),
-                ],
+                train=[_pair(oversized, out=[[2]]), _pair([[3]], out=[[4]])],
+                test=[_pair(oversized, out=[[5]]), _pair([[6]], out=[[7]])],
                 augs=[""],
             ),
         ],
@@ -2817,10 +2750,7 @@ def test_sample_rng_is_injected_per_access(tmp_path: Path) -> None:
         rng_indices.append(index)
         return np.random.RandomState(index)
 
-    data = ArcParquetData(
-        cfg.finalize(),
-        rng_for_sample=rng_for_sample,
-    )
+    data = ArcParquetData(cfg.finalize(), rng_for_sample=rng_for_sample)
     data.train_dataset[0]
     data.train_dataset[0]
     data.eval_dataset[0]

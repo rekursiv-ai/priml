@@ -19,17 +19,10 @@ from priml.baselines.craftax.world_model.archive import (
     write_corpus,
     write_shard,
 )
-from priml.baselines.craftax.world_model.capture.seeds import (
-    TRAIN,
-    VALIDATION,
-)
-from priml.baselines.craftax.world_model.capture.worker import (
-    shard_directory,
-)
+from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
+from priml.baselines.craftax.world_model.capture.worker import shard_directory
 from priml.baselines.craftax.world_model.scripts import data_stats
-from priml.baselines.craftax.world_model.snapshots_test import (
-    replay_twin,
-)
+from priml.baselines.craftax.world_model.snapshots_test import replay_twin
 
 
 def test_summaries_count_lengths_timeouts_floors_and_repeated_starts() -> None:
@@ -198,9 +191,7 @@ def test_a_replay_corpus_reports_as_its_frames(
         argv += ["--frame-shards", "1"]
         monkeypatch.setattr(sys, "argv", [*argv, "--output", str(output)])
         assert data_stats.main() == 0
-        groups.append(
-            json_loads(output.read_text(), dict[str, object])["groups"],
-        )
+        groups.append(json_loads(output.read_text(), dict[str, object])["groups"])
     assert "frames" in from_plain(
         from_plain(groups[0], dict[str, object])["train/arm1"],
         dict[str, object],

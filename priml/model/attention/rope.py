@@ -662,10 +662,7 @@ class RoPE(nn.Module):
             raise ValueError(
                 f"At least one dim must be nonzero, got {self.channels_head}.",
             )
-        self._dtype = nn.Buffer(
-            torch.empty(0, dtype=config.dtype),
-            persistent=False,
-        )
+        self._dtype = nn.Buffer(torch.empty(0, dtype=config.dtype), persistent=False)
 
     @property
     def dtype(self) -> torch.dtype:
@@ -678,11 +675,7 @@ class RoPE(nn.Module):
         return self._dtype.device
 
     @override
-    def forward(
-        self,
-        positions: Tensor,
-        **kwargs: object,
-    ) -> tuple[Tensor, Tensor]:
+    def forward(self, positions: Tensor, **kwargs: object) -> tuple[Tensor, Tensor]:
         """Encode positions to half-dim (cos, sin) embeddings.
 
         Args:
@@ -1006,8 +999,7 @@ def _split_dim(total: int, naxes: int) -> list[int]:
         raise ValueError(f"Total dim={total} must be even.")
     if total < 2 * naxes:
         raise ValueError(
-            f"Cannot split dim={total} across {naxes} axes"
-            f" (need at least {2 * naxes}).",
+            f"Cannot split dim={total} across {naxes} axes (need at least {2 * naxes}).",
         )
     per = (total // (2 * naxes)) * 2
     remainder = total - per * naxes
@@ -1211,10 +1203,7 @@ class RoPEMixed(RoPE):
             )
         head_col = torch.empty(self.num_heads, 1)
         self._inv_freqs = nn.ParameterList(
-            nn.Parameter(
-                torch.empty_like(f * head_col),
-                requires_grad=self.learnable,
-            )
+            nn.Parameter(torch.empty_like(f * head_col), requires_grad=self.learnable)
             if f.numel()
             else nn.Parameter(torch.empty_like(f), requires_grad=False)
             for f in self._base_inv_freqs
@@ -1332,11 +1321,7 @@ def _yarn_apply(
     if high_f == low_f:
         # beta_fast == beta_slow collapses the ramp to a step function.
         high_f = low_f + 1e-3
-    ramp = torch.arange(
-        inv_freq.shape[0],
-        dtype=torch.float32,
-        device=inv_freq.device,
-    )
+    ramp = torch.arange(inv_freq.shape[0], dtype=torch.float32, device=inv_freq.device)
     ramp = ((ramp - low_f) / (high_f - low_f)).clamp(0.0, 1.0)
     # HF's ``inv_freq_mask = 1 - ramp``; so at low index (high freq,
     # ramp=0, mask=1) we use original (extrapolation), and at high

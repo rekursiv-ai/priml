@@ -244,12 +244,7 @@ def cosine_annealing(epoch: int, /, *, base_lr: float, total_epochs: int) -> flo
     return lr
 
 
-def cross_entropy(
-    logits: Tensor,
-    *,
-    label: Tensor,
-    context: LossContext,
-) -> LossOutput:
+def cross_entropy(logits: Tensor, *, label: Tensor, context: LossContext) -> LossOutput:
     """Return the mean cross-entropy over the batch.
 
     Args:

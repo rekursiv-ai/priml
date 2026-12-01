@@ -50,10 +50,7 @@ def test_exp001_changes_only_the_schedule(tmp_path: Path) -> None:
     assert fork.copy_tree().finalize() == base.copy_tree().finalize()
 
 
-@pytest.mark.parametrize(
-    ("factory", "learning_rate"),
-    [(exp002, 3e-4), (exp003, 1e-3)],
-)
+@pytest.mark.parametrize(("factory", "learning_rate"), [(exp002, 3e-4), (exp003, 1e-3)])
 def test_rate_experiments_change_only_the_starting_rate(
     factory: Callable[[], Etth1TrainLoop.Config],
     learning_rate: float,

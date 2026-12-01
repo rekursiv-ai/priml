@@ -435,9 +435,7 @@ def test_legacy_augmentation_keeps_token_ten_fixed() -> None:
         assert (augmented_inputs == 10).sum(dim=1).tolist() == [1, 1]
         assert torch.equal(augmented_inputs, augmented_labels)
         assert (augmented_inputs == 0).sum(dim=1).tolist() == [2, 2]
-        assert torch.all(
-            (augmented_inputs >= 0) & (augmented_inputs < spec.vocab_size),
-        )
+        assert torch.all((augmented_inputs >= 0) & (augmented_inputs < spec.vocab_size))
         assert augmented_inputs.tolist() == expected
 
 
@@ -464,10 +462,7 @@ def test_iterator_constructor_uses_requested_meta_device(tmp_path: Path) -> None
 def test_iterator_applies_sample_cap_before_instance_cap(tmp_path: Path) -> None:
     _write(tmp_path)
     split = tmp_path / "train"
-    np.save(
-        split / "all__group_indices.npy",
-        np.array([0, 2, 4, 6], dtype=np.int32),
-    )
+    np.save(split / "all__group_indices.npy", np.array([0, 2, 4, 6], dtype=np.int32))
     np.save(
         split / "all__inputs.npy",
         np.repeat(np.arange(6, dtype=np.int32)[:, None], 81, axis=1),
@@ -510,10 +505,7 @@ def test_iterator_instance_limit_boundaries(
 ) -> None:
     _write(tmp_path)
     split = tmp_path / "train"
-    np.save(
-        split / "all__group_indices.npy",
-        np.array([0, 2, 4, 6], dtype=np.int32),
-    )
+    np.save(split / "all__group_indices.npy", np.array([0, 2, 4, 6], dtype=np.int32))
     np.save(
         split / "all__inputs.npy",
         np.repeat(np.arange(6, dtype=np.int32)[:, None], 81, axis=1),
@@ -547,10 +539,7 @@ def test_iterator_emits_exact_order_and_pads_final_batch(tmp_path: Path) -> None
         split / "all__labels.npy",
         np.repeat((4 + np.arange(3, dtype=np.int32))[:, None], 81, axis=1),
     )
-    np.save(
-        split / "all__group_indices.npy",
-        np.array([0, 2, 3], dtype=np.int32),
-    )
+    np.save(split / "all__group_indices.npy", np.array([0, 2, 3], dtype=np.int32))
     iterator = _PuzzleBatchIterator(
         tmp_path,
         "cpu",
@@ -643,10 +632,7 @@ def _ordered_first_epoch(root: Path, seed: int) -> list[int]:
 def test_train_loader_uses_seeded_instance_and_sample_limits(tmp_path: Path) -> None:
     _write(tmp_path)
     split = tmp_path / "train"
-    np.save(
-        split / "all__group_indices.npy",
-        np.array([0, 3, 6], dtype=np.int32),
-    )
+    np.save(split / "all__group_indices.npy", np.array([0, 3, 6], dtype=np.int32))
     np.save(
         split / "all__inputs.npy",
         np.repeat(np.arange(6, dtype=np.int32)[:, None], 81, axis=1),
@@ -664,10 +650,7 @@ def test_train_loader_uses_seeded_instance_and_sample_limits(tmp_path: Path) -> 
 def test_iterator_shuffle_advances_seed_by_epoch(tmp_path: Path) -> None:
     _write(tmp_path)
     split = tmp_path / "train"
-    np.save(
-        split / "all__group_indices.npy",
-        np.array([0, 3, 6], dtype=np.int32),
-    )
+    np.save(split / "all__group_indices.npy", np.array([0, 3, 6], dtype=np.int32))
     np.save(
         split / "all__inputs.npy",
         np.repeat(np.arange(6, dtype=np.int32)[:, None], 81, axis=1),
@@ -676,13 +659,7 @@ def test_iterator_shuffle_advances_seed_by_epoch(tmp_path: Path) -> None:
         split / "all__labels.npy",
         np.repeat((10 + np.arange(6, dtype=np.int32))[:, None], 81, axis=1),
     )
-    iterator = _PuzzleBatchIterator(
-        tmp_path,
-        "cpu",
-        6,
-        seed=31,
-        spec=SudokuSpec(),
-    )
+    iterator = _PuzzleBatchIterator(tmp_path, "cpu", 6, seed=31, spec=SudokuSpec())
     with (
         patch.object(torch, "Generator", wraps=torch.Generator) as generators,
         patch.object(torch, "randperm", wraps=torch.randperm) as randperm,
@@ -701,13 +678,7 @@ def test_iterator_shuffle_advances_seed_by_epoch(tmp_path: Path) -> None:
     assert all(
         call.kwargs["device"] == torch.device("cpu") for call in randperm.call_args_list
     )
-    next_epoch = _PuzzleBatchIterator(
-        tmp_path,
-        "cpu",
-        6,
-        seed=32,
-        spec=SudokuSpec(),
-    )
+    next_epoch = _PuzzleBatchIterator(tmp_path, "cpu", 6, seed=32, spec=SudokuSpec())
 
     assert second_epoch == next(iter(next_epoch))["media"][:, 0].tolist()
     assert third_epoch != second_epoch
@@ -716,14 +687,8 @@ def test_iterator_shuffle_advances_seed_by_epoch(tmp_path: Path) -> None:
 def test_loader_caps_rows_and_clips_group_boundaries(tmp_path: Path) -> None:
     _write(tmp_path)
     split = tmp_path / "train"
-    np.save(
-        split / "all__group_indices.npy",
-        np.array([0, 2, 4], dtype=np.int32),
-    )
-    np.save(
-        split / "all__inputs.npy",
-        np.arange(4 * 81, dtype=np.int64).reshape(4, 81),
-    )
+    np.save(split / "all__group_indices.npy", np.array([0, 2, 4], dtype=np.int32))
+    np.save(split / "all__inputs.npy", np.arange(4 * 81, dtype=np.int64).reshape(4, 81))
     np.save(
         split / "all__labels.npy",
         (1000 + np.arange(4 * 81, dtype=np.int64)).reshape(4, 81),
@@ -752,10 +717,7 @@ def test_loader_caps_rows_and_clips_group_boundaries(tmp_path: Path) -> None:
 def test_subset_eval_iterator_selects_exact_instances(tmp_path: Path) -> None:
     _write(tmp_path, split_name="test")
     split = tmp_path / "test"
-    np.save(
-        split / "all__group_indices.npy",
-        np.array([0, 2, 5, 6], dtype=np.int32),
-    )
+    np.save(split / "all__group_indices.npy", np.array([0, 2, 5, 6], dtype=np.int32))
     np.save(
         split / "all__inputs.npy",
         np.repeat(np.arange(6, dtype=np.int32)[:, None], 81, axis=1),

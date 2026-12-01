@@ -11,11 +11,7 @@ import math
 
 from priml.baselines.motor_imagery import experiments
 from priml.baselines.motor_imagery.campaign import MotorImageryCampaign
-from priml.baselines.motor_imagery.data import (
-    NUM_CLASSES,
-    Preprocessing,
-    WindowData,
-)
+from priml.baselines.motor_imagery.data import NUM_CLASSES, Preprocessing, WindowData
 from priml.baselines.motor_imagery.experiments import exp000, exp_smoke
 from priml.baselines.motor_imagery.folds import FixedCohort, GroupedFolds
 from priml.baselines.motor_imagery.metric import EEGAccuracy

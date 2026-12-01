@@ -129,10 +129,7 @@ def replay(
 
     """
     write_dataset(scratch / "data")
-    with (
-        torch.random.fork_rng(devices=[]),
-        host_agnostic_numerics(),
-    ):
+    with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
         torch.manual_seed(0)
         harness = Harness(scratch, train=train)
         return {k: stored(v) for k, v in record(harness).items()}
@@ -160,10 +157,7 @@ def train_fixture(
     """
     write_dataset(scratch / "data")
     others = {k: v for k, v in known.items() if not k.startswith(f"{group}/")}
-    with (
-        torch.random.fork_rng(devices=[]),
-        host_agnostic_numerics(),
-    ):
+    with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
         torch.manual_seed(0)
         harness = Harness(scratch, train=True, known=others)
         if group == "gen_b":
@@ -597,8 +591,7 @@ class Harness:
             "schema_version": 1,
             "source_checkpoint": str(
                 resolve_working_dir(
-                    self.scratch,
-                    str(config.harvest_source_checkpoint),
+                    self.scratch, str(config.harvest_source_checkpoint)
                 ),
             ),
             "groups_per_shard": 8,

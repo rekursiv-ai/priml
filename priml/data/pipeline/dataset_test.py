@@ -153,11 +153,7 @@ class SliceableSource:
             step = num_workers
 
         for i in range(start, self.num_samples, step):
-            yield {
-                "key": f"sample_{i}",
-                "width": 512,
-                "height": 512,
-            }
+            yield {"key": f"sample_{i}", "width": 512, "height": 512}
 
     def __len__(self):
         return self.num_samples
@@ -557,10 +553,7 @@ def test_dummy_source():
 def test_assign_gpu_to_worker_falls_back_to_cpu(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    with (
-        patch("torch.cuda.is_available", return_value=False),
-        caplog.at_level("DEBUG"),
-    ):
+    with patch("torch.cuda.is_available", return_value=False), caplog.at_level("DEBUG"):
         assert _assign_gpu_to_worker(3) == -1
 
     assert caplog.records[0].getMessage() == "Worker 3: CUDA not available, using CPU"
@@ -575,13 +568,9 @@ def test_pipeline_uses_cuda_only_for_nested_cuda_devices() -> None:
         class Config(DummyProcessor.Config):
             stage: Stage.Config = field(default_factory=Stage.Config)
 
-    cpu = DataPipeline.Config(
-        processors=[Container.Config(), DummyProcessor.Config()],
-    )
+    cpu = DataPipeline.Config(processors=[Container.Config(), DummyProcessor.Config()])
     cuda_stage = Container.Config(stage=Stage.Config(device="cuda:1"))
-    cuda = DataPipeline.Config(
-        processors=[cuda_stage, DummyProcessor.Config()],
-    )
+    cuda = DataPipeline.Config(processors=[cuda_stage, DummyProcessor.Config()])
 
     assert not _pipeline_uses_cuda(cpu)
     assert _pipeline_uses_cuda(cuda)
@@ -978,10 +967,7 @@ def test_distributed_shard_reads_dp_mesh_dimension() -> None:
     mesh = _MeshMock(mesh_dim_names=("dp",))
     mesh.getitem.return_value = dp
 
-    with patch(
-        "priml.data.pipeline.dataset.global_device_mesh",
-        return_value=mesh,
-    ):
+    with patch("priml.data.pipeline.dataset.global_device_mesh", return_value=mesh):
         assert _distributed_shard() == (2, 5)
 
     mesh.getitem.assert_called_once_with("dp")
@@ -989,10 +975,7 @@ def test_distributed_shard_reads_dp_mesh_dimension() -> None:
 
 def test_distributed_shard_ignores_mesh_without_dp_dimension() -> None:
     mesh = Mock(mesh_dim_names=("tp",))
-    with patch(
-        "priml.data.pipeline.dataset.global_device_mesh",
-        return_value=mesh,
-    ):
+    with patch("priml.data.pipeline.dataset.global_device_mesh", return_value=mesh):
         assert _distributed_shard() == (0, 1)
 
 

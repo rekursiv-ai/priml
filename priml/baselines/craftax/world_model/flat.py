@@ -44,11 +44,7 @@ from priml.baselines.craftax.lib.costs import (
     logits_cost,
 )
 from priml.baselines.craftax.world_model.batch import Kind, PackedBatch
-from priml.baselines.craftax.world_model.loss import (
-    ModalityLoss,
-    Nll,
-    modality_loss,
-)
+from priml.baselines.craftax.world_model.loss import ModalityLoss, Nll, modality_loss
 from priml.baselines.craftax.world_model.model import (
     GlobalLanguageModel,
     WorldModelLogits,

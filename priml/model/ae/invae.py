@@ -456,12 +456,7 @@ class INVAE(nn.Module):
                     elements=pixels_in,
                     dtype=torch.uint8,
                 )
-                + traffic(
-                    "primal",
-                    kernel="elementwise",
-                    elements=pixels_in,
-                    dtype=f32,
-                )
+                + traffic("primal", kernel="elementwise", elements=pixels_in, dtype=f32)
                 + _pointwise(pixels_in, flops=1, dtype=f32).tile(2)
                 # Clamp the log-variance; ``exp(0.5 * logvar)``.
                 + _pointwise(latents, flops=2, dtype=dtype)

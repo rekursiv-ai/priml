@@ -29,9 +29,7 @@ from priml.baselines.mlsbench.opt.gradient_compression.experiments import (
     exp004,
     exp005,
 )
-from priml.baselines.mlsbench.opt.gradient_compression.metrics import (
-    MeanCrossEntropy,
-)
+from priml.baselines.mlsbench.opt.gradient_compression.metrics import MeanCrossEntropy
 from priml.baselines.mlsbench.opt.gradient_compression.model import VGG
 from priml.runtime import SingleProcess
 from priml.testing.golden import assert_pprint_golden

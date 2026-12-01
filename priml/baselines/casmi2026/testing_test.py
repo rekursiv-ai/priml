@@ -13,10 +13,7 @@ import pytest
 import torch
 
 from priml.baselines.casmi2026.isolated import IDENTITY_RDKIT
-from priml.baselines.casmi2026.model import (
-    DreamAttention,
-    FragmentAttention,
-)
+from priml.baselines.casmi2026.model import DreamAttention, FragmentAttention
 from priml.baselines.casmi2026.testing import (
     float32_comparands,
     identity_fingerprints,

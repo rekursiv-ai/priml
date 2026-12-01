@@ -66,9 +66,11 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "${tmp}"' EXIT
 
 # -f: without it a 404 writes an HTML error page and dpkg reports a confusing
-# archive-format error instead of a download failure. --retry: GitHub's release
-# host answers an occasional 500, which otherwise fails the whole CI job.
-curl -fsSL --retry 5 -o "${tmp}/${deb}" \
+# archive-format error instead of a download failure. --retry alone retries only
+# 408, 429 and 5xx, but GitHub's release host also answers a transient,
+# nonstandard 618, which failed whole CI jobs; --retry-all-errors retries it too.
+# It is safe here: -o writes the file itself, so curl can discard a partial one.
+curl -fsSL --retry 5 --retry-all-errors -o "${tmp}/${deb}" \
   "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/${VERSION}/${deb}"
 $SUDO dpkg -i "${tmp}/${deb}"
 

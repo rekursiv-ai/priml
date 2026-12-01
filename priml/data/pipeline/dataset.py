@@ -5,13 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Sized
 from dataclasses import field
 from pathlib import Path
-from typing import (
-    Any,
-    Protocol,
-    Self,
-    override,
-    runtime_checkable,
-)
+from typing import Any, Protocol, Self, override, runtime_checkable
 
 import copy
 import dataclasses
@@ -25,10 +19,7 @@ import torch
 from priml.custom_types import HasNormalizedWorkingDirPattern
 from priml.data.custom_types import Processor, Source
 from priml.data.filtering import read_filter_reasons
-from priml.data.pipeline.batching import (
-    Batcher,
-    Unbatcher,
-)
+from priml.data.pipeline.batching import Batcher, Unbatcher
 from priml.data.pipeline.shortcircuit import ShortCircuitProcessor
 from priml.paths import resolve_working_dir
 from priml.runtime import global_device_mesh

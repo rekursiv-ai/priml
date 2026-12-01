@@ -122,13 +122,7 @@ def cache_from_state_dict(state: object) -> dict[DepthIndex, object]:
     return cache
 
 
-def _validate_kv_cache(
-    *,
-    k: Tensor,
-    v: Tensor,
-    length: int,
-    seen: int,
-) -> None:
+def _validate_kv_cache(*, k: Tensor, v: Tensor, length: int, seen: int) -> None:
     """Validate native full-attention cache tensors and progress metadata."""
     if isinstance(length, bool) or isinstance(seen, bool):
         raise TypeError("Full-attention cache progress metadata must be integers.")
@@ -182,10 +176,7 @@ def _delta_cache(value: object) -> dict[str, Tensor] | None:
     recurrent_state = value["recurrent_state"]
     if not isinstance(conv_state, Tensor) or not isinstance(recurrent_state, Tensor):
         return None
-    return {
-        "conv_state": conv_state,
-        "recurrent_state": recurrent_state,
-    }
+    return {"conv_state": conv_state, "recurrent_state": recurrent_state}
 
 
 def _tensor_dict(state: dict[str, Tensor]) -> dict[str, Tensor]:

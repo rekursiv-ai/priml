@@ -144,20 +144,12 @@ def read_rollout_records(path: Path) -> list[RolloutRecord]:
             if not line.strip():
                 continue
             records.append(
-                _record(
-                    json_loads(line, dict[str, object]),
-                    origin=f"{path}:{number}",
-                ),
+                _record(json_loads(line, dict[str, object]), origin=f"{path}:{number}"),
             )
     return records
 
 
-def parse_json_integer_array(
-    value: object,
-    *,
-    origin: str,
-    field: str,
-) -> list[int]:
+def parse_json_integer_array(value: object, *, origin: str, field: str) -> list[int]:
     """Parse an array of exact JSON integers with field-aware errors.
 
     Args:
@@ -222,9 +214,7 @@ def parse_json_float(value: object, *, origin: str, field: str) -> float:
         )
     result = float(value)
     if not math.isfinite(result):
-        raise ValueError(
-            f"{origin}: {field}: expected a finite number, got {value!r}.",
-        )
+        raise ValueError(f"{origin}: {field}: expected a finite number, got {value!r}.")
     return result
 
 
@@ -439,9 +429,7 @@ def pack_rollouts(
 
     """
     if advantages.numel() != len(records):
-        raise ValueError(
-            f"{advantages.numel()} advantages for {len(records)} records.",
-        )
+        raise ValueError(f"{advantages.numel()} advantages for {len(records)} records.")
     if min_num_batches <= 0:
         raise ValueError(f"min_num_batches must be positive, got {min_num_batches}.")
     if mask_tool_use:
@@ -602,10 +590,7 @@ class _RowBuilder:
             response_mask=response_mask,
             prompt_mask=torch.tensor(self.prompt_mask, dtype=torch.long),
             rollout_sample_ids=torch.tensor(self.sample_ids, dtype=torch.long),
-            vllm_logprobs=torch.tensor(
-                self.behavior_logprobs,
-                dtype=torch.float32,
-            ),
+            vllm_logprobs=torch.tensor(self.behavior_logprobs, dtype=torch.float32),
             advantages=lookup[response_mask],
             model_steps=torch.tensor(self.model_steps, dtype=torch.long),
             dones=torch.tensor(self.dones, dtype=torch.long),
@@ -642,13 +627,7 @@ def _record(payload: Mapping[str, object], *, origin: str) -> RolloutRecord:
     tool_mask = (
         None
         if raw_mask is None
-        else tuple(
-            parse_json_integer_array(
-                raw_mask,
-                origin=origin,
-                field="tool_mask",
-            ),
-        )
+        else tuple(parse_json_integer_array(raw_mask, origin=origin, field="tool_mask"))
     )
     if tool_mask is not None and len(tool_mask) != len(response):
         raise ValueError(

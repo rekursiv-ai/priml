@@ -12,10 +12,7 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    traffic,
-)
+from priml.cost import Cost, traffic
 from priml.math.pixel import patchify, unpatchify
 
 
@@ -87,15 +84,7 @@ class Patchify(nn.Module):
             del kwargs
             if math.prod(self.patch_size) == 1:
                 return Cost()
-            moved = (
-                2
-                * seq_len
-                * batch_size
-                * max(
-                    self.channels_in,
-                    self.channels_out,
-                )
-            )
+            moved = 2 * seq_len * batch_size * max(self.channels_in, self.channels_out)
             dt = dtype
             return traffic("primal", "selection", elements=moved, dtype=dt) + traffic(
                 "adjoint",
@@ -181,15 +170,7 @@ class Unpatchify(nn.Module):
             del kwargs
             if math.prod(self.patch_size) == 1:
                 return Cost()
-            moved = (
-                2
-                * seq_len
-                * batch_size
-                * max(
-                    self.channels_in,
-                    self.channels_out,
-                )
-            )
+            moved = 2 * seq_len * batch_size * max(self.channels_in, self.channels_out)
             dt = dtype
             return traffic("primal", "selection", elements=moved, dtype=dt) + traffic(
                 "adjoint",

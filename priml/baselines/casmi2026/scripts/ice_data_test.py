@@ -225,9 +225,7 @@ def test_batched_writer_retains_invalid_rows_empty_inputs_and_manifest(
     }
     assert (
         manifest["tautomer_transforms_sha256"]
-        == hashlib.sha256(
-            b"test input data",
-        ).hexdigest()
+        == hashlib.sha256(b"test input data").hexdigest()
     )
     np.testing.assert_array_equal(
         cast(

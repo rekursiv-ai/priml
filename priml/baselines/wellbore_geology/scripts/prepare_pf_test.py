@@ -9,10 +9,7 @@ import pytest
 from priml.baselines.wellbore_geology.particles import read_particle_cache
 from priml.baselines.wellbore_geology.pipeline import WellboreStudy
 from priml.baselines.wellbore_geology.scripts import prepare_pf
-from priml.baselines.wellbore_geology.testing import (
-    tiny_family,
-    write_training_wells,
-)
+from priml.baselines.wellbore_geology.testing import tiny_family, write_training_wells
 
 
 def _study(root: Path, *, particle: bool = True) -> WellboreStudy.Config:

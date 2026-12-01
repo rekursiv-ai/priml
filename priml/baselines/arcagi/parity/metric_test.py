@@ -169,9 +169,7 @@ def test_vote_rankings_resolve_ties_by_the_documented_keys(tmp_path: Path) -> No
     input_hash = _hash([[1, 2]])
     truth_hash = _hash([[2], [1]])
     other_hash = _hash([[7]])
-    metric.votes = {
-        "multi": {input_hash: [(other_hash, 0.5), (truth_hash, 0.5)]},
-    }
+    metric.votes = {"multi": {input_hash: [(other_hash, 0.5), (truth_hash, 0.5)]}}
 
     scores = metric.compute()
 
@@ -238,11 +236,7 @@ def test_vote_aggregation_distinguishes_count_from_confidence(tmp_path: Path) ->
     other_hash = _hash([[7]])
     metric.votes = {
         "multi": {
-            input_hash: [
-                (truth_hash, 0.7),
-                (other_hash, 0.34),
-                (other_hash, 0.34),
-            ],
+            input_hash: [(truth_hash, 0.7), (other_hash, 0.34), (other_hash, 0.34)],
         },
     }
 
@@ -324,25 +318,17 @@ def test_update_continues_after_blank_identifier_in_same_batch(tmp_path: Path) -
     )
     dataset_dir = tmp_path / "test"
     dataset_dir.mkdir()
-    (dataset_dir / "dataset.json").write_text(
-        json.dumps({"blank_identifier_id": 1}),
-    )
+    (dataset_dir / "dataset.json").write_text(json.dumps({"blank_identifier_id": 1}))
     metric = PassK.Config(working_dir=tmp_path).make()
     media = torch.tensor([[3, 4, 0, 0], [3, 4, 0, 0]], dtype=torch.int32)
     logits = torch.tensor([[-2.0, 4.0, 3.0, 0.0, 0.0]]).expand(2, -1)
 
-    metric.update(
-        logits,
-        media=media,
-        puzzle_identifiers=torch.tensor([1, 2]),
-    )
+    metric.update(logits, media=media, puzzle_identifiers=torch.tensor([1, 2]))
 
     input_hash = _hash([[1, 2]])
     output_hash = _hash([[2, 1]])
     confidence = torch.sigmoid(torch.tensor(-2.0, dtype=torch.float64)).item()
-    assert metric.votes == {
-        "task": {input_hash: [(output_hash, confidence)]},
-    }
+    assert metric.votes == {"task": {input_hash: [(output_hash, confidence)]}}
 
 
 def test_strict_score_accumulates_across_tasks(tmp_path: Path) -> None:
@@ -350,12 +336,8 @@ def test_strict_score_accumulates_across_tasks(tmp_path: Path) -> None:
     metric = PassK.Config(working_dir=tmp_path, pass_ks=(1,)).make()
     metric.votes = {
         "multi": {
-            _hash([[1, 2]]): [
-                (_hash([[2], [1]]), 0.5),
-            ],
-            _hash([[3]]): [
-                (_hash([[4]]), 0.5),
-            ],
+            _hash([[1, 2]]): [(_hash([[2], [1]]), 0.5)],
+            _hash([[3]]): [(_hash([[4]]), 0.5)],
         },
     }
     assert metric.compute()["strict@1"] == 0.5
@@ -384,9 +366,7 @@ def test_single_task_single_output_scores_keep_unit_denominators(
         ),
     )
     metric = PassK.Config(working_dir=tmp_path, pass_ks=(1,)).make()
-    metric.votes = {
-        "task": {_hash([[1, 2], [3, 4]]): [(_hash([[4, 3], [2, 1]]), 0.5)]},
-    }
+    metric.votes = {"task": {_hash([[1, 2], [3, 4]]): [(_hash([[4, 3], [2, 1]]), 0.5)]}}
 
     scores = metric.compute()
 

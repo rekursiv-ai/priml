@@ -111,10 +111,9 @@ class DecisionTree:
         tree = cls(integers=integers, floats=floats)
         tree.validate_topology()
         category_count = integers["num_cat"].item()
-        if category_count and not {
-            "cat_boundaries",
-            "cat_threshold",
-        }.issubset(integers):
+        if category_count and not {"cat_boundaries", "cat_threshold"}.issubset(
+            integers,
+        ):
             raise ValueError("Missing categorical bitset fields.")
         return tree
 

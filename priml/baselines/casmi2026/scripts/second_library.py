@@ -65,14 +65,8 @@ def prepare_second_library(input_path: Path, *, pool: Path, output: Path) -> Non
         batch_size=256,
         columns=["ms2_mzs", "ms2_normalized_intensities"],
     ):
-        masses = from_plain(
-            batch.column(0).to_pylist(),
-            list[list[float] | None],
-        )
-        intensities = from_plain(
-            batch.column(1).to_pylist(),
-            list[list[float] | None],
-        )
+        masses = from_plain(batch.column(0).to_pylist(), list[list[float] | None])
+        intensities = from_plain(batch.column(1).to_pylist(), list[list[float] | None])
         for row, mz in enumerate(masses):
             intensity = intensities[row]
             if len(mz or []) != len(intensity or []):
@@ -100,9 +94,7 @@ def prepare_second_library(input_path: Path, *, pool: Path, output: Path) -> Non
     metadata_schema = (
         source.read_row_group(0)
         .drop("ms2_mzs")
-        .drop(
-            "ms2_normalized_intensities",
-        )
+        .drop("ms2_normalized_intensities")
         .schema
     )
     row_offset, peak_offset = 0, 0
@@ -116,16 +108,12 @@ def prepare_second_library(input_path: Path, *, pool: Path, output: Path) -> Non
             rows = slice(row_offset, row_offset + table.num_rows)
             precursor[rows] = np.array(
                 from_plain(
-                    table.column("precursor_mz").to_pylist(),
-                    list[float | None],
+                    table.column("precursor_mz").to_pylist(), list[float | None]
                 ),
             )
             fallback = second_neutral_mass(
                 precursor[rows],
-                from_plain(
-                    table.column("adduct").to_pylist(),
-                    list[str | None],
-                ),
+                from_plain(table.column("adduct").to_pylist(), list[str | None]),
             )
             formulas = np.array(
                 [

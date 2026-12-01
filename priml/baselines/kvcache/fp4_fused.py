@@ -26,11 +26,7 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.baselines.kvcache.fp4 import (
-    _CODE_VALUES,
-    SCALE_COLUMNS,
-    FP4KVCache,
-)
+from priml.baselines.kvcache.fp4 import _CODE_VALUES, SCALE_COLUMNS, FP4KVCache
 from priml.kernel import jit_kernel, require_power_of_two
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import attention_kernel_cost
@@ -53,11 +49,7 @@ else:
     language = lazy_import("triton.language")
 
 
-__all__ = [
-    "FP4PackedKVCache",
-    "Fp4TritonAttention",
-    "fp4_fused_layer_cache",
-]
+__all__ = ["FP4PackedKVCache", "Fp4TritonAttention", "fp4_fused_layer_cache"]
 
 
 class Fp4TritonAttention(nn.Module):
@@ -203,16 +195,12 @@ class Fp4TritonAttention(nn.Module):
         ks = (
             k[..., channels // 2 :]
             .clone(memory_format=torch.contiguous_format)
-            .view(
-                torch.float32,
-            )
+            .view(torch.float32)
         )
         vs = (
             v[..., channels // 2 :]
             .clone(memory_format=torch.contiguous_format)
-            .view(
-                torch.float32,
-            )
+            .view(torch.float32)
         )
         out = torch.empty(q.shape, device=q.device, dtype=torch.float32)
         table = _code_table(q.device)
@@ -303,12 +291,7 @@ def fp4_fused_layer_cache(
                 "fp4_fused_layer_cache; supported family is Attention (including GQA).",
             )
     result: dict[DepthIndex, object] = {}
-    allocated = alloc_layer_cache(
-        model,
-        batch=batch,
-        max_seq=0,
-        device=device,
-    )
+    allocated = alloc_layer_cache(model, batch=batch, max_seq=0, device=device)
     for key, state in allocated.items():
         assert isinstance(state, KVCache)
         result[key] = FP4PackedKVCache.alloc(

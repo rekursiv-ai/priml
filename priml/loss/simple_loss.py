@@ -13,13 +13,7 @@ from torch.nn import functional
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    reduction_cost,
-    set_cost,
-    traffic,
-)
+from priml.cost import Cost, cost, reduction_cost, set_cost, traffic
 from priml.loss.custom_types import SimpleLossFn
 
 
@@ -266,9 +260,7 @@ class SimpleLoss:
         target_key: str = "label"
         """Batch key containing the target tensor."""
 
-        kwargs: dict[str, object] = field(
-            default_factory=lambda: {"reduction": "none"},
-        )
+        kwargs: dict[str, object] = field(default_factory=lambda: {"reduction": "none"})
         """Extra keyword arguments passed to loss_fn."""
 
         channels_out: int = -1
@@ -361,11 +353,7 @@ class SimpleLoss:
         self.target_key = config.target_key
         self._loss_fn = functools.partial(config.loss_fn, **config.kwargs)
 
-    def __call__(
-        self,
-        prediction: Tensor,
-        **batch: object,
-    ) -> LossOutput:
+    def __call__(self, prediction: Tensor, **batch: object) -> LossOutput:
         """Compute loss from model prediction and batch.
 
         Args:

@@ -87,10 +87,7 @@ def test_assert_reduced_like_names_a_differing_array(tmp_path: Path, key: str) -
 
     with (
         npz(_saved(tmp_path, arrays)) as golden,
-        pytest.raises(
-            ValueError,
-            match=rf"^{key}$",
-        ),
+        pytest.raises(ValueError, match=rf"^{key}$"),
     ):
         assert_reduced_like(presolved, golden)
 

@@ -24,19 +24,11 @@ import torch
 
 from priml.baselines.convextok import prepare
 from priml.baselines.convextok.candidates import count_candidates
-from priml.baselines.convextok.prepare import (
-    ConvexTokPreparation,
-    donor_convextok16k,
-)
+from priml.baselines.convextok.prepare import ConvexTokPreparation, donor_convextok16k
 from priml.baselines.convextok.presolver.presolve import Presolved, presolve
 from priml.baselines.convextok.pretokens import count_pretokens
 from priml.baselines.convextok.program import LinearProgram
-from priml.baselines.convextok.testing import (
-    TESTDATA,
-    Corpus,
-    HeldoutTokens,
-    Vocab,
-)
+from priml.baselines.convextok.testing import TESTDATA, Corpus, HeldoutTokens, Vocab
 from priml.baselines.nanochat.scripts.prepare_data import donor_unigram16k
 from priml.baselines.nanochat.scripts.prepare_tokenizer import document_rows
 from priml.paths import validated_output_path
@@ -56,9 +48,7 @@ def test_fixture_corpus_yields_upstream_tokenizer(tmp_path: Path) -> None:
     tokenizer = Tokenizer.from_file(str(config.working_dir / "tokenizer.json"))
     learned = _learned_pieces(tokenizer)
     alphabet = set(pre_tokenizers.ByteLevel.alphabet())
-    golden = set(
-        json_loads((TESTDATA / "vocab.json").read_text(), Vocab)["det"],
-    )
+    golden = set(json_loads((TESTDATA / "vocab.json").read_text(), Vocab)["det"])
     assert learned == golden - alphabet
     held_out = [
         tokenizer.encode(text, add_special_tokens=False).tokens
@@ -66,10 +56,9 @@ def test_fixture_corpus_yields_upstream_tokenizer(tmp_path: Path) -> None:
     ]
     assert (
         held_out
-        == json_loads(
-            (TESTDATA / "heldout_tokens.json").read_text(),
-            HeldoutTokens,
-        )["tokens"]
+        == json_loads((TESTDATA / "heldout_tokens.json").read_text(), HeldoutTokens)[
+            "tokens"
+        ]
     )
 
 
@@ -292,12 +281,7 @@ def fixture_config(
     documents = list(texts) or corpus["texts"]
     raw = tmp_path / "raw"
     raw.mkdir()
-    parquet.write_table(
-        pa.table(
-            {"text": documents},
-        ),
-        raw / "shard_00000.parquet",
-    )
+    parquet.write_table(pa.table({"text": documents}), raw / "shard_00000.parquet")
     config = ConvexTokPreparation.Config()
     config.raw_dir = raw
     config.shard_indices = [0]

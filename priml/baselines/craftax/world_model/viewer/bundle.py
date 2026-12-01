@@ -28,16 +28,10 @@ import numpy as np
 import torch
 
 from priml.baselines.craftax.world_model.batch import Segment
-from priml.baselines.craftax.world_model.dream import (
-    Rollout,
-    invalid_cells,
-)
+from priml.baselines.craftax.world_model.dream import Rollout, invalid_cells
 from priml.baselines.craftax.world_model.schema import craftax_schema
 from priml.baselines.craftax.world_model.session import Mark, Stream
-from priml.baselines.craftax.world_model.viewer.exact import (
-    frame_dtype,
-    manifest_json,
-)
+from priml.baselines.craftax.world_model.viewer.exact import frame_dtype, manifest_json
 from priml.paths import validated_output_path
 
 

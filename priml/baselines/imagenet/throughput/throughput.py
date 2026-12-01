@@ -314,11 +314,7 @@ class LoaderThroughput:
             max_fraction_differing=worst_fraction,
         )
 
-    def _check(
-        self,
-        result: PassResult,
-        repeat: int,
-    ) -> tuple[list[str], float, float]:
+    def _check(self, result: PassResult, repeat: int) -> tuple[list[str], float, float]:
         """Return one line per field outside its tier, and the worst drift."""
         lines: list[str] = []
         if result.num_batches != result.num_reference_batches:

@@ -127,9 +127,7 @@ def test_the_port_record_joins_every_part(monkeypatch: pytest.MonkeyPatch) -> No
     }
 
 
-def test_loaders_run_each_augmentation_over_the_synthetic_split(
-    tmp_path: Path,
-) -> None:
+def test_loaders_run_each_augmentation_over_the_synthetic_split(tmp_path: Path) -> None:
     train, evaluation = reference.loader_batches("cutout", tmp_path)
     assert len(train) == len(evaluation) == vision_reference.LOADER_PASSES
     assert train[0][0]["media"].dtype == torch.float32

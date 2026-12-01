@@ -257,22 +257,16 @@ def _check_or_write(path: Path, rebuilt: bytes, *, write: bool) -> bool:
         and (gzip.decompress(path.read_bytes()) if gzipped else path.read_bytes())
         == rebuilt
     ):
-        print(
-            f"{path.name}: identical",
-        )
+        print(f"{path.name}: identical")
         return True
     if not write:
         state = "differs from the committed fixture" if path.exists() else "missing"
-        print(
-            f"{path.name}: {state}; pass --write to regenerate it",
-        )
+        print(f"{path.name}: {state}; pass --write to regenerate it")
         return False
     path.write_bytes(
         gzip.compress(rebuilt, compresslevel=9, mtime=0) if gzipped else rebuilt,
     )
-    print(
-        f"{path.name}: rewrote {len(rebuilt)} bytes",
-    )
+    print(f"{path.name}: rewrote {len(rebuilt)} bytes")
     return True
 
 

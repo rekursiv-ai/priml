@@ -21,10 +21,7 @@ import torch
 from priml.baselines.convextok.candidates import count_candidates
 from priml.baselines.convextok.export import export_tokenizer
 from priml.baselines.convextok.pdlp import Pdlp
-from priml.baselines.convextok.presolver.presolve import (
-    Presolved,
-    presolve,
-)
+from priml.baselines.convextok.presolver.presolve import Presolved, presolve
 from priml.baselines.convextok.pretokens import count_pretokens
 from priml.baselines.convextok.program import (
     LinearProgram,
@@ -32,14 +29,8 @@ from priml.baselines.convextok.program import (
     TokenizationProgram,
     build_program,
 )
-from priml.baselines.convextok.rounding import (
-    RoundingFn,
-    deterministic_rounding,
-)
-from priml.baselines.nanochat.scripts.prepare_data import (
-    Preparation,
-    donor_unigram16k,
-)
+from priml.baselines.convextok.rounding import RoundingFn, deterministic_rounding
+from priml.baselines.nanochat.scripts.prepare_data import Preparation, donor_unigram16k
 from priml.baselines.nanochat.scripts.prepare_tokenizer import document_rows
 from priml.paths import validated_output_path
 
@@ -120,10 +111,9 @@ class ConvexTokPreparation:
         config = self.config
         output = validated_output_path(config.working_dir, protected=[config.raw_dir])
         output.mkdir(parents=True)
-        export_tokenizer(
-            self.fit().learned,
-            split_pattern=config.split_pattern,
-        ).save(str(output / "tokenizer.json"))
+        export_tokenizer(self.fit().learned, split_pattern=config.split_pattern).save(
+            str(output / "tokenizer.json"),
+        )
 
     def fit(self) -> Fit:
         """Read the fitting shards, solve the program, and choose the learned pieces.

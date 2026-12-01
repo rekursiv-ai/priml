@@ -35,11 +35,7 @@ from torch.utils.flop_counter import FlopCounterMode
 
 import torch
 
-from priml.cost import (
-    KERNELS,
-    Cost,
-    cost,
-)
+from priml.cost import KERNELS, Cost, cost
 
 
 if TYPE_CHECKING:

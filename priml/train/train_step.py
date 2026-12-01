@@ -43,11 +43,7 @@ from priml.math.distributed import collective_device
 from priml.math.schedules import Schedule, constant
 from priml.model.special import Identity
 from priml.optimizers.composite import CompositeOptimizer
-from priml.optimizers.lr import (
-    apply_lr_scale,
-    apply_lr_schedule,
-    remember_initial_lrs,
-)
+from priml.optimizers.lr import apply_lr_scale, apply_lr_schedule, remember_initial_lrs
 from priml.optimizers.lr_schedule import AbsoluteRateSchedule
 from priml.runtime import global_device_mesh
 from priml.timer import CheckpointableStepTimer
@@ -225,12 +221,7 @@ class TrainStep:
 
         compile: (
             Makeable[Callable[[Callable[..., object]], Callable[..., object]]] | None
-        ) = field(
-            default_factory=lambda: PartialConfig(
-                torch.compile,
-                fullgraph=True,
-            ),
-        )
+        ) = field(default_factory=lambda: PartialConfig(torch.compile, fullgraph=True))
         """Wraps the model before its first forward; ``None`` runs eager."""
 
         ema: Makeable[EMAProtocol] = field(

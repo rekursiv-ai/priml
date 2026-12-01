@@ -44,9 +44,7 @@ from priml.baselines.imagenet.throughput.throughput import (
 )
 from priml.data.pipeline.batching import Batcher
 from priml.data.pipeline.dataset import DataPipeline
-from priml.data.processors.augmentation import (
-    GetRandomResizedCropBoxFromDimensions,
-)
+from priml.data.processors.augmentation import GetRandomResizedCropBoxFromDimensions
 from priml.data.processors.decode_batch import DecodeCropResizeBatch
 from priml.data.sources.extracted_imagenet import ExtractedImageNetSource
 from priml.math.seed import set_seed_local

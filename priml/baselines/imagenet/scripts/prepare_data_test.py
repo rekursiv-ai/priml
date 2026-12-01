@@ -78,10 +78,7 @@ def test_prepare_writes_validation_labels_atomically(
     assert labels.read_text() == LABELS_TEXT
     assert not (image_net / "validation_labels.partial").exists()
     download.assert_called_once_with(prepare_data.VALIDATION_LABELS_URL)
-    assert replace.call_args.args == (
-        image_net / "validation_labels.partial",
-        labels,
-    )
+    assert replace.call_args.args == (image_net / "validation_labels.partial", labels)
     assert caplog.messages == [f"{image_net} is ready."]
 
 
@@ -167,11 +164,7 @@ def test_download_text_decodes_utf8() -> None:
         def read(self) -> bytes:
             return "synset é".encode()
 
-    with patch.object(
-        request,
-        "urlopen",
-        return_value=Response(),
-    ) as urlopen:
+    with patch.object(request, "urlopen", return_value=Response()) as urlopen:
         assert prepare_data._download_text("https://example.test") == "synset é"
 
     urlopen.assert_called_once_with("https://example.test")

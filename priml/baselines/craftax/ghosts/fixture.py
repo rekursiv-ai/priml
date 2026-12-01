@@ -436,9 +436,7 @@ def _toward(state: EnvState, *, ladder: Array1[int], take: Action) -> int:
     if _distance_at(distance, row + dr, col + dc) == _UNREACHED:
         raise ValueError(f"Floor {floor}'s ladder is out of reach of ({row}, {col}).")
     occupied = int(state.mob_bits[floor, row + dr]) >> (col + dc) & 1
-    return int(
-        Action.DO if occupied and state.player_direction == action else action,
-    )
+    return int(Action.DO if occupied and state.player_direction == action else action)
 
 
 def _distances(blocks: Array2[int], *, target: tuple[int, int]) -> NDArray[np.int64]:

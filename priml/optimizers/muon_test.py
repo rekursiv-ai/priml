@@ -168,9 +168,7 @@ class TestMuon:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        parameter = nn.Parameter(
-            torch.tensor([[2.0, -4.0, 6.0], [8.0, 10.0, -12.0]]),
-        )
+        parameter = nn.Parameter(torch.tensor([[2.0, -4.0, 6.0], [8.0, 10.0, -12.0]]))
 
         def fixed_adjustment(lr: float, param: Tensor, ensemble_dims: int) -> float:
             del lr, param, ensemble_dims
@@ -400,9 +398,7 @@ class TestMuon:
         with pytest.raises(ReadError):
             optimizer.step()
 
-    def test_step_group_accepts_list_coefficients_from_a_restored_group(
-        self,
-    ) -> None:
+    def test_step_group_accepts_list_coefficients_from_a_restored_group(self) -> None:
         """A JSON-restored group holds a list where the config held a tuple."""
         listed = nn.Parameter(torch.tensor([[1.0, -2.0, 3.0], [0.5, 4.0, -1.0]]))
         tupled = nn.Parameter(listed.detach().clone())
@@ -643,9 +639,7 @@ def _muon_shard_worker(result_dir: str, mesh: DeviceMesh) -> None:
 
 
 @pytest.mark.cli_python_subprocess
-def test_muon_sharded_matches_replicated_multirank(
-    warm_pools: WarmPoolGetter,
-) -> None:
+def test_muon_sharded_matches_replicated_multirank(warm_pools: WarmPoolGetter) -> None:
     """Muon on a 2-way row-sharded param must equal the single-device update."""
     pool = warm_pools({"dp": 2})
     with tempfile.TemporaryDirectory() as tmp:

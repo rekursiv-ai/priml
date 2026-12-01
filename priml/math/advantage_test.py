@@ -383,10 +383,7 @@ def test_q_lambda_refuses_a_missing_bootstrap_step() -> None:
 
 
 def test_q_lambda_refuses_an_empty_sequence() -> None:
-    with pytest.raises(
-        ValueError,
-        match=r"^Q\(lambda\) sequence must be non-empty$",
-    ):
+    with pytest.raises(ValueError, match=r"^Q\(lambda\) sequence must be non-empty$"):
         q_lambda_targets(
             rewards=torch.zeros(0, 3),
             q_values=torch.zeros(2, 3, 4),

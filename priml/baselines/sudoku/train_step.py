@@ -37,12 +37,7 @@ import torch
 
 from priml.baselines.sudoku.act import ActPool, PoolConfig, rollout
 from priml.model.grid_solver import GridSolver
-from priml.optimizers import (
-    CompositeOptimizer,
-    apply_lr_scale,
-    learning_rate,
-    lr_scale,
-)
+from priml.optimizers import CompositeOptimizer, apply_lr_scale, learning_rate, lr_scale
 from priml.optimizers.muon import Muon
 from priml.optimizers.parameter_filter import complement, excluding
 from priml.train.ema import EMA, NoEMA
@@ -65,12 +60,7 @@ def _default_optimizer() -> CompositeOptimizer.Config:
     on_muon = excluding(Muon.eligible_tensor, "embed", "head")
     config = CompositeOptimizer.Config()
     config.optimizers = [
-        PartialConfig(
-            torch.optim.AdamW,
-            lr=1e-4,
-            betas=(0.9, 0.95),
-            weight_decay=1.0,
-        ),
+        PartialConfig(torch.optim.AdamW, lr=1e-4, betas=(0.9, 0.95), weight_decay=1.0),
         Muon.Config(lr=0.02, momentum=0.6, nesterov=True, ns_steps=3),
     ]
     config.select = [complement(on_muon), on_muon]
@@ -324,10 +314,7 @@ class SudokuTrainStep(TrainStep):
                     active=active,
                 )
         predictions = logits.argmax(dim=-1)
-        packed = torch.cat(
-            [halt.reshape(-1, 1).float(), predictions.float()],
-            dim=-1,
-        )
+        packed = torch.cat([halt.reshape(-1, 1).float(), predictions.float()], dim=-1)
         return {"loss": loss.detach().reshape(1), "model": packed, "metrics": metrics}
 
     @override
@@ -413,10 +400,7 @@ class SudokuTrainStep(TrainStep):
         if ema_state is not None and not isinstance(self._ema, NoEMA):
             self._ema.global_step = self.global_step
             self._ema.load_state_dict(
-                {
-                    "shadow_params": dict(ema_state),
-                    "global_step": self.global_step,
-                },
+                {"shadow_params": dict(ema_state), "global_step": self.global_step},
             )
         pool = self.pool
         # ``set_state`` accepts only a CPU byte tensor.

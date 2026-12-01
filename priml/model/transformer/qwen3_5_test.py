@@ -24,11 +24,7 @@ from priml.model.generate import generate
 from priml.model.norm import CenteredRMSNorm
 from priml.model.special import TiedLinear
 from priml.model.transformer.block import TransformerBlock
-from priml.model.transformer.qwen3_5 import (
-    Qwen35,
-    _full_attention_mask,
-    _layer_types,
-)
+from priml.model.transformer.qwen3_5 import Qwen35, _full_attention_mask, _layer_types
 from priml.model.transformer.qwen3_5_weights import _sources
 from priml.testing.golden import assert_pprint_golden
 from priml.testing.qwen3_5 import hf_config
@@ -215,11 +211,7 @@ def test_final_norm_width_inference_respects_explicit_configuration() -> None:
             "layer_types must name one supported attention type per layer.",
         ),
         ("num_attention_heads", 0, "num_attention_heads must be positive."),
-        (
-            "initializer_range",
-            -0.02,
-            "initializer_range must be finite and positive.",
-        ),
+        ("initializer_range", -0.02, "initializer_range must be finite and positive."),
         ("rms_norm_eps", 0.0, "rms_norm_eps must be finite and positive."),
         (
             "num_key_value_heads",
@@ -232,16 +224,8 @@ def test_final_norm_width_inference_respects_explicit_configuration() -> None:
             "Quantized checkpoint configurations are unsupported.",
         ),
         ("sliding_window", 128, "Sliding-window attention is unsupported."),
-        (
-            "attention_dropout",
-            -0.1,
-            "attention_dropout must be finite and in [0, 1).",
-        ),
-        (
-            "attention_dropout",
-            1.0,
-            "attention_dropout must be finite and in [0, 1).",
-        ),
+        ("attention_dropout", -0.1, "attention_dropout must be finite and in [0, 1)."),
+        ("attention_dropout", 1.0, "attention_dropout must be finite and in [0, 1)."),
         (
             "attention_dropout",
             float("nan"),
@@ -252,18 +236,10 @@ def test_final_norm_width_inference_respects_explicit_configuration() -> None:
             {"type": "yarn", "factor": 4.0},
             "Only default text rotary frequencies are supported.",
         ),
-        (
-            "full_attention_interval",
-            0,
-            "full_attention_interval must be positive.",
-        ),
+        ("full_attention_interval", 0, "full_attention_interval must be positive."),
     ],
 )
-def test_unsupported_config_is_rejected(
-    key: str,
-    value: object,
-    message: str,
-) -> None:
+def test_unsupported_config_is_rejected(key: str, value: object, message: str) -> None:
     config = hf_config()
     if key == "full_attention_interval":
         del config["layer_types"]
@@ -290,10 +266,7 @@ def test_unsupported_config_is_rejected(
         ("full_attention_interval", None),
     ],
 )
-def test_wrongly_typed_hf_fields_are_rejected(
-    key: str,
-    value: object,
-) -> None:
+def test_wrongly_typed_hf_fields_are_rejected(key: str, value: object) -> None:
     config = hf_config()
     if key in {"partial_rotary_factor", "rope_theta"}:
         rope = config["rope_parameters"]
@@ -310,11 +283,7 @@ def test_wrongly_typed_hf_fields_are_rejected(
 @pytest.mark.parametrize(
     ("key", "value", "message"),
     [
-        (
-            "rope_type",
-            "yarn",
-            "Only default text rotary frequencies are supported.",
-        ),
+        ("rope_type", "yarn", "Only default text rotary frequencies are supported."),
         (
             "partial_rotary_factor",
             -0.1,
@@ -498,9 +467,7 @@ def test_conditional_generation_config_unwraps_its_text_config() -> None:
     inner["model_type"] = "qwen3_5_text_moe"
     with pytest.raises(
         ValueError,
-        match=re.escape(
-            "The nested text config must have model_type='qwen3_5_text'.",
-        ),
+        match=re.escape("The nested text config must have model_type='qwen3_5_text'."),
     ) as error:
         Qwen35.Config.from_hf({"model_type": "qwen3_5", "text_config": inner})
     assert str(error.value) == (
@@ -552,9 +519,7 @@ def test_load_rejects_a_non_object_checkpoint_config(tmp_path: Path) -> None:
         Qwen35.load(tmp_path)
 
 
-def test_load_reads_a_local_checkpoint_onto_the_requested_dtype(
-    tmp_path: Path,
-) -> None:
+def test_load_reads_a_local_checkpoint_onto_the_requested_dtype(tmp_path: Path) -> None:
     pytest.importorskip("transformers")
     config = hf_config()
     reference = Qwen3_5ForCausalLM(Qwen3_5TextConfig(**config))
@@ -587,11 +552,7 @@ def test_local_load_preserves_source_dtype_and_non_text_policy(
 
     with pytest.raises(ValueError, match="Unexpected checkpoint weights"):
         Qwen35.load(tmp_path)
-    loaded = Qwen35.load(
-        tmp_path,
-        dtype=requested_dtype,
-        non_text="discard",
-    )
+    loaded = Qwen35.load(tmp_path, dtype=requested_dtype, non_text="discard")
 
     assert all(parameter.dtype == expected_dtype for parameter in loaded.parameters())
     assert all(
@@ -896,30 +857,20 @@ def test_prepared_causal_mask_reaches_injected_self_attention_prefill_and_cache(
 
     prompt = torch.arange(15).reshape(3, 5)
     prompt_mask = _prepared_causal_mask(batch=3, queries=5, keys=5)
-    assert not torch.equal(
-        model(prompt),
-        model(prompt, attention_mask=prompt_mask),
-    )
+    assert not torch.equal(model(prompt), model(prompt, attention_mask=prompt_mask))
 
     plain_cache = model.alloc_cache(batch=3, max_seq=5)
     masked_cache = model.alloc_cache(batch=3, max_seq=5)
     prefix = prompt[:, :4]
     prefix_mask = _prepared_causal_mask(batch=3, queries=4, keys=4)
     plain_prefix = model(prefix, cache=plain_cache)
-    masked_prefix = model(
-        prefix,
-        cache=masked_cache,
-        attention_mask=prefix_mask,
-    )
+    masked_prefix = model(prefix, cache=masked_cache, attention_mask=prefix_mask)
     assert not torch.equal(plain_prefix, masked_prefix)
 
     continuation_mask = _prepared_causal_mask(batch=3, queries=1, keys=5)
     continuation_mask[..., 0] = torch.finfo(continuation_mask.dtype).min
     continuation = prompt[:, 4:]
-    plain_continuation = model(
-        continuation,
-        cache=plain_cache,
-    )
+    plain_continuation = model(continuation, cache=plain_cache)
     masked_continuation = model(
         continuation,
         cache=masked_cache,
@@ -1047,12 +998,7 @@ def test_forward_rejects_a_block_without_cache_argument() -> None:
     model = config.make().eval()
     cache = model.alloc_cache(batch=3, max_seq=5)
 
-    with pytest.raises(
-        TypeError,
-        match=re.escape(
-            "cache",
-        ),
-    ) as error:
+    with pytest.raises(TypeError, match=re.escape("cache")) as error:
         model(torch.arange(15).reshape(3, 5), cache=cache)
     assert "cache" in str(error.value)
 

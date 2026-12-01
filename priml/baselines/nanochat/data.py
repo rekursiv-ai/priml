@@ -917,12 +917,7 @@ class PreparedTokenRows:
             or np.any(
                 cast(NDArray[np.bool_], self.token_bytes[self.bos_token_id :] != 0),
             )
-            or np.any(
-                cast(
-                    NDArray[np.bool_],
-                    (self.token_bytes > 0) != (literal > 0),
-                ),
-            )
+            or np.any(cast(NDArray[np.bool_], (self.token_bytes > 0) != (literal > 0)))
             or np.any(literal < 0)
         ):
             raise ValueError("Prepared byte tables disagree on the scoring mask.")

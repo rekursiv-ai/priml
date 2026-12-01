@@ -126,8 +126,7 @@ class HpsEval:
     def __init__(self, config: Config) -> None:
         if not config.experiment_name:
             raise ValueError(
-                "HpsEval.Config.experiment_name is required: it keys the run "
-                "directory.",
+                "HpsEval.Config.experiment_name is required: it keys the run directory.",
             )
         if not str(config.checkpoint_path):
             raise ValueError(

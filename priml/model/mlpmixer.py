@@ -10,11 +10,7 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-)
+from priml.cost import Cost, cost, elementwise_cost
 from priml.model.custom_types import (
     ChannelsIn,
     ChannelsOut,
@@ -204,8 +200,5 @@ class MLPMixerBlock(nn.Module):
             xt = x.movedim(-2, -1)
             xt = self.norm_token(xt + self.token_mixer(xt, **kwargs), **kwargs)
             x = xt.movedim(-2, -1)
-            x = self.norm_channel(
-                x + self.channel_mixer(x, **kwargs),
-                **kwargs,
-            )
+            x = self.norm_channel(x + self.channel_mixer(x, **kwargs), **kwargs)
         return x

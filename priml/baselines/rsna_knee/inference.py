@@ -332,10 +332,7 @@ class EncoderExecution(_BoundFolds):
                 config.recompile_limit,
                 _dynamo.config.cache_size_limit,
             ),
-            recompile_limit=max(
-                config.recompile_limit,
-                _dynamo.config.recompile_limit,
-            ),
+            recompile_limit=max(config.recompile_limit, _dynamo.config.recompile_limit),
             accumulated_cache_size_limit=max(
                 config.accumulated_recompile_limit,
                 _dynamo.config.accumulated_cache_size_limit,
@@ -1738,10 +1735,7 @@ def _write_scores(
         for uid in order:
             row = [float(values.item(indices[uid], column)) for column in columns]
             writer.writerow(
-                [
-                    uid,
-                    *[_score_text(value, decimals=decimals) for value in row],
-                ],
+                [uid, *[_score_text(value, decimals=decimals) for value in row]],
             )
 
 

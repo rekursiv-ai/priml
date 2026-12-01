@@ -33,16 +33,8 @@ else:
     # process group exists.
     dist = lazy_import("torch.distributed")
 
-_StepT_co = TypeVar(
-    "_StepT_co",
-    bound=Makeable[TrainStepProtocol],
-    covariant=True,
-)
-_DataT_co = TypeVar(
-    "_DataT_co",
-    bound=Makeable[DatasetProtocol],
-    covariant=True,
-)
+_StepT_co = TypeVar("_StepT_co", bound=Makeable[TrainStepProtocol], covariant=True)
+_DataT_co = TypeVar("_DataT_co", bound=Makeable[DatasetProtocol], covariant=True)
 
 
 class EvalEpochs(Protocol):

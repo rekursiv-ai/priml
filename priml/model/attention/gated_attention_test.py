@@ -18,20 +18,13 @@ from priml.model.attention.gated_attention import (
     _is_text_positions,
     _validate_cache_geometry,
 )
-from priml.model.attention.kernel import (
-    SdpaFused,
-    SdpaNaive,
-    attention_kernel_cost,
-)
+from priml.model.attention.kernel import SdpaFused, SdpaNaive, attention_kernel_cost
 from priml.model.attention.kvcache import KVCache
 from priml.model.attention.rope import RoPE, RoPEMixed, rotation_cost
 from priml.testing.cost import assert_cost_matches_torch
 
 
-def _layer_cache(
-    module: GatedAttention,
-    state: KVCache,
-) -> dict[object, object]:
+def _layer_cache(module: GatedAttention, state: KVCache) -> dict[object, object]:
     return {module.depth_index: state}
 
 
@@ -220,10 +213,7 @@ def test_gated_attention_accepts_axis_last_text_positions() -> None:
     x = torch.randn(2, 3, 8)
 
     expected = model(x)
-    actual = model(
-        x,
-        positions=torch.tensor([[[0], [1], [2]], [[0], [1], [2]]]),
-    )
+    actual = model(x, positions=torch.tensor([[[0], [1], [2]], [[0], [1], [2]]]))
 
     assert torch.equal(actual, expected)
 
@@ -585,12 +575,7 @@ def test_gated_attention_cost_hands_dropout_to_the_kernel() -> None:
         channels_head=8,
         dropout_p=0.1,
     )
-    plain = attention_kernel_cost(
-        seq_len=32,
-        dtype=None,
-        num_heads=2,
-        channels_head=8,
-    )
+    plain = attention_kernel_cost(seq_len=32, dtype=None, num_heads=2, channels_head=8)
     assert (
         wet["flops", "elementwise"].sum() - dry["flops", "elementwise"].sum()
         == dropped["flops", "elementwise"].sum() - plain["flops", "elementwise"].sum()

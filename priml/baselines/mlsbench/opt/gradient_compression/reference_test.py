@@ -19,12 +19,8 @@ from priml.baselines.mlsbench.dl.vision.scripts import (
 )
 from priml.baselines.mlsbench.dl.vision.scripts.capture_reference import CEILING
 from priml.baselines.mlsbench.opt.gradient_compression import reference
-from priml.baselines.mlsbench.opt.gradient_compression.compressors import (
-    ErrorFeedback,
-)
-from priml.baselines.mlsbench.opt.gradient_compression.scripts import (
-    capture_reference,
-)
+from priml.baselines.mlsbench.opt.gradient_compression.compressors import ErrorFeedback
+from priml.baselines.mlsbench.opt.gradient_compression.scripts import capture_reference
 from priml.testing.golden import mismatches, read_tensors
 
 

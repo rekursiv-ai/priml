@@ -18,9 +18,7 @@ if TYPE_CHECKING:
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-__all__ = [
-    "ImagenetSynsetToIndex",
-]
+__all__ = ["ImagenetSynsetToIndex"]
 
 
 class ImagenetSynsetToIndex:

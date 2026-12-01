@@ -234,10 +234,7 @@ def test_recorded_line_requires_exactly_one_match(
 
 @pytest.mark.parametrize(
     "records",
-    [
-        _records()[:3],
-        [_records()[1], _records()[0], *_records()[2:]],
-    ],
+    [_records()[:3], [_records()[1], _records()[0], *_records()[2:]]],
     ids=["short-group", "out-of-order"],
 )
 def test_advantages_refuse_a_malformed_group(

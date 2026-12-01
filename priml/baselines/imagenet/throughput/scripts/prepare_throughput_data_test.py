@@ -17,9 +17,7 @@ import numpy as np
 import pytest
 import torch
 
-from priml.baselines.imagenet.throughput.scripts import (
-    prepare_throughput_data,
-)
+from priml.baselines.imagenet.throughput.scripts import prepare_throughput_data
 from priml.testing.golden import assert_tensor_golden
 
 
@@ -52,9 +50,7 @@ def _staged(train: Path) -> dict[str, list[bytes]]:
     }
 
 
-def test_link_subset_takes_images_round_robin_over_every_synset(
-    tmp_path: Path,
-) -> None:
+def test_link_subset_takes_images_round_robin_over_every_synset(tmp_path: Path) -> None:
     source = _source(tmp_path / "imagenet", (3, 3, 3))
 
     prepare_throughput_data.link_subset(
@@ -109,9 +105,7 @@ def test_link_subset_resolves_a_relative_source(
         num_images=1,
     )
 
-    assert _staged(tmp_path / "staged" / "train") == {
-        "n00000000": [b"n00000000/0"],
-    }
+    assert _staged(tmp_path / "staged" / "train") == {"n00000000": [b"n00000000/0"]}
 
 
 def test_synthetic_pixels_are_pinned_by_the_seed() -> None:
@@ -172,11 +166,7 @@ def test_write_synthetic_writes_seeded_jpegs_in_label_order(tmp_path: Path) -> N
     ):
         want = io.BytesIO()
         pixels = prepare_throughput_data.synthetic_pixels(rng, sides=SIDES)
-        Image.fromarray(pixels).save(
-            want,
-            format="JPEG",
-            quality=90,
-        )
+        Image.fromarray(pixels).save(want, format="JPEG", quality=90)
         assert (tmp_path / name).read_bytes() == want.getvalue(), name
     assert len(list(tmp_path.rglob("*.JPEG"))) == 3
 

@@ -8,11 +8,7 @@ import pytest
 import torch
 
 from priml.baselines.craftax.eager import eager, tiny_world
-from priml.baselines.craftax.game.state import (
-    ATN_DIM,
-    DEFAULT_MAX_TIMESTEPS,
-    OBS_SIZE,
-)
+from priml.baselines.craftax.game.state import ATN_DIM, DEFAULT_MAX_TIMESTEPS, OBS_SIZE
 from priml.baselines.craftax.world_model import testing
 from priml.baselines.craftax.world_model.attention import VarlenAttention
 from priml.baselines.craftax.world_model.batch import pack_windows

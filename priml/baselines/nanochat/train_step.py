@@ -27,11 +27,7 @@ from treekle import from_plain
 import torch
 import torch.distributed as dist
 
-from priml.baselines.nanochat.model import (
-    MemoryNanoChatLM,
-    NanoChatLM,
-    ScaledSoftCap,
-)
+from priml.baselines.nanochat.model import MemoryNanoChatLM, NanoChatLM, ScaledSoftCap
 from priml.baselines.nanochat.optimizers import BiasCorrectedRMSProp
 from priml.loss.custom_types import LossOutput
 from priml.math.schedules import Schedule, trapezoidal
@@ -520,10 +516,7 @@ class NanoChatTrainStep(TrainStep):
             per_token = self._per_token_loss(batch)
         valid = batch.get("valid_count", per_token.shape[0])
         assert isinstance(valid, int)
-        return {
-            "loss": per_token[:valid].mean().reshape(1),
-            "model": per_token,
-        }
+        return {"loss": per_token[:valid].mean().reshape(1), "model": per_token}
 
     @override
     def call_eval(self, *args: object, **batch: object) -> Tensor:
@@ -1053,9 +1046,7 @@ def _validate(config: NanoChatTrainStep.Config) -> None:
 def _learning_rates(optimizer: HasParamGroups) -> dict[str, float]:
     """Return one rate per optimizer member, keyed ``<index>_<class>``."""
     if not isinstance(optimizer, CompositeOptimizer):
-        return {
-            "all": from_plain(cast(object, optimizer.param_groups[0]["lr"]), float),
-        }
+        return {"all": from_plain(cast(object, optimizer.param_groups[0]["lr"]), float)}
     return {
         f"{index}_{type(member).__name__.lower()}": from_plain(
             cast(object, member.param_groups[0]["lr"]),

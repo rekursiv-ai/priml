@@ -37,16 +37,12 @@ from priml.baselines.mlsbench.opt.gradient_compression.compressors import (
     scaled_sign,
     top_k,
 )
-from priml.baselines.mlsbench.opt.gradient_compression.metrics import (
-    MeanCrossEntropy,
-)
+from priml.baselines.mlsbench.opt.gradient_compression.metrics import MeanCrossEntropy
 from priml.baselines.mlsbench.opt.gradient_compression.model import VGG
 from priml.baselines.mlsbench.opt.gradient_compression.train_loop import (
     CompressionTrainLoop,
 )
-from priml.baselines.mlsbench.opt.gradient_compression.train_step import (
-    warmup_cosine,
-)
+from priml.baselines.mlsbench.opt.gradient_compression.train_step import warmup_cosine
 
 
 if TYPE_CHECKING:

@@ -159,9 +159,7 @@ def test_the_port_record_joins_every_part_the_golden_holds(
     assert_port_record_joins(
         reference,
         monkeypatch,
-        {
-            reference: {"lockstep_record": "lockstep/{}/", "draws_record": "draws/"},
-        },
+        {reference: {"lockstep_record": "lockstep/{}/", "draws_record": "draws/"}},
     )
 
 

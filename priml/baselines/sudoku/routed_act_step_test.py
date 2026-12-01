@@ -68,10 +68,7 @@ def write_dataset(root: Path, *, grid_len: int = 16, vocab_size: int = 6) -> Pat
 
     """
     rng = np.random.default_rng(7)
-    for split, rows, groups in (
-        ("train", 4, [0, 2, 4]),
-        ("test", 2, [0, 1, 2]),
-    ):
+    for split, rows, groups in (("train", 4, [0, 2, 4]), ("test", 2, [0, 1, 2])):
         directory = root / split
         directory.mkdir(parents=True, exist_ok=True)
         np.save(
@@ -250,9 +247,7 @@ def test_an_unclipped_step_still_reports_the_gradient_norm(tmp_path: Path) -> No
     loop.close()
 
 
-def test_evaluation_runs_eager_without_precision_cast_emulation(
-    tmp_path: Path,
-) -> None:
+def test_evaluation_runs_eager_without_precision_cast_emulation(tmp_path: Path) -> None:
     config = port_config("exp000", tmp_path)
     config.step.emulate_precision_casts = False
     write_dataset(tmp_path / "data")

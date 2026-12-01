@@ -58,11 +58,7 @@ from priml.baselines.craftax.game.state import (
     env_state,
     new_stats,
 )
-from priml.baselines.craftax.game.step import (
-    Rules,
-    achievement_bits_numba,
-    play_numba,
-)
+from priml.baselines.craftax.game.step import Rules, achievement_bits_numba, play_numba
 from priml.baselines.craftax.ghosts.layout import (
     CREATURE_BYTES,
     FLOOR_CHANGE,
@@ -448,11 +444,7 @@ def _new_trace(
     floor_first = np.full(NUM_LEVELS, -1, np.int64)
     floor_first[state.player_level] = 0
     visited = np.zeros((NUM_LEVELS, MAP_SIZE, MAP_SIZE), np.uint8)
-    visited[
-        state.player_level,
-        state.player_position[0],
-        state.player_position[1],
-    ] = 1
+    visited[state.player_level, state.player_position[0], state.player_position[1]] = 1
     counts = np.zeros(_AT + 4, np.int64)
     counts[_END] = -1
     return _Trace(

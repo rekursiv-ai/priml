@@ -315,13 +315,7 @@ def test_plan_samples_without_replacement(monkeypatch: pytest.MonkeyPatch) -> No
             del high
             return low
 
-        def choice(
-            self,
-            count: int,
-            size: int,
-            *,
-            replace: bool | None,
-        ) -> np.ndarray:
+        def choice(self, count: int, size: int, *, replace: bool | None) -> np.ndarray:
             del count
             calls.append(replace)
             return np.arange(size)
@@ -347,9 +341,7 @@ def test_plan_samples_without_replacement(monkeypatch: pytest.MonkeyPatch) -> No
     assert all(replace is False for replace in calls)
 
 
-def test_full_batches_do_not_allocate_padding(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_full_batches_do_not_allocate_padding(monkeypatch: pytest.MonkeyPatch) -> None:
     prepared = _Prepared(
         inputs=torch.ones((4, 9), dtype=torch.int32),
         labels=torch.ones((4, 9), dtype=torch.int32),
@@ -527,11 +519,7 @@ def test_eval_batches_are_rank_sliced(
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_rank", lambda: rank)
     monkeypatch.setattr(dist, "get_world_size", lambda: 2)
-    data = Arc2Data.Config(
-        working_dir=tmp_path,
-        batch_size=2,
-        device="cpu",
-    ).make()
+    data = Arc2Data.Config(working_dir=tmp_path, batch_size=2, device="cpu").make()
 
     stream = data.eval_dataloader()
     assert len(stream) == 1

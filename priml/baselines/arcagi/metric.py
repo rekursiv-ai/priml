@@ -57,11 +57,7 @@ from priml.baselines.arcagi.augmentation import (
     untranslate_unscale,
 )
 from priml.baselines.arcagi.data import read_parquet_source
-from priml.baselines.arcagi.signal_dump import (
-    SignalDumpPayload,
-    SignalRow,
-    StepRow,
-)
+from priml.baselines.arcagi.signal_dump import SignalDumpPayload, SignalRow, StepRow
 from priml.data.color_dihedral import ColorDihedral
 from priml.paths import resolve_working_dir
 from priml.runtime import is_rank_zero
@@ -367,20 +363,14 @@ class CanonicalPassK:
         pass1_idx = pass_ks.index(1) if 1 in pass_ks else None
         n_no_preds = 0
         for name, puzzle in self._test_puzzles.items():
-            pairs = from_plain(
-                puzzle.get("test", []),
-                list[dict[str, object]],
-            )
+            pairs = from_plain(puzzle.get("test", []), list[dict[str, object]])
             per_test_correct = [0 for _ in pass_ks]
             per_test_report = {
                 rank_name: [0 for _ in pass_ks]
                 for rank_name in _REPORT_ONLY_RANK_SCORERS
             }
             pair_inputs = [
-                (
-                    pair,
-                    grid_hash(_json_grid(pair["input"], spec=self.config.spec)),
-                )
+                (pair, grid_hash(_json_grid(pair["input"], spec=self.config.spec)))
                 for pair in pairs
             ]
             has_predictions = any(
@@ -557,9 +547,7 @@ class CanonicalPassK:
         send[: len(payload)] = torch.frombuffer(
             bytearray(payload),
             dtype=torch.uint8,
-        ).to(
-            device,
-        )
+        ).to(device)
         recv = [torch.empty_like(send) for _ in sizes]
         dist.all_gather(recv, send)
         merged: _Preds = {}
@@ -1407,15 +1395,10 @@ def _trim_parquet_rank_state(
     }
 
 
-def _parquet_votes_from_state(
-    votes: Sequence[_ParquetVoteState],
-) -> list[_ArcVote]:
+def _parquet_votes_from_state(votes: Sequence[_ParquetVoteState]) -> list[_ArcVote]:
     """Restore source-order votes from one checkpointed rank stream."""
     return [
-        _ArcVote(
-            prediction_hash=vote["prediction_hash"],
-            confidence=vote["confidence"],
-        )
+        _ArcVote(prediction_hash=vote["prediction_hash"], confidence=vote["confidence"])
         for vote in votes
     ]
 

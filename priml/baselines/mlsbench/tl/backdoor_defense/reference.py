@@ -47,9 +47,7 @@ from priml.baselines.mlsbench.tl.backdoor_defense.poison import (
     python_generator,
     select_poison_indices,
 )
-from priml.baselines.mlsbench.tl.backdoor_defense.train_loop import (
-    BackdoorTrainLoop,
-)
+from priml.baselines.mlsbench.tl.backdoor_defense.train_loop import BackdoorTrainLoop
 from priml.baselines.mlsbench.tl.backdoor_defense.triggers import (
     TriggerFn,
     badnets,
@@ -197,11 +195,7 @@ def trigger_media() -> Tensor:
 
 def defense_inputs(
     name: str = "pristine",
-) -> tuple[
-    NDArray[np.float32],
-    NDArray[np.float32],
-    NDArray[np.int64],
-]:
+) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.int64]]:
     """Return 13 images' features, logits and labels for a variant's defense.
 
     Class 0 has six images, class 1 four, class 2 two and class 3 one, so the

@@ -393,10 +393,7 @@ def test_the_network_rejects_a_config_whose_stages_were_edited_after_finalize() 
         ConvNeXt(config)
 
 
-@pytest.mark.parametrize(
-    ("channels_in", "channels_out"),
-    [(4, -1), (-1, 4)],
-)
+@pytest.mark.parametrize(("channels_in", "channels_out"), [(4, -1), (-1, 4)])
 def test_stem_fills_one_missing_width_from_the_other(
     channels_in: int,
     channels_out: int,
@@ -642,9 +639,7 @@ def test_stochastic_depth_keeps_eval_and_full_drop_explicit() -> None:
     # ConvNeXtBlock.gamma broadcasts only over NCHW's channel axis.
     assert torch.equal(
         block(x),
-        block.mlp(
-            block.norm(block.conv_dw(x).permute(0, 2, 3, 1)),
-        ).permute(0, 3, 1, 2)
+        block.mlp(block.norm(block.conv_dw(x).permute(0, 2, 3, 1))).permute(0, 3, 1, 2)
         * block.gamma.reshape(1, -1, 1, 1)
         + x,
     )
@@ -691,9 +686,7 @@ def test_nan_stochastic_depth_fails_before_branch_allocation() -> None:
 
 
 def test_unfinalized_stage_is_rejected() -> None:
-    with pytest.raises(
-        AssertionError,
-    ):
+    with pytest.raises(AssertionError):
         ConvNeXtStage(ConvNeXtStage.Config())
 
 

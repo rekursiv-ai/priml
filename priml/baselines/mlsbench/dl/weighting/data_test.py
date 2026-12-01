@@ -7,9 +7,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
-from priml.baselines.mlsbench.dl.vision.experiments import (
-    exp000 as vision_exp000,
-)
+from priml.baselines.mlsbench.dl.vision.experiments import exp000 as vision_exp000
 from priml.baselines.mlsbench.dl.vision.experiments_test import shrink
 from priml.baselines.mlsbench.dl.vision.train_step import VisionTrainStep
 from priml.baselines.mlsbench.dl.weighting import reference

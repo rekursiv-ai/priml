@@ -28,11 +28,7 @@ def test_token_losses_and_reductions() -> None:
         labels,
         ignore_index=-1,
     )
-    unsmoothed = CrossEntropyTokens.Config().make()(
-        logits,
-        labels,
-        ignore_index=-1,
-    )
+    unsmoothed = CrossEntropyTokens.Config().make()(logits, labels, ignore_index=-1)
     stable = StablemaxTokens.Config().make()(logits, labels, ignore_index=-1)
 
     assert cross.shape == labels.shape
@@ -42,11 +38,7 @@ def test_token_losses_and_reductions() -> None:
     values = torch.tensor([2.0, 4.0])
     assert MeanOverActive.Config().make()(values, active=active) == 2
     assert (
-        MeanOverActive.Config().make()(
-            values,
-            active=torch.tensor([True, True]),
-        )
-        == 3
+        MeanOverActive.Config().make()(values, active=torch.tensor([True, True])) == 3
     )
     assert (
         MeanOverActive.Config().make()(values, active=torch.zeros(2, dtype=torch.bool))
@@ -72,11 +64,7 @@ def test_stablemax_tokens_inject_source_probability_normalizer() -> None:
     )
     labels = torch.tensor([[2, 0, -100], [0, 1, 3]])
     values = logits.double()
-    stable = torch.where(
-        values < 0,
-        1 / (1 - values + 1e-30),
-        values + 1,
-    )
+    stable = torch.where(values < 0, 1 / (1 - values + 1e-30), values + 1)
     log_probabilities = (stable / stable.sum(dim=-1, keepdim=True)).log()
     counted = labels != -100
     selected = log_probabilities.gather(

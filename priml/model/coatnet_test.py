@@ -547,9 +547,7 @@ def test_nonpositive_convolution_grids_fail_before_stem_allocation(
 
 @pytest.mark.parametrize("image_size", [(224, 224), (320, 320), (63, 95)])
 @torch.inference_mode()
-def test_compatible_and_nondivisible_grids_forward(
-    image_size: tuple[int, int],
-) -> None:
+def test_compatible_and_nondivisible_grids_forward(image_size: tuple[int, int]) -> None:
     config = _config()
     config.image_size = image_size
     config.blocks_per_stage = (1, 1, 1, 1)

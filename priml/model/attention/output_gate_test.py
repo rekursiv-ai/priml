@@ -29,11 +29,7 @@ def test_output_gate_config_pprint() -> None:
         channels_in=16,
         inner=Attention.Config(num_heads=2, channels_head=8),
     )
-    assert_pprint_golden(
-        test_file=__file__,
-        name="output_gate",
-        config=config,
-    )
+    assert_pprint_golden(test_file=__file__, name="output_gate", config=config)
 
 
 def test_output_gate_mismatched_widths_reject_at_make() -> None:
@@ -90,11 +86,7 @@ def test_output_gate_passthrough_kwargs():
     rope = RoPE.Config(channels_head=16).make()
     m = OutputGate.Config(
         channels_in=64,
-        inner=Attention.Config(
-            channels_in=64,
-            num_heads=4,
-            channels_head=16,
-        ),
+        inner=Attention.Config(channels_in=64, num_heads=4, channels_head=16),
     ).make()
     x = torch.randn(2, 8, 64)
     cos, sin = rope(torch.arange(8))
@@ -174,21 +166,11 @@ def test_output_gate_cost_is_the_inner_plus_a_square_gate_matmul() -> None:
     gate = 16 * 16
     assert (
         model_cost["flops", "primal", "matmul"].sum()
-        == inner[
-            "flops",
-            "primal",
-            "matmul",
-        ].sum()
-        + 4 * 3 * gate
+        == inner["flops", "primal", "matmul"].sum() + 4 * 3 * gate
     )
     assert (
         model_cost["flops", "adjoint", "matmul"].sum()
-        == inner[
-            "flops",
-            "adjoint",
-            "matmul",
-        ].sum()
-        + 8 * 3 * gate
+        == inner["flops", "adjoint", "matmul"].sum() + 8 * 3 * gate
     )
     assert model_cost.params == inner.params + gate
     assert model_cost.bytes_state == inner.bytes_state

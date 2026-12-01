@@ -368,9 +368,7 @@ def test_main_runs_the_requested_comparison_and_reports_eval_failures(
     assert reference.zero_grad_calls == [True, True]
     assert reference.training
     assert ours_model.training
-    assert autocast_options == [
-        {"device_type": "cpu", "dtype": torch.bfloat16},
-    ]
+    assert autocast_options == [{"device_type": "cpu", "dtype": torch.bfloat16}]
     assert sdpa_backends == [SDPBackend.MATH]
     assert len(evaluations) == 1
     assert evaluations[0][0] is not None
@@ -779,11 +777,7 @@ def test_copy_weights_checks_mapping_and_copies_values() -> None:
     destination = torch.nn.Linear(2, 3, bias=False, dtype=torch.float32)
     with torch.no_grad():
         source.weight.fill_(2.5)
-    karpathy_parity.copy_weights(
-        source,
-        destination,
-        {"weight": "weight"},
-    )
+    karpathy_parity.copy_weights(source, destination, {"weight": "weight"})
     torch.testing.assert_close(
         destination.weight,
         source.weight.float(),
@@ -797,11 +791,7 @@ def test_copy_weights_checks_mapping_and_copies_values() -> None:
         RuntimeError,
         match=r"name map incomplete: unmapped=\[\] absent=\['missing.weight'\]",
     ):
-        karpathy_parity.copy_weights(
-            source,
-            destination,
-            {"weight": "missing.weight"},
-        )
+        karpathy_parity.copy_weights(source, destination, {"weight": "missing.weight"})
 
 
 def test_copy_weights_rejects_a_reference_parameter_nothing_maps_to() -> None:
@@ -993,10 +983,7 @@ def test_compare_all_continues_after_missing_gradients() -> None:
         {"weight": "weight", "bias": "bias"},
         grads=True,
         tag="grad",
-    ) == [
-        "grad weight: MISSING gradient",
-        "grad bias: MISSING gradient",
-    ]
+    ) == ["grad weight: MISSING gradient", "grad bias: MISSING gradient"]
 
 
 def test_compare_state_checks_matching_optimizer_moments() -> None:
@@ -1085,12 +1072,8 @@ def test_compare_state_reports_state_held_on_one_side_only() -> None:
     theirs = torch.nn.Linear(2, 3, bias=False)
     ours_model = torch.nn.Linear(2, 3, bias=False)
     their_optimizer = torch.optim.Adam(theirs.parameters())
-    ours_optimizer = CompositeOptimizer(
-        [torch.optim.Adam(ours_model.parameters())],
-    )
-    their_optimizer.state[theirs.weight] = {
-        "exp_avg": torch.ones(1),
-    }
+    ours_optimizer = CompositeOptimizer([torch.optim.Adam(ours_model.parameters())])
+    their_optimizer.state[theirs.weight] = {"exp_avg": torch.ones(1)}
     step = cast(
         NanoChatTrainStep,
         types.SimpleNamespace(model=ours_model, optimizer=ours_optimizer),
@@ -1191,11 +1174,7 @@ def test_compare_eval_scores_both_models_and_restores_eval_tokens(
     tokenizer = object()
     prepare = _EvaluationPrepareStub(eval_tokens=99, max_seq_len=5)
 
-    def evaluate(
-        model: torch.nn.Module,
-        actual_tokenizer: object,
-        rows: int,
-    ) -> float:
+    def evaluate(model: torch.nn.Module, actual_tokenizer: object, rows: int) -> float:
         scores.append((model, actual_tokenizer, rows, prepare.EVAL_TOKENS))
         return 1.25
 
@@ -1204,10 +1183,7 @@ def test_compare_eval_scores_both_models_and_restores_eval_tokens(
         DEVICE_BATCH_SIZE=3,
         evaluate_bpb=evaluate,
     )
-    step = cast(
-        NanoChatTrainStep,
-        types.SimpleNamespace(model=ours_model),
-    )
+    step = cast(NanoChatTrainStep, types.SimpleNamespace(model=ours_model))
     autocast_options: list[dict[str, object]] = []
 
     def autocast(**kwargs: object) -> contextlib.AbstractContextManager[None]:
@@ -1226,10 +1202,7 @@ def test_compare_eval_scores_both_models_and_restores_eval_tokens(
         )
         == 0
     )
-    assert scores == [
-        (theirs, tokenizer, 3, 45),
-        (scores[1][0], tokenizer, 3, 45),
-    ]
+    assert scores == [(theirs, tokenizer, 3, 45), (scores[1][0], tokenizer, 3, 45)]
     adapter = scores[1][0]
     assert isinstance(adapter, karpathy_parity._LossAdapter)
     assert adapter.inner is ours_model
@@ -1245,11 +1218,7 @@ def test_compare_eval_counts_disagreement_and_restores_after_error(
 ) -> None:
     theirs = torch.nn.Linear(3, 4)
 
-    def evaluate(
-        model: torch.nn.Module,
-        tokenizer: object,
-        rows: int,
-    ) -> float:
+    def evaluate(model: torch.nn.Module, tokenizer: object, rows: int) -> float:
         del tokenizer, rows
         return 1.0 if model is theirs else 2.0
 
@@ -1259,10 +1228,7 @@ def test_compare_eval_counts_disagreement_and_restores_after_error(
         evaluate_bpb=evaluate,
     )
     prepare = _EvaluationPrepareStub(eval_tokens=20, max_seq_len=5)
-    step = cast(
-        NanoChatTrainStep,
-        types.SimpleNamespace(model=torch.nn.Linear(3, 4)),
-    )
+    step = cast(NanoChatTrainStep, types.SimpleNamespace(model=torch.nn.Linear(3, 4)))
 
     def autocast(**kwargs: object) -> contextlib.AbstractContextManager[None]:
         del kwargs
