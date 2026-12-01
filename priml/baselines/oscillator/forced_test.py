@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from priml.baselines.oscillator.forced import (
+    COEFFICIENTS,
     ForcedData,
     ForcedDomain,
     ForcedDynamics,
@@ -135,8 +136,8 @@ def test_invalid_components_and_unbounded_draws_are_rejected() -> None:
     data = small().make()
     with pytest.raises(ValueError, match="positive"):
         data.dynamics.forecast(
-            torch.zeros(1, 5),
-            coefficients=torch.ones(1, 11),
+            torch.zeros(2, 5),
+            coefficients=torch.ones(2, COEFFICIENTS),
             steps=0,
         )
     with pytest.raises(ValueError, match="must be valid"):
