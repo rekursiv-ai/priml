@@ -7,6 +7,7 @@ import torch
 
 from priml.baselines.oscillator.adaptation import RecentPhysics
 from priml.baselines.oscillator.hidden import (
+    COEFFICIENTS,
     HiddenData,
     HiddenDomain,
     HiddenDynamics,
@@ -165,8 +166,8 @@ def test_invalid_components_and_premature_prediction_are_rejected() -> None:
     data = HiddenData.Config(seq_len=60, pred_len=8, recent_steps=(20, 40)).make()
     with pytest.raises(ValueError, match="positive"):
         data.dynamics.forecast(
-            torch.zeros(1, 4),
-            coefficients=torch.ones(1, 7),
+            torch.zeros(2, 4),
+            coefficients=torch.ones(2, COEFFICIENTS),
             steps=0,
         )
     with pytest.raises(ValueError, match="must be valid"):
@@ -174,12 +175,14 @@ def test_invalid_components_and_premature_prediction_are_rejected() -> None:
     with pytest.raises(ValueError, match="ordered bounds"):
         LibraryShooting.Config(visible_steps=4).make()
     method = LibraryShooting.Config(visible_steps=40).make()
+    # One channel: LibraryShooting.predict accepts position-only histories alone.
     with pytest.raises(RuntimeError, match="Fit"):
-        method.predict(torch.zeros(1, 60, 1))
-    episode = data.sample(count=1, seed=1)
+        method.predict(torch.zeros(2, 60, 1))
+    episode = data.sample(count=2, seed=1)
     method.fit(episode.windows, validation=episode.windows, dynamics=data.dynamics)
     with pytest.raises(ValueError, match="covering"):
-        method.predict(torch.zeros(1, 20, 1))
+        # One channel, as LibraryShooting.predict requires; only the length is short.
+        method.predict(torch.zeros(2, 20, 1))
 
 
 if __name__ == "__main__":
