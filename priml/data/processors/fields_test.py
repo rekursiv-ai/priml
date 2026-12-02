@@ -223,7 +223,7 @@ def test_field_rename_keys_delete():
 
     samples = [
         dict[str, object](
-            {"_tar_handle": "handle", "temp_field": 123, "keep": "value"}
+            {"_tar_handle": "handle", "temp_field": 123, "keep": "value"},
         ),
     ]
 

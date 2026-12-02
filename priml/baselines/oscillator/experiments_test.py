@@ -261,7 +261,8 @@ def test_exp040_freezes_the_transfer_recipes_on_held_out_force_laws() -> None:
             reference=CorrectedOscillator.Config(
                 corrections=[
                     WeightedForce.Config(
-                        term=SaturatingForce.Config(), coefficient=1.2
+                        term=SaturatingForce.Config(),
+                        coefficient=1.2,
                     ),
                 ],
             ),

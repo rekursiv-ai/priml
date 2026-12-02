@@ -1332,7 +1332,7 @@ def sizing_tree(tmp_path: Path) -> Path:
         )
         (directory / "dataset.json").write_text(
             json.dumps(
-                {"vocab_size": 12, "seq_len": SIZING_GRID, "ignore_label_id": 0}
+                {"vocab_size": 12, "seq_len": SIZING_GRID, "ignore_label_id": 0},
             ),
         )
     return tmp_path

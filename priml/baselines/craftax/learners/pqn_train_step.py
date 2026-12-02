@@ -193,7 +193,7 @@ class CraftaxPQNTrainStep:
 
         schedule: Makeable[RateSchedule] = field(
             default_factory=lambda: ProgressSchedule.Config(
-                curve=PartialConfig(linear)
+                curve=PartialConfig(linear),
             ),
         )
         """Each update's rate over ``train_budget_steps``: linear to zero."""

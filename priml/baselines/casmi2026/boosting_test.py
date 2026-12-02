@@ -161,7 +161,10 @@ def query() -> NDArray[np.float64]:
 def test_every_split_direction_reaches_its_hand_derived_leaf() -> None:
     model = LightGBMModel.parse(
         model_text(
-            numeric_tree(), zero_tree(), categorical_tree(), leaf_tree("0.0625")
+            numeric_tree(),
+            zero_tree(),
+            categorical_tree(),
+            leaf_tree("0.0625"),
         ),
     )
     assert model.features == ("Column_0", "Column_1", "Column_2")

@@ -1692,7 +1692,9 @@ def test_distributed_overwrite_invalidates_old_marker_for_fresh_readers(
     (path / "stale_shard" / "0.distcp").write_bytes(b"prior payload")
     state: StateDict = {
         "x": distribute_tensor(
-            torch.ones(2), init_device_mesh("cpu", (1,)), [Shard(0)]
+            torch.ones(2),
+            init_device_mesh("cpu", (1,)),
+            [Shard(0)],
         ),
     }
     future: Future[object] = Future()
@@ -1805,7 +1807,9 @@ def test_marker_invalidation_error_reaches_every_rank_before_payloads(
     marker.write_bytes(b"prior snapshot")
     state: StateDict = {
         "x": distribute_tensor(
-            torch.ones(2), init_device_mesh("cpu", (1,)), [Shard(0)]
+            torch.ones(2),
+            init_device_mesh("cpu", (1,)),
+            [Shard(0)],
         ),
     }
     unlinks: list[Path] = []

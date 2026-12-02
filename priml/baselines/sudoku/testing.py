@@ -591,7 +591,8 @@ class Harness:
             "schema_version": 1,
             "source_checkpoint": str(
                 resolve_working_dir(
-                    self.scratch, str(config.harvest_source_checkpoint)
+                    self.scratch,
+                    str(config.harvest_source_checkpoint),
                 ),
             ),
             "groups_per_shard": 8,

@@ -505,7 +505,8 @@ class TrainingPreparation:
                 )
             preserved = Path(
                 tempfile.mkdtemp(
-                    prefix=f"{output.name}.incomplete-", dir=output.parent
+                    prefix=f"{output.name}.incomplete-",
+                    dir=output.parent,
                 ),
             )
             output.rename(preserved / "previous")

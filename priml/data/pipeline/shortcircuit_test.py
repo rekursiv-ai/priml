@@ -624,7 +624,7 @@ def test_filter_stats_throttle_boundary_and_repeated_counts() -> None:
 def test_short_circuit_logs_filtered_sample_and_drop_details() -> None:
     processor = ShortCircuitProcessor(
         ShortCircuitProcessor.Config(
-            processor=MockProcessor.Config(drop_keys=["drop"])
+            processor=MockProcessor.Config(drop_keys=["drop"]),
         ),
     )
     samples: list[dict[str, object]] = [

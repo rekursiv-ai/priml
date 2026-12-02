@@ -363,7 +363,7 @@ class PubChemScreen:
                     fingerprint = np.unpackbits(record.raw_fp)[:16_551]
                     full_scores.append(
                         float(
-                            np.float32(fingerprint[bits] @ logits.astype(np.float64))
+                            np.float32(fingerprint[bits] @ logits.astype(np.float64)),
                         ),
                     )
                     full_positions.append(int(index))

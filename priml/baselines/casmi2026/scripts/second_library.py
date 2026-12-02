@@ -108,7 +108,8 @@ def prepare_second_library(input_path: Path, *, pool: Path, output: Path) -> Non
             rows = slice(row_offset, row_offset + table.num_rows)
             precursor[rows] = np.array(
                 from_plain(
-                    table.column("precursor_mz").to_pylist(), list[float | None]
+                    table.column("precursor_mz").to_pylist(),
+                    list[float | None],
                 ),
             )
             fallback = second_neutral_mass(
