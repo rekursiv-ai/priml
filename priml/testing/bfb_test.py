@@ -2367,6 +2367,7 @@ def test_host_agnostic_matmul_by_a_single_column_adds_to_positive_zero() -> None
     with host_agnostic_numerics():
         product = torch.mm(left, right)
 
+    assert product.tolist() == [[0.0], [0.0]]
     assert torch.signbit(product).tolist() == [[False], [False]]
 
 

@@ -1262,21 +1262,23 @@ _UNFUSED_OPS: Final = frozenset(
 # With a contraction of one, x86's matrix kernel stores the product itself, so
 # ``-1.0 * 0.0`` stays ``-0.0``; aarch64's adds it to a zero accumulator and stores
 # ``+0.0``. A single row or column takes x86's vector kernel, which also adds to
-# ``+0.0``, so those shapes run the kernel as usual.
+# ``+0.0``; macOS's Accelerate stores a single column's product as is, so that
+# addition is made here rather than left to the kernel.
 def _one_term_mm(
     func: OpOverload[..., object],
     args: tuple[object, ...],
 ) -> Tensor | None:
-    """Return a one-term ``mm`` as its plain product, or ``None`` for any other op."""
+    """Return a one-term ``mm`` as x86 rounds it, or ``None`` for any other op."""
     plan = _plan(func)
     if not plan.aten or plan.name != "mm" or len(args) != 2:
         return None
     left, right = args
     if not isinstance(left, Tensor) or not isinstance(right, Tensor):
         return None
-    if left.shape[1] != 1 or left.shape[0] < 2 or right.shape[1] < 2:
+    if left.shape[1] != 1:
         return None
-    return left * right
+    product = left * right
+    return product if left.shape[0] >= 2 and right.shape[1] >= 2 else product + 0.0
 
 
 def _run_unfused(
