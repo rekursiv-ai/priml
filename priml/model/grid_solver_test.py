@@ -628,7 +628,10 @@ def test_single_latent_finalize_preserves_injected_child_values() -> None:
     ffn = SwiGLU.Config(channels_in=8, channels_out=8, channels_hidden=4)
     ffn.middle = SequenceConv1d.Config(
         conv=Conv1d.Config(
-            channels_in=4, channels_out=4, groups=1, dtype=torch.float32
+            channels_in=4,
+            channels_out=4,
+            groups=1,
+            dtype=torch.float32,
         ),
     )
     config.block = TransformerBlock.Config(

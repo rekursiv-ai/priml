@@ -2005,7 +2005,10 @@ def test_path_order_duplicate_task_identity_and_multiplicity(tmp_path: Path) -> 
         tmp_path / "first.parquet",
         rows=[
             _row(
-                "shared", train=[_pair([[1]], out=[[2]])], test=[], augs=["", "dih|1"]
+                "shared",
+                train=[_pair([[1]], out=[[2]])],
+                test=[],
+                augs=["", "dih|1"],
             ),
         ],
     )

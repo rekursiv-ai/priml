@@ -152,7 +152,7 @@ def test_per_row_backward_matches_one_summed_backward() -> None:
     for row in (first, second):
         alone = sequential.train_loss(
             **sequential.preprocess_batch(
-                {"rows": (row,), "response_token_count": 5.0}
+                {"rows": (row,), "response_token_count": 5.0},
             ),
         )
         alone["loss"].backward()

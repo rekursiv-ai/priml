@@ -740,7 +740,7 @@ def test_mixup_cutmix_only_smooths_labels_when_not_mixing(
     monkeypatch.setattr(random, "random", lambda: 0.9)
     skipped = next(
         iter(
-            MixupCutmix.Config(num_classes=4, prob=0.5).make()(iter([_mixup_batch()]))
+            MixupCutmix.Config(num_classes=4, prob=0.5).make()(iter([_mixup_batch()])),
         ),
     )
     image, label = _mixed(skipped)

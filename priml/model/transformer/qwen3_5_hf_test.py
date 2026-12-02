@@ -170,7 +170,10 @@ def test_prepared_causal_mask_matches_reference_prefill_and_cached_continuation(
     ):
         expected = hf_logits(
             reference(
-                chunk, attention_mask=mask, cache=reference_cache, use_cache=True
+                chunk,
+                attention_mask=mask,
+                cache=reference_cache,
+                use_cache=True,
             ),
         )
         actual = native.forward(chunk, cache=native_cache, attention_mask=mask)

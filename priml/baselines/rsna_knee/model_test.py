@@ -384,7 +384,7 @@ def _extent_reference(model: R7, logits: Tensor, meta: Tensor, mask: Tensor) -> 
             ).mean()
             plane = round(
                 float(
-                    torch.stack([meta[study, w, 7].double() for w in members]).mean()
+                    torch.stack([meta[study, w, 7].double() for w in members]).mean(),
                 ),
             )
             planes[plane] = torch.maximum(planes[plane], mean * span)
