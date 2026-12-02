@@ -398,7 +398,10 @@ def test_mass_attention_and_feedforward_preserve_residual_geometry() -> None:
     query_mask = torch.zeros(4, 1, 5, 1, dtype=torch.bool)
     query_mask[:, :, -2:] = True
     # DreamAttention.forward uses equal self-attention axes and one broadcast head.
-    output = attention(input, bias=torch.zeros(4, 1, 5, 5), query_mask=query_mask)
+    # Host-agnostic: macOS's Accelerate rounds two equal rows of one matmul 1 ULP
+    # apart, so natively the masked rows match only where the BLAS keeps them equal.
+    with host_agnostic_numerics():
+        output = attention(input, bias=torch.zeros(4, 1, 5, 5), query_mask=query_mask)
     assert output.shape == input.shape
     assert torch.equal(output[:, -1], output[:, -2])
     ffn = DreamFFN.Config()
@@ -1754,6 +1757,16 @@ def test_packed_rows_scatter_into_zero_padded_segments_in_encounter_order() -> N
     features = torch.arange(1, 7, dtype=torch.float32).reshape(3, 2)
     padded = pad_atoms(features, torch.tensor([2, 1]))
     assert padded.shape == (2, 2, 2)
+    assert padded.tolist() == [[[1, 2], [3, 4]], [[5, 6], [0, 0]]]
+
+
+def test_padding_stays_on_the_features_device_whatever_the_default() -> None:
+    """A meta default moves only what is made without naming the features' device."""
+    features = torch.arange(1, 7, dtype=torch.float32).reshape(3, 2)
+    counts = torch.tensor([2, 1])
+    with torch.device("meta"):
+        padded = pad_atoms(features, counts)
+    assert padded.device == features.device
     assert padded.tolist() == [[[1, 2], [3, 4]], [[5, 6], [0, 0]]]
 
 
