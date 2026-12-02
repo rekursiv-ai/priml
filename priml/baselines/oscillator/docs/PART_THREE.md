@@ -36,26 +36,41 @@ Scoring, attempt records, and bootstrap intervals are unchanged from part two.
 The only shared change scores against the clean position held by the evaluator.
 That target is identical to part two's labels, so part two's results do not move.
 
-## Local calibration: 27 October 2026
+## Local run: 1 December 2026
 
-These figures come from one model seed, 32 episodes per family, on a local Apple
-CPU. They are not results from the declared experiments.
+Both declared campaigns completed on a local Apple CPU with one Torch thread,
+32 episodes per family. Skill is `1 - MSE / MSE(zero forecast)` on the clean
+future position: one is perfect, zero matches forecasting the resting position,
+and negative is worse.
 
-DLinear's variance explained on the clean future position:
+| Method | Training ranges | Strong coupling | Dry friction | Resonant partner | Hardening |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DLinear | 0.96 | 0.33 | 0.96 | 0.95 | -1.38 |
+| Ridge | 0.90 | 0.37 | 0.91 | 0.94 | -1.95 |
+| History net | 0.85 | 0.49 | 0.94 | 0.88 | -1.43 |
+| Recent cubic physics | -1.95 | -4.53 | -9.35 | -2.26 | -3.07 |
+| Last value | -1.06 | -1.37 | -1.53 | -0.69 | -1.25 |
+| Library shooting | 0.92 | 0.93 | 0.93 | 0.93 | 0.79 |
 
-| Family | Variance explained |
-| --- | --- |
-| Training ranges | 96.4% |
-| Strong coupling | 33.1% |
-| Dry friction | 95.6% |
-| Resonant partner | 95.1% |
-| Hardening | -137.9% |
+On the training ranges (scaled MSE, lower is better), DLinear scored `0.0088`
+and ridge `0.024`. Part two's cubic fit to the newest 24 states scored `0.73`,
+because noise breaks its finite differences. The shooting reference scored
+`0.019`, and is the only method that keeps its skill on every reserved family.
 
-On the training ranges (scaled MSE, lower is better), ridge scored `0.019`. Part
-two's cubic fit to the newest 24 states scored `1.45`, because noise breaks its
-finite differences. The shooting reference scored `0.019` on all episodes. On the
-episodes whose newest 96 states all follow any change, it scored `0.008`. On
-stationary episodes fitted over the whole history, it scored `0.0011`.
+Three calibration experiments change one thing each:
+
+| Experiment | Change from exp049 | Shooting scaled MSE |
+| --- | --- | ---: |
+| exp059 | Every change at least 96 states back | `0.011` |
+| exp057 | No change | `0.010` |
+| exp058 | No change; fit all 160 readings | `0.0022` |
+
+An earlier undeclared calibration reported `0.008` and `0.0011` for the first
+and last rows; neither reproduces. What does reproduce is the ordering: keeping
+the change out of the shooting window helps, and on stationary histories the
+whole-history fit beats the 96-reading window by `0.0081` (95% interval
+`0.0029` to `0.0147`). DLinear stays at `0.007` in all three, so the
+reference's lead appears only when the fit may use the whole history.
 
 The data therefore support forecasts far better than the baselines, but only
 for a method that separates the old regime from the new one. Locating the change
@@ -64,13 +79,16 @@ under noise, with a hidden state, is the open problem the benchmark poses.
 ## Limits
 
 Dry friction and the resonant partner barely affected DLinear in this
-calibration. They may need stronger settings to add difficulty. No AI agent has
+run. They may need stronger settings to add difficulty. No AI agent has
 been evaluated on this task, so whether current frontier systems solve it is
 unmeasured.
 
 ## Reproduce
 
 ```bash
-uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp049 --override working_dir=/absolute/path/development
-uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp050 --override working_dir=/absolute/path/audit
+uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp049
+uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp050
+uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp057
+uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp058
+uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp059
 ```

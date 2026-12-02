@@ -121,14 +121,14 @@ uncertainty over all physical systems or independent retrainings of the data.
 
 ## Reproduce
 
-Run from the repository root, overriding only the output path for a local
-machine. Each command expects a new destination.
+Run from the repository root. Each command writes to its experiment's own
+`working_dir` and refuses one that already exists.
 
 ```bash
-uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp045 --override working_dir=/absolute/path/development
-uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp046 --override working_dir=/absolute/path/audit
-uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp047 --override working_dir=/absolute/path/large-data
-uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp048 --override working_dir=/absolute/path/long-training
+uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp045
+uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp046
+uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp047
+uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp048
 ```
 
 The defaults keep generated records under `/opt/scratch`. Each condition writes

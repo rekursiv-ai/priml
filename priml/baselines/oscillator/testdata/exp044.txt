@@ -1,6 +1,7 @@
 RegimeBenchmark.Config(
         experiment_name='exp044',
         working_dir=PosixPath('/opt/scratch/artifacts/oscillator/exp044'),
+        version='0.3.0',
         phase='development',
         data=RegimeData.Config(
             seq_len=96,
@@ -172,13 +173,7 @@ RegimeBenchmark.Config(
         │   ),
         │   ObservedRecipe.Config(
         │       name='fixed_physics',
-        │       method=FixedPhysics.Config(
-        │           visible_steps=24,
-        │           penalty=1e-07,
-        │           lower=(0.05, 0.0, 0.0),
-        │           upper=(4.0, 1.0, 2.0),
-        │           coefficients=(1.0, 0.15, 0.0)
-        │       ),
+        │       method=FixedPhysics.Config(coefficients=(1.0, 0.15, 0.0)),
         │       seeds=[2_021]
         │   ),
         │   ObservedRecipe.Config(

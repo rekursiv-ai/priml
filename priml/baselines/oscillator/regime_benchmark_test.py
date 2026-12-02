@@ -18,16 +18,7 @@ from priml.baselines.oscillator.adaptation import (
     LastObservation,
     ObservedNeuralForecast,
 )
-from priml.baselines.oscillator.experiments import (
-    exp041,
-    exp042,
-    exp043,
-    exp044,
-    exp045,
-    exp046,
-    exp047,
-    exp048,
-)
+from priml.baselines.oscillator.hidden import HiddenData, HiddenDomain
 from priml.baselines.oscillator.regime_benchmark import (
     EpisodeScores,
     ObservedRecipe,
@@ -40,9 +31,7 @@ from priml.baselines.oscillator.regimes import (
     DynamicsDomain,
     EvaluatorEpisodes,
     Observation,
-    ObservedChange,
     ObservedWindows,
-    PositionObservation,
     RegimeData,
     RegimeDynamics,
 )
@@ -61,6 +50,7 @@ class _Evidence(TypedDict):
 
 def _small_study() -> RegimeBenchmark.Config:
     cfg = RegimeBenchmark.Config()
+    cfg.experiment_name = "small"
     cfg.data.seq_len, cfg.data.pred_len = 11, 5
     cfg.train_episodes, cfg.validation_episodes, cfg.scoring_episodes = 7, 3, 7
     cfg.development[0].episodes = 3
@@ -84,79 +74,22 @@ def _records(cfg: RegimeBenchmark.Config) -> list[RegimeRun]:
                 f.name: EpisodeScores(
                     scaled_mse=[float(i + 1) for i in range(f.episodes)],
                     horizon_scaled_mse=[2.0] * cfg.data.pred_len,
+                    zero_scaled_mse=[4.0] * f.episodes,
                 )
                 for f in cfg.development
             },
-            diagnostics={f.name: 0.0 for f in cfg.development},
         )
         for r in cfg.recipes
         for seed in r.seeds
     ]
 
 
-def test_config_goldens_pin_defaults_and_hidden_velocity_propagation() -> None:
+def test_config_golden_pins_defaults() -> None:
     assert_pprint_golden(
         test_file=__file__,
-        name="regime_defaults",
+        name="regime_benchmark",
         config=RegimeBenchmark.Config(),
     )
-    assert_pprint_golden(
-        test_file=__file__,
-        name="regime_position_change",
-        config=exp044(),
-    )
-
-
-def test_factories_isolate_observation_schedule_phase_and_data_budget() -> None:
-    base, position, change, combined = exp041(), exp042(), exp043(), exp044()
-    assert isinstance(position.data, RegimeData.Config)
-    assert isinstance(change.data, RegimeData.Config)
-    assert isinstance(position.data.observation, PositionObservation.Config)
-    assert isinstance(change.data.schedule, ObservedChange.Config)
-    for declaration, parent, attribute in (
-        (position, base, "observation"),
-        (change, base, "schedule"),
-        (combined, change, "observation"),
-    ):
-        child = declaration.copy_tree()
-        setattr(child.data, attribute, getattr(parent.data, attribute))
-        child.experiment_name, child.working_dir = (
-            parent.experiment_name,
-            parent.working_dir,
-        )
-        assert child == parent
-    development, audit, large = exp045(), exp046(), exp047()
-    assert [s.experiment_name for s in development.studies] == [
-        f"exp{i:03d}" for i in range(41, 45)
-    ]
-    audit.working_dir = development.working_dir
-    for before, after in zip(development.studies, audit.studies, strict=True):
-        assert after.phase == "audit"
-        after.phase = before.phase
-    assert audit == development
-    audit = exp046()
-    large.working_dir = audit.working_dir
-    for small, big in zip(audit.studies, large.studies, strict=True):
-        assert big.train_episodes == small.train_episodes * 4
-        assert big.validation_episodes == small.validation_episodes * 4
-        assert big.scoring_episodes == small.scoring_episodes
-        big.train_episodes, big.validation_episodes = (
-            small.train_episodes,
-            small.validation_episodes,
-        )
-    assert large == audit
-    longer = exp048()
-    longer.working_dir = audit.working_dir
-    for short, long in zip(audit.studies, longer.studies, strict=True):
-        for a, b in zip(short.recipes, long.recipes, strict=True):
-            if isinstance(a.method, ObservedNeuralForecast.Config):
-                assert isinstance(b.method, ObservedNeuralForecast.Config)
-                assert (
-                    b.method.step.train_budget_steps
-                    == 4 * a.method.step.train_budget_steps
-                )
-                b.method.step.train_budget_steps = a.method.step.train_budget_steps
-    assert longer == audit
 
 
 def test_run_preserves_rng_and_threads_and_resume_keeps_evidence(
@@ -172,12 +105,12 @@ def test_run_preserves_rng_and_threads_and_resume_keeps_evidence(
     with mock.patch.object(LastObservation, "fit", side_effect=AssertionError("refit")):
         second = study.run(tmp_path / "run", resume=True)
     assert first == second
+    assert first["version"] == cfg.version
     records = cast(
         "_Evidence",
         json.loads((tmp_path / "run" / "results.json").read_text()),
     )["runs"]
     assert len(records) == 2
-    assert all(r["diagnostics"] == {"in_domain": 0.0} for r in records)
     assert (tmp_path / "run" / "protocol.txt").is_file()
     with pytest.raises(FileExistsError):
         study.run(tmp_path / "run")
@@ -266,9 +199,9 @@ def test_invalid_predictions_invalidate_the_attempt(
     record = json_loads((tmp_path / "run" / "dlinear--13.json").read_text(), RegimeRun)
     assert record["error"] is not None
     assert (
-        "nonfinite scored errors"
-        if invalid == "overflow"
-        else "invalid observed forecast"
+        "misshapen observed forecast"
+        if invalid == "shape"
+        else "nonfinite scored forecast"
     ) in record["error"]
 
 
@@ -290,7 +223,7 @@ def test_position_scores_do_not_reward_an_extra_velocity_channel() -> None:
     windows = data.sample(count=3, seed=73).windows
     method = LastObservation.Config().make()
     method.fit(windows, validation=windows, dynamics=data.dynamics)
-    first, _ = study.evaluate(method, data=data, scale=torch.tensor(2.0))
+    first = study.evaluate(method, data=data, scale=torch.tensor(2.0))
     original = method.predict
 
     def corrupt_velocity(media: torch.Tensor) -> torch.Tensor:
@@ -299,12 +232,16 @@ def test_position_scores_do_not_reward_an_extra_velocity_channel() -> None:
         return output
 
     with mock.patch.object(method, "predict", side_effect=corrupt_velocity):
-        second, _ = study.evaluate(method, data=data, scale=torch.tensor(2.0))
+        second = study.evaluate(method, data=data, scale=torch.tensor(2.0))
     assert first == second
     scores = first["in_domain"]
     assert sum(scores["scaled_mse"]) / 3 == pytest.approx(
         sum(scores["horizon_scaled_mse"]) / 5,
     )
+    family = cfg.development[0]
+    episode = data.sample(count=3, seed=family.seed, domain=family.domain)
+    target = episode.states[:, cfg.data.seq_len :, 0]
+    assert scores["zero_scaled_mse"] == (target / 2).square().mean(1).tolist()
 
 
 def test_reference_continuation_must_match_targets() -> None:
@@ -376,30 +313,41 @@ def test_seed_average_and_paired_bootstrap_keep_episode_unit() -> None:
     study = cfg.make()
     summary = study.summarize(records)
     assert summary[0]["scaled_mse"] == 2.0
-    assert summary[0]["independent_episodes"] == 3
-    assert summary[0]["model_seeds"] == 2
-    comparison = study.compare(records)[0]
-    assert comparison["scaled_mse_difference"] == -0.5
-    assert comparison["interval"] == [-0.5, -0.5]
+    assert summary[0].get("skill") == {"in_domain": 1 - 2.0 / 4.0}
+    assert summary[0].get("independent_episodes") == 3
+    assert summary[0].get("model_seeds") == 2
+    assert study.compare(records) == [
+        {
+            "method": "dlinear",
+            "reference": "control",
+            "status": "complete",
+            "scaled_mse_difference": -0.5,
+            "interval": [-0.5, -0.5],
+        },
+    ]
 
 
 @pytest.mark.parametrize(
-    "tamper",
+    ("tamper", "message"),
     [
-        "missing",
-        "duplicate",
-        "identity",
-        "status",
-        "elapsed",
-        "families",
-        "horizon",
-        "episodes",
-        "negative",
-        "nonfinite",
-        "error",
+        ("missing", "exactly once"),
+        ("duplicate", "exactly once"),
+        ("identity", "invalid identity"),
+        ("status", "invalid identity"),
+        ("elapsed", "invalid identity"),
+        ("families", "planned families"),
+        ("horizon", "episode errors"),
+        ("episodes", "episode errors"),
+        ("zero", "episode errors"),
+        ("negative", "episode errors"),
+        ("nonfinite", "episode errors"),
+        ("error", "planned families"),
     ],
 )
-def test_summary_rejects_incomplete_or_tampered_evidence(tamper: str) -> None:
+def test_summary_rejects_incomplete_or_tampered_evidence(
+    tamper: str,
+    message: str,
+) -> None:
     cfg = _small_study()
     records = _records(cfg)
     if tamper == "missing":
@@ -418,13 +366,15 @@ def test_summary_rejects_incomplete_or_tampered_evidence(tamper: str) -> None:
         records[0]["families"]["in_domain"]["horizon_scaled_mse"] = [1.0]
     elif tamper == "episodes":
         records[0]["families"]["in_domain"]["scaled_mse"] = [1.0]
+    elif tamper == "zero":
+        records[0]["families"]["in_domain"]["zero_scaled_mse"] = [1.0]
     elif tamper == "negative":
         records[0]["families"]["in_domain"]["scaled_mse"][0] = -1.0
     elif tamper == "nonfinite":
         records[0]["families"]["in_domain"]["scaled_mse"][0] = math.nan
     else:
         records[0]["error"] = "failed"
-    with pytest.raises(ValueError, match=r"attempt|Retained|retained|complete"):
+    with pytest.raises(ValueError, match=message):
         cfg.make().summarize(records)
 
 
@@ -475,6 +425,20 @@ def test_invalid_recipe_family_and_comparison_declarations_fail() -> None:
     cfg.data.observation = cast("Makeable[Observation]", PartialConfig(torch.clone))
     with pytest.raises(TypeError, match="declare its channels"):
         cfg.make()
+
+
+def test_score_scale_reads_clean_positions_not_sensor_readings(tmp_path: Path) -> None:
+    cfg = RegimeBenchmark.Config()
+    cfg.data = HiddenData.Config(seq_len=60, pred_len=8, recent_steps=(20, 40))
+    cfg.train_episodes, cfg.validation_episodes, cfg.scoring_episodes = 7, 3, 5
+    cfg.development = [RegimeFamily.Config(episodes=3, domain=HiddenDomain.Config())]
+    cfg.resamples = 11
+    cfg.recipes[0].method = LastObservation.Config()
+    cfg.recipes[0].seeds = [13]
+    report = cfg.make().run(tmp_path / "run")
+    states = cfg.data.make().sample(count=7, seed=cfg.train_seed).states
+    clean = states[:5, 0, 0].std(correction=0).clamp_min(1e-6)
+    assert report["scoring_variance"] == float(clean.square())
 
 
 def test_neural_initialization_and_evaluation_leave_global_rng_alone(

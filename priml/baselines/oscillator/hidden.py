@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import field
-from typing import TYPE_CHECKING, ClassVar, Final, Protocol
+from typing import TYPE_CHECKING, ClassVar, Final, override
 
 import math
 
-from configgle import Fig, Makeable
+from configgle import Fig, Makeable, Makes
 from torch import Tensor
 
 import torch
 
 from priml.baselines.oscillator.regimes import (
+    CoefficientDomain,
     EvaluatorEpisodes,
     ObservedWindows,
     RegimeDynamics,
@@ -24,13 +25,13 @@ if TYPE_CHECKING:
 
 
 COEFFICIENTS: Final = 7
-"""Observed stiffness, damping, cubic, dry friction; coupling; partner stiffness, damping."""
+"""Coefficients per regime, one per ``HiddenDomain.names`` entry."""
 
 OBSERVED_TERMS: Final = 4
 """Leading coefficients that belong to the observed mass and may change."""
 
 
-class HiddenDomain:
+class HiddenDomain(CoefficientDomain):
     """Sample per-episode coefficients for the visible mass and its hidden partner."""
 
     class Config(Fig["HiddenDomain"]):
@@ -55,69 +56,32 @@ class HiddenDomain:
         partner_damping: tuple[float, float] = (0.01, 0.1)
         """Viscous drag of the hidden mass."""
 
-    def __init__(self, config: Config) -> None:
-        bounds = self.bounds(config)
-        if (  # house-ignore[tensor-value-guard] -- Validate CPU coefficient bounds at construction.
-            not torch.isfinite(bounds).all()
-            or (bounds < 0).any()
-            or (bounds[:, 1] < bounds[:, 0]).any()
-            or bounds[0, 0] <= 0
-            or bounds[5, 0] <= 0
-        ):
-            raise ValueError("Coefficient ranges must be finite, physical and ordered.")
-        self.config = config
-
-    @classmethod
-    def bounds(cls, config: Config) -> Tensor:
-        """Stack the ranges in the dynamics' coefficient order.
-
-        Args:
-          config: Coefficient ranges in the domain configuration.
-
-        Returns:
-          bounds: Double-precision tensor with one lower and upper bound per coefficient.
-
-        """
-        return torch.tensor(
-            [
-                config.stiffness,
-                config.damping,
-                config.cubic,
-                config.friction,
-                config.coupling,
-                config.partner_stiffness,
-                config.partner_damping,
-            ],
-            dtype=torch.float64,
-        )
-
-    def __call__(self, draws: Tensor) -> Tensor:
-        """Map uniform draws to coefficients."""
-        bounds = self.bounds(self.config).to(draws)
-        return bounds[:, 0] + draws * (bounds[:, 1] - bounds[:, 0])
+    names = (
+        "stiffness",
+        "damping",
+        "cubic",
+        "friction",
+        "coupling",
+        "partner_stiffness",
+        "partner_damping",
+    )
+    positive = frozenset({"stiffness", "partner_stiffness"})
 
 
-class HiddenDynamics:
+class HiddenDynamics(RegimeDynamics):
     """Advance two coupled masses; only the first is ever observed."""
 
-    class Config(Fig["HiddenDynamics"]):
-        step_size: float = 0.05
-        """Time between observed states."""
-
-        substeps: int = 8
-        """Semi-implicit Euler steps between observations."""
-
+    class Config(Makes["HiddenDynamics"], RegimeDynamics.Config):
         stick_velocity: float = 0.05
         """Velocity scale smoothing the sign in dry friction."""
 
     def __init__(self, config: Config) -> None:
-        if (
-            not math.isfinite(config.step_size + config.stick_velocity)
-            or min(config.step_size, config.substeps, config.stick_velocity) <= 0
-        ):
-            raise ValueError("Time steps and the friction scale must be positive.")
-        self.config = config
+        super().__init__(config)
+        if not math.isfinite(config.stick_velocity) or config.stick_velocity <= 0:
+            raise ValueError("The friction velocity scale must be positive.")
+        self.stick_velocity = config.stick_velocity
 
+    @override
     def advance(self, state: Tensor, coefficients: Tensor) -> Tensor:
         """Advance one observation interval; differentiable in both arguments.
 
@@ -138,7 +102,7 @@ class HiddenDynamics:
                 -k1 * x1
                 - c1 * v1
                 - a1 * x1.pow(3)
-                - mu * torch.tanh(v1 / self.config.stick_velocity)
+                - mu * torch.tanh(v1 / self.stick_velocity)
                 + spring
             )
             acc2 = -k2 * x2 - c2 * v2 - spring
@@ -147,26 +111,6 @@ class HiddenDynamics:
             x1 = x1 + delta * v1
             x2 = x2 + delta * v2
         return torch.stack((x1, v1, x2, v2), dim=-1)
-
-    def forecast(self, state: Tensor, *, coefficients: Tensor, steps: int) -> Tensor:
-        """Roll out future states without reading any future observation.
-
-        Args:
-          state: Initial state for each episode.
-          coefficients: Fixed dynamics coefficients for each episode.
-          steps: Number of future observation intervals.
-
-        Returns:
-          trajectory: Future states, excluding the initial state.
-
-        """
-        if steps <= 0:
-            raise ValueError("The forecast length must be positive.")
-        frames: list[Tensor] = []
-        for _ in range(steps):
-            state = self.advance(state, coefficients)
-            frames.append(state)
-        return torch.stack(frames, dim=1)
 
 
 class NoisyPosition:
@@ -327,24 +271,6 @@ class HiddenData:
         )
 
 
-class _ShootingGeometry(Protocol):
-    @property
-    def step_size(self) -> float: ...
-
-
-class _ShootingDynamics(Protocol):
-    @property
-    def config(self) -> _ShootingGeometry: ...
-
-    def forecast(
-        self,
-        state: Tensor,
-        *,
-        coefficients: Tensor,
-        steps: int,
-    ) -> Tensor: ...
-
-
 class LibraryShooting:
     """Fit the full mechanism library and hidden partner by multiple-start shooting.
 
@@ -379,7 +305,7 @@ class LibraryShooting:
         robust: float = 0.0
         """Cauchy loss scale in position units; zero keeps squared error."""
 
-    dynamics_type: ClassVar[type[_ShootingDynamics]] = HiddenDynamics
+    dynamics_type: ClassVar[type[RegimeDynamics]] = HiddenDynamics
     """Equation form the library declares; other physics is rejected."""
 
     latent_draws: ClassVar[int] = 2
@@ -402,7 +328,7 @@ class LibraryShooting:
         ):
             raise ValueError("Shooting needs a window, budgets and ordered bounds.")
         self.config = config
-        self.dynamics: _ShootingDynamics | None = None
+        self.dynamics: RegimeDynamics | None = None
         self.coefficients = len(config.lower)
         self.pred_len = 0
 
@@ -411,7 +337,7 @@ class LibraryShooting:
         train: ObservedWindows,
         *,
         validation: ObservedWindows,
-        dynamics: _ShootingDynamics,
+        dynamics: RegimeDynamics,
     ) -> dict[str, int | float]:
         """Take the time geometry and declared equation form; no training data.
 
@@ -425,10 +351,9 @@ class LibraryShooting:
 
         """
         del validation
-        if isinstance(dynamics, RegimeDynamics) or not isinstance(
-            dynamics,
-            self.dynamics_type,
-        ):
+        # Exact type: ChainedDynamics subclasses ForcedDynamics but integrates a
+        # longer state, which the forced library cannot fit.
+        if type(dynamics) is not self.dynamics_type:
             raise TypeError("Library shooting needs its declared equation form.")
         self.dynamics = dynamics
         self.pred_len = train.label.shape[1]
@@ -478,7 +403,7 @@ class LibraryShooting:
         optimizer = torch.optim.Adam([raw, state], lr=cfg.lr)
         for _ in range(cfg.iterations):
             optimizer.zero_grad()
-            self._residual(
+            self.residual(
                 raw,
                 state,
                 target,
@@ -488,7 +413,7 @@ class LibraryShooting:
             ).sum().backward()
             optimizer.step()
         with torch.no_grad():
-            loss = self._residual(raw, state, target, lower, upper, dynamics=dynamics)
+            loss = self.residual(raw, state, target, lower, upper, dynamics=dynamics)
             best = loss.view(batch, restarts).argmin(1) + torch.arange(batch) * restarts
             coefficients = lower + (upper - lower) * torch.sigmoid(raw[best])
             path = dynamics.forecast(
@@ -498,7 +423,7 @@ class LibraryShooting:
             )
         return path[:, -self.pred_len :, :1].to(media)
 
-    def _residual(
+    def residual(
         self,
         raw: Tensor,
         state: Tensor,
@@ -506,9 +431,22 @@ class LibraryShooting:
         lower: Tensor,
         upper: Tensor,
         *,
-        dynamics: _ShootingDynamics,
+        dynamics: RegimeDynamics,
     ) -> Tensor:
-        """Mean (robust) mismatch to the observed window for every restart."""
+        """Score each restart's rollout against its observed window.
+
+        Args:
+          raw: Unconstrained coefficients, mapped into ``[lower, upper]``.
+          state: Initial state of each restart.
+          target: Observed positions, starting at ``state``.
+          lower: Lower coefficient bounds.
+          upper: Upper coefficient bounds.
+          dynamics: Equation form rolled forward.
+
+        Returns:
+          loss: Mean squared error, or mean Cauchy loss when ``robust`` is set.
+
+        """
         coefficients = lower + (upper - lower) * torch.sigmoid(raw)
         path = dynamics.forecast(
             state,

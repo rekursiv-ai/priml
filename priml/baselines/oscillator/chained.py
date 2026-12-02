@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Final, override
 
 import math
 
-from configgle import Makeable, Makes
+from configgle import Makeable, Makes, Makes2
 from torch import Tensor
 
 import torch
@@ -19,7 +19,6 @@ from priml.baselines.oscillator.forced import (
     ForcedShooting,
     GlitchySensor,
 )
-from priml.baselines.oscillator.hidden import LibraryShooting
 from priml.baselines.oscillator.regimes import EvaluatorEpisodes, ObservedWindows
 
 
@@ -55,36 +54,21 @@ class ChainedDomain(ForcedDomain):
         second_frequency: tuple[float, float] = (1.7, 2.9)
         """Angular frequency of the second tone, above the first's training range."""
 
-    def __init__(self, config: Config) -> None:
-        super().__init__(config)
-        extra = self.bounds(config)[11:]
-        if (
-            (extra[[0, 2, 3], 0] < 0).any() or (extra[[1, 4], 0] <= 0).any()
-        ):  # house-ignore[tensor-value-guard] -- Validate CPU coefficient bounds at construction.
-            raise ValueError("Coefficient ranges must be finite, physical and ordered.")
-
-    @classmethod
-    @override
-    def bounds(cls, config: ForcedDomain.Config) -> Tensor:
-        """Part four's rows, then the far mass and second tone."""
-        assert isinstance(config, ChainedDomain.Config)
-        extra = torch.tensor(
-            [
-                config.far_coupling,
-                config.far_stiffness,
-                config.far_damping,
-                config.second_drive,
-                config.second_frequency,
-            ],
-            dtype=torch.float64,
-        )
-        return torch.cat((ForcedDomain.bounds(config), extra))
+    names = (
+        *ForcedDomain.names,
+        "far_coupling",
+        "far_stiffness",
+        "far_damping",
+        "second_drive",
+        "second_frequency",
+    )
+    positive = ForcedDomain.positive | {"far_stiffness", "second_frequency"}
 
 
 class ChainedDynamics(ForcedDynamics):
     """Observed mass, near and far hidden masses in a chain, and two drive tones."""
 
-    class Config(Makes["ChainedDynamics"], ForcedDynamics.Config):
+    class Config(Makes2["ChainedDynamics"], ForcedDynamics.Config):
         pass
 
     @override
@@ -103,7 +87,7 @@ class ChainedDynamics(ForcedDynamics):
                 - (c1 + e1 * x1.square()) * v1
                 - q1 * x1.square()
                 - a1 * x1.pow(3)
-                - mu * torch.tanh(v1 / self.config.stick_velocity)
+                - mu * torch.tanh(v1 / self.stick_velocity)
                 + near
                 + drive * torch.cos(phase)
                 + g * torch.cos(tone)
@@ -158,7 +142,7 @@ class StuckSensor(GlitchySensor):
 
 
 class ChainedData(ForcedData):
-    """A second hidden mass, up to four changes, and a sensor outage before the forecast."""
+    """A second hidden mass, up to four changes, and an outage before the forecast."""
 
     coefficients = COEFFICIENTS
     extra_draws = 3
@@ -171,20 +155,13 @@ class ChainedData(ForcedData):
         pred_len: int = 192
         """Future states per episode."""
 
-        # Lambdas: ty types a bare Makes config class as a Maker union.
-        dynamics: ForcedDynamics.Config = field(
-            default_factory=lambda: ChainedDynamics.Config(),  # noqa: PLW0108 -- Keep the concrete factory return type.
-        )
+        dynamics: ForcedDynamics.Config = field(default_factory=ChainedDynamics.Config)
         """Reference motion shared by the targets and evaluator oracle."""
 
-        domain: ForcedDomain.Config = field(
-            default_factory=lambda: ChainedDomain.Config(),  # noqa: PLW0108 -- Keep the concrete factory return type.
-        )
+        domain: ForcedDomain.Config = field(default_factory=ChainedDomain.Config)
         """Training ranges; also every earlier regime of the observed mass."""
 
-        observation: GlitchySensor.Config = field(
-            default_factory=lambda: StuckSensor.Config(),  # noqa: PLW0108 -- Keep the concrete factory return type.
-        )
+        observation: GlitchySensor.Config = field(default_factory=StuckSensor.Config)
         """Sensor exposed to every method, including its training targets."""
 
         changes: tuple[float, ...] = (0.1, 0.2, 0.3, 0.25, 0.15)
@@ -248,19 +225,13 @@ class ChainedData(ForcedData):
         return torch.cat((super().initial_state(u, extra), far), dim=-1)
 
 
-class ChainedShooting(LibraryShooting):
+class ChainedShooting(ForcedShooting):
     """Shoot the chained library with part four's robust loss and window."""
 
     dynamics_type = ChainedDynamics
     latent_draws = LATENT
 
-    class Config(Makes["ChainedShooting"], LibraryShooting.Config):
-        visible_steps: int = 64
-        """Newest observations fitted; may straddle a change, which is not detected."""
-
-        robust: float = 0.1
-        """Cauchy scale in position units, so glitches barely move the fit."""
-
+    class Config(Makes2["ChainedShooting"], ForcedShooting.Config):
         lower: tuple[float, ...] = (
             -3.0,
             -0.5,
@@ -279,7 +250,7 @@ class ChainedShooting(LibraryShooting):
             0.0,
             0.2,
         )
-        """Lower coefficient bounds shared across every tested domain."""
+        """Part four's lower bounds, then the far mass and second tone's."""
 
         upper: tuple[float, ...] = (
             4.0,
@@ -299,7 +270,7 @@ class ChainedShooting(LibraryShooting):
             1.0,
             5.0,
         )
-        """Upper coefficient bounds shared across every tested domain."""
+        """Part four's upper bounds, then the far mass and second tone's."""
 
     @classmethod
     @override

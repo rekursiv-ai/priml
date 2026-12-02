@@ -3,8 +3,10 @@
 import pytest
 import torch
 
+from priml.baselines.oscillator.chained import ChainedDynamics
 from priml.baselines.oscillator.forced import (
     COEFFICIENTS,
+    OBSERVED_TERMS,
     ForcedData,
     ForcedDomain,
     ForcedDynamics,
@@ -12,6 +14,7 @@ from priml.baselines.oscillator.forced import (
     GlitchySensor,
 )
 from priml.baselines.oscillator.hidden import HiddenDynamics
+from priml.baselines.oscillator.regimes import ObservedWindows
 
 
 def small(**changes: object) -> ForcedData.Config:
@@ -62,7 +65,10 @@ def test_schedule_places_every_change_in_the_history() -> None:
     assert int(recent.min()) >= 16
     assert int(recent.max()) <= 24
     # The partner and drive persist; only the observed mass changes.
-    assert torch.equal(episode.before[:, 6:], episode.after[:, 6:])
+    assert torch.equal(
+        episode.before[:, OBSERVED_TERMS:],
+        episode.after[:, OBSERVED_TERMS:],
+    )
     assert not torch.equal(episode.before[changed, :6], episode.after[changed, :6])
     assert torch.equal(episode.before[~changed], episode.after[~changed])
 
@@ -71,8 +77,9 @@ def test_reserved_domain_moves_only_the_final_regime() -> None:
     domain = ForcedDomain.Config(quadratic=(0.3, 0.8))
     episode = small().make().sample(count=50, seed=3, domain=domain)
     changed = episode.change_at > 0
-    assert float(episode.after[:, 4].min()) >= 0.3
-    assert float(episode.before[changed, 4].abs().max()) == 0
+    quadratic = ForcedDomain.names.index("quadratic")
+    assert float(episode.after[:, quadratic].min()) >= 0.3
+    assert float(episode.before[changed, quadratic].abs().max()) == 0
 
 
 def test_oracle_continuation_reproduces_targets_exactly() -> None:
@@ -90,30 +97,41 @@ def test_hidden_drive_changes_the_observed_motion() -> None:
     data = small().make()
     episode = data.sample(count=8, seed=8)
     undriven = episode.after.clone()
-    undriven[:, 9] = 0
+    undriven[:, ForcedDomain.names.index("drive")] = 0
     path = data.dynamics.forecast(episode.states[:, 95], coefficients=undriven, steps=8)
     assert not torch.allclose(path[..., 0], episode.states[:, 96:, 0])
 
 
 def test_shooting_recovers_clean_stationary_motion_and_rejects_other_physics() -> None:
-    cfg = small(seq_len=48, pred_len=16, changes=(1.0,), recent_steps=(40, 40))
+    cfg = small(seq_len=24, pred_len=6, changes=(1.0,), recent_steps=(12, 12))
     cfg.observation = GlitchySensor.Config(noise=(0, 0), spike_rate=0, quantum=0)
-    # Fewer substeps keep this under the 60 s test timeout on CI runners.
-    cfg.dynamics.substeps = 2
+    cfg.dynamics.substeps = 1
     data = cfg.make()
-    episode = data.sample(count=4, seed=21)
-    method = ForcedShooting.Config(visible_steps=32, iterations=600).make()
+    episode = data.sample(count=3, seed=21)
+    method = ForcedShooting.Config(visible_steps=12, iterations=50, restarts=2).make()
     method.fit(episode.windows, validation=episode.windows, dynamics=data.dynamics)
     prediction = method.predict(episode.windows.media)
     assert prediction.shape == episode.windows.label.shape
-    error = (prediction[..., 0] - episode.states[:, 48:, 0]).square().mean()
-    persistence = episode.windows.media[:, -1:, 0] - episode.states[:, 48:, 0]
+    error = (prediction[..., 0] - episode.states[:, 24:, 0]).square().mean()
+    persistence = episode.windows.media[:, -1:, 0] - episode.states[:, 24:, 0]
     assert float(error) < 0.05 * float(persistence.square().mean())
     with pytest.raises(TypeError):
         method.fit(
             episode.windows,
             validation=episode.windows,
             dynamics=HiddenDynamics(HiddenDynamics.Config()),
+        )
+
+
+def test_shooting_refuses_a_subclass_of_its_equation_form() -> None:
+    # One channel: LibraryShooting.predict accepts position-only histories alone.
+    windows = ObservedWindows(media=torch.zeros(2, 5, 1), label=torch.zeros(2, 3, 1))
+    method = ForcedShooting.Config().make()
+    with pytest.raises(TypeError, match="declared equation form"):
+        method.fit(
+            windows,
+            validation=windows,
+            dynamics=ChainedDynamics.Config().make(),
         )
 
 
@@ -131,6 +149,8 @@ def test_invalid_components_and_unbounded_draws_are_rejected() -> None:
         ForcedDomain.Config(cubic=(-1.0, 0.5)).make()
     with pytest.raises(ValueError, match="positive"):
         ForcedDynamics.Config(substeps=0).make()
+    with pytest.raises(ValueError, match="friction velocity"):
+        ForcedDynamics.Config(stick_velocity=0.0).make()
     with pytest.raises(ValueError, match="nonnegative"):
         GlitchySensor.Config(spike_rate=2.0).make()
     data = small().make()

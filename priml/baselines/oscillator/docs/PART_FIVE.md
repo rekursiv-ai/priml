@@ -44,7 +44,7 @@ and six hidden states to the newest 64 readings with part four's Cauchy loss.
 It is told nothing about the outage. Part four's generator is unchanged: its
 random streams are bit-identical.
 
-## Local run: 9 November 2026
+## Local run: 1 December 2026
 
 Both campaigns completed on a local Apple CPU with one Torch thread, 32
 episodes per family. Skill is `1 - MSE / MSE(zero forecast)`.
@@ -63,12 +63,21 @@ score is 0.09. Without an outage, DLinear kept 0.12: skill 0.66 over the first
 16 forecast steps, falling below zero after step 144. The outage removes that
 near-term persistence.
 
-The future is pinned down by the hidden state. The exact continuation
-reproduces every target in every family. With a 48-reading outage, which is
-longer than the released 24 and so a conservative bound, the costs of small
-errors are low. A 0.01 error in the state at the last live reading costs at
-most 0.0008 skill on the training ranges and 0.049 on the chaotic well. A 5%
-coefficient error costs 0.06, and at most 0.24 (chaotic well).
+The exact continuation reproduces every target in every family. Continuing
+from the last live reading under small errors (`calibrate_joint --perturb`, 32
+episodes, cost `1 - skill`):
+
+| Error | Training ranges, median / max | Chaotic well, median / max |
+| --- | ---: | ---: |
+| State, Gaussian std 0.01 | `0.0001` / `0.014` | `0.0004` / `0.82` |
+| Coefficients, 1% | `0.0030` / `0.22` | `0.0067` / `0.28` |
+| Coefficients, 5% | `0.057` / `2.11` | `0.14` / `2.40` |
+
+State errors are cheap. Coefficients must be identified to about 1%: at 5%,
+12 of 32 training episodes and 20 of 32 chaotic-well episodes lose more than
+`0.1`. An earlier undeclared check, run with a 48-reading outage the released
+task does not have, reported 5% coefficient costs of `0.06` and at most `0.24`;
+that bound does not reproduce.
 
 Learnability calibration, run outside the declared experiments. The fit
 covers the whole live history, knows every change time, and shares the hidden
@@ -81,8 +90,9 @@ eight development episodes:
   truth's loss (0.620 against 0.669) and still scored 0.35.
 - Four fits stalled well above the truth's loss and forecast badly (-0.29 to
   -16.5). One diverged.
-- Fits started at the truth with 1% jitter reached up to 0.91 (episode 3,
-  loss 0.152 against 0.146) and 0.98.
+- Fits started at the truth with 1% jitter reached up to 0.98. Episode 3 went
+  below the truth's loss (0.142 against 0.146) and scored 0.89; an earlier
+  run reported 0.152 and 0.91 there.
 
 A first version with a 32 to 48 reading outage failed this check. In episode
 3, two fits matched the history equally well, yet one forecast at 0.90 and the
@@ -105,29 +115,35 @@ either. Episode 0 of seed 778 failed identically at both horizons (loss 0.439
 against 0.436, skill -4.5). Two further fits beat the truth's loss and still
 forecast at -1.9 and -1.2. So neither the far mass nor the horizon is the
 cause. Some noisy episodes admit fits that explain the readings as well as the
-truth but continue differently. The same calibration on part four, with the same sixteen seeds and settings
-(`--part four`), shows the limitation is inherited, not new. There, six
-episodes have a fit at or below the truth's loss that forecasts at -0.2 to
--3.4, against two of sixteen in part five. Part four's earlier claim that the
-truth is always the global minimum came from eight episodes with one known
-change, and does not survive this larger check.
+truth but continue differently. The same calibration on part four, with the
+same sixteen seeds and settings (`--part four`), shows the limitation is
+inherited, not new. There, rerun on 1 December 2026, the best fit reaches
+or beats the truth's loss in seven of sixteen episodes, and five of those
+forecast below zero (-0.24 to -1.74), against two of sixteen in part five. An
+earlier run reported six such episodes at -0.2 to -3.4. Part four's earlier
+claim that the truth is always the global minimum came from eight episodes
+with one known change, and does not survive this larger check.
 
 ## Limits
 
 The calibration knew every change time and used only eight episodes, so it
 cannot prove identifiability. It found counterexamples in two of sixteen
-episodes, against six of sixteen for part four. The outage is detectable (exactly repeated
-readings) but its length is not given. No AI agent or pretrained forecaster
-has been evaluated yet.
+episodes, against five of sixteen for part four. The outage is detectable
+(exactly repeated readings) but its length is not given. No AI agent or
+pretrained forecaster has been evaluated yet.
 
 ## Reproduce
 
 ```bash
-uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp053 --override working_dir=/absolute/path/development
-uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp054 --override working_dir=/absolute/path/audit
-uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.joint_calibration --seed 777
-uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.joint_calibration --seed 778
-uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.joint_calibration --restarts 1 --iterations 300 --near-truth
-uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.joint_calibration --part four --seed 777
-uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.joint_calibration --part four --seed 778
+uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp053
+uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp054
+uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.calibrate_joint --seed 777
+uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.calibrate_joint --seed 778
+uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.calibrate_joint --restarts 1 --iterations 300 --near-truth
+uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.calibrate_joint --part four --seed 777
+uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.calibrate_joint --part four --seed 778
+uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.calibrate_joint --perturb --episodes 32
+uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.calibrate_joint --perturb --family chaotic_well --episodes 32
+uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.calibrate_joint --perturb --coefficient-error 0.01 --episodes 32
+uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.calibrate_joint --perturb --family chaotic_well --coefficient-error 0.01 --episodes 32
 ```

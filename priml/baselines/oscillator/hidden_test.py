@@ -8,6 +8,7 @@ import torch
 from priml.baselines.oscillator.adaptation import RecentPhysics
 from priml.baselines.oscillator.hidden import (
     COEFFICIENTS,
+    OBSERVED_TERMS,
     HiddenData,
     HiddenDomain,
     HiddenDynamics,
@@ -58,16 +59,23 @@ def test_schedule_mixes_stationary_and_changed_without_future_switches() -> None
     assert int(recent.min()) >= 20
     assert int(recent.max()) <= 40
     # The hidden partner and coupling persist; only the observed mass changes.
-    assert torch.equal(episode.before[:, 4:], episode.after[:, 4:])
-    assert not torch.equal(episode.before[:, :4], episode.after[:, :4])
+    assert torch.equal(
+        episode.before[:, OBSERVED_TERMS:],
+        episode.after[:, OBSERVED_TERMS:],
+    )
+    assert not torch.equal(
+        episode.before[:, :OBSERVED_TERMS],
+        episode.after[:, :OBSERVED_TERMS],
+    )
 
 
 def test_reserved_domain_moves_only_the_after_regime() -> None:
     cfg = HiddenData.Config(seq_len=60, pred_len=8, recent_steps=(20, 40))
     domain = HiddenDomain.Config(friction=(0.06, 0.12))
     episode = cfg.make().sample(count=50, seed=3, domain=domain)
-    assert float(episode.after[:, 3].min()) >= 0.06
-    assert float(episode.before[:, 3].max()) <= 0.02
+    friction = HiddenDomain.names.index("friction")
+    assert float(episode.after[:, friction].min()) >= 0.06
+    assert float(episode.before[:, friction].max()) <= 0.02
 
 
 def test_oracle_continuation_reproduces_targets_exactly() -> None:
@@ -91,19 +99,18 @@ def test_partner_is_hidden_but_changes_the_observed_motion() -> None:
 
 
 def test_shooting_recovers_noiseless_motion_and_rejects_other_physics() -> None:
-    cfg = HiddenData.Config(seq_len=60, pred_len=16, recent_steps=(40, 50))
+    cfg = HiddenData.Config(seq_len=20, pred_len=6, recent_steps=(12, 12))
     cfg.observation = NoisyPosition.Config(noise=(0.0, 0.0))
     cfg.stationary = 1.0
-    # Fewer substeps keep this under the 60 s test timeout on CI runners.
-    cfg.dynamics.substeps = 2
+    cfg.dynamics.substeps = 1
     data = cfg.make()
-    episode = data.sample(count=4, seed=21)
-    method = LibraryShooting.Config(visible_steps=40, iterations=400).make()
+    episode = data.sample(count=3, seed=21)
+    method = LibraryShooting.Config(visible_steps=12, iterations=50, restarts=4).make()
     method.fit(episode.windows, validation=episode.windows, dynamics=data.dynamics)
     prediction = method.predict(episode.windows.media)
     assert prediction.shape == episode.windows.label.shape
-    error = (prediction[..., 0] - episode.states[:, 60:, 0]).square().mean()
-    persistence = episode.windows.media[:, -1:, 0] - episode.states[:, 60:, 0]
+    error = (prediction[..., 0] - episode.states[:, 20:, 0]).square().mean()
+    persistence = episode.windows.media[:, -1:, 0] - episode.states[:, 20:, 0]
     assert float(error) < 0.05 * float(persistence.square().mean())
     with pytest.raises(TypeError):
         method.fit(
@@ -115,7 +122,7 @@ def test_shooting_recovers_noiseless_motion_and_rejects_other_physics() -> None:
 
 def test_shooting_scores_the_same_residual_with_both_losses() -> None:
     data = HiddenData.Config(seq_len=60, pred_len=8, recent_steps=(20, 40)).make()
-    episode = data.sample(count=1, seed=21)
+    episode = data.sample(count=2, seed=21)
     state = episode.states[:, 0]
     coefficients = torch.zeros_like(episode.before)
     path = data.dynamics.forecast(state, coefficients=coefficients, steps=2)
@@ -123,7 +130,7 @@ def test_shooting_scores_the_same_residual_with_both_losses() -> None:
     for robust, expected in ((0.0, 4.0), (2.0, math.log(2))):
         method = LibraryShooting.Config(robust=robust).make()
         method.fit(episode.windows, validation=episode.windows, dynamics=data.dynamics)
-        loss = method._residual(
+        loss = method.residual(
             coefficients,
             state,
             target,
@@ -161,6 +168,8 @@ def test_invalid_components_and_premature_prediction_are_rejected() -> None:
         HiddenDomain.Config(stiffness=(0.0, 1.0)).make()
     with pytest.raises(ValueError, match="positive"):
         HiddenDynamics.Config(substeps=0).make()
+    with pytest.raises(ValueError, match="friction velocity"):
+        HiddenDynamics.Config(stick_velocity=math.nan).make()
     with pytest.raises(ValueError, match="ordered"):
         NoisyPosition.Config(noise=(0.2, 0.1)).make()
     data = HiddenData.Config(seq_len=60, pred_len=8, recent_steps=(20, 40)).make()

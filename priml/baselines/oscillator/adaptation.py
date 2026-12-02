@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from copy import deepcopy
 from dataclasses import field
 from typing import TYPE_CHECKING, Protocol, Self, cast, override, runtime_checkable
 
 import math
 
-from configgle import Fig, Makeable, Makes, PartialConfig
+from configgle import Fig, Makeable, PartialConfig
 from torch import Tensor, nn
 
 import torch
@@ -24,8 +25,6 @@ from priml.train.train_step import TrainStep
 
 
 if TYPE_CHECKING:
-    from priml.baselines.oscillator.forced import ForcedDynamics
-    from priml.baselines.oscillator.hidden import HiddenDynamics
     from priml.baselines.oscillator.regimes import ObservedWindows
 
 
@@ -46,7 +45,7 @@ class ObservedForecaster(Protocol):
         train: ObservedWindows,
         *,
         validation: ObservedWindows,
-        dynamics: RegimeDynamics | HiddenDynamics | ForcedDynamics,
+        dynamics: RegimeDynamics,
     ) -> dict[str, int | float]:
         """Return the fitting budget and any model-selection diagnostics."""
         ...
@@ -207,7 +206,7 @@ class ObservedHistory(nn.Module):
     def forward(self, media: Tensor, **kwargs: object) -> Tensor:
         """Predict every observed variable at each future timestep."""
         del kwargs
-        result = cast("Tensor", self.block(media.flatten(start_dim=1)))
+        result = cast(Tensor, self.block(media.flatten(start_dim=1)))
         return result.reshape(len(media), self.config.pred_len, self.config.channels)
 
 
@@ -239,29 +238,34 @@ class ObservedNeuralForecast:
         @property
         def seq_len(self) -> int:
             """Observed timesteps, owned by the model."""
-            return cast(ObservedGeometry, self.step.model).seq_len
+            return self._geometry().seq_len
 
         @seq_len.setter
         def seq_len(self, value: int) -> None:
-            cast(ObservedGeometry, self.step.model).seq_len = value
+            self._geometry().seq_len = value
 
         @property
         def pred_len(self) -> int:
             """Forecast timesteps, owned by the model."""
-            return cast(ObservedGeometry, self.step.model).pred_len
+            return self._geometry().pred_len
 
         @pred_len.setter
         def pred_len(self, value: int) -> None:
-            cast(ObservedGeometry, self.step.model).pred_len = value
+            self._geometry().pred_len = value
 
         @property
         def channels(self) -> int:
             """Visible variables, owned by the model."""
-            return cast(ObservedGeometry, self.step.model).channels
+            return self._geometry().channels
 
         @channels.setter
         def channels(self, value: int) -> None:
-            cast(ObservedGeometry, self.step.model).channels = value
+            self._geometry().channels = value
+
+        def _geometry(self) -> ObservedGeometry:
+            model = self.step.model
+            assert isinstance(model, ObservedGeometry)
+            return model
 
     def __init__(self, config: Config) -> None:
         if not isinstance(config.step.model, ObservedGeometry):
@@ -288,7 +292,7 @@ class ObservedNeuralForecast:
         train: ObservedWindows,
         *,
         validation: ObservedWindows,
-        dynamics: RegimeDynamics | HiddenDynamics | ForcedDynamics,
+        dynamics: RegimeDynamics,
     ) -> dict[str, int | float]:
         """Normalize on training only and restore the best validation state.
 
@@ -407,7 +411,7 @@ class ObservedRidge:
         train: ObservedWindows,
         *,
         validation: ObservedWindows,
-        dynamics: RegimeDynamics | HiddenDynamics | ForcedDynamics,
+        dynamics: RegimeDynamics,
     ) -> dict[str, int | float]:
         """Fit without reading validation targets or any test episode.
 
@@ -460,7 +464,100 @@ class ObservedRidge:
         )
 
 
-class RecentPhysics:
+class ObservedPhysics(ABC):
+    """Roll a single-mass cubic law forward from the newest observed state."""
+
+    def __init__(self) -> None:
+        self.dynamics: RegimeDynamics | None = None
+        self.pred_len = 0
+
+    def fit(
+        self,
+        train: ObservedWindows,
+        *,
+        validation: ObservedWindows,
+        dynamics: RegimeDynamics,
+    ) -> dict[str, int | float]:
+        """Take only time geometry; the equation form is a declared prior.
+
+        Args:
+          train: Observed fitting windows.
+          validation: Held-out windows for checkpoint selection, if used.
+          dynamics: Reference dynamics for the observation step and equation form.
+
+        Returns:
+          diagnostics: Fitting diagnostics, including the number of attempted updates.
+
+        """
+        del validation
+        # The prior is the cubic single-mass law, whatever generated the data.
+        self.dynamics = RegimeDynamics(
+            RegimeDynamics.Config(
+                step_size=dynamics.config.step_size,
+                substeps=dynamics.config.substeps,
+            ),
+        )
+        self.pred_len = train.label.shape[1]
+        return {"attempted_updates": 0}
+
+    @abstractmethod
+    def identify(self, media: Tensor) -> tuple[Tensor, Tensor]:
+        """Return the newest inferred state and the coefficients to roll it with."""
+
+    def observed_state(self, media: Tensor) -> Tensor:
+        """Infer the newest state using only coordinates in the observed history.
+
+        Args:
+          media: Batch of observed histories.
+
+        Returns:
+          state: Latest state, including velocity inferred from the observations.
+
+        """
+        if self.dynamics is None:
+            raise RuntimeError("Fit the physics control before predicting.")
+        if media.ndim != 3 or media.shape[1] < 7 or media.shape[2] not in (1, 2):
+            raise ValueError(
+                "Expected at least seven position-only or state observations.",
+            )
+        position = media[..., 0].double()
+        velocity = (
+            media[:, -1, 1].double()
+            if media.shape[2] == 2
+            else (
+                25 * position[:, -1]
+                - 48 * position[:, -2]
+                + 36 * position[:, -3]
+                - 16 * position[:, -4]
+                + 3 * position[:, -5]
+            )
+            / (12 * self.dynamics.config.step_size)
+        )
+        return torch.stack((position[:, -1], velocity), dim=-1)
+
+    def predict(self, media: Tensor) -> Tensor:
+        """Predict observed coordinates using parameters inferred from this history.
+
+        Args:
+          media: Batch of observed histories.
+
+        Returns:
+          forecast: Forecast in the original observation units.
+
+        """
+        if self.dynamics is None:
+            raise RuntimeError(
+                "Fit the physics control before predicting.",  # pragma: no mutate[diagnostic-text] -- Callers match only the reason.
+            )
+        state, coefficients = self.identify(media)
+        return self.dynamics.forecast(
+            state,
+            coefficients=coefficients,
+            steps=self.pred_len,
+        )[..., : media.shape[-1]].to(media)
+
+
+class RecentPhysics(ObservedPhysics):
     """Estimate a cubic force law from visible history, then roll it forward."""
 
     class Config(Fig["RecentPhysics"]):
@@ -490,39 +587,10 @@ class RecentPhysics:
             for a, b in zip(config.lower, config.upper, strict=True)
         ):
             raise ValueError("Physical parameter bounds must be finite and ordered.")
+        super().__init__()
         self.config = config
-        self.dynamics: RegimeDynamics | None = None
-        self.pred_len = 0
 
-    def fit(
-        self,
-        train: ObservedWindows,
-        *,
-        validation: ObservedWindows,
-        dynamics: RegimeDynamics | HiddenDynamics | ForcedDynamics,
-    ) -> dict[str, int | float]:
-        """Take only time geometry; the equation form is a declared prior.
-
-        Args:
-          train: Observed fitting windows.
-          validation: Held-out windows for checkpoint selection, if used.
-          dynamics: Reference dynamics for the observation step and equation form.
-
-        Returns:
-          diagnostics: Fitting diagnostics, including the number of attempted updates.
-
-        """
-        del validation
-        # The prior is the cubic single-mass law, whatever generated the data.
-        self.dynamics = RegimeDynamics(
-            RegimeDynamics.Config(
-                step_size=dynamics.config.step_size,
-                substeps=dynamics.config.substeps,
-            ),
-        )
-        self.pred_len = train.label.shape[1]
-        return {"attempted_updates": 0}
-
+    @override
     def identify(self, media: Tensor) -> tuple[Tensor, Tensor]:
         """Fit coefficients without a change time, hidden velocity, or future target.
 
@@ -582,66 +650,16 @@ class RecentPhysics:
         )
         return self.observed_state(media), coefficients
 
-    def observed_state(self, media: Tensor) -> Tensor:
-        """Infer the newest state using only coordinates in the observed history.
 
-        Args:
-          media: Batch of observed histories.
-
-        Returns:
-          state: Latest state, including velocity inferred from the observations.
-
-        """
-        if self.dynamics is None:
-            raise RuntimeError("Fit the physics control before predicting.")
-        if media.ndim != 3 or media.shape[1] < 7 or media.shape[2] not in (1, 2):
-            raise ValueError(
-                "Expected at least seven position-only or state observations.",
-            )
-        position = media[..., 0].double()
-        velocity = (
-            media[:, -1, 1].double()
-            if media.shape[2] == 2
-            else (
-                25 * position[:, -1]
-                - 48 * position[:, -2]
-                + 36 * position[:, -3]
-                - 16 * position[:, -4]
-                + 3 * position[:, -5]
-            )
-            / (12 * self.dynamics.config.step_size)
-        )
-        return torch.stack((position[:, -1], velocity), dim=-1)
-
-    def predict(self, media: Tensor) -> Tensor:
-        """Predict observed coordinates using parameters inferred from this history.
-
-        Args:
-          media: Batch of observed histories.
-
-        Returns:
-          forecast: Forecast in the original observation units.
-
-        """
-        if self.dynamics is None:
-            raise RuntimeError("Fit the physics control before predicting.")
-        state, coefficients = self.identify(media)
-        return self.dynamics.forecast(
-            state,
-            coefficients=coefficients,
-            steps=self.pred_len,
-        )[..., : media.shape[-1]].to(media)
-
-
-class FixedPhysics(RecentPhysics):
+class FixedPhysics(ObservedPhysics):
     """Keep the initial-state inference but never fit the missing dynamics."""
 
-    class Config(Makes["FixedPhysics"], RecentPhysics.Config):
+    class Config(Fig["FixedPhysics"]):
         coefficients: tuple[float, float, float] = (1.0, 0.15, 0.0)
         """Fixed approximate stiffness, damping, and cubic force."""
 
     def __init__(self, config: Config) -> None:
-        super().__init__(config)
+        super().__init__()
         if (
             any(not math.isfinite(v) or v < 0 for v in config.coefficients)
             or config.coefficients[0] <= 0
@@ -674,7 +692,7 @@ class LastObservation:
         train: ObservedWindows,
         *,
         validation: ObservedWindows,
-        dynamics: RegimeDynamics | HiddenDynamics | ForcedDynamics,
+        dynamics: RegimeDynamics,
     ) -> dict[str, int | float]:
         """Record the output length without fitting any parameters."""
         del validation, dynamics

@@ -1,4 +1,4 @@
-"""Forecast a glitchy sensor on a driven, possibly chaotic, repeatedly changing system."""
+"""Forecast a glitchy sensor on a driven, possibly chaotic, changing system."""
 
 from __future__ import annotations
 
@@ -13,7 +13,12 @@ from torch import Tensor
 import torch
 
 from priml.baselines.oscillator.hidden import LibraryShooting
-from priml.baselines.oscillator.regimes import EvaluatorEpisodes, ObservedWindows
+from priml.baselines.oscillator.regimes import (
+    CoefficientDomain,
+    EvaluatorEpisodes,
+    ObservedWindows,
+    RegimeDynamics,
+)
 
 
 if TYPE_CHECKING:
@@ -28,10 +33,10 @@ OBSERVED_TERMS: Final = 6
 """Leading coefficients that belong to the observed mass and may change."""
 
 LATENT: Final = 3
-"""Unobserved state besides the observed mass: partner position, velocity, drive phase."""
+"""Unobserved state besides the observed mass: partner position, velocity, phase."""
 
 
-class ForcedDomain:
+class ForcedDomain(CoefficientDomain):
     """Sample per-episode coefficients; signed terms permit a double well."""
 
     class Config(Fig["ForcedDomain"]):
@@ -68,73 +73,37 @@ class ForcedDomain:
         frequency: tuple[float, float] = (0.6, 1.6)
         """Angular frequency of the unobserved force."""
 
-    def __init__(self, config: Config) -> None:
-        bounds = self.bounds(config)
-        if (  # house-ignore[tensor-value-guard] -- Validate CPU coefficient bounds at construction.
-            not torch.isfinite(bounds).all()
-            or (bounds[:, 1] < bounds[:, 0]).any()
-            or (bounds[[2, 3, 5, 6, 8, 9], 0] < 0).any()
-            or bounds[7, 0] <= 0
-            or bounds[10, 0] <= 0
-        ):
-            raise ValueError("Coefficient ranges must be finite, physical and ordered.")
-        self.config = config
-
-    @classmethod
-    def bounds(cls, config: Config) -> Tensor:
-        """Stack the ranges in the dynamics' coefficient order.
-
-        Args:
-          config: Coefficient ranges in the domain configuration.
-
-        Returns:
-          bounds: Double-precision tensor with one lower and upper bound per coefficient.
-
-        """
-        return torch.tensor(
-            [
-                config.stiffness,
-                config.damping,
-                config.cubic,
-                config.friction,
-                config.quadratic,
-                config.excitation,
-                config.coupling,
-                config.partner_stiffness,
-                config.partner_damping,
-                config.drive,
-                config.frequency,
-            ],
-            dtype=torch.float64,
-        )
-
-    def __call__(self, draws: Tensor) -> Tensor:
-        """Map uniform draws to coefficients."""
-        bounds = self.bounds(self.config).to(draws)
-        return bounds[:, 0] + draws * (bounds[:, 1] - bounds[:, 0])
+    names = (
+        "stiffness",
+        "damping",
+        "cubic",
+        "friction",
+        "quadratic",
+        "excitation",
+        "coupling",
+        "partner_stiffness",
+        "partner_damping",
+        "drive",
+        "frequency",
+    )
+    signed = frozenset({"stiffness", "damping", "quadratic"})
+    positive = frozenset({"partner_stiffness", "frequency"})
 
 
-class ForcedDynamics:
+class ForcedDynamics(RegimeDynamics):
     """Advance a driven mass coupled to a hidden one; only the first is observed."""
 
-    class Config(Fig["ForcedDynamics"]):
-        step_size: float = 0.05
-        """Time between observed states."""
-
-        substeps: int = 8
-        """Semi-implicit Euler steps between observations."""
-
+    class Config(Makes["ForcedDynamics"], RegimeDynamics.Config):
         stick_velocity: float = 0.05
         """Velocity scale smoothing the sign in dry friction."""
 
     def __init__(self, config: Config) -> None:
-        if (
-            not math.isfinite(config.step_size + config.stick_velocity)
-            or min(config.step_size, config.substeps, config.stick_velocity) <= 0
-        ):
-            raise ValueError("Time steps and the friction scale must be positive.")
-        self.config = config
+        super().__init__(config)
+        if not math.isfinite(config.stick_velocity) or config.stick_velocity <= 0:
+            raise ValueError("The friction velocity scale must be positive.")
+        self.stick_velocity = config.stick_velocity
 
+    @override
     def advance(self, state: Tensor, coefficients: Tensor) -> Tensor:
         """Advance one observation interval; differentiable in both arguments.
 
@@ -156,7 +125,7 @@ class ForcedDynamics:
                 - (c1 + e1 * x1.square()) * v1
                 - q1 * x1.square()
                 - a1 * x1.pow(3)
-                - mu * torch.tanh(v1 / self.config.stick_velocity)
+                - mu * torch.tanh(v1 / self.stick_velocity)
                 + spring
                 + drive * torch.cos(phase)
             )
@@ -167,26 +136,6 @@ class ForcedDynamics:
             x2 = x2 + delta * v2
             phase = phase + delta * omega
         return torch.stack((x1, v1, x2, v2, phase), dim=-1)
-
-    def forecast(self, state: Tensor, *, coefficients: Tensor, steps: int) -> Tensor:
-        """Roll out future states without reading any future observation.
-
-        Args:
-          state: Initial state for each episode.
-          coefficients: Fixed dynamics coefficients for each episode.
-          steps: Number of future observation intervals.
-
-        Returns:
-          trajectory: Future states, excluding the initial state.
-
-        """
-        if steps <= 0:
-            raise ValueError("The forecast length must be positive.")
-        frames: list[Tensor] = []
-        for _ in range(steps):
-            state = self.advance(state, coefficients)
-            frames.append(state)
-        return torch.stack(frames, dim=1)
 
 
 class GlitchySensor:
@@ -444,7 +393,7 @@ class ForcedShooting(LibraryShooting):
             0.0,
             0.2,
         )
-        """Lower coefficient bounds shared across every tested domain."""
+        """Lower coefficient bounds, in ``ForcedDomain.names`` order."""
 
         upper: tuple[float, ...] = (
             4.0,
@@ -459,7 +408,7 @@ class ForcedShooting(LibraryShooting):
             1.0,
             5.0,
         )
-        """Upper coefficient bounds shared across every tested domain."""
+        """Upper coefficient bounds, in ``ForcedDomain.names`` order."""
 
     @classmethod
     @override
