@@ -1,16 +1,21 @@
 """Check held-out evaluation and its scores."""
 
+from pathlib import Path
+from types import ModuleType
 from unittest import mock
 
 import math
+import sys
 
 import pytest
 import torch
 
+from priml.baselines.oscillator import benchmark
 from priml.baselines.oscillator.benchmark import (
     ForecastScores,
     StudyRecord,
     forecast_scores,
+    imported_sources,
 )
 from priml.baselines.oscillator.experiments import exp_smoke
 from priml.baselines.oscillator.train_step import DLinearForecast, RidgeCorrection
@@ -107,6 +112,20 @@ def test_scores_reject_broadcasting_and_propagate_nonfinite_outputs() -> None:
     assert math.isnan(scores["mse"])
     assert math.isnan(scores["mae"])
     assert math.isnan(scores["scaled_mse"])
+
+
+def test_imported_sources_lists_only_the_package_files_loaded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    package = benchmark.__name__.removesuffix(".benchmark")
+    # A namespace package is imported with ``__file__`` set to None.
+    namespace = ModuleType("unfiled")
+    namespace.__file__ = None
+    monkeypatch.setitem(sys.modules, f"{package}.unfiled", namespace)
+    sources = imported_sources(package)
+    assert Path(benchmark.__file__).resolve() in sources
+    assert Path(mock.__file__).resolve() not in sources
+    assert all(path.is_relative_to(Path(benchmark.__file__).parent) for path in sources)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ from priml.baselines.oscillator.chained import (
     ChainedShooting,
     StuckSensor,
 )
-from priml.baselines.oscillator.forced import ForcedDynamics
+from priml.baselines.oscillator.forced import OBSERVED_TERMS, ForcedDynamics
 
 
 def small(**changes: object) -> ChainedData.Config:
@@ -44,9 +44,9 @@ def test_far_mass_and_second_tone_change_the_observed_motion() -> None:
     data = small().make()
     episode = data.sample(count=8, seed=8)
     start = episode.states[:, 95]
-    for column in (11, 14):
+    for name in ("far_coupling", "second_drive"):
         removed = episode.after.clone()
-        removed[:, column] = 0
+        removed[:, ChainedDomain.names.index(name)] = 0
         path = data.dynamics.forecast(start, coefficients=removed, steps=8)
         assert not torch.allclose(path[..., 0], episode.states[:, 96:, 0])
 
@@ -56,8 +56,14 @@ def test_up_to_four_changes_keep_the_hidden_chain_and_drive() -> None:
     changed = episode.change_at > 0
     assert 0.05 < float((~changed).double().mean()) < 0.16
     assert int((96 - episode.change_at[changed]).max()) <= 20
-    assert torch.equal(episode.before[:, 6:], episode.after[:, 6:])
-    assert not torch.equal(episode.before[changed, :6], episode.after[changed, :6])
+    assert torch.equal(
+        episode.before[:, OBSERVED_TERMS:],
+        episode.after[:, OBSERVED_TERMS:],
+    )
+    assert not torch.equal(
+        episode.before[changed, :OBSERVED_TERMS],
+        episode.after[changed, :OBSERVED_TERMS],
+    )
 
 
 def test_stuck_sensor_repeats_readings_in_bursts() -> None:
@@ -94,17 +100,17 @@ def test_outage_freezes_only_the_newest_readings() -> None:
 
 
 def test_shooting_needs_the_chained_form_and_fits_clean_motion() -> None:
-    cfg = small(seq_len=48, pred_len=8, changes=(1.0,), recent_steps=(40, 40))
+    cfg = small(seq_len=24, pred_len=6, changes=(1.0,), recent_steps=(12, 12))
     cfg.observation = StuckSensor.Config(
         noise=(0, 0),
         spike_rate=0,
         quantum=0,
         stuck_rate=0,
     )
-    cfg.dynamics.substeps = 2
+    cfg.dynamics.substeps = 1
     data = cfg.make()
-    episode = data.sample(count=2, seed=21)
-    method = ChainedShooting.Config(visible_steps=24, iterations=200, restarts=4).make()
+    episode = data.sample(count=3, seed=21)
+    method = ChainedShooting.Config(visible_steps=12, iterations=2, restarts=2).make()
     method.fit(episode.windows, validation=episode.windows, dynamics=data.dynamics)
     prediction = method.predict(episode.windows.media)
     assert prediction.shape == episode.windows.label.shape

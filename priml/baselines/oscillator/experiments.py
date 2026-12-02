@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from configgle import PartialConfig
 
 from priml.baselines.oscillator.adaptation import (
@@ -54,6 +56,7 @@ from priml.baselines.oscillator.regime_benchmark import (
     RegimeFamily,
 )
 from priml.baselines.oscillator.regimes import (
+    DynamicsDomain,
     ObservedChange,
     PositionObservation,
     RegimeData,
@@ -226,11 +229,11 @@ def exp006() -> ForecastStudy.Config:
     cfg.experiment_name = "exp006"
     assert isinstance(cfg.method, SparseSimulator.Config)
     cfg.method.terms = [
-        PowerForce.Config(axis=0, power=1),
-        PowerForce.Config(axis=0, power=3),
-        PowerForce.Config(axis=0, power=5),
+        PowerForce.Config(power=1),
+        PowerForce.Config(),
+        PowerForce.Config(power=5),
         PowerForce.Config(axis=1, power=1),
-        PowerForce.Config(axis=1, power=3),
+        PowerForce.Config(axis=1),
     ]
     return cfg
 
@@ -1115,6 +1118,8 @@ def exp041() -> RegimeBenchmark.Config:
 
     """
     cfg = RegimeBenchmark.Config()
+    cfg.experiment_name = "exp041"
+    cfg.working_dir = Path("/opt/scratch/artifacts/oscillator/exp041")
     persistence = ObservedRecipe.Config()
     persistence.name = "last_value"
     persistence.method = LastObservation.Config()
@@ -1147,19 +1152,23 @@ def exp041() -> RegimeBenchmark.Config:
     fast = RegimeFamily.Config()
     fast.name = "stiffening"
     fast.seed = 20_261_025
-    fast.domain.stiffness = (2.2, 3.2)
+    stiffening = fast.domain = DynamicsDomain.Config()
+    stiffening.stiffness = (2.2, 3.2)
     soft = RegimeFamily.Config()
     soft.name = "softening"
     soft.seed = 20_261_026
-    soft.domain.stiffness = (0.2, 0.45)
+    softening = soft.domain = DynamicsDomain.Config()
+    softening.stiffness = (0.2, 0.45)
     drag = RegimeFamily.Config()
     drag.name = "strong_drag"
     drag.seed = 20_261_027
-    drag.domain.damping = (0.35, 0.6)
+    strong_drag = drag.domain = DynamicsDomain.Config()
+    strong_drag.damping = (0.35, 0.6)
     nonlinear_domain = RegimeFamily.Config()
     nonlinear_domain.name = "strong_cubic"
     nonlinear_domain.seed = 20_261_028
-    nonlinear_domain.domain.cubic = (0.8, 1.2)
+    strong_cubic = nonlinear_domain.domain = DynamicsDomain.Config()
+    strong_cubic.cubic = (0.8, 1.2)
     cfg.audit = [fast, soft, drag, nonlinear_domain]
     return cfg
 
@@ -1246,6 +1255,7 @@ def exp045() -> RegimeCampaign.Config:
 
     """
     cfg = RegimeCampaign.Config()
+    cfg.working_dir = Path("/opt/scratch/artifacts/oscillator/exp045")
     cfg.studies = [exp041(), exp042(), exp043(), exp044()]
     return cfg
 
@@ -1353,20 +1363,31 @@ def exp049() -> RegimeBenchmark.Config:
     ]
     cfg.development = [RegimeFamily.Config(domain=HiddenDomain.Config())]
 
-    coupling = RegimeFamily.Config(name="strong_coupling", seed=20_261_101)
-    coupling.domain = HiddenDomain.Config(coupling=(0.6, 1.0))
-    friction = RegimeFamily.Config(name="dry_friction", seed=20_261_102)
-    friction.domain = HiddenDomain.Config(friction=(0.06, 0.12))
+    coupling = RegimeFamily.Config()
+    coupling.name = "strong_coupling"
+    coupling.seed = 20_261_101
+    strong = coupling.domain = HiddenDomain.Config()
+    strong.coupling = (0.6, 1.0)
+    friction = RegimeFamily.Config()
+    friction.name = "dry_friction"
+    friction.seed = 20_261_102
+    dry = friction.domain = HiddenDomain.Config()
+    dry.friction = (0.06, 0.12)
     # Matched frequencies make energy slosh between the masses (beating).
-    resonant = RegimeFamily.Config(name="resonant_partner", seed=20_261_103)
-    resonant.domain = HiddenDomain.Config(
-        stiffness=(0.95, 1.05),
-        partner_stiffness=(0.95, 1.05),
-        coupling=(0.3, 0.5),
-        partner_damping=(0.0, 0.01),
-    )
-    hardening = RegimeFamily.Config(name="hardening", seed=20_261_104)
-    hardening.domain = HiddenDomain.Config(stiffness=(2.0, 3.0), cubic=(0.8, 1.5))
+    resonant = RegimeFamily.Config()
+    resonant.name = "resonant_partner"
+    resonant.seed = 20_261_103
+    matched = resonant.domain = HiddenDomain.Config()
+    matched.stiffness = (0.95, 1.05)
+    matched.partner_stiffness = (0.95, 1.05)
+    matched.coupling = (0.3, 0.5)
+    matched.partner_damping = (0.0, 0.01)
+    hardening = RegimeFamily.Config()
+    hardening.name = "hardening"
+    hardening.seed = 20_261_104
+    hard = hardening.domain = HiddenDomain.Config()
+    hard.stiffness = (2.0, 3.0)
+    hard.cubic = (0.8, 1.5)
     cfg.audit = [coupling, friction, resonant, hardening]
     return cfg
 
@@ -1418,21 +1439,33 @@ def exp051() -> RegimeBenchmark.Config:
     cfg.development = [RegimeFamily.Config(domain=ForcedDomain.Config())]
 
     # Classic chaotic Duffing settings: a forced, lightly damped double well.
-    chaotic = RegimeFamily.Config(name="chaotic_well", seed=20_261_201)
-    chaotic.domain = ForcedDomain.Config(
-        stiffness=(-1.2, -0.8),
-        damping=(0.1, 0.3),
-        cubic=(0.8, 1.2),
-        drive=(0.3, 0.6),
-        frequency=(1.0, 1.4),
-    )
-    asymmetric = RegimeFamily.Config(name="asymmetric", seed=20_261_202)
-    asymmetric.domain = ForcedDomain.Config(quadratic=(0.3, 0.8))
+    chaotic = RegimeFamily.Config()
+    chaotic.name = "chaotic_well"
+    chaotic.seed = 20_261_201
+    duffing = chaotic.domain = ForcedDomain.Config()
+    duffing.stiffness = (-1.2, -0.8)
+    duffing.damping = (0.1, 0.3)
+    duffing.cubic = (0.8, 1.2)
+    duffing.drive = (0.3, 0.6)
+    duffing.frequency = (1.0, 1.4)
+    asymmetric = RegimeFamily.Config()
+    asymmetric.name = "asymmetric"
+    asymmetric.seed = 20_261_202
+    lopsided = asymmetric.domain = ForcedDomain.Config()
+    lopsided.quadratic = (0.3, 0.8)
     # Negative linear damping with amplitude-dependent drag: a limit cycle.
-    excited = RegimeFamily.Config(name="self_excited", seed=20_261_203)
-    excited.domain = ForcedDomain.Config(damping=(-0.2, -0.05), excitation=(0.3, 0.8))
-    fast = RegimeFamily.Config(name="fast_drive", seed=20_261_204)
-    fast.domain = ForcedDomain.Config(drive=(0.3, 0.8), frequency=(2.5, 4.0))
+    excited = RegimeFamily.Config()
+    excited.name = "self_excited"
+    excited.seed = 20_261_203
+    cycle = excited.domain = ForcedDomain.Config()
+    cycle.damping = (-0.2, -0.05)
+    cycle.excitation = (0.3, 0.8)
+    fast = RegimeFamily.Config()
+    fast.name = "fast_drive"
+    fast.seed = 20_261_204
+    faster = fast.domain = ForcedDomain.Config()
+    faster.drive = (0.3, 0.8)
+    faster.frequency = (2.5, 4.0)
     cfg.audit = [chaotic, asymmetric, excited, fast]
     return cfg
 
@@ -1483,26 +1516,38 @@ def exp053() -> RegimeBenchmark.Config:
             recipe.method = ChainedShooting.Config()
     cfg.development = [RegimeFamily.Config(domain=ChainedDomain.Config())]
 
-    chaotic = RegimeFamily.Config(name="chaotic_well", seed=20_261_301)
-    chaotic.domain = ChainedDomain.Config(
-        stiffness=(-1.2, -0.8),
-        damping=(0.1, 0.3),
-        cubic=(0.8, 1.2),
-        drive=(0.3, 0.6),
-        frequency=(1.0, 1.4),
-    )
-    asymmetric = RegimeFamily.Config(name="asymmetric", seed=20_261_302)
-    asymmetric.domain = ChainedDomain.Config(quadratic=(0.3, 0.8))
-    excited = RegimeFamily.Config(name="self_excited", seed=20_261_303)
-    excited.domain = ChainedDomain.Config(damping=(-0.2, -0.05), excitation=(0.3, 0.8))
+    chaotic = RegimeFamily.Config()
+    chaotic.name = "chaotic_well"
+    chaotic.seed = 20_261_301
+    duffing = chaotic.domain = ChainedDomain.Config()
+    duffing.stiffness = (-1.2, -0.8)
+    duffing.damping = (0.1, 0.3)
+    duffing.cubic = (0.8, 1.2)
+    duffing.drive = (0.3, 0.6)
+    duffing.frequency = (1.0, 1.4)
+    asymmetric = RegimeFamily.Config()
+    asymmetric.name = "asymmetric"
+    asymmetric.seed = 20_261_302
+    lopsided = asymmetric.domain = ChainedDomain.Config()
+    lopsided.quadratic = (0.3, 0.8)
+    excited = RegimeFamily.Config()
+    excited.name = "self_excited"
+    excited.seed = 20_261_303
+    cycle = excited.domain = ChainedDomain.Config()
+    cycle.damping = (-0.2, -0.05)
+    cycle.excitation = (0.3, 0.8)
     # Tones in the same band beat against each other.
-    beating = RegimeFamily.Config(name="beating_drive", seed=20_261_304)
-    beating.domain = ChainedDomain.Config(second_frequency=(0.6, 1.6))
-    stiff = RegimeFamily.Config(name="stiff_far_mass", seed=20_261_305)
-    stiff.domain = ChainedDomain.Config(
-        far_stiffness=(4.0, 6.0),
-        far_coupling=(0.5, 0.8),
-    )
+    beating = RegimeFamily.Config()
+    beating.name = "beating_drive"
+    beating.seed = 20_261_304
+    tones = beating.domain = ChainedDomain.Config()
+    tones.second_frequency = (0.6, 1.6)
+    stiff = RegimeFamily.Config()
+    stiff.name = "stiff_far_mass"
+    stiff.seed = 20_261_305
+    far = stiff.domain = ChainedDomain.Config()
+    far.far_stiffness = (4.0, 6.0)
+    far.far_coupling = (0.5, 0.8)
     cfg.audit = [chaotic, asymmetric, excited, beating, stiff]
     return cfg
 
@@ -1546,10 +1591,12 @@ def exp055() -> RegimeBenchmark.Config:
     cfg = exp053()
     cfg.experiment_name = "exp055"
     cfg.working_dir = cfg.working_dir.with_name(cfg.experiment_name)
+    data = cfg.data = ChainedData.Config()
+    data.outage = (24, 32)
     # The last regime grows with the outage, so it keeps 80 to 152 live readings.
-    cfg.data = ChainedData.Config(outage=(24, 32), recent_steps=(112, 176))
+    data.recent_steps = (112, 176)
     # Fresh streams, so exp053's published futures reveal nothing here.
-    cfg.development = [RegimeFamily.Config(seed=3306, domain=ChainedDomain.Config())]
+    cfg.development[0].seed = 3306
     for family in cfg.audit:
         family.seed += 100
     return cfg
@@ -1573,4 +1620,132 @@ def exp056() -> RegimeBenchmark.Config:
     cfg.experiment_name = "exp056"
     cfg.working_dir = cfg.working_dir.with_name(cfg.experiment_name)
     cfg.phase = "audit"
+    return cfg
+
+
+def exp057() -> RegimeBenchmark.Config:
+    """exp049 on histories that never change.
+
+    Hypothesis:
+      Without a change, the shooting reference's error falls below exp049's,
+      so its error there comes from mixing the old regime into its window.
+
+    References:
+      exp049.
+
+    Results:
+      Reference-hardware results: TBD. Local development results are separate.
+
+    """
+    cfg = exp049()
+    cfg.experiment_name = "exp057"
+    cfg.working_dir = cfg.working_dir.with_name(cfg.experiment_name)
+    assert isinstance(cfg.data, HiddenData.Config)
+    cfg.data.stationary = 1.0
+    return cfg
+
+
+def exp058() -> RegimeBenchmark.Config:
+    """exp057 + a shooting reference fitted to the whole history.
+
+    Hypothesis:
+      On histories that never change, fitting all 160 readings identifies the
+      hidden partner far better than the newest 96: noise and the hidden state
+      do not limit the forecast, only the unknown change does.
+
+    References:
+      exp057.
+
+    Results:
+      Reference-hardware results: TBD. Local development results are separate.
+
+    """
+    cfg = exp057()
+    cfg.experiment_name = "exp058"
+    cfg.working_dir = cfg.working_dir.with_name(cfg.experiment_name)
+    whole = ObservedRecipe.Config()
+    whole.name = "whole_history_shooting"
+    whole.method = LibraryShooting.Config()
+    whole.method.visible_steps = cfg.data.seq_len
+    whole.seeds = [2021]
+    cfg.recipes.append(whole)
+    cfg.comparisons.append(("whole_history_shooting", "library_shooting"))
+    return cfg
+
+
+def exp059() -> RegimeBenchmark.Config:
+    """exp049 with every change at least 96 states before the forecast.
+
+    Hypothesis:
+      When the shooting reference's 96-reading window always follows the last
+      change, its error falls well below exp049's, so a method that locates the
+      change can forecast far better than every pooled baseline.
+
+    References:
+      exp049.
+
+    Results:
+      Reference-hardware results: TBD. Local development results are separate.
+
+    """
+    cfg = exp049()
+    cfg.experiment_name = "exp059"
+    cfg.working_dir = cfg.working_dir.with_name(cfg.experiment_name)
+    assert isinstance(cfg.data, HiddenData.Config)
+    cfg.data.recent_steps = (96, 112)
+    return cfg
+
+
+def exp060() -> RegimeBenchmark.Config:
+    """exp051 + single-window shooting on the newest 24 and 48 readings.
+
+    Hypothesis:
+      Windows shorter than 64 readings leave the drive and the partner
+      unresolved, so the single-window reference forecasts no better there.
+
+    References:
+      exp051.
+
+    Results:
+      Reference-hardware results: TBD. Local development results are separate.
+
+    """
+    cfg = exp051()
+    cfg.experiment_name = "exp060"
+    cfg.working_dir = cfg.working_dir.with_name(cfg.experiment_name)
+    for visible_steps in (24, 48):
+        variant = ObservedRecipe.Config()
+        variant.name = f"shooting_{visible_steps}"
+        variant.method = ForcedShooting.Config()
+        variant.method.visible_steps = visible_steps
+        variant.seeds = [2021]
+        cfg.recipes.append(variant)
+        cfg.comparisons.append((variant.name, "library_shooting"))
+    return cfg
+
+
+def exp061() -> RegimeBenchmark.Config:
+    """exp051 + single-window shooting with 64 restarts instead of 16.
+
+    Hypothesis:
+      More restarts on the newest 64 readings forecast worse, not better,
+      because spurious solutions fit the window as well as the truth.
+
+    References:
+      exp051.
+
+    Results:
+      Reference-hardware results: TBD. Local development results are separate.
+
+    """
+    cfg = exp051()
+    cfg.experiment_name = "exp061"
+    cfg.working_dir = cfg.working_dir.with_name(cfg.experiment_name)
+    restarts = ObservedRecipe.Config()
+    restarts.name = "shooting_64_restarts"
+    restarts.method = ForcedShooting.Config()
+    restarts.method.restarts = 64
+    restarts.seeds = [2021]
+    cfg.recipes.append(restarts)
+    cfg.comparisons.append((restarts.name, "library_shooting"))
     return cfg

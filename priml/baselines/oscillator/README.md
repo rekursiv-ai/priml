@@ -4,15 +4,15 @@
 changes inside the observed history. It includes matched observation controls
 and larger-data and longer-training checks in `exp041` through `exp048`.
 [Part three](docs/PART_THREE.md) hides a coupled second mass, adds sensor noise and
-unannounced changes, and reserves new mechanisms for audit in `exp049`–`exp050`.
+unannounced changes, and reserves new mechanisms for audit in `exp049`--`exp050`.
 [Part four](docs/PART_FOUR.md) adds a hidden periodic drive, double wells, up to
-three unannounced changes and a glitchy quantized sensor in `exp051`–`exp052`.
+three unannounced changes and a glitchy quantized sensor in `exp051`--`exp052`.
 [Part five](docs/PART_FIVE.md) hides a chain of two masses and a second drive tone,
 adds frozen sensor bursts, a pre-forecast outage and up to four changes in
-`exp053`–`exp054`.
+`exp053`--`exp054`.
 [Part six](docs/PART_SIX.md) traces part five's ambiguity to fit bounds outside the
 training ranges, checks solvability inside them, and lengthens the outage to
-24–32 readings in `exp055`–`exp056`.
+24--32 readings in `exp055`--`exp056`.
 
 This is a preliminary comparison for the proposed forecasting benchmark. It
 establishes ordinary forecasting controls before adding an agent that chooses
@@ -93,8 +93,9 @@ training-seed variation, not uncertainty across independent task populations.
 Ridge is deterministic; its repeated rows are not independent evidence.
 
 Pass `--experiments exp_smoke --seeds 2021` for two tiny integration runs.
-Existing run directories are never overwritten. The output includes each finalized config and per-run scores,
-plus `comparison.json` with environment details, source hashes, and Git status.
+Existing run directories are never overwritten. The output includes each
+finalized config and per-run scores, plus `comparison.json` with environment
+details, source hashes, and Git status.
 These short pilot runs start fresh and do not implement checkpoint resumption.
 
 ```sh

@@ -215,6 +215,8 @@ def test_fixed_physics_uses_no_parameter_identification_solve() -> None:
     assert torch.equal(state, windows.media[:, -1])
     expected = data.dynamics.forecast(state, coefficients=coefficients, steps=5)
     assert torch.equal(prediction, expected)
+    # The rollout runs in float64 but answers in the history's own dtype.
+    assert method.predict(windows.media.float()).dtype == torch.float32
 
 
 def test_persistence_uses_the_newest_observation_without_storage_aliasing() -> None:

@@ -167,12 +167,18 @@ def test_observed_windows_reject_invalid_cells_and_geometry(which: str) -> None:
 def test_domains_reject_invalid_ranges(field: str, bounds: tuple[float, float]) -> None:
     cfg = DynamicsDomain.Config()
     setattr(cfg, field, bounds)
-    with pytest.raises(ValueError, match="ranges"):
+    with pytest.raises(ValueError, match=rf"^The {field} range "):
         cfg.make()
 
 
+def test_domains_accept_a_single_point_range() -> None:
+    domain = DynamicsDomain.Config(damping=(0.2, 0.2), cubic=(0.0, 0.0)).make()
+    draws = torch.tensor([[0.0, 0.5, 1.0], [1.0, 0.25, 0.0]], dtype=torch.float64)
+    assert domain(draws)[:, 1:].tolist() == [[0.2, 0.0], [0.2, 0.0]]
+
+
 def test_zero_stiffness_and_invalid_schedule_are_rejected() -> None:
-    with pytest.raises(ValueError, match="positive"):
+    with pytest.raises(ValueError, match=r"^The stiffness range is not physical"):
         DynamicsDomain.Config(stiffness=(0, 1)).make()
     for recent in ((4, 7), (8, 7)):
         with pytest.raises(ValueError, match="at least five"):

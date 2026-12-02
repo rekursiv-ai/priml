@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, ClassVar, Protocol, cast
 
 import math
 
@@ -108,7 +108,50 @@ class ObservedChange:
         return seq_len - recent
 
 
-class DynamicsDomain:
+class CoefficientDomain:
+    """Map uniform draws to per-episode coefficients inside declared ranges.
+
+    Each subclass's Config holds one ``(low, high)`` field per coefficient, and
+    ``names`` lists them in the order its dynamics unbinds them.
+    """
+
+    names: ClassVar[tuple[str, ...]] = ()
+    """Range fields of the Config, in the dynamics' coefficient order."""
+
+    signed: ClassVar[frozenset[str]] = frozenset()
+    """Ranges that may extend below zero; every other one starts at zero or above."""
+
+    positive: ClassVar[frozenset[str]] = frozenset()
+    """Ranges that must start above zero."""
+
+    def __init__(self, config: object) -> None:
+        for name in self.names:
+            low, high = cast(tuple[float, float], getattr(config, name))
+            if not (math.isfinite(low) and math.isfinite(high)) or high < low:
+                raise ValueError(f"The {name} range must be finite and ordered.")
+            if name in self.positive:
+                below = low <= 0
+            else:
+                below = low < 0 and name not in self.signed
+            if below:
+                raise ValueError(f"The {name} range is not physical.")
+        self.config = config
+
+    @classmethod
+    def bounds(cls, config: object) -> Tensor:
+        """Stack the ranges as one ``(low, high)`` float64 row per coefficient."""
+        return torch.tensor(
+            [cast(tuple[float, float], getattr(config, name)) for name in cls.names],
+            dtype=torch.float64,
+        )
+
+    def __call__(self, draws: Tensor) -> Tensor:
+        """Map one uniform draw per coefficient into its range."""
+        bounds = self.bounds(self.config).to(draws)
+        return bounds[:, 0] + draws * (bounds[:, 1] - bounds[:, 0])
+
+
+class DynamicsDomain(CoefficientDomain):
     """Sample independent oscillator coefficients for each episode."""
 
     class Config(Fig["DynamicsDomain"]):
@@ -121,21 +164,8 @@ class DynamicsDomain:
         cubic: tuple[float, float] = (0.0, 0.6)
         """Range of nonnegative cubic restoring coefficients."""
 
-    def __init__(self, config: Config) -> None:
-        for low, high in (config.stiffness, config.damping, config.cubic):
-            if not math.isfinite(low + high) or low < 0 or high < low:
-                raise ValueError("Coefficient ranges must be finite and ordered.")
-        if config.stiffness[0] <= 0:
-            raise ValueError("The stiffness must remain positive.")
-        self.config = config
-
-    def __call__(self, draws: Tensor) -> Tensor:
-        """Map three shared uniform draws to physical coefficients."""
-        bounds = torch.tensor(
-            [self.config.stiffness, self.config.damping, self.config.cubic],
-            dtype=draws.dtype,
-        )
-        return bounds[:, 0] + draws * (bounds[:, 1] - bounds[:, 0])
+    names = ("stiffness", "damping", "cubic")
+    positive = frozenset({"stiffness"})
 
 
 class RegimeDynamics:

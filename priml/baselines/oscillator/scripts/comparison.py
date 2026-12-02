@@ -11,14 +11,17 @@ import hashlib
 import platform
 import shutil
 import subprocess
-import sys
 import time
 
 from configgle.launch import resolve_config
 from treekle import json_dumps
 
 from priml.baselines.oscillator import experiments
-from priml.baselines.oscillator.benchmark import ForecastStudy, StudyRecord
+from priml.baselines.oscillator.benchmark import (
+    ForecastStudy,
+    StudyRecord,
+    imported_sources,
+)
 from priml.paths import validated_output_path
 
 
@@ -138,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
                 str(path.relative_to(root)): hashlib.sha256(
                     path.read_bytes(),
                 ).hexdigest()
-                for path in sorted({*sources, *_imported_sources(package)})
+                for path in sorted({*sources, *imported_sources(package)})
             },
             "runs": records,
         },
@@ -212,17 +215,6 @@ def _git(git: str, *args: str, cwd: Path) -> str:
 
 def _splits(data: ForecastData.Config) -> tuple[InitialStates.Config, ...]:
     return (data.train, data.validation, data.synthetic, data.test, data.shifted)
-
-
-def _imported_sources(package: str) -> set[Path]:
-    """Return the file of each imported submodule of the ``package`` namespace."""
-    # Match names before touching entries: Python 3.12 keeps non-module objects
-    # such as ``typing.io`` in sys.modules, and they have no ``__spec__``.
-    return {
-        Path(module.__file__).resolve()
-        for name, module in tuple(sys.modules.items())
-        if name.startswith(f"{package}.") and module.__file__ is not None
-    }
 
 
 def _write_json(path: Path, value: object) -> None:

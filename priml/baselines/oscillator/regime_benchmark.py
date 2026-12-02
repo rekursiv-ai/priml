@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import field
 from pathlib import Path
 from typing import (
-    Final,
+    TYPE_CHECKING,
     Literal,
+    NotRequired,
     Protocol,
     Self,
     TypedDict,
@@ -20,6 +22,7 @@ import logging
 import math
 import platform
 import re
+import sys
 import time
 
 from configgle import Fig, Makeable
@@ -33,14 +36,19 @@ from priml.baselines.oscillator.adaptation import (
     ObservedGeometry,
     ObservedNeuralForecast,
 )
-from priml.baselines.oscillator.forced import ForcedData, ForcedDomain
-from priml.baselines.oscillator.hidden import HiddenData, HiddenDomain
+from priml.baselines.oscillator.benchmark import imported_sources
+from priml.baselines.oscillator.forced import ForcedData
+from priml.baselines.oscillator.hidden import HiddenData
 from priml.baselines.oscillator.regimes import DynamicsDomain, RegimeData
 from priml.model.custom_types import propagate_attr
 from priml.paths import validated_output_path
 
 
-_CWD: Final[Path] = Path(__file__).resolve().parent
+if TYPE_CHECKING:
+    from priml.baselines.oscillator.regimes import ObservedWindows
+
+
+logger = logging.getLogger(__name__)
 
 
 @runtime_checkable
@@ -58,6 +66,7 @@ class EpisodeScores(TypedDict):
 
     scaled_mse: list[float]
     horizon_scaled_mse: list[float]
+    zero_scaled_mse: list[float]
 
 
 class RegimeRun(TypedDict):
@@ -70,8 +79,45 @@ class RegimeRun(TypedDict):
     error: str | None
     fit: dict[str, int | float]
     families: dict[str, EpisodeScores]
-    diagnostics: dict[str, float]
     elapsed_seconds: float
+
+
+class MethodSummary(TypedDict):
+    """One recipe's aggregate; a failed seed leaves only its identity."""
+
+    method: str
+    status: str
+    scaled_mse: float | None
+    interval: NotRequired[list[float]]
+    families: NotRequired[dict[str, float]]
+    skill: NotRequired[dict[str, float]]
+    independent_episodes: NotRequired[int]
+    model_seeds: NotRequired[int]
+
+
+class PairedComparison(TypedDict):
+    """A method-minus-reference difference on the same episodes."""
+
+    method: str
+    reference: str
+    status: str
+    scaled_mse_difference: NotRequired[float]
+    interval: NotRequired[list[float]]
+
+
+class RegimeReport(TypedDict):
+    """Everything one benchmark run writes to ``results.json``."""
+
+    version: str
+    experiment: str
+    phase: str
+    train_episodes: int
+    validation_episodes: int
+    scoring_variance: float
+    manifest: dict[str, object]
+    runs: list[RegimeRun]
+    summary: list[MethodSummary]
+    comparisons: list[PairedComparison]
 
 
 class RegimeFamily:
@@ -81,8 +127,8 @@ class RegimeFamily:
         name: str = "in_domain"
         """Result label, not an implementation selector."""
 
-        domain: DynamicsDomain.Config | HiddenDomain.Config | ForcedDomain.Config = (
-            field(default_factory=DynamicsDomain.Config)
+        domain: Makeable[Callable[[Tensor], Tensor]] = field(
+            default_factory=DynamicsDomain.Config,
         )
         """Coefficients sampled after the observed change."""
 
@@ -94,7 +140,7 @@ class RegimeFamily:
 
     def __init__(self, config: Config) -> None:
         if (
-            not re.fullmatch(r"[a-z][a-z0-9_]*", config.name)
+            re.fullmatch(r"[a-z][a-z0-9_]*", config.name) is None
             or config.episodes < 1
             or config.seed < 0
             or config.seed >= 2**32
@@ -122,7 +168,7 @@ class ObservedRecipe:
 
     def __init__(self, config: Config) -> None:
         if (
-            not re.fullmatch(r"[a-z][a-z0-9_]*", config.name)
+            re.fullmatch(r"[a-z][a-z0-9_]*", config.name) is None
             or not config.seeds
             or len(config.seeds) != len(set(config.seeds))
             or any(v < 0 or v >= 2**32 for v in config.seeds)
@@ -135,11 +181,14 @@ class RegimeBenchmark:
     """Keep one observation ablation fixed while evaluating every declared recipe."""
 
     class Config(Fig["RegimeBenchmark"]):
-        experiment_name: str = "exp041"
-        """Experiment identity used in reports."""
+        experiment_name: str = ""
+        """Experiment identity used in reports; each factory sets its own."""
 
-        working_dir: Path = Path("/opt/scratch/artifacts/oscillator/exp041")
+        working_dir: Path = Path("/opt/scratch/artifacts/oscillator/regime")
         """New output location; generated records remain outside Git."""
+
+        version: str = "0.3.0"
+        """Report format identity; a changed record schema needs a new one."""
 
         phase: Literal["development", "audit"] = "development"
         """Evaluation collection; audit uses independently reserved streams."""
@@ -200,23 +249,15 @@ class RegimeBenchmark:
             if not isinstance(observation, ObservationChannels):
                 raise TypeError("The observation config must declare its channels.")
             for recipe in self.recipes:
-                if isinstance(recipe.method, ObservedGeometry):
+                for name, value in (
+                    ("seq_len", self.data.seq_len),
+                    ("pred_len", self.data.pred_len),
+                    ("channels", observation.channels),
+                ):
                     propagate_attr(
                         recipe.method,
-                        "seq_len",
-                        self.data.seq_len,
-                        protocol=ObservedGeometry,
-                    )
-                    propagate_attr(
-                        recipe.method,
-                        "pred_len",
-                        self.data.pred_len,
-                        protocol=ObservedGeometry,
-                    )
-                    propagate_attr(
-                        recipe.method,
-                        "channels",
-                        observation.channels,
+                        name,
+                        value,
                         protocol=ObservedGeometry,
                     )
             return super().finalize()
@@ -268,7 +309,7 @@ class RegimeBenchmark:
         directory: Path | None = None,
         *,
         resume: bool = False,
-    ) -> dict[str, object]:
+    ) -> RegimeReport:
         """Fit before constructing evaluation pools and retain every attempt.
 
         Position error is reported for every observation ablation. The oracle
@@ -280,30 +321,28 @@ class RegimeBenchmark:
           resume: Whether to resume from existing attempt records.
 
         Returns:
-          results: Benchmark results with attempt records and aggregate comparisons.
+          report: Attempt records, aggregates and paired comparisons.
 
         """
         cfg = self.config
         output = validated_output_path(
             cfg.working_dir if directory is None else directory,
         )
-        config_text = cfg.pformat(hide_default_values=False)
-        manifest = {
+        config_text = cfg.pformat(hide_default_values=False, mask_memory_addresses=True)
+        manifest: dict[str, object] = {
             "config_sha256": hashlib.sha256(config_text.encode()).hexdigest(),
-            "source_sha256": {
-                str(p.relative_to(_CWD.parents[1])): hashlib.sha256(
-                    p.read_bytes(),
-                ).hexdigest()
-                for p in sorted(_CWD.parents[1].rglob("*.py"))
-                if "__pycache__" not in p.parts
-            },
+            "source_sha256": _source_digests(),
             "python": platform.python_version(),
             "torch": torch.__version__,
             "platform": platform.platform(),
             "threads": cfg.threads,
         }
         if resume:
-            if json.loads((output / "manifest.json").read_text()) != manifest:
+            saved = json_loads(
+                (output / "manifest.json").read_text(),
+                dict[str, object],
+            )
+            if saved != manifest:
                 raise ValueError(
                     "Cannot resume changed source, configuration, or environment.",
                 )
@@ -312,77 +351,50 @@ class RegimeBenchmark:
             _write_json(output / "manifest.json", manifest)
             (output / "protocol.txt").write_text(config_text + "\n")
         data = cfg.data.make()
-        train = data.sample(count=cfg.train_episodes, seed=cfg.train_seed).windows
+        fitting = data.sample(count=cfg.train_episodes, seed=cfg.train_seed)
         validation = data.sample(
             count=cfg.validation_episodes,
             seed=cfg.validation_seed,
         ).windows
+        # Clean positions, like the scored targets: sensor noise and glitches in
+        # the observed media would inflate the denominator.
         scale = (
-            train.media[: cfg.scoring_episodes, 0, 0].std(correction=0).clamp_min(1e-6)
+            fitting.states[: cfg.scoring_episodes, 0, 0]
+            .std(correction=0)
+            .clamp_min(1e-6)
         )
-        records: list[RegimeRun] = []
         expected = {f"{r.name}--{seed}" for r in cfg.recipes for seed in r.seeds}
         if any(p.stem not in expected for p in output.glob("*--*.json")):
             raise ValueError("The output contains an unplanned attempt.")
+        records: list[RegimeRun] = []
         previous_threads = torch.get_num_threads()
         torch.set_num_threads(cfg.threads)
         try:
             for recipe in cfg.recipes:
                 for seed in recipe.seeds:
-                    run_id = f"{recipe.name}--{seed}"
-                    destination = output / f"{run_id}.json"
+                    destination = output / f"{recipe.name}--{seed}.json"
                     if resume and destination.exists():
                         record = json_loads(destination.read_text(), RegimeRun)
-                        if record.get("run_id") != run_id:
+                        if record["run_id"] != destination.stem:
                             raise ValueError(
                                 "A retained result has the wrong identity.",
                             )
-                        records.append(record)
-                        continue
-                    started = time.perf_counter()
-                    record = RegimeRun(
-                        run_id=run_id,
-                        method=recipe.name,
-                        seed=seed,
-                        status="failed",
-                        error=None,
-                        fit={},
-                        families={},
-                        diagnostics={},
-                        elapsed_seconds=0.0,
-                    )
-                    try:
-                        with torch.random.fork_rng(devices=[]):
-                            torch.default_generator.manual_seed(seed)
-                            method = recipe.method.make()
-                            fit = method.fit(
-                                train,
-                                validation=validation,
-                                dynamics=data.dynamics,
-                            )
-                            _validate_fit(fit)
-                            scores, diagnostics = self.evaluate(
-                                method,
-                                data=data,
-                                scale=scale,
-                            )
-                        record.update(
-                            status="complete",
-                            fit=fit,
-                            families=scores,
-                            diagnostics=diagnostics,
+                    else:
+                        record = self._attempt(
+                            recipe,
+                            seed=seed,
+                            data=data,
+                            train=fitting.windows,
+                            validation=validation,
+                            scale=scale,
                         )
-                    except Exception as exc:
-                        logging.getLogger(__name__).exception("Failed %s", run_id)
-                        record["error"] = f"{type(exc).__name__}: {exc}"
-                    record["elapsed_seconds"] = time.perf_counter() - started
-                    _write_json(destination, record)
+                        _write_json(destination, record)
+                        logger.info("%s %s", record["status"], record["run_id"])
                     records.append(record)
-                    logging.getLogger(__name__).info("%s %s", record["status"], run_id)
         finally:
             torch.set_num_threads(previous_threads)
-        report: dict[str, object] = {
-            "version": "0.2.0",
+        report: RegimeReport = {
+            "version": cfg.version,
             "experiment": cfg.experiment_name,
             "phase": cfg.phase,
             "train_episodes": cfg.train_episodes,
@@ -406,8 +418,11 @@ class RegimeBenchmark:
         *,
         data: RegimeData | HiddenData | ForcedData,
         scale: Tensor,
-    ) -> tuple[dict[str, EpisodeScores], dict[str, float]]:
+    ) -> dict[str, EpisodeScores]:
         """Keep evaluator-only parameters outside the forecaster's input.
+
+        The evaluator also replays each episode's true continuation, which must
+        reproduce the targets exactly; the zero forecast is scored alongside.
 
         Args:
           method: Fitted forecaster to evaluate.
@@ -416,14 +431,15 @@ class RegimeBenchmark:
 
         Returns:
           scores: Per-family episode scores.
-          oracle_errors: Per-family oracle errors.
+
+        Raises:
+          ValueError: The forecast is misshapen or not finite once scored, or the
+            reference continuation misses its targets.
 
         """
-        scores: dict[str, EpisodeScores] = {}
-        diagnostics: dict[str, float] = {}
         cfg = self.config
-        families = cfg.development if cfg.phase == "development" else cfg.audit
-        for family in families:
+        scores: dict[str, EpisodeScores] = {}
+        for family in cfg.development if cfg.phase == "development" else cfg.audit:
             episode = data.sample(
                 count=family.episodes,
                 seed=family.seed,
@@ -432,41 +448,46 @@ class RegimeBenchmark:
             # Clean position: observations may carry sensor noise, scores never do.
             target = episode.states[:, cfg.data.seq_len :, 0]
             prediction = method.predict(episode.windows.media)
-            if (  # house-ignore[tensor-value-guard] -- A nonfinite forecast must fail this evaluation attempt.
-                prediction.shape != episode.windows.label.shape
-                or not torch.isfinite(prediction).all()
-            ):
-                raise ValueError("A method returned an invalid observed forecast.")
+            if prediction.shape != episode.windows.label.shape:
+                raise ValueError("A method returned a misshapen observed forecast.")
             errors = ((prediction[..., 0] - target) / scale).square()
-            if (
-                not torch.isfinite(errors).all()
-            ):  # house-ignore[tensor-value-guard] -- Do not persist nonfinite scores.
-                raise ValueError("A method produced nonfinite scored errors.")
-            scores[family.name] = {
+            family_scores: EpisodeScores = {
                 "scaled_mse": [float(v) for v in errors.mean(1)],
                 "horizon_scaled_mse": [float(v) for v in errors.mean(0)],
+                "zero_scaled_mse": [
+                    float(v) for v in (target / scale).square().mean(1)
+                ],
             }
+            if not all(
+                math.isfinite(v)
+                for v in (
+                    *family_scores["scaled_mse"],
+                    *family_scores["horizon_scaled_mse"],
+                )
+            ):
+                raise ValueError("A method produced a nonfinite scored forecast.")
             oracle = data.dynamics.forecast(
                 episode.states[:, cfg.data.seq_len - 1],
                 coefficients=episode.after,
                 steps=cfg.data.pred_len,
             )
-            oracle_error = float(
-                (oracle - episode.states[:, cfg.data.seq_len :]).abs().max(),
-            )
-            if oracle_error != 0:
+            if not oracle.equal(episode.states[:, cfg.data.seq_len :]):
                 raise ValueError("Reference continuation does not match its targets.")
-            diagnostics[family.name] = oracle_error
-        return scores, diagnostics
+            scores[family.name] = family_scores
+        return scores
 
-    def summarize(self, records: list[RegimeRun]) -> list[dict[str, object]]:
+    def summarize(self, records: list[RegimeRun]) -> list[MethodSummary]:
         """Average model seeds before resampling independent paired episodes.
 
         Args:
           records: Retained fit and evaluation attempts.
 
         Returns:
-          summary: Aggregate scores by method.
+          summary: Aggregate scores and zero-forecast skill by method.
+
+        Raises:
+          ValueError: An attempt is missing, duplicated, or does not match the
+            declared families and geometry.
 
         """
         cfg = self.config
@@ -483,26 +504,34 @@ class RegimeBenchmark:
                 or record["elapsed_seconds"] < 0
             ):
                 raise ValueError("A retained attempt has invalid identity or status.")
-            if record["status"] == "complete":
-                if record["error"] is not None or set(record["families"]) != {
-                    f.name for f in families
-                }:
-                    raise ValueError(
-                        "A complete attempt needs exactly its planned families.",
-                    )
-                for family in families:
-                    horizon = torch.tensor(
-                        record["families"][family.name]["horizon_scaled_mse"],
-                    )
-                    if (  # house-ignore[tensor-value-guard] -- Validate retained CPU records before aggregation.
-                        horizon.shape != (cfg.data.pred_len,)
-                        or not torch.isfinite(horizon).all()
-                        or (horizon < 0).any()
-                    ):
-                        raise ValueError(
-                            "Retained horizon errors do not match the protocol.",
+            if record["status"] != "complete":
+                continue
+            if record["error"] is not None or set(record["families"]) != {
+                f.name for f in families
+            }:
+                raise ValueError(
+                    "A complete attempt needs exactly its planned families.",
+                )
+            for family in families:
+                scores = record["families"][family.name]
+                if (
+                    len(scores["horizon_scaled_mse"]) != cfg.data.pred_len
+                    or len(scores["scaled_mse"]) != family.episodes
+                    or len(scores["zero_scaled_mse"]) != family.episodes
+                    or not all(
+                        math.isfinite(v) and v >= 0
+                        for key in (
+                            "scaled_mse",
+                            "horizon_scaled_mse",
+                            "zero_scaled_mse",
                         )
-        rows: list[dict[str, object]] = []
+                        for v in scores[key]
+                    )
+                ):
+                    raise ValueError(
+                        "Retained episode errors do not match the protocol.",
+                    )
+        rows: list[MethodSummary] = []
         for recipe in cfg.recipes:
             group = [r for r in records if r["method"] == recipe.name]
             if any(r["status"] != "complete" for r in group):
@@ -512,6 +541,10 @@ class RegimeBenchmark:
                 continue
             family_errors = self.episode_errors(records, name=recipe.name)
             mean, bounds = self.bootstrap(family_errors)
+            zero = {
+                f.name: torch.tensor(group[0]["families"][f.name]["zero_scaled_mse"])
+                for f in families
+            }
             rows.append(
                 {
                     "method": recipe.name,
@@ -519,6 +552,10 @@ class RegimeBenchmark:
                     "scaled_mse": mean,
                     "interval": bounds,
                     "families": {k: float(v.mean()) for k, v in family_errors.items()},
+                    "skill": {
+                        k: float(1 - v.mean() / zero[k].mean())
+                        for k, v in family_errors.items()
+                    },
                     "independent_episodes": sum(f.episodes for f in families),
                     "model_seeds": len(recipe.seeds),
                 },
@@ -534,7 +571,7 @@ class RegimeBenchmark:
         """Average repeated fits without counting them as independent episodes.
 
         Args:
-          records: Retained fit and evaluation attempts.
+          records: Retained fit and evaluation attempts, already validated.
           name: Method whose episode scores are being combined.
 
         Returns:
@@ -542,28 +579,14 @@ class RegimeBenchmark:
 
         """
         cfg = self.config
-        recipe = next(r for r in cfg.recipes if r.name == name)
-        families = cfg.development if cfg.phase == "development" else cfg.audit
         group = [r for r in records if r["method"] == name]
-        result: dict[str, Tensor] = {}
-        for family in families:
-            if any(
-                len(r["families"][family.name]["scaled_mse"]) != family.episodes
-                for r in group
-            ):
-                raise ValueError("Retained episode errors do not match the protocol.")
-            errors = torch.tensor(
+        return {
+            family.name: torch.tensor(
                 [r["families"][family.name]["scaled_mse"] for r in group],
                 dtype=torch.float64,
-            )
-            if (  # house-ignore[tensor-value-guard] -- Validate retained CPU records before aggregation.
-                errors.shape != (len(recipe.seeds), family.episodes)
-                or not torch.isfinite(errors).all()
-                or (errors < 0).any()
-            ):
-                raise ValueError("Retained episode errors do not match the protocol.")
-            result[family.name] = errors.mean(0)
-        return result
+            ).mean(0)
+            for family in (cfg.development if cfg.phase == "development" else cfg.audit)
+        }
 
     def bootstrap(self, values: dict[str, Tensor]) -> tuple[float, list[float]]:
         """Resample independent episodes within each declared family.
@@ -594,7 +617,7 @@ class RegimeBenchmark:
             float(v) for v in bounds
         ]
 
-    def compare(self, records: list[RegimeRun]) -> list[dict[str, object]]:
+    def compare(self, records: list[RegimeRun]) -> list[PairedComparison]:
         """Compare methods on the same episodes, retaining their paired errors.
 
         Args:
@@ -604,7 +627,7 @@ class RegimeBenchmark:
           comparisons: Paired comparisons by method and reference.
 
         """
-        comparisons: list[dict[str, object]] = []
+        comparisons: list[PairedComparison] = []
         for method, reference in self.config.comparisons:
             group = [r for r in records if r["method"] in (method, reference)]
             if any(r["status"] != "complete" for r in group):
@@ -614,8 +637,7 @@ class RegimeBenchmark:
                 continue
             left = self.episode_errors(records, name=method)
             right = self.episode_errors(records, name=reference)
-            difference = {key: left[key] - right[key] for key in left}
-            mean, bounds = self.bootstrap(difference)
+            mean, bounds = self.bootstrap({k: left[k] - right[k] for k in left})
             comparisons.append(
                 {
                     "method": method,
@@ -627,12 +649,48 @@ class RegimeBenchmark:
             )
         return comparisons
 
+    def _attempt(
+        self,
+        recipe: ObservedRecipe.Config,
+        *,
+        seed: int,
+        data: RegimeData | HiddenData | ForcedData,
+        train: ObservedWindows,
+        validation: ObservedWindows,
+        scale: Tensor,
+    ) -> RegimeRun:
+        """Fit and score one recipe seed, recording a failure instead of raising."""
+        started = time.perf_counter()
+        record = RegimeRun(
+            run_id=f"{recipe.name}--{seed}",
+            method=recipe.name,
+            seed=seed,
+            status="failed",
+            error=None,
+            fit={},
+            families={},
+            elapsed_seconds=0.0,
+        )
+        try:
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(seed)
+                method = recipe.method.make()
+                fit = method.fit(train, validation=validation, dynamics=data.dynamics)
+                _validate_fit(fit)
+                scores = self.evaluate(method, data=data, scale=scale)
+            record.update(status="complete", fit=fit, families=scores)
+        except Exception as exc:
+            logger.exception("Failed %s", record["run_id"])
+            record["error"] = f"{type(exc).__name__}: {exc}"
+        record["elapsed_seconds"] = time.perf_counter() - started
+        return record
+
 
 class RegimeCampaign:
     """Run the matched observation and dynamics ablations under one declaration."""
 
     class Config(Fig["RegimeCampaign"]):
-        working_dir: Path = Path("/opt/scratch/artifacts/oscillator/exp045")
+        working_dir: Path = Path("/opt/scratch/artifacts/oscillator/campaign")
         """Parent location for the separate condition records."""
 
         studies: list[RegimeBenchmark.Config] = field(
@@ -642,7 +700,7 @@ class RegimeCampaign:
 
     def __init__(self, config: Config) -> None:
         names = [s.experiment_name for s in config.studies]
-        if not names or len(names) != len(set(names)):
+        if not names or not all(names) or len(names) != len(set(names)):
             raise ValueError("A campaign needs distinct named conditions.")
         self.config = config
 
@@ -651,7 +709,7 @@ class RegimeCampaign:
         directory: Path | None = None,
         *,
         resume: bool = False,
-    ) -> list[dict[str, object]]:
+    ) -> list[RegimeReport]:
         """Run every ablation and leave its per-episode evidence available.
 
         Args:
@@ -689,3 +747,13 @@ def _write_json(path: Path, value: object) -> None:
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
     temporary.replace(path)
+
+
+def _source_digests() -> dict[str, str]:
+    """Hash each imported module of this package, keyed below the package's parent."""
+    package = __name__.removesuffix(".baselines.oscillator.regime_benchmark")
+    root = Path(sys.modules[package].__file__ or "").resolve().parents[1]
+    return {
+        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(imported_sources(package))
+    }

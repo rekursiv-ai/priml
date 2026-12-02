@@ -1,6 +1,7 @@
 RegimeBenchmark.Config(
-        experiment_name='exp041',
-        working_dir=PosixPath('/opt/scratch/artifacts/oscillator/exp041'),
+        experiment_name='',
+        working_dir=PosixPath('/opt/scratch/artifacts/oscillator/regime'),
+        version='0.3.0',
         phase='development',
         data=RegimeData.Config(
             seq_len=96,

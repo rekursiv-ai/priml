@@ -25,9 +25,11 @@ reserved families on their new streams.
 
 ## Why part five was ambiguous
 
-Small errors were never the problem. Perturbing the true state at the last
-live reading by 0.01, or every coefficient by 1%, cost at most 0.11 skill in
-all sixteen calibrated part five episodes.
+Small errors were never the problem. In the sixteen calibrated part five
+episodes (seeds 777 and 778), perturbing the true state at the last live
+reading by Gaussian noise of std 0.01 cost at most `0.0018` skill, and every
+coefficient by 1% at most `0.018` (`calibrate_joint --perturb
+--coefficient-error 0.01 --episodes 8`). The earlier bound of `0.11` holds.
 
 The bad fits were distant ones. Every random-start fit that matched the
 history but forecast badly used negative linear damping together with
@@ -42,10 +44,10 @@ every counterexample in the same sixteen episodes:
 | Of those, forecasting below zero | 2 (-4.17 and -3.71) | 0 (0.06 to 0.91) |
 
 An eight-episode third seed (779) also passed. So part five is well-posed
-inside its declared model, and `joint_calibration --declared` is the
+inside its declared model, and `calibrate_joint --declared` is the
 solvability check from here on.
 
-## Local run: 19 November 2026
+## Local run: 1 December 2026
 
 Both campaigns completed on a local Apple CPU with one Torch thread, 32
 episodes per family. Skill is `1 - MSE / MSE(zero forecast)`. Part five was
@@ -104,11 +106,13 @@ No AI agent or pretrained forecaster has been evaluated yet.
 ## Reproduce
 
 ```bash
-uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp055 --override working_dir=/absolute/path/development
-uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp056 --override working_dir=/absolute/path/audit
-uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.joint_calibration --part six --declared --seed 777
-uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.joint_calibration --part six --declared --seed 778
-uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.joint_calibration --part six --declared --seed 779
-uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.joint_calibration --part five --declared --seed 777
-uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.joint_calibration --part five --declared --seed 778
+uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp055
+uv --quiet run --frozen python -m priml priml.baselines.oscillator.experiments.exp056
+uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.calibrate_joint --part six --declared --seed 777
+uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.calibrate_joint --part six --declared --seed 778
+uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.calibrate_joint --part six --declared --seed 779
+uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.calibrate_joint --part five --declared --seed 777
+uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.calibrate_joint --part five --declared --seed 778
+uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.calibrate_joint --perturb --coefficient-error 0.01 --episodes 8 --seed 777
+uv --quiet run --frozen python -m priml.baselines.oscillator.scripts.calibrate_joint --perturb --coefficient-error 0.01 --episodes 8 --seed 778
 ```

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import field
+from pathlib import Path
 from typing import Self, TypedDict, override
+
+import sys
 
 from configgle import Fig, Makeable
 from torch import Tensor
@@ -200,4 +203,15 @@ def forecast_scores(
         "mse": float(error.square().mean()),
         "mae": float(error.abs().mean()),
         "scaled_mse": float((error / scale.double()).square().mean()),
+    }
+
+
+def imported_sources(package: str) -> set[Path]:
+    """Return the file of each imported submodule of the ``package`` namespace."""
+    # Match names before touching entries: Python 3.12 keeps non-module objects
+    # such as ``typing.io`` in sys.modules, and they have no ``__spec__``.
+    return {
+        Path(module.__file__).resolve()
+        for name, module in tuple(sys.modules.items())
+        if name.startswith(f"{package}.") and module.__file__ is not None
     }
