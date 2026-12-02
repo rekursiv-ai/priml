@@ -389,7 +389,8 @@ def test_as_tensors_unrecognized_dtype():
 
 
 def test_resolve_dtype_skips_unmapped_numpy_dtype_and_checks_later_inputs() -> None:
-    unsupported = np.array([1.0], dtype=np.longdouble)
+    # Object, not ``longdouble``: that is float64 on macOS arm64, which maps.
+    unsupported = np.array([1.0], dtype=object)
     supported = torch.tensor([2.0], dtype=torch.float64)
     assert memory._resolve_dtype((unsupported, supported)) is torch.float64
 
