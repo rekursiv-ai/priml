@@ -32,6 +32,10 @@ async function launch(binary) {
       `--user-data-dir=${profile}`,
       "--no-first-run",
       "--no-default-browser-check",
+      // Playwright's defaults: a fresh profile otherwise asks the macOS keychain
+      // (or a Linux keyring) for its Safe Storage key, a dialog on the user's screen.
+      "--use-mock-keychain",
+      "--password-store=basic",
       "--window-size=1440,1000",
       "about:blank",
     ],
