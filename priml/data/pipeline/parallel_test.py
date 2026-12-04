@@ -746,10 +746,12 @@ def test_parmap_limits_poison_pill_waits(monkeypatch: pytest.MonkeyPatch) -> Non
 
     class ObservedQueue(real_queue[dict[str, object] | None]):
         poison_timeouts: list[float | None]
+        poison_landed: int
 
         def __init__(self, *, maxsize: int = 0) -> None:
             super().__init__(maxsize=maxsize)
             self.poison_timeouts = []
+            self.poison_landed = 0
 
         @override
         def put(
@@ -758,9 +760,12 @@ def test_parmap_limits_poison_pill_waits(monkeypatch: pytest.MonkeyPatch) -> Non
             block: bool = True,
             timeout: float | None = None,
         ) -> None:
-            if not isinstance(item, dict):
-                self.poison_timeouts.append(timeout)
+            if isinstance(item, dict):
+                super().put(item, block=block, timeout=timeout)
+                return
+            self.poison_timeouts.append(timeout)
             super().put(item, block=block, timeout=timeout)
+            self.poison_landed += 1
 
     created: list[ObservedQueue] = []
 
@@ -778,7 +783,10 @@ def test_parmap_limits_poison_pill_waits(monkeypatch: pytest.MonkeyPatch) -> Non
     ).make()
 
     assert len(list(parmap(_samples(2)))) == 2
-    assert created[0].poison_timeouts == [_POLL_SEC, _POLL_SEC]
+    # A put that finds the queue still full times out and is tried again, so how
+    # many tries a marker takes depends on when the workers drain it.
+    assert set(created[0].poison_timeouts) == {_POLL_SEC}
+    assert created[0].poison_landed == 2
 
 
 def test_bounded_queue_put_retries_after_a_full_queue_is_drained() -> None:
