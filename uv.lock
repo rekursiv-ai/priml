@@ -339,8 +339,8 @@ wheels = [
 
 [[package]]
 name = "codedoctor"
-version = "0.1.16.dev20+ga3ee0708c"
-source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#a3ee0708c2bd0d00deda5ef0dc18e6e0920640a6" }
+version = "0.1.16.dev21+g6a71c7f8a"
+source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#6a71c7f8a69ac8b3fe2e611a681422687bb0b542" }
 dependencies = [
     { name = "pyyaml" },
     { name = "rignore" },
@@ -2136,7 +2136,7 @@ dev = [
     { name = "safetensors", specifier = ">=0.8.0" },
     { name = "scipy-stubs", specifier = ">=1.18.1.1" },
     { name = "tqdm", specifier = ">=4.70.1" },
-    { name = "ty", specifier = ">=0.0.104" },
+    { name = "ty", specifier = ">=1.2.0" },
 ]
 lint = [
     { name = "codespell", specifier = ">=2.4.3" },
@@ -2160,7 +2160,7 @@ pre-commit = [
     { name = "ruff", specifier = ">=0.17.3" },
     { name = "safetensors", specifier = ">=0.8.0" },
     { name = "scipy-stubs", specifier = ">=1.18.1.1" },
-    { name = "ty", specifier = ">=0.0.104" },
+    { name = "ty", specifier = ">=1.2.0" },
 ]
 stubs = [{ name = "scipy-stubs", specifier = ">=1.18.1.1" }]
 test = [
@@ -2177,7 +2177,7 @@ typecheck = [
     { name = "pyrefly", specifier = ">=1.4.0" },
     { name = "rekursiv-ai-typings", git = "https://github.com/rekursiv-ai/typings?branch=main" },
     { name = "safetensors", specifier = ">=0.8.0" },
-    { name = "ty", specifier = ">=0.0.104" },
+    { name = "ty", specifier = ">=1.2.0" },
 ]
 
 [[package]]
@@ -2698,8 +2698,8 @@ wheels = [
 
 [[package]]
 name = "rekursiv-ai-typings"
-version = "0.1.29.dev20+gd71398f4c"
-source = { git = "https://github.com/rekursiv-ai/typings?branch=main#d71398f4c4991c3b1348cc7243b9ecaded9affc0" }
+version = "0.1.29.dev21+ge586a51a7"
+source = { git = "https://github.com/rekursiv-ai/typings?branch=main#e586a51a7619ac8d939e1db357e359dc4b8084e9" }
 
 [[package]]
 name = "requests"
