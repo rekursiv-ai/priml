@@ -23,6 +23,7 @@ notation, the computation as aligned equations with shapes, then a
   - [Attention and multi-head attention](attention.md)
   - [Multi-head latent attention (MLA)](mla.md)
   - [LoLA and sparse caches (H2O, EM-LLM)](lola.md)
+  - [Modern Hopfield networks](hopfield.md)
 - Linear
   - [Gated linear attention (GLA)](gla.md)
   - [Gated DeltaNet](deltanet.md)
