@@ -31,6 +31,9 @@ def call_init(fn: InitFn, t: Tensor, **kwargs: DepthIndex) -> None:
     """Call init fn, passing kwargs only if the fn accepts them.
 
     A tensor narrower than fp32 gets fn's fp32 draw, rounded to its dtype once.
+    A meta tensor gets no call: it holds no values, and ``materialize_meta`` runs
+    every init again on the real device. Torch draws a meta tensor through its
+    Python reference kernels, which made a meta build ~5x a CPU one.
 
     Args:
       fn: torch.nn.init function or compatible callable.
@@ -38,6 +41,8 @@ def call_init(fn: InitFn, t: Tensor, **kwargs: DepthIndex) -> None:
       **kwargs: Depth-index keywords for depth-aware scaling.
 
     """
+    if t.is_meta:
+        return
     try:
         sig = inspect.signature(fn)
         accepts_kwargs = any(

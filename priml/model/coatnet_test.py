@@ -201,6 +201,8 @@ def test_native_cost_counts_every_projection_and_owned_parameter(
         channels, grid = 3, (32, 64)
         config = _config()
         config.image_size = grid
+        # One block a stage: the ``stage`` case counts a stage's repeated blocks.
+        config.blocks_per_stage = (1, 1, 1, 1)
     assert_cost_matches_torch(
         config,
         build_input=lambda: torch.randn(2, channels, *grid, requires_grad=True),

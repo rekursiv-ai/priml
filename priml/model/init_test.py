@@ -446,6 +446,12 @@ def test_other_dtypes_are_initialized_in_place(dtype: torch.dtype) -> None:
     assert seen[0] is tensor
 
 
+def test_a_meta_tensor_is_left_to_its_materialization() -> None:
+    seen: list[torch.Tensor] = []
+    call_init(seen.append, torch.empty(4, device="meta"))
+    assert seen == []
+
+
 def test_a_bf16_linear_holds_the_fp32_linears_init_rounded_once() -> None:
     torch.manual_seed(0)
     wide = Linear.Config(64, 64, bias=True, init_bias=normal).make()

@@ -806,8 +806,6 @@ def test_measure_dreams_a_cuda_model_in_bfloat16_after_scoring_it(
 ) -> None:
     without_decoding(monkeypatch, fidelity)
     cuda = _CudaModel()
-    real = tiny_model(craftax_schema())
-    scored = fidelity.teacher_forced
     casts_when_scored: list[list[torch.dtype]] = []
 
     def teacher_forced(
@@ -819,16 +817,30 @@ def test_measure_dreams_a_cuda_model_in_bfloat16_after_scoring_it(
         resamples: int,
         generator: torch.Generator,
     ) -> dict[str, PlainTree]:
+        del generator
         assert model is cast("WorldModel", cuda)
+        assert (len(spans), t_g, s_max, resamples) == (2, 16, 4, 4)
         casts_when_scored.append(list(cuda.casts))
-        return scored(
-            real,
-            spans,
-            t_g=t_g,
-            s_max=s_max,
-            resamples=resamples,
-            generator=generator,
-        )
+        # What the real scorer answered here on the tiny model, every value the summary
+        # reads; the casts are the subject, and scoring the model cost half the test.
+        return {
+            "spans": 2,
+            "decisions": 4,
+            "frames": 3,
+            "nats_per_decision": {"value": 1379.2836033552885},
+            "bpb": {"value": 2.9501639948704743},
+            "modalities": {
+                name: {"nats_per_decision": {"value": value}}
+                for name, value in (
+                    ("action", 3.764044225215912),
+                    ("reward", 5.439022660255432),
+                    ("done", 0.6713297516107559),
+                    ("board", 1269.5334906578064),
+                    ("hud", 99.87571606040001),
+                )
+            },
+            "cell_accuracy": {"model": {"value": 0.0}, "copy": {"value": 1.0}},
+        }
 
     monkeypatch.setattr(fidelity, "teacher_forced", teacher_forced)
     corpus = validation_corpus(tmp_path, lengths=(9, 12, 10, 14), still=True)

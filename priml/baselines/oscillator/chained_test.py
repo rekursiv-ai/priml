@@ -21,6 +21,9 @@ def small(**changes: object) -> ChainedData.Config:
         segment_steps=(16, 18),
         outage=(0, 0),
     )
+    # Two substeps, not the default eight: integration accuracy is no subject here, and
+    # two still accumulate a sample's substeps.
+    cfg.dynamics.substeps = 2
     for key, value in changes.items():
         setattr(cfg, key, value)
     return cfg
