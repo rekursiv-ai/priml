@@ -12,14 +12,13 @@ from __future__ import annotations
 
 from dataclasses import field, replace
 from pathlib import Path
-from typing import Self, override
+from typing import TYPE_CHECKING, Self, override
 
 import logging
 import time
 
 from configgle import Fig
 from torch import Tensor
-from torch._inductor import config as inductor_config
 
 import torch
 
@@ -43,6 +42,15 @@ from priml.baselines.sudoku.search_dump import (
 from priml.baselines.sudoku.views import NINE_VIEWS, View
 from priml.runtime import SingleProcess
 from priml.train.train_loop import EvalTimeLimitError
+
+
+if TYPE_CHECKING:
+    from torch._inductor import config as inductor_config
+else:
+    from wrapt import lazy_import
+
+    # Importing the config imports torch._dynamo: ~750ms a Config reader never needs.
+    inductor_config = lazy_import("torch._inductor.config")
 
 
 logger = logging.getLogger(__name__)

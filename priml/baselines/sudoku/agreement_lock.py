@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from dataclasses import field
 from pathlib import Path
-from typing import NamedTuple, Self, override
+from typing import TYPE_CHECKING, NamedTuple, Self, override
 
 import logging
 import math
@@ -36,7 +36,6 @@ import time
 
 from configgle import Fig
 from torch import Tensor
-from torch._inductor import config as inductor_config
 from treekle import from_plain
 
 import numpy as np
@@ -57,6 +56,15 @@ from priml.baselines.sudoku.search import HpsSearch
 from priml.baselines.sudoku.search_dump import write_member_dump
 from priml.baselines.sudoku.views import NINE_VIEWS, View, validate_views
 from priml.runtime import SingleProcess
+
+
+if TYPE_CHECKING:
+    from torch._inductor import config as inductor_config
+else:
+    from wrapt import lazy_import
+
+    # Importing the config imports torch._dynamo: ~750ms a Config reader never needs.
+    inductor_config = lazy_import("torch._inductor.config")
 
 
 logger = logging.getLogger(__name__)

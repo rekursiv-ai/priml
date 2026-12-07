@@ -13,7 +13,6 @@ import math
 
 from configgle import Fig
 from torch import Tensor, nn
-from torch._dynamo import config as torch_dynamo_config
 from torch.optim import Optimizer, optimizer
 from treekle import from_plain
 
@@ -26,6 +25,7 @@ from priml.train.custom_types import OptimizerProtocol
 
 
 if TYPE_CHECKING:
+    from torch._dynamo import config as torch_dynamo_config
     from triton import language
     from triton.language.extra.cuda import libdevice
 
@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 else:
     from wrapt import lazy_import
 
+    # Importing the config imports torch._dynamo: ~750ms a Config reader never needs.
+    torch_dynamo_config = lazy_import("torch._dynamo.config")
     triton = lazy_import("triton")
     language = lazy_import("triton.language")
     libdevice = lazy_import("triton.language.extra.cuda.libdevice")

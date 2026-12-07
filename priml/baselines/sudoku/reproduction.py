@@ -17,7 +17,6 @@ import time
 
 from configgle import Fig, Makeable
 from torch import Tensor
-from torch._inductor import config as inductor_config
 from treekle import ReadError, json_loads
 
 import torch
@@ -48,8 +47,15 @@ from priml.train.tracker import WandbTracker
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from torch._inductor import config as inductor_config
+
     from priml.baselines.sudoku.latent_recursion import LatentRecursion
     from priml.baselines.sudoku.puzzle_data import PuzzleDataset
+else:
+    from wrapt import lazy_import
+
+    # Importing the config imports torch._dynamo: ~750ms a Config reader never needs.
+    inductor_config = lazy_import("torch._inductor.config")
 
 
 logger = logging.getLogger(__name__)
