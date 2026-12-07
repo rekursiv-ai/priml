@@ -24,6 +24,9 @@ def small(**changes: object) -> ForcedData.Config:
         recent_steps=(16, 24),
         segment_steps=(16, 24),
     )
+    # Two substeps, not the default eight: integration accuracy is no subject here, and
+    # two still accumulate a sample's substeps.
+    cfg.dynamics.substeps = 2
     for key, value in changes.items():
         setattr(cfg, key, value)
     return cfg

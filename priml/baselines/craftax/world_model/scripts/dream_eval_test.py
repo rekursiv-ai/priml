@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, cast
 
 import dataclasses
 import hashlib
+import math
 import sys
 
 from treekle import PlainTree, from_plain, json_loads
@@ -44,6 +45,14 @@ if TYPE_CHECKING:
 
 
 HORIZONS = (2, 4)
+
+_COMPARED_HEAD: dict[str, PlainTree] = {
+    "episodes": {"real": 4, "dream": 8},
+    "decisions": {"real": 4.0, "dream": 8.0},
+    "horizons": [1],
+    "distinguishable": [],
+}
+"""What the real ``compare`` answered in the pre-death bundle test, its statistics left out."""
 
 
 def aux_frame(**values: int) -> torch.Tensor:
@@ -416,6 +425,63 @@ def test_compare_ratio_takes_the_second_sample_minus_the_first() -> None:
     assert empty["p_value"] is None
 
 
+@pytest.mark.parametrize("resamples", [1, 2, 64])
+def test_compare_ratio_p_value_is_the_normal_tail_of_the_resampled_difference(
+    resamples: int,
+) -> None:
+    # Float64 sums, as the expected difference below is computed.
+    wide = torch.float64
+    real = (
+        torch.tensor([1.0, 2.0, 1.0], dtype=wide),
+        torch.full((3,), 10.0, dtype=wide),
+    )
+    dream = (torch.tensor([1.0, 2.0], dtype=wide), torch.full((2,), 10.0, dtype=wide))
+    drawn = torch.Generator().manual_seed(0)
+    _, real_draws = dream_eval.ratio_interval(
+        *real,
+        resamples=resamples,
+        generator=drawn,
+    )
+    _, dream_draws = dream_eval.ratio_interval(
+        *dream,
+        resamples=resamples,
+        generator=drawn,
+    )
+    entry = dream_eval.compare_ratio(
+        *real,
+        *dream,
+        resamples=resamples,
+        generator=torch.Generator().manual_seed(0),
+    )
+    # One resample measures no spread, so any difference counts as one.
+    spread = float((dream_draws - real_draws).std()) if resamples > 1 else 0.0
+    value = 0.15 - 4 / 30
+    expected = math.erfc(value / (spread * 2**0.5)) if spread else 0.0
+    assert entry["p_value"] == pytest.approx(expected, rel=1e-12, abs=0)
+    assert 0 < expected < 1 or resamples == 1
+
+
+def test_compare_ratio_tells_equal_samples_and_counts_a_sample_of_one() -> None:
+    real = (torch.tensor([1.0, 2.0, 1.0]), torch.full((3,), 10.0))
+    same = dream_eval.compare_ratio(
+        *real,
+        *real,
+        resamples=8,
+        generator=torch.Generator().manual_seed(0),
+    )
+    assert same["p_value"] == 1.0
+    # A denominator of one is still a count: only none leaves the difference unknown.
+    single = dream_eval.compare_ratio(
+        torch.tensor([0.5]),
+        torch.tensor([1.0]),
+        torch.tensor([0.25]),
+        torch.tensor([1.0]),
+        resamples=4,
+        generator=torch.Generator().manual_seed(0),
+    )
+    assert from_plain(single["diff"], dict[str, object])["value"] == -0.25
+
+
 def test_sampling_engine_steps_eagerly_on_the_cpu() -> None:
     model = tiny_model(small_schema())
     engine, step = dream_eval.sampling_engine(model, rows=2, t_max=16, seed=3)
@@ -693,6 +759,9 @@ def test_evaluate_bundles_a_pre_death_continuation(
     evaluation_inputs: tuple[WorldModel, Path],
 ) -> None:
     without_decoding(monkeypatch, dream_eval)
+    # The free-running comparison's statistics (91 KB here) feed no bundle, and the
+    # comparison has its own tests: a stand-in takes the same call and answers its head.
+    monkeypatch.setattr(dream_eval, "compare", _compared_head)
     model, archive = evaluation_inputs
     stats = dream_eval.evaluate(
         model,
@@ -717,6 +786,7 @@ def test_evaluate_bundles_a_pre_death_continuation(
     assert death["row"] == len(windows)
     path = from_plain(death["path"], str)
     assert (Path(path) / "manifest.json").is_file()
+    assert stats["comparison"] == _COMPARED_HEAD
 
 
 def test_divergence_finds_the_first_differing_frame() -> None:
@@ -1217,6 +1287,21 @@ def _write_val_archive(root: Path, *, lengths: Sequence[int] = (9, 12, 10, 14)) 
             ),
         )
     write_shard(directory, index=0, episodes=episodes, provenance={})
+
+
+def _compared_head(
+    real: Sequence[dream_eval.Features],
+    dream: Sequence[dream_eval.Features],
+    *,
+    horizons: Sequence[int],
+    resamples: int,
+    permutations: int,
+    seed: int,
+) -> dict[str, PlainTree]:
+    """Stand in for ``dream_eval.compare``, called as the real one was in that test."""
+    assert (len(real), len(dream), list(horizons)) == (4, 8, [1])
+    assert (resamples, permutations, seed) == (4, 2, 0)
+    return _COMPARED_HEAD
 
 
 if __name__ == "__main__":

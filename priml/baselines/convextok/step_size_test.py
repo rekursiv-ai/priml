@@ -22,6 +22,7 @@ import torch
 from priml.baselines.convextok import step_size
 from priml.baselines.convextok.program import LinearProgram
 from priml.baselines.convextok.scaling import scale_program
+from priml.baselines.convextok.spmv import CsrMatrix
 from priml.baselines.convextok.step_size import initial_step_size, singular_value_probe
 
 
@@ -45,6 +46,7 @@ class _IterationOps:
     def __init__(self) -> None:
         self.norm_calls = 0
         self.dot_calls = 0
+        self.products: list[int] = []
         self.unit = torch.tensor(1.0, dtype=torch.float64)
         self.zero = torch.tensor(0.0, dtype=torch.float64)
 
@@ -57,6 +59,15 @@ class _IterationOps:
         del left, right
         self.dot_calls += 1
         return self.unit
+
+    def product(self, matrix: CsrMatrix, vector: torch.Tensor) -> torch.Tensor:
+        """Stand in for ``CsrMatrix.__matmul__``: note the operand, return the vector.
+
+        The real product of the scaled diagonal scales by 1 + 2e-16, which the faked
+        norm and dot never read.
+        """
+        self.products.append(id(matrix))
+        return vector
 
 
 def test_probe_matches_libstdcxx_normal_draws() -> None:
@@ -214,7 +225,15 @@ def test_initial_step_size_runs_the_default_iteration_limit(
     monkeypatch.setattr(torch.linalg, "vector_norm", operations.vector_norm)
     monkeypatch.setattr(torch, "dot", operations.dot)
 
+    # 10,000 sparse products cost 80 ms; each iteration's operands are still checked.
+    # A function, not the bound method: the operator binds the matrix as it would.
+    def product(matrix: CsrMatrix, vector: Tensor) -> Tensor:
+        return operations.product(matrix, vector)
+
+    monkeypatch.setattr(CsrMatrix, "__matmul__", product)
+
     assert initial_step_size(scaled, tolerance=0.0) == 0.998
+    assert operations.products == [id(scaled.transpose), id(scaled.matrix)] * 5_000
     assert operations.dot_calls == 5_000
     assert operations.norm_calls == 2 * 5_000
 
