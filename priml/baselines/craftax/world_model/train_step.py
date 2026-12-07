@@ -20,15 +20,13 @@ stability series a base run is judged by: ``grad_norm``, ``clip_fraction``
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import field
-from typing import Protocol, override
+from typing import TYPE_CHECKING, Protocol, override
 
 import dataclasses
 import time
 
 from configgle import Makeable, Makes, PartialConfig
 from torch import Tensor, nn
-from torch._dynamo.config import patch
-from torch._dynamo.decorators import maybe_mark_dynamic
 from treekle import from_plain
 
 import torch
@@ -51,6 +49,17 @@ from priml.optimizers.muon import adjust_lr_match_rms_adamw
 from priml.optimizers.parameter_filter import complement, excluding, matching
 from priml.train.custom_types import TrainStepOutput
 from priml.train.train_step import TrainStep
+
+
+if TYPE_CHECKING:
+    from torch._dynamo.config import patch
+    from torch._dynamo.decorators import maybe_mark_dynamic
+else:
+    from wrapt import lazy_import
+
+    # Importing torch._dynamo takes ~750ms, which a Config reader never needs.
+    patch = lazy_import("torch._dynamo.config", "patch")
+    maybe_mark_dynamic = lazy_import("torch._dynamo.decorators", "maybe_mark_dynamic")
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)

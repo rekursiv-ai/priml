@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Final, cast, override
 import json
 
 from configgle import PartialConfig
-from torch import Tensor
+from torch import Tensor, nn
 from treekle import from_plain, json_loads
 
 import numpy as np
@@ -27,6 +27,7 @@ from priml.baselines.sudoku.puzzle_spec import SudokuSpec
 from priml.baselines.sudoku.routed_act_step import HaltRelease, RoutedActTrainStep
 from priml.model.swiglu import SwiGLU
 from priml.runtime import SingleProcess
+from priml.timer import CheckpointableStepTimer
 from priml.train.checkpointer import Checkpointer
 from priml.train.ema import EMA, NoEMA
 
@@ -235,6 +236,29 @@ def test_without_an_ema_there_is_no_shadow(tmp_path: Path) -> None:
     loop = config.make()
     assert _routed(loop).ema_shadow is None
     loop.close()
+
+
+def test_evaluation_reads_the_shadow_only_past_the_warmup_boundary() -> None:
+    """On the boundary the shadow is not seeded yet, so the live weights score."""
+    # The swap reads only the EMA, the step count and the model; a built step
+    # would also build its optimizer, whose first construction imports
+    # torch._dynamo (~360ms).
+    step = RoutedActTrainStep.__new__(RoutedActTrainStep)
+    ema = EMA.Config(update_after_step=1, warmup_seed=True).make()
+    step.ema = ema
+    step._model = model = nn.Linear(2, 2)
+    step.timer_step = CheckpointableStepTimer()
+    swapped: list[bool] = []
+    for _ in range(2):
+        with step.timer_step:
+            ema(model)
+        # Live weights the shadow never saw, so a swap is visible.
+        with torch.no_grad():
+            model.weight.add_(1.0)
+        live = model.weight.clone()
+        with step._eval_weights():
+            swapped.append(not torch.equal(model.weight, live))
+    assert swapped == [False, True]
 
 
 def test_an_unclipped_step_still_reports_the_gradient_norm(tmp_path: Path) -> None:

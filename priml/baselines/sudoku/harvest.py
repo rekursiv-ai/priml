@@ -66,7 +66,6 @@ import zipfile
 
 from configgle import Fig
 from torch import Tensor
-from torch._inductor import config as inductor_config
 from tqdm import tqdm
 from treekle import from_plain
 
@@ -86,6 +85,12 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     from numpy.typing import NDArray
+    from torch._inductor import config as inductor_config
+else:
+    from wrapt import lazy_import
+
+    # Importing the config imports torch._dynamo: ~750ms a Config reader never needs.
+    inductor_config = lazy_import("torch._inductor.config")
 
 
 logger = logging.getLogger(__name__)

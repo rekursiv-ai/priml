@@ -8,7 +8,6 @@ import math
 
 from PIL import Image
 from torch import Tensor
-from torchvision.transforms import functional as tvf
 
 import torch
 
@@ -16,7 +15,14 @@ from priml.math.pixel import float2rgb, rgb2float
 
 
 if TYPE_CHECKING:
+    from torchvision.transforms import functional as tvf
+
     from priml.math.custom_types import Tensorable
+else:
+    from wrapt import lazy_import
+
+    # 270ms; only the PIL conversions use it.
+    tvf = lazy_import("torchvision.transforms.functional")
 
 
 InterpolationMode = Literal[

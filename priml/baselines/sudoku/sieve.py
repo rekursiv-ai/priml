@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Self, override
+from typing import TYPE_CHECKING, Self, override
 
 import json
 import logging
@@ -36,7 +36,6 @@ import time
 
 from configgle import Fig, Makeable, Makes
 from torch import Tensor
-from torch._inductor import config as inductor_config
 from treekle import from_plain
 
 import numpy as np
@@ -72,6 +71,15 @@ from priml.paths import resolve_working_dir
 from priml.runtime import SingleProcess
 from priml.train.parallelism import NoParallel
 from priml.train.train_loop import EvalTimeLimitError
+
+
+if TYPE_CHECKING:
+    from torch._inductor import config as inductor_config
+else:
+    from wrapt import lazy_import
+
+    # Importing the config imports torch._dynamo: ~750ms a Config reader never needs.
+    inductor_config = lazy_import("torch._inductor.config")
 
 
 logger = logging.getLogger(__name__)

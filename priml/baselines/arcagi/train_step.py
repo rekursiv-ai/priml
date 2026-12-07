@@ -35,7 +35,6 @@ import math
 
 from configgle import Fig, Makeable, Makes, PartialConfig
 from torch import Tensor, nn
-from torch._inductor import config as inductor_config
 
 import torch
 import torch.distributed as dist
@@ -73,9 +72,16 @@ from priml.train.train_step import TrainStep
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from torch._inductor import config as inductor_config
+
     from priml.baselines.arcagi.data import ArcInstanceMetadata
     from priml.model.custom_types import ForwardOutput
     from priml.train.custom_types import OptimizerProtocol, TrainStepOutput
+else:
+    from wrapt import lazy_import
+
+    # Importing the config imports torch._dynamo: ~750ms a Config reader never needs.
+    inductor_config = lazy_import("torch._inductor.config")
 
 
 class ArcDataParallel(DataParallel):
