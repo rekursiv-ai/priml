@@ -235,11 +235,15 @@ async function launch(binary) {
     { stdio: "ignore" },
   );
   let exited = null;
-  proc.on("exit", (code, signal) => {
-    exited = signal ?? code;
-  });
-  proc.on("error", (error) => {
-    exited = error.message;
+  const ended = new Promise((resolve) => {
+    proc.on("exit", (code, signal) => {
+      exited = signal ?? code;
+      resolve();
+    });
+    proc.on("error", (error) => {
+      exited = error.message;
+      resolve();
+    });
   });
   // A signal skips main's finally, and a Chrome left running is the user's own
   // Chrome app to macOS: it receives the links they open. Kill it on the way out.
@@ -256,7 +260,8 @@ async function launch(binary) {
   while (!target) {
     if (exited !== null)
       throw Error(`Chrome exited (${exited}) before opening a debugging target.`);
-    await sleep(200);
+    // A Chrome that exits wakes the wait, and fails at once.
+    await Promise.race([sleep(200), ended]);
     try {
       const port = Number(
         fs
