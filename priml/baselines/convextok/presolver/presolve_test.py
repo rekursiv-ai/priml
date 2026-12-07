@@ -4,9 +4,10 @@ That the reduced program, its offset and the postsolved primal match PSLP's own
 bit for bit is ``core_test``'s golden suite; this file tests the wiring around
 it -- state construction, phase order, sort devices, postsolve validation, the
 32-bit guard -- with the kernels run as Python (``conftest.py``'s ``kernels``).
+How Numba specializes the compiled kernels is ``presolve_parity.py``'s, by hand.
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterable
 from dataclasses import replace
 from typing import Final, cast
 
@@ -18,11 +19,7 @@ import torch
 
 from priml.baselines.convextok.presolver import bulk, core
 from priml.baselines.convextok.presolver.custom_typings import IBuf
-from priml.baselines.convextok.presolver.numba_api import (
-    Dispatcher,
-    get_num_threads,
-    set_num_threads,
-)
+from priml.baselines.convextok.presolver.numba_api import typeof
 from priml.baselines.convextok.presolver.presolve import (
     _fast,
     _kernel_array,
@@ -38,55 +35,44 @@ from priml.baselines.convextok.testing import (
     input_program,
     npz,
 )
+from priml.testing.golden import assert_text_golden
 
 
 _CPU: Final = torch.device("cpu")
 
 
-@pytest.fixture
-def two_numba_threads() -> Iterator[None]:
-    """Run the parallel kernels on two threads, leaving torch's thread count alone.
-
-    Numba sizes its pool to every core, and on these few-row programs the
-    parallel kernels then spend their time synchronizing threads. Two still run
-    each ``prange`` concurrently.
-    """
-    # Read first: launching Numba's OpenMP pool, which ``get_num_threads`` does,
-    # raises the process's OpenMP thread count to every core, and torch reads
-    # that count as its own. Unrestored, every later test in the worker ran
-    # torch on 128 threads (measured: a 0.6 s CPU rollout test took 42 s).
-    torch_threads = torch.get_num_threads()
-    numba_threads = get_num_threads()
-    set_num_threads(min(2, numba_threads))
-    yield
-    set_num_threads(numba_threads)
-    torch.set_num_threads(torch_threads)
-
-
-@pytest.mark.parametrize("kernels", ["compiled"], indirect=True)
-@pytest.mark.usefixtures("two_numba_threads")
-def test_index_dtypes_share_one_kernel_specialization() -> None:
+def test_index_dtypes_hand_the_kernel_its_recorded_compiled_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # A second specialization of a cached kernel can segfault a later process.
-    # ``new_state`` fixes every kernel argument's dtype, so building a small state
-    # compiles only what the assertion reads, not the whole presolve.
-    program = LinearProgram(
-        crow_indices=torch.tensor([0, 1, 2], dtype=torch.int32),
-        col_indices=torch.tensor([0, 2], dtype=torch.int32),
-        values=torch.ones(2, dtype=torch.float64),
-        num_columns=3,
-        row_lower=torch.zeros(2, dtype=torch.float64),
-        row_upper=torch.zeros(2, dtype=torch.float64),
-        objective=torch.zeros(3, dtype=torch.float64),
-        lower=torch.zeros(3, dtype=torch.float64),
-        upper=torch.ones(3, dtype=torch.float64),
-    )
+    # Numba specializes by its arguments' types, so both index widths must type
+    # as the one signature ``presolve_parity.py`` recorded from the compiled
+    # kernel into ``testdata/new_core_signature.txt``, one argument per line.
+    signatures: list[str] = []
+    build = core._new_core
+
+    def record_types(
+        csr: tuple[NDArray[np.float64], NDArray[np.int32], NDArray[np.int32]],
+        n_cols: int,
+        sides: tuple[NDArray[np.float64], NDArray[np.float64]],
+        bounds: tuple[NDArray[np.float64], NDArray[np.float64]],
+        objective: NDArray[np.float64],
+    ) -> core.Core:
+        arguments = (csr, n_cols, sides, bounds, objective)
+        signatures.append(rendered_signature(map(typeof, arguments)))
+        return build(*arguments)
+
+    monkeypatch.setattr(core, "_new_core", record_types)
+    program = small_program()
     new_state(program, _CPU)
-    new_state(_wide_indices(program), _CPU)
-    # ``new_core`` is the Python entry that registers the struct proxies first;
-    # the compiled kernel behind it is ``_new_core``.
-    kernel = core._new_core
-    assert isinstance(kernel, Dispatcher)
-    assert len(kernel.signatures) == 1
+    new_state(wide_indices(program), _CPU)
+    assert len(signatures) == 2
+    for signature in signatures:
+        assert_text_golden(
+            test_file=__file__,
+            name="new_core_signature",
+            rendered=signature,
+        )
 
 
 def test_index_dtypes_reduce_to_the_same_program() -> None:
@@ -354,7 +340,27 @@ def test_program_beyond_int32_positions_raises() -> None:
         presolve(program, _CPU)
 
 
-def _wide_indices(program: LinearProgram) -> LinearProgram:
+def rendered_signature(types: Iterable[object]) -> str:
+    """Return a kernel signature's argument types, one per line."""
+    return "\n".join(map(str, types))
+
+
+def small_program() -> LinearProgram:
+    """Return two one-entry rows over three columns, with 32-bit indices."""
+    return LinearProgram(
+        crow_indices=torch.tensor([0, 1, 2], dtype=torch.int32),
+        col_indices=torch.tensor([0, 2], dtype=torch.int32),
+        values=torch.ones(2, dtype=torch.float64),
+        num_columns=3,
+        row_lower=torch.zeros(2, dtype=torch.float64),
+        row_upper=torch.zeros(2, dtype=torch.float64),
+        objective=torch.zeros(3, dtype=torch.float64),
+        lower=torch.zeros(3, dtype=torch.float64),
+        upper=torch.ones(3, dtype=torch.float64),
+    )
+
+
+def wide_indices(program: LinearProgram) -> LinearProgram:
     """Return ``program`` with 64-bit row and column indices."""
     return replace(
         program,

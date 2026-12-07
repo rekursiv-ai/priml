@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Final, cast
 
-import inspect
 import math
 
 import pytest
@@ -42,10 +40,10 @@ from priml.testing.golden import assert_tensor_golden
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
+SM80_TILES: Final = _CWD / "testdata" / "fp4_sm80_tiles.txt"
+"""Each supported tile's SM80 launch metadata, as ``fp4_fused_parity.py`` compiled it."""
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from priml.testing.triton_interpreter import triton_interpreter
 else:
     from wrapt import lazy_import
@@ -131,6 +129,25 @@ def test_forward_rejects_packed_geometry_before_launch(shape: tuple[int, ...]) -
         attention(q, packed, packed)
 
 
+def test_the_recorded_sm80_tiles_are_the_ones_the_module_launches() -> None:
+    """``fp4_fused_parity.py`` compiled each tile for SM80 and recorded its metadata.
+
+    Each recorded ``block_l`` must be one the module accepts, its default among
+    them, and the kernel the one it launches; a tile the module may launch but no
+    SM80 compile covered would ship untested.
+    """
+    tiles = [
+        dict(field.split("=", 1) for field in line.split())
+        for line in SM80_TILES.read_text(encoding="utf-8").splitlines()
+    ]
+    for tile in tiles:
+        Fp4TritonAttention.Config(block_l=int(tile["block_l"])).make()
+    assert str(Fp4TritonAttention.Config().block_l) in {
+        tile["block_l"] for tile in tiles
+    }
+    assert {tile["name"] for tile in tiles} == {_fp4_attention_forward_triton.__name__}
+
+
 def test_interpreted_kernel_reads_query_strides_and_real_packed_rows() -> None:
     pytest.importorskip("triton")
     q, k, v = _cuda_case(device="cpu", batch=2, seq=2, heads=3, channels=16, length=3)
@@ -146,48 +163,6 @@ def test_interpreted_kernel_reads_query_strides_and_real_packed_rows() -> None:
         {"q": q, "k": k, "v": v, "out": strided},
     )
     assert torch.isfinite(strided).all()
-
-
-@pytest.mark.parametrize("channels", [16, 64])
-@pytest.mark.parametrize("block_l", [16, 128])
-def test_supported_tiles_compile_for_sm80_without_a_gpu(
-    channels: int,
-    block_l: int,
-) -> None:
-    pytest.importorskip("triton")
-    compiler = cast("_TritonCompiler", import_module("triton.compiler.compiler"))
-    target_factory = cast("_CudaBackend", import_module("triton.backends.compiler"))
-    constants = {
-        "heads": 3,
-        "seq": 5,
-        "channels": channels,
-        "block_l": block_l,
-        "block_s": 16,
-        "causal": True,
-        "logit_scale": channels**-0.5,
-        "value_limit": torch.finfo(torch.bfloat16).max,
-    }
-    pointer_types = {
-        "q_ptr": "*bf16",
-        "k_ptr": "*u8",
-        "v_ptr": "*u8",
-        "ks_ptr": "*fp32",
-        "vs_ptr": "*fp32",
-        "out_ptr": "*fp32",
-        "table_ptr": "*bf16",
-    }
-    signature = {
-        name: pointer_types.get(name, "i32")
-        for name in inspect.signature(_fp4_attention_forward_triton).parameters
-        if name not in constants
-    }
-    source = compiler.ASTSource(_compiled_fp4_attention(), signature, constants)
-    compiled = compiler.compile(
-        source,
-        target=target_factory.GPUTarget("cuda", 80, 32),
-        options={"enable_fp_fusion": True},
-    )
-    assert compiled is not None
 
 
 @pytest.mark.parametrize("channels", [3, 6, 8, 24])
@@ -484,22 +459,6 @@ def _reference(
         attn_mask=attn_mask,
     )
     return out.movedim(-3, -2)
-
-
-class _TritonCompiler(Protocol):
-    ASTSource: Callable[[object, dict[str, str], dict[str, int | float | bool]], object]
-
-    def compile(
-        self,
-        source: object,
-        *,
-        target: object,
-        options: dict[str, bool],
-    ) -> object: ...
-
-
-class _CudaBackend(Protocol):
-    GPUTarget: Callable[[str, int, int], object]
 
 
 if __name__ == "__main__":

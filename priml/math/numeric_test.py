@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import cast
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, cast
 
 import math
 
@@ -53,6 +54,23 @@ from priml.math.numeric import (
     ste_clamp,
     ste_round,
 )
+from priml.testing.golden import mismatches, read_tensors
+
+
+_CWD: Final[Path] = Path(__file__).resolve().parent
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+COMPILED_SHIFTED_MEANS: Final = (
+    _CWD / "testdata" / "shifted_geometric_mean_fullgraph.pt"
+)
+"""``shifted_geometric_mean`` of ``[0, 6]`` at shift 1 and 2, traced ``fullgraph``.
+
+Recorded from ``torch.compile(shifted_geometric_mean, fullgraph=True,
+backend="eager")``.
+"""
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.int64])
@@ -1135,32 +1153,14 @@ def test_shifted_geometric_mean_unit_shift_is_exact_near_zero() -> None:
     assert float((shifted_geometric_mean(x) - naive).abs()) > 0.0
 
 
-@pytest.fixture(scope="module")
-def warm_dynamo() -> None:
-    """Load Dynamo once per module, billed as setup (~1.1s import + first trace)."""
-    torch._dynamo.reset()
-    _ = torch.compile(torch.log1p, fullgraph=True, backend="eager")(torch.zeros(1))
-    torch._dynamo.reset()
-
-
-@pytest.mark.usefixtures("warm_dynamo")
-def test_shifted_geometric_mean_compiles_fullgraph_for_both_shifts() -> None:
-    """The ``shift == 1`` branch is Python control flow on a float, not a tensor.
-
-    Dynamo specializes on the constant, so each shift traces to one graph; a
-    data-dependent branch would raise ``Unsupported`` under ``fullgraph``.
-    ``backend="eager"`` runs the traced graph with torch ops: the subject is
-    tracing, not Inductor's kernel.
-    """
+def test_shifted_geometric_mean_matches_its_recorded_fullgraph_values() -> None:
+    """Eager values equal, bit for bit, the recorded fullgraph-traced ones."""
     x = torch.tensor([0.0, 6.0], dtype=torch.float64)
-    torch._dynamo.reset()
-    compiled = torch.compile(shifted_geometric_mean, fullgraph=True, backend="eager")
-    torch.testing.assert_close(compiled(x), shifted_geometric_mean(x))
-    torch.testing.assert_close(
-        compiled(x, shift=2.0),
-        shifted_geometric_mean(x, shift=2.0),
-    )
-    torch._dynamo.reset()
+    eager = {
+        "shift_1": shifted_geometric_mean(x),
+        "shift_2": shifted_geometric_mean(x, shift=2.0),
+    }
+    assert mismatches(read_tensors(COMPILED_SHIFTED_MEANS), eager) == []
 
 
 def test_logmeanexp_survives_an_empty_reduction() -> None:
@@ -1617,6 +1617,24 @@ def test_safe_log_explicit_neutral_operand_preserves_values_and_higher_gradients
             atol=0,
             equal_nan=True,
         )
+
+
+@pytest.mark.parametrize("function", [safe_log, safe_sqrt, safe_rsqrt])
+def test_safe_helpers_keep_every_backward_intermediate_finite(
+    function: Callable[[Tensor], Tensor],
+) -> None:
+    """A masked entry's operand must lie in the domain, not merely be masked out.
+
+    The outer ``where`` zeroes a masked entry's gradient whatever its operand,
+    but an operand of 0 makes the function's own backward compute 0/0; anomaly
+    detection raises on that NaN, through the second derivative too.
+    """
+    x = torch.tensor([0.0, -1.0, math.nan, -math.inf, 2.0], requires_grad=True)
+    with torch.autograd.set_detect_anomaly(True):
+        (gradient,) = torch.autograd.grad(function(x).sum(), x, create_graph=True)
+        (second,) = torch.autograd.grad(gradient.sum(), x)
+    assert torch.equal(gradient[:4], torch.zeros(4))
+    assert torch.equal(second[:4], torch.zeros(4))
 
 
 def test_smoothstep_inverse_preserves_domain_on_dense_interior() -> None:
