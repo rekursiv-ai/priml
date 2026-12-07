@@ -1,4 +1,4 @@
-"""Check particle filtering, tuning and caches."""
+"""Check particle filtering, tuning and caches, with the tracker run as Python."""
 
 from __future__ import annotations
 
@@ -50,6 +50,17 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from numpy.typing import NDArray
+
+
+@pytest.fixture(autouse=True)
+def python_tracker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Track particles with the kernel's Python source, as Numba compiles it.
+
+    A cold Numba cache compiles the tracker in about 6 s a process; the Python
+    takes milliseconds on these wells. ``particles_parity.py`` checks, by hand,
+    that the compiled tracker writes the same records.
+    """
+    monkeypatch.setattr(particles, "engine", lambda: _track_numba)
 
 
 def test_complete_native_particle_cache_matches_full_producer_and_io(
@@ -781,7 +792,8 @@ def test_resampling_jitter_and_rare_joint_jumps_reach_the_record(disabled: str) 
 
 def test_the_backward_transition_width_reaches_only_the_backward_paths() -> None:
     config = _small_prior()
-    config.particles = 8
+    # The fewest particles whose backward paths the width still moves (4 do not).
+    config.particles = 6
     well = _sharp_particle_well()
     changed = config.copy_tree()
     changed.tracking.backward_scale = 3.0

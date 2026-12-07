@@ -1,0 +1,4 @@
+channels=16 block_l=16 name=_fp4_attention_forward_triton num_warps=4 num_ctas=1 num_stages=3 shared=1280 asm=cubin,llir,ptx,source,ttgir,ttir
+channels=16 block_l=128 name=_fp4_attention_forward_triton num_warps=4 num_ctas=1 num_stages=3 shared=6656 asm=cubin,llir,ptx,source,ttgir,ttir
+channels=64 block_l=16 name=_fp4_attention_forward_triton num_warps=4 num_ctas=1 num_stages=3 shared=4864 asm=cubin,llir,ptx,source,ttgir,ttir
+channels=64 block_l=128 name=_fp4_attention_forward_triton num_warps=4 num_ctas=1 num_stages=3 shared=20480 asm=cubin,llir,ptx,source,ttgir,ttir

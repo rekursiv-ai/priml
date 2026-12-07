@@ -1052,7 +1052,10 @@ def safe_log(input: Tensorable) -> Tensor:
     """
     input = convert_to_tensor(input)
     valid = input > 0
-    x = torch.where(valid, input, 1.0)
+    # Masked entries read 1 (``True``): any positive operand gives the same
+    # values and gradients, but ``False``, a 0, puts NaN in the backward pass,
+    # which anomaly detection reports.
+    x = torch.where(valid, input, True)
     # NaN is not "non-positive", so it must not be rewritten to -inf: that
     # turns an upstream error into a plausible value far from where it began.
     fallback = torch.where(input.isnan(), math.nan, -math.inf)
@@ -1114,8 +1117,9 @@ def safe_sqrt(input: Tensorable) -> Tensor:
     valid = input > 0
     # Moved OFF the boundary rather than clamped to it: d/dx sqrt(x) is
     # infinite at 0, and ``where`` multiplies that by zero to give a NaN
-    # gradient. This is what ``safe_rsqrt`` already does.
-    x = torch.where(valid, input, 1.0)
+    # gradient. This is what ``safe_rsqrt`` already does. ``True`` is a 1, as
+    # in ``safe_log``.
+    x = torch.where(valid, input, True)
     fallback = torch.where(input.isnan(), math.nan, 0.0)
     return torch.where(valid, torch.sqrt(x), fallback)
 
@@ -1147,7 +1151,8 @@ def safe_rsqrt(input: Tensorable) -> Tensor:
     """
     input = convert_to_tensor(input)
     valid = input > 0
-    x = torch.where(valid, input, 1.0)
+    # ``True`` is a 1, as in ``safe_log``.
+    x = torch.where(valid, input, True)
     fallback = torch.where(input == 0, math.inf, 0.0)
     fallback = torch.where(input.isnan(), math.nan, fallback)
     return torch.where(valid, torch.rsqrt(x), fallback)

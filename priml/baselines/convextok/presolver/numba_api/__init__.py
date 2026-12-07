@@ -5,7 +5,7 @@ as a ``Dispatcher``; the presolver's
 declarations type it as its Python function, and bind only its own imports.
 """
 
-from numba import njit, prange
+from numba import njit, prange, typeof
 from numba.core.dispatcher import Dispatcher
 from numba.core.types import StructRef, float64, int32, int64, uint8
 from numba.experimental.structref import StructRefProxy, define_proxy, new, register
@@ -26,5 +26,6 @@ __all__ = [
     "prange",
     "register",
     "set_num_threads",
+    "typeof",
     "uint8",
 ]

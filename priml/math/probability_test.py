@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 from importlib.util import find_spec
+from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, cast
 from unittest.mock import ANY, Mock, call
 
@@ -59,6 +60,10 @@ from priml.math.probability import (
     weyl_randn,
 )
 from priml.memory import convert_to_tensor
+from priml.testing.golden import mismatches, read_tensors
+
+
+_CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 class _ScipySpecial(Protocol):
@@ -82,6 +87,38 @@ class _ScipySpecial(Protocol):
 _HAS_SCIPY: Final = find_spec("scipy") is not None
 requires_scipy = pytest.mark.skipif(not _HAS_SCIPY, reason="scipy not installed")
 scipy_special = cast(_ScipySpecial, lazy_import("scipy.special"))
+
+
+COMPILED_QUANTILES: Final = _CWD / "testdata" / "quantiles_fullgraph.pt"
+"""Each quantile at ``p = [0.25, 0.75]``, traced ``fullgraph``, keyed ``name/quartiles``.
+
+Recorded from ``torch.compile(quantile, backend="eager", fullgraph=True)``.
+"""
+
+
+@pytest.mark.parametrize(
+    ("name", "quantile"),
+    [
+        pytest.param("quantile_uniform", quantile_uniform, id="quantile_uniform"),
+        pytest.param(
+            "quantile_truncated_normal",
+            quantile_truncated_normal,
+            id="quantile_truncated_normal",
+        ),
+    ],
+)
+def test_quantiles_match_their_recorded_fullgraph_values(
+    name: str,
+    quantile: Callable[..., Tensor],
+) -> None:
+    """Eager values equal, bit for bit, the recorded fullgraph-traced ones."""
+    recorded = {
+        key: value
+        for key, value in read_tensors(COMPILED_QUANTILES).items()
+        if key.startswith(f"{name}/")
+    }
+    eager = {f"{name}/quartiles": quantile(torch.tensor([0.25, 0.75]))}
+    assert mismatches(recorded, eager) == []
 
 
 def test_ndtr():
@@ -1499,13 +1536,6 @@ def test_discretized_logistic_collapsed_float16_edges() -> None:
         torch.tensor(0.0, dtype=torch.float16),
     )
     assert result.isfinite().all()
-
-
-@pytest.mark.parametrize("function", [quantile_uniform, quantile_truncated_normal])
-def test_quantile_fullgraph(function: Callable[..., Tensor]) -> None:
-    compiled = torch.compile(function, backend="eager", fullgraph=True)
-    p = torch.tensor([0.25, 0.75])
-    torch.testing.assert_close(compiled(p), function(p))
 
 
 def test_gumbel_max_adds_float32_noise_and_picks_along_the_last_axis() -> None:
