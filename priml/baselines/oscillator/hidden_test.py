@@ -194,6 +194,25 @@ def test_invalid_components_and_premature_prediction_are_rejected() -> None:
         method.predict(torch.zeros(2, 20, 1))
 
 
+def test_each_substep_advances_its_share_of_the_interval() -> None:
+    # Every other test compares the dynamics with themselves, which cannot tell
+    # how many of the default's eight substeps run.
+    data = HiddenData.Config(seq_len=60, pred_len=8, recent_steps=(20, 40)).make()
+    episode = data.sample(count=2, seed=2)
+    start, coefficients = episode.states[:, 59], episode.after
+    whole = HiddenDynamics.Config().make()
+    substeps = whole.config.substeps
+    assert substeps > 2
+    share = HiddenDynamics.Config(
+        step_size=whole.config.step_size / substeps,
+        substeps=1,
+    ).make()
+    stepped = start
+    for _ in range(substeps):
+        stepped = share.advance(stepped, coefficients)
+    assert torch.equal(whole.advance(start, coefficients), stepped)
+
+
 if __name__ == "__main__":
     from priml.lib.testing.runner import test_main
 
