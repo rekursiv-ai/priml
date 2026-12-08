@@ -154,6 +154,7 @@ scale (geometry).
 - Convex duality
   - [Fenchel–Young inequality](fenchel-young.md)
   - [Fenchel–Moreau theorem](fenchel-moreau.md)
+  - [Danskin's theorem](danskin.md)
   - [Lagrange duality via separating hyperplane](lagrange-duality.md)
   - [KKT conditions and Slater](kkt.md)
   - [Moreau decomposition and firm nonexpansiveness](moreau-decomposition.md)

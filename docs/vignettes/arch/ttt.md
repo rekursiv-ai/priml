@@ -48,6 +48,42 @@ TTT, but:
 2. add forget `αₜ`: weight decay on the memory, as GLA's `αₜ` fades `Sₜ`.
 3. used beside attention: as context (MAC), as a gate (MAG), or as a layer (MAL).
 
+`M` is an MLP with `L_M ≥ 2` layers ("deep memory", §3.1, §5.5). `kₜ, vₜ, qₜ`
+use SiLU, ℓ₂-normalized `q, k`, and a depthwise 1D convolution after each
+projection (§4.4). Training is chunked: within a chunk of `b` tokens every
+gradient is taken at the chunk's start weights, so the writes become matmuls
+and the momentum a parallel scan (§3.2, eq. 16–18).
+
+### Three ways to combine it with attention (§4)
+
+```
+P = [p₁ … p_Nₚ]                    ∈ ℝᴺᵖˣᶜ     # persistent memory: learned, data-independent tokens
+
+MAC  hₜ  = Mₜ₋₁*(qₜ)                            # read memory for segment S⁽ᵗ⁾ (no update)
+     yₜ  = Attn([P ‖ hₜ ‖ S⁽ᵗ⁾])                # full attention within the segment
+     Mₜ  = Mₜ₋₁(yₜ);  oₜ = yₜ ⊗ Mₜ*(yₜ)          # attention's output is what gets written
+
+MAG  y   = SW-Attn*([P ‖ x]);  o = y ⊗ M([P ‖ x])   # sliding-window attention, gated with memory
+
+MAL  y   = M([P ‖ x]);  o = SW-Attn(y)          # memory as a layer before attention
+LMM  o   = M(x)                                 # memory alone, no attention
+```
+
+### Results (Table 1, 15B / 30B FineWeb-Edu tokens)
+
+| model | 340M Wiki ppl | 760M Wiki ppl | 760M avg acc |
+|---|---|---|---|
+| Transformer++ | 31.52 | 25.21 | 48.69 |
+| Gated DeltaNet | 27.01 | 21.18 | 49.69 |
+| TTT | 27.44 | 24.17 | 47.32 |
+| Titans (LMM, no attention) | 26.18 | 20.04 | 51.56 |
+| Titans (MAG) | 25.07 | 18.61 | 52.50 |
+| Titans (MAC) | 25.43 | 19.93 | 52.51 |
+
+- Claims effective context above 2M tokens on needle-in-a-haystack (abstract, §5.3).
+- Claims expressiveness beyond TC⁰, unlike Transformers and diagonal linear
+  RNNs (Theorem 4.1).
+
 ## Against the operator memories
 
 | memory | `M` | write | file |
