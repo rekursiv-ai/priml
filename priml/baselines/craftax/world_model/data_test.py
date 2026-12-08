@@ -735,22 +735,18 @@ def test_prefetch_thread_pins_on_the_consumers_gpu(
     def unpinned(self: torch.Tensor) -> torch.Tensor:
         return self
 
-    # Scoped, not test-wide: priml's ``cleanup_cuda`` teardown synchronizes the
-    # current device, and a GPU 3 faked past the test is an invalid ordinal on
-    # a host with fewer GPUs whose worker already holds a CUDA context.
-    with monkeypatch.context() as patch:
-        patch.setattr(torch.cuda, "current_device", lambda: 3)
-        patch.setattr(torch.cuda, "set_device", current.append)
-        patch.setattr(torch.Tensor, "pin_memory", unpinned)
-        prefetch = _Stream(
-            stream._train_batch,
-            first=0,
-            count=1,
-            device=torch.device("cuda"),
-        )
-        assert prefetch.device == torch.device("cuda", 3)
-        ready: queue.Queue[_Item | BaseException | None] = queue.Queue()
-        prefetch._fill(ready, threading.Event(), 0)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    monkeypatch.setattr(torch.cuda, "set_device", current.append)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", unpinned)
+    prefetch = _Stream(
+        stream._train_batch,
+        first=0,
+        count=1,
+        device=torch.device("cuda"),
+    )
+    assert prefetch.device == torch.device("cuda", 3)
+    ready: queue.Queue[_Item | BaseException | None] = queue.Queue()
+    prefetch._fill(ready, threading.Event(), 0)
     assert current == [torch.device("cuda", 3)]
     assert ready.qsize() == 2
 

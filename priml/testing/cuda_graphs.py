@@ -298,6 +298,11 @@ def cpu_cuda_graphs(monkeypatch: pytest.MonkeyPatch) -> FakeCuda:
     monkeypatch.setattr(torch.cuda, "synchronize", _synchronize)
     monkeypatch.setattr(torch.cuda, "default_generators", (torch.default_generator,))
     monkeypatch.setattr(torch.cuda, "get_rng_state", _get_rng_state)
+    # ``torch.manual_seed`` seeds every CUDA device's generator, at once when a
+    # context exists: torch's own loop then indexed the one stand-in by the
+    # host's real device count, an IndexError on a two-GPU host.
+    monkeypatch.setattr(torch.cuda, "manual_seed", _manual_seed)
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", _manual_seed)
     # Read on the host without dispatching an op, so the recorder cannot see them.
     for name in ("numpy", "tolist", "__array__"):
         monkeypatch.setattr(Tensor, name, _HostRead(cuda, name))
@@ -342,6 +347,11 @@ def _get_rng_state(device: object = None) -> Tensor:
     """Return the default generator's state: the CPU's stands in for each device's."""
     del device
     return torch.default_generator.get_state()
+
+
+def _manual_seed(seed: int) -> None:
+    """Seed the default generator: the CPU's stands in for each device's."""
+    torch.default_generator.manual_seed(seed)
 
 
 def _plan(func: OpOverload[..., object]) -> _Plan:

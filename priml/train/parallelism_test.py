@@ -691,11 +691,8 @@ def test_mesh_device_pins_the_current_cuda_index(
     class _CudaMesh(_FakeMesh):
         device_type = "cuda"
 
-    # Scoped: the autouse ``cleanup_cuda`` teardown synchronizes the CURRENT
-    # device before monkeypatch unwinds, and index 3 is not a real ordinal.
-    with monkeypatch.context() as patch:
-        patch.setattr(torch.cuda, "current_device", lambda: 3)
-        assert _mesh_device(cast("DeviceMesh", _CudaMesh())) == torch.device("cuda", 3)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    assert _mesh_device(cast("DeviceMesh", _CudaMesh())) == torch.device("cuda", 3)
     assert _mesh_device(cast("DeviceMesh", _FakeMesh())) == torch.device("cpu")
 
 
