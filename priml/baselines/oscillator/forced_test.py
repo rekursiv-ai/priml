@@ -171,6 +171,24 @@ def test_invalid_components_and_unbounded_draws_are_rejected() -> None:
         data.sample(count=2, seed=1, domain=runaway)
 
 
+def test_each_substep_advances_its_share_of_the_interval() -> None:
+    # The generator tests above integrate with two substeps; this pins that the
+    # default's eight each advance their share of the observation interval.
+    episode = small().make().sample(count=2, seed=2)
+    start, coefficients = episode.states[:, 95], episode.after
+    whole = ForcedDynamics.Config().make()
+    substeps = whole.config.substeps
+    assert substeps > 2
+    share = ForcedDynamics.Config(
+        step_size=whole.config.step_size / substeps,
+        substeps=1,
+    ).make()
+    stepped = start
+    for _ in range(substeps):
+        stepped = share.advance(stepped, coefficients)
+    assert torch.equal(whole.advance(start, coefficients), stepped)
+
+
 if __name__ == "__main__":
     from priml.lib.testing.runner import test_main
 

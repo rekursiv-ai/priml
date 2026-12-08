@@ -134,6 +134,28 @@ def test_invalid_ranges_are_rejected() -> None:
     with pytest.raises(ValueError, match="nonnegative"):
         StuckSensor.Config(stuck_length=0.5).make()
     assert isinstance(ChainedDynamics.Config().make(), ForcedDynamics)
+    # The outage ends before the fewest states the last change leaves, never at it.
+    assert small(outage=(0, 15)).make().outage == (0, 15)
+    with pytest.raises(ValueError, match="must be valid"):
+        small(outage=(0, 16)).make()
+
+
+def test_each_substep_advances_its_share_of_the_interval() -> None:
+    # The generator tests above integrate with two substeps; this pins that the
+    # default's eight each advance their share of the observation interval.
+    episode = small().make().sample(count=2, seed=2)
+    start, coefficients = episode.states[:, 95], episode.after
+    whole = ChainedDynamics.Config().make()
+    substeps = whole.config.substeps
+    assert substeps > 2
+    share = ChainedDynamics.Config(
+        step_size=whole.config.step_size / substeps,
+        substeps=1,
+    ).make()
+    stepped = start
+    for _ in range(substeps):
+        stepped = share.advance(stepped, coefficients)
+    assert torch.equal(whole.advance(start, coefficients), stepped)
 
 
 if __name__ == "__main__":

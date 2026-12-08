@@ -180,7 +180,9 @@ class ChainedData(ForcedData):
         super().__init__(config)
         low, high = config.outage
         if low < 0 or low > high or high >= config.recent_steps[0]:
-            raise ValueError("Episode geometry, schedule and bounds must be valid.")
+            raise ValueError(
+                "Episode geometry, schedule and bounds must be valid.",  # pragma: no mutate[diagnostic-text] -- Callers match only the reason.
+            )
         self.outage = config.outage
 
     @override
