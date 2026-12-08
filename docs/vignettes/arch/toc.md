@@ -28,6 +28,7 @@ notation, the computation as aligned equations with shapes, then a
   - [Gated linear attention (GLA)](gla.md)
   - [Gated DeltaNet](deltanet.md)
   - [Kimi Delta Attention (KDA), Kimi Linear, and successors](kda.md)
+  - [BDH ("Dragon Hatchling"): sparse positive linear attention, tied layers](bdh.md)
 
 ## Depth
 

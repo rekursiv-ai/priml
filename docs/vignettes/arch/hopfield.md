@@ -3,47 +3,90 @@
 Ramsauer et al., "Hopfield Networks is All You Need", arXiv:2008.02217v3,
 §2–4. Code: [ml-jku/hopfield-layers](https://github.com/ml-jku/hopfield-layers).
 
-Classic Hopfield, modern Hopfield, and attention are one majorization-
-minimization (MM) step on `E(ξ) = −Φ(Xᵀξ) + (1/2β) ‖ξ‖²`. They differ in the
-score function `Φ`, the domain `𝔽` of `ξ`, and the readout. Attention frees
-the readout, and with it leaves the energy.
+Classic Hopfield, modern Hopfield, linear and softmax attention, and the MLP
+are each one majorization-minimization (MM) step on one energy; they differ in
+the score function `Φ`, the domain `𝔽`, and what the slots hold.
+
+The energy is the dense associative memory's `−Σᵢ F(ξ xᵢᵀ)`, for an
+interaction function `F : ℝ → ℝ` (Krotov & Hopfield 2016), with a norm
+penalty for continuous states (Ramsauer et al. eq. 2) and `Φ` any convex
+score (Hu et al. 2023, eq. 2.1; Santos et al. 2024, eq. 8).
+
+## Definitions
+
+Vectors are rows; row `i` of a matrix is slot `i`.
 
 ```
-classic Hopfield   ξᵗ⁺¹ = sgn(X Xᵀ ξᵗ)                        # Φ = ½ ‖·‖², 𝔽 = {±1}ᶜ
-modern Hopfield    ξᵗ⁺¹ = β X softmax(Xᵀ ξᵗ)                  # Φ = lse, 𝔽 = ℝᶜ
-attention          ξᵗ⁺¹ = V X softmax(Xᵀ Kᵀ Q ξᵗ)             # free V: no E
+L, k, v                                  ∈ ℕ           # slots; key channels, value channels
+c            = k + v                     ∈ ℕ           # channels: key + value
+X            = [x₁; …; x_L]              ∈ ℝᴸˣᶜ        # stored patterns
+𝔽                                        ∈ {{±1}, ℝ}   # domain of each entry of ξ
+ξ                                        ∈ 𝔽ᶜ          # state
+[X_k, X_v]   = split(X; [k, v])                        # columns: keys, values
+[ξ_k, ξ_v]   = split(ξ; [k, v])                        # key half (cue), value half (answer)
+Φ                                        : ℝᴸ → ℝ      # score function (SwiGLU: ℝᴸ × ℝᴸ → ℝ)
+β                                        ∈ ℝ₊          # inverse temperature
+ℙᴸ           = {p ∈ ℝᴸ : p ≥ 0, Σⱼ pⱼ = 1}             # probability simplex
+lse(z; β)    = β⁻¹ log Σⱼ exp(β zⱼ)      ∈ ℝ           # z ∈ ℝᴸ
+softmax(z)   = exp(z − lse(z; 1))        ∈ ℙᴸ          # = ∇_z lse(z; 1)
+sparsemax(z) = argmin_{p ∈ ℙᴸ} ‖p − z‖²  ∈ ℙᴸ          # Euclidean projection onto ℙᴸ
+f                                        : ℝ → ℝ       # MLP activation, elementwise
+Δᵢ           = xᵢxᵢᵀ − max_{j≠i} xᵢxⱼᵀ   ∈ ℝ           # separation of slot i (eq. 5)
 ```
 
-## Notation
-
-`X` holds stored patterns, not the layer input of [attention.md](attention.md).
-State and stored patterns share width `c` (self-attention).
+Softmax and sparsemax are one regularized argmax over the simplex, for a
+concave regularizer `Ω`; its max is a score function `Φ`, whose gradient is
+the argmax by Danskin's theorem ([danskin.md](../math/danskin.md)).
+`ℍ[p] = −Σⱼ pⱼ log pⱼ` is the Shannon entropy:
 
 ```
-X = [x₁, …, x_L]     ∈ ℝᶜˣᴸ      # stored patterns (keys); L = sequence length
-ξ                    ∈ ℝᶜ        # state (query); the only thing that changes
-s = Xᵀξ              ∈ ℝᴸ        # score of each stored pattern
-Φ                    : ℝᴸ → ℝ    # convex function of the scores
-𝔽                    ⊆ ℝᶜ        # domain of ξ
-β                    ∈ (0,∞)     # inverse weight on the norm penalty
-lse(z) = log 1ᵀ exp(z)           # z ∈ ℝᴸ; exp elementwise
-K, Q                 ∈ ℝᵏˣᶜ      # Linear operators; paper: W_Kᵀ, W_Qᵀ
-V                    ∈ ℝᶜˣᶜ      # Linear operator; paper: W_K W_V, transposed
-M = maxᵢ ‖xᵢ‖        ∈ ℝ         # largest pattern norm
+Φ(z)  = max_{p ∈ ℙᴸ} p zᵀ + Ω(p)    ∇_z Φ(z) = argmax_{p ∈ ℙᴸ} p zᵀ + Ω(p)   # Danskin
+Ω(p)  = ℍ[p]                     ⇒  Φ(z) = lse(z; 1),   ∇_z Φ(z) = softmax(z)
+Ω(p)  = −½ ‖p‖²                  ⇒  ∇_z Φ(z) = sparsemax(z)
+```
+
+Both are cases of α-entmax, the Tsallis α-entropy: `α → 1` is softmax,
+`α = 2` sparsemax (Peters, Niculae & Martins 2019). Entropy's slope is
+infinite at `pⱼ = 0`, so softmax keeps every weight positive; the
+quadratic's is finite, so sparsemax can land on the simplex's boundary, with
+exact zeros.
+Martins & Astudillo (2016) took the Euclidean projection for sparse
+attention.
+
+Sparsemax's gradient follows from its definition: on a fixed support the
+projection is affine in `z` (Martins & Astudillo 2016, Prop. 2):
+
+```
+a(z)             = 1[sparsemax(z) > 0]                 ∈ {0,1}ᴸ   # support
+∇_z sparsemax(z) = diag(a(z)) − a(z) a(z)ᵀ / 1ᵀa(z)    ∈ ℝᴸˣᴸ     # off a measure-zero set
+```
+
+Transformer rows build slots from token states, which the value half adds
+to, so tokens have width `v`:
+
+```
+Y     = [y₁; …; y_L]   ∈ ℝᴸˣᵛ   # every token's state
+y                      ∈ ℝᵛ     # the query token's state
+K, Q                   ∈ ℝᵛˣᵏ   # Linear operators: key, query
+V                      ∈ ℝᵛˣᵛ   # Linear operator: value
+U, G                   ∈ ℝᵛˣᴸ   # MLP keys, gate keys (SwiGLU)
+W                      ∈ ℝᴸˣᵛ   # MLP values
 ```
 
 ## 1. Problem
 
 ```
-ξ* = argmin_{ξ ∈ 𝔽}  E(ξ),     E(ξ) = −Φ(Xᵀξ) + (1/2β) ‖ξ‖²,     e.g. 𝔽 = {±1}ᶜ  or  𝔽 = ℝᶜ
+min_{ξ ∈ 𝔽ᶜ} E(ξ)
+E(ξ)  = −Φ(s) + ½ ‖ξ‖²
+s     = ξ Xᵀ = ξ_k X_kᵀ + ξ_v X_vᵀ
 ```
 
 ## 2. Convexity
 
-`Φ` convex, so it lies above its tangent at `ξᵗ`:
+`Φ` convex, so it lies above its tangent at the current iterate `ξᵗ`:
 
 ```
-Φ(Xᵀξ)  ≥ Φ(Xᵀξᵗ) + (ξ − ξᵗ)ᵀ X ∇Φ(Xᵀξᵗ)
+Φ(ξ Xᵀ)  ≥ Φ(ξᵗ Xᵀ) + ∇_sΦ(ξᵗ Xᵀ) X (ξ − ξᵗ)ᵀ
 ```
 
 ## 3. MM
@@ -52,159 +95,160 @@ Negate the tangent bound to get a majorizer of `E`, then minimize it
 (Hunter & Lange 2004):
 
 ```
-E(ξ)  ≤ U(ξ) = −Φ(Xᵀξᵗ) − (ξ − ξᵗ)ᵀ X ∇Φ(Xᵀξᵗ) + (1/2β) ‖ξ‖²,    U(ξᵗ) = E(ξᵗ)
-ξᵗ⁺¹  = argmin_{ξ ∈ 𝔽} U(ξ) = argmin_{ξ ∈ 𝔽} (1/2β) ‖ξ‖² − ξᵀ X ∇Φ(Xᵀξᵗ)
-      = sgn(X ∇Φ(Xᵀξᵗ))     if 𝔽 = {±1}ᶜ       # ‖ξ‖² = c is constant on the cube
-      = β X ∇Φ(Xᵀξᵗ)        if 𝔽 = ℝᶜ          # ∇_ξ U = ξ/β − X ∇Φ(Xᵀξᵗ) = 0
-E(ξᵗ⁺¹) ≤ U(ξᵗ⁺¹) ≤ U(ξᵗ) = E(ξᵗ)
+E(ξ)     ≤ U(ξ)
+U(ξ)     = −Φ(ξᵗ Xᵀ) − ∇_sΦ(ξᵗ Xᵀ) X (ξ − ξᵗ)ᵀ + ½ ‖ξ‖²
+U(ξᵗ)    = E(ξᵗ)
+ξᵗ⁺¹     = argmin_{ξ ∈ 𝔽ᶜ} U(ξ)
+         = sgn(∇_sΦ(ξᵗ Xᵀ) X)                     # 𝔽 = {±1}: ‖ξ‖² = c; sgn elementwise
+         = ∇_sΦ(ξᵗ Xᵀ) X                          # 𝔽 = ℝ: ∇_ξ U = ξ − ∇_sΦ(ξᵗ Xᵀ) X = 0
+E(ξᵗ⁺¹)  ≤ U(ξᵗ⁺¹) ≤ U(ξᵗ) = E(ξᵗ)
 ```
 
-- First `≤`: `U` majorizes `E`. Second: `ξᵗ⁺¹` minimizes `U`.
+The first `≤` is the tangent bound; the second holds because `ξᵗ⁺¹`
+minimizes `U`. This is the concave–convex procedure (Yuille & Rangarajan
+2003) and Ramsauer et al. Thm 1; Thm 2: `ξᵗ` converges to a stationary point
+of `E`, or to a compact connected set of them.
 
-In terms of `∇_ξ E`, the update is a projected gradient step with step size `β`:
-
-```
-∇_ξ E(ξ)          = −X ∇Φ(Xᵀξ) + ξ/β
-ξᵗ − β ∇_ξ E(ξᵗ)  = β X ∇Φ(Xᵀξᵗ)
-ξᵗ⁺¹              = sgn(ξᵗ − β ∇_ξ E(ξᵗ))     if 𝔽 = {±1}ᶜ       # sgn = nearest corner
-                  =     ξᵗ − β ∇_ξ E(ξᵗ)      if 𝔽 = ℝᶜ
-```
-
-- This sandwich is the concave–convex procedure (CCCP; Yuille & Rangarajan
-  2003) and is Ramsauer et al. Thm 1. Thm 2: `ξᵗ` converges to a stationary
-  point of `E`, or its limit set is a compact connected set of them.
-
-## 4. EBM
-
-Section 3 gives every update from `Φ` and `∇Φ` alone:
-
-| `s` | `Φ(s)` | `∇Φ(s)` | `𝔽` | `ξᵗ⁺¹` | model | capacity |
-|---|---|---|---|---|---|---|
-| `Xᵀξ` | `½ sᵀs` | `s` | `{±1}ᶜ` | `sgn(X Xᵀ ξᵗ)` | classic Hopfield (Hopfield 1982) | `c / (4 log c)` all exact (McEliece et al. 1987); `≈ 0.138 c` with small errors (Amit et al. 1985) |
-| `Xᵀ Kᵀ Q ξ` | `½ sᵀs` | `s` | `{±1}ᶜ` | `sgn(Qᵀ K X Xᵀ Kᵀ Q ξᵗ)` | classic Hopfield, parameterized | `≥` row 1 (proof a) |
-| `Xᵀξ` | `½ sᵀs` | `s` | `ℝᶜ` | `β X Xᵀ ξᵗ` | power iteration | `≤ 1` (proof b) |
-| `Xᵀξ` | `lse(s)` | `softmax(s)` | `{±1}ᶜ` | `sgn(X softmax(Xᵀ ξᵗ))` | binary modern Hopfield | `2^(c/2)` (Demircigil et al. 2017; note c) |
-| `Xᵀξ` | `lse(s)` | `softmax(s)` | `ℝᶜ` | `β X softmax(Xᵀ ξᵗ)` | modern Hopfield (Ramsauer et al. 2020) | `≥ √p · γ^((c−1)/4)`, `ε`-retrieval (Ramsauer et al. Thm 3) |
-| `Xᵀ Kᵀ Q ξ` | `lse(s)` | `softmax(s)` | `ℝᶜ` | `β Qᵀ K X softmax(Xᵀ Kᵀ Q ξᵗ)` | modern Hopfield, parameterized | `≥` row 5 (proof a) |
-| `Xᵀξ` | `max_{p ∈ Δᴸ} pᵀs − ½ ‖p‖²` | `sparsemax(s)` | `ℝᶜ` | `β X sparsemax(Xᵀ ξᵗ)` | sparse modern Hopfield (Hu et al. 2023) | `O(√p · ζ^((c−1)/2))`, exact retrieval in one step (Santos et al. 2024, Prop. 3) |
-
-Capacity is the number of random patterns on a sphere stored with
-probability `1 − p` unless stated; `γ`, `ζ` are constants from each proof.
-
-a. Parameterized `≥` unparameterized: with `k = c`, `K = Q = I` gives
-   `s = Xᵀξ` and readout `X`, the unparameterized row. The max over `K, Q`
-   is at least its value at `I`.
-b. Power iteration `≤ 1`: `ξᵗ = βᵗ (X Xᵀ)ᵗ ξ⁰`. Write `ξ⁰` in the
-   eigenbasis `u₁, u₂, …` of `X Xᵀ`, `λ₁ > λ₂ ≥ …`. Then
-   `ξᵗ / ‖ξᵗ‖ → ±u₁` for every `ξ⁰` with `u₁ᵀξ⁰ ≠ 0`. One attracting
-   direction, so at most one pattern is retrieved, and only if `xᵢ ∥ u₁`.
-c. Demircigil et al. prove `2^(c/2)` for their dynamics, which flips one bit
-   at a time by comparing energies; the synchronous `sgn` row is not
-   covered by their proof.
-
-- `sparsemax(s) = argmin_{p ∈ Δᴸ} ‖p − s‖²`, the Euclidean projection onto
-  the simplex `Δᴸ` (Martins & Astudillo 2016); `Φ` is the convex conjugate
-  of `½ ‖p‖²` on `Δᴸ`, so section 3 applies. Wrong patterns get exactly
-  zero weight, so retrieval is exact, not `ε`-close; exact one-step
-  retrieval holds when `Δᵢ ≥ 1/β` (Santos et al. 2024, Prop. 2, paper form).
-- Parameterized rows: `X → Qᵀ K X` in section 3, so `s = Xᵀ Kᵀ Q ξ` and
-  the readout is `Qᵀ K X`.
-- On `{±1}ᶜ`, `‖ξ‖² = c`, so `β` drops out; `Φ = ½ sᵀs` gives the classic
-  energy `−½ ξᵀ X Xᵀ ξ`, shifted.
-- `½ sᵀs` on `ℝᶜ`: `E = −½ ξᵀ (X Xᵀ − β⁻¹ I) ξ` is bounded below only if
-  `β ≤ 1/λ_max(X Xᵀ)`.
-- `lse` on `{±1}ᶜ`: the log of the energy `−1ᵀ exp(Xᵀξ)` of Demircigil et
-  al. (2017), which ends the polynomial line `−1ᵀ (Xᵀξ)ⁿ` of Krotov &
-  Hopfield (2016).
-- `lse` on `ℝᶜ`: bounded below for every `β`, since
-  `lse(Xᵀξ) ≤ log L + maxᵢ xᵢᵀξ` grows linearly, the penalty quadratically.
-- Larger `β`, weaker penalty: `ξ` grows, scores `Xᵀξ` grow, softmax
-  sharpens, from averaging patterns toward retrieving one.
-- `lse` over `½ ‖·‖²`: the quadratic sums every pattern, so wrong patterns
-  add crosstalk; capacity `≈ 0.138 c` (Amit, Gutfreund & Sompolinsky 1985;
-  McEliece et al. 1987). `lse` is a smooth max, so the best match dominates;
-  capacity `2^(c/2)` binary (Demircigil et al. 2017), exponential in `c`
-  continuous (Thm 3).
-- Paper form: with `ξ = β ξ'`,
-  `E(ξ) = β (−β⁻¹ log 1ᵀ exp(β Xᵀξ') + ½ ‖ξ'‖²)` and
-  `ξ'ᵗ⁺¹ = X softmax(β Xᵀ ξ'ᵗ)` (eq. 2, 3). Sections below use this form.
-
-## 5. Attn
-
-Replace the readout `β Qᵀ` with a free `V`:
+Non-convex `Φ` with `∇²_sΦ ⪰ −ℓ I`, `ℓ ≥ 0`, adds a quadratic to the bound
+(De Leeuw & Lange 2009):
 
 ```
-classic:  ξᵗ⁺¹ = sgn(V X Xᵀ Kᵀ Q ξᵗ)
-modern:   ξᵗ⁺¹ = V X softmax(Xᵀ Kᵀ Q ξᵗ)            # attention (Vaswani et al. 2017)
+−Φ(ξ Xᵀ)  ≤ −Φ(ξᵗ Xᵀ) − ∇_sΦ(ξᵗ Xᵀ) X (ξ − ξᵗ)ᵀ + (Λ/2) ‖ξ − ξᵗ‖²
+Λ         = ℓ ‖X‖₂²                               # ‖·‖₂: spectral norm
+ξᵗ⁺¹      = (1 − η) ξᵗ + η ∇_sΦ(ξᵗ Xᵀ) X          # a residual update
+η         = 1/(1 + Λ)                             # η = 1 when Φ is convex
 ```
 
-- With `Qᵀ` or `β Qᵀ` (section 4) each update is the MM step of an `E`: an
-  EBM.
-- Free `V` is one extra degree of freedom; no `E` has this update as its MM
-  step, so the energy does not explain it.
-- `β` is absorbed into `V`; attention's `1/√k` is a scale on `Q`.
-- Replacing `Qᵀ` in the tied readout `Qᵀ K X` gives `V K X`; with `V` free,
-  `V K` is one matrix, written `V` (Ramsauer et al., p. 5: `W_K W_V`
-  replaced by `W_V`). Paper eq. 10 maps with `X = Yᵀ`, `ξ = r`,
-  `K = W_Kᵀ`, `Q = W_Qᵀ`, `V = W_Vᵀ`.
-- Not causal; self-attention is the case `ξ = xⱼ` for each `j`.
+## 4. Key half and value half
 
-Iterating the layer repeats the update with the same `X`:
+Section 3's `𝔽 = ℝ` step, split by halves:
 
-- Tied: one `K, Q` for every step; Thm 1–2 apply.
-- Untied: a stack with its own `K⁽ˡ⁾, Q⁽ˡ⁾, V⁽ˡ⁾` per layer `l` is the
-  update unrolled with per-step weights: deep unfolding (Hershey, Le Roux &
-  Weninger 2014). Thm 1–2 do not cover it.
-- The link to unfolding is ours; Ramsauer et al. do not draw it.
+```
+ξ_k⁺  = ∇_sΦ(s) X_k   ∈ ℝᵏ   # key half: retrieval
+ξ_v⁺  = ∇_sΦ(s) X_v   ∈ ℝᵛ   # value half: the same slot weights on the values
+```
+
+- First step, `ξ_v = 0`: the keys alone set the slot weights, and the value
+  half reads the values at them. One step settles a separated key: its
+  error falls as `exp(−βΔᵢ)` (Ramsauer et al. Thm 4–5).
+- The value half has no dynamics of its own, so it settles when the slot
+  weights do. Slot `i` holds both halves, so one weight multiplies its key
+  and its value (Krotov & Hopfield 2020: key and value neurons coupled
+  through memory neurons).
+- Later steps, `ξ_v ≠ 0`: slots whose values agree with `ξ_v` gain weight,
+  so values break ties that keys leave.
+- `v = 0` is the classic, autoassociative case: `X = X_k`, `ξ = ξ_k`.
+
+The MLP is this step with hidden units as slots (`L` = hidden width), keys
+`X_k = Uᵀ`, values `X_v = W`, and cue `ξ_k = y`, `ξ_v = 0`:
+
+```
+s     = y U                ∈ ℝᴸ
+Φ(s)  = Σᵢ F(sᵢ)           ∈ ℝ    # F′ = f, so ∂Φ/∂sᵢ = f(sᵢ) and ∇_sΦ = f(s)
+ξ_v⁺  = f(y U) W           ∈ ℝᵛ
+```
+
+SwiGLU gives each slot a gate key, column `i` of `G`, and scores it with the
+value half (Shazeer 2020); `silu(t) = t σ(t)`, `σ(t) = (1 + e⁻ᵗ)⁻¹`, `⊙`
+elementwise:
+
+```
+s_g        = y G + ξ_v Wᵀ           ∈ ℝᴸ
+s          = y U                    ∈ ℝᴸ
+Φ          = Σᵢ F(s_g,ᵢ) sᵢ         ∈ ℝ    # F′ = silu
+∇_{ξ_v} Φ  = (silu(s_g) ⊙ s) W      ∈ ℝᵛ   # chain rule through s_g
+ξ_v⁺       = η (silu(y G) ⊙ y U) W  ∈ ℝᵛ   # damped step: F(s_g) s is not convex; η absorbs into W
+```
+
+## 5. EBM
+
+Every row is section 3 or 4 with a choice of slots, `Φ`, `𝔽`; `ξ⁺ = ξᵗ⁺¹`.
+Transformer rows cue with `ξ_k` from the query token and `ξ_v = 0`.
+
+| slots `X_k`, `X_v` | cue `ξ_k` | `Φ(s)` | `∇_sΦ(s)` | `𝔽` | update | model | capacity |
+|---|---|---|---|---|---|---|---|
+| `X`, — | `ξ` | `½ ‖s‖²` | `s` | `{±1}` | `ξ⁺ = sgn(ξ Xᵀ X)` | classic Hopfield (Hopfield 1982) | `c / (4 log c)` all exact (McEliece et al. 1987); `≈ 0.138 c` with small errors (Amit et al. 1985) |
+| `X`, — | `ξ` | `½ ‖s‖²` | `s` | `ℝ` | `ξ⁺ = ξ Xᵀ X` | power iteration | `≤ 1` (a) |
+| `X`, — | `ξ` | `lse(s; β)` | `softmax(β s)` | `{±1}` | `ξ⁺ = sgn(softmax(β ξ Xᵀ) X)` | binary modern Hopfield | `2^(c/2)` (Demircigil et al. 2017; b) |
+| `X`, — | `ξ` | `lse(s; β)` | `softmax(β s)` | `ℝ` | `ξ⁺ = softmax(β ξ Xᵀ) X` | modern Hopfield (Ramsauer et al. 2020, eq. 2–3) | `≥ √δ · γ^((c−1)/4)`, approximate retrieval (Ramsauer et al. Thm 3) |
+| `X`, — | `ξ` | `max_{p ∈ ℙᴸ} p sᵀ − (1/2β) ‖p‖²` | `sparsemax(β s)` | `ℝ` | `ξ⁺ = sparsemax(β ξ Xᵀ) X` | sparse modern Hopfield (Hu et al. 2023) | `O(√δ · ζ^((c−1)/2))`, exact in one step (Santos et al. 2024, Prop. 3) |
+| `Y K`, `Y V` | `y Q` | `½ ‖s‖²` | `s` | `ℝ` | `ξ_v⁺ = y Q Kᵀ Yᵀ Y V` | linear attention (Katharopoulos et al. 2020; [gla.md](gla.md)) | `≈ k` pairs ([memory.md](memory.md)); `E` bounded only as in (a) |
+| `Y K`, `Y V` | `y Q` | `lse(s; β)` | `softmax(β s)` | `ℝ` | `ξ_v⁺ = softmax(β y Q Kᵀ Yᵀ) Y V` | attention (Vaswani et al. 2017) | as modern Hopfield, width `k` |
+| `Uᵀ`, `W` | `y` | `Σᵢ F(sᵢ)` | `f(s)` | `ℝ` | `ξ_v⁺ = f(y U) W` | MLP (Geva et al. 2021; section 4) | `∝ vⁿ⁻¹` for `F(t) = tⁿ` (Krotov & Hopfield 2016) |
+| `Uᵀ`, `W`; gate `Gᵀ` | `y` | `Σᵢ F(s_g,ᵢ) sᵢ` | section 4 | `ℝ` | `ξ_v⁺ = η (silu(y G) ⊙ y U) W` | SwiGLU MLP (Shazeer 2020; section 4) | — |
+
+Capacity: random patterns on a sphere stored with probability `1 − δ` unless
+stated; `γ`, `ζ` are constants from each proof.
+
+a. `ξᵗ = ξ⁰ (Xᵀ X)ᵗ` turns toward the top eigenvector of `Xᵀ X` from any
+   start: one attractor. `E` is bounded below only if `λ_max ≤ 1`, `λ_max`
+   the largest eigenvalue of `Xᵀ X`.
+b. Proved for one-bit-at-a-time updates, not the synchronous `sgn`.
+
+- Linear attention: `Q Kᵀ Yᵀ Y V = Q S`, `S = Σᵢ (yᵢ K)ᵀ (yᵢ V)`, the state
+  of [gla.md](gla.md).
+- Attention is Ramsauer et al. eq. 10 with their `W_K W_V` collapsed into
+  `V` (p. 5); `V = K Qᵀ` with the query token's state as the whole state
+  gives their tied layer. Their theorems govern the key half; attention's
+  `1/√k` is `β`.
+- MLP: hidden units fire independently, where attention's slots compete.
+  Convex when `f` is non-decreasing (ReLU).
+- `sparsemax` gives wrong slots exactly zero weight, so retrieval is exact
+  once `Δᵢ ≥ 1/β` (Santos et al. 2024, Prop. 2). Its gradient (Definitions)
+  is exact except where the support changes, so training needs no
+  straight-through estimator.
+
+## 6. Stack
+
+A transformer layer takes one step of each sublayer and adds the value half
+to the query token's state, each layer with its own weights:
+
+```
+y  ← y + softmax(β y Q Kᵀ Yᵀ) Y V   ∈ ℝᵛ   # attention; slots from every token's state
+y  ← y + f(y U) W                   ∈ ℝᵛ   # MLP; learned slots
+```
+
+- Per-layer weights make the stack the step unrolled: deep unfolding
+  (Hershey, Le Roux & Weninger 2014). No single energy covers it.
+- What the additions descend is the training loss ([resnet.md](resnet.md)).
+- Energy Transformer (Hoover et al. 2023) gets one energy by tying `V` to
+  `K, Q` and the MLP's values to its keys.
 
 ## Fixed points
 
-Paper form. Separation of pattern `i` from the rest decides which fixed point
-is reached:
+For the modern Hopfield row, `Δᵢ` decides which fixed point is reached;
+`x*ᵢ` is the fixed point nearest `xᵢ` (Ramsauer et al. §2, Lemmas A7, A12):
 
-```
-Δᵢ = xᵢᵀxᵢ − max_{j≠i} xᵢᵀxⱼ        ∈ ℝ         # eq. 5
-```
-
-| case | `softmax(β Xᵀξ')` | fixed point |
+| case | `softmax(β ξ Xᵀ)` | fixed point |
 |---|---|---|
-| no pattern separated | `≈ 1/L` | global mean of all `xᵢ` |
-| a cluster separated from the rest | spread over the cluster | metastable: cluster mean |
-| `xᵢ` well separated (large `βΔᵢ`) | `≈ onehot(i)` | `x*ᵢ ≈ xᵢ`: single-pattern retrieval |
+| no slot separated | `≈ 1/L` | global mean of all `xᵢ` |
+| a cluster separated | spread over the cluster | metastable: cluster mean |
+| `xᵢ` separated (large `βΔᵢ`) | all weight on slot `i` | `x*ᵢ ≈ xᵢ` |
 
 Larger `β` makes metastable states smaller.
 
 ## Claims
 
-Paper form; `f(ξ') = X softmax(β Xᵀξ')`.
+For the modern Hopfield row, `T(ξ) = softmax(β ξ Xᵀ) X` (Ramsauer et al.
+§2).
 
-- Capacity (Thm 3): `L ≥ √p · γ^((c−1)/4)` random patterns on a sphere of
-  radius `K√(c−1)`, with probability `1 − p` (paper: `N`, `d`, and `c` for
-  `γ`).
-  - `γ ≥ 3.1546` at `β = 1, K = 3, c = 20, p = 0.001`.
-  - `γ ≥ 1.3718` at `β = 1, K = 1, c = 75, p = 0.001`.
+- Capacity (Thm 3): `L ≥ √δ · γ^((c−1)/4)` random patterns on a sphere of
+  radius `ρ√(c−1)`, with probability `1 − δ`.
+  - `γ ≥ 3.1546` at `β = 1, ρ = 3, c = 20, δ = 0.001`.
+  - `γ ≥ 1.3718` at `β = 1, ρ = 1, c = 75, δ = 0.001`.
 - One update (Thm 4):
-  `‖f(ξ') − x*ᵢ‖ ≤ 2βLM²(L−1) exp(−β(Δᵢ − 2 max{‖ξ' − xᵢ‖, ‖x*ᵢ − xᵢ‖} M)) ‖ξ' − x*ᵢ‖`.
-- Retrieval error (Thm 5): `‖xᵢ − x*ᵢ‖ ≤ 2e(L−1) M exp(−βΔᵢ)`.
-
-Error falls exponentially in `βΔᵢ`, so one layer does the work of a
-converged iteration.
+  `‖T(ξ) − x*ᵢ‖ ≤ 2βL(maxⱼ ‖xⱼ‖)²(L−1) exp(−β(Δᵢ − 2 max{‖ξ − xᵢ‖, ‖x*ᵢ − xᵢ‖} maxⱼ ‖xⱼ‖)) ‖ξ − x*ᵢ‖`.
+- Retrieval error (Thm 5): `‖xᵢ − x*ᵢ‖ ≤ 2e(L−1) maxⱼ ‖xⱼ‖ exp(−βΔᵢ)`.
 
 ## Three layers (§3)
 
-| layer | stored `X` | state `ξ` | computes | stands in for |
+| layer | slots | cue | computes | stands in for |
 |---|---|---|---|---|
-| `Hopfield` | input or previous layer | input or previous layer | section 5 | self/cross attention |
-| `HopfieldPooling` | input set | learned static query | section 5, `Q ξ` a weight | pooling, MIL, LSTM summary |
-| `HopfieldLayer` | learned `X` (paper: `W_Kᵀ`) | input | `W softmax(β Xᵀ ξ)`, learned `W` (paper: `W_Vᵀ`) | fully connected layer, kNN, SVM, LVQ |
+| `Hopfield` | input or previous layer | input or previous layer | attention row | self/cross attention |
+| `HopfieldPooling` | input set | learned | attention row | pooling, MIL, LSTM summary |
+| `HopfieldLayer` | learned | input | `softmax(β ξ_k X_kᵀ) X_v` | fully connected layer, kNN, SVM, LVQ |
 
-- `HopfieldPooling` emits one vector per learned query, so a variable-size
-  set becomes a fixed-size one.
-- `HopfieldLayer` holds `X` as weights: `L` hidden units with a softmax
-  activation (Krotov & Hopfield 2020). `W` is free, not tied to `X`, so
-  values can be targets: `xᵢ = (inputᵢ, labelᵢ)` gives a soft kNN.
-- Extra knobs (§A.6): iterate the update, learn `β`, size `c` for
-  capacity, normalize patterns.
+`HopfieldLayer` with inputs as keys and labels as values is a soft kNN.
 
 ## Results (§4)
 
@@ -217,20 +261,19 @@ converged iteration.
 | UCI, 75 small datasets | `HopfieldLayer` | avg rank diff −3.92; SVM −3.23 (Table 2) |
 | drug design SIDER / BACE | `HopfieldLayer` | 0.672 / 0.902, SOTA |
 
-A BERT head's metastable size is `k`, the fewest softmax weights summing to
-0.90; classes split `k̄` at `L/2`, `L/8`, `L/32`.
+A head's metastable size is the fewest softmax weights summing to 0.90; the
+classes split its median at `L/2`, `L/8`, `L/32`.
 
 ## Place in the memory family
 
 ```
-classic Hopfield   S = X Xᵀ; read sgn(S ξ)               # operator row of memory.md: additive write, kᵢ = vᵢ = xᵢ
-modern Hopfield    keep X; read β X softmax(Xᵀ ξ)        # "everything, exact" cell of memory.md: attention
+classic Hopfield   ξ⁺  = sgn(ξ Xᵀ X)                  # memory.md operator row: keys = values = xᵢ
+modern Hopfield    ξ⁺  = softmax(β ξ Xᵀ) X            # memory.md "everything, exact" cell
 ```
 
-- Classic capacity `≈ 0.138 c` is memory.md's limit: a linear operator
-  holds about `c` pairs ([memory.md](memory.md)).
-- The exponential interaction escapes that limit; the price is an `L · c`
-  cache in place of a `c × c` state.
+Classic capacity `≈ 0.138 c` is memory.md's linear-operator limit of about
+`c` pairs ([memory.md](memory.md)); `lse` escapes it at the price of an
+`L · c` cache in place of a `c × c` state.
 
 This vignette omits the appendix proofs (A1–A12) and the per-dataset tables.
 
@@ -249,6 +292,9 @@ This vignette omits the appendix proofs (A1–A12) and the per-dataset tables.
   Computation. [doi:10.1162/08997660360581958](https://doi.org/10.1162/08997660360581958)
 - Hunter & Lange 2004. "A Tutorial on MM Algorithms." The American
   Statistician. [doi:10.1198/0003130042836](https://doi.org/10.1198/0003130042836)
+- De Leeuw & Lange 2009. "Sharp Quadratic Majorization in One Dimension."
+  Computational Statistics & Data Analysis.
+  [doi:10.1016/j.csda.2009.01.002](https://doi.org/10.1016/j.csda.2009.01.002)
 - Hershey, Le Roux & Weninger 2014. "Deep Unfolding: Model-Based Inspiration
   of Novel Deep Architectures." [arXiv:1409.2574](https://arxiv.org/abs/1409.2574)
 - Martins & Astudillo 2016. "From Softmax to Sparsemax: A Sparse Model of
@@ -261,10 +307,21 @@ This vignette omits the appendix proofs (A1–A12) and the per-dataset tables.
   [arXiv:1702.01929](https://arxiv.org/abs/1702.01929)
 - Vaswani et al. 2017. "Attention Is All You Need." NeurIPS.
   [arXiv:1706.03762](https://arxiv.org/abs/1706.03762)
+- Peters, Niculae & Martins 2019. "Sparse Sequence-to-Sequence Models."
+  ACL. [doi:10.18653/v1/P19-1146](https://doi.org/10.18653/v1/P19-1146)
+- Katharopoulos, Vyas, Pappas & Fleuret 2020. "Transformers are RNNs: Fast
+  Autoregressive Transformers with Linear Attention." ICML.
+  [arXiv:2006.16236](https://arxiv.org/abs/2006.16236)
+- Shazeer 2020. "GLU Variants Improve Transformer."
+  [arXiv:2002.05202](https://arxiv.org/abs/2002.05202)
 - Ramsauer et al. 2020. "Hopfield Networks is All You Need." ICLR 2021.
   [arXiv:2008.02217](https://arxiv.org/abs/2008.02217)
 - Krotov & Hopfield 2020. "Large Associative Memory Problem in Neurobiology
   and Machine Learning." ICLR 2021. [arXiv:2008.06996](https://arxiv.org/abs/2008.06996)
+- Geva, Schuster, Berant & Levy 2021. "Transformer Feed-Forward Layers Are
+  Key-Value Memories." EMNLP. [arXiv:2012.14913](https://arxiv.org/abs/2012.14913)
+- Hoover et al. 2023. "Energy Transformer." NeurIPS.
+  [arXiv:2302.07253](https://arxiv.org/abs/2302.07253)
 - Hu, Yang, Wu, Xu, Chen & Liu 2023. "On Sparse Modern Hopfield Model."
   NeurIPS. [arXiv:2309.12673](https://arxiv.org/abs/2309.12673)
 - Santos, Niculae, McNamee & Martins 2024. "Sparse and Structured Hopfield
