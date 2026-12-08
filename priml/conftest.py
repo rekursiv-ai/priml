@@ -12,6 +12,7 @@ from this module instead of repeating it, so the two cannot drift.
 from __future__ import annotations
 
 from contextlib import ExitStack
+from functools import partial
 from typing import TYPE_CHECKING, Protocol, cast
 
 import random
@@ -32,7 +33,7 @@ from priml.testing.fixtures import cleanup_cuda, placed_factories
 if TYPE_CHECKING:
     from collections.abc import Generator, Mapping
 
-    from priml.distributed.testing import WarmPoolGetter
+    from priml.distributed.testing import WarmPoolGetter, WorkerPool
 
 
 class _BitGenerator(Protocol):
@@ -153,13 +154,14 @@ def seed_rng() -> None:
 
 @pytest.fixture(scope="session")
 def warm_pools() -> Generator[WarmPoolGetter]:
-    """Yield a getter for session-cached, reused distributed ``WorkerPool``s.
+    """Yield a getter for a session-cached, reused distributed ``WorkerPool``.
 
-    Tests sharing a mesh shape reuse one warm pool keyed on ``mesh_dims``,
-    paying the ~1.8s ``WorkerPool`` spawn once per shape per xdist worker
-    instead of once per test. Reuse is safe only because every dispatched
-    worker fn catches its own exceptions, reseeds RNG, and resets any
-    process-global it touches.
+    Consecutive tests sharing a mesh shape reuse one warm pool keyed on
+    ``mesh_dims``, paying the ~1.8s ``WorkerPool`` spawn once per run of that
+    shape instead of once per test. One pool is live at a time: each rank holds
+    torch, so asking for another shape closes the last one's. Reuse is safe
+    only because every dispatched worker fn catches its own exceptions, reseeds
+    RNG, and resets any process-global it touches.
 
     Yields:
       get_pool: Maps ``mesh_dims`` to a live, entered ``WorkerPool``.
@@ -171,14 +173,21 @@ def warm_pools() -> Generator[WarmPoolGetter]:
         WorkerPool,
     )
 
-    pools: dict[tuple[tuple[str, int], ...], WorkerPool] = {}
     with ExitStack() as stack:
+        yield partial(_live_pool, stack=stack, live={}, config=WorkerPool.Config)
 
-        def get_pool(mesh_dims: Mapping[str, int]) -> WorkerPool:
-            key = tuple(mesh_dims.items())
-            if key not in pools:
-                made = WorkerPool.Config(mesh_dims=dict(mesh_dims)).make()
-                pools[key] = stack.enter_context(made)
-            return pools[key]
 
-        yield get_pool
+def _live_pool(
+    mesh_dims: Mapping[str, int],
+    *,
+    stack: ExitStack,
+    live: dict[tuple[tuple[str, int], ...], WorkerPool],
+    config: type[WorkerPool.Config],
+) -> WorkerPool:
+    """Return the warm pool for ``mesh_dims``, first closing another mesh's."""
+    key = tuple(mesh_dims.items())
+    if key not in live:
+        stack.close()
+        live.clear()
+        live[key] = stack.enter_context(config(mesh_dims=dict(mesh_dims)).make())
+    return live[key]

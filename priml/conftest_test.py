@@ -48,9 +48,10 @@ class _Pool:
         _LOG.append(f"exit {self.mesh_dims}")
 
 
-def test_warm_pools_reuses_one_pool_per_mesh_and_closes_each_at_the_end(
+def test_warm_pools_keeps_one_pool_live_and_closes_it_for_another_mesh(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Every rank of a pool holds torch: two live meshes held 2.1 GiB, one 1.3 GiB."""
     monkeypatch.setattr(testing, "WorkerPool", _Pool)
     _LOG.clear()
     fixture = cast(
@@ -61,13 +62,19 @@ def test_warm_pools_reuses_one_pool_per_mesh_and_closes_each_at_the_end(
     get_pool = next(fixture)
     first = get_pool({"dp": 2})
     assert get_pool({"dp": 2}) is first
-    other = get_pool({"dp": 1, "tp": 2})
-    assert other is not first
-    assert _LOG == ["enter {'dp': 2}", "enter {'dp': 1, 'tp': 2}"]
+    assert get_pool({"dp": 1, "tp": 2}) is not first
+    assert get_pool({"dp": 2}) is not first
+    assert _LOG == [
+        "enter {'dp': 2}",
+        "exit {'dp': 2}",
+        "enter {'dp': 1, 'tp': 2}",
+        "exit {'dp': 1, 'tp': 2}",
+        "enter {'dp': 2}",
+    ]
 
     with pytest.raises(StopIteration):
         next(fixture)
-    assert _LOG[2:] == ["exit {'dp': 1, 'tp': 2}", "exit {'dp': 2}"]
+    assert _LOG[5:] == ["exit {'dp': 2}"]
 
 
 if __name__ == "__main__":
