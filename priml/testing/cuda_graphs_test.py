@@ -261,6 +261,7 @@ def test_the_stand_ins_put_cuda_on_the_cpu(monkeypatch: pytest.MonkeyPatch) -> N
     assert isinstance(graph, FakeGraph)
     assert graph.keep_graph
     assert graph.pool() == (0, id(graph))
+    assert torch.cuda.graph_pool_handle() == (0, 0)
     assert torch.cuda.default_generators[0] is torch.default_generator
     assert isinstance(torch.cuda.current_stream(), FakeStream)
     assert isinstance(torch.cuda.default_stream(0), FakeStream)
@@ -277,6 +278,21 @@ def test_the_stand_ins_put_cuda_on_the_cpu(monkeypatch: pytest.MonkeyPatch) -> N
     assert torch.arange(2).tolist() == [0, 1]
     assert Tensor.tolist(torch.arange(2)) == [0, 1]
     assert torch.arange(2).numpy().tolist() == [0, 1]
+
+
+def test_seeding_on_a_live_multi_gpu_host_seeds_the_stand_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker that already holds a context on two GPUs seeds the CPU's generator."""
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    # ``manual_seed_all`` counts devices through its own module's binding.
+    monkeypatch.setattr(torch.cuda.random, "device_count", lambda: 2)
+    cpu_cuda_graphs(monkeypatch)
+
+    torch.manual_seed(5)
+    assert torch.cuda.default_generators[0].initial_seed() == 5
+    torch.cuda.manual_seed(6)
+    assert torch.cuda.default_generators[0].initial_seed() == 6
 
 
 def _no_meta_run(*args: object) -> object:

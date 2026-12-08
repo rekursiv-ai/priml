@@ -29,40 +29,33 @@ else:
 
 
 @pytest.fixture(autouse=True)
-def cleanup_cuda() -> Generator[None]:
+def cleanup_cuda(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Reclaim CUDA memory symmetrically around each test (no-op on CPU).
 
     Only acts when torch is already imported: a test that never loaded torch
     has no CUDA cache to reclaim, and importing it here would make torch a
-    dependency of every test the autouse scope reaches.
+    dependency of every test the autouse scope reaches. Initialization is a
+    flag read, so no test probes the driver merely by running.
 
-    Teardown runs BEFORE ``monkeypatch`` undoes the test's patches, so a test
-    that fakes CUDA state is still faked here. Reading a seam the test controls
-    is therefore a live hazard, and so is trusting a stale setup-time snapshot
-    over it -- the gate below reads both.
+    Teardown first undoes the test's ``monkeypatch``. ``isolate_user_dirs``
+    creates it before this fixture, so it would otherwise unwind only after
+    this teardown, and ``synchronize`` reads ``is_initialized`` and
+    ``current_device`` through the very module a test fakes: a faked device 2
+    was an invalid ordinal on a two-GPU host whose worker held a context.
+
+    Args:
+      monkeypatch: The test's own patcher, undone before the teardown reclaim.
 
     Yields:
-      item: Each yielded value.
+      None: Control to the test.
 
     """
-    if "torch" not in sys.modules:
-        yield
-        if _cuda_is_initialized() and torch.cuda.is_available():
-            # Torch first imported by the test body: reclaim only if that import
-            # path actually created a context.
-            _cuda_reclaimer()()
-        return
-    # Bound before the test's patches: a test faking `is_initialized()` True on a
-    # CPU-only host must not reach `synchronize`. Initialization is a flag read,
-    # so no test probes the driver merely by running.
-    really_initialized = torch.cuda.is_initialized
-    reclaim = _cuda_reclaimer()
-    if really_initialized():
-        reclaim()
+    if _cuda_is_initialized():
+        _reclaim_cuda()
     yield
-    # A live `is_available()` too: a test that faked CUDA away is still faked here.
-    if really_initialized() and torch.cuda.is_available():
-        reclaim()
+    monkeypatch.undo()
+    if _cuda_is_initialized():
+        _reclaim_cuda()
 
 
 @contextmanager
@@ -179,19 +172,11 @@ def placed_factories() -> Callable[[ModuleType], TorchFunctionMode]:
 
 
 def _cuda_is_initialized() -> bool:
-    """Report whether a real CUDA context exists in this process."""
+    """Report whether a CUDA context exists in this process."""
     return "torch" in sys.modules and torch.cuda.is_initialized()
 
 
-# Bound now because a test's `monkeypatch` of these is still in place at this fixture's
-# teardown, and a fake taking other arguments would fail the test on any host with an
-# initialized GPU.
-def _cuda_reclaimer() -> Callable[[], None]:
-    """Return what synchronizes and empties the CUDA cache; callers gate on CUDA."""
-    synchronize, empty_cache = torch.cuda.synchronize, torch.cuda.empty_cache
-
-    def reclaim() -> None:
-        synchronize()
-        empty_cache()
-
-    return reclaim
+def _reclaim_cuda() -> None:
+    """Synchronize the current device and empty the CUDA cache; callers gate on CUDA."""
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()

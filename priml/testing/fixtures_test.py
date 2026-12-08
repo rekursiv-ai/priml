@@ -221,63 +221,46 @@ def test_the_late_import_recheck_does_not_move_when_a_test_claims_a_device(
     assert not fixtures._cuda_is_initialized()
 
 
-@pytest.mark.parametrize(
-    ("initialized", "available_at_teardown", "calls_at_setup", "reason"),
-    [
-        (False, True, 0, "teardown synchronized without ever creating a CUDA context"),
-        (True, False, 1, "teardown synchronized against a device faked as unavailable"),
-    ],
-    ids=["no-context-was-created", "test-faked-cuda-away"],
-)
-def test_cleanup_cuda_teardown_skips_synchronize(
+def test_cleanup_cuda_reclaims_only_after_the_tests_fakes_are_undone(
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    initialized: bool,
-    available_at_teardown: bool,
-    calls_at_setup: int,
-    reason: str,
 ) -> None:
-    """Teardown reclaims only when every seam agrees CUDA is really usable.
+    """A test's fake device never reaches teardown's ``synchronize``.
 
-    Two ways that fails, one per case. Without a context, a teardown
-    ``synchronize()`` forces CUDA's lazy init on a host the test never touched,
-    which can raise. With a context but ``is_available()`` faked False, it
-    resolves a device index against the fake -- and ``monkeypatch`` undoes the
-    test's patches only AFTER teardown, so the fake is still live here.
-
-    Asserting on ``call_count`` rather than on a raised exception is deliberate:
-    it still fails if the call is made and its error swallowed.
+    On a two-GPU host whose worker already held a context, a test faking
+    ``current_device`` as 2, or ``is_available`` as a driver probe that fails,
+    failed in this teardown rather than in its own body.
     """
-    synchronize = MagicMock()
+    seen: list[tuple[object, object]] = []
+
+    def synchronize() -> None:
+        seen.append((torch.cuda.current_device, torch.cuda.is_available))
+
+    real = (torch.cuda.current_device, torch.cuda.is_available)
     monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
     monkeypatch.setattr(torch.cuda, "empty_cache", MagicMock())
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: initialized)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    with monkeypatch.context() as tests_own:
+        gen = _start_cleanup_cuda(tests_own)
+        tests_own.setattr(torch.cuda, "current_device", lambda: 2)
+        tests_own.setattr(
+            torch.cuda,
+            "is_available",
+            MagicMock(side_effect=AssertionError("asked the driver")),
+        )
+        with pytest.raises(StopIteration):
+            next(gen)
 
+    assert seen == [real, real]
+
+
+def _start_cleanup_cuda(tests_own: pytest.MonkeyPatch) -> Generator[None, None, None]:
+    """Run ``cleanup_cuda`` setup and return the generator paused at its yield."""
     # pytest's own accessor for a fixture's underlying function; no public
     # equivalent, and its return type is Callable[..., Any] (pytest's stub,
     # not ours) -- cast to what cleanup_cuda actually returns, then verify it.
     gen = cast(
         Generator[None, None, None],
-        fixtures.cleanup_cuda._get_wrapped_function()(),
-    )
-    next(gen)
-    assert synchronize.call_count == calls_at_setup, (
-        "setup synchronized without a CUDA context to reclaim"
-    )
-
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: available_at_teardown)
-    with pytest.raises(StopIteration):
-        next(gen)
-
-    assert synchronize.call_count == calls_at_setup, reason
-
-
-def _start_cleanup_cuda() -> Generator[None, None, None]:
-    """Run ``cleanup_cuda`` setup and return the generator paused at its yield."""
-    gen = cast(
-        Generator[None, None, None],
-        fixtures.cleanup_cuda._get_wrapped_function()(),
+        fixtures.cleanup_cuda._get_wrapped_function()(tests_own),
     )
     next(gen)
     return gen
@@ -298,7 +281,7 @@ def test_cleanup_cuda_reclaims_at_setup_and_teardown_with_a_live_context(
 ) -> None:
     synchronize = _fake_cuda(monkeypatch)
 
-    gen = _start_cleanup_cuda()
+    gen = _start_cleanup_cuda(pytest.MonkeyPatch())
     assert synchronize.call_count == 1
     with pytest.raises(StopIteration):
         next(gen)
@@ -307,32 +290,29 @@ def test_cleanup_cuda_reclaims_at_setup_and_teardown_with_a_live_context(
 
 
 @pytest.mark.parametrize(
-    ("initialized", "available", "expected_calls"),
-    [(True, True, 1), (True, False, 0), (False, True, 0)],
-    ids=["context-created", "test-faked-cuda-away", "no-context"],
+    "initialized",
+    [True, False],
+    ids=["context-created", "no-context"],
 )
 def test_cleanup_cuda_rechecks_when_torch_arrives_during_the_test(
     monkeypatch: pytest.MonkeyPatch,
     *,
     initialized: bool,
-    available: bool,
-    expected_calls: int,
 ) -> None:
     """Torch imported by the test body: reclaim only if a context now exists."""
     synchronize = _fake_cuda(monkeypatch)
     real_torch = sys.modules["torch"]
     monkeypatch.delitem(sys.modules, "torch")
 
-    gen = _start_cleanup_cuda()
+    gen = _start_cleanup_cuda(pytest.MonkeyPatch())
     assert synchronize.call_count == 0
 
     monkeypatch.setitem(sys.modules, "torch", real_torch)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: initialized)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: available)
     with pytest.raises(StopIteration):
         next(gen)
 
-    assert synchronize.call_count == expected_calls
+    assert synchronize.call_count == int(initialized)
 
 
 def test_cleanup_cuda_never_queries_availability_without_a_context(
@@ -343,32 +323,27 @@ def test_cleanup_cuda_never_queries_availability_without_a_context(
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_available", available)
     monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
-    gen = _start_cleanup_cuda()
+    gen = _start_cleanup_cuda(pytest.MonkeyPatch())
     with pytest.raises(StopIteration):
         next(gen)
     available.assert_not_called()
     synchronize.assert_not_called()
 
 
-@pytest.mark.parametrize("available", [False, True])
 def test_cleanup_cuda_reclaims_a_context_first_created_by_the_body(
     monkeypatch: pytest.MonkeyPatch,
-    available: bool,
 ) -> None:
     real_is_initialized = torch.cuda.is_initialized
     synchronize = _fake_cuda(monkeypatch)
     monkeypatch.setattr(torch.cuda, "is_initialized", real_is_initialized)
     monkeypatch.setattr(torch.cuda, "_initialized", False)
-    gen = _start_cleanup_cuda()
+    gen = _start_cleanup_cuda(pytest.MonkeyPatch())
     synchronize.assert_not_called()
     # The body creates the context: the real flag flips, not a faked accessor.
     monkeypatch.setattr(torch.cuda, "_initialized", True)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: available)
     with pytest.raises(StopIteration):
         next(gen)
-    assert synchronize.call_count == int(available)
-    # This test's own cleanup_cuda reads the same flag before monkeypatch undoes it.
-    monkeypatch.setattr(torch.cuda, "_initialized", False)
+    assert synchronize.call_count == 1
 
 
 _UNPLACED: Final = {
