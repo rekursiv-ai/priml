@@ -4,15 +4,16 @@ Ramsauer et al., "Hopfield Networks is All You Need", arXiv:2008.02217v3,
 §2–4. Code: [ml-jku/hopfield-layers](https://github.com/ml-jku/hopfield-layers).
 
 Classic Hopfield, modern Hopfield, linear and softmax attention, and the MLP
-are each one majorization-minimization (MM) step on one energy; they differ in
-the score function `Φ`, the domain `𝔽`, and what the slots hold. Millidge
+are each one majorization-minimization (MM) step on an energy of one form;
+they differ in the score function `Φ`, the domain `𝔽`, and what the slots
+hold. A stack of them does not descend one energy (section 6). Millidge
 et al. (2022, §4) derive classic and modern Hopfield from one energy, and
 Ramsauer et al. (eq. 10) attention. Hyper-SET (Hu, Zou & Xu 2025, App. G.1)
 derives linear attention and feedforward layers from energies with tied
 weights; CEM (Xu et al. 2026, §2) derives attention with key tied to value,
 and a gated MLP with up and down projections tied. We are unsure of a
 reference that treats the untied layers here (attention's `V`, the MLP,
-SwiGLU) as steps on one energy.
+SwiGLU) as steps on an energy of this form.
 
 The energy is the dense associative memory's `−Σᵢ F(ξ xᵢᵀ)`, for an
 interaction function `F : ℝ → ℝ` (Krotov & Hopfield 2016), with a norm
@@ -176,8 +177,10 @@ Hopfield (2020), with visible and hidden neurons, and Millidge et al. (2022,
 §3.5), with a projection matrix differing from the memory matrix but no
 energy for it.
 
-The MLP is this step with hidden units as slots (`L` = hidden width), keys
-`X_k = Uᵀ`, values `X_v = W`, and cue `ξ_k = y`, `ξ_v = 0`. Geva et al.
+A transformer token's state `y` supplies the cue, and the value half is added
+back to `y`; written in `y`, `ξ` drops out. The MLP is this step with hidden
+units as slots (`L` = hidden width), keys `X_k = Uᵀ`, values `X_v = W`, and
+cue `y`. Geva et al.
 (2021) read the MLP as a key–value memory; Energy Transformer (Hoover et al.
 2023) and Hyper-SET (App. G.1, Table 19) derive it from energies with values
 tied to keys. For this untied step we are unsure of a reference:
@@ -185,7 +188,7 @@ tied to keys. For this untied step we are unsure of a reference:
 ```
 s     = y U                ∈ ℝᴸ
 Φ(s)  = Σᵢ F(sᵢ)           ∈ ℝ    # F′ = f, so ∂Φ/∂sᵢ = f(sᵢ) and ∇_sΦ = f(s)
-ξ_v⁺  = f(y U) W           ∈ ℝᵛ
+y     ← y + f(y U) W       ∈ ℝᵛ
 ```
 
 SwiGLU gives each slot a gate key, column `i` of `G`, and scores it with the
@@ -196,29 +199,33 @@ energy `−(W h)ᵀ ϕ(V x)`, with gate `W` free but up and down projections tie
 below, with the value half in the gate score, we are unsure of a reference:
 
 ```
-s_g        = y G + ξ_v Wᵀ           ∈ ℝᴸ
-s          = y U                    ∈ ℝᴸ
-Φ          = Σᵢ F(s_g,ᵢ) sᵢ         ∈ ℝ    # F′ = silu
-∇_{ξ_v} Φ  = (silu(s_g) ⊙ s) W      ∈ ℝᵛ   # chain rule through s_g
-ξ_v⁺       = η (silu(y G) ⊙ y U) W  ∈ ℝᵛ   # damped step: F(s_g) s is not convex; η absorbs into W
+s_g        = y G + ξ_v Wᵀ               ∈ ℝᴸ
+s          = y U                        ∈ ℝᴸ
+Φ          = Σᵢ F(s_g,ᵢ) sᵢ             ∈ ℝ    # F′ = silu
+∇_{ξ_v} Φ  = (silu(s_g) ⊙ s) W          ∈ ℝᵛ   # chain rule through s_g
+y          ← y + η (silu(y G) ⊙ y U) W  ∈ ℝᵛ   # damped step from ξ_v = 0: F(s_g) s is not convex; η absorbs into W
 ```
+
+SwiGLU keeps `ξ_v` in its energy: the value half enters the gate score. The
+step taken starts from `ξ_v = 0`.
 
 ## 5. EBM
 
 Every row is section 3 or 4 with a choice of slots, `Φ`, `𝔽`; `ξ⁺ = ξᵗ⁺¹`.
-Transformer rows cue with `ξ_k` from the query token and `ξ_v = 0`.
+Transformer rows are written in the token state `y`: the cue is built from
+`y`, and the value half is added to `y`.
 
-| slots `X_k`, `X_v` | cue `ξ_k` | `Φ(s)` | `∇_sΦ(s)` | `𝔽` | update | model | capacity |
+| slots `X_k`, `X_v` | cue | `Φ(s)` | `∇_sΦ(s)` | `𝔽` | update | model | capacity |
 |---|---|---|---|---|---|---|---|
 | `X`, — | `ξ` | `½ ‖s‖²` | `s` | `{±1}` | `ξ⁺ = sgn(ξ Xᵀ X)` | classic Hopfield (Hopfield 1982) | `c / (4 log c)` all exact (McEliece et al. 1987); `≈ 0.138 c` with small errors (Amit et al. 1985) |
 | `X`, — | `ξ` | `½ ‖s‖²` | `s` | `ℝ` | `ξ⁺ = ξ Xᵀ X` | power iteration (von Mises & Pollaczek-Geiringer 1929) | `≤ 1` (a) |
 | `X`, — | `ξ` | `lse(s; β)` | `softmax(β s)` | `{±1}` | `ξ⁺ = sgn(softmax(β ξ Xᵀ) X)` | binary modern Hopfield | `2^(c/2)` (Demircigil et al. 2017; b) |
 | `X`, — | `ξ` | `lse(s; β)` | `softmax(β s)` | `ℝ` | `ξ⁺ = softmax(β ξ Xᵀ) X` | modern Hopfield (Ramsauer et al. 2020, eq. 2–3) | `≥ √δ · γ^((c−1)/4)`, approximate retrieval (Ramsauer et al. Thm 3) |
 | `X`, — | `ξ` | `max_{p ∈ ℙᴸ} p sᵀ − (1/2β) ‖p‖²` | `sparsemax(β s)` | `ℝ` | `ξ⁺ = sparsemax(β ξ Xᵀ) X` | sparse modern Hopfield (Hu et al. 2023) | `O(√δ · ζ^((c−1)/2))`, exact in one step (Santos et al. 2024, Prop. 3) |
-| `Y K`, `Y V` | `y Q` | `½ ‖s‖²` | `s` | `ℝ` | `ξ_v⁺ = y Q Kᵀ Yᵀ Y V` | linear attention (Katharopoulos et al. 2020; [gla.md](gla.md)) | `≈ k` pairs (Schlag et al. 2021, §4.1; [memory.md](memory.md)); `E` bounded only as in (a) |
-| `Y K`, `Y V` | `y Q` | `lse(s; β)` | `softmax(β s)` | `ℝ` | `ξ_v⁺ = softmax(β y Q Kᵀ Yᵀ) Y V` | attention (Vaswani et al. 2017) | as modern Hopfield, width `k` (Ramsauer et al. Thm 3 with `c = k`) |
-| `Uᵀ`, `W` | `y` | `Σᵢ F(sᵢ)` | `f(s)` | `ℝ` | `ξ_v⁺ = f(y U) W` | MLP (Geva et al. 2021; section 4) | `∝ vⁿ⁻¹` for `F(t) = tⁿ` (Krotov & Hopfield 2016) |
-| `Uᵀ`, `W`; gate `Gᵀ` | `y` | `Σᵢ F(s_g,ᵢ) sᵢ` | section 4 | `ℝ` | `ξ_v⁺ = η (silu(y G) ⊙ y U) W` | SwiGLU MLP (Shazeer 2020; section 4) | unsure of a reference |
+| `Y K`, `Y V` | `y Q` | `½ ‖s‖²` | `s` | `ℝ` | `y ← y + y Q Kᵀ Yᵀ Y V` | linear attention (Katharopoulos et al. 2020; [gla.md](gla.md)) | `≈ k` pairs (Schlag et al. 2021, §4.1; [memory.md](memory.md)); `E` bounded only as in (a) |
+| `Y K`, `Y V` | `y Q` | `lse(s; β)` | `softmax(β s)` | `ℝ` | `y ← y + softmax(β y Q Kᵀ Yᵀ) Y V` | attention (Vaswani et al. 2017) | as modern Hopfield, width `k` (Ramsauer et al. Thm 3 with `c = k`) |
+| `Uᵀ`, `W` | `y` | `Σᵢ F(sᵢ)` | `f(s)` | `ℝ` | `y ← y + f(y U) W` | MLP (Geva et al. 2021; section 4) | `∝ vⁿ⁻¹` for `F(t) = tⁿ` (Krotov & Hopfield 2016) |
+| `Uᵀ`, `W`; gate `Gᵀ` | `y` | `Σᵢ F(s_g,ᵢ) sᵢ` | section 4 | `ℝ` | `y ← y + η (silu(y G) ⊙ y U) W` | SwiGLU MLP (Shazeer 2020; section 4) | unsure of a reference |
 
 Capacity: random patterns on a sphere stored with probability `1 − δ` unless
 stated; `γ`, `ζ` are constants from each proof.
@@ -265,8 +272,18 @@ y  ← y + softmax(β y Q Kᵀ Yᵀ) Y V   ∈ ℝᵛ   # attention; slots from 
 y  ← y + f(y U) W                   ∈ ℝᵛ   # MLP; learned slots
 ```
 
-- Per-layer weights make the stack the step unrolled: deep unfolding
-  (Hershey, Le Roux & Weninger 2014). No single energy covers it.
+- Each sublayer is a downhill step on its own energy: that layer's weights,
+  and slots built from the current `Y`. The next layer has new weights and
+  new slots, and restarts from `ξ_v = 0`, so no one energy falls through the
+  stack.
+- Alone, that is a weak claim: any update `u` is the one-step minimizer of
+  some energy chosen for its layer, `½ ‖ξ_v − u‖²`. The content is the
+  energy's form, which carries the results above for one lookup (Ramsauer et
+  al. Thm 3–5).
+- So the stack is not a deep unfolding of one energy. Unfolding starts from
+  one objective, unrolls its iterations, and then unties them (Hershey, Le
+  Roux & Weninger 2014); a trained transformer's weights need not carry any
+  one objective's structure. We are unsure of a reference for this claim.
 - What the additions descend is the training loss (Jastrzębski et al.
   2018; [resnet.md](resnet.md)).
 - Energy Transformer (Hoover et al. 2023) gets one energy by tying `V` to
