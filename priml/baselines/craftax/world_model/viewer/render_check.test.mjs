@@ -1,4 +1,4 @@
-// Drives headless Chrome at render_check.mjs's default path, one launch per test.
+// Drives render_check.mjs's default Chrome headless, one launch per test.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";

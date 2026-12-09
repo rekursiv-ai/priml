@@ -12,6 +12,7 @@
 // or logs an error, or when any game fails to load or draws a blank board.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { defaultChrome } from "../../chrome.mjs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -154,8 +155,7 @@ async function seekColours(chrome, fraction) {
 
 async function main() {
   const args = process.argv.slice(2);
-  let binary = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-  if (args[0] === "--chrome") binary = args.splice(0, 2)[1];
+  const binary = args[0] === "--chrome" ? args.splice(0, 2)[1] : defaultChrome();
   const [out, ...pages] = args;
   if (!binary || !out || !pages.length) {
     console.error("Usage: node render_check.mjs [--chrome PATH] OUT_DIR PAGE.html...");
