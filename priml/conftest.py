@@ -15,6 +15,7 @@ from contextlib import ExitStack
 from functools import partial
 from typing import TYPE_CHECKING, Protocol, cast
 
+import logging
 import random
 import sys
 
@@ -34,6 +35,9 @@ if TYPE_CHECKING:
     from collections.abc import Generator, Mapping
 
     from priml.distributed.testing import WarmPoolGetter, WorkerPool
+
+
+_logger = logging.getLogger(__name__)
 
 
 class _BitGenerator(Protocol):
@@ -187,7 +191,12 @@ def _live_pool(
     """Return the warm pool for ``mesh_dims``, first closing another mesh's."""
     key = tuple(mesh_dims.items())
     if key not in live:
-        stack.close()
         live.clear()
+        # The old pool belongs to an earlier test; its teardown failing must not
+        # fail this one, which asked only for a new mesh.
+        try:
+            stack.close()
+        except Exception:
+            _logger.exception("Closing the previous warm pool failed.")
         live[key] = stack.enter_context(config(mesh_dims=dict(mesh_dims)).make())
     return live[key]

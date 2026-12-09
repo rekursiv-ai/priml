@@ -251,14 +251,15 @@ class WorkerPool:
                     msg = "worker exited before dispatch ack"
                     raise _WorkerDiedError(msg) from None
 
+    # A respawn that failed leaves no queue and no ranks: it killed the old ones
+    # and started none. Raising here then failed whichever caller closed the pool,
+    # the next test of another mesh shape under ``warm_pools``.
     def terminate(self) -> None:
-        """Terminate the workers."""
-        if self.queue is None:
-            raise ValueError("Expected self.queue is not None.")
-        if self.processes is None:
-            raise ValueError("Expected self.processes is not None.")
-        self.queue.put(None)
-        self._kill_all(self.processes)
+        """Send the stop sentinel and stop whatever ranks the pool still has."""
+        if self.queue is not None:
+            self.queue.put(None)
+        if self.processes is not None:
+            self._kill_all(self.processes)
 
     # A wedged worker (stuck in ``init_process_group`` or a user ``fn``) would block an
     # unbounded ``join`` forever, so each child is given a grace period and then force-
