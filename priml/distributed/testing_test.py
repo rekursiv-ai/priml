@@ -858,6 +858,24 @@ def test_bindable_port_selection_retries_a_stolen_candidate(
         holder.close()
 
 
+def test_port_selection_gives_up_when_every_candidate_is_held() -> None:
+    holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    holder.bind(("", 0))
+    holder.listen(1)
+    held_port = cast(tuple[str, int], holder.getsockname())[1]
+    try:
+        with (
+            patch.object(WorkerPool, "find_free_port", staticmethod(lambda: held_port)),
+            pytest.raises(
+                RuntimeError,
+                match=r"^could not secure a bindable rendezvous port for \{'r': 2\}$",
+            ),
+        ):
+            WorkerPool(WorkerPool.Config(mesh_dims={"r": 2}))._pick_bindable_port()
+    finally:
+        holder.close()
+
+
 def test_port_selection_sees_a_holder_on_a_non_loopback_address() -> None:
     """A port held on ANY local address must not be offered as free.
 
@@ -982,27 +1000,42 @@ def test_await_dispatch_ack_reports_exact_error_when_ack_queue_is_missing() -> N
     assert error.value.args == ("Expected self.ack_queue is not None.",)
 
 
-def test_terminate_reports_exact_error_when_queue_is_missing() -> None:
-    with pytest.raises(
-        ValueError,
-        match=re.escape("Expected self.queue is not None."),
-    ) as error:
-        WorkerPool(WorkerPool.Config(mesh_dims={"r": 1})).terminate()
-
-    assert error.value.args == ("Expected self.queue is not None.",)
-
-
-def test_terminate_reports_exact_error_when_processes_are_missing() -> None:
+def test_exit_after_a_failed_respawn_stops_nothing_and_raises_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The failed respawn already killed the old ranks and started none."""
+    stale = _ProcessMock()
+    stale.is_alive.return_value = False
     pool = WorkerPool(WorkerPool.Config(mesh_dims={"r": 1}))
+    pool.processes = [cast(PoolWorker, stale)]
     pool.queue = cast("tm.Queue[bytes | None]", MagicMock())
+    monkeypatch.setattr(WorkerPool, "_RENDEZVOUS_ATTEMPTS", 0)
+    with pytest.raises(RuntimeError, match=r"failed to rendezvous$"):
+        pool._respawn()
 
-    with pytest.raises(
-        ValueError,
-        match=re.escape("Expected self.processes is not None."),
-    ) as error:
-        pool.terminate()
+    assert pool.__exit__(None, None, None) is False
+    stale.join.assert_called_once_with(timeout=WorkerPool._JOIN_TIMEOUT_SEC)
 
-    assert error.value.args == ("Expected self.processes is not None.",)
+
+def test_terminate_stops_ranks_it_still_has_without_a_queue() -> None:
+    proc = _ProcessMock()
+    proc.is_alive.return_value = False
+    pool = WorkerPool(WorkerPool.Config(mesh_dims={"r": 1}))
+    pool.processes = [cast(PoolWorker, proc)]
+
+    pool.terminate()
+
+    proc.join.assert_called_once_with(timeout=WorkerPool._JOIN_TIMEOUT_SEC)
+
+
+def test_terminate_sends_the_stop_sentinel_without_ranks() -> None:
+    commands: queue_mod.Queue[bytes | None] = queue_mod.Queue()
+    pool = WorkerPool(WorkerPool.Config(mesh_dims={"r": 1}))
+    pool.queue = cast("tm.Queue[bytes | None]", commands)
+
+    pool.terminate()
+
+    assert commands.get_nowait() is None
 
 
 if __name__ == "__main__":

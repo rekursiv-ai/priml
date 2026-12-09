@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Self, cast, override
 
 import pytest
 
@@ -75,6 +75,67 @@ def test_warm_pools_keeps_one_pool_live_and_closes_it_for_another_mesh(
     with pytest.raises(StopIteration):
         next(fixture)
     assert _LOG[5:] == ["exit {'dp': 2}"]
+
+
+class _DeadPool(_Pool):
+    """A pool whose respawn failed: closing it raised, as ``terminate`` once did."""
+
+    @override
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc_val, exc_tb
+        _LOG.append(f"exit {self.mesh_dims}")
+        raise ValueError("Expected self.queue is not None.")
+
+
+class _DyingFirstPool(_Pool):
+    """Makes a ``_DeadPool`` first, then live ``_Pool``s."""
+
+    class Config(_Pool.Config):
+        made = 0
+
+        @override
+        def make(self) -> _Pool:
+            type(self).made += 1
+            kind = _DeadPool if type(self).made == 1 else _Pool
+            return kind(self.mesh_dims)
+
+
+def test_warm_pools_drops_a_dead_pool_when_another_mesh_is_asked_for(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Closing the last test's dead pool must not fail the next test, or linger."""
+    monkeypatch.setattr(testing, "WorkerPool", _DyingFirstPool)
+    monkeypatch.setattr(_DyingFirstPool.Config, "made", 0)
+    _LOG.clear()
+    fixture = cast(
+        "Generator[WarmPoolGetter]",
+        conftest.warm_pools._get_wrapped_function()(),
+    )
+    get_pool = next(fixture)
+    dead = get_pool({"dp": 2})
+
+    other = get_pool({"dp": 1, "tp": 2})
+    again = get_pool({"dp": 2})
+
+    assert type(dead) is _DeadPool
+    assert type(other) is _Pool
+    assert type(again) is _Pool
+    assert _LOG == [
+        "enter {'dp': 2}",
+        "exit {'dp': 2}",
+        "enter {'dp': 1, 'tp': 2}",
+        "exit {'dp': 1, 'tp': 2}",
+        "enter {'dp': 2}",
+    ]
+    assert "Expected self.queue is not None." in caplog.text
+    with pytest.raises(StopIteration):
+        next(fixture)
 
 
 if __name__ == "__main__":
