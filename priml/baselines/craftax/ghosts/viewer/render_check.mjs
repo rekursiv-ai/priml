@@ -57,6 +57,7 @@
 // error, uncaught exception or crash.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { defaultChrome } from "../../chrome.mjs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -2405,9 +2406,8 @@ async function phone(chrome, out, failures) {
 
 async function main() {
   const args = process.argv.slice(2);
-  let binary = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    only = null;
-  if (args[0] === "--chrome") binary = args.splice(0, 2)[1];
+  const binary = args[0] === "--chrome" ? args.splice(0, 2)[1] : defaultChrome();
+  let only = null;
   if (args[0] === "--only") only = args.splice(0, 2)[1].split(",");
   const [out, site] = args;
   if (!binary || !out || !site || args.length !== 2) {
