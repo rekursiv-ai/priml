@@ -19,6 +19,7 @@ from priml.math.probability import weyl_randn
 from priml.model.attention.kernel import SdpaNaive, attention_kernel_cost
 from priml.model.attention.rope import RoPE
 from priml.model.attention.value_gated_attention import (
+    DropoutSdpaCausal,
     SdpaCausal,
     ValueGatedAttention,
     sdpa_attention,
@@ -375,6 +376,45 @@ def test_sdpa_attention_matches_masked_softmax_over_leading_batch_axes(
     expected = torch.einsum("...hqk,...khc->...qhc", weights, v)
 
     torch.testing.assert_close(sdpa_attention(q, k=k, v=v, window=window), expected)
+
+
+@pytest.mark.parametrize("window", [-1, 2])
+def test_dropout_kernel_drops_attention_weights_only_in_training(window: int) -> None:
+    q, k, v = torch.randn(3, 2, 5, 3, 4).unbind(0)
+    kernel = DropoutSdpaCausal.Config(dropout=0.5).make()
+    kernel.eval()
+    plain = SdpaCausal.Config().make()(q, k, v, window=window)
+    assert torch.equal(kernel(q, k, v, window=window), plain)
+    kernel.train()
+    torch.manual_seed(0)
+    dropped = kernel(q, k, v, window=window)
+    torch.manual_seed(0)
+    expected = sdpa_attention(q, k, v, window=window, dropout_p=0.5)
+    assert torch.equal(dropped, expected)
+    assert not torch.allclose(dropped, plain)
+
+
+def test_dropout_kernel_costs_as_sdpa_causal_with_its_dropout() -> None:
+    expected = SdpaCausal.Config.cost(
+        seq_len=5,
+        dtype=None,
+        num_heads=3,
+        channels_head=4,
+        dropout_p=0.5,
+    )
+    actual = DropoutSdpaCausal.Config(dropout=0.5).cost(
+        seq_len=5,
+        dtype=None,
+        num_heads=3,
+        channels_head=4,
+    )
+    assert actual == expected
+    assert expected != SdpaCausal.Config.cost(
+        seq_len=5,
+        dtype=None,
+        num_heads=3,
+        channels_head=4,
+    )
 
 
 def test_sdpa_causal_cost_preserves_explicit_query_rows() -> None:
