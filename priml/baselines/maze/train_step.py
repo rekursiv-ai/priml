@@ -7,13 +7,13 @@ from typing import TYPE_CHECKING, override
 from configgle import Makes2
 
 from priml.baselines.arcagi.train_step import PooledActTrainStep
+from priml.baselines.maze.loss import CanonicalBoundary
 
 
 if TYPE_CHECKING:
     from torch import Tensor
 
     from priml.baselines.arcagi.train_step import _Correctness
-    from priml.baselines.maze.loss import CanonicalBoundary
 
 
 class BoundaryLossTrainStep(PooledActTrainStep):
