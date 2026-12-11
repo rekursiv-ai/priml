@@ -5,7 +5,8 @@
 best validation loss is the number every fork is compared with. The README
 reports 1.4697 on one A100. ``scripts/nanogpt_parity.py`` proves the model,
 the batches, five updates, and the evaluation equal to the reference's, bit
-for bit. ``exp001`` is sic2's exp889 as a diff against it.
+for bit. ``exp001`` is sic2's exp730 as a diff against it, and ``exp002``
+is sic2's exp889: exp001 with its restart.
 
 Prepare the data once, then launch; seeds are overrides, each in its own run::
 
@@ -170,46 +171,29 @@ def exp000() -> NanoGptLoop.Config:
 
 
 def exp001() -> NanoGptLoop.Config:
-    """exp000 trained as sic2's exp889: its network and recipe, restart included.
+    """exp000 trained as sic2's exp730: its network and recipe.
 
-    sic2 ran exp889 in two stages: exp730's recipe for 8000 updates (exp747-749
-    are its seeds), then exp889 from those weights with a fresh AdamW for 8000
-    more (exp890-892). Here that is one run of 16000 updates; the data, the
-    update, and the evaluation stay nanoGPT's.
+    sic2's exp730 (exp747-749 are its seeds) on nanoGPT's data, update, and
+    evaluation.
 
     - Model: nanochat's decoder (``NanoChatLM``), 6 layers at width 104, 4
       heads of 26, every layer global, ReLU-squared MLP of 416, QK-norm,
       rotary positions, residual mix; attention-weight dropout 0.4 (no
       residual dropout); 792,284 weights.
     - One AdamW over every weight at 2e-3, betas (0.9, 0.999), decay 1.0.
-    - Updates 0-7999: cosine from 2e-3 to 0, no warmup.
-    - Update 8000: the optimizer forgets its moments and step count, as
-      sic2's fresh AdamW started; then the rate rises along a half cosine
-      from 0 to 2e-3 over 500 updates and falls along a cosine to 0 at 16000.
-    - Float32: no autocast, no TF32, no ``torch.compile``.
-    - Unlike sic2, the data stream continues through the restart rather than
-      replaying stage 1's batches.
+    - 8000 updates, a cosine from 2e-3 to 0, no warmup.
+    - exp000's execution: bfloat16 autocast, TF32, ``torch.compile``.
 
     Hypothesis:
-      On nanoGPT's proven data, update, and evaluation, sic2's exp889 reaches
-      about what sic2 measured for it: seed mean 1.3913 final, 1.3890 best;
-      the gain holds if both land within 0.006.
+      On nanoGPT's proven data, update, and evaluation, sic2's exp730 reaches
+      about what sic2 measured for it, and well below exp000's recipe at this
+      width (1.5524 best).
 
     References:
       None.
 
     Results:
-      Supported: the gain holds. Seeds 1-3 on the locked evaluation: final
-      1.4016 / 1.3900 / 1.3867, mean 1.3928 (sic2 1.3913, +0.0015); best
-      1.3987 (update 8000, the end of the first cycle) / 1.3877 (15750) /
-      1.3818 (15750), mean 1.3894 (sic2 1.3890, +0.0004). At update 8000,
-      before the restart: 1.3987 / 1.4108 / 1.4032. exp000 at its own size:
-      1.4701 best; nanoGPT's recipe at this model's width (6 layers of 104)
-      reached 1.5524 best on the same evaluation. RTX 5090, 2026-12-10; each
-      seed ran as
-      ``python -m priml priml.baselines.shakespeare_char.experiments.exp001 --override seed=N --override experiment_name=exp001_seedN``
-      (then named ``nanogpt``: runs under /opt/scratch/runs/nanogpt/exp001_seedN,
-      logs /opt/scratch/runs/nanogpt_logs/exp001_seedN.log).
+      TBD.
 
     """
     cfg = exp000()
@@ -232,17 +216,52 @@ def exp001() -> NanoGptLoop.Config:
     adamw.lr = 2e-3
     adamw.betas = (0.9, 0.999)
     adamw.weight_decay = 1.0
+    cfg.step.lr_schedule = PartialConfig(cosine)
+
+    cfg.max_steps = cfg.step.train_budget_steps = 8000
+    return cfg
+
+
+def exp002() -> NanoGptLoop.Config:
+    """exp001 restarted after its 8000 updates and trained 8000 more: sic2's exp889.
+
+    sic2 ran exp889 in two stages: exp730 for 8000 updates, then from those
+    weights with a fresh AdamW for 8000 more (exp890-892). Here that is one run
+    of 16000 updates.
+
+    - Updates 0-7999: exp001's cosine.
+    - Update 8000: the optimizer forgets its moments and step count, as
+      sic2's fresh AdamW started; then the rate rises along a half cosine
+      from 0 to 2e-3 over 500 updates and falls along a cosine to 0 at 16000.
+    - Unlike sic2, the data stream continues through the restart rather than
+      replaying stage 1's batches.
+
+    Hypothesis:
+      The restart is one change of three inseparable parts: the budget, the
+      second cycle, and the optimizer reset that starts it. sic2's exp889
+      reaches about what sic2 measured for it: seed mean 1.3913 final, 1.3890
+      best; the gain holds if both land within 0.006.
+
+    References:
+      None.
+
+    Results:
+      TBD. Superseded, eager float32 (before this recipe took exp000's
+      execution): seeds 1-3 final 1.4016 / 1.3900 / 1.3867, mean 1.3928; best
+      1.3987 / 1.3877 / 1.3818, mean 1.3894. These ran under the name
+      ``exp001`` and study ``nanogpt``: logs
+      /opt/scratch/runs/nanogpt_logs/exp001_seedN.log and
+      exp001_seedN_rerun2/3.log.
+
+    """
+    cfg = exp001()
+    cfg.experiment_name = "exp002"
+    cycle = int(cfg.max_steps)
     cycles = cfg.step.lr_schedule = Cycles.Config()
     restart = PartialConfig(one_cycle)
-    restart.warmup_fraction = 500 / 8000
+    restart.warmup_fraction = 500 / cycle
     restart.initial = 0.0
     cycles.schedules = [PartialConfig(cosine), restart]
-    cfg.step.reset_optimizer_at = [8000]
-    cfg.step.dtype_autocast = None
-    cfg.step.compile = None
-    runtime = cfg.runtime
-    assert isinstance(runtime, SingleProcess.Config)
-    runtime.float32_matmul_precision = None
-
-    cfg.max_steps = cfg.step.train_budget_steps = 16_000
+    cfg.step.reset_optimizer_at = [cycle]
+    cfg.max_steps = cfg.step.train_budget_steps = 2 * cycle
     return cfg
