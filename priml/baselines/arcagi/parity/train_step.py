@@ -8,6 +8,7 @@ its tests pin the source's single- and two-rank trajectories.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import field
 from typing import TYPE_CHECKING, override
 
@@ -38,7 +39,7 @@ from priml.train.grad_clip import clip_grad_norm_
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Mapping
 
     from priml.train.custom_types import TrainStepOutput
 
