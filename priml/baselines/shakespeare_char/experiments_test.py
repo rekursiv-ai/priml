@@ -8,7 +8,12 @@ import torch
 
 from priml.baselines.nanochat.model import NanoChatLM
 from priml.baselines.shakespeare_char.data import ShakespeareChar
-from priml.baselines.shakespeare_char.experiments import exp000, exp001
+from priml.baselines.shakespeare_char.experiments import (
+    NanoGptLoop,
+    exp000,
+    exp001,
+    exp002,
+)
 from priml.baselines.shakespeare_char.model import NanoGpt
 from priml.baselines.shakespeare_char.train_step import Cycles, NanoGptRate
 from priml.baselines.shakespeare_char.train_step_test import tiny_step
@@ -115,7 +120,12 @@ def test_evaluation_is_estimate_loss(tmp_path: Path) -> None:
         loop.close()
 
 
-def test_exp001_is_sic2_exp889_on_nanogpt_s_data_update_and_evaluation() -> None:
+def _changed(before: NanoGptLoop.Config, after: NanoGptLoop.Config) -> set[str]:
+    _, *rows = before.udiff(after, mode="fields").splitlines()
+    return {row.split()[0] for row in rows if row.strip()}
+
+
+def test_exp001_is_sic2_exp730_on_nanogpt_s_data_update_and_evaluation() -> None:
     before = exp000().copy_tree().finalize()
     after = exp001().copy_tree().finalize()
     model = after.step.model
@@ -133,21 +143,43 @@ def test_exp001_is_sic2_exp889_on_nanogpt_s_data_update_and_evaluation() -> None
         betas=(0.9, 0.999),
         weight_decay=1.0,
     )
+    assert after.step.lr_schedule == PartialConfig(cosine)
+    assert after.step.reset_optimizer_at == []
+    assert (after.max_steps, after.step.train_budget_steps) == (8000, 8000)
+    changed = {p for p in _changed(before, after) if not p.endswith("dir")}
+    # Only the model, the optimizer, the rate, and the budget move: data,
+    # evaluation, checkpointing, and execution are exp000's.
+    assert {p.split(".")[0] for p in changed} == {
+        "experiment_name",
+        "max_steps",
+        "step",
+    }
+    assert {
+        p.split(".")[1].split("[")[0] for p in changed if p.startswith("step.")
+    } == {"model", "optimizer", "lr_schedule", "train_budget_steps"}
+
+
+def test_exp002_adds_exp889_s_restart_and_nothing_else() -> None:
+    before = exp001().copy_tree().finalize()
+    after = exp002().copy_tree().finalize()
+    assert (before.experiment_name, after.experiment_name) == ("exp001", "exp002")
+    changed = {p for p in _changed(before, after) if not p.endswith("dir")}
+    assert {p.split("[")[0].split(".schedules")[0] for p in changed} == {
+        "experiment_name",
+        "max_steps",
+        "step.train_budget_steps",
+        "step.reset_optimizer_at",
+        "step.lr_schedule",
+        "step.lr_schedule.func",
+    }
     cycles = after.step.lr_schedule
     assert isinstance(cycles, Cycles.Config)
     assert cycles.schedules == [
         PartialConfig(cosine),
-        PartialConfig(one_cycle, warmup_fraction=500 / 8000, initial=0.0),
+        PartialConfig(one_cycle, warmup_fraction=500 / before.max_steps, initial=0.0),
     ]
-    assert after.step.reset_optimizer_at == [after.max_steps // 2]
-    assert after.step.dtype_autocast is None
-    assert after.step.compile is None
+    assert after.step.reset_optimizer_at == [before.max_steps]
     assert (after.max_steps, after.step.train_budget_steps) == (16_000, 16_000)
-    _, *rows = before.udiff(after, mode="fields").splitlines()
-    changed = {row.split()[0] for row in rows if row.strip()}
-    kept = {p for p in changed if p.startswith(("dataset.", "checkpointer."))}
-    assert {p for p in kept if not p.endswith("dir")} == set()
-    assert "num_steps_eval" not in changed
 
 
 if __name__ == "__main__":
