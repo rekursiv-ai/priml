@@ -9,9 +9,9 @@ for bit. ``exp001`` is sic2's exp889 as a diff against it.
 
 Prepare the data once, then launch; seeds are overrides, each in its own run::
 
-    uv --quiet run --frozen python -m priml.baselines.nanogpt.scripts.prepare_data
-    uv --quiet run --frozen python -m priml priml.baselines.nanogpt.experiments.exp000
-    uv --quiet run --frozen python -m priml priml.baselines.nanogpt.experiments.exp001 --override seed=1 --override experiment_name=exp001_seed1
+    uv --quiet run --frozen python -m priml.baselines.shakespeare_char.scripts.prepare_data
+    uv --quiet run --frozen python -m priml priml.baselines.shakespeare_char.experiments.exp000
+    uv --quiet run --frozen python -m priml priml.baselines.shakespeare_char.experiments.exp001 --override seed=1 --override experiment_name=exp001_seed1
 """
 
 from __future__ import annotations
@@ -22,8 +22,8 @@ from typing import TYPE_CHECKING, Self, cast, override
 from configgle import Makes, PartialConfig
 
 from priml.baselines.nanochat.model import NanoChatLM
-from priml.baselines.nanogpt.data import ShakespeareChar, SplitEvalData
-from priml.baselines.nanogpt.train_step import Cycles, NanoGptTrainStep
+from priml.baselines.shakespeare_char.data import ShakespeareChar, SplitEvalData
+from priml.baselines.shakespeare_char.train_step import Cycles, NanoGptTrainStep
 from priml.math.schedules import cosine, one_cycle
 from priml.model.attention.value_gated_attention import (
     DropoutSdpaCausal,
@@ -145,11 +145,13 @@ def exp000() -> NanoGptLoop.Config:
       1.7025. nanoGPT's own train.py on the same RTX 5090: 1.4647 best, 1.6952
       final (seeds 1-3; 1337 gives 1.4686, 1.6918). RTX 5090, 2026-12-10;
       each seed ran as
-      ``python -m priml priml.baselines.nanogpt.experiments.exp000 --override seed=N --override experiment_name=exp000_seedN``.
+      ``python -m priml priml.baselines.shakespeare_char.experiments.exp000 --override seed=N --override experiment_name=exp000_seedN``
+      (then named ``nanogpt``: runs under /opt/scratch/runs/nanogpt/exp000_seedN,
+      logs /opt/scratch/runs/nanogpt_logs/exp000_seedN.log).
 
     """
     cfg = NanoGptLoop.Config()
-    cfg.study_name = "nanogpt"
+    cfg.study_name = "shakespeare_char"
     cfg.experiment_name = "exp000"
 
     runtime = cfg.runtime
@@ -205,7 +207,9 @@ def exp001() -> NanoGptLoop.Config:
       1.4701 best; nanoGPT's recipe at this model's width (6 layers of 104)
       reached 1.5524 best on the same evaluation. RTX 5090, 2026-12-10; each
       seed ran as
-      ``python -m priml priml.baselines.nanogpt.experiments.exp001 --override seed=N --override experiment_name=exp001_seedN``.
+      ``python -m priml priml.baselines.shakespeare_char.experiments.exp001 --override seed=N --override experiment_name=exp001_seedN``
+      (then named ``nanogpt``: runs under /opt/scratch/runs/nanogpt/exp001_seedN,
+      logs /opt/scratch/runs/nanogpt_logs/exp001_seedN.log).
 
     """
     cfg = exp000()

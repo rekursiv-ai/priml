@@ -65,9 +65,9 @@ import numpy as np
 import torch
 
 from priml.baselines.nanochat.scripts.karpathy_upstream import clone_upstream
-from priml.baselines.nanogpt.data import Batch, ShakespeareChar, windows
-from priml.baselines.nanogpt.experiments import NanoGptLoop, exp000
-from priml.baselines.nanogpt.train_step import NanoGptTrainStep
+from priml.baselines.shakespeare_char.data import Batch, ShakespeareChar, windows
+from priml.baselines.shakespeare_char.experiments import NanoGptLoop, exp000
+from priml.baselines.shakespeare_char.train_step import NanoGptTrainStep
 from priml.optimizers.composite import CompositeOptimizer
 from priml.runtime import SingleProcess
 from priml.train.parallelism import NoParallel

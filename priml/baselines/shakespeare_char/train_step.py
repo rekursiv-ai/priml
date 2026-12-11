@@ -25,7 +25,7 @@ from torch.nn import functional
 import torch
 
 from priml.baselines.nanochat.train_step import TokenCrossEntropy
-from priml.baselines.nanogpt.model import NanoGpt
+from priml.baselines.shakespeare_char.model import NanoGpt
 from priml.loss.custom_types import LossOutput
 from priml.math.schedules import Schedule
 from priml.optimizers.composite import CompositeOptimizer

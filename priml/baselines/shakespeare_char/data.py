@@ -101,7 +101,7 @@ class ShakespeareChar:
             # pragma: no mutate[diagnostic-text] start -- Only a person reads it.
             raise FileNotFoundError(
                 f"Tiny Shakespeare not found at {path}. Run `uv --quiet run --frozen "
-                "python -m priml.baselines.nanogpt.scripts.prepare_data` first.",
+                "python -m priml.baselines.shakespeare_char.scripts.prepare_data` first.",
             )
             # pragma: no mutate end
         text = path.read_text(encoding="utf-8")
