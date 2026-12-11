@@ -56,7 +56,14 @@ from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
 
 
-def sdpa_attention(q: Tensor, k: Tensor, v: Tensor, *, window: int) -> Tensor:
+def sdpa_attention(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    *,
+    window: int,
+    dropout_p: float = 0.0,
+) -> Tensor:
     """Windowed causal attention through torch's dispatcher.
 
     Runs anywhere, which is what makes it the default. The cost is that a
@@ -70,6 +77,7 @@ def sdpa_attention(q: Tensor, k: Tensor, v: Tensor, *, window: int) -> Tensor:
       k: Keys, same shape.
       v: Values, same shape.
       window: Previous positions each query may reach, in addition to itself.
+      dropout_p: Share of attention weights zeroed.
 
     Returns:
       out: Attention output, same shape as ``q``.
@@ -82,6 +90,7 @@ def sdpa_attention(q: Tensor, k: Tensor, v: Tensor, *, window: int) -> Tensor:
         k,
         v,
         attn_mask=mask,
+        dropout_p=dropout_p,
         # SDPA refuses a mask beside ``is_causal``, and the window mask is
         # already causal.
         is_causal=mask is None,
@@ -166,6 +175,68 @@ class SdpaCausal:
         """
         del kwargs
         return sdpa_attention(q, k, v, window=window)
+
+
+class DropoutSdpaCausal(nn.Module):
+    """:class:`SdpaCausal` that drops attention weights in training.
+
+    A module, not a plain kernel, so the holding attention's ``train()`` and
+    ``eval()`` reach it: dropout acts only while training.
+    """
+
+    class Config(Fig["DropoutSdpaCausal"]):
+        """The dropout rate."""
+
+        dropout: float = 0.0
+        """Fraction of attention weights zeroed, in training only."""
+
+        def cost(self, **kwargs: object) -> Cost:
+            """Cost as :class:`SdpaCausal` with this dropout.
+
+            Args:
+              **kwargs: The owner's bus, forwarded unchanged.
+
+            Returns:
+              cost: Whole-invocation cost.
+
+            """
+            return cost(SdpaCausal.Config(), dropout_p=self.dropout, **kwargs)
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        self.dropout = config.dropout
+
+    @override
+    def forward(
+        self,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        *,
+        window: int = -1,
+        **kwargs: object,
+    ) -> Tensor:
+        """Attend over ``window`` previous positions plus self, causally.
+
+        Args:
+          q: Queries, ``[B, S, heads, C]``.
+          k: Keys, same shape.
+          v: Values, same shape.
+          window: Previous positions each query may reach; -1 unbounded.
+          **kwargs: The rest of the model's message bus, unread.
+
+        Returns:
+          out: Attention output, same shape as ``q``.
+
+        """
+        del kwargs
+        return sdpa_attention(
+            q,
+            k,
+            v,
+            window=window,
+            dropout_p=self.dropout if self.training else 0.0,
+        )
 
 
 class ValueGatedAttention(nn.Module):
