@@ -380,7 +380,7 @@ def test_sdpa_attention_matches_masked_softmax_over_leading_batch_axes(
 
 @pytest.mark.parametrize("window", [-1, 2])
 def test_dropout_kernel_drops_attention_weights_only_in_training(window: int) -> None:
-    q, k, v = torch.randn(3, 2, 5, 3, 4).unbind(0)
+    q, k, v = torch.randn(3, 2, 5, 6, 4).unbind(0)
     kernel = DropoutSdpaCausal.Config(dropout=0.5).make()
     kernel.eval()
     plain = SdpaCausal.Config().make()(q, k, v, window=window)
