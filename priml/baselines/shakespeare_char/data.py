@@ -12,6 +12,18 @@ Every window comes from one generator, in ``train.py``'s order: the first
 training batch, then each update draws its successor, and an evaluation draws
 ``num_eval_batches`` training-split batches and then as many validation
 batches, as ``estimate_loss`` does, from where training left the generator.
+
+nanoGPT has no test split. ``num_test_chars`` carves one from the start of the
+training text, so validation stays nanoGPT's; it is scored by fixed windows
+that tile it once, drawing nothing from the generator.
+
+The start, not the end: validation is the rest of The Taming of the Shrew,
+whose opening ends the training text. Cutting 50,000 characters from the end
+took that play out of training -- validation speaker turns whose name occurs
+in training fell from 561 of 882 to 2 -- and raised validation loss by about
+0.16 at unchanged training loss. Cut from the start, the slice is a held-out
+stretch of a play (Coriolanus) whose remainder trains, as validation is, and
+training still ends where validation begins.
 """
 
 from __future__ import annotations
@@ -66,6 +78,9 @@ class ShakespeareChar:
         train_fraction: float = 0.9
         """Leading share of the characters used for training."""
 
+        num_test_chars: int = 0
+        """Characters held out from the start of the training text as a test split."""
+
         max_seq_len: int = 256
         """Characters per window (``block_size``)."""
 
@@ -93,8 +108,8 @@ class ShakespeareChar:
         self.config = config
         self.timer_epoch = CheckpointableStepTimer()
         """Passes over the data."""
-        # The CPU is named: the loop builds data under the run's device.
-        self.generator = torch.Generator(device="cpu").manual_seed(config.seed)
+        # A generator is on the CPU even under the run's default device.
+        self.generator = torch.Generator().manual_seed(config.seed)
         """Source of every window, as ``train.py``'s global generator is."""
         path = Path(config.working_dir) / "input.txt"
         if not path.is_file():
@@ -104,7 +119,7 @@ class ShakespeareChar:
                 "python -m priml.baselines.shakespeare_char.scripts.prepare_data` first.",
             )
             # pragma: no mutate end
-        text = path.read_text(encoding="utf-8")
+        text = path.read_bytes().decode()
         self.chars = sorted(set(text))
         """The vocabulary: id ``i`` is ``chars[i]``."""
         if len(self.chars) != config.vocab_size:
@@ -114,9 +129,18 @@ class ShakespeareChar:
             )
         index = {c: i for i, c in enumerate(self.chars)}
         split = int(len(text) * config.train_fraction)
-        self.train = torch.tensor([index[c] for c in text[:split]], dtype=torch.long)
+        if config.num_test_chars >= split:
+            raise ValueError(
+                f"num_test_chars {config.num_test_chars} leaves no training text "
+                f"of the {split} characters in the training share.",
+            )
+        # The text is not empty here, so its ids are ``int64`` and so is every slice.
+        ids = torch.tensor([index[c] for c in text])
+        self.test = ids[: config.num_test_chars]
+        """Test character ids, ``int64`` ``[num_test_chars]``."""
+        self.train = ids[config.num_test_chars : split]
         """Training character ids, ``int64`` ``[N_train]``."""
-        self.eval = torch.tensor([index[c] for c in text[split:]], dtype=torch.long)
+        self.eval = ids[split:]
         """Validation character ids, ``int64`` ``[N_eval]``."""
 
     def train_dataloader(self) -> Passes[Batch]:
@@ -127,15 +151,25 @@ class ShakespeareChar:
         """Yield one split's evaluation batches, as ``get_batch(split)`` draws them.
 
         Args:
-          split: ``"train"`` for the training text; anything else validates,
-            as ``get_batch`` reads it.
+          split: ``"train"`` for the training text, ``"val"`` for validation,
+            or ``"test"`` for the held-out slice, served by ``tiled_windows``.
+
+        Raises:
+          KeyError: For any other split.
 
         Yields:
           batch: ``media`` and ``label``, ``[B, T]``.
 
         """
         config = self.config
-        ids = self.train if split == "train" else self.eval
+        if split == "test":
+            yield from tiled_windows(
+                self.test,
+                batch_size=config.eval_batch_size,
+                max_seq_len=config.max_seq_len,
+            )
+            return
+        ids = {"train": self.train, "val": self.eval}[split]
         for _ in range(config.num_eval_batches):
             yield windows(
                 ids,
@@ -212,6 +246,30 @@ def windows(
         generator=generator,
         device="cpu",
     )
-    media = torch.stack([ids[i : i + max_seq_len] for i in ix])
-    label = torch.stack([ids[i + 1 : i + 1 + max_seq_len] for i in ix])
-    return {"media": media, "label": label}
+    # One gather per tensor, the same ids as get_batch's per-window slices and
+    # stack without a Python loop; each is contiguous, as a stack is, since the
+    # reference's forward calls ``view`` on its targets.
+    offsets = ix[:, None] + torch.arange(max_seq_len, device="cpu")
+    return {"media": ids[offsets], "label": ids[offsets + 1]}
+
+
+def tiled_windows(ids: Tensor, *, batch_size: int, max_seq_len: int) -> Iterator[Batch]:
+    """Tile ``ids`` once with non-overlapping windows, in order.
+
+    Args:
+      ids: Character ids, ``int64`` ``[N]``.
+      batch_size: Windows per batch; the last batch may be short.
+      max_seq_len: Characters per window.
+
+    Yields:
+      batch: ``media`` ``[B, T]`` and ``label``, the same windows one later;
+        ``(N - 1) // T`` windows in all, since each label needs a successor,
+        and none for an empty ``ids``.
+
+    """
+    # A window starting at s needs ids up to s + T for its labels: s < N - T.
+    starts = range(0, len(ids) - max_seq_len, max_seq_len)
+    for first in range(0, len(starts), batch_size):
+        chunk = torch.tensor(starts[first : first + batch_size], device="cpu")
+        offsets = chunk[:, None] + torch.arange(max_seq_len, device="cpu")
+        yield {"media": ids[offsets], "label": ids[offsets + 1]}

@@ -256,7 +256,12 @@ class NanoGptTrainStep(TrainStep):
 
     @override
     def call_eval(self, *args: object, **batch: object) -> object:
-        """Return evaluation logits; the model reads ``media`` alone.
+        """Return evaluation logits through the compiled model, as ``estimate_loss`` does.
+
+        train.py compiles ``model`` and scores through it, in eval mode with
+        no gradient. ``call_frozen`` is that forward: eval mode, the compiled
+        model when one is configured, the forward's autocast. nanoGPT keeps no
+        average of its weights, so the live ones are scored.
 
         Args:
           *args: Unused; the batch arrives by name.
@@ -267,4 +272,5 @@ class NanoGptTrainStep(TrainStep):
 
         """
         del args
-        return super().call_eval(batch["media"])
+        with torch.inference_mode():
+            return self.call_frozen(batch["media"])

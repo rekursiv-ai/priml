@@ -208,6 +208,38 @@ def test_an_optimizer_reset_takes_the_update_a_fresh_optimizer_takes(
     )
 
 
+class _Recorded(nn.Module):
+    """Stands in for ``torch.compile``'s wrapper: runs the model, counts calls."""
+
+    def __init__(self, model: nn.Module) -> None:
+        super().__init__()
+        self.model = model
+        self.calls = 0
+
+    @override
+    def forward(self, media: Tensor) -> Tensor:
+        self.calls += 1
+        return cast(Tensor, self.model(media))
+
+
+def test_evaluation_runs_the_compiled_model_as_estimate_loss_does() -> None:
+    """train.py compiles ``model`` before ``estimate_loss`` scores through it."""
+    config = tiny_step()
+    config.compile = PartialConfig(_Recorded)
+    step = config.make()
+    batch = tiny_batch()
+    step.train_step(**batch)
+    compiled = step._compiled_model
+    assert isinstance(compiled, _Recorded)
+    result = step.eval_loss(**batch)
+    assert compiled.calls == 2
+    assert step.model.training
+    step.model.eval()
+    with torch.no_grad():
+        logits = cast(Tensor, step.model(batch["media"]))
+    assert torch.equal(result["model"], logits)
+
+
 def test_three_updates_match_the_golden() -> None:
     """Pin OUR loss, optimizer, rate, and clip over three updates, bit for bit.
 

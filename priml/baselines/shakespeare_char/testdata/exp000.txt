@@ -73,6 +73,7 @@ NanoGptLoop.Config(
             working_dir=PosixPath('/opt/scratch/datasets/shakespeare_char'),
             vocab_size=65,
             train_fraction=0.9,
+            num_test_chars=0,
             max_seq_len=256,
             batch_size=64,
             eval_batch_size=64,

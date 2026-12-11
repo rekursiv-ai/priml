@@ -4,12 +4,14 @@ from typing import TYPE_CHECKING
 
 from configgle import PartialConfig
 
+import pytest
 import torch
 
 from priml.baselines.nanochat.model import NanoChatLM
 from priml.baselines.shakespeare_char.data import ShakespeareChar
 from priml.baselines.shakespeare_char.experiments import (
     NanoGptLoop,
+    estimate_loss,
     exp000,
     exp001,
     exp002,
@@ -18,6 +20,10 @@ from priml.baselines.shakespeare_char.model import NanoGpt
 from priml.baselines.shakespeare_char.train_step import Cycles, NanoGptRate
 from priml.baselines.shakespeare_char.train_step_test import tiny_step
 from priml.math.schedules import cosine, one_cycle
+from priml.model.attention.value_gated_attention import (
+    DropoutSdpaCausal,
+    ValueGatedAttention,
+)
 from priml.paths import resolve_working_dir
 from priml.runtime import SingleProcess
 from priml.testing.golden import assert_pprint_golden
@@ -25,7 +31,10 @@ from priml.train.checkpointer import Checkpointer
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
     from pathlib import Path
+
+    from priml.train.custom_types import TrainStepOutput
 
 
 def test_exp000_matches_its_golden_config() -> None:
@@ -79,12 +88,8 @@ def test_a_seed_override_with_its_own_name_trains_in_its_own_run_directory() -> 
     assert str(final.working_dir).endswith("/runs/shakespeare_char/exp001_seed2")
 
 
-def test_evaluation_is_estimate_loss(tmp_path: Path) -> None:
-    """train.py's ``estimate_loss``: per split, a float32 mean of ``loss.item()``s.
-
-    The training split first, then validation, from the generator training
-    draws from; the validation mean is the ``total_loss`` the run ranks by.
-    """
+def _tiny_loop(tmp_path: Path) -> NanoGptLoop.Config:
+    """``exp000`` on the tiny step and 49 characters, 44 of them the training share."""
     cfg = exp000()
     cfg.base_dir = tmp_path
     text = resolve_working_dir(tmp_path, cfg.dataset.working_dir)
@@ -96,6 +101,18 @@ def test_evaluation_is_estimate_loss(tmp_path: Path) -> None:
     cfg.dataset.batch_size = 2
     cfg.dataset.eval_batch_size = 5
     cfg.dataset.num_eval_batches = 3
+    return cfg
+
+
+def test_evaluation_is_estimate_loss(tmp_path: Path) -> None:
+    """train.py's ``estimate_loss``: per split, a float32 mean of ``loss.item()``s.
+
+    The training split first, then validation, from the generator training
+    draws from; the validation mean is the ``total_loss`` the run ranks by.
+    A training run never scores the test slice, so nothing is picked on it.
+    """
+    cfg = _tiny_loop(tmp_path)
+    cfg.dataset.num_test_chars = 19
     loop = cfg.make()
     try:
         data = loop.dataset
@@ -120,6 +137,92 @@ def test_evaluation_is_estimate_loss(tmp_path: Path) -> None:
         loop.close()
 
 
+class _ScriptedStep:
+    """Returns scripted losses, float64 CPU scalars, one per batch in order."""
+
+    def __init__(self, losses: list[float]) -> None:
+        self.losses = iter(torch.tensor(losses, dtype=torch.float64))
+
+    def preprocess_batch(self, batch: dict[str, object]) -> dict[str, object]:
+        return batch
+
+    def eval_loss(self, **preprocessed_batch: object) -> TrainStepOutput:
+        del preprocessed_batch
+        loss = next(self.losses).reshape(1)
+        return {"loss": loss, "model": loss}
+
+
+class _TwoBatchesPerSplit:
+    """Two batches per split; the scripted step never reads them."""
+
+    def eval_dataloader(self, split: str = "val") -> Iterator[Mapping[str, object]]:
+        yield from ({"media": split}, {"media": split})
+
+
+def test_estimate_loss_averages_in_a_cpu_float32_vector_under_any_default() -> None:
+    """train.py's ``losses = torch.zeros(eval_iters)``: float32, on the CPU.
+
+    The validation losses' float32 mean differs from their float64 mean, and
+    a vector built on the default device would be meta here, with no value.
+    """
+    losses = [0.2, 0.3, 0.1, 0.7]
+    step = _ScriptedStep(losses)
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        with torch.device("meta"):
+            result = estimate_loss(step, _TwoBatchesPerSplit())
+    finally:
+        torch.set_default_dtype(previous)
+    as32 = torch.tensor(losses, dtype=torch.float32)
+    assert result == {
+        "train_loss": as32[:2].mean().item(),
+        "total_loss": as32[2:].mean().item(),
+    }
+    assert result["total_loss"] != (0.1 + 0.7) / 2
+
+
+def test_an_evaluation_only_run_also_scores_the_test_slice(tmp_path: Path) -> None:
+    """Every test window counts once: batch losses weighted by their windows.
+
+    (19 - 1) // 4 = 4 windows of the tiny model's 4 characters, in batches of
+    3 and 1, so an unweighted mean of the two batch losses would differ.
+    """
+    cfg = _tiny_loop(tmp_path)
+    cfg.dataset.num_test_chars = 19
+    cfg.dataset.eval_batch_size = 3
+    cfg.eval_only = True
+    loop = cfg.make()
+    try:
+        data = loop.dataset
+        assert isinstance(data, ShakespeareChar)
+        start = data.generator.get_state()
+        result = loop.eval()
+        after = data.generator.get_state()
+        data.generator.set_state(start)
+        for split in ("train", "val"):
+            list(data.eval_dataloader(split))
+        assert torch.equal(data.generator.get_state(), after)
+        batches = list(data.eval_dataloader("test"))
+        assert [len(b["media"]) for b in batches] == [3, 1]
+        first, last = (loop.step.eval_loss(**b)["loss"].item() for b in batches)
+        assert result["test_loss"] == (first * 3 + last * 1) / 4
+        assert first != last
+    finally:
+        loop.close()
+
+
+def test_scoring_an_absent_test_slice_is_refused(tmp_path: Path) -> None:
+    cfg = _tiny_loop(tmp_path)
+    cfg.eval_only = True
+    loop = cfg.make()
+    try:
+        with pytest.raises(ValueError, match="num_test_chars"):
+            loop.eval()
+    finally:
+        loop.close()
+
+
 def _changed(before: NanoGptLoop.Config, after: NanoGptLoop.Config) -> set[str]:
     _, *rows = before.udiff(after, mode="fields").splitlines()
     return {row.split()[0] for row in rows if row.strip()}
@@ -131,6 +234,15 @@ def test_exp001_is_sic2_exp730_on_nanogpt_s_data_update_and_evaluation() -> None
     model = after.step.model
     assert isinstance(model, NanoChatLM.Config)
     assert (model.num_layers, model.channels_in, model.vocab_size) == (6, 104, 65)
+    # Before finalize, which broadcasts the one template to a per-layer list.
+    unfinalized = exp001().step.model
+    assert isinstance(unfinalized, NanoChatLM.Config)
+    attention = unfinalized.template.attn
+    assert isinstance(attention, ValueGatedAttention.Config)
+    assert (attention.channels_head, attention.window_pattern) == (26, "L")
+    kernel = attention.kernel
+    assert isinstance(kernel, DropoutSdpaCausal.Config)
+    assert kernel.dropout == 0.4
     with torch.device("meta"):
         weights = sum(p.numel() for p in model.make().parameters())
     # Embedding and head, then per layer q, k, v, out and the 416-wide MLP,

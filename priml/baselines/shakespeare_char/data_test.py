@@ -38,6 +38,87 @@ def test_ids_are_sorted_characters_split_ninety_ten(tmp_path: Path) -> None:
     assert _decoded(data, data.eval) == TEXT[45:]
 
 
+def _with_test_slice(tmp_path: Path, chars: int) -> ShakespeareChar:
+    (tmp_path / "input.txt").write_text(TEXT)
+    config = ShakespeareChar.Config(working_dir=tmp_path, vocab_size=10)
+    config.max_seq_len = LENGTH
+    config.batch_size = BATCH
+    config.eval_batch_size = BATCH + 2
+    config.num_eval_batches = 5
+    config.num_test_chars = chars
+    return config.make()
+
+
+def test_the_test_slice_is_cut_from_the_start_of_the_training_text(
+    tmp_path: Path,
+) -> None:
+    """Training still ends where validation begins, as in nanoGPT."""
+    data = _with_test_slice(tmp_path, 13)
+    assert _decoded(data, data.test) == TEXT[:13]
+    assert _decoded(data, data.train) == TEXT[13:45]
+    assert _decoded(data, data.eval) == TEXT[45:]
+
+
+def test_the_test_split_serves_fixed_windows_covering_the_slice_once(
+    tmp_path: Path,
+) -> None:
+    """Windows of LENGTH and their successors tile the slice; the generator is untouched."""
+    data = _with_test_slice(tmp_path, 13)
+    before = data.generator.get_state()
+    batches = list(data.eval_dataloader("test"))
+    media = torch.cat([b["media"] for b in batches])
+    label = torch.cat([b["label"] for b in batches])
+    # (13 - 1) // 3 = 4 windows: each needs its LENGTH characters and a successor.
+    assert media.shape == (4, LENGTH)
+    assert [len(b["media"]) for b in batches] == [BATCH + 2]
+    assert _decoded(data, media.flatten()) == TEXT[: 4 * LENGTH]
+    assert _decoded(data, label.flatten()) == TEXT[1 : 4 * LENGTH + 1]
+    assert torch.equal(data.generator.get_state(), before)
+    again = list(data.eval_dataloader("test"))
+    for got, want in zip(again, batches, strict=True):
+        assert torch.equal(got["media"], want["media"])
+
+
+def test_a_partial_last_test_batch_is_served(tmp_path: Path) -> None:
+    data = _with_test_slice(tmp_path, 19)
+    # (19 - 1) // 3 = 6 windows: a batch of 4, then 2.
+    assert [len(b["media"]) for b in data.eval_dataloader("test")] == [BATCH + 2, 2]
+
+
+def test_no_test_slice_keeps_nanogpt_s_split(tmp_path: Path) -> None:
+    data = _data(tmp_path)
+    assert len(data.train) == 45
+    assert len(data.test) == 0
+    assert list(data.eval_dataloader("test")) == []
+
+
+def test_a_test_slice_longer_than_the_training_text_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="num_test_chars 45 leaves no training text"):
+        _with_test_slice(tmp_path, 45)
+
+
+def test_a_test_slice_may_leave_one_training_character(tmp_path: Path) -> None:
+    data = _with_test_slice(tmp_path, 44)
+    assert _decoded(data, data.train) == TEXT[44]
+
+
+def test_test_windows_stay_on_the_cpu_under_another_default_device(
+    tmp_path: Path,
+) -> None:
+    """The launcher builds data under the run's device; the ids stay on the CPU."""
+    data = _with_test_slice(tmp_path, 13)
+    expected = list(data.eval_dataloader("test"))
+    with torch.device("meta"):
+        drawn = list(data.eval_dataloader("test"))
+    for got, want in zip(drawn, expected, strict=True):
+        assert torch.equal(got["label"], want["label"])
+
+
+def test_an_unknown_split_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(KeyError, match="eval"):
+        next(_data(tmp_path).eval_dataloader("eval"))
+
+
 def test_a_declared_vocabulary_must_match_the_file(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="holds 10 distinct characters"):
         _data(tmp_path, vocab_size=11)
@@ -70,6 +151,43 @@ def test_windows_draw_their_starts_as_get_batch_does() -> None:
         generator=torch.Generator().manual_seed(5),
     )
     torch.testing.assert_close(seeded["media"], batch["media"])
+
+
+def _stacked(
+    ids: torch.Tensor,
+    generator: torch.Generator,
+    batch_size: int,
+) -> torch.Tensor:
+    """train.py's ``get_batch``: per-window slices, stacked; ``[2, B, T]``."""
+    ix = torch.randint(len(ids) - LENGTH, (batch_size,), generator=generator)
+    media = torch.stack([ids[i : i + LENGTH] for i in ix])
+    label = torch.stack([ids[i + 1 : i + 1 + LENGTH] for i in ix])
+    return torch.stack([media, label])
+
+
+def test_every_stream_draws_get_batch_s_stacked_windows(tmp_path: Path) -> None:
+    """Training then both evaluation splits, from one generator state."""
+    data = _data(tmp_path)
+    reference = torch.Generator().manual_seed(data.config.seed)
+    expected = [
+        _stacked(ids, reference, size)
+        for ids, size, count in (
+            (data.train, BATCH, 2),
+            (data.train, BATCH + 2, 5),
+            (data.eval, BATCH + 2, 5),
+        )
+        for _ in range(count)
+    ]
+    stream = iter(data.train_dataloader())
+    drawn = [next(stream) for _ in range(1)]
+    drawn += [b for split in ("train", "val") for b in data.eval_dataloader(split)]
+    # The stream drew one batch ahead: training batches 0 and 1 are both drawn.
+    served = [torch.stack([b["media"], b["label"]]) for b in drawn]
+    for got, want in zip(served, expected[:1] + expected[2:], strict=True):
+        assert torch.equal(got, want)
+        assert got[0].is_contiguous()
+        assert got[1].is_contiguous()
+    assert torch.equal(data.generator.get_state(), reference.get_state())
 
 
 def test_windows_draw_on_the_cpu_under_another_default_device() -> None:
