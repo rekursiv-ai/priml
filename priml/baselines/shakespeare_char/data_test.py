@@ -6,7 +6,7 @@ from typing import Final
 import pytest
 import torch
 
-from priml.baselines.nanogpt.data import ShakespeareChar, windows
+from priml.baselines.shakespeare_char.data import ShakespeareChar, windows
 from priml.testing.golden import assert_tensor_golden, expect_golden_mismatch
 
 
@@ -70,6 +70,25 @@ def test_windows_draw_their_starts_as_get_batch_does() -> None:
         generator=torch.Generator().manual_seed(5),
     )
     torch.testing.assert_close(seeded["media"], batch["media"])
+
+
+def test_windows_draw_on_the_cpu_under_another_default_device() -> None:
+    """The launcher builds data under the run's device; a CPU generator must still feed it."""
+    ids = torch.arange(20)
+    expected = windows(
+        ids,
+        batch_size=BATCH,
+        max_seq_len=LENGTH,
+        generator=torch.Generator().manual_seed(5),
+    )
+    with torch.device("meta"):
+        drawn = windows(
+            ids,
+            batch_size=BATCH,
+            max_seq_len=LENGTH,
+            generator=torch.Generator(device="cpu").manual_seed(5),
+        )
+    assert torch.equal(drawn["media"], expected["media"])
 
 
 def _drawn(ids: torch.Tensor, batch_size: int) -> torch.Tensor:

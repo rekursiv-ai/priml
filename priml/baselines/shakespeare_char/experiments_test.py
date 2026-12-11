@@ -7,11 +7,11 @@ from configgle import PartialConfig
 import torch
 
 from priml.baselines.nanochat.model import NanoChatLM
-from priml.baselines.nanogpt.data import ShakespeareChar
-from priml.baselines.nanogpt.experiments import exp000, exp001
-from priml.baselines.nanogpt.model import NanoGpt
-from priml.baselines.nanogpt.train_step import Cycles, NanoGptRate
-from priml.baselines.nanogpt.train_step_test import tiny_step
+from priml.baselines.shakespeare_char.data import ShakespeareChar
+from priml.baselines.shakespeare_char.experiments import exp000, exp001
+from priml.baselines.shakespeare_char.model import NanoGpt
+from priml.baselines.shakespeare_char.train_step import Cycles, NanoGptRate
+from priml.baselines.shakespeare_char.train_step_test import tiny_step
 from priml.math.schedules import cosine, one_cycle
 from priml.paths import resolve_working_dir
 from priml.runtime import SingleProcess
@@ -71,7 +71,7 @@ def test_a_seed_override_with_its_own_name_trains_in_its_own_run_directory() -> 
     cfg.experiment_name = "exp001_seed2"
     final = cfg.copy_tree().finalize()
     assert final.dataset.seed == 2
-    assert str(final.working_dir).endswith("/runs/nanogpt/exp001_seed2")
+    assert str(final.working_dir).endswith("/runs/shakespeare_char/exp001_seed2")
 
 
 def test_evaluation_is_estimate_loss(tmp_path: Path) -> None:

@@ -3,11 +3,11 @@
 # fmt: off
 '''' 2>/dev/null #
 exec uv --quiet --project "$(dirname "$0")" run --frozen --no-sync python3 -P "$0" "$@"
-Download tiny Shakespeare's ``input.txt`` for the nanoGPT baseline.
+Download tiny Shakespeare's ``input.txt`` for the shakespeare_char baseline.
 
 Fetches the file nanoGPT's ``data/shakespeare_char/prepare.py`` fetches and
 checks its SHA-256. A file already present is left alone. Encoding and the
-90/10 split happen at load, in ``priml.baselines.nanogpt.data``.
+90/10 split happen at load, in ``priml.baselines.shakespeare_char.data``.
 
 Examples:
   prepare_data.py

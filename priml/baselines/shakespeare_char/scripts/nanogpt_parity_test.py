@@ -26,18 +26,23 @@ import numpy as np
 import pytest
 import torch
 
-from priml.baselines.nanogpt.data import windows
-from priml.baselines.nanogpt.experiments import NanoGptLoop, exp000
-from priml.baselines.nanogpt.model_test import LAYERS, LENGTH, VOCAB, tiny_model
-from priml.baselines.nanogpt.scripts import nanogpt_parity
-from priml.baselines.nanogpt.train_step import NanoGptRate
-from priml.baselines.nanogpt.train_step_test import tiny_step
+from priml.baselines.shakespeare_char.data import windows
+from priml.baselines.shakespeare_char.experiments import NanoGptLoop, exp000
+from priml.baselines.shakespeare_char.model_test import (
+    LAYERS,
+    LENGTH,
+    VOCAB,
+    tiny_model,
+)
+from priml.baselines.shakespeare_char.scripts import nanogpt_parity
+from priml.baselines.shakespeare_char.train_step import NanoGptRate
+from priml.baselines.shakespeare_char.train_step_test import tiny_step
 
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from priml.baselines.nanogpt.model import NanoGpt
+    from priml.baselines.shakespeare_char.model import NanoGpt
 
 
 TEXT: Final = "abcdefg" * 6 + "gfedcba"

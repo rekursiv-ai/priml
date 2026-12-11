@@ -12,9 +12,13 @@ from torch.nn import functional
 import pytest
 import torch
 
-from priml.baselines.nanogpt.model import NanoGpt
-from priml.baselines.nanogpt.model_test import BATCH, LENGTH, VOCAB, tiny_model
-from priml.baselines.nanogpt.train_step import Cycles, NanoGptRate, NanoGptTrainStep
+from priml.baselines.shakespeare_char.model import NanoGpt
+from priml.baselines.shakespeare_char.model_test import BATCH, LENGTH, VOCAB, tiny_model
+from priml.baselines.shakespeare_char.train_step import (
+    Cycles,
+    NanoGptRate,
+    NanoGptTrainStep,
+)
 from priml.math.probability import weyl_randint
 from priml.math.schedules import constant, cosine, one_cycle
 from priml.optimizers.composite import CompositeOptimizer

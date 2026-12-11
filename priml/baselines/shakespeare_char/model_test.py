@@ -10,7 +10,7 @@ from torch.nn import functional
 import pytest
 import torch
 
-from priml.baselines.nanogpt.model import (
+from priml.baselines.shakespeare_char.model import (
     Block,
     CausalSelfAttention,
     LayerNorm,

@@ -1,8 +1,8 @@
 NanoGptLoop.Config(
-        study_name='nanogpt',
+        study_name='shakespeare_char',
         experiment_name='exp000',
         base_dir='/opt/scratch',
-        working_dir=PosixPath('/opt/scratch/runs/nanogpt/exp000'),
+        working_dir=PosixPath('/opt/scratch/runs/shakespeare_char/exp000'),
         doc='',
         step=NanoGptTrainStep.Config(
         │   model=NanoGpt.Config(
@@ -83,8 +83,8 @@ NanoGptLoop.Config(
         metrics_train={},
         metrics_eval={},
         checkpointer=Checkpointer.Config(
-            base_dir=PosixPath('/opt/scratch/runs/nanogpt/exp000'),
-            working_dir=PosixPath('/opt/scratch/runs/nanogpt/exp000/checkpoints'),
+            base_dir=PosixPath('/opt/scratch/runs/shakespeare_char/exp000'),
+            working_dir=PosixPath('/opt/scratch/runs/shakespeare_char/exp000/checkpoints'),
             filename='step_{step:08d}.pt',
             save_every=1_000,
             keep_last_n=-1,
@@ -100,8 +100,8 @@ NanoGptLoop.Config(
         phase_timer=PhaseTimer.Config(
             enabled=False,
             torch_profile=False,
-            base_dir=PosixPath('/opt/scratch/runs/nanogpt/exp000'),
-            working_dir=PosixPath('/opt/scratch/runs/nanogpt/exp000/profiling'),
+            base_dir=PosixPath('/opt/scratch/runs/shakespeare_char/exp000'),
+            working_dir=PosixPath('/opt/scratch/runs/shakespeare_char/exp000/profiling'),
             heartbeat_interval_sec=20.0,
             fault_dump_interval_sec=40.0,
             cuda_events=False
