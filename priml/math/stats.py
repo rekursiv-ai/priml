@@ -167,6 +167,49 @@ def total_variation(
     return 0.5 * (p - q).abs().sum(dims, keepdim=keepdim)
 
 
+def wasserstein_split(x: Tensorable, y: Tensorable) -> tuple[Tensor, Tensor]:
+    """Split the Wasserstein-1 distance of two samples by the sign of the gap.
+
+    Compares the samples' empirical quantile functions ``Q_x`` and ``Q_y``,
+    so the two may differ in size. ``below`` is the area where ``Q_x`` lies
+    under ``Q_y``, ``above`` where it lies over. ``below + above`` is W1;
+    ``above - below`` is ``mean(x) - mean(y)``. One side 0 is first-order
+    stochastic dominance: ``x`` sits on one side of ``y`` at every quantile.
+
+    Args:
+      x: One sample, a vector; Python floats become float64.
+      y: The sample compared with, a vector.
+
+    Returns:
+      below: ``∫ max(Q_y - Q_x, 0) du`` over ``u`` in ``[0, 1)``.
+      above: ``∫ max(Q_x - Q_y, 0) du``.
+
+    Raises:
+      ValueError: Either sample is empty.
+
+    References:
+      Leshno & Levy 2002, "Preferred by 'all' and preferred by 'most'
+        decision makers: almost stochastic dominance."
+
+    Derivation:
+      Both quantile functions are steps: ``Q_x`` jumps at ``u = i / n``.
+      On the common refinement, the multiples of ``1 / lcm(n, m)``, both are
+      constant on each cell, so each area is the mean of the clamped gap over
+      cells. Cells are indexed by integers, so no step is lost to a rounded
+      fraction. There are ``lcm(n, m)`` cells: sized for seed counts, not for
+      large samples.
+
+    """
+    a, b = convert_to_tensor(x, y, dtype_hint=torch.float64)
+    n, m = a.numel(), b.numel()
+    if not n or not m:
+        raise ValueError(f"Both samples need a value, got {n} and {m}.")
+    cells = math.lcm(n, m)
+    start = torch.arange(cells, device=a.device)
+    gap = a.sort().values[start * n // cells] - b.sort().values[start * m // cells]
+    return gap.clamp(max=0).neg().mean(), gap.clamp(min=0).mean()
+
+
 def jsd(
     logp: Tensorable,
     *,

@@ -37,6 +37,7 @@ from priml.math.stats import (
     rate_difference_lower_bound,
     spearman,
     total_variation,
+    wasserstein_split,
 )
 
 
@@ -1467,6 +1468,50 @@ def test_rate_difference_lower_bound_matches_a_worked_input() -> None:
     )
     assert abs(lower - (0.5765544713507597 - 0.9237165575969964)) <= 2e-14
     assert difference == (37 - 41) / 50
+
+
+@pytest.mark.parametrize(
+    ("x", "y", "below", "above"),
+    [
+        # Below at both sorted seeds: x dominates y from below.
+        ([1.0, 2.0], [2.0, 3.0], 1.0, 0.0),
+        ([2.0, 3.0], [1.0, 2.0], 0.0, 1.0),
+        # Sorted x is (1, 3) against (2, 2): half the mass on each side.
+        ([3.0, 1.0], [2.0, 2.0], 0.5, 0.5),
+        # Two seeds against three; quantile steps at 0, 1/3, 1/2, 2/3.
+        ([1.0, 4.0], [2.0, 2.0, 2.0], 0.5, 1.0),
+        ([2.0, 2.0, 2.0], [1.0, 4.0], 1.0, 0.5),
+        ([5.0], [1.0, 2.0, 3.0], 0.0, 3.0),
+    ],
+)
+def test_wasserstein_split_divides_the_quantile_gap_by_sign(
+    x: list[float],
+    y: list[float],
+    below: float,
+    above: float,
+) -> None:
+    got_below, got_above = wasserstein_split(x, y)
+    assert got_below.dtype == got_above.dtype == torch.float64
+    assert (float(got_below), float(got_above)) == pytest.approx((below, above))
+
+
+def test_wasserstein_split_sums_to_w1_and_differs_by_the_mean_gap() -> None:
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(7, generator=generator, dtype=torch.float64)
+    y = torch.randn(4, generator=generator, dtype=torch.float64) + 0.25
+    below, above = wasserstein_split(x, y)
+    # W1 of two empirical laws: the integral of |CDF_x - CDF_y| over the line.
+    points = torch.cat((x, y)).sort().values
+    cdf_x = (x[None, :] <= points[:-1, None]).double().mean(dim=1)
+    cdf_y = (y[None, :] <= points[:-1, None]).double().mean(dim=1)
+    w1 = float(((cdf_x - cdf_y).abs() * points.diff()).sum())
+    assert float(below + above) == pytest.approx(w1, rel=1e-12)
+    assert float(above - below) == pytest.approx(float(x.mean() - y.mean()), rel=1e-12)
+
+
+def test_wasserstein_split_rejects_an_empty_sample() -> None:
+    with pytest.raises(ValueError, match=r"^Both samples need a value"):
+        wasserstein_split([], [1.0, 2.0])
 
 
 if __name__ == "__main__":

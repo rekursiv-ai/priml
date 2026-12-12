@@ -2,27 +2,38 @@
 
 ``exp000`` reproduces karpathy/nanoGPT's ``config/train_shakespeare_char.py``
 (commit 3adf61e154c3fe3fca428ad6bc3818b27a3b8291) and is never edited. The
-README reports 1.4697 best validation loss on one A100.
+README reports 2.120 bpb best validation on one A100. Every loss here is in
+bits per byte (bpb); the text is ASCII, one byte per character.
 ``scripts/nanogpt_parity.py`` proves the model, the batches, five updates, and
 the evaluation equal to the reference's, bit for bit.
 
-From ``exp001`` on, the first 50,000 characters of the training text are held
-out (``data.py`` says why the start): each fork is picked on validation, then
-scored once on that test slice (``eval_only``, final weights). exp001 is the
-control every later fork is compared with.
+Every experiment trains and validates on nanoGPT's split: the first 90% of the
+text trains, the last 10% validates, as everyone scoring tiny Shakespeare
+scores the end of the file.
 
-- ``exp001``: sic2's exp730 (nanochat's decoder at 792,284 weights, AdamW,
-  8000 updates), the control for the forks below; sic2's experiments8.exp000.
-- ``exp002``: exp001 restarted for 8000 more updates, warming up over 2000;
-  sic2's experiments8.exp064.
-- ``exp003``: exp001 with dropout 0.1 on each block's update; sic2's
-  experiments8.exp250.
-- ``exp004``: exp002 with exp003's update dropout.
+The ladder:
 
-The current best on test is exp004 (1.3134, against exp002's 1.3199 and
-exp001's 1.3353; paired against exp002, -0.0065 with 9 of 10 seeds lower). It
-was one pre-planned run, so nothing was picked on validation; validation ties
-it with exp002 (1.3979 against 1.3965, +0.0014).
+- ``exp000``: nanoGPT, reproduced.
+- ``exp001``: the model can be much smaller: nanochat's decoder at 792,284
+  weights (13x fewer), 8000 updates; sic2's experiments8.exp000.
+- ``exp002``: it can be trained much better: exp001 restarted for 8000 more
+  updates, warming up over 2000; sic2's experiments8.exp064. The baseline:
+  the control every table compares with.
+- ``exp003``: the role of dropout: exp002's restart with update dropout 0.1.
+- ``exp004``: the role of looping: exp002's restart with the 6 blocks cycled
+  four times and update dropout 0.2; sic2's experiments8.exp286.
+
+exp002-exp004 each fork exp001 directly and state every change they make
+from it. Update dropout alone, without the restart, was run as an earlier
+exp003, now retired; exp003's Results give its numbers.
+
+Final validation, mean of 10 seeds (exp000: 5): exp000 2.457371, exp001
+2.021793, exp002 2.007034, exp003 2.014406 (+0.007372 against exp002),
+exp004 1.998984 (-0.008050 against exp002), the best recipe.
+
+Until 2026-12-12, exp001-exp004 held out the first 50,000 training characters
+as a test slice, which no one else scores. Those runs are retired; their logs
+are named in each Results.
 
 Prepare the data once, then launch; seeds are overrides, each in its own run::
 
@@ -38,8 +49,9 @@ from typing import TYPE_CHECKING, Protocol, Self, cast, override
 
 from configgle import Makes, PartialConfig
 
+from priml.baselines.nanochat.looped import LoopedNanoChatLM
 from priml.baselines.nanochat.model import NanoChatLM
-from priml.baselines.shakespeare_char.data import ShakespeareChar, SplitEvalData
+from priml.baselines.shakespeare_char.data import ScoredData, Scorer, ShakespeareChar
 from priml.baselines.shakespeare_char.train_step import Cycles, NanoGptTrainStep
 from priml.math.schedules import cosine, one_cycle
 from priml.model.attention.value_gated_attention import (
@@ -53,6 +65,8 @@ from priml.train.train_loop import TrainLoop
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
+
     from torch import Tensor
 
     import torch
@@ -92,24 +106,28 @@ class NanoGptLoop(TrainLoop):
 
     @override
     def eval(self) -> dict[str, object]:
-        """Score both splits as ``estimate_loss`` does; an ``eval_only`` run adds the test slice.
+        """Score each split by its scorer, in order; ``held_out`` ones only when ``eval_only``.
 
-        A training run never scores the test slice, so neither its checkpoint
-        ranking nor anything read off its log can be picked on it. Relaunching
-        a finished run with ``eval_only`` restores its final weights and
-        scores the slice once.
+        A training run never scores a held-out split, so neither its
+        checkpoint ranking nor anything read off its log can be picked on it.
+        Relaunching a finished run with ``eval_only`` restores its final
+        weights and scores it once.
 
         Returns:
-          metrics: See :func:`estimate_loss`; with ``eval_only``, also
-            ``test_loss`` (:func:`score_test_split`).
+          metrics: ``<split>_loss`` for each split scored, and ``total_loss``,
+            the validation loss the checkpointer ranks.
 
         """
         # The dataset slot is typed by the base loop; this loop's datasets
         # score one split at a time.
-        dataset = cast(SplitEvalData, self.dataset)
-        metrics = estimate_loss(self.step, dataset)
-        if self.eval_only:
-            metrics["test_loss"] = score_test_split(self.step, dataset)
+        data = cast(ScoredData, self.dataset)
+        metrics: dict[str, object] = {}
+        for split, scorer in data.scorers.items():
+            if split in data.held_out and not self.eval_only:
+                continue
+            batches = data.eval_dataloader(split)
+            metrics[f"{split}_loss"] = score(self.step, batches, scorer)
+        metrics["total_loss"] = metrics["val_loss"]
         return metrics
 
 
@@ -121,66 +139,33 @@ class LossStep(Protocol):
         ...
 
     def eval_loss(self, **preprocessed_batch: object) -> TrainStepOutput:
-        """Return the batch's mean ``loss`` in eval mode."""
+        """Return the batch's mean ``loss`` over its scored labels, in eval mode."""
         ...
 
 
-def estimate_loss(step: LossStep, dataset: SplitEvalData) -> dict[str, object]:
-    """Score both splits as ``train.py``'s ``estimate_loss`` does (lines 216-228).
-
-    The training split's ``eval_iters`` batches, then the validation split's,
-    each batch's loss read into a float32 vector whose mean is the split's
-    loss.
-
-    Args:
-      step: Supplies ``eval_loss`` and ``preprocess_batch``.
-      dataset: Draws each split's batches in turn.
-
-    Returns:
-      metrics: ``total_loss``, the validation loss the checkpointer ranks, and
-        ``train_loss``.
-
-    """
-    out: dict[str, float] = {}
-    for split in ("train", "val"):
-        losses = [
-            step.eval_loss(**step.preprocess_batch(dict(batch)))["loss"].item()
-            for batch in dataset.eval_dataloader(split)
-        ]
-        # train.py reads each ``loss.item()`` into ``torch.zeros(eval_iters)``:
-        # a float32 vector on the CPU, whatever device the model is on.
-        vector = torch.tensor(losses, dtype=torch.float32, device="cpu")
-        out[split] = vector.mean().item()
-    return {"total_loss": out["val"], "train_loss": out["train"]}
-
-
-def score_test_split(step: LossStep, dataset: SplitEvalData) -> float:
-    """Score the test split: the mean loss over its windows, each counted once.
+def score(
+    step: LossStep,
+    batches: Iterable[Mapping[str, object]],
+    scorer: Scorer,
+) -> float:
+    """Return one split's loss: each batch's mean loss, averaged as ``scorer`` says.
 
     Args:
       step: Supplies ``eval_loss`` and ``preprocess_batch``.
-      dataset: Serves the test split's fixed windows.
+      batches: The split's evaluation batches.
+      scorer: Averages the batch losses (:meth:`Scorer.mean`).
 
     Returns:
-      loss: Each batch's mean loss weighted by its windows, so a short last
-        batch counts as its windows do.
-
-    Raises:
-      ValueError: The test split is empty.
+      loss: The split's loss.
 
     """
-    total = 0.0
-    windows = 0
-    for batch in dataset.eval_dataloader("test"):
-        size = len(cast("Tensor", batch["media"]))
+    losses: list[float] = []
+    sizes: list[int] = []
+    for batch in batches:
         loss = step.eval_loss(**step.preprocess_batch(dict(batch)))["loss"]
-        total += loss.mean().item() * size
-        windows += size
-    if windows == 0:
-        # pragma: no mutate[diagnostic-text] start -- Only a person reads it.
-        raise ValueError("The test split is empty; set dataset.num_test_chars.")
-        # pragma: no mutate end
-    return total / windows
+        losses.append(loss.mean().item())
+        sizes.append(len(cast("Tensor", batch["media"])))
+    return scorer.mean(losses, sizes)
 
 
 def exp000() -> NanoGptLoop.Config:
@@ -201,31 +186,25 @@ def exp000() -> NanoGptLoop.Config:
 
     Hypothesis:
       The port is bit-identical to the reference in its model, batches,
-      updates, and evaluation, so its best validation loss lands within seed
-      spread of the reference's 1.4697.
+      updates, and evaluation, so its best validation lands within seed
+      spread of the reference's 2.120 bpb.
 
     References:
       https://github.com/karpathy/nanoGPT
         Karpathy. nanoGPT, commit 3adf61e154c3fe3fca428ad6bc3818b27a3b8291;
-        README: "the best validation loss is 1.4697".
+        README: best validation 2.120 bpb.
 
     Results:
-      Supported. Seeds 1-3 on the locked evaluation: best validation loss
-      1.4705 (update 2000) / 1.4715 (1500) / 1.4684 (1750), mean 1.4701
-      against the README's 1.4697; final 1.6986 / 1.7139 / 1.6949, mean
-      1.7025. nanoGPT's own train.py on the same RTX 5090: 1.4647 best, 1.6952
-      final (seeds 1-3; 1337 gives 1.4686, 1.6918). RTX 5090, 2026-12-10;
-      each seed ran as
-      ``python -m priml priml.baselines.shakespeare_char.experiments.exp000 --override seed=N --override experiment_name=exp000_seedN``
-      (then named ``nanogpt``: runs under /opt/scratch/runs/nanogpt/exp000_seedN,
-      logs /opt/scratch/runs/nanogpt_logs/exp000_seedN.log).
-
-      Rerun after the rename, compiled, three runs per GPU: seeds 1-5 best
-      1.4729 / 1.4710 / 1.4680 / 1.4650 / 1.4715, mean 1.4697 (the README's
-      number); final mean 1.7063. Same-seed reruns of seeds 1-3: best 1.4695 /
-      1.4791 / 1.4608. Wall time 78 s alone on a GPU (49 s training), 146-223 s
-      three to a GPU. Logs
-      /opt/scratch/runs/shakespeare_char_logs/exp000_seedN[_rerun2|_solo].log.
+      Supported: best validation 2.117041 against the README's 2.120. bpb,
+      seeds 1-5, 2026-12-12:
+        best validation   [2.126198, 2.127224, 2.109582, 2.100584, 2.121615]
+        final validation  [2.470038, 2.450129, 2.462680, 2.458497, 2.445512]
+        train             [0.890864, 0.863020, 0.867493, 0.888123, 0.893317]
+      Means: best 2.117041, final 2.457371, train 0.880563. Logs
+      /opt/scratch/runs/shakespeare_char_logs/exp000_seedN.log. Earlier
+      runs (2026-12-10, before the configurable loader; nanoGPT's own
+      train.py on the same GPU) agree: /opt/scratch/runs/nanogpt_logs,
+      /opt/scratch/runs/shakespeare_char_logs/exp000_seedN_{preloader,rerun2,solo}.log.
 
     """
     cfg = NanoGptLoop.Config()
@@ -248,7 +227,7 @@ def exp000() -> NanoGptLoop.Config:
 
 
 def exp001() -> NanoGptLoop.Config:
-    """exp000 trained as sic2's exp730, with a 50,000-character test slice held out.
+    """exp000 trained as sic2's exp730.
 
     sic2's exp730 (exp747-749 are its seeds) on nanoGPT's data, update, and
     evaluation.
@@ -260,10 +239,6 @@ def exp001() -> NanoGptLoop.Config:
     - One AdamW over every weight at 2e-3, betas (0.9, 0.999), decay 1.0.
     - 8000 updates, a cosine from 2e-3 to 0, no warmup.
     - exp000's execution: bfloat16 autocast, TF32, ``torch.compile``.
-    - The first 50,000 characters of the training text (5% of it) held out as
-      a test slice. A
-      training run never scores it, so every fork from here is picked on
-      validation and then scored once on test (``eval_only``, final weights).
 
     This is sic2's ``experiments8.exp000``, config for config (names and paths
     aside); its runs are this experiment's.
@@ -271,32 +246,24 @@ def exp001() -> NanoGptLoop.Config:
     Hypothesis:
       On nanoGPT's proven data, update, and evaluation, sic2's exp730 reaches
       about what sic2 measured for it, and well below exp000's recipe at this
-      width (1.5524 best).
+      width (2.2396 bpb best).
 
     References:
       None.
 
     Results:
-      Supported. Test loss (held-out 50,000 characters), seeds 1-10: 1.3341 /
-      1.3345 / 1.3334 / 1.3317 / 1.3357 / 1.3353 / 1.3343 / 1.3360 / 1.3426 /
-      1.3357; mean 1.3353. Final validation loss: 1.4035 / 1.4135 / 1.4071 /
-      1.4059 / 1.4100 / 1.4137 / 1.3986 / 1.4059 / 1.4021 / 1.4008; mean
-      1.4061 (sd 0.0051). Train loss: 1.1034 / 1.1005 / 1.0897 / 1.0824 /
-      1.0696 / 1.1066 / 1.0883 / 1.1020 / 1.0977 / 1.0956; mean 1.0936. RTX
-      5090, 2026-12-11; run as sic2 ``experiments8.exp000``, logs
+      Supported: 0.435578 bpb below exp000 with 13x fewer weights;
+      +0.014759 against exp002. bpb, seeds 1-10, 2026-12-12:
+        final validation  [2.018186, 2.047040, 2.022947, 2.019340, 2.021071,
+                           2.027131, 2.007366, 2.018907, 2.022514, 2.013425]
+        best validation   [2.018186, 2.047040, 2.022947, 2.016327, 2.021071,
+                           2.026550, 2.007366, 2.018907, 2.022514, 2.013425]
+        train             [1.570806, 1.608172, 1.582059, 1.579318, 1.593457,
+                           1.592735, 1.567921, 1.595476, 1.592014, 1.576000]
+      Means: final 2.021793, best 2.021433, train 1.585796. Logs
+      /opt/scratch/runs/shakespeare_char_logs/exp001_seedN.log; retired runs
+      exp001_seedN_{first50k,rerun2,eager,solo}.log there and
       /opt/scratch/runs/sic2_redo_logs/exp000_seedN[_test].log.
-
-      Before the test slice (2026-12-10, training on all of the text):
-      seeds 1-10 final 1.4000 / 1.4057 / 1.4088 / 1.4007 / 1.4040 /
-      1.4013 / 1.3999 / 1.4109 / 1.4019 / 1.3979, mean 1.4031, sd 0.0042;
-      best mean 1.4027. sic2's exp730 measured 1.4074 (six runs), within that
-      spread. Same-seed reruns of seeds 1-3 move the final by +0.0038 /
-      -0.0070 / +0.0016. Eager float32 (no compile, autocast, or TF32) at
-      seeds 1-3: 1.4005 / 1.4154 / 1.3967, mean 1.4042 against 1.4048
-      compiled, so the execution does not move the loss. Wall time 69 s alone
-      on a GPU (42 s training), 122-146 s three to a GPU, 472-616 s eager.
-      RTX 5090, 2026-12-10; logs
-      /opt/scratch/runs/shakespeare_char_logs/exp001_seedN[_rerun2|_eager|_solo].log.
 
     """
     cfg = exp000()
@@ -322,7 +289,6 @@ def exp001() -> NanoGptLoop.Config:
     cfg.step.lr_schedule = PartialConfig(cosine)
 
     cfg.max_steps = cfg.step.train_budget_steps = 8000
-    cfg.dataset.num_test_chars = 50_000
     return cfg
 
 
@@ -355,38 +321,21 @@ def exp002() -> NanoGptLoop.Config:
       Loshchilov & Hutter 2017, arXiv:1608.03983 (warm restarts).
 
     Results:
-      Supported. Test loss, seeds 1-10: 1.3256 / 1.3199 / 1.3209 / 1.3159 /
-      1.3232 / 1.3203 / 1.3146 / 1.3232 / 1.3213 / 1.3145; mean 1.3199.
-      Final validation loss: 1.4009 / 1.3932 / 1.3941 / 1.3961 / 1.3994 /
-      1.3970 / 1.3926 / 1.4038 / 1.3955 / 1.3927; mean 1.3965 (sd 0.0038).
-      Train loss: 1.0333 / 1.0726 / 1.0351 / 1.0342 / 1.0518 / 1.0482 /
-      1.0397 / 1.0295 / 1.0487 / 1.0612; mean 1.0454. Paired by seed against
-      exp001: validation -0.0096 (10/10 lower), test -0.0154 (10/10). Same-seed
-      second runs, seeds 1-10: test 1.3196 / 1.3766 / 1.3162 / 1.3216 /
-      1.3217 / 1.3274 / 1.3141 / 1.3250 / 1.3213 / 1.3186; validation 1.3884 /
-      1.4412 / 1.3944 / 1.3881 / 1.3906 / 1.3983 / 1.3890 / 1.3967 / 1.3973 /
-      1.3994; train 1.0556 / 1.2009 / 1.0480 / 1.0413 / 1.0590 / 1.0420 /
-      1.0615 / 1.0529 / 1.0574 / 1.0478: one of twenty runs (seed 2's second)
-      spikes after the restart. RTX 5090, 2026-12-11; run as sic2
-      ``experiments8.exp064``, logs
+      Supported; the baseline. -0.014759 against exp001 (10 of 10 seeds
+      lower). bpb, seeds 1-10, 2026-12-12:
+        final validation  [2.013569, 2.009963, 2.017753, 2.011550, 1.999864,
+                           2.014579, 1.996978, 2.014002, 1.994382, 1.997700]
+        best validation   [2.013569, 2.008671, 2.012607, 2.011550, 1.999864,
+                           2.013509, 1.992719, 2.013408, 1.994382, 1.994798]
+        train             [1.520601, 1.527670, 1.564747, 1.518581, 1.537769,
+                           1.525794, 1.507905, 1.515695, 1.532863, 1.520023]
+      Means: final 2.007034, best 2.005508, train 1.527165. On the head of
+      the text (``protocols.exp002``) one seed of ten blows up after the
+      restart; so did 1 of 20 retired runs. With a 500-update warmup (sic2's
+      exp889) 4 of 8 runs blow up. Logs
+      /opt/scratch/runs/shakespeare_char_logs/exp002_seedN.log; retired runs
+      exp002_seedN_{first50k,warmup500,rerun2,solo}.log there and
       /opt/scratch/runs/sic2_redo_logs/exp064_seedN[_rerun][_test].log.
-
-      Before the test slice and with a 500-update warmup (2026-12-10),
-      reproducing exp889, instability included. Eight runs (seeds 1-5 and
-      same-seed reruns of 1-3) final 1.3966 / 1.4525 / 1.3839 / 1.5115 /
-      1.3931 / 1.3859 / 1.4417 / 1.4808: four of eight blow up after the
-      restart (final above 1.43; their best is the pre-restart 1.3997-1.4048
-      at update 7750-8000). The other four: final mean 1.3899, best
-      1.3810-1.3905, as exp889's good draws. A seed does not fix the outcome:
-      seed 1 kept 1.3966, its rerun blew up to 1.4525. Wall time 136 s alone on
-      a GPU (85 s training), 233-293 s three to a GPU. RTX 5090, 2026-12-10;
-      logs /opt/scratch/runs/shakespeare_char_logs/exp002_seedN[_rerun2|_solo].log.
-      The solo seed-1 run (final 1.3844) is not among the eight.
-
-      Earlier, eager float32 (before this recipe took exp000's execution):
-      seeds 1-3 final 1.4016 / 1.3900 / 1.3867; rerun 1.3923 / 1.3926 /
-      1.4305 and 1.4009 / 1.4892 / 1.3919. Run as ``exp001`` in study
-      ``nanogpt``: logs /opt/scratch/runs/nanogpt_logs/exp001_seedN[_rerun2|_rerun3].log.
 
     """
     cfg = exp001()
@@ -403,33 +352,46 @@ def exp002() -> NanoGptLoop.Config:
 
 
 def exp003() -> NanoGptLoop.Config:
-    """exp001 with dropout 0.1 on each block's update: sic2's experiments8.exp250.
+    """exp001 with exp002's restart and update dropout 0.1: the role of dropout.
 
-    One change: every block returns ``x + dropout(block(x) - x)``
-    (:class:`~priml.model.transformer.update_noise.NoisyUpdateBlock`),
-    the residual dropout of Vaswani et al. on the attention and MLP update
-    together, beside exp001's attention-weight dropout 0.4. Config for config
-    (names and paths aside) sic2's exp250; its runs are this experiment's.
+    Two changes from exp001:
+
+    - The restart: the optimizer reset at update 8000, a 2000-update
+      warmup, and 16,000 updates in all (exp002).
+    - Update dropout 0.1: every block returns ``x + dropout(block(x) - x)``
+      (:class:`~priml.model.transformer.update_noise.NoisyUpdateBlock`),
+      the residual dropout of Vaswani et al. on the attention and MLP update
+      together, beside exp001's attention-weight dropout 0.4.
 
     Hypothesis:
-      Noise on each block's whole update regularizes the stack the way
-      attention-weight dropout alone does not: held-out loss falls.
+      The restart and the update noise act on different things (the rate
+      schedule's second cycle; each block's output), so update dropout
+      lowers held-out loss below exp002's.
 
     References:
       Srivastava et al. 2014, JMLR 15:1929-1958 (dropout); Vaswani et al.
       2017, arXiv:1706.03762 (residual dropout).
 
     Results:
-      Supported. Test loss, seeds 1-10: 1.3199 / 1.3343 / 1.3215 / 1.3210 /
-      1.3289 / 1.3159 / 1.3268 / 1.3215 / 1.3224 / 1.3259; mean 1.3238.
-      Final validation loss: 1.4035 / 1.4139 / 1.3962 / 1.4074 / 1.4114 /
-      1.4020 / 1.3975 / 1.4089 / 1.4032 / 1.3987; mean 1.4043. Train loss:
-      1.1104 / 1.1162 / 1.1126 / 1.1132 / 1.1119 / 1.1066 / 1.1190 / 1.1106 /
-      1.1140 / 1.1082; mean 1.1123. Paired by seed against exp001: test
-      -0.0115 (10/10 lower), validation -0.0018. Dropout 0.2 (sic2's exp251)
-      loses on validation (1.4215). RTX 5090, 2026-12-11; run as sic2
-      ``experiments8.exp250``, logs
-      /opt/scratch/runs/sic2_redo_logs/exp250_seedN[_test].log.
+      Not supported on nanoGPT's validation: +0.007372 against exp002. The
+      loss is The Tempest's speaker names, unseen in training: +0.57 bpb
+      there (sic2 experiments8 exp299); on the validation's dialogue and on
+      the head of the text (``protocols.exp003``, -0.015870 against head
+      exp002) update dropout gains. bpb, seeds 1-10, 2026-12-12:
+        final validation  [2.013137, 2.016599, 2.019485, 2.009530, 2.022947,
+                           2.016599, 2.002316, 2.016888, 2.003615, 2.022947]
+        best validation   [2.013137, 2.012182, 2.011993, 2.009530, 2.018515,
+                           2.015902, 2.002316, 2.016888, 2.003615, 2.017440]
+        train             [1.575567, 1.587542, 1.578020, 1.579030, 1.582492,
+                           1.579895, 1.580472, 1.577010, 1.582492, 1.607595]
+      Means: final 2.014406, best 2.012152, train 1.583012. Update dropout
+      alone, without the restart, was run as the retired exp003: final
+      validation mean 2.028357 (+0.006564 against exp001, 1 of 10 seeds
+      lower), best 2.027757; on the head of the text 1.889238 (-0.006521
+      against head exp001); logs
+      /opt/scratch/runs/shakespeare_char{,_head}_logs/exp003_seedN_retired_update_dropout.log.
+      Logs /opt/scratch/runs/shakespeare_char_logs/exp003_seedN.log (run as
+      exp004 until 2026-12-12); retired runs exp003_seedN_first50k.log there.
 
     """
     cfg = exp001()
@@ -441,40 +403,77 @@ def exp003() -> NanoGptLoop.Config:
     noise = noisy.noise = UpdateDropout.Config()
     noise.dropout = 0.1
     model.block = noisy
+    cycle = int(cfg.max_steps)
+    cycles = cfg.step.lr_schedule = Cycles.Config()
+    restart = PartialConfig(one_cycle)
+    restart.warmup_fraction = 2000 / cycle
+    restart.initial = 0.0
+    cycles.schedules = [PartialConfig(cosine), restart]
+    cfg.step.reset_optimizer_at = [cycle]
+    cfg.max_steps = cfg.step.train_budget_steps = 2 * cycle
     return cfg
 
 
 def exp004() -> NanoGptLoop.Config:
-    """exp002 (the restart) with dropout 0.1 on each block's update, as exp003 adds it to exp001.
+    """exp001 with exp002's restart, 3 loops, and update dropout 0.2: the role of looping.
+
+    sic2's ``experiments8.exp286``, config for config (names and paths aside);
+    its runs are this experiment's. Three changes from exp001:
+
+    - The same 6 blocks and 792,284 weights run 24 passes: the stack cycled
+      four times (:class:`~priml.baselines.nanochat.looped.LoopedNanoChatLM`).
+      A repeated block reuses its weights and its residual-mix pair.
+    - Update dropout 0.2 on every block.
+    - The restart: the optimizer reset at update 8000, a 2000-update
+      warmup, and 16,000 updates in all (exp002).
+
+    The loop and the noise are inseparable: a looped stack lowers train loss
+    faster than test loss and needs more noise. sic2 picked the strength on
+    validation at 3 loops: 0.1 ties 0.2 (exp227, 2.0201 bpb against exp228,
+    2.0189), and stochastic depth 0.2 ties update dropout (exp285, 2.0072
+    against exp286, 2.0065).
 
     Hypothesis:
-      The restart and the update noise act on different things (the rate
-      schedule's second cycle; each block's output), so their gains add.
+      At equal weights and steps, calling the same blocks again lowers
+      held-out loss below the best plain model's, once each block's update
+      carries noise.
 
     References:
-      Vaswani et al. 2017, arXiv:1706.03762 (residual dropout).
+      Takase & Kiyono 2021, arXiv:2104.06022 (cycle sharing); Dehghani et al.
+      2018, arXiv:1807.03819 (universal transformers).
 
     Results:
-      Supported on test; the current best. Test loss, seeds 1-10: 1.3051 / 1.3156 /
-      1.3119 / 1.3116 / 1.3129 / 1.3191 / 1.3085 / 1.3177 / 1.3161 / 1.3156;
-      mean 1.3134. Final validation loss: 1.3893 / 1.4069 / 1.3928 / 1.3982 /
-      1.3975 / 1.4013 / 1.3961 / 1.3968 / 1.4020 / 1.3979; mean 1.3979 (sd
-      0.0049). Train loss: 1.0839 / 1.0912 / 1.0855 / 1.0829 / 1.0870 /
-      1.0922 / 1.0907 / 1.0821 / 1.0829 / 1.0864; mean 1.0865. Paired by
-      seed against exp002: test -0.0065 (sd 0.0059, 9/10 lower); validation
-      ties, +0.0014 (sd 0.0072, 4/10 lower). One pre-planned run, so nothing
-      was picked on validation. RTX
-      5090, 2026-12-11; logs
-      /opt/scratch/runs/shakespeare_char_logs/exp004_seedN[_test].log.
+      Supported; the best recipe. -0.008050 against exp002; on the head of
+      the text -0.042372 against head exp002 (``protocols.exp004``). bpb,
+      seeds 1-10, 2026-12-12:
+        final validation  [1.997844, 2.000152, 1.997411, 1.991641, 1.989188,
+                           1.996978, 2.007510, 1.998565, 1.995536, 2.015012]
+        best validation   [1.997844, 1.996280, 1.989846, 1.990716, 1.984758,
+                           1.994304, 2.002715, 1.990996, 1.995536, 2.005311]
+        train             [1.510357, 1.514541, 1.510502, 1.511367, 1.511079,
+                           1.508770, 1.517859, 1.512233, 1.511800, 1.512810]
+      Means: final 1.998984, best 1.994831, train 1.512132. Logs
+      /opt/scratch/runs/shakespeare_char_logs/exp004_seedN.log (run as
+      exp005 until 2026-12-12).
 
     """
-    cfg = exp002()
+    cfg = exp001()
     cfg.experiment_name = "exp004"
-    model = cfg.step.model
-    assert isinstance(model, NanoChatLM.Config)
+    looped = LoopedNanoChatLM.Config()
+    looped.update(cfg.step.model)
+    looped.pass_blocks = list(range(looped.num_layers)) * 4
     noisy = NoisyUpdateBlock.Config()
-    noisy.update(model.template)
+    noisy.update(looped.template)
     noise = noisy.noise = UpdateDropout.Config()
-    noise.dropout = 0.1
-    model.block = noisy
+    noise.dropout = 0.2
+    looped.block = noisy
+    cfg.step.model = looped
+    cycle = int(cfg.max_steps)
+    cycles = cfg.step.lr_schedule = Cycles.Config()
+    restart = PartialConfig(one_cycle)
+    restart.warmup_fraction = 2000 / cycle
+    restart.initial = 0.0
+    cycles.schedules = [PartialConfig(cosine), restart]
+    cfg.step.reset_optimizer_at = [cycle]
+    cfg.max_steps = cfg.step.train_budget_steps = 2 * cycle
     return cfg

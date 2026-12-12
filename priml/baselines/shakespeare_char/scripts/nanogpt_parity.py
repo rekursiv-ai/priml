@@ -65,7 +65,12 @@ import numpy as np
 import torch
 
 from priml.baselines.nanochat.scripts.karpathy_upstream import clone_upstream
-from priml.baselines.shakespeare_char.data import Batch, ShakespeareChar, windows
+from priml.baselines.shakespeare_char.data import (
+    Batch,
+    RandomWindows,
+    ShakespeareChar,
+    windows,
+)
 from priml.baselines.shakespeare_char.experiments import NanoGptLoop, exp000
 from priml.baselines.shakespeare_char.train_step import NanoGptTrainStep
 from priml.optimizers.composite import CompositeOptimizer
@@ -389,7 +394,7 @@ def prove_data(
     ours = ShakespeareChar(config.finalize())
     data = Path(cast(str, reference.settings["data_dir"]))
     problems: list[str] = []
-    for split, ids in (("train", ours.train), ("val", ours.eval)):
+    for split, ids in ours.splits.items():
         theirs = torch.from_numpy(
             np.fromfile(data / f"{split}.bin", dtype=np.uint16).astype(np.int64),
         )
@@ -728,7 +733,9 @@ def _evaluation_config(
     config.dataset.working_dir = flags.text
     config.dataset.batch_size = flags.batch
     config.dataset.eval_batch_size = flags.batch
-    config.dataset.num_eval_batches = flags.eval_iters
+    for scorer in config.dataset.scorers.values():
+        assert isinstance(scorer, RandomWindows.Config)
+        scorer.num_batches = flags.eval_iters
     return config.finalize()
 
 
