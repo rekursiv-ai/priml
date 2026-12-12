@@ -15,6 +15,8 @@ from priml.baselines.shakespeare_char.experiments import (
     exp000,
     exp001,
     exp002,
+    exp003,
+    exp004,
 )
 from priml.baselines.shakespeare_char.model import NanoGpt
 from priml.baselines.shakespeare_char.train_step import Cycles, NanoGptRate
@@ -24,6 +26,8 @@ from priml.model.attention.value_gated_attention import (
     DropoutSdpaCausal,
     ValueGatedAttention,
 )
+from priml.model.transformer.block import TransformerBlock
+from priml.model.transformer.update_noise import NoisyUpdateBlock, UpdateDropout
 from priml.paths import resolve_working_dir
 from priml.runtime import SingleProcess
 from priml.testing.golden import assert_pprint_golden
@@ -258,20 +262,25 @@ def test_exp001_is_sic2_exp730_on_nanogpt_s_data_update_and_evaluation() -> None
     assert after.step.lr_schedule == PartialConfig(cosine)
     assert after.step.reset_optimizer_at == []
     assert (after.max_steps, after.step.train_budget_steps) == (8000, 8000)
+    assert after.dataset.num_test_chars == 50_000
     changed = {p for p in _changed(before, after) if not p.endswith("dir")}
-    # Only the model, the optimizer, the rate, and the budget move: data,
-    # evaluation, checkpointing, and execution are exp000's.
+    # Only the model, the optimizer, the rate, the budget, and the test slice
+    # move: batches, evaluation, checkpointing, and execution are exp000's.
     assert {p.split(".")[0] for p in changed} == {
         "experiment_name",
         "max_steps",
         "step",
+        "dataset",
+    }
+    assert {p for p in changed if p.startswith("dataset.")} == {
+        "dataset.num_test_chars",
     }
     assert {
         p.split(".")[1].split("[")[0] for p in changed if p.startswith("step.")
     } == {"model", "optimizer", "lr_schedule", "train_budget_steps"}
 
 
-def test_exp002_adds_exp889_s_restart_and_nothing_else() -> None:
+def test_exp002_adds_the_long_warmup_restart_and_nothing_else() -> None:
     before = exp001().copy_tree().finalize()
     after = exp002().copy_tree().finalize()
     assert (before.experiment_name, after.experiment_name) == ("exp001", "exp002")
@@ -288,10 +297,57 @@ def test_exp002_adds_exp889_s_restart_and_nothing_else() -> None:
     assert isinstance(cycles, Cycles.Config)
     assert cycles.schedules == [
         PartialConfig(cosine),
-        PartialConfig(one_cycle, warmup_fraction=500 / before.max_steps, initial=0.0),
+        PartialConfig(one_cycle, warmup_fraction=2000 / before.max_steps, initial=0.0),
     ]
     assert after.step.reset_optimizer_at == [before.max_steps]
     assert (after.max_steps, after.step.train_budget_steps) == (16_000, 16_000)
+
+
+def test_exp003_adds_dropout_on_each_block_s_update_and_nothing_else() -> None:
+    before, after = exp001(), exp003()
+    assert after.experiment_name == "exp003"
+    model = after.step.model
+    assert isinstance(model, NanoChatLM.Config)
+    block = model.template
+    assert isinstance(block, NoisyUpdateBlock.Config)
+    assert block.noise == UpdateDropout.Config(dropout=0.1)
+    plain = TransformerBlock.Config()
+    plain.update(block, skip_missing=True)
+    old = before.step.model
+    assert isinstance(old, NanoChatLM.Config)
+    assert plain == old.template
+    _, *rows = before.udiff(after, mode="fields", finalize=False).splitlines()
+    changed = {row.split()[0].split("[")[0] for row in rows if row.strip()}
+    # The block's class, and its noise slot, set to dropout 0.1.
+    assert changed == {
+        "experiment_name",
+        "step.model.block",
+        "step.model.block.noise",
+        "step.model.block.noise.dropout",
+    }
+    with torch.device("meta"):
+        weights = sum(p.numel() for p in after.step.model.make().parameters())
+    assert weights == 792_284
+
+
+def test_exp004_adds_exp003_s_update_dropout_to_the_restart() -> None:
+    before, after = exp002(), exp004()
+    assert after.experiment_name == "exp004"
+    model = after.step.model
+    assert isinstance(model, NanoChatLM.Config)
+    block = model.template
+    assert isinstance(block, NoisyUpdateBlock.Config)
+    noisy = exp003().step.model
+    assert isinstance(noisy, NanoChatLM.Config)
+    assert block == noisy.template
+    _, *rows = before.udiff(after, mode="fields", finalize=False).splitlines()
+    changed = {row.split()[0].split("[")[0] for row in rows if row.strip()}
+    assert changed == {
+        "experiment_name",
+        "step.model.block",
+        "step.model.block.noise",
+        "step.model.block.noise.dropout",
+    }
 
 
 if __name__ == "__main__":
