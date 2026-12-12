@@ -1,22 +1,26 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from configgle import PartialConfig
 
-import pytest
 import torch
 
+from priml.baselines.nanochat.looped import LoopedNanoChatLM
 from priml.baselines.nanochat.model import NanoChatLM
-from priml.baselines.shakespeare_char.data import ShakespeareChar
+from priml.baselines.shakespeare_char.data import (
+    RandomWindows,
+    ShakespeareChar,
+    StridedWindows,
+)
 from priml.baselines.shakespeare_char.experiments import (
     NanoGptLoop,
-    estimate_loss,
     exp000,
     exp001,
     exp002,
     exp003,
     exp004,
+    score,
 )
 from priml.baselines.shakespeare_char.model import NanoGpt
 from priml.baselines.shakespeare_char.train_step import Cycles, NanoGptRate
@@ -35,7 +39,6 @@ from priml.train.checkpointer import Checkpointer
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
     from pathlib import Path
 
     from priml.train.custom_types import TrainStepOutput
@@ -56,7 +59,12 @@ def test_exp000_is_train_shakespeare_char() -> None:
         384,
     )
     assert (model.max_seq_len, model.dropout, model.vocab_size) == (256, 0.2, 65)
-    assert (cfg.dataset.batch_size, cfg.dataset.num_eval_batches) == (64, 200)
+    assert cfg.dataset.batch_size == 64
+    assert cfg.dataset.splits == [("train", 0.9), ("val", 0.1)]
+    assert cfg.dataset.scorers == {
+        split: RandomWindows.Config(num_batches=200, batch_size=64, context=256)
+        for split in ("train", "val")
+    }
     assert (cfg.max_steps, cfg.num_steps_eval) == (5000, 250)
     rate = cfg.step.lr_schedule
     assert isinstance(rate, NanoGptRate.Config)
@@ -104,7 +112,9 @@ def _tiny_loop(tmp_path: Path) -> NanoGptLoop.Config:
     cfg.checkpointer = None
     cfg.dataset.batch_size = 2
     cfg.dataset.eval_batch_size = 5
-    cfg.dataset.num_eval_batches = 3
+    for scorer in cfg.dataset.scorers.values():
+        assert isinstance(scorer, RandomWindows.Config)
+        scorer.num_batches = 3
     return cfg
 
 
@@ -113,11 +123,8 @@ def test_evaluation_is_estimate_loss(tmp_path: Path) -> None:
 
     The training split first, then validation, from the generator training
     draws from; the validation mean is the ``total_loss`` the run ranks by.
-    A training run never scores the test slice, so nothing is picked on it.
     """
-    cfg = _tiny_loop(tmp_path)
-    cfg.dataset.num_test_chars = 19
-    loop = cfg.make()
+    loop = _tiny_loop(tmp_path).make()
     try:
         data = loop.dataset
         assert isinstance(data, ShakespeareChar)
@@ -132,8 +139,9 @@ def test_evaluation_is_estimate_loss(tmp_path: Path) -> None:
                 losses[k] = loop.step.eval_loss(**batch)["loss"].item()
             expected[split] = losses.mean().item()
         assert result == {
-            "total_loss": expected["val"],
             "train_loss": expected["train"],
+            "val_loss": expected["val"],
+            "total_loss": expected["val"],
         }
         assert expected["val"] != expected["train"]
         assert torch.equal(data.generator.get_state(), after)
@@ -156,47 +164,41 @@ class _ScriptedStep:
         return {"loss": loss, "model": loss}
 
 
-class _TwoBatchesPerSplit:
-    """Two batches per split; the scripted step never reads them."""
-
-    def eval_dataloader(self, split: str = "val") -> Iterator[Mapping[str, object]]:
-        yield from ({"media": split}, {"media": split})
-
-
-def test_estimate_loss_averages_in_a_cpu_float32_vector_under_any_default() -> None:
-    """train.py's ``losses = torch.zeros(eval_iters)``: float32, on the CPU.
-
-    The validation losses' float32 mean differs from their float64 mean, and
-    a vector built on the default device would be meta here, with no value.
-    """
-    losses = [0.2, 0.3, 0.1, 0.7]
-    step = _ScriptedStep(losses)
-    previous = torch.get_default_dtype()
-    torch.set_default_dtype(torch.float64)
-    try:
-        with torch.device("meta"):
-            result = estimate_loss(step, _TwoBatchesPerSplit())
-    finally:
-        torch.set_default_dtype(previous)
-    as32 = torch.tensor(losses, dtype=torch.float32)
-    assert result == {
-        "train_loss": as32[:2].mean().item(),
-        "total_loss": as32[2:].mean().item(),
-    }
-    assert result["total_loss"] != (0.1 + 0.7) / 2
+def test_score_reads_each_batch_s_mean_loss_and_window_count() -> None:
+    """The scorer averages; ``score`` hands it each batch's loss and size in order."""
+    step = _ScriptedStep([0.25, 0.5])
+    batches = [{"media": torch.zeros(3, 2)}, {"media": torch.zeros(2, 2)}]
+    scorer = StridedWindows.Config(context=2, batch_size=3).make()
+    assert score(step, batches, scorer) == (0.25 * 3 + 0.5 * 2) / 5
 
 
-def test_an_evaluation_only_run_also_scores_the_test_slice(tmp_path: Path) -> None:
-    """Every test window counts once: batch losses weighted by their windows.
-
-    (19 - 1) // 4 = 4 windows of the tiny model's 4 characters, in batches of
-    3 and 1, so an unweighted mean of the two batch losses would differ.
-    """
+def _held_out_loop(tmp_path: Path, *, eval_only: bool) -> NanoGptLoop.Config:
+    """Cut the tiny loop's 49 characters 29/10/10; tile and hold out the last share."""
     cfg = _tiny_loop(tmp_path)
-    cfg.dataset.num_test_chars = 19
-    cfg.dataset.eval_batch_size = 3
-    cfg.eval_only = True
-    loop = cfg.make()
+    cfg.dataset.splits = [("train", 0.6), ("val", 0.2), ("test", 0.2)]
+    tiled = cfg.dataset.scorers["test"] = StridedWindows.Config()
+    tiled.batch_size = 2
+    cfg.dataset.held_out = ["test"]
+    cfg.eval_only = eval_only
+    return cfg
+
+
+def test_a_training_run_never_scores_a_held_out_split(tmp_path: Path) -> None:
+    loop = _held_out_loop(tmp_path, eval_only=False).make()
+    try:
+        assert set(loop.eval()) == {"train_loss", "val_loss", "total_loss"}
+    finally:
+        loop.close()
+
+
+def test_an_evaluation_only_run_also_scores_a_held_out_split(tmp_path: Path) -> None:
+    """Every tiled window counts once: batch losses weighted by their windows.
+
+    The 10-character test share gives (10 - 1) // 4 = 2 windows of the tiny
+    model's 4 characters, in one batch of 2; the random splits' draws are
+    unchanged.
+    """
+    loop = _held_out_loop(tmp_path, eval_only=True).make()
     try:
         data = loop.dataset
         assert isinstance(data, ShakespeareChar)
@@ -207,22 +209,9 @@ def test_an_evaluation_only_run_also_scores_the_test_slice(tmp_path: Path) -> No
         for split in ("train", "val"):
             list(data.eval_dataloader(split))
         assert torch.equal(data.generator.get_state(), after)
-        batches = list(data.eval_dataloader("test"))
-        assert [len(b["media"]) for b in batches] == [3, 1]
-        first, last = (loop.step.eval_loss(**b)["loss"].item() for b in batches)
-        assert result["test_loss"] == (first * 3 + last * 1) / 4
-        assert first != last
-    finally:
-        loop.close()
-
-
-def test_scoring_an_absent_test_slice_is_refused(tmp_path: Path) -> None:
-    cfg = _tiny_loop(tmp_path)
-    cfg.eval_only = True
-    loop = cfg.make()
-    try:
-        with pytest.raises(ValueError, match="num_test_chars"):
-            loop.eval()
+        (batch,) = data.eval_dataloader("test")
+        assert len(batch["media"]) == 2
+        assert result["test_loss"] == loop.step.eval_loss(**batch)["loss"].item()
     finally:
         loop.close()
 
@@ -262,18 +251,13 @@ def test_exp001_is_sic2_exp730_on_nanogpt_s_data_update_and_evaluation() -> None
     assert after.step.lr_schedule == PartialConfig(cosine)
     assert after.step.reset_optimizer_at == []
     assert (after.max_steps, after.step.train_budget_steps) == (8000, 8000)
-    assert after.dataset.num_test_chars == 50_000
     changed = {p for p in _changed(before, after) if not p.endswith("dir")}
-    # Only the model, the optimizer, the rate, the budget, and the test slice
-    # move: batches, evaluation, checkpointing, and execution are exp000's.
+    # Only the model, the optimizer, the rate, and the budget move: data,
+    # evaluation, checkpointing, and execution are exp000's.
     assert {p.split(".")[0] for p in changed} == {
         "experiment_name",
         "max_steps",
         "step",
-        "dataset",
-    }
-    assert {p for p in changed if p.startswith("dataset.")} == {
-        "dataset.num_test_chars",
     }
     assert {
         p.split(".")[1].split("[")[0] for p in changed if p.startswith("step.")
@@ -303,8 +287,28 @@ def test_exp002_adds_the_long_warmup_restart_and_nothing_else() -> None:
     assert (after.max_steps, after.step.train_budget_steps) == (16_000, 16_000)
 
 
-def test_exp003_adds_dropout_on_each_block_s_update_and_nothing_else() -> None:
-    before, after = exp001(), exp003()
+RESTART: Final = {
+    "max_steps",
+    "step.train_budget_steps",
+    "step.reset_optimizer_at",
+    "step.lr_schedule",
+    "step.lr_schedule.func",
+}
+"""Fields the restart changes from exp001, as :func:`_raw_changes` names them."""
+
+
+def _raw_changes(after: NanoGptLoop.Config) -> set[str]:
+    """Return the fields a fork's factory sets differently from exp001's, before finalize."""
+    _, *rows = exp001().udiff(after, mode="fields", finalize=False).splitlines()
+    return {
+        row.split()[0].split("[")[0].split(".schedules")[0]
+        for row in rows
+        if row.strip()
+    }
+
+
+def test_exp003_adds_update_dropout_and_exp002_s_restart_to_exp001() -> None:
+    after = exp003()
     assert after.experiment_name == "exp003"
     model = after.step.model
     assert isinstance(model, NanoChatLM.Config)
@@ -313,41 +317,51 @@ def test_exp003_adds_dropout_on_each_block_s_update_and_nothing_else() -> None:
     assert block.noise == UpdateDropout.Config(dropout=0.1)
     plain = TransformerBlock.Config()
     plain.update(block, skip_missing=True)
-    old = before.step.model
+    old = exp001().step.model
     assert isinstance(old, NanoChatLM.Config)
     assert plain == old.template
-    _, *rows = before.udiff(after, mode="fields", finalize=False).splitlines()
-    changed = {row.split()[0].split("[")[0] for row in rows if row.strip()}
-    # The block's class, and its noise slot, set to dropout 0.1.
-    assert changed == {
+    with torch.device("meta"):
+        weights = sum(p.numel() for p in model.make().parameters())
+    assert weights == 792_284
+    restart = exp002()
+    assert after.step.lr_schedule == restart.step.lr_schedule
+    assert after.step.reset_optimizer_at == restart.step.reset_optimizer_at
+    assert (after.max_steps, after.step.train_budget_steps) == (16_000, 16_000)
+    assert _raw_changes(after) == {
         "experiment_name",
         "step.model.block",
         "step.model.block.noise",
         "step.model.block.noise.dropout",
+        *RESTART,
+    }
+
+
+def test_exp004_loops_exp001_with_update_dropout_0_2_and_the_restart() -> None:
+    after = exp004()
+    assert after.experiment_name == "exp004"
+    model = after.step.model
+    assert isinstance(model, LoopedNanoChatLM.Config)
+    assert model.pass_blocks == [0, 1, 2, 3, 4, 5] * 4
+    block = model.template
+    assert isinstance(block, NoisyUpdateBlock.Config)
+    assert block.noise == UpdateDropout.Config(dropout=0.2)
+    restart = exp002()
+    assert after.step.lr_schedule == restart.step.lr_schedule
+    assert after.step.reset_optimizer_at == restart.step.reset_optimizer_at
+    assert (after.max_steps, after.step.train_budget_steps) == (16_000, 16_000)
+    # The model's class and pass order, the block's noise, and the restart.
+    assert _raw_changes(after) == {
+        "experiment_name",
+        "step.model",
+        "step.model.pass_blocks",
+        "step.model.block",
+        "step.model.block.noise",
+        "step.model.block.noise.dropout",
+        *RESTART,
     }
     with torch.device("meta"):
         weights = sum(p.numel() for p in after.step.model.make().parameters())
     assert weights == 792_284
-
-
-def test_exp004_adds_exp003_s_update_dropout_to_the_restart() -> None:
-    before, after = exp002(), exp004()
-    assert after.experiment_name == "exp004"
-    model = after.step.model
-    assert isinstance(model, NanoChatLM.Config)
-    block = model.template
-    assert isinstance(block, NoisyUpdateBlock.Config)
-    noisy = exp003().step.model
-    assert isinstance(noisy, NanoChatLM.Config)
-    assert block == noisy.template
-    _, *rows = before.udiff(after, mode="fields", finalize=False).splitlines()
-    changed = {row.split()[0].split("[")[0] for row in rows if row.strip()}
-    assert changed == {
-        "experiment_name",
-        "step.model.block",
-        "step.model.block.noise",
-        "step.model.block.noise.dropout",
-    }
 
 
 if __name__ == "__main__":

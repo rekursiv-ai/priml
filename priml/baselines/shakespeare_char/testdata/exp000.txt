@@ -71,14 +71,24 @@ NanoGptLoop.Config(
         dataset=ShakespeareChar.Config(
             base_dir='/opt/scratch',
             working_dir=PosixPath('/opt/scratch/datasets/shakespeare_char'),
+            normalize=None,
             vocab_size=65,
-            train_fraction=0.9,
-            num_test_chars=0,
+            splits=[('train', 0.9), ('val', 0.1)],
+            scorers={   'train': RandomWindows.Config(
+                    num_batches=200,
+                    batch_size=64,
+                    context=256
+                ),
+                'val': RandomWindows.Config(
+                    num_batches=200,
+                    batch_size=64,
+                    context=256
+                )},
+            held_out=[],
             max_seq_len=256,
             batch_size=64,
             eval_batch_size=64,
             num_train_batches=5_000,
-            num_eval_batches=200,
             seed=0
         ),
         metrics_train={},
