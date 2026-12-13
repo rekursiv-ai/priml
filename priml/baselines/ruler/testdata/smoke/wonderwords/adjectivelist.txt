@@ -1,0 +1,5 @@
+quiet
+amber
+brisk
+hollow
+velvet

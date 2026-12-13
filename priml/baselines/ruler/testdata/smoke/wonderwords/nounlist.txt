@@ -1,0 +1,7 @@
+lantern
+pebble
+harbor
+violin
+meadow
+comet
+anchor

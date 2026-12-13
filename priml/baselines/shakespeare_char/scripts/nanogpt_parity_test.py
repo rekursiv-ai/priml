@@ -37,6 +37,7 @@ from priml.baselines.shakespeare_char.model_test import (
 from priml.baselines.shakespeare_char.scripts import nanogpt_parity
 from priml.baselines.shakespeare_char.train_step import NanoGptRate
 from priml.baselines.shakespeare_char.train_step_test import tiny_step
+from priml.testing.imports import import_isolation
 
 
 if TYPE_CHECKING:
@@ -387,17 +388,21 @@ def _reference_root(tmp_path: Path) -> Path:
     return root
 
 
-def test_the_reference_reads_its_defaults_config_and_functions(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_the_reference_reads_its_defaults_config_and_functions(tmp_path: Path) -> None:
     root = _reference_root(tmp_path)
     data = tmp_path / "data"
     data.mkdir()
     (data / "meta.pkl").write_bytes(pickle.dumps({"vocab_size": 65}))
-    monkeypatch.setattr(sys, "path", list(sys.path))
-    monkeypatch.delitem(sys.modules, "model", raising=False)
-    reference = nanogpt_parity.Reference(root, data, batch=4, device="cuda:1")
+    path, bare = list(sys.path), sys.modules.get("model")
+    with import_isolation():
+        sys.modules.pop("model", None)
+        reference = nanogpt_parity.Reference(root, data, batch=4, device="cuda:1")
+        assert sys.modules["model"].__file__ == str(root / "model.py")
+        cpu = nanogpt_parity.Reference(root, data, batch=4, device="cpu")
+    # Their ``model`` and clone path are gone; a later test imports its own.
+    assert sys.path == path
+    assert sys.modules.get("model") is bare
+    assert cpu.settings["device_type"] == "cpu"
     settings = reference.settings
     assert (settings["n_layer"], settings["learning_rate"], settings["bias"]) == (
         6,
@@ -418,8 +423,6 @@ def test_the_reference_reads_its_defaults_config_and_functions(
     built = cast(nanogpt_parity.ReferenceSide, reference).model()
     kwargs = cast(dict[str, object], getattr(built, "kwargs"))  # noqa: B009 -- The fake reference's config holds what GPTConfig was given.
     assert (kwargs["n_layer"], kwargs["vocab_size"], kwargs["bias"]) == (6, 65, False)
-    cpu = nanogpt_parity.Reference(root, data, batch=4, device="cpu")
-    assert cpu.settings["device_type"] == "cpu"
 
 
 def test_a_reference_missing_a_function_is_refused(tmp_path: Path) -> None:

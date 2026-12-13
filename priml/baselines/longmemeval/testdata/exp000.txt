@@ -1,0 +1,16 @@
+Benchmark.Config(
+        dataset=LongMemEval.Config(
+            base_dir='/opt/scratch',
+            path=PosixPath('/opt/scratch/datasets/longmemeval/longmemeval/longmemeval_m')
+        ),
+        values=Sessions.Config(),
+        retriever=Bm25.Config(k1=1.5, b=0.75, epsilon=0.25),
+        ks=[1, 3, 5, 10, 30, 50],
+        reader=None,
+        judge=None,
+        base_dir='/opt/scratch',
+        working_dir=PosixPath('/opt/scratch/artifacts/priml_baselines/longmemeval/exp000'),
+        study_name='longmemeval',
+        experiment_name='exp000',
+        doc=''
+    )

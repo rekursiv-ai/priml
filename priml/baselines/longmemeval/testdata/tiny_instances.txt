@@ -1,0 +1,182 @@
+[
+ {
+  "question_id": "q1",
+  "question_type": "single-session-user",
+  "question": "What is my cat named?",
+  "answer": "Miso",
+  "question_date": "2023/05/30 (Tue) 10:00",
+  "haystack_dates": [
+   "2023/05/20 (Sat) 09:00",
+   "2023/05/21 (Sun) 11:30",
+   "2023/05/22 (Mon) 08:15"
+  ],
+  "haystack_session_ids": [
+   "f_1",
+   "answer_a1",
+   "f_2"
+  ],
+  "haystack_sessions": [
+   [
+    {
+     "role": "user",
+     "content": "What is the weather today?"
+    },
+    {
+     "role": "assistant",
+     "content": "Sunny and warm."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "I adopted a cat, her name is Miso.",
+     "has_answer": true
+    },
+    {
+     "role": "assistant",
+     "content": "Congratulations on Miso!",
+     "has_answer": false
+    },
+    {
+     "role": "user",
+     "content": "My cat likes tuna.",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "Tuna is a fine treat.",
+     "has_answer": false
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "Suggest dog food brands."
+    },
+    {
+     "role": "assistant",
+     "content": "Try these."
+    }
+   ]
+  ],
+  "answer_session_ids": [
+   "answer_a1"
+  ]
+ },
+ {
+  "question_id": "q2_abs",
+  "question_type": "multi-session",
+  "question": "How many dogs did I walk?",
+  "answer": 3,
+  "question_date": "2023/06/02 (Fri) 18:00",
+  "haystack_dates": [
+   "2023/06/01 (Thu) 07:00",
+   "2023/05/31 (Wed) 07:00"
+  ],
+  "haystack_session_ids": [
+   "answer_b2",
+   "f_3"
+  ],
+  "haystack_sessions": [
+   [
+    {
+     "role": "user",
+     "content": "Plan my morning.",
+     "has_answer": false
+    },
+    {
+     "role": "assistant",
+     "content": "You walked three dogs.",
+     "has_answer": true
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "I walked my neighbor's dogs."
+    },
+    {
+     "role": "assistant",
+     "content": "Kind of you."
+    }
+   ]
+  ],
+  "answer_session_ids": [
+   "answer_b2"
+  ]
+ },
+ {
+  "question_id": "q3",
+  "question_type": "temporal-reasoning",
+  "question": "Which city did I visit first, Rome or Oslo?",
+  "answer": "Oslo",
+  "question_date": "2023/07/01 (Sat) 12:00",
+  "haystack_dates": [
+   "2023/06/20 (Tue) 10:00",
+   "2023/06/10 (Sat) 10:00",
+   "2023/06/15 (Thu) 10:00",
+   "2023/06/25 (Sun) 10:00"
+  ],
+  "haystack_session_ids": [
+   "answer_c1_2",
+   "answer_c1_1",
+   "f_4",
+   "f_5"
+  ],
+  "haystack_sessions": [
+   [
+    {
+     "role": "user",
+     "content": "Back from Rome, the food was great.",
+     "has_answer": true
+    },
+    {
+     "role": "assistant",
+     "content": "Welcome back!",
+     "has_answer": false
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "Packing for Oslo  tomorrow.",
+     "has_answer": true
+    },
+    {
+     "role": "assistant",
+     "content": "Bring a coat.",
+     "has_answer": false
+    },
+    {
+     "role": "user",
+     "content": "Thanks!",
+     "has_answer": false
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "Recipe for bread?"
+    },
+    {
+     "role": "assistant",
+     "content": "Flour, water, salt."
+    }
+   ],
+   [
+    {
+     "role": "user",
+     "content": "Tell me a joke."
+    },
+    {
+     "role": "assistant",
+     "content": "Why did the chicken..."
+    }
+   ]
+  ],
+  "answer_session_ids": [
+   "answer_c1_1",
+   "answer_c1_2"
+  ]
+ }
+]

@@ -1,0 +1,177 @@
+[
+ {
+  "_id": "h0",
+  "question": "Which page links item 0 to item 1?",
+  "answer": "Page 0",
+  "type": "bridge",
+  "level": "easy",
+  "supporting_facts": [
+   [
+    "Page 0",
+    0
+   ]
+  ],
+  "context": [
+   [
+    "Page 0",
+    [
+     "Item 0 is near item 1. ",
+     "The lighthouse keeper counted ships every evening."
+    ]
+   ],
+   [
+    "Page 7",
+    [
+     "Nobody knew why the bell rang twice at noon?"
+    ]
+   ],
+   [
+    "Page 14",
+    [
+     "The old map showed a road that no longer existed.",
+     " More text."
+    ]
+   ]
+  ]
+ },
+ {
+  "_id": "h1",
+  "question": "Which page links item 1 to item 2?",
+  "answer": "Page 1",
+  "type": "bridge",
+  "level": "easy",
+  "supporting_facts": [
+   [
+    "Page 1",
+    0
+   ]
+  ],
+  "context": [
+   [
+    "Page 1",
+    [
+     "Item 1 is near item 2. ",
+     "Rain fell on the quiet harbor for three days."
+    ]
+   ],
+   [
+    "Page 8",
+    [
+     "Gulls argued over a loaf of bread near the pier."
+    ]
+   ],
+   [
+    "Page 15",
+    [
+     "Each winter the river froze and the town held a fair.",
+     " More text."
+    ]
+   ]
+  ]
+ },
+ {
+  "_id": "h2",
+  "question": "Which page links item 2 to item 3?",
+  "answer": "Page 2",
+  "type": "bridge",
+  "level": "easy",
+  "supporting_facts": [
+   [
+    "Page 2",
+    0
+   ]
+  ],
+  "context": [
+   [
+    "Page 2",
+    [
+     "Item 2 is near item 3. ",
+     "A small boat carried crates of lemons to the island!"
+    ]
+   ],
+   [
+    "Page 9",
+    [
+     "The old map showed a road that no longer existed."
+    ]
+   ],
+   [
+    "Page 16",
+    [
+     "Children painted the fence blue, then green, then blue again.",
+     " More text."
+    ]
+   ]
+  ]
+ },
+ {
+  "_id": "h3",
+  "question": "Which page links item 3 to item 4?",
+  "answer": "Page 3",
+  "type": "bridge",
+  "level": "easy",
+  "supporting_facts": [
+   [
+    "Page 3",
+    0
+   ]
+  ],
+  "context": [
+   [
+    "Page 3",
+    [
+     "Item 3 is near item 4. ",
+     "Nobody knew why the bell rang twice at noon?"
+    ]
+   ],
+   [
+    "Page 10",
+    [
+     "Each winter the river froze and the town held a fair."
+    ]
+   ],
+   [
+    "Page 17",
+    [
+     "The lighthouse keeper counted ships every evening.",
+     " More text."
+    ]
+   ]
+  ]
+ },
+ {
+  "_id": "h4",
+  "question": "Which page links item 4 to item 5?",
+  "answer": "Page 4",
+  "type": "bridge",
+  "level": "easy",
+  "supporting_facts": [
+   [
+    "Page 4",
+    0
+   ]
+  ],
+  "context": [
+   [
+    "Page 4",
+    [
+     "Item 4 is near item 5. ",
+     "Gulls argued over a loaf of bread near the pier."
+    ]
+   ],
+   [
+    "Page 11",
+    [
+     "Children painted the fence blue, then green, then blue again."
+    ]
+   ],
+   [
+    "Page 18",
+    [
+     "Rain fell on the quiet harbor for three days.",
+     " More text."
+    ]
+   ]
+  ]
+ }
+]

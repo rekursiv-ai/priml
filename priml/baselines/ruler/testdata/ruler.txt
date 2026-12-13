@@ -1,0 +1,263 @@
+Ruler.Config(
+        tasks={   'niah_single_1': Niah.Config(
+        │       haystack=NoiseHaystack.Config(),
+        │       key=Words.Config(working_dir='/opt/scratch/datasets/ruler'),
+        │       value=Numbers.Config(digits=7),
+        │       num_needle_k=1,
+        │       num_needle_v=1,
+        │       num_needle_q=1,
+        │       template='Some special magic {type_needle_v} are hidden within the '
+        │       'following text. Make sure to memorize it. I will quiz you '
+        │       'about the {type_needle_v} afterwards.\n'
+        │       '{context}\n'
+        │       'What are all the special magic {type_needle_v} for {query} '
+        │       'mentioned in the provided text?',
+        │       answer_prefix=' The special magic {type_needle_v} for {query} mentioned in '
+        │       'the provided text are',
+        │       tokens_to_generate=128,
+        │       metric=priml.baselines.ruler.metrics.string_match_all
+        │   ),
+        │   'niah_single_2': Niah.Config(
+        │       haystack=EssayHaystack.Config(
+        │           working_dir='/opt/scratch/datasets/ruler',
+        │           splitter=PunktSentences.Config(
+        │               model_dir='/opt/scratch/datasets/ruler/nltk_data/tokenizers/punkt_tab/english'
+        │           )
+        │       ),
+        │       key=Words.Config(working_dir='/opt/scratch/datasets/ruler'),
+        │       value=Numbers.Config(digits=7),
+        │       num_needle_k=1,
+        │       num_needle_v=1,
+        │       num_needle_q=1,
+        │       template='Some special magic {type_needle_v} are hidden within the '
+        │       'following text. Make sure to memorize it. I will quiz you '
+        │       'about the {type_needle_v} afterwards.\n'
+        │       '{context}\n'
+        │       'What are all the special magic {type_needle_v} for {query} '
+        │       'mentioned in the provided text?',
+        │       answer_prefix=' The special magic {type_needle_v} for {query} mentioned in '
+        │       'the provided text are',
+        │       tokens_to_generate=128,
+        │       metric=priml.baselines.ruler.metrics.string_match_all
+        │   ),
+        │   'niah_single_3': Niah.Config(
+        │       haystack=EssayHaystack.Config(
+        │           working_dir='/opt/scratch/datasets/ruler',
+        │           splitter=PunktSentences.Config(
+        │               model_dir='/opt/scratch/datasets/ruler/nltk_data/tokenizers/punkt_tab/english'
+        │           )
+        │       ),
+        │       key=Words.Config(working_dir='/opt/scratch/datasets/ruler'),
+        │       value=Uuids.Config(),
+        │       num_needle_k=1,
+        │       num_needle_v=1,
+        │       num_needle_q=1,
+        │       template='Some special magic {type_needle_v} are hidden within the '
+        │       'following text. Make sure to memorize it. I will quiz you '
+        │       'about the {type_needle_v} afterwards.\n'
+        │       '{context}\n'
+        │       'What are all the special magic {type_needle_v} for {query} '
+        │       'mentioned in the provided text?',
+        │       answer_prefix=' The special magic {type_needle_v} for {query} mentioned in '
+        │       'the provided text are',
+        │       tokens_to_generate=128,
+        │       metric=priml.baselines.ruler.metrics.string_match_all
+        │   ),
+        │   'niah_multikey_1': Niah.Config(
+        │       haystack=EssayHaystack.Config(
+        │           working_dir='/opt/scratch/datasets/ruler',
+        │           splitter=PunktSentences.Config(
+        │               model_dir='/opt/scratch/datasets/ruler/nltk_data/tokenizers/punkt_tab/english'
+        │           )
+        │       ),
+        │       key=Words.Config(working_dir='/opt/scratch/datasets/ruler'),
+        │       value=Numbers.Config(digits=7),
+        │       num_needle_k=4,
+        │       num_needle_v=1,
+        │       num_needle_q=1,
+        │       template='Some special magic {type_needle_v} are hidden within the '
+        │       'following text. Make sure to memorize it. I will quiz you '
+        │       'about the {type_needle_v} afterwards.\n'
+        │       '{context}\n'
+        │       'What are all the special magic {type_needle_v} for {query} '
+        │       'mentioned in the provided text?',
+        │       answer_prefix=' The special magic {type_needle_v} for {query} mentioned in '
+        │       'the provided text are',
+        │       tokens_to_generate=128,
+        │       metric=priml.baselines.ruler.metrics.string_match_all
+        │   ),
+        │   'niah_multikey_2': Niah.Config(
+        │       haystack=NeedleHaystack.Config(),
+        │       key=Words.Config(working_dir='/opt/scratch/datasets/ruler'),
+        │       value=Numbers.Config(digits=7),
+        │       num_needle_k=1,
+        │       num_needle_v=1,
+        │       num_needle_q=1,
+        │       template='Some special magic {type_needle_v} are hidden within the '
+        │       'following text. Make sure to memorize it. I will quiz you '
+        │       'about the {type_needle_v} afterwards.\n'
+        │       '{context}\n'
+        │       'What are all the special magic {type_needle_v} for {query} '
+        │       'mentioned in the provided text?',
+        │       answer_prefix=' The special magic {type_needle_v} for {query} mentioned in '
+        │       'the provided text are',
+        │       tokens_to_generate=128,
+        │       metric=priml.baselines.ruler.metrics.string_match_all
+        │   ),
+        │   'niah_multikey_3': Niah.Config(
+        │       haystack=NeedleHaystack.Config(),
+        │       key=Uuids.Config(),
+        │       value=Uuids.Config(),
+        │       num_needle_k=1,
+        │       num_needle_v=1,
+        │       num_needle_q=1,
+        │       template='Some special magic {type_needle_v} are hidden within the '
+        │       'following text. Make sure to memorize it. I will quiz you '
+        │       'about the {type_needle_v} afterwards.\n'
+        │       '{context}\n'
+        │       'What are all the special magic {type_needle_v} for {query} '
+        │       'mentioned in the provided text?',
+        │       answer_prefix=' The special magic {type_needle_v} for {query} mentioned in '
+        │       'the provided text are',
+        │       tokens_to_generate=128,
+        │       metric=priml.baselines.ruler.metrics.string_match_all
+        │   ),
+        │   'niah_multivalue': Niah.Config(
+        │       haystack=EssayHaystack.Config(
+        │           working_dir='/opt/scratch/datasets/ruler',
+        │           splitter=PunktSentences.Config(
+        │               model_dir='/opt/scratch/datasets/ruler/nltk_data/tokenizers/punkt_tab/english'
+        │           )
+        │       ),
+        │       key=Words.Config(working_dir='/opt/scratch/datasets/ruler'),
+        │       value=Numbers.Config(digits=7),
+        │       num_needle_k=1,
+        │       num_needle_v=4,
+        │       num_needle_q=1,
+        │       template='Some special magic {type_needle_v} are hidden within the '
+        │       'following text. Make sure to memorize it. I will quiz you '
+        │       'about the {type_needle_v} afterwards.\n'
+        │       '{context}\n'
+        │       'What are all the special magic {type_needle_v} for {query} '
+        │       'mentioned in the provided text?',
+        │       answer_prefix=' The special magic {type_needle_v} for {query} mentioned in '
+        │       'the provided text are',
+        │       tokens_to_generate=128,
+        │       metric=priml.baselines.ruler.metrics.string_match_all
+        │   ),
+        │   'niah_multiquery': Niah.Config(
+        │       haystack=EssayHaystack.Config(
+        │           working_dir='/opt/scratch/datasets/ruler',
+        │           splitter=PunktSentences.Config(
+        │               model_dir='/opt/scratch/datasets/ruler/nltk_data/tokenizers/punkt_tab/english'
+        │           )
+        │       ),
+        │       key=Words.Config(working_dir='/opt/scratch/datasets/ruler'),
+        │       value=Numbers.Config(digits=7),
+        │       num_needle_k=1,
+        │       num_needle_v=1,
+        │       num_needle_q=4,
+        │       template='Some special magic {type_needle_v} are hidden within the '
+        │       'following text. Make sure to memorize it. I will quiz you '
+        │       'about the {type_needle_v} afterwards.\n'
+        │       '{context}\n'
+        │       'What are all the special magic {type_needle_v} for {query} '
+        │       'mentioned in the provided text?',
+        │       answer_prefix=' The special magic {type_needle_v} for {query} mentioned in '
+        │       'the provided text are',
+        │       tokens_to_generate=128,
+        │       metric=priml.baselines.ruler.metrics.string_match_all
+        │   ),
+        │   'vt': VariableTracking.Config(
+        │       num_chains=1,
+        │       num_hops=4,
+        │       template='Memorize and track the chain(s) of variable assignment hidden '
+        │       'in the following text.\n'
+        │       '\n'
+        │       '{context}\n'
+        │       'Question: Find all variables that are assigned the value '
+        │       '{query} in the text above.',
+        │       answer_prefix=' Answer: According to the chain(s) of variable assignment in '
+        │       'the text above, {num_v} variables are assigned the value '
+        │       '{query}, they are: ',
+        │       tokens_to_generate=30,
+        │       metric=priml.baselines.ruler.metrics.string_match_all
+        │   ),
+        │   'cwe': CommonWords.Config(
+        │       freq_cw=30,
+        │       freq_ucw=3,
+        │       num_cw=10,
+        │       num_fewshot=1,
+        │       working_dir='/opt/scratch/datasets/ruler',
+        │       template='Below is a numbered list of words. In these words, some '
+        │       'appear more often than others. Memorize the ones that appear '
+        │       'most often.\n'
+        │       '{context}\n'
+        │       'Question: What are the 10 most common words in the above '
+        │       'list?',
+        │       answer_prefix=' Answer: The top 10 words that appear most often in the list '
+        │       'are:',
+        │       tokens_to_generate=120,
+        │       metric=priml.baselines.ruler.metrics.string_match_all
+        │   ),
+        │   'fwe': FreqWords.Config(
+        │       alpha=2.0,
+        │       coded_wordlen=6,
+        │       vocab_size=-1,
+        │       template='Read the following coded text and track the frequency of each '
+        │       'coded word. Find the three most frequently appeared coded '
+        │       'words. {context}\n'
+        │       'Question: Do not provide any explanation. Please ignore the '
+        │       "dots '....'. What are the three most frequently appeared "
+        │       'words in the above coded text?',
+        │       answer_prefix=' Answer: According to the coded text above, the three most '
+        │       'frequently appeared words are:',
+        │       tokens_to_generate=50,
+        │       metric=priml.baselines.ruler.metrics.string_match_all
+        │   ),
+        │   'qa_1': Qa.Config(
+        │       source=Squad.Config(working_dir='/opt/scratch/datasets/ruler'),
+        │       template='Answer the question based on the given documents. Only give '
+        │       'me the answer and do not output any other words.\n'
+        │       '\n'
+        │       'The following are given documents.\n'
+        │       '\n'
+        │       '{context}\n'
+        │       '\n'
+        │       'Answer the question based on the given documents. Only give '
+        │       'me the answer and do not output any other words.\n'
+        │       '\n'
+        │       'Question: {query}',
+        │       answer_prefix=' Answer:',
+        │       tokens_to_generate=32,
+        │       metric=priml.baselines.ruler.metrics.string_match_part
+        │   ),
+        │   'qa_2': Qa.Config(
+        │       source=HotpotQa.Config(working_dir='/opt/scratch/datasets/ruler'),
+        │       template='Answer the question based on the given documents. Only give '
+        │       'me the answer and do not output any other words.\n'
+        │       '\n'
+        │       'The following are given documents.\n'
+        │       '\n'
+        │       '{context}\n'
+        │       '\n'
+        │       'Answer the question based on the given documents. Only give '
+        │       'me the answer and do not output any other words.\n'
+        │       '\n'
+        │       'Question: {query}',
+        │       answer_prefix=' Answer:',
+        │       tokens_to_generate=32,
+        │       metric=priml.baselines.ruler.metrics.string_match_part
+            )},
+        seq_lengths=[131_072, 65_536, 32_768, 16_384, 8_192, 4_096],
+        num_samples=500,
+        seed=42,
+        model_template='{task_template}',
+        tokenizer=HfTokenizer.Config(
+            path='/opt/scratch/datasets/ruler/tokenizers/phi-3-mini-128k-instruct/tokenizer.json'
+        ),
+        splitter=PunktSentences.Config(
+            model_dir='/opt/scratch/datasets/ruler/nltk_data/tokenizers/punkt_tab/english'
+        ),
+        working_dir='/opt/scratch/datasets/ruler'
+    )
