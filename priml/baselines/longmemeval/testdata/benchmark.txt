@@ -1,0 +1,318 @@
+## exp000
+### q1
+item f_1 | 2023/05/20 (Sat) 09:00 | 0x1.6fa9140aaf5bep-1 | What is the weather today?
+item answer_a1 | 2023/05/21 (Sun) 11:30 | 0x1.e4ea12217732ap-2 | I adopted a cat, her name is Miso. My cat likes tuna.
+item f_2 | 2023/05/22 (Mon) 08:15 | 0x0.0p+0 | Suggest dog food brands.
+ranked ['f_1', 'answer_a1', 'f_2']
+session recall_any@1 0x0.0p+0
+session recall_all@1 0x0.0p+0
+session ndcg_any@1 0x0.0p+0
+session recall_any@3 0x1.0000000000000p+0
+session recall_all@3 0x1.0000000000000p+0
+session ndcg_any@3 0x1.0000000000000p+0
+session recall_any@5 0x1.0000000000000p+0
+session recall_all@5 0x1.0000000000000p+0
+session ndcg_any@5 0x1.0000000000000p+0
+session recall_any@10 0x1.0000000000000p+0
+session recall_all@10 0x1.0000000000000p+0
+session ndcg_any@10 0x1.0000000000000p+0
+session recall_any@30 0x1.0000000000000p+0
+session recall_all@30 0x1.0000000000000p+0
+session ndcg_any@30 0x1.0000000000000p+0
+session recall_any@50 0x1.0000000000000p+0
+session recall_all@50 0x1.0000000000000p+0
+session ndcg_any@50 0x1.0000000000000p+0
+### q2_abs
+item noans_b2 | 2023/06/01 (Thu) 07:00 | 0x0.0p+0 | Plan my morning.
+item f_3 | 2023/05/31 (Wed) 07:00 | 0x0.0p+0 | I walked my neighbor's dogs.
+ranked ['f_3', 'noans_b2']
+session recall_any@1 0x0.0p+0
+session recall_all@1 0x1.0000000000000p+0
+session ndcg_any@1 0x0.0p+0
+session recall_any@3 0x0.0p+0
+session recall_all@3 0x1.0000000000000p+0
+session ndcg_any@3 0x0.0p+0
+session recall_any@5 0x0.0p+0
+session recall_all@5 0x1.0000000000000p+0
+session ndcg_any@5 0x0.0p+0
+session recall_any@10 0x0.0p+0
+session recall_all@10 0x1.0000000000000p+0
+session ndcg_any@10 0x0.0p+0
+session recall_any@30 0x0.0p+0
+session recall_all@30 0x1.0000000000000p+0
+session ndcg_any@30 0x0.0p+0
+session recall_any@50 0x0.0p+0
+session recall_all@50 0x1.0000000000000p+0
+session ndcg_any@50 0x0.0p+0
+### q3
+item answer_c1_2 | 2023/06/20 (Tue) 10:00 | 0x0.0p+0 | Back from Rome, the food was great.
+item answer_c1_1 | 2023/06/10 (Sat) 10:00 | 0x0.0p+0 | Packing for Oslo  tomorrow. Thanks!
+item f_4 | 2023/06/15 (Thu) 10:00 | 0x0.0p+0 | Recipe for bread?
+item f_5 | 2023/06/25 (Sun) 10:00 | 0x0.0p+0 | Tell me a joke.
+ranked ['f_5', 'f_4', 'answer_c1_1', 'answer_c1_2']
+session recall_any@1 0x0.0p+0
+session recall_all@1 0x0.0p+0
+session ndcg_any@1 0x0.0p+0
+session recall_any@3 0x1.0000000000000p+0
+session recall_all@3 0x0.0p+0
+session ndcg_any@3 0x1.430939835353ep-2
+session recall_any@5 0x1.0000000000000p+0
+session recall_all@5 0x1.0000000000000p+0
+session ndcg_any@5 0x1.21849cc1a9a9fp-1
+session recall_any@10 0x1.0000000000000p+0
+session recall_all@10 0x1.0000000000000p+0
+session ndcg_any@10 0x1.21849cc1a9a9fp-1
+session recall_any@30 0x1.0000000000000p+0
+session recall_all@30 0x1.0000000000000p+0
+session ndcg_any@30 0x1.21849cc1a9a9fp-1
+session recall_any@50 0x1.0000000000000p+0
+session recall_all@50 0x1.0000000000000p+0
+session ndcg_any@50 0x1.21849cc1a9a9fp-1
+averaged session recall_any@1 0x0.0p+0
+averaged session recall_all@1 0x0.0p+0
+averaged session ndcg_any@1 0x0.0p+0
+averaged session recall_any@3 0x1.0000000000000p+0
+averaged session recall_all@3 0x1.0000000000000p-1
+averaged session ndcg_any@3 0x1.50c24e60d4d50p-1
+averaged session recall_any@5 0x1.0000000000000p+0
+averaged session recall_all@5 0x1.0000000000000p+0
+averaged session ndcg_any@5 0x1.90c24e60d4d50p-1
+averaged session recall_any@10 0x1.0000000000000p+0
+averaged session recall_all@10 0x1.0000000000000p+0
+averaged session ndcg_any@10 0x1.90c24e60d4d50p-1
+averaged session recall_any@30 0x1.0000000000000p+0
+averaged session recall_all@30 0x1.0000000000000p+0
+averaged session ndcg_any@30 0x1.90c24e60d4d50p-1
+averaged session recall_any@50 0x1.0000000000000p+0
+averaged session recall_all@50 0x1.0000000000000p+0
+averaged session ndcg_any@50 0x1.90c24e60d4d50p-1
+printed session recall_all@5 0x1.0000000000000p+0
+printed session ndcg_any@5 0x1.90c24e60d4d50p-1
+printed session recall_all@10 0x1.0000000000000p+0
+printed session ndcg_any@10 0x1.90c24e60d4d50p-1
+every session recall_any@1 0x0.0p+0
+every session recall_all@1 0x1.5555555555555p-2
+every session ndcg_any@1 0x0.0p+0
+every session recall_any@3 0x1.5555555555555p-1
+every session recall_all@3 0x1.5555555555555p-1
+every session ndcg_any@3 0x1.c103132bc6715p-2
+every session recall_any@5 0x1.5555555555555p-1
+every session recall_all@5 0x1.0000000000000p+0
+every session ndcg_any@5 0x1.0b2c34408de35p-1
+every session recall_any@10 0x1.5555555555555p-1
+every session recall_all@10 0x1.0000000000000p+0
+every session ndcg_any@10 0x1.0b2c34408de35p-1
+every session recall_any@30 0x1.5555555555555p-1
+every session recall_all@30 0x1.0000000000000p+0
+every session ndcg_any@30 0x1.0b2c34408de35p-1
+every session recall_any@50 0x1.5555555555555p-1
+every session recall_all@50 0x1.0000000000000p+0
+every session ndcg_any@50 0x1.0b2c34408de35p-1
+## exp001
+### q1
+item f_1_1 | 2023/05/20 (Sat) 09:00 | 0x1.bb50ee4a067afp-1 | What is the weather today?
+item answer_a1_1 | 2023/05/21 (Sun) 11:30 | 0x0.0p+0 | I adopted a cat, her name is Miso.
+item noans_a1_3 | 2023/05/21 (Sun) 11:30 | 0x1.e5dfde40bf6c0p-1 | My cat likes tuna.
+item f_2_1 | 2023/05/22 (Mon) 08:15 | 0x0.0p+0 | Suggest dog food brands.
+ranked ['noans_a1_3', 'f_1_1', 'f_2_1', 'answer_a1_1']
+session recall_any@1 0x0.0p+0
+session recall_all@1 0x0.0p+0
+session ndcg_any@1 0x0.0p+0
+session recall_any@3 0x0.0p+0
+session recall_all@3 0x0.0p+0
+session ndcg_any@3 0x0.0p+0
+session recall_any@5 0x1.0000000000000p+0
+session recall_all@5 0x1.0000000000000p+0
+session ndcg_any@5 0x1.0000000000000p-1
+session recall_any@10 0x1.0000000000000p+0
+session recall_all@10 0x1.0000000000000p+0
+session ndcg_any@10 0x1.0000000000000p-1
+session recall_any@30 0x1.0000000000000p+0
+session recall_all@30 0x1.0000000000000p+0
+session ndcg_any@30 0x1.0000000000000p-1
+session recall_any@50 0x1.0000000000000p+0
+session recall_all@50 0x1.0000000000000p+0
+session ndcg_any@50 0x1.0000000000000p-1
+turn recall_any@1 0x0.0p+0
+turn recall_all@1 0x0.0p+0
+turn ndcg_any@1 0x0.0p+0
+turn recall_any@3 0x0.0p+0
+turn recall_all@3 0x0.0p+0
+turn ndcg_any@3 0x0.0p+0
+turn recall_any@5 0x1.0000000000000p+0
+turn recall_all@5 0x1.0000000000000p+0
+turn ndcg_any@5 0x1.0000000000000p-1
+turn recall_any@10 0x1.0000000000000p+0
+turn recall_all@10 0x1.0000000000000p+0
+turn ndcg_any@10 0x1.0000000000000p-1
+turn recall_any@30 0x1.0000000000000p+0
+turn recall_all@30 0x1.0000000000000p+0
+turn ndcg_any@30 0x1.0000000000000p-1
+turn recall_any@50 0x1.0000000000000p+0
+turn recall_all@50 0x1.0000000000000p+0
+turn ndcg_any@50 0x1.0000000000000p-1
+### q2_abs
+item noans_b2_1 | 2023/06/01 (Thu) 07:00 | 0x0.0p+0 | Plan my morning.
+item f_3_1 | 2023/05/31 (Wed) 07:00 | 0x0.0p+0 | I walked my neighbor's dogs.
+ranked ['f_3_1', 'noans_b2_1']
+session recall_any@1 0x0.0p+0
+session recall_all@1 0x1.0000000000000p+0
+session ndcg_any@1 0x0.0p+0
+session recall_any@3 0x0.0p+0
+session recall_all@3 0x1.0000000000000p+0
+session ndcg_any@3 0x0.0p+0
+session recall_any@5 0x0.0p+0
+session recall_all@5 0x1.0000000000000p+0
+session ndcg_any@5 0x0.0p+0
+session recall_any@10 0x0.0p+0
+session recall_all@10 0x1.0000000000000p+0
+session ndcg_any@10 0x0.0p+0
+session recall_any@30 0x0.0p+0
+session recall_all@30 0x1.0000000000000p+0
+session ndcg_any@30 0x0.0p+0
+session recall_any@50 0x0.0p+0
+session recall_all@50 0x1.0000000000000p+0
+session ndcg_any@50 0x0.0p+0
+turn recall_any@1 0x0.0p+0
+turn recall_all@1 0x1.0000000000000p+0
+turn ndcg_any@1 0x0.0p+0
+turn recall_any@3 0x0.0p+0
+turn recall_all@3 0x1.0000000000000p+0
+turn ndcg_any@3 0x0.0p+0
+turn recall_any@5 0x0.0p+0
+turn recall_all@5 0x1.0000000000000p+0
+turn ndcg_any@5 0x0.0p+0
+turn recall_any@10 0x0.0p+0
+turn recall_all@10 0x1.0000000000000p+0
+turn ndcg_any@10 0x0.0p+0
+turn recall_any@30 0x0.0p+0
+turn recall_all@30 0x1.0000000000000p+0
+turn ndcg_any@30 0x0.0p+0
+turn recall_any@50 0x0.0p+0
+turn recall_all@50 0x1.0000000000000p+0
+turn ndcg_any@50 0x0.0p+0
+### q3
+item answer_c1_2_1 | 2023/06/20 (Tue) 10:00 | 0x0.0p+0 | Back from Rome, the food was great.
+item answer_c1_1_1 | 2023/06/10 (Sat) 10:00 | 0x0.0p+0 | Packing for Oslo  tomorrow.
+item noans_c1_1_3 | 2023/06/10 (Sat) 10:00 | 0x0.0p+0 | Thanks!
+item f_4_1 | 2023/06/15 (Thu) 10:00 | 0x0.0p+0 | Recipe for bread?
+item f_5_1 | 2023/06/25 (Sun) 10:00 | 0x0.0p+0 | Tell me a joke.
+ranked ['f_5_1', 'f_4_1', 'noans_c1_1_3', 'answer_c1_1_1', 'answer_c1_2_1']
+session recall_any@1 0x0.0p+0
+session recall_all@1 0x0.0p+0
+session ndcg_any@1 0x0.0p+0
+session recall_any@3 0x0.0p+0
+session recall_all@3 0x0.0p+0
+session ndcg_any@3 0x0.0p+0
+session recall_any@5 0x1.0000000000000p+0
+session recall_all@5 0x1.0000000000000p+0
+session ndcg_any@5 0x1.dc81a348287bap-2
+session recall_any@10 0x1.0000000000000p+0
+session recall_all@10 0x1.0000000000000p+0
+session ndcg_any@10 0x1.dc81a348287bap-2
+session recall_any@30 0x1.0000000000000p+0
+session recall_all@30 0x1.0000000000000p+0
+session ndcg_any@30 0x1.dc81a348287bap-2
+session recall_any@50 0x1.0000000000000p+0
+session recall_all@50 0x1.0000000000000p+0
+session ndcg_any@50 0x1.dc81a348287bap-2
+turn recall_any@1 0x0.0p+0
+turn recall_all@1 0x0.0p+0
+turn ndcg_any@1 0x0.0p+0
+turn recall_any@3 0x0.0p+0
+turn recall_all@3 0x0.0p+0
+turn ndcg_any@3 0x0.0p+0
+turn recall_any@5 0x1.0000000000000p+0
+turn recall_all@5 0x1.0000000000000p+0
+turn ndcg_any@5 0x1.dc81a348287bap-2
+turn recall_any@10 0x1.0000000000000p+0
+turn recall_all@10 0x1.0000000000000p+0
+turn ndcg_any@10 0x1.dc81a348287bap-2
+turn recall_any@30 0x1.0000000000000p+0
+turn recall_all@30 0x1.0000000000000p+0
+turn ndcg_any@30 0x1.dc81a348287bap-2
+turn recall_any@50 0x1.0000000000000p+0
+turn recall_all@50 0x1.0000000000000p+0
+turn ndcg_any@50 0x1.dc81a348287bap-2
+averaged session recall_any@1 0x0.0p+0
+averaged session recall_all@1 0x0.0p+0
+averaged session ndcg_any@1 0x0.0p+0
+averaged session recall_any@3 0x0.0p+0
+averaged session recall_all@3 0x0.0p+0
+averaged session ndcg_any@3 0x0.0p+0
+averaged session recall_any@5 0x1.0000000000000p+0
+averaged session recall_all@5 0x1.0000000000000p+0
+averaged session ndcg_any@5 0x1.ee40d1a4143ddp-2
+averaged session recall_any@10 0x1.0000000000000p+0
+averaged session recall_all@10 0x1.0000000000000p+0
+averaged session ndcg_any@10 0x1.ee40d1a4143ddp-2
+averaged session recall_any@30 0x1.0000000000000p+0
+averaged session recall_all@30 0x1.0000000000000p+0
+averaged session ndcg_any@30 0x1.ee40d1a4143ddp-2
+averaged session recall_any@50 0x1.0000000000000p+0
+averaged session recall_all@50 0x1.0000000000000p+0
+averaged session ndcg_any@50 0x1.ee40d1a4143ddp-2
+averaged turn recall_any@1 0x0.0p+0
+averaged turn recall_all@1 0x0.0p+0
+averaged turn ndcg_any@1 0x0.0p+0
+averaged turn recall_any@3 0x0.0p+0
+averaged turn recall_all@3 0x0.0p+0
+averaged turn ndcg_any@3 0x0.0p+0
+averaged turn recall_any@5 0x1.0000000000000p+0
+averaged turn recall_all@5 0x1.0000000000000p+0
+averaged turn ndcg_any@5 0x1.ee40d1a4143ddp-2
+averaged turn recall_any@10 0x1.0000000000000p+0
+averaged turn recall_all@10 0x1.0000000000000p+0
+averaged turn ndcg_any@10 0x1.ee40d1a4143ddp-2
+averaged turn recall_any@30 0x1.0000000000000p+0
+averaged turn recall_all@30 0x1.0000000000000p+0
+averaged turn ndcg_any@30 0x1.ee40d1a4143ddp-2
+averaged turn recall_any@50 0x1.0000000000000p+0
+averaged turn recall_all@50 0x1.0000000000000p+0
+averaged turn ndcg_any@50 0x1.ee40d1a4143ddp-2
+printed session recall_all@5 0x1.0000000000000p+0
+printed session ndcg_any@5 0x1.ee40d1a4143ddp-2
+printed session recall_all@10 0x1.0000000000000p+0
+printed session ndcg_any@10 0x1.ee40d1a4143ddp-2
+printed turn recall_all@5 0x1.0000000000000p+0
+printed turn ndcg_any@5 0x1.ee40d1a4143ddp-2
+printed turn recall_all@10 0x1.0000000000000p+0
+printed turn ndcg_any@10 0x1.ee40d1a4143ddp-2
+printed turn recall_all@50 0x1.0000000000000p+0
+printed turn ndcg_any@50 0x1.ee40d1a4143ddp-2
+every session recall_any@1 0x0.0p+0
+every session recall_all@1 0x1.5555555555555p-2
+every session ndcg_any@1 0x0.0p+0
+every session recall_any@3 0x0.0p+0
+every session recall_all@3 0x1.5555555555555p-2
+every session ndcg_any@3 0x0.0p+0
+every session recall_any@5 0x1.5555555555555p-1
+every session recall_all@5 0x1.0000000000000p+0
+every session ndcg_any@5 0x1.49808bc2b8293p-2
+every session recall_any@10 0x1.5555555555555p-1
+every session recall_all@10 0x1.0000000000000p+0
+every session ndcg_any@10 0x1.49808bc2b8293p-2
+every session recall_any@30 0x1.5555555555555p-1
+every session recall_all@30 0x1.0000000000000p+0
+every session ndcg_any@30 0x1.49808bc2b8293p-2
+every session recall_any@50 0x1.5555555555555p-1
+every session recall_all@50 0x1.0000000000000p+0
+every session ndcg_any@50 0x1.49808bc2b8293p-2
+every turn recall_any@1 0x0.0p+0
+every turn recall_all@1 0x1.5555555555555p-2
+every turn ndcg_any@1 0x0.0p+0
+every turn recall_any@3 0x0.0p+0
+every turn recall_all@3 0x1.5555555555555p-2
+every turn ndcg_any@3 0x0.0p+0
+every turn recall_any@5 0x1.5555555555555p-1
+every turn recall_all@5 0x1.0000000000000p+0
+every turn ndcg_any@5 0x1.49808bc2b8293p-2
+every turn recall_any@10 0x1.5555555555555p-1
+every turn recall_all@10 0x1.0000000000000p+0
+every turn ndcg_any@10 0x1.49808bc2b8293p-2
+every turn recall_any@30 0x1.5555555555555p-1
+every turn recall_all@30 0x1.0000000000000p+0
+every turn ndcg_any@30 0x1.49808bc2b8293p-2
+every turn recall_any@50 0x1.5555555555555p-1
+every turn recall_all@50 0x1.0000000000000p+0
+every turn ndcg_any@50 0x1.49808bc2b8293p-2

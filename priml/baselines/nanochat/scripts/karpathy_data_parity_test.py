@@ -73,15 +73,20 @@ def test_load_upstream_rejects_a_module_outside_the_parity_contract(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The clone's ``sys.path`` entry outlives the failure; the test's patch removes it."""
+
     def import_module(name: str) -> types.ModuleType:
         return types.ModuleType(name)
 
-    monkeypatch.setattr(importlib, "import_module", import_module)
-
-    with pytest.raises(TypeError) as exc_info:
-        karpathy_data_parity.load_upstream(tmp_path, corpus=tmp_path / "corpus")
-
+    path = list(sys.path)
+    with monkeypatch.context() as patch:
+        patch.setattr(importlib, "import_module", import_module)
+        patch.setattr(sys, "path", sys.path.copy())
+        with pytest.raises(TypeError) as exc_info:
+            karpathy_data_parity.load_upstream(tmp_path, corpus=tmp_path / "corpus")
+        assert sys.path[0] == str(tmp_path)
     assert str(exc_info.value) == "prepare module does not satisfy the parity contract"
+    assert sys.path == path
 
 
 class _ConfigStub:

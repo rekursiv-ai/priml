@@ -1,0 +1,151 @@
+ClrsLoop.Config(
+        study_name='clrs',
+        experiment_name='exp000',
+        base_dir='/opt/scratch',
+        working_dir=PosixPath('/opt/scratch/runs/clrs/exp000'),
+        doc='',
+        step=ClrsTrainStep.Config(
+        │   model=ClrsNet.Config(
+        │   │   spec=mappingproxy({   'pos': (
+        │   │               <Stage.INPUT: 'input'>,
+        │   │               <Location.NODE: 'node'>,
+        │   │               <Type.SCALAR: 'scalar'>
+        │   │           ),
+        │   │                    's': (
+        │   │               <Stage.INPUT: 'input'>,
+        │   │               <Location.NODE: 'node'>,
+        │   │               <Type.MASK_ONE: 'mask_one'>
+        │   │           ),
+        │   │                    'A': (
+        │   │               <Stage.INPUT: 'input'>,
+        │   │               <Location.EDGE: 'edge'>,
+        │   │               <Type.SCALAR: 'scalar'>
+        │   │           ),
+        │   │                    'adj': (
+        │   │               <Stage.INPUT: 'input'>,
+        │   │               <Location.EDGE: 'edge'>,
+        │   │               <Type.MASK: 'mask'>
+        │   │           ),
+        │   │                    'pi': (
+        │   │               <Stage.OUTPUT: 'output'>,
+        │   │               <Location.NODE: 'node'>,
+        │   │               <Type.POINTER: 'pointer'>
+        │   │           ),
+        │   │                    'reach_h': (
+        │   │               <Stage.HINT: 'hint'>,
+        │   │               <Location.NODE: 'node'>,
+        │   │               <Type.MASK: 'mask'>
+        │   │           ),
+        │   │                    'pi_h': (
+        │   │               <Stage.HINT: 'hint'>,
+        │   │               <Location.NODE: 'node'>,
+        │   │               <Type.POINTER: 'pointer'>
+        │   │           )}),
+        │   │   categories={},
+        │   │   hidden_dim=128,
+        │   │   processor=Pgn.Config(
+        │   │       channels=128,
+        │   │       adjacency=priml.baselines.clrs.model.full_adjacency,
+        │   │       masked=False,
+        │   │       use_ln=True,
+        │   │       nb_triplet_fts=8,
+        │   │       gated=True
+        │   │   ),
+        │   │   encode_hints=True,
+        │   │   decode_hints=True,
+        │   │   stddev_scalar_hint=None,
+        │   │   hint_teacher_forcing=0.0,
+        │   │   dropout=0.0,
+        │   │   nb_msg_passing_steps=1
+        │   ),
+        │   optimizer=PartialConfig(<class 'torch.optim.adam.Adam'>, lr=0.001),
+        │   loss=SimpleLoss.Config(
+        │       loss_fn=priml.loss.simple_loss.bce_with_logits,
+        │       target_key='label',
+        │       kwargs={'reduction': 'none'},
+        │       channels_out=-1
+        │   ),
+        │   accumulate_grad_batches=1,
+        │   drop_partial_accumulation_on_epoch_end=True,
+        │   train_budget_steps=inf,
+        │   train_budget_sec=inf,
+        │   train_budget_epochs=inf,
+        │   lr_schedule=PartialConfig(priml.math.schedules.constant),
+        │   parallelism=NoParallel.Config(device=None),
+        │   model_quantization=NoModelQuantization.Config(),
+        │   activation_memoization=DefaultActivationStorage.Config(),
+        │   compile=None,
+        │   ema=NoEMA.Config(),
+        │   gradient_clip_norm=1.0,
+        │   skip_step_on_nonfinite_grad=False,
+        │   device_init='eager',
+        │   dtype_autocast=None,
+        │   autocast_cache_enabled=False
+        ),
+        dataset=Clrs.Config(
+            task=Task(name='bfs', pred_as_input=False, sparse=False, haystack=False),
+            train_lengths=[4, 7, 11, 13, 16],
+            val_length=16,
+            batch_size=32,
+            eval_batch_size=32,
+            seed=42,
+            length_needle=-8,
+            random_pos=True,
+            enforce_permutations=True,
+            enforce_pred_as_input=True,
+            max_steps_samples=1_000,
+            base_dir='/opt/scratch',
+            working_dir=PosixPath('/opt/scratch/datasets/clrs')
+        ),
+        metrics_train={},
+        metrics_eval={},
+        checkpointer=Checkpointer.Config(
+            base_dir=PosixPath('/opt/scratch/runs/clrs/exp000'),
+            working_dir=PosixPath('/opt/scratch/runs/clrs/exp000/checkpoints'),
+            filename='step_{step:08d}.pt',
+            save_every=1_000,
+            keep_last_n=-1,
+            keep_every=0,
+            storer=SyncLocalStateDictStorer.Config(),
+            resume=True,
+            resume_step=-1,
+            allow_checkpoint_overwrite=False,
+            best_metric='',
+            best_mode='max'
+        ),
+        profiler=None,
+        phase_timer=PhaseTimer.Config(
+            enabled=False,
+            torch_profile=False,
+            base_dir=PosixPath('/opt/scratch/runs/clrs/exp000'),
+            working_dir=PosixPath('/opt/scratch/runs/clrs/exp000/profiling'),
+            heartbeat_interval_sec=20.0,
+            fault_dump_interval_sec=40.0,
+            cuda_events=False
+        ),
+        tracker=None,
+        max_steps=10_000,
+        max_epochs=inf,
+        max_time=inf,
+        max_time_kind='wall',
+        max_eval_time=inf,
+        eval_stop_on_time_limit=False,
+        num_steps_eval=50,
+        num_steps_log=10,
+        early_train_log_steps=100,
+        eval_every_epoch=True,
+        eval_extras_every_eval=False,
+        eval_warmup_batches=0,
+        eval_only=False,
+        restore_rng_state=True,
+        seed=None,
+        model_torch_seed=None,
+        num_steps_garbage_collect=inf,
+        mesh_dim_model_seed='pp',
+        mesh_dim_data_seed='dp',
+        runtime=SingleProcess.Config(
+            device=None,
+            deterministic=False,
+            float32_matmul_precision=None
+        )
+    )

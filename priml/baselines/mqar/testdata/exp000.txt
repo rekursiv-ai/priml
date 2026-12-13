@@ -1,0 +1,137 @@
+MqarLoop.Config(
+        study_name='mqar',
+        experiment_name='exp000',
+        base_dir='/opt/scratch',
+        working_dir=PosixPath('/opt/scratch/runs/mqar/exp000'),
+        doc='',
+        step=MqarTrainStep.Config(
+        │   model=ZoologyLm.Config(
+        │       vocab_size=8_192,
+        │       max_seq_len=256,
+        │       channels_in=512,
+        │       num_layers=2,
+        │       dropout_embed=0.1,
+        │       dropout_resid=0.0,
+        │       drop_path=0.0,
+        │       eps=1e-05,
+        │       block=Block.Config(
+        │           channels_in=512,
+        │           depth=-1,
+        │           dropout_embed=0.1,
+        │           dropout_resid=0.0,
+        │           drop_path=0.0,
+        │           mixer=Mha.Config(
+        │               channels_in=512,
+        │               num_heads=1,
+        │               bias=True,
+        │               dropout=0.1
+        │           ),
+        │           ffn=Identity.Config(channels_in=512, channels_out=512)
+        │       )
+        │   ),
+        │   optimizer=PartialConfig(
+        │       <class 'torch.optim.adamw.AdamW'>,
+        │       lr=0.0001,
+        │       weight_decay=0.1
+        │   ),
+        │   loss=SimpleLoss.Config(
+        │       loss_fn=priml.loss.simple_loss.bce_with_logits,
+        │       target_key='label',
+        │       kwargs={'reduction': 'none'},
+        │       channels_out=-1
+        │   ),
+        │   accumulate_grad_batches=1,
+        │   drop_partial_accumulation_on_epoch_end=True,
+        │   train_budget_steps=inf,
+        │   train_budget_sec=inf,
+        │   train_budget_epochs=inf,
+        │   lr_schedule=RecursiveCosine.Config(T_max=64, eta_min=0.0),
+        │   parallelism=NoParallel.Config(device=None),
+        │   model_quantization=NoModelQuantization.Config(),
+        │   activation_memoization=DefaultActivationStorage.Config(),
+        │   compile=None,
+        │   ema=NoEMA.Config(),
+        │   gradient_clip_norm=inf,
+        │   skip_step_on_nonfinite_grad=False,
+        │   device_init='eager',
+        │   dtype_autocast=None,
+        │   autocast_cache_enabled=False
+        ),
+        dataset=Mqar.Config(
+            train=[
+                MqarSegment.Config(
+                    vocab_size=8_192,
+                    num_examples=100_000,
+                    seq_len=256,
+                    num_kv_pairs=16,
+                    power_a=0.01,
+                    random_non_queries=False
+                )
+            ],
+            test=[
+                MqarSegment.Config(
+                    vocab_size=8_192,
+                    num_examples=3_000,
+                    seq_len=256,
+                    num_kv_pairs=16,
+                    power_a=0.01,
+                    random_non_queries=False
+                )
+            ],
+            batch_size=256,
+            eval_batch_size=256,
+            seed=123
+        ),
+        metrics_train={},
+        metrics_eval={},
+        checkpointer=Checkpointer.Config(
+            base_dir=PosixPath('/opt/scratch/runs/mqar/exp000'),
+            working_dir=PosixPath('/opt/scratch/runs/mqar/exp000/checkpoints'),
+            filename='step_{step:08d}.pt',
+            save_every=1_000,
+            keep_last_n=-1,
+            keep_every=0,
+            storer=SyncLocalStateDictStorer.Config(),
+            resume=True,
+            resume_step=-1,
+            allow_checkpoint_overwrite=False,
+            best_metric='',
+            best_mode='max'
+        ),
+        profiler=None,
+        phase_timer=PhaseTimer.Config(
+            enabled=False,
+            torch_profile=False,
+            base_dir=PosixPath('/opt/scratch/runs/mqar/exp000'),
+            working_dir=PosixPath('/opt/scratch/runs/mqar/exp000/profiling'),
+            heartbeat_interval_sec=20.0,
+            fault_dump_interval_sec=40.0,
+            cuda_events=False
+        ),
+        tracker=None,
+        max_steps=inf,
+        max_epochs=64,
+        max_time=inf,
+        max_time_kind='wall',
+        max_eval_time=inf,
+        eval_stop_on_time_limit=False,
+        num_steps_eval=0,
+        num_steps_log=10,
+        early_train_log_steps=100,
+        eval_every_epoch=True,
+        eval_extras_every_eval=False,
+        eval_warmup_batches=0,
+        eval_only=False,
+        restore_rng_state=True,
+        seed=123,
+        model_torch_seed=torch.random.manual_seed,
+        num_steps_garbage_collect=inf,
+        mesh_dim_model_seed='pp',
+        mesh_dim_data_seed='dp',
+        runtime=SingleProcess.Config(
+            device=None,
+            deterministic=False,
+            float32_matmul_precision=None
+        ),
+        early_stopping_threshold=0.99
+    )

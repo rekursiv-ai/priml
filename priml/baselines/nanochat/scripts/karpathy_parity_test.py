@@ -646,41 +646,24 @@ def test_load_upstream_reports_the_reference_path_on_syntax_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Their ``train`` stays registered on failure; the test's patch removes it."""
     root = tmp_path / "reference"
-    root.mkdir()
-    source = root / "train.py"
-    source.write_text("DEVICE_BATCH_SIZE = 8\\nif (\\n")
-    constants = types.ModuleType("constants")
-    prepare = types.ModuleType("prepare")
-    prepare.__dict__.update(
-        {
-            "DATA_DIR": "old-data",
-            "TOKENIZER_DIR": "old-tokenizer",
-            "Tokenizer": _TokenizerStub,
-            "make_dataloader": lambda: iter(()),
-        },
-    )
-
-    def import_module(name: str) -> types.ModuleType:
-        return {"constants": constants, "prepare": prepare}[name]
-
-    monkeypatch.setattr(importlib, "import_module", import_module)
-    monkeypatch.setattr(sys, "path", sys.path.copy())
-    monkeypatch.setitem(sys.modules, "kernels", types.ModuleType("old-kernels"))
-    monkeypatch.setattr(
-        karpathy_parity,
-        "_capture_rng_after_seeding",
-        contextlib.nullcontext,
-    )
-    with pytest.raises(SyntaxError) as error:
-        karpathy_parity.load_upstream(
-            root,
-            corpus=tmp_path / "corpus",
-            loader={},
-            rows=2,
-            rng={},
-        )
-    assert error.value.filename == str(source)
+    path = list(sys.path)
+    names = {name: sys.modules.get(name) for name in ("train", "kernels", "prepare")}
+    with monkeypatch.context() as patch:
+        _configure_load_upstream(root, patch, "DEVICE_BATCH_SIZE = 8\\nif (\\n")
+        with pytest.raises(SyntaxError) as error:
+            karpathy_parity.load_upstream(
+                root,
+                corpus=tmp_path / "corpus",
+                loader={},
+                rows=2,
+                rng={},
+            )
+        assert error.value.filename == str(root / "train.py")
+        assert sys.modules["train"].__file__ == str(root / "train.py")
+    assert sys.path == path
+    assert {name: sys.modules.get(name) for name in names} == names
 
 
 def test_prepare_module_rebinds_paths_and_restores_loader(
