@@ -167,8 +167,8 @@ class _ScriptedStep:
 def test_score_reads_each_batch_s_mean_loss_and_window_count() -> None:
     """The scorer averages; ``score`` hands it each batch's loss and size in order."""
     step = _ScriptedStep([0.25, 0.5])
-    batches = [{"media": torch.zeros(3, 2)}, {"media": torch.zeros(2, 2)}]
-    scorer = StridedWindows.Config(context=2, batch_size=3).make()
+    batches = [{"media": torch.zeros(3, 4)}, {"media": torch.zeros(2, 4)}]
+    scorer = StridedWindows.Config(context=4, batch_size=3).make()
     assert score(step, batches, scorer) == (0.25 * 3 + 0.5 * 2) / 5
 
 
