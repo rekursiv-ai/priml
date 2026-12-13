@@ -271,7 +271,8 @@ export async function publish({ data }) {
     if (record.files[name]?.verified) continue;
     if (!record.files[name]) {
       // The website's putObject (tools/publish-graph-video.cjs), under this prefix;
-      // wrangler reads the account from CLOUDFLARE_ACCOUNT_ID.
+      // wrangler reads the account from CLOUDFLARE_ACCOUNT_ID. Wrangler, not cf:
+      // `cf r2 objects put` (cf 1.1.0) sends no Cache-Control.
       const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "r2-publisher-"));
       const put = spawnSync(
         "npx",
