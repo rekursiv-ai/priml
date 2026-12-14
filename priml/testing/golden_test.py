@@ -14,6 +14,7 @@ import inspect
 import math
 import os
 import threading
+import traceback
 import zlib
 
 from configgle.fig import Fig, Maker
@@ -57,8 +58,8 @@ _torch_load: _Load = torch.load
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-    from types import CodeType
+    from collections.abc import Callable, Iterator
+    from types import CodeType, FrameType
 
     from torch import Tensor
 
@@ -1123,6 +1124,18 @@ def test_pinned_random_preserves_distinct_direct_call_sites() -> None:
     assert len(pins.site_calls) == 2
 
 
+def test_pinned_random_walks_the_stack_from_its_own_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not where ``walk_stack(None)`` starts, which is frames up on 3.12."""
+    starts: list[FrameType | None] = []
+    walk = functools.partial(_walk_noting, starts, traceback.walk_stack)
+    monkeypatch.setattr(traceback, "walk_stack", walk)
+    with PinnedRandom():
+        torch.empty(2).uniform_()
+    assert [start and start.f_code.co_filename for start in starts] == [golden.__file__]
+
+
 def test_pinned_random_preserves_directories_for_matching_basenames() -> None:
     with PinnedRandom() as pins:
         nn.Linear(3, 4)
@@ -1398,6 +1411,16 @@ def test_pinned_dropout_handles_default_probability_at_a_functional_site() -> No
     assert torch.equal(actual, torch.ones(2, 3))
     assert pins.calls == 1
     assert pins.sites == ["functional"]
+
+
+def _walk_noting(
+    starts: list[FrameType | None],
+    walk: Callable[[FrameType | None], Iterator[tuple[FrameType, int]]],
+    start: FrameType | None,
+) -> Iterator[tuple[FrameType, int]]:
+    """Walk as ``walk_stack`` does, noting in ``starts`` the frame it starts at."""
+    starts.append(start)
+    return walk(start)
 
 
 if __name__ == "__main__":
