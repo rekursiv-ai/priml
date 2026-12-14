@@ -196,11 +196,13 @@ class Qwen35GatedDeltaNet(GatedDeltaNet):
         if repeats > 1:
             query = query.repeat_interleave(repeats, dim=2)
             key = key.repeat_interleave(repeats, dim=2)
-        kernel = (
-            recurrent_gated_delta_rule
-            if warm and sequence == 1
-            else chunk_gated_delta_rule
-        )
+        recurrent = warm and sequence == 1
+        if not recurrent:
+            # Hugging Face splits ``g`` at the tokens whose states it keeps (none here)
+            # before its chunked kernel, as of transformers 5.27. Without the same split
+            # ``dt_bias``'s float32 gradient lands 2 ULP off the reference's.
+            g = torch.tensor_split(g, [sequence], dim=1)[0]
+        kernel = recurrent_gated_delta_rule if recurrent else chunk_gated_delta_rule
         output, state = kernel(
             query=query,
             key=key,
