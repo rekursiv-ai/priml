@@ -195,16 +195,18 @@ def exp000() -> NanoGptLoop.Config:
         README: best validation 2.120 bpb.
 
     Results:
-      Supported: best validation 2.117041 against the README's 2.120. bpb,
-      seeds 1-5, 2026-12-12:
-        best validation   [2.126198, 2.127224, 2.109582, 2.100584, 2.121615]
-        final validation  [2.470038, 2.450129, 2.462680, 2.458497, 2.445512]
-        train             [0.890864, 0.863020, 0.867493, 0.888123, 0.893317]
-      Means: best 2.117041, final 2.457371, train 0.880563. Logs
-      /opt/scratch/runs/shakespeare_char_logs/exp000_seedN.log. Earlier
-      runs (2026-12-10, before the configurable loader; nanoGPT's own
-      train.py on the same GPU) agree: /opt/scratch/runs/nanogpt_logs,
+      Supported: best validation 2.117041 against the README's 2.120.
+      Earlier runs (2026-12-10, before the configurable loader; nanoGPT's
+      own train.py on the same GPU) agree: /opt/scratch/runs/nanogpt_logs,
       /opt/scratch/runs/shakespeare_char_logs/exp000_seedN_{preloader,rerun2,solo}.log.
+      RTX 5090, 2026-12-12.
+      val bpb, seeds 1-5: [2.470038, 2.450129, 2.462680, 2.458497, 2.445512]; mean
+        2.457371 ± 0.40%; W vs priml exp002 +22.22%
+      train bpb: [0.890864, 0.863020, 0.867493, 0.888123, 0.893317]; mean 0.880563 ±
+        1.61%
+      best val bpb: [2.126198, 2.127224, 2.109582, 2.100584, 2.121615]; mean 2.117041 ±
+        0.55%
+      logs /opt/scratch/runs/shakespeare_char_logs/exp000_seedN.log
 
     """
     cfg = NanoGptLoop.Config()
@@ -253,17 +255,15 @@ def exp001() -> NanoGptLoop.Config:
 
     Results:
       Supported: 0.435578 bpb below exp000 with 13x fewer weights;
-      +0.014759 against exp002. bpb, seeds 1-10, 2026-12-12:
-        final validation  [2.018186, 2.047040, 2.022947, 2.019340, 2.021071,
-                           2.027131, 2.007366, 2.018907, 2.022514, 2.013425]
-        best validation   [2.018186, 2.047040, 2.022947, 2.016327, 2.021071,
-                           2.026550, 2.007366, 2.018907, 2.022514, 2.013425]
-        train             [1.570806, 1.608172, 1.582059, 1.579318, 1.593457,
-                           1.592735, 1.567921, 1.595476, 1.592014, 1.576000]
-      Means: final 2.021793, best 2.021433, train 1.585796. Logs
-      /opt/scratch/runs/shakespeare_char_logs/exp001_seedN.log; retired runs
-      exp001_seedN_{first50k,rerun2,eager,solo}.log there and
-      /opt/scratch/runs/sic2_redo_logs/exp000_seedN[_test].log.
+      +0.014759 against exp002. RTX 5090, 2026-12-12.
+      val bpb, seeds 1-10: [2.018186, 2.047040, 2.022947, 2.019340, 2.021071, 2.027131,
+        2.007366, 2.018907, 2.022514, 2.013425]; mean 2.021793 ± 0.51%; W vs priml
+        exp002 +0.74%
+      train bpb: [1.570806, 1.608172, 1.582059, 1.579318, 1.593457, 1.592735, 1.567921,
+        1.595476, 1.592014, 1.576000]; mean 1.585796 ± 0.80%
+      best val bpb: [2.018186, 2.047040, 2.022947, 2.016327, 2.021071, 2.026550,
+        2.007366, 2.018907, 2.022514, 2.013425]; mean 2.021433 ± 0.52%
+      logs /opt/scratch/runs/shakespeare_char_logs/exp001_seedN.log
 
     """
     cfg = exp000()
@@ -322,20 +322,16 @@ def exp002() -> NanoGptLoop.Config:
 
     Results:
       Supported; the baseline. -0.014759 against exp001 (10 of 10 seeds
-      lower). bpb, seeds 1-10, 2026-12-12:
-        final validation  [2.013569, 2.009963, 2.017753, 2.011550, 1.999864,
-                           2.014579, 1.996978, 2.014002, 1.994382, 1.997700]
-        best validation   [2.013569, 2.008671, 2.012607, 2.011550, 1.999864,
-                           2.013509, 1.992719, 2.013408, 1.994382, 1.994798]
-        train             [1.520601, 1.527670, 1.564747, 1.518581, 1.537769,
-                           1.525794, 1.507905, 1.515695, 1.532863, 1.520023]
-      Means: final 2.007034, best 2.005508, train 1.527165. On the head of
-      the text (``protocols.exp002``) one seed of ten blows up after the
-      restart; so did 1 of 20 retired runs. With a 500-update warmup (sic2's
-      exp889) 4 of 8 runs blow up. Logs
-      /opt/scratch/runs/shakespeare_char_logs/exp002_seedN.log; retired runs
-      exp002_seedN_{first50k,warmup500,rerun2,solo}.log there and
-      /opt/scratch/runs/sic2_redo_logs/exp064_seedN[_rerun][_test].log.
+      lower). On the head of the text (``protocols.exp002``) one seed of ten
+      blows up after the restart. With a 500-update warmup (sic2's
+      experiments8 exp004) 4 of 10 runs blow up. RTX 5090, 2026-12-12.
+      val bpb, seeds 1-10: [2.013569, 2.009963, 2.017753, 2.011550, 1.999864, 2.014579,
+        1.996978, 2.014002, 1.994382, 1.997700]; mean 2.007034 ± 0.44%
+      train bpb: [1.520601, 1.527670, 1.564747, 1.518581, 1.537769, 1.525794, 1.507905,
+        1.515695, 1.532863, 1.520023]; mean 1.527165 ± 1.03%
+      best val bpb: [2.013569, 2.008671, 2.012607, 2.011550, 1.999864, 2.013509,
+        1.992719, 2.013408, 1.994382, 1.994798]; mean 2.005508 ± 0.45%
+      logs /opt/scratch/runs/shakespeare_char_logs/exp002_seedN.log
 
     """
     cfg = exp001()
@@ -377,21 +373,20 @@ def exp003() -> NanoGptLoop.Config:
       loss is The Tempest's speaker names, unseen in training: +0.57 bpb
       there (sic2 experiments8 exp299); on the validation's dialogue and on
       the head of the text (``protocols.exp003``, -0.015870 against head
-      exp002) update dropout gains. bpb, seeds 1-10, 2026-12-12:
-        final validation  [2.013137, 2.016599, 2.019485, 2.009530, 2.022947,
-                           2.016599, 2.002316, 2.016888, 2.003615, 2.022947]
-        best validation   [2.013137, 2.012182, 2.011993, 2.009530, 2.018515,
-                           2.015902, 2.002316, 2.016888, 2.003615, 2.017440]
-        train             [1.575567, 1.587542, 1.578020, 1.579030, 1.582492,
-                           1.579895, 1.580472, 1.577010, 1.582492, 1.607595]
-      Means: final 2.014406, best 2.012152, train 1.583012. Update dropout
-      alone, without the restart, was run as the retired exp003: final
-      validation mean 2.028357 (+0.006564 against exp001, 1 of 10 seeds
-      lower), best 2.027757; on the head of the text 1.889238 (-0.006521
-      against head exp001); logs
+      exp002) update dropout gains. Update dropout alone, without the
+      restart, was run as the retired exp003: final validation mean 2.028357
+      (+0.006564 against exp001, 1 of 10 seeds lower), best 2.027757; on the
+      head of the text 1.889238 (-0.006521 against head exp001); logs
       /opt/scratch/runs/shakespeare_char{,_head}_logs/exp003_seedN_retired_update_dropout.log.
-      Logs /opt/scratch/runs/shakespeare_char_logs/exp003_seedN.log (run as
-      exp004 until 2026-12-12); retired runs exp003_seedN_first50k.log there.
+      Run as exp004 until 2026-12-12; RTX 5090.
+      val bpb, seeds 1-10: [2.013137, 2.016599, 2.019485, 2.009530, 2.022947, 2.016599,
+        2.002316, 2.016888, 2.003615, 2.022947]; mean 2.014406 ± 0.36%; W vs priml
+        exp002 +0.37%
+      train bpb: [1.575567, 1.587542, 1.578020, 1.579030, 1.582492, 1.579895, 1.580472,
+        1.577010, 1.582492, 1.607595]; mean 1.583012 ± 0.59%
+      best val bpb: [2.013137, 2.012182, 2.011993, 2.009530, 2.018515, 2.015902,
+        2.002316, 2.016888, 2.003615, 2.017440]; mean 2.012152 ± 0.28%
+      logs /opt/scratch/runs/shakespeare_char_logs/exp003_seedN.log
 
     """
     cfg = exp001()
@@ -443,18 +438,17 @@ def exp004() -> NanoGptLoop.Config:
       2018, arXiv:1807.03819 (universal transformers).
 
     Results:
-      Supported; the best recipe. -0.008050 against exp002; on the head of
-      the text -0.042372 against head exp002 (``protocols.exp004``). bpb,
-      seeds 1-10, 2026-12-12:
-        final validation  [1.997844, 2.000152, 1.997411, 1.991641, 1.989188,
-                           1.996978, 2.007510, 1.998565, 1.995536, 2.015012]
-        best validation   [1.997844, 1.996280, 1.989846, 1.990716, 1.984758,
-                           1.994304, 2.002715, 1.990996, 1.995536, 2.005311]
-        train             [1.510357, 1.514541, 1.510502, 1.511367, 1.511079,
-                           1.508770, 1.517859, 1.512233, 1.511800, 1.512810]
-      Means: final 1.998984, best 1.994831, train 1.512132. Logs
-      /opt/scratch/runs/shakespeare_char_logs/exp004_seedN.log (run as
-      exp005 until 2026-12-12).
+      Supported; the baseline's best recipe. -0.008050 against exp002; on
+      the head of the text -0.042372 against head exp002
+      (``protocols.exp004``). Run as exp005 until 2026-12-12; RTX 5090.
+      val bpb, seeds 1-10: [1.997844, 2.000152, 1.997411, 1.991641, 1.989188, 1.996978,
+        2.007510, 1.998565, 1.995536, 2.015012]; mean 1.998984 ± 0.37%; W vs priml
+        exp002 −0.40%
+      train bpb: [1.510357, 1.514541, 1.510502, 1.511367, 1.511079, 1.508770, 1.517859,
+        1.512233, 1.511800, 1.512810]; mean 1.512132 ± 0.17%
+      best val bpb: [1.997844, 1.996280, 1.989846, 1.990716, 1.984758, 1.994304,
+        2.002715, 1.990996, 1.995536, 2.005311]; mean 1.994831 ± 0.31%
+      logs /opt/scratch/runs/shakespeare_char_logs/exp004_seedN.log
 
     """
     cfg = exp001()
