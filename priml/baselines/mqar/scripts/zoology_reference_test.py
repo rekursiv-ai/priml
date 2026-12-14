@@ -10,11 +10,13 @@ what the parity script reads.
 
 from __future__ import annotations
 
+from functools import partial
 from importlib import machinery
 from typing import TYPE_CHECKING, Final, cast
 
 import contextlib
 import sys
+import traceback
 import types
 
 from torch import Tensor, nn
@@ -34,7 +36,7 @@ from priml.testing.imports import import_isolation
 
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator, Iterator
     from pathlib import Path
 
 
@@ -534,6 +536,29 @@ def test_a_call_site_outside_torch_is_named_by_file_and_line() -> None:
     file, line = zoology_reference._call_site().split(":")
     assert file in _CALLERS
     assert int(line) > 0
+
+
+def test_the_call_site_walk_starts_at_its_own_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not where ``walk_stack(None)`` starts, which is frames up on 3.12."""
+    starts: list[types.FrameType | None] = []
+    walk = partial(_walk_noting, starts, traceback.walk_stack)
+    monkeypatch.setattr(traceback, "walk_stack", walk)
+    _ = zoology_reference._call_site()
+    assert [start and start.f_code.co_filename for start in starts] == [
+        zoology_reference.__file__,
+    ]
+
+
+def _walk_noting(
+    starts: list[types.FrameType | None],
+    walk: Callable[[types.FrameType | None], Iterator[tuple[types.FrameType, int]]],
+    start: types.FrameType | None,
+) -> Iterator[tuple[types.FrameType, int]]:
+    """Walk as ``walk_stack`` does, noting in ``starts`` the frame it starts at."""
+    starts.append(start)
+    return walk(start)
 
 
 if __name__ == "__main__":

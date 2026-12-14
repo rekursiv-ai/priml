@@ -716,8 +716,9 @@ def test_a_draw_is_sited_at_its_innermost_caller_outside_torch_and_the_runner(
         (_Frame(str(Path("/theirs/train.py"))), 4),
     ]
 
-    def walk_stack(start: object) -> list[tuple[_Frame, int]]:
-        assert start is None
+    def walk_stack(start: types.FrameType) -> list[tuple[_Frame, int]]:
+        # Its own frame, not where ``walk_stack(None)`` starts on 3.12.
+        assert start.f_code.co_filename == recpre_reference.__file__
         return stack
 
     monkeypatch.setattr(traceback, "walk_stack", walk_stack)

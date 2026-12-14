@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Final, Protocol, Self, TypedDict, cast, override
 
 import importlib
+import inspect
 import sys
 import traceback
 
@@ -705,9 +706,10 @@ def _parameters(args: tuple[object, ...]) -> tuple[float, float]:
 def _call_site() -> str:
     """``file:line`` of the innermost caller outside torch and this file."""
     torch_root = Path(torch.__file__).resolve().parent
+    # Not ``walk_stack(None)``: on 3.12, the export's floor, it starts frames up.
     return next(
         f"{path.name}:{line}"
-        for frame, line in traceback.walk_stack(None)
+        for frame, line in traceback.walk_stack(inspect.currentframe())
         if (path := Path(frame.f_code.co_filename).resolve()) != _THIS
         and not path.is_relative_to(torch_root)
     )

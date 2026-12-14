@@ -56,6 +56,7 @@ from unittest import mock
 
 import contextlib
 import importlib
+import inspect
 import math
 import os
 import sys
@@ -787,9 +788,10 @@ def _call_site() -> str:
     # Strings, not resolved Paths: this runs for every frame of every random op,
     # and a frame names its module by the path it was imported from.
     torch_root = torch.__file__.rpartition(os.sep)[0] + os.sep
+    # Not ``walk_stack(None)``: on 3.12, the export's floor, it starts frames up.
     return next(
         f"{name.rpartition(os.sep)[2]}:{line}"
-        for frame, line in traceback.walk_stack(None)
+        for frame, line in traceback.walk_stack(inspect.currentframe())
         if (name := frame.f_code.co_filename) != __file__
         and not name.startswith(torch_root)
     )

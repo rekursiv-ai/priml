@@ -923,7 +923,8 @@ def _nested_function(
 def _call_site(skip: str) -> str:
     """``file:line`` of the frame that called into the ``skip`` package."""
     entered = False  # pragma: no mutate[truthiness] -- Only its truth is read.
-    for frame, line in traceback.walk_stack(None):
+    # Not ``walk_stack(None)``: on 3.12, the export's floor, it starts frames up.
+    for frame, line in traceback.walk_stack(inspect.currentframe()):
         path = Path(frame.f_code.co_filename)
         if skip in path.parts:
             entered = True

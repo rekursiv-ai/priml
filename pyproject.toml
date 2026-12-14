@@ -71,6 +71,7 @@ dependencies = [
     # 3.14-only; the package validates on 3.12.
     "zstandard>=0.25.0",
     # nlp
+    "nltk>=3.10.4",  # RULER's Punkt sentence splitter.
     "rustbpe>=0.1.0",
     "tiktoken>=0.14.0",
     "tokenizers>=0.23.3",

@@ -40,6 +40,7 @@ from unittest import mock
 import ast
 import contextlib
 import importlib
+import inspect
 import json
 import os
 import runpy
@@ -895,9 +896,10 @@ def _write(path: Path, value: object) -> None:
 def _call_site() -> str:
     """``file:line`` of the innermost caller outside this file, libraries, and our draws."""
     libraries = [Path(sysconfig.get_path(name)).resolve() for name in _LIBRARY_PATHS]
+    # Not ``walk_stack(None)``: on 3.12, the export's floor, it starts frames up.
     return next(
         f"{path.name}:{line}"
-        for frame, line in traceback.walk_stack(None)
+        for frame, line in traceback.walk_stack(inspect.currentframe())
         if (path := Path(frame.f_code.co_filename).resolve()) != _THIS
         and not any(path.is_relative_to(root) for root in libraries)
         and not (path.name == "generation.py" and frame.f_code.co_name in _DRAW_METHODS)
