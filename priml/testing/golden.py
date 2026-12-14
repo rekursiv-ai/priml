@@ -125,7 +125,8 @@ class PinnedRandom(TorchDispatchMode):
             raise AssertionError(f"Unpinned random primitive: {func}.")
         frame_info = None
         caller = None
-        for frame, line in traceback.walk_stack(None):
+        # Not ``walk_stack(None)``: on 3.12, the export's floor, it starts frames up.
+        for frame, line in traceback.walk_stack(inspect.currentframe()):
             path = Path(frame.f_code.co_filename).resolve()
             if (
                 caller is None

@@ -12,11 +12,13 @@ script reads.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from functools import partial
 from importlib import util
-from types import FunctionType
+from types import FrameType, FunctionType
 from typing import TYPE_CHECKING, Final, Protocol, cast
 
 import sys
+import traceback
 
 from treekle import json_loads
 
@@ -28,7 +30,7 @@ from priml.baselines.long_range_arena.scripts import lra_reference
 
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Iterator
     from pathlib import Path
 
 
@@ -826,6 +828,20 @@ def test_a_call_site_is_the_frame_that_called_into_the_package(tmp_path: Path) -
         lra_reference._call_site("nowhere")
 
 
+def test_the_call_site_walk_starts_at_its_own_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not where ``walk_stack(None)`` starts, which is frames up on 3.12."""
+    starts: list[FrameType | None] = []
+    walk = partial(_walk_noting, starts, traceback.walk_stack)
+    monkeypatch.setattr(traceback, "walk_stack", walk)
+    with pytest.raises(ValueError, match="No frame is in 'nowhere'"):
+        lra_reference._call_site("nowhere")
+    assert [start and start.f_code.co_filename for start in starts] == [
+        lra_reference.__file__,
+    ]
+
+
 def _function(path: Path, name: str) -> object:
     """Write ``def name(f): return f()`` to ``path``, import it from there, return it."""
     path.parent.mkdir()
@@ -836,6 +852,16 @@ def _function(path: Path, name: str) -> object:
     module = util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return cast(object, vars(module)[name])
+
+
+def _walk_noting(
+    starts: list[FrameType | None],
+    walk: Callable[[FrameType | None], Iterator[tuple[FrameType, int]]],
+    start: FrameType | None,
+) -> Iterator[tuple[FrameType, int]]:
+    """Walk as ``walk_stack`` does, noting in ``starts`` the frame it starts at."""
+    starts.append(start)
+    return walk(start)
 
 
 if __name__ == "__main__":

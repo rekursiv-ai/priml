@@ -10,11 +10,13 @@ returns. They prove nothing about their code.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, Final, TypedDict, cast
 
 import ast
 import json
 import sys
+import traceback
 
 from treekle import json_loads
 
@@ -35,6 +37,7 @@ from priml.baselines.babilong.scripts.babilong_reference import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
+    from types import FrameType
 
 
 class _Drawn(TypedDict):
@@ -597,6 +600,29 @@ def test_draws_are_counted_per_call_site_outside_our_draw_methods() -> None:
     assert ours == ("generation.py:1", 2)
     assert theirs[0].startswith("babilong_reference_test.py:")
     assert theirs[1] == 1
+
+
+def test_the_call_site_walk_starts_at_its_own_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not where ``walk_stack(None)`` starts, which is frames up on 3.12."""
+    starts: list[FrameType | None] = []
+    walk = partial(_walk_noting, starts, traceback.walk_stack)
+    monkeypatch.setattr(traceback, "walk_stack", walk)
+    _ = babilong_reference._call_site()
+    assert [start and start.f_code.co_filename for start in starts] == [
+        babilong_reference.__file__,
+    ]
+
+
+def _walk_noting(
+    starts: list[FrameType | None],
+    walk: Callable[[FrameType | None], Iterator[tuple[FrameType, int]]],
+    start: FrameType | None,
+) -> Iterator[tuple[FrameType, int]]:
+    """Walk as ``walk_stack`` does, noting in ``starts`` the frame it starts at."""
+    starts.append(start)
+    return walk(start)
 
 
 if __name__ == "__main__":
