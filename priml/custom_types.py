@@ -8,7 +8,7 @@ aliases and ``convert_to_tensor`` live in
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
@@ -16,13 +16,10 @@ from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from priml.cost import Cost
-
 
 __all__ = [
     "CheckpointableProtocol",
     "Float32MatmulPrecision",
-    "HasCost",
     "HasNormalizedWorkingDirPattern",
     "JobProtocol",
     "LaunchableExperiment",
@@ -30,30 +27,6 @@ __all__ = [
     "MetricObjective",
     "Vector",
 ]
-
-
-@runtime_checkable
-class HasCost(Protocol):
-    """A config that costs the module it builds.
-
-    Every argument is named: the protocol fixes no keyword, and each
-    implementation declares the ones it reads (``seq_len``, ``batch_size``,
-    ``dtype``, ...) as required keyword-only parameters, so a caller that
-    forgets one fails there rather than costing a guessed batch. The rest of
-    the bus passes through ``**kwargs`` so a container can forward it unread.
-    """
-
-    # A property, not a method: each implementation's own required keywords
-    # make it narrower than any one signature the protocol could fix.
-    @property
-    def cost(self) -> Callable[..., Cost]:
-        """Cost one complete invocation of the module ``self`` builds.
-
-        Called with the open bus, named arguments only; each implementation
-        declares what it reads. Returns whole-invocation integer FLOP and byte
-        counts.
-        """
-        ...
 
 
 @runtime_checkable

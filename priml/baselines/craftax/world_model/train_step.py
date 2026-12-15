@@ -5,8 +5,9 @@ differentiated, so the 99 cells of a frame do not bury the action, reward, and
 terminal. The optimizer is the GLM-4.5/Moonlight split, and the schedule
 warms up, holds, and decays linearly to zero over the final tenth, as SmolLM3
 does. Two injected functions keep the step model-agnostic: one scores every
-validation target for the metric, one counts a micro-batch's FLOPs and
-positions for ``train/mfu`` and ``train/tok_per_sec``.
+validation target for the metric, one counts a micro-batch's positions for
+``train/tok_per_sec``. ``train/mfu`` and ``total_training_flops`` read the
+matmul FLOPs ``priml.cost`` traces from the model's config on each micro-batch.
 
 Every optimizer update reports the series nanochat's ``base_train.py`` logs:
 the smoothed ``loss``, the learning-rate multiplier ``lrm``, ``dt``,
@@ -22,27 +23,23 @@ from contextlib import contextmanager
 from dataclasses import field
 from typing import TYPE_CHECKING, Protocol, override
 
-import dataclasses
 import time
 
 from configgle import Makeable, Makes, PartialConfig
 from torch import Tensor, nn
+from torch.utils._pytree import tree_leaves
 from treekle import from_plain
 
 import torch
 import torch.distributed as dist
 
-from priml.baselines.craftax.world_model.batch import PackedBatch
+from priml.baselines.craftax.world_model.batch import PackedBatch, register_packed_batch
 from priml.baselines.craftax.world_model.loss import ModalityLoss
 from priml.baselines.craftax.world_model.metric import counted_nll, craftax_target_nll
-from priml.baselines.craftax.world_model.model import (
-    DecoderBlock,
-    GlobalTransformer,
-    WorldModel,
-)
+from priml.baselines.craftax.world_model.model import GlobalTransformer, WorldModel
+from priml.cost import cost
 from priml.math import schedules
 from priml.math.schedules import Schedule
-from priml.model.attention.attention import Attention
 from priml.optimizers import CompositeOptimizer, FusedAdamW, Muon
 from priml.optimizers.lr_schedule import AbsoluteRateSchedule
 from priml.optimizers.muon import adjust_lr_match_rms_adamw
@@ -62,21 +59,6 @@ else:
     maybe_mark_dynamic = lazy_import("torch._dynamo.decorators", "maybe_mark_dynamic")
 
 
-@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
-class ForwardCost:
-    """What one forward pass over a micro-batch costs.
-
-    Attributes:
-      flops: Matmul FLOPs of the forward; attention scores are excluded, as the
-        design's budget counts them.
-      positions: Model positions processed, global plus local.
-
-    """
-
-    flops: float
-    positions: int
-
-
 class TargetNllFn(Protocol):
     """Scores every validation target of a batch, in the metric's layout."""
 
@@ -85,11 +67,11 @@ class TargetNllFn(Protocol):
         ...
 
 
-class CostFn(Protocol):
-    """Counts the cost of one forward pass over a batch."""
+class PositionsFn(Protocol):
+    """Counts the model positions one forward over a batch processes."""
 
-    def __call__(self, model: nn.Module, media: object, /) -> ForwardCost:
-        """Return the forward's cost."""
+    def __call__(self, model: nn.Module, media: object, /) -> int:
+        """Return the forward's positions."""
         ...
 
 
@@ -195,10 +177,10 @@ class WorldModelTrainStep(TrainStep):
         )
         """Scores every validation target in the layout the metric reads."""
 
-        cost_fn: Makeable[CostFn] = field(
-            default_factory=lambda: PartialConfig(world_model_cost),
+        positions_fn: Makeable[PositionsFn] = field(
+            default_factory=lambda: PartialConfig(world_model_positions),
         )
-        """Counts a micro-batch's forward FLOPs and positions."""
+        """Counts a micro-batch's forward positions."""
 
         device_peak_flops: float = 989e12
         """Dense BF16 peak of one device, the ``train/mfu`` denominator (H100)."""
@@ -210,12 +192,12 @@ class WorldModelTrainStep(TrainStep):
         super().__init__(config)
         self.config: WorldModelTrainStep.Config = config  # pyrefly: ignore[bad-override-mutable-attribute] -- Narrowed to this class's own config; nothing assigns the base's.
         self.target_nll: TargetNllFn = config.target_nll_fn.make()
-        self.cost: CostFn = config.cost_fn.make()
+        self.positions: PositionsFn = config.positions_fn.make()
         self.total_training_flops = 0.0
         """This process's FLOPs of every update so far times the world size,
         resumes included: every rank's when the ranks' frame and job counts
-        agree, else an estimate. Three times each forward's ``cost``, so
-        attention scores and recomputed activations are not counted."""
+        agree, else an estimate. Each micro-batch's traced matmul FLOPs, forward
+        and backward, so recomputed activations are not counted."""
         self.total_training_time = 0.0
         """Seconds of every update after this process's first, resumes included."""
         self._loss_ema: Tensor | float = 0.0
@@ -225,6 +207,12 @@ class WorldModelTrainStep(TrainStep):
         self._window_positions = 0
         self._window_loss: Tensor | float = 0.0
         self._window_logits: list[Tensor] = []
+        # A trace costs about 0.5 s of host time; a micro-batch's FLOPs depend
+        # only on its tensors' shapes and dtypes.
+        self._flops_by_shape: dict[
+            tuple[tuple[tuple[int, ...], torch.dtype], ...],
+            int,
+        ] = {}
 
     @override
     def train_step(self, **batch: object) -> TrainStepOutput:
@@ -249,9 +237,18 @@ class WorldModelTrainStep(TrainStep):
         modality = self(media)
         assert isinstance(modality, ModalityLoss)
         (modality.loss / self.accumulate_grad_batches).backward()
-        cost = self.cost(self.model, media)
-        self._window_flops += 3 * cost.flops
-        self._window_positions += cost.positions
+        register_packed_batch()
+        shape = tuple(
+            (tuple(t.shape), t.dtype)
+            for t in tree_leaves(media)
+            if isinstance(t, Tensor)
+        )
+        flops = self._flops_by_shape.get(shape)
+        if flops is None:
+            traced = cost(self.config.model, media, dtype=self.config.dtype_autocast)
+            flops = self._flops_by_shape[shape] = traced["flops", "matmul"].sum()
+        self._window_flops += flops
+        self._window_positions += self.positions(self.model, media)
         objective = modality.objective.detach()
         self._window_loss = self._window_loss + objective
         self._window_logits += [
@@ -428,39 +425,11 @@ class WorldModelTrainStep(TrainStep):
             yield
 
 
-def world_model_cost(model: nn.Module, media: object) -> ForwardCost:
-    """Count the matmul FLOPs and positions of one world-model forward.
-
-    Each module's matrices run once per position it processes: the encoder as
-    its ``frame_macs`` counts a frame, the global stack and action head over
-    every global position, and the local decoder and tied output table over
-    every job's local slots, except the cross-attention's key-value projection,
-    which runs over the job's memory slots. The frame embedding is a lookup
-    whether it runs as a gather or as ``multi_hot_board``'s matmul, so the
-    count, ``train/mfu`` and ``total_training_flops`` do not change with it.
-
-    Args:
-      model: A ``WorldModel``.
-      media: The ``PackedBatch`` it runs on.
-
-    Returns:
-      cost: Forward FLOPs and global plus local positions.
-
-    """
+def world_model_positions(model: nn.Module, media: object) -> int:
+    """Return one world-model forward's positions: every global one, every job's local slots."""
     assert isinstance(model, WorldModel)
     assert isinstance(media, PackedBatch)
-    schema = model.schema
-    frames, jobs, positions = len(media.aux), len(media.job_at), media.kind.numel()
-    memory = _memory_matrices(model.decoder)
-    local = _matrices(model.decoder) - memory + model.table.weight.numel()
-    per_frame = model.encoder.frame_macs() + model.obs_proj.weight.numel()
-    per_position = _matrices(model.transformer) + model.action_head.weight.numel()
-    per_job = local * schema.local_slots + memory * schema.frame_slots
-    per_job += model.cond_proj.weight.numel()
-    return ForwardCost(
-        flops=2.0 * (per_frame * frames + per_position * positions + per_job * jobs),
-        positions=positions + jobs * schema.local_slots,
-    )
+    return media.kind.numel() + len(media.job_at) * model.schema.local_slots
 
 
 def compile_forward(
@@ -518,23 +487,3 @@ def _mark_counts_dynamic(batch: PackedBatch) -> None:
         batch.job_is_start,
     ):
         maybe_mark_dynamic(tensor, 0)
-
-
-def _matrices(module: nn.Module) -> int:
-    """Count the matmul weights of ``module``."""
-    return sum(
-        parameter.numel()
-        for name, parameter in module.named_parameters()
-        if parameter.ndim >= 2 and "slot_embedding" not in name
-    )
-
-
-def _memory_matrices(decoder: nn.Module) -> int:
-    """Count the cross-attention weights that project the memory: keys and values."""
-    total = 0
-    for block in decoder.modules():
-        if isinstance(block, DecoderBlock):
-            attention = block.cross_attn
-            assert isinstance(attention, Attention)
-            total += attention.proj_qkv.weight[attention.num_heads :].numel()
-    return total

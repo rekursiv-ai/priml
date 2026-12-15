@@ -27,12 +27,13 @@ from typing import TYPE_CHECKING, cast, override
 
 from configgle import Fig, Makeable, Makes
 from torch import Tensor
-from torch.nn import functional
 
 import torch
 
 from priml.baselines.recurrent_depth.model import RecurrentGpt
 from priml.baselines.recurrent_depth.optimizer import EllisAdam
+from priml.loss.custom_types import LossOutput
+from priml.loss.simple_loss import SimpleLoss, cross_entropy
 from priml.math.schedules import Schedule
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.lr_schedule import AbsoluteRateSchedule
@@ -139,12 +140,26 @@ class RecurrentDepthTrainStep(TrainStep):
         gradient_clip_norm: float = 1.0
         """Clip the gradient norm to this (``grad_clip``)."""
 
-        pad_id: int = 65_509
-        """Labels evaluation ignores: their tokenizer's ``<|pad|>``."""
+        loss: Makeable[Callable[..., LossOutput]] = field(
+            default_factory=lambda: SimpleLoss.Config(
+                loss_fn=cross_entropy,
+                kwargs={"reduction": "mean"},
+            ),
+        )
+        """Training loss: the mean cross-entropy over every position."""
+
+        loss_eval: Makeable[Callable[..., LossOutput]] = field(
+            default_factory=lambda: SimpleLoss.Config(
+                loss_fn=cross_entropy,
+                kwargs={"reduction": "mean", "ignore_index": 65_509},
+            ),
+        )
+        """Validation loss: the mean cross-entropy ignoring their tokenizer's
+        ``<|pad|>``."""
 
     def __init__(self, config: Config) -> None:
         super().__init__(config)
-        self.pad_id = config.pad_id
+        self.loss_eval: Callable[..., LossOutput] = config.loss_eval.make()
 
     @property
     @override
@@ -166,12 +181,12 @@ class RecurrentDepthTrainStep(TrainStep):
         media, label = batch["media"], batch["label"]
         assert isinstance(media, Tensor)
         assert isinstance(label, Tensor)
-        step = self.global_step + 1
-        logits = cast(Tensor, self(media, step=step))
-        loss = functional.cross_entropy(
-            logits.view(-1, logits.shape[-1]),
-            label.view(-1),
-        )
+        step = self.model.step = self.global_step + 1
+        logits = self(media)
+        assert isinstance(logits, Tensor)
+        loss = self.loss(logits.view(-1, logits.shape[-1]), label=label.view(-1))[
+            "loss"
+        ]
         (loss / self.accumulate_grad_batches).backward()
         with self.timer_step:
             schedule = cast(AbsoluteRateSchedule, self.lr_schedule)
@@ -203,12 +218,12 @@ class RecurrentDepthTrainStep(TrainStep):
 
         """
         num_steps = torch.as_tensor([depth, 0])
-        logits = cast(Tensor, self.call_eval(media, num_steps=num_steps))
-        return functional.cross_entropy(
+        logits = self.call_eval(media, num_steps=num_steps)
+        assert isinstance(logits, Tensor)
+        return self.loss_eval(
             logits.reshape(-1, logits.shape[-1]),
-            label.view(-1),
-            ignore_index=self.pad_id,
-        )
+            label=label.view(-1),
+        )["loss"]
 
     @override
     def eval_loss(self, **preprocessed_batch: object) -> TrainStepOutput:

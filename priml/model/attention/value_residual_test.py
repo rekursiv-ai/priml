@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from torch import nn
+
 import pytest
 import torch
 
+from priml.cost import cost
 from priml.model.attention.value_residual import (
     ValueResidualAttention,
     _rotate_half,
     blend_values,
 )
+from priml.testing.devices import assert_forward_placed
 
 
 def _factors(tokens: int, width: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -24,7 +28,27 @@ def test_blend_values_and_rotate_half() -> None:
     assert torch.equal(_rotate_half(values), torch.tensor([[[-2.0, 1.0, -4.0, 3.0]]]))
 
 
-def test_value_residual_attention_forward_variants_and_cost() -> None:
+@pytest.mark.parametrize("reference_rope", [False, True])
+def test_value_residual_attention_traces_and_places(reference_rope: bool) -> None:
+    config = ValueResidualAttention.Config()
+    config.channels = 16
+    config.heads = 2
+    config.reference_rope = reference_rope
+    module = config.make()
+    x, v1 = torch.randn(5, 3, 16), torch.randn(5, 2, 3, 8)
+    factors = _factors(3, 8)
+
+    traced = cost(config, x, keywords={"rope_factors": factors, "v1": v1})
+    assert traced.params == sum(p.numel() for p in module.parameters())
+
+    def run(module: nn.Module, inputs: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        assert isinstance(module, ValueResidualAttention)
+        return module(inputs[0], (inputs[1], inputs[2]), inputs[3])[0]
+
+    assert_forward_placed(module, (x, *factors, v1), run)
+
+
+def test_value_residual_attention_forward_variants() -> None:
     config = ValueResidualAttention.Config(channels=8, heads=2)
     attention = config.make()
     x = torch.randn(2, 3, 8)
@@ -35,7 +59,6 @@ def test_value_residual_attention_forward_variants_and_cost() -> None:
     reference = torch.randn_like(raw)
     mixed, _ = attention(x, rope, reference)
     assert mixed.shape == x.shape
-    assert config.cost(seq_len=3, batch_size=2, dtype=torch.float32).params > 0
     no_norm = ValueResidualAttention.Config(
         channels=8,
         heads=2,

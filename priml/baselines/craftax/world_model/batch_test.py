@@ -5,6 +5,8 @@ from typing import cast
 
 import dataclasses
 
+from torch.utils._pytree import tree_flatten, tree_unflatten
+
 import torch
 
 from priml.baselines.craftax.world_model.batch import (
@@ -12,6 +14,7 @@ from priml.baselines.craftax.world_model.batch import (
     PackedBatch,
     Segment,
     pack_windows,
+    register_packed_batch,
 )
 
 
@@ -43,6 +46,21 @@ def test_episode_start_then_obs_act_pairs() -> None:
     assert batch.pos[0, :7].tolist() == list(range(7))
     assert batch.action[0, 2].item() == 10
     assert batch.cells[batch.frame_of[0, 1], 0, 0].item() == 10
+
+
+def test_a_registered_packed_batch_is_a_pytree_of_its_fields() -> None:
+    # Twice: a second registration would raise.
+    register_packed_batch()
+    register_packed_batch()
+    batch = pack_windows([[_segment(3, frames=3, starts=True, tag=10)]], t_g=8, s_max=4)
+    leaves, spec = tree_flatten(batch)
+    assert [id(leaf) for leaf in cast("list[object]", leaves)] == [
+        id(cast("object", getattr(batch, field.name)))
+        for field in dataclasses.fields(batch)
+    ]
+    rebuilt = cast("object", tree_unflatten(leaves, spec))
+    assert isinstance(rebuilt, PackedBatch)
+    assert rebuilt.cells is batch.cells
 
 
 def test_jobs_point_at_memory_and_next_frames() -> None:

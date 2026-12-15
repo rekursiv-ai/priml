@@ -61,9 +61,6 @@ from torch.nn import functional
 
 import torch
 
-from priml.baselines.craftax.lib.costs import residual_cost, weight_gradient_only
-from priml.cost import Cost, cost, elementwise_cost, reduction_cost, traffic
-from priml.loss.simple_loss import bce_with_logits
 from priml.model.custom_types import ChannelsInOut
 from priml.model.embedding import MultiHotEmbedding
 from priml.model.linear import Linear
@@ -261,29 +258,6 @@ class DenseObservation(nn.Module):
             """Width of the features this module produces."""
             return self.observation_size
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost nothing: the observations are the features.
-
-            Args:
-              seq_len: Rows per sequence.
-              batch_size: Sequences in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus; unused.
-
-            Returns:
-              cost: An empty cost, owning no parameters.
-
-            """
-            del seq_len, batch_size, dtype, kwargs
-            return Cost()
-
     def __init__(self, config: Config) -> None:
         del config
         super().__init__()
@@ -315,29 +289,6 @@ class NoEncoder(nn.Module):
         def channels_concat(self) -> int:
             """No features."""
             return 0
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost nothing: no features are made.
-
-            Args:
-              seq_len: Rows per sequence.
-              batch_size: Sequences in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus; unused.
-
-            Returns:
-              cost: An empty cost, owning no parameters.
-
-            """
-            del seq_len, batch_size, dtype, kwargs
-            return Cost()
 
     def __init__(self, config: Config) -> None:
         del config
@@ -438,81 +389,6 @@ class MinGRUPolicy(nn.Module):
                 self.proj_feature.channels_out = self.channels_hidden
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the learner's window forward: every stage, then the auxiliary loss.
-
-            Each stage runs at the policy's ``dtype``, to which it rounds the
-            observations and every weight; ``dtype`` from the bus is unread.
-            The auxiliary loss is the window's, so a rollout step, which never
-            computes it, costs less.
-
-            Args:
-              seq_len: Steps per window.
-              batch_size: Windows in this invocation.
-              dtype: Unread; the policy's own ``dtype`` prices every stage.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            del dtype
-            dt, rows = self.dtype, seq_len * batch_size
-            encodes = self.embedding.channels_concat > 0
-            once: list[object] = [self.embedding, self.proj_out]
-            once += [] if self.auxiliary is None else [self.auxiliary]
-            each: list[object] = [self.block]
-            each += [] if self.injection is None else [self.injection]
-            total, layer = (
-                sum(
-                    (
-                        cost(
-                            stage,
-                            seq_len=seq_len,
-                            batch_size=batch_size,
-                            dtype=dt,
-                            **kwargs,
-                        )
-                        for stage in stages
-                    ),
-                    Cost(),
-                )
-                for stages in (once, each)
-            )
-            # The dense stage hands ``proj_in`` the observations themselves, and
-            # the rollout's feature reaches ``proj_feature`` as data: neither
-            # input takes a gradient, so back such a projection forms its
-            # weight's alone. Every other stage's features are its own outputs.
-            projections: list[tuple[object, bool]] = []
-            if encodes:
-                dense = isinstance(self.embedding, DenseObservation.Config)
-                projections.append((self.proj_in, dense))
-            if self.proj_feature is not None:
-                projections.append((self.proj_feature, True))
-            for projection, reads_data in projections:
-                priced = cost(
-                    projection,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dt,
-                    **kwargs,
-                )
-                total += weight_gradient_only(priced) if reads_data else priced
-            # An injection adds to its block's input; a feature, to the encoding.
-            add = residual_cost(channels=self.channels_hidden, rows=rows, dtype=dt)
-            if self.injection is not None:
-                layer += add
-            if encodes and self.proj_feature is not None:
-                total += add
-            return total + layer.tile(self.num_layers, copies=self.num_layers)
-
     def __init__(self, config: Config) -> None:
         """Build the stages in PufferLib's allocator order, then the optional slots.
 
@@ -599,6 +475,8 @@ class MinGRUPolicy(nn.Module):
         observations: Tensor,
         state: Tensor,
         episode_start: Tensor,
+        *,
+        features: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Score one step of every environment, as the rollout does.
 
@@ -606,6 +484,8 @@ class MinGRUPolicy(nn.Module):
           observations: Packed observations, ``[batch, observation_size]``.
           state: The carry, ``[layers, batch, channels_hidden]``.
           episode_start: Nonzero where the carry resets first, ``[batch]``.
+          features: The step's feature ``[batch, width]``, which
+            ``proj_feature`` reads; None without one.
 
         Returns:
           logits: ``[batch, num_actions]`` in the output dtype.
@@ -613,7 +493,12 @@ class MinGRUPolicy(nn.Module):
           state: The next carry.
 
         """
-        decoded, state = self.forward_fused(observations, state, episode_start)
+        decoded, state = self.forward_fused(
+            observations,
+            state,
+            episode_start,
+            features=features,
+        )
         return decoded[:, :-1], decoded[:, -1], state
 
     def forward_fused(
@@ -795,81 +680,6 @@ class FeasibilityLoss(nn.Module):
             self.proj_out.channels_in = self.channels_in
             self.proj_out.channels_out = self.channels_out
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the head, the targets, the taken logit's pick, and the weighted BCE.
-
-            The targets compare each step's ``observation_size`` floats with
-            the next step's and reduce them to one flag, with no gradient. The
-            pick reads one logit per step and scatters its gradient back into
-            the head's row; the BCE runs in fp32, then a weighted mean.
-
-            Args:
-              seq_len: Steps per window.
-              batch_size: Windows in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            rows = seq_len * batch_size
-            compared = rows * self.observation_size
-            fp32 = torch.float32
-            targets = traffic(
-                "primal",
-                "elementwise",
-                elements=3 * compared,
-                flops=compared,
-                dtype=dtype,
-            ) + reduction_cost(input_elements=compared, output_groups=rows, dtype=dtype)
-            pick = traffic(
-                "primal",
-                "selection",
-                elements=2 * rows,
-                dtype=dtype,
-            ) + traffic(
-                "adjoint",
-                "selection",
-                elements=rows * (1 + self.channels_out),
-                flops=rows,
-                dtype=dtype,
-            )
-            bce = cost(
-                bce_with_logits,
-                dtype=fp32,
-                channels_out=1,
-                weighted=False,
-                rescale=0,
-            ).tile(rows)
-            mean = elementwise_cost(
-                primal=rows + 1,
-                adjoint=rows,
-                channels=1,
-                rows=rows,
-                inputs=2,
-                dtype=fp32,
-            ) + reduction_cost(input_elements=2 * rows, output_groups=2, dtype=fp32)
-            return (
-                self.proj_out.cost(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + targets
-                + pick
-                + bce
-                + mean
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

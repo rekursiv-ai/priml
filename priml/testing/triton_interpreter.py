@@ -22,6 +22,7 @@ import sys
 
 from triton.runtime import interpreter, jit
 
+import numpy as np
 import triton
 
 
@@ -32,7 +33,11 @@ if TYPE_CHECKING:
 
     from numpy.typing import NDArray
 
-    import numpy as np
+    import torch
+else:
+    from wrapt import lazy_import
+
+    torch = lazy_import("torch")
 
 
 @contextmanager
@@ -72,7 +77,9 @@ def triton_interpreter(*caches: _Cache) -> Generator[None]:
             _patch_scalar_index,
             patch=interpreter._patch_lang_tensor,  # noqa: SLF001 -- Likewise.
         )
-        interpreter.InterpreterBuilder.binary_op = _binary_op  # pyrefly: ignore[method-assign] -- Scoped replacement of Triton's interpreter implementation.
+        interpreter.InterpreterBuilder.binary_op = _binary_op
+        interpreter.InterpreterBuilder.create_dot = _create_dot
+        interpreter.InterpreterBuilder.create_fp_trunc = _create_fp_trunc
         interpreter.InterpretedFunction.rewritten_fn = {}
         _jit_library()
         yield
@@ -104,7 +111,7 @@ def _patch_scalar_index(
 
 
 def _scalar_index(tensor: _InterpretedTensor) -> int:
-    return int(tensor.handle.data.item())  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+    return tensor.handle.data.item()
 
 
 def _binary_op(
@@ -118,6 +125,52 @@ def _binary_op(
     # Comparison handles must retain int1 when combined into load/store masks.
     dtype = triton.language.int1 if data.dtype.kind == "b" else lhs.dtype
     return interpreter.TensorHandle(data, dtype)
+
+
+# The interpreter holds bfloat16 as raw uint16 bits and multiplies those bits.
+# Tensor cores read 16-bit floats and accumulate in float32; so does this.
+def _create_dot(
+    self: interpreter.InterpreterBuilder,
+    a: interpreter.TensorHandle,
+    b: interpreter.TensorHandle,
+    d: interpreter.TensorHandle,
+    *precision: object,
+) -> interpreter.TensorHandle:
+    del precision
+    single = triton.language.float32
+    a, b, acc = (
+        self.create_fp_to_fp(x, single, None) if _is_narrow_float(x) else x
+        for x in (a, b, d)
+    )
+    out = interpreter.TensorHandle(
+        cast(
+            "NDArray[np.generic]",
+            np.matmul(a.data, b.data, dtype=acc.data.dtype) + acc.data,
+        ),
+        acc.dtype.scalar,
+    )
+    return _create_fp_trunc(self, out, d.dtype.scalar) if _is_narrow_float(d) else out
+
+
+def _is_narrow_float(handle: interpreter.TensorHandle) -> bool:
+    """Whether ``handle`` holds a float narrower than float32."""
+    scalar = handle.dtype.scalar
+    return scalar.is_floating() and scalar.primitive_bitwidth < 32
+
+
+# The interpreter truncates float32 to bfloat16; a GPU rounds to nearest even,
+# as torch does.
+def _create_fp_trunc(
+    self: interpreter.InterpreterBuilder,
+    src: interpreter.TensorHandle,
+    dst_type: triton.language.dtype,
+) -> interpreter.TensorHandle:
+    language = triton.language
+    if src.dtype.scalar != language.float32 or dst_type.scalar != language.bfloat16:
+        return self.cast_impl(src, dst_type)
+    rounded = torch.from_numpy(np.ascontiguousarray(src.data)).to(torch.bfloat16)
+    bits = rounded.view(torch.int16).numpy().view(np.uint16)
+    return interpreter.TensorHandle(bits, dst_type.scalar)
 
 
 @contextmanager

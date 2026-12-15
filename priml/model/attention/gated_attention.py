@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import KW_ONLY, field, replace
+from dataclasses import KW_ONLY, field
 from typing import Self, override
 
 import math
@@ -12,10 +12,9 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost, matmul_cost, nbytes
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.kvcache import KVCache
-from priml.model.attention.rope import rotate_activation_dtype, rotation_cost
+from priml.model.attention.rope import rotate_activation_dtype
 from priml.model.attention.window import causal_chunk_mask, window_mask
 from priml.model.custom_types import (
     AttentionKernel,
@@ -23,7 +22,7 @@ from priml.model.custom_types import (
     DepthIndex,
     HasResetParameters,
     LayerCache,
-    RotaryConfig,
+    RotaryFactors,
     TensorModule,
     infer_same_width,
 )
@@ -63,7 +62,7 @@ class GatedAttention(nn.Module):
         norm_qk: Makeable[TensorModule] = field(default_factory=CenteredRMSNorm.Config)
         """Independent per-head query and key normalization."""
 
-        rope: RotaryConfig | None = None
+        rope: Makeable[RotaryFactors] | None = None
         """Rotary factors; their width determines the rotated prefix."""
 
         attn_kernel: Makeable[AttentionKernel] = field(default_factory=SdpaNaive.Config)
@@ -81,108 +80,6 @@ class GatedAttention(nn.Module):
             if isinstance(self.norm_qk, ChannelsIn) and self.norm_qk.channels_in == -1:
                 self.norm_qk.channels_in = self.channels_head
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            context_len: int = 0,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost four projections, two norms, rotary, the kernel, and the gate.
-
-            The query projection emits the gate beside the queries, so it is
-            twice the query width. Each norm runs over its own head rows and
-            owns one scale. The gate is a sigmoid and a product per inner
-            channel; its adjoint pulls a gradient back through both factors.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              context_len: Tokens each sequence already holds in its KV cache;
-                the ``seq_len`` queries attend to those and to their own keys.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            """
-            rows = seq_len * batch_size
-            dt = dtype
-            inner = self.num_heads * self.channels_head
-            kv = self.num_heads_kv * self.channels_head
-            total = (
-                matmul_cost(
-                    channels_in=self.channels_in,
-                    channels_out=2 * inner,
-                    bias=self.bias,
-                    dtype=dt,
-                    rows=rows,
-                )
-                + matmul_cost(
-                    channels_in=self.channels_in,
-                    channels_out=kv,
-                    bias=self.bias,
-                    dtype=dt,
-                    rows=rows,
-                ).tile(2, copies=2)
-                + matmul_cost(
-                    channels_in=inner,
-                    channels_out=self.channels_out,
-                    bias=self.bias,
-                    dtype=dt,
-                    rows=rows,
-                )
-            )
-            for heads in (self.num_heads, self.num_heads_kv):
-                total += cost(
-                    self.norm_qk,
-                    seq_len=seq_len,
-                    batch_size=batch_size * heads,
-                    dtype=dtype,
-                    **kwargs,
-                )
-            if self.rope is not None:
-                total += cost(
-                    self.rope,
-                    seq_len=seq_len,
-                    batch_size=1,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                total += rotation_cost(
-                    self.rope,
-                    rows=rows,
-                    dtype=dt,
-                    channels_head=self.channels_head,
-                    heads=self.num_heads + self.num_heads_kv,
-                )
-            total += cost(
-                self.attn_kernel,
-                seq_len=context_len + seq_len,
-                rows=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                num_heads=self.num_heads,
-                channels_head=self.channels_head,
-                dropout_p=self.dropout,
-                **kwargs,
-            )
-            total += elementwise_cost(
-                primal=5 * inner * rows,
-                adjoint=6 * inner * rows,
-                channels=inner,
-                inputs=4,
-                outputs=1,
-                adjoint_inputs=9,
-                adjoint_outputs=3,
-                rows=rows,
-                dtype=dt,
-            )
-            return replace(total, bytes_state=nbytes(2 * kv, dtype))
 
     def __init__(self, config: Config) -> None:
         super().__init__()

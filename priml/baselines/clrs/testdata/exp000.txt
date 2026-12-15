@@ -59,12 +59,7 @@ ClrsLoop.Config(
         │   │   nb_msg_passing_steps=1
         │   ),
         │   optimizer=PartialConfig(<class 'torch.optim.adam.Adam'>, lr=0.001),
-        │   loss=SimpleLoss.Config(
-        │       loss_fn=priml.loss.simple_loss.bce_with_logits,
-        │       target_key='label',
-        │       kwargs={'reduction': 'none'},
-        │       channels_out=-1
-        │   ),
+        │   loss=ClrsLoss.Config(eps=1e-12),
         │   accumulate_grad_batches=1,
         │   drop_partial_accumulation_on_epoch_end=True,
         │   train_budget_steps=inf,

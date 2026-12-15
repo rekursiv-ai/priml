@@ -10,9 +10,7 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost, matmul_cost, traffic
 from priml.model.custom_types import ChannelsIn, ChannelsOut, propagate_attr
-from priml.model.pool import avg_pool_cost
 
 
 class MovingAverage(nn.Module):
@@ -24,54 +22,13 @@ class MovingAverage(nn.Module):
         kernel_size: int = 25
         """Width of the moving-average filter."""
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            channels: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost overlapping averages and their endpoint-folded adjoint.
-
-            Each output averages kernel_size values. The adjoint first spreads
-            those scaled gradients, then accumulates S*K contributions into S
-            original positions, including repeated endpoint padding.
-
-            Args:
-              seq_len: Timesteps per sequence.
-              batch_size: Sequences per step.
-              channels: Variables per timestep.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, unread here.
-
-            Returns:
-              cost: Forward and adjoint operations of one invocation.
-
-            """
-            del kwargs
-            elements = batch_size * channels * seq_len
-            return avg_pool_cost(
-                channels=channels,
-                positions=self.kernel_size,
-                batch_size=batch_size * seq_len,
-                dtype=dtype,
-            ) + traffic(
-                "adjoint",
-                "reduction",
-                elements=elements * (self.kernel_size + 1),
-                flops=elements * (self.kernel_size - 1),
-                dtype=dtype,
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
 
-        if config.kernel_size <= 0 or config.kernel_size % 2 == 0:
+        if config.kernel_size < 1 or config.kernel_size % 2 == 0:
             raise ValueError("Moving-average kernel_size must be positive and odd.")
         self.kernel_size = config.kernel_size
-        self.avg = nn.AvgPool1d(kernel_size=config.kernel_size, stride=1, padding=0)
+        self.avg = nn.AvgPool1d(kernel_size=config.kernel_size, stride=1)
 
     @override
     def forward(self, x: Tensor) -> Tensor:
@@ -95,46 +52,6 @@ class SeriesDecomposition(nn.Module):
             default_factory=MovingAverage.Config,
         )
         """Moving-average trend extractor."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            channels: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the average, residual subtraction, and two adjoint joins.
-
-            Args:
-              seq_len: Timesteps per sequence.
-              batch_size: Sequences per step.
-              channels: Variables per timestep.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: Forwarded to the moving-average cost.
-
-            Returns:
-              cost: Forward and adjoint operations of one invocation.
-
-            """
-            elements = batch_size * seq_len * channels
-            return cost(
-                self.moving_average,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                channels=channels,
-                dtype=dtype,
-                **kwargs,
-            ) + elementwise_cost(
-                primal=elements,
-                adjoint=2 * elements,
-                channels=channels,
-                rows=batch_size * seq_len,
-                inputs=2,
-                adjoint_outputs=2,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -164,35 +81,6 @@ class ReferenceLinear(nn.Linear):
 
         bias: bool = True
         """Include a random bias."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count this projection's operations and parameters.
-
-            Args:
-              seq_len: Rows projected per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, unread here.
-
-            Returns:
-              cost: Operations and parameters of one invocation.
-
-            """
-            del kwargs
-            return matmul_cost(
-                channels_in=self.channels_in,
-                channels_out=self.channels_out,
-                bias=self.bias,
-                rows=seq_len * batch_size,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__(
@@ -261,82 +149,10 @@ class DLinear(nn.Module):
                 )
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost both active projections and own the unused reference decoder.
-
-            Args:
-              seq_len: Input history; must equal the configured ``seq_len``.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: Forwarded to every submodule cost.
-
-            Returns:
-              cost: Operations of one forward and backward pass, plus the
-                decoder's parameters.
-
-            Raises:
-              ValueError: ``seq_len`` differs from the configured history.
-
-            """
-            if seq_len != self.seq_len:
-                raise ValueError(
-                    "Cost sequence length must match the model's configured history.",
-                )
-            return (
-                cost(
-                    self.decomposition,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    channels=self.channels,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + cost(
-                    self.seasonal,
-                    seq_len=self.channels,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + cost(
-                    self.trend,
-                    seq_len=self.channels,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + elementwise_cost(
-                    primal=batch_size * self.channels * self.pred_len,
-                    adjoint=0,
-                    channels=self.pred_len,
-                    rows=batch_size * self.channels,
-                    inputs=2,
-                    adjoint_inputs=1,
-                    adjoint_outputs=2,
-                    dtype=dtype,
-                )
-                + Cost(
-                    params=cost(
-                        self.decoder,
-                        seq_len=self.channels,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    ).params,
-                )
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
 
-        if min(config.seq_len, config.pred_len, config.channels) <= 0:
+        if min(config.seq_len, config.pred_len, config.channels) < 1:
             raise ValueError(
                 "Sequence length, forecast horizon, and channels must be positive.",
             )

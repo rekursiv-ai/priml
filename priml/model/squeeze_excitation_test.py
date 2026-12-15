@@ -11,12 +11,12 @@ from torch.nn import functional
 import pytest
 import torch
 
-from priml.cost import cost, map_cost, set_cost
+from priml.cost import cost
 from priml.model.conv import Conv2d
 from priml.model.linear import Linear
 from priml.model.squeeze_excitation import SqueezeExcitation
 from priml.model.swiglu import relu, sigmoid
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -46,9 +46,7 @@ def test_squeeze_excitation_preserves_both_layouts_and_initialization(
     if convolutional:
         config.fc1 = Conv2d.Config(kernel_size=1, padding=0, bias=True)
         config.fc2 = Conv2d.Config(kernel_size=1, padding=0, bias=True)
-        config.act = set_cost(map_cost(primal=5, adjoint=5))(
-            partial(functional.silu, inplace=True),
-        )
+        config.act = partial(functional.silu, inplace=True)
         shape = (2, 3, 4, 5)
     else:
         config.fc1 = Linear.Config(bias=True, init_bias=None)
@@ -128,9 +126,7 @@ def test_squeeze_excitation_preserves_both_layouts_and_initialization(
 
 
 @pytest.mark.parametrize("convolutional", [False, True])
-def test_squeeze_excitation_cost_matches_both_projection_layouts(
-    convolutional: bool,
-) -> None:
+def test_squeeze_excitation_is_placed_and_traces(convolutional: bool) -> None:
     config = SqueezeExcitation.Config()
     config.channels_in = 3
     config.channels_hidden = 2
@@ -143,34 +139,22 @@ def test_squeeze_excitation_cost_matches_both_projection_layouts(
         config.expand = _spatial_expand
         # motor_imagery.AttentionEEGNet.conv_s collapses H before this squeeze.
         shape = (2, 3, 1, 5)
-    positions = shape[-2] * shape[-1]
-    result = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(shape, requires_grad=True),
-        input_grid=shape[-2:],
-        seq_len=positions,
-        batch_size=2,
-        dtype=torch.float32,
-    )
-    assert result.params == 3 * 2 + 2 * 3
-    assert result["flops", "adjoint", "reduction"].sum() == 2 * 3 * (positions - 1)
-    # Mean spread, ReLU, sigmoid, two product derivatives, and the shared-input add.
-    assert result["flops", "adjoint", "elementwise"].sum() == (
-        4 * (2 * 3 * positions) + 2 * 2 + 3 * (2 * 3)
-    )
-    assert result == cost(
-        config.copy_tree().finalize(),
-        seq_len=positions,
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    module = config.make()
+    inputs = torch.randn(shape, requires_grad=True)
+    assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, inputs)
 
 
 def test_squeeze_excitation_requires_explicit_positive_bottleneck() -> None:
     config = SqueezeExcitation.Config()
     config.channels_in = 3
-    with pytest.raises(ValueError, match="channels_hidden"):
+    with pytest.raises(ValueError, match=r"^channels_hidden must be positive\.$"):
         config.make()
+    # ``SqueezeExcitation.__init__`` puts its lower bound at one hidden channel.
+    config.channels_hidden = 1
+    bottleneck = config.make().fc1
+    assert isinstance(bottleneck, Conv2d)
+    assert bottleneck.out_channels == 1
 
 
 if __name__ == "__main__":

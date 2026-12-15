@@ -18,6 +18,7 @@ from torch import Tensor
 import pytest
 import torch
 
+from priml.cost import cost
 from priml.model import min_gru
 from priml.model.min_gru import (
     MinGRU,
@@ -32,6 +33,7 @@ from priml.model.min_gru import (
     _terminals_view,
 )
 from priml.testing.bfb import assert_bfb_against_golden
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -270,37 +272,42 @@ def test_min_gru_initial_state_preserves_device_and_fp32_dtype() -> None:
     [(3, True), (4, True), (3, False)],
     ids=["projected", "identity", "no-highway"],
 )
-def test_min_gru_cost_counts_the_parameters_it_builds(
-    channels_in: int,
-    *,
-    highway: bool,
-) -> None:
+def test_min_gru_is_placed_and_traces(channels_in: int, *, highway: bool) -> None:
     config = MinGRU.Config()
     config.channels_in = channels_in
     config.channels_hidden = 4
     config.num_layers = 2
     if not highway:
         config.highway = None
-    config.finalize()
 
-    estimate = config.cost(seq_len=5, batch_size=6, dtype=torch.float32)
+    def run(module: torch.nn.Module, inputs: Tensor) -> Tensor:
+        assert isinstance(module, MinGRU)
+        return module(inputs)[0]
 
-    assert estimate.params == sum(p.numel() for p in config.make().parameters())
-    # Per layer and step: projection 2*4*(slices*4) plus 24 elementwise ops per
-    # channel with the highway (16 without), over 5*6 rows and 2 layers.
-    slices, ops = (3, 24) if highway else (2, 16)
-    projection_in = 2 * channels_in * 4 if channels_in != 4 else 0
-    expected = 30 * (projection_in + 2 * (2 * 4 * slices * 4 + ops * 4))
-    primal = estimate["flops", "primal"]
-    assert primal.sum() == expected
+    module = config.make()
+    inputs = torch.randn(2, 5, channels_in, requires_grad=True)
+    assert_forward_placed(module, inputs, run)
+    traced = cost(config, inputs)
+    assert traced.params == sum(p.numel() for p in module.parameters())
 
 
-def test_scan_config_cost_and_triton_cpu_dispatch() -> None:
+def test_scan_block_traces_and_triton_cpu_dispatch() -> None:
     config = MinGRUBlock.Config()
     config.channels_hidden = 4
-    config.finalize()
-    estimate = config.cost(seq_len=2, batch_size=3, dtype=torch.float32)
-    assert estimate.params > 0
+
+    def run(module: torch.nn.Module, values: tuple[Tensor, ...]) -> Tensor:
+        assert isinstance(module, MinGRUBlock)
+        return module(values[0], values[1], values[2])[0]
+
+    block = config.make()
+    values = (
+        torch.randn(3, 2, 4, requires_grad=True),
+        torch.zeros(3, 4),
+        torch.zeros(3, 2),
+    )
+    traced = cost(config, *values)
+    assert traced.params == sum(p.numel() for p in block.parameters())
+    assert_forward_placed(block, values, run)
     block = config.make()
     inputs = torch.randn(2, 3, 4)
     state = torch.zeros(2, 4)
@@ -721,6 +728,23 @@ def test_the_triton_step_matches_the_torch_step() -> None:
     assert in_place[1] is carry
     assert torch.equal(carry, actual[1])
     assert torch.equal(in_place[0], actual[0])
+
+
+@pytest.mark.gpu_triton
+def test_a_triton_scan_block_traces_on_cuda_inputs() -> None:
+    """The launches are torch ops with fake kernels, so fake CUDA tensors pass."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA device")
+    config = MinGRUBlock.Config(channels_hidden=4)
+    config.scan = TritonScan.Config()
+    traced = cost(
+        config,
+        torch.randn(2, 3, 4, device="cuda", requires_grad=True),
+        torch.zeros(2, 4, device="cuda"),
+        torch.zeros(2, 3, dtype=torch.bool, device="cuda"),
+    )
+    assert traced.params == sum(p.numel() for p in config.make().parameters())
+    assert traced["bytes", "adjoint"].sum() > 0
 
 
 @pytest.mark.gpu_triton
@@ -1146,6 +1170,69 @@ def _kernels_only() -> TritonScan:
     return scan
 
 
+def test_triton_scan_traces_through_its_ops_on_fake_tensors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fake tensor reaches the ops' fake kernels, never a launch."""
+    monkeypatch.setattr(min_gru, "_require_cuda", _allow_cpu_scan)
+    monkeypatch.setattr(min_gru, "_runs_triton", Mock(return_value=True))
+    monkeypatch.setattr(min_gru, "_kernels", Mock(side_effect=AssertionError))
+    config = MinGRUBlock.Config(channels_hidden=4)
+    config.scan = TritonScan.Config()
+    traced = cost(
+        config,
+        torch.randn(2, 3, 4, requires_grad=True),
+        torch.zeros(2, 4),
+        torch.zeros(2, 3, dtype=torch.bool),
+    )
+    assert traced.params == sum(p.numel() for p in config.make().parameters())
+    assert traced["bytes", "adjoint"].sum() > 0
+
+
+def test_triton_scan_ops_launch_the_kernels_on_real_tensors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Called on real tensors, the ops launch what the direct path launches."""
+    monkeypatch.setattr(min_gru, "triton", SimpleNamespace(cdiv=_cdiv))
+    kernels = _FakeScanKernels()
+    monkeypatch.setattr(min_gru, "_kernels", Mock(return_value=kernels))
+    ops = min_gru._scan_ops(TritonScan)
+    combined, inputs, initial, terminals = _inputs(batch=2, time=3, width=4)
+    outputs, final, states = ops.forward(
+        combined,
+        inputs,
+        initial,
+        terminals,
+        block=4,
+        num_warps=2,
+    )
+    assert (outputs.shape, final.shape, states.dtype) == (
+        inputs.shape,
+        (2, 4),
+        initial.dtype,
+    )
+    grad_combined, grad_inputs, grad_initial = ops.backward(
+        combined,
+        inputs,
+        states,
+        terminals,
+        outputs,
+        block=4,
+        num_warps=2,
+    )
+    assert (grad_combined.shape, grad_inputs.shape, grad_initial.shape) == (
+        combined.shape,
+        inputs.shape,
+        (2, 4),
+    )
+    for kernel, rows in ((kernels.forward, 10), (kernels.backward, 11)):
+        assert kernel.grid == (2,)
+        arguments, options = kernel.calls[0]
+        assert len(arguments) == rows
+        assert arguments[-3:] == (8, 3, 4)
+        assert options == {"block": 4, "num_warps": 2}
+
+
 def test_triton_scan_uses_fake_host_launches_on_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1235,12 +1322,8 @@ def test_triton_scan_uses_fake_host_launches_on_cpu(
         call(combined_step, inputs_step, initial_step),
         call(combined_step, inputs_step, initial_step, carry),
     ]
-    states = result.states.to("meta")
-    grad_outputs = torch.ones(
-        result.outputs.shape,
-        dtype=result.outputs.dtype,
-        device="meta",
-    )
+    states = result.states
+    grad_outputs = torch.ones_like(result.outputs)
     backward = scan.backward(combined, inputs, states, terminals, grad_outputs)
     assert backward.grad_combined.shape == combined.shape
     assert backward.grad_combined.dtype == combined.dtype

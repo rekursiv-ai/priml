@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from dataclasses import field
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, override
+from typing import TYPE_CHECKING, Final, Self, override
 
 import re
 
-from configgle import Fig, Makeable
+from configgle import Fig, InlineConfig, Makeable
 from torch import Tensor, nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
@@ -27,25 +27,23 @@ from priml.baselines.nanochat.model import (
 )
 from priml.baselines.nanochat.ngram import HashedNgramTables
 from priml.cost import cost
-from priml.custom_types import HasCost
 from priml.math.probability import weyl_randint
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.output_gate import OutputGate
 from priml.model.attention.rope import RoPE
 from priml.model.attention.value_gated_attention import ValueGatedAttention
-from priml.model.custom_types import TensorModule
+from priml.model.custom_types import DepthIndex, TensorModule
 from priml.model.embedding import Embedding
 from priml.model.linear import Linear
 from priml.model.narrow_embedding import NarrowEmbedding
 from priml.model.norm import RMSNorm
-from priml.model.residual_mix import ResidualMix
 from priml.model.softcap import SoftCap
 from priml.model.special import Identity
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.testing.bfb import assert_bfb_against_golden, randomize_parameters
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.train.parallelism import materialize_meta
 
 
@@ -82,12 +80,16 @@ def _model(**overrides: object) -> NanoChatLM:
     return _config(**overrides).make()
 
 
-def _memory_config(*, buckets: int = 16) -> MemoryNanoChatLM.Config:
+def _memory_config(
+    *,
+    buckets: int = 16,
+    num_layers: int = 1,
+) -> MemoryNanoChatLM.Config:
     config = MemoryNanoChatLM.Config()
     config.vocab_size = 16
     config.max_seq_len = 4
     config.channels_in = 16
-    config.num_layers = 1
+    config.num_layers = num_layers
     attention = CausalAttention.Config()
     attention.channels_head = 8
     attention.num_heads = 2
@@ -95,10 +97,12 @@ def _memory_config(*, buckets: int = 16) -> MemoryNanoChatLM.Config:
     attention.window_pattern = "L"
     attention.bigram = True
     config.block = TransformerBlock.Config(attn=attention)
-    config.bigrams["0"] = HashedNgramTables.Config(
-        num_embeddings=buckets,
-        hash_multipliers=((1, 3), (5, 7)),
-    )
+    # One table per layer: the template gives every layer a bigram gate.
+    for layer in range(num_layers):
+        config.bigrams[str(layer)] = HashedNgramTables.Config(
+            num_embeddings=buckets,
+            hash_multipliers=((1, 3), (5, 7)),
+        )
     return config
 
 
@@ -229,7 +233,10 @@ def test_a_negative_stride_is_rejected() -> None:
 
     A bad one has no list to fall back to and would silently gate nothing.
     """
-    with pytest.raises(ValueError, match="value_embedding_stride"):
+    with pytest.raises(
+        ValueError,
+        match=r"^value_embedding_stride must be nonnegative; got -1\.$",
+    ):
         _config(value_embedding_stride=-1).make()
 
 
@@ -301,10 +308,14 @@ def test_the_rotation_cache_follows_a_dtype_change() -> None:
 
 def test_receiving_the_attention_source_requires_a_reusing_block() -> None:
     """A plain block drops the source, so the field would silently do nothing."""
-    config = _memory_config()
-    config.num_layers = 3
+    config = _memory_config(num_layers=3)
     config.attention_source_layers = (2,)
-    with pytest.raises(TypeError, match="layer 2 receives the attention source"):
+    message = (
+        "layer 2 receives the attention source but its block is "
+        "TransformerBlock.Config, which would ignore it; use "
+        "SourceReuseTransformerBlock.Config."
+    )
+    with pytest.raises(TypeError, match=f"^{re.escape(message)}$"):
         config.make()
 
 
@@ -330,9 +341,67 @@ def test_a_memory_table_needs_its_gate() -> None:
         config.make()
 
 
+def test_a_trigram_table_needs_the_trigram_gate_not_the_bigram_one() -> None:
+    config = _memory_config()
+    config.trigrams["0"] = HashedNgramTables.Config(
+        num_embeddings=16,
+        hash_multipliers=((1, 3, 5), (5, 7, 9)),
+    )
+    message = (
+        "layer 0 holds a trigram table but its attention builds no trigram gate "
+        "to read it; set CausalAttention.Config.trigram."
+    )
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        config.make()
+
+
+def test_a_memory_gate_is_checked_past_a_layer_that_builds_none() -> None:
+    config = _memory_config(num_layers=2)
+    gateless = config.template.copy_tree()
+    gateless.attn = ValueGatedAttention.Config(channels_head=8, gate_channels=8)
+    config.block = [gateless, config.template.copy_tree()]
+    del config.bigrams["0"], config.bigrams["1"]
+    with pytest.raises(ValueError, match=r"^layer 1 builds a bigram gate"):
+        config.make()
+
+
+@pytest.mark.parametrize("gate", ["bigram", "trigram"])
+def test_a_memory_gate_needs_its_table(gate: str) -> None:
+    """A gate the forward never feeds would still be priced and built."""
+    config = _memory_config()
+    attention = config.template.attn
+    assert isinstance(attention, CausalAttention.Config)
+    attention.gate_channels = 4  # Three gate slices must fit channels_in=16.
+    attention.bigram = attention.trigram = True
+    config.trigrams["0"] = HashedNgramTables.Config(
+        num_embeddings=16,
+        hash_multipliers=((1, 3, 5), (5, 7, 9)),
+    )
+    tables = config.bigrams if gate == "bigram" else config.trigrams
+    del tables["0"]
+    message = (
+        f"layer 0 builds a {gate} gate but holds no {gate} table for it to "
+        f"read; add the table or clear CausalAttention.Config.{gate}."
+    )
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        config.make()
+
+
 def test_gated_residual_mix_keeps_the_parent_layer_guard() -> None:
     with pytest.raises(ValueError, match="num_layers must be positive"):
         GatedResidualMix.Config(num_layers=0).make()
+
+
+def test_scaled_soft_cap_places_its_tensors_and_traces() -> None:
+    config = ScaledSoftCap.Config()
+    config.channels_in = 4
+    config.channels_out = 5
+    config = config.finalize()
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    x = torch.randn(2, 3, 4, requires_grad=True)
+    assert_forward_placed(module, x)
+    assert cost(config, x).params == params
 
 
 def test_scaled_soft_cap_caps_at_its_declared_dtype() -> None:
@@ -398,164 +467,18 @@ def test_an_injected_layer_keeps_the_values_it_was_given() -> None:
     assert windows == [3, 3]
 
 
-def test_flops_read_the_blocks_real_head_count() -> None:
-    """Heads are their own field, not ``channels_in // channels_head``.
-
-    A model whose attention is wider than its residual stream is legal -- the
-    two widths are decoupled -- so deriving the head count from the model width
-    silently reports the wrong FLOPs for exactly the configs that need the
-    estimate most.
-    """
-
-    def context_growth(*, num_heads: int) -> float:
-        built: list[float] = []
-        for length in (SEQ, 2 * SEQ):
-            variant = _config()
-            variant.max_seq_len = length
-            variant_attention = variant.template.attn
-            assert isinstance(variant_attention, ValueGatedAttention.Config)
-            variant_attention.num_heads = num_heads
-            built.append(variant.make().flops_per_token())
-        return built[1] - built[0]
-
-    assert context_growth(num_heads=2) == 2 * 12 * 2 * SEQ
-    assert context_growth(num_heads=4) == 2 * 12 * 4 * SEQ
-
-
-def test_flops_exclude_lookup_tables() -> None:
-    """A gather does no arithmetic, so a bigger vocabulary is not more FLOPs."""
-    small = _model().flops_per_token()
-    large = _model(vocab_size=2 * 4).flops_per_token()
-    # The head is a matmul and does grow; the embedding tables must not.
-    assert large > small
-    assert large - small == 6 * (8 - 5) * 4
-
-
-def test_the_config_prices_itself() -> None:
-    """``Utilization`` binds only to a model config implementing ``HasCost``."""
-    assert isinstance(_config(), HasCost)
-
-
-def test_cost_matches_torch_through_a_naive_kernel() -> None:
-    """Every matmul the forward issues is in the cost, and every parameter.
-
-    ``SdpaCausal`` dispatches to the CPU SDPA op, which ``FlopCounterMode``
-    does not register; the naive kernel makes the same products countable.
-    """
+def test_the_model_places_its_tensors_and_traces() -> None:
     config = _config(value_embedding_stride=1)
+    config.norm = RMSNorm.Config(elementwise_affine=True, eps=None)
     attention = config.template.attn
     assert isinstance(attention, ValueGatedAttention.Config)
     attention.kernel = SdpaNaive.Config()
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randint(0, VOCAB, (2, SEQ)),
-        seq_len=SEQ,
-        batch_size=2,
-        dtype=None,
-    )
-
-
-@pytest.mark.parametrize("pattern", ["L", "SL"])
-def test_cost_matmul_flops_agree_with_runtime_reporting(pattern: str) -> None:
-    """Runtime reporting uses the injected kernel's cost, including dense masks."""
-    config = _config(value_embedding_stride=1)
-    attention = config.template.attn
-    assert isinstance(attention, ValueGatedAttention.Config)
-    attention.window_pattern = pattern
-    finalized = config.copy_tree().finalize()
-    costed = cost(finalized, seq_len=SEQ, batch_size=1, dtype=None)
-    torch.manual_seed(0)
-    assert costed["flops", "matmul"].sum() == finalized.make().flops_per_token() * SEQ
-
-
-def test_cost_counts_every_lookup_table_but_no_lookup_flops() -> None:
-    """The token and value tables are parameters that cost one gather each."""
-    plain = cost(_config().copy_tree().finalize(), seq_len=3, batch_size=1, dtype=None)
-    gated = cost(
-        _config(value_embedding_stride=1).copy_tree().finalize(),
-        seq_len=3,
-        batch_size=1,
-        dtype=None,
-    )
-    # Two value tables of ``2 x (num_heads * channels_head)`` and one gate
-    # of ``gate_channels x num_heads`` per layer.
-    assert gated.params - plain.params == 5 * 4 + 2 * 2
-    assert (
-        gated["flops", "primal", "selection"].sum()
-        == plain["flops", "primal", "selection"].sum()
-        == 0
-    )
-    # Two gathers: an int64 index each, a 16-wide row read and written at fp32.
-    assert (
-        gated["bytes", "primal", "selection", torch.int64]
-        - plain["bytes", "primal", "selection", torch.int64]
-        == 4 * 2 * 3
-    )
-    assert (
-        gated["bytes", "primal", "selection", torch.float32]
-        - plain["bytes", "primal", "selection", torch.float32]
-        == torch.float32.itemsize * 2 * 3 * 4
-    )
-
-
-def test_cost_distinguishes_batch_reuse_from_attention_window() -> None:
-    config = _config().finalize()
-    assert isinstance(config.block, list)
-    small = config.cost(seq_len=SEQ, batch_size=1, dtype=None)
-    large = config.cost(seq_len=SEQ, batch_size=4, dtype=None)
-    narrow = config.cost(seq_len=SEQ, batch_size=4, dtype=torch.bfloat16)
-    assert large["flops", "primal"] == small["flops", "primal"].tile(4)
-    assert (
-        large["bytes", "primal", "matmul"].sum()
-        > small["bytes", "primal", "matmul"].sum()
-    )
-    assert large["flops", "matmul"].sum() / large["bytes", "matmul"].sum() > (
-        small["flops", "matmul"].sum() / small["bytes", "matmul"].sum()
-    )
-    # Activations halve; the tables are stored at torch's default and the
-    # lookups' indices are int64, so the selection silo is unchanged.
-    for kernel in ("matmul", "elementwise", "reduction"):
-        assert (
-            narrow["bytes", kernel, torch.bfloat16].sum()
-            == large["bytes", kernel, torch.float32].sum() / 2
-        )
-    assert narrow["bytes", "selection"] == large["bytes", "selection"]
-    # Both calls describe complete invocations at their concrete batch sizes.
-    assert small == cost(config, seq_len=3, batch_size=1, dtype=None)
-    assert large == cost(config, seq_len=3, batch_size=4, dtype=None)
-    long = config.cost(seq_len=8192, batch_size=1, dtype=None)
-    longer = config.cost(seq_len=32_768, batch_size=1, dtype=None)
-
-    def matmul_delta(child: object) -> int:
-        return (
-            cost(child, seq_len=32_768, batch_size=1, dtype=None)[
-                "flops",
-                "primal",
-                "matmul",
-            ].sum()
-            - cost(child, seq_len=8192, batch_size=1, dtype=None)[
-                "flops",
-                "primal",
-                "matmul",
-            ].sum()
-        )
-
-    expected_delta = sum(
-        matmul_delta(child) for child in (*config.block, config.lm_head)
-    )
-    assert (
-        longer["flops", "primal", "matmul"].sum()
-        - long["flops", "primal", "matmul"].sum()
-        == expected_delta
-    )
-    assert (
-        longer["bytes", "primal", "matmul"].sum()
-        > long["bytes", "primal", "matmul"].sum()
-    )
-    assert (
-        longer["bytes", "primal", "reduction"].sum()
-        > long["bytes", "primal", "reduction"].sum()
-    )
+    config = config.finalize()
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    tokens = torch.randint(0, VOCAB, (2, SEQ))
+    assert_forward_placed(module, tokens)
+    assert cost(config, tokens).params == params
 
 
 def test_the_token_table_is_drawn_at_unit_variance() -> None:
@@ -658,10 +581,62 @@ def test_the_rotation_table_is_rebuilt_when_the_frequencies_are() -> None:
     so a table cached before that would be one no device would have produced.
     """
     model = _model()
-    model(torch.randint(0, VOCAB, (2, SEQ)))
+    tokens = _tokens()
+    model(tokens)
     assert model._rotation is not None
     model.reset_parameters()
     assert model._rotation is None
+    assert model(tokens).shape == (2, SEQ, VOCAB)
+    assert model._rotation is not None
+
+
+def test_a_fresh_model_holds_no_rotation_table() -> None:
+    """Built lazily: a model constructed on meta would cache factors with no values."""
+    model = _model()
+    assert model._rotation is None
+    assert model._rotation_device is None
+
+
+def test_a_current_rotation_table_is_reused_not_rebuilt() -> None:
+    model = _model()
+    model(_tokens())
+    built = model._rotation
+    assert built is not None
+    assert model._rotation_device == torch.device("cpu")
+    model._rotation_table(SEQ, device=torch.device("cpu"))
+    assert model._rotation is built
+
+
+def test_a_cached_table_whose_cosines_left_the_rope_dtype_is_rebuilt() -> None:
+    model = _model()
+    model(_tokens())
+    assert model._rotation is not None
+    cos, sin = model._rotation
+    model._rotation = (cos.double(), sin)
+    cached_cos, _ = model._rotation_table(SEQ, device=torch.device("cpu"))
+    assert cached_cos.dtype == model.rope.dtype
+
+
+def test_a_built_rotation_table_is_rebuilt_for_another_device() -> None:
+    model = _model()
+    model(_tokens())
+    meta = torch.device("meta")
+    model.rope.to(meta)
+    cos, sin = model._rotation_table(SEQ, device=meta)
+    assert cos.device == sin.device == meta
+
+
+def test_rotation_positions_are_counted_on_the_cpu_whatever_the_default_device() -> (
+    None
+):
+    """A default-device context must not move the count: it is made, then sent."""
+    model = _model()
+    with torch.device("meta"):
+        model.materialize_rotation_table(device=torch.device("cpu"))
+    assert model._rotation is not None
+    fresh_cos, fresh_sin = model.rope(torch.arange(SEQ))
+    assert torch.equal(model._rotation[0], fresh_cos)
+    assert torch.equal(model._rotation[1], fresh_sin)
 
 
 class ResetlessBlock(nn.Module):
@@ -681,6 +656,87 @@ class ResetlessBlock(nn.Module):
     def forward(self, x: Tensor, **kwargs: object) -> Tensor:
         del kwargs
         return x
+
+
+class _StackBlock(ResetlessBlock.Config):
+    """A block declaring what a stack pushes down, and counting its finalizes."""
+
+    channels_in: int = -1
+    """Input width; -1 until the stack sets it."""
+
+    channels_out: int = -1
+    """Output width; -1 until the stack sets it."""
+
+    depth_index: DepthIndex = ()
+    """Position in the stack; empty until the stack sets it."""
+
+    finalize_calls: int = 0
+    """Times ``finalize`` ran; a finalize that is not idempotent shows a rerun."""
+
+    @override
+    def finalize(self) -> Self:
+        self.finalize_calls += 1
+        return super().finalize()
+
+
+def test_finalize_gives_each_block_its_width_and_depth_and_finalizes_it_once() -> None:
+    config = _config(num_layers=2)
+    blocks = [_StackBlock(), _StackBlock()]
+    config.block = blocks
+    config.finalize()
+    for layer, block in enumerate(blocks):
+        assert (block.channels_in, block.channels_out) == (4, 4)
+        assert block.depth_index == ((layer, 2),)
+        assert block.finalize_calls == 1
+
+
+def test_finalize_leaves_a_block_already_finalized_as_it_is() -> None:
+    config = _config()
+    block = _StackBlock().finalize()
+    config.block = [block]
+    config.finalize()
+    assert block.finalize_calls == 1
+
+
+def test_finalize_skips_a_block_implementing_none_of_the_stack_protocols() -> None:
+    """A block opts out of a pushed value by not declaring the field for it.
+
+    This one answers ``hasattr`` for all three names yet declares none, and
+    has no slot to take a write: pushing to it anyway would raise.
+    """
+
+    class BindingBlock(ResetlessBlock.Config):
+        bound: dict[str, object] = field(default_factory=dict[str, object])
+        """Names served by ``__getattr__``; a protocol's static lookup sees none."""
+
+        def __getattr__(self, name: str) -> object:
+            if name != "bound" and name in self.bound:
+                return self.bound[name]
+            raise AttributeError(name)
+
+    config = _config()
+    block = BindingBlock()
+    block.bound = {"channels_in": 7, "channels_out": 7, "depth_index": ((5, 9),)}
+    config.block = [block]
+    config.finalize()
+    assert block.bound == {
+        "channels_in": 7,
+        "channels_out": 7,
+        "depth_index": ((5, 9),),
+    }
+
+
+def test_finalize_skips_a_norm_that_declares_no_input_width() -> None:
+    """A deferred norm binding its own width keeps it: it declares no field."""
+
+    def wide_norm(channels_in: int) -> RMSNorm:
+        return RMSNorm.Config(channels_in=channels_in).make()
+
+    config = _config()
+    norm = InlineConfig(wide_norm, channels_in=7)
+    config.norm = norm
+    config.finalize()
+    assert norm == InlineConfig(wide_norm, channels_in=7)
 
 
 def test_reset_accepts_a_resetless_injected_block() -> None:
@@ -883,8 +939,7 @@ def test_memory_model_direct_fused_make_supports_forward_and_backward() -> None:
 
 
 def test_memory_model_preserves_runtime_configuration() -> None:
-    config = _memory_config()
-    config.num_layers = 3
+    config = _memory_config(num_layers=3)
     config.num_pool_layers = 2
     config.attention_source_layers = (2,)
     config.attention_source_after_layer = 0
@@ -895,10 +950,11 @@ def test_memory_model_preserves_runtime_configuration() -> None:
     assert isinstance(attention, CausalAttention.Config)
     attention.trigram = True
     attention.gate_channels = 4  # Three gate slices must fit channels_in=16.
-    config.trigrams["0"] = HashedNgramTables.Config(
-        num_embeddings=16,
-        hash_multipliers=((1, 3, 5), (5, 7, 9)),
-    )
+    for layer in range(config.num_layers):
+        config.trigrams[str(layer)] = HashedNgramTables.Config(
+            num_embeddings=16,
+            hash_multipliers=((1, 3, 5), (5, 7, 9)),
+        )
 
     model = config.make()
 
@@ -950,11 +1006,30 @@ def test_memory_table_width_matches_attention_values_not_residual_stream() -> No
     assert finalized.make()(torch.tensor([[1, 2, 3, 4]])).shape == (1, 4, 16)
 
 
-def test_memory_table_capacity_does_not_change_flops() -> None:
-    small = _memory_config(buckets=16).make().flops_per_token()
-    large = _memory_config(buckets=64).make().flops_per_token()
+def test_source_reuse_transformer_places_its_tensors_and_traces() -> None:
+    config = SourceReuseTransformerBlock.Config()
+    config.channels_in = 4
+    attention = config.attn
+    assert isinstance(attention, Attention.Config)
+    attention.num_heads = attention.num_heads_kv = 2
+    attention.channels_head = 2
+    attention.attn_kernel = SdpaNaive.Config()
+    ffn = config.ffn
+    assert isinstance(ffn, SwiGLU.Config)
+    ffn.channels_hidden = 4
+    config = config.finalize()
 
-    assert large == small
+    def run(module: nn.Module, values: tuple[Tensor, ...]) -> Tensor:
+        assert isinstance(module, SourceReuseTransformerBlock)
+        return module(values[0], attention_source=values[1])
+
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    current = torch.randn(2, 3, 4, requires_grad=True)
+    source = torch.randn(2, 3, 4, requires_grad=True)
+    assert_forward_placed(module, (current, source), run)
+    traced = cost(config, current, keywords={"attention_source": source})
+    assert traced.params == params
 
 
 def test_source_reuse_transformer_reads_attention_from_the_saved_source() -> None:
@@ -997,179 +1072,66 @@ def test_output_norm_feed_forward_config_builds_the_specialized_class() -> None:
     assert isinstance(config.make(), OutputNormFeedForward)
 
 
-def test_output_norm_feed_forward_cost_matches_torch() -> None:
+def test_output_norm_feed_forward_places_its_tensors_and_traces() -> None:
     config = OutputNormFeedForward.Config()
     config.channels_in = 4
     config.channels_hidden = 8
     config.norm_out = RMSNorm.Config(elementwise_affine=True)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 4, requires_grad=True),
-        seq_len=3,
-        batch_size=2,
-        dtype=None,
-    )
+    config = config.finalize()
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    x = torch.randn(2, 3, 4, requires_grad=True)
+    assert_forward_placed(module, x)
+    assert cost(config, x).params == params
 
 
-def test_gated_residual_cost_matches_torch() -> None:
+def test_gated_residual_places_its_tensors_and_traces() -> None:
     config = GatedResidualMix.Config()
-    config.num_layers = 1
-    config.channels_in = 4
+    config.num_layers = 2
 
     def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
         assert isinstance(module, GatedResidualMix)
         return module(inputs[0], original=inputs[1], layer=0)
 
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: tuple(
-            torch.randn(2, 3, 4, requires_grad=True) for _ in range(2)
-        ),
-        run=run,
-        seq_len=3,
-        batch_size=2,
-        dtype=None,
-    )
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    current = torch.randn(2, 3, 4, requires_grad=True)
+    original = torch.randn(2, 3, 4, requires_grad=True)
+    assert_forward_placed(module, (current, original), run)
+    traced = cost(config, current, keywords={"original": original, "layer": 0})
+    assert traced.params == params
 
 
-def test_memory_cost_matches_torch_with_tables_and_pooling() -> None:
-    config = _memory_config()
-    config.num_layers = 2
+def test_memory_model_places_its_tensors_and_traces() -> None:
+    config = _memory_config(num_layers=2)
     config.num_pool_layers = 2
-    config.bigrams["1"] = config.bigrams["0"].copy_tree()
     ffn = SwiGLU.Config()
     ffn.channels_hidden = 24
     config.template.ffn = ffn
+    config = config.finalize()
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    tokens = torch.randint(0, 2, (2, 4))
     with sdpa_kernel(SDPBackend.MATH):
-        assert_cost_matches_torch(
-            config,
-            build_input=lambda: torch.randint(0, 2, (2, 4)),
-            seq_len=4,
-            batch_size=2,
-            dtype=None,
-        )
+        assert_forward_placed(module, tokens)
+        traced = cost(config, tokens)
+    assert traced.params == params
 
 
-def test_output_norm_feed_forward_cost_includes_output_norm() -> None:
+@pytest.mark.parametrize(("channels_out", "normed"), [(6, 6), (-1, 4), (1, 1)])
+def test_output_norm_feed_forward_finalize_sizes_its_norm_from_the_output_width(
+    channels_out: int,
+    normed: int,
+) -> None:
+    """A declared output width is the norm's; unset, the input's is."""
     config = OutputNormFeedForward.Config()
     config.channels_in = 4
-    config.channels_out = 4
+    config.channels_out = channels_out
     config.round_to = 1
-    plain = config.copy_tree().finalize().cost(seq_len=8, batch_size=1, dtype=None)
-    config.norm_out = RMSNorm.Config(elementwise_affine=True)
-    config = config.finalize()
-    assert config.cost(seq_len=8, batch_size=1, dtype=None) == plain + cost(
-        config.norm_out,
-        seq_len=8,
-        batch_size=1,
-        dtype=None,
-    )
-
-
-def test_gated_residual_cost_counts_mean_and_gate_parameters() -> None:
-    config = GatedResidualMix.Config()
-    config.num_layers = 2
-    config.channels_in = 4
-    costed = config.cost(seq_len=8, batch_size=1, dtype=torch.bfloat16)
-    assert costed.params == 3 * 2
-    rows = 8
-    assert costed["flops", "primal", "reduction"].sum() == 2 * rows * (4 - 1)
-    assert costed["bytes", "primal", "reduction"].sum() == (
-        2 * torch.bfloat16.itemsize * (rows * 4 + rows)
-    )
-
-
-def test_gated_residual_prices_sigmoid_as_one_tensor_operator() -> None:
-    config = GatedResidualMix.Config()
-    config.num_layers = 2
-    config.channels_in = 4
-    base = ResidualMix.Config()
-    base.num_layers = 2
-    base.channels_in = 4
-    gated = config.cost(seq_len=8, batch_size=1, dtype=torch.bfloat16)
-    plain = base.cost(seq_len=8, batch_size=1, dtype=torch.bfloat16)
-    rows = 8
-    itemsize = torch.bfloat16.itemsize
-    primal_gate = itemsize * (rows * 11 + 1)
-    adjoint_gate = itemsize * (rows * (11 + 5) + rows + 1)
-    adjoint_input = itemsize * (rows * 4 * (2 + 2))
-    assert (
-        gated["bytes", "primal", "elementwise"].sum()
-        - plain["bytes", "primal", "elementwise"].sum()
-        == 2 * primal_gate
-    )
-    assert gated["bytes", "adjoint", "elementwise"].sum() - plain[
-        "bytes",
-        "adjoint",
-        "elementwise",
-    ].sum() == 2 * (adjoint_gate + adjoint_input)
-    assert gated["flops", "adjoint", "elementwise"].sum() - plain[
-        "flops",
-        "adjoint",
-        "elementwise",
-    ].sum() == 2 * rows * (8 + 2 * 4)
-
-
-def test_memory_cost_counts_pool_parameters_and_extra_tables() -> None:
-    config = MemoryNanoChatLM.Config()
-    config.update(_config(), skip_missing=True)
-    config.num_layers = 2
-    config.num_pool_layers = 2
-    config.bigrams = {"0": HashedNgramTables.Config(num_embeddings=7)}
-    config = config.finalize()
-    base = NanoChatLM.Config().update(config, skip_missing=True).finalize()
-    costed = config.cost(seq_len=3, batch_size=4, dtype=None)
-    plain = base.cost(seq_len=3, batch_size=4, dtype=None)
-    assert costed.params - plain.params == 7 * 4 + 1
-    assert costed["flops", "primal", "elementwise"].sum() - plain[
-        "flops",
-        "primal",
-        "elementwise",
-    ].sum() == 2 * (3 * 4) * (1 + 4)
-    assert (
-        costed["bytes", "primal", "selection"].sum()
-        - plain["bytes", "primal", "selection"].sum()
-        > 0
-    )
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float64])
-@pytest.mark.parametrize("batch_size", [1, 2])
-def test_pooling_gradient_temporary_is_written_only_by_width_reduction(
-    dtype: torch.dtype,
-    batch_size: int,
-) -> None:
-    config = MemoryNanoChatLM.Config()
-    config.update(_config(), skip_missing=True)
-    config.num_layers = 2
-    config.num_pool_layers = 2
-    config = config.finalize()
-    base = NanoChatLM.Config().update(config, skip_missing=True).finalize()
-    pooled = config.cost(seq_len=SEQ, batch_size=batch_size, dtype=dtype)
-    plain = base.cost(seq_len=SEQ, batch_size=batch_size, dtype=dtype)
-    itemsize = dtype.itemsize
-    width = config.channels_in
-    rows = 3 * batch_size
-    assert pooled["bytes", "primal", "elementwise"].sum() - plain[
-        "bytes",
-        "primal",
-        "elementwise",
-    ].sum() == itemsize * (5 * width * rows + 1)
-    assert pooled["bytes", "adjoint", "elementwise"].sum() - plain[
-        "bytes",
-        "adjoint",
-        "elementwise",
-    ].sum() == itemsize * (6 * width * rows + 1)
-    assert pooled["bytes", "adjoint", "reduction"].sum() - plain[
-        "bytes",
-        "adjoint",
-        "reduction",
-    ].sum() == itemsize * (width * rows + 2 * rows + 1)
-    assert (
-        pooled["flops", "adjoint", "reduction"].sum()
-        - plain["flops", "adjoint", "reduction"].sum()
-        == rows * (width - 1) + rows - 1
-    )
+    norm = RMSNorm.Config()
+    config.norm_out = norm
+    config.finalize()
+    assert norm.channels_in == normed
 
 
 def test_output_norm_feed_forward_reset_initializes_affine_output_norm() -> None:
@@ -1200,9 +1162,10 @@ def test_the_template_of_a_per_layer_list_is_refused() -> None:
 @pytest.mark.parametrize(
     ("field_name", "value", "message"),
     [
-        ("vocab_size", 0, "vocab_size must be positive"),
-        ("max_seq_len", 1, "max_seq_len must be at least two"),
-        ("num_layers", 0, "num_layers and channels_in must be positive"),
+        ("vocab_size", 0, "vocab_size must be positive; got 0."),
+        ("max_seq_len", 1, "max_seq_len must be at least two; got 1."),
+        ("num_layers", 0, "num_layers and channels_in must be positive; got 0 and 4."),
+        ("channels_in", 0, "num_layers and channels_in must be positive; got 1 and 0."),
     ],
 )
 def test_an_unbuildable_stack_geometry_is_rejected(
@@ -1210,8 +1173,22 @@ def test_an_unbuildable_stack_geometry_is_rejected(
     value: int,
     message: str,
 ) -> None:
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         _config(**{field_name: value}).make()
+
+
+def test_the_smallest_positive_vocabulary_and_width_build() -> None:
+    # `_validate_stack` rejects only nonpositive extents, so one is the
+    # boundary it must accept for both the vocabulary and the width.
+    config = _config(vocab_size=1, channels_in=1)
+    attention = config.template.attn
+    assert isinstance(attention, ValueGatedAttention.Config)
+    attention.num_heads = 3
+    attention.gate_channels = 1  # `ValueGatedAttention` caps it at the width.
+    model = config.make()
+    assert isinstance(model.embed, NarrowEmbedding)
+    assert isinstance(model.embed.inner, Embedding)
+    assert model.embed.inner.weight.shape == (1, 1)
 
 
 def test_a_block_list_disagreeing_with_the_depth_is_rejected() -> None:
@@ -1299,8 +1276,7 @@ def test_memory_fused_and_unfused_ngram_paths_agree() -> None:
 
 
 def test_the_attention_source_is_the_residual_after_the_named_layer() -> None:
-    config = _memory_config()
-    config.num_layers = 3
+    config = _memory_config(num_layers=3)
     config.attention_source_layers = (2,)
     config.attention_source_after_layer = 0
     config.block = SourceReuseTransformerBlock.Config().update(config.template)
@@ -1353,8 +1329,7 @@ def test_memory_rotation_table_refuses_to_build_while_compiling(
 
 
 def test_memory_reset_zeroes_the_pool_weights() -> None:
-    config = _memory_config()
-    config.num_layers = 2
+    config = _memory_config(num_layers=2)
     config.num_pool_layers = 2
     model = config.make()
     assert model.pool_weights is not None
@@ -1387,11 +1362,11 @@ def test_memory_zero_grad_clears_the_table_gradient_sinks(dirty_clear: bool) -> 
 @pytest.mark.parametrize(
     ("num_pool_layers", "source_layers", "source_after", "message"),
     [
-        (0, (), 0, "num_pool_layers must be between one and num_layers"),
-        (3, (), 0, "num_pool_layers must be between one and num_layers"),
-        (1, (1,), 1, "Attention source must precede every receiving layer"),
-        (1, (1,), -1, "Attention source must precede every receiving layer"),
-        (1, (2,), 0, "Attention source must precede every receiving layer"),
+        (0, (), 0, "num_pool_layers must be between one and num_layers."),
+        (3, (), 0, "num_pool_layers must be between one and num_layers."),
+        (1, (1,), 1, "Attention source must precede every receiving layer."),
+        (1, (1,), -1, "Attention source must precede every receiving layer."),
+        (1, (2,), 0, "Attention source must precede every receiving layer."),
     ],
 )
 def test_memory_pooling_and_source_fields_are_validated(
@@ -1400,12 +1375,11 @@ def test_memory_pooling_and_source_fields_are_validated(
     source_after: int,
     message: str,
 ) -> None:
-    config = _memory_config()
-    config.num_layers = 2
+    config = _memory_config(num_layers=2)
     config.num_pool_layers = num_pool_layers
     config.attention_source_layers = source_layers
     config.attention_source_after_layer = source_after
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         config.make()
 
 

@@ -30,7 +30,6 @@ from torch.nn import functional
 
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost, traffic
 from priml.model.conditioning import (
     CategorySlotFiLM,
     ResidualGateConfig,
@@ -96,43 +95,6 @@ class RegisterTokens(nn.Module):
         Must match the grid embedding's, or the prefix enters the sequence at
         a different magnitude than the tokens it precedes."""
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one scale over every register token in the complete batch.
-
-            The expand is a view. A frozen basis owns nothing, so its gradient
-            reduction over puzzles vanishes with its parameters.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-batch cost of this module.
-
-            """
-            del seq_len, kwargs
-            width = self.num_tokens * self.channels_out
-            rows = batch_size
-            return elementwise_cost(
-                primal=width * rows,
-                adjoint=width * rows,
-                channels=width,
-                params=width if self.learnable else 0,
-                rows=rows,
-                inputs=0 if self.learnable else 1,
-                adjoint_inputs=1,
-                dtype=dtype,
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         if config.channels_out <= 0:
@@ -149,9 +111,7 @@ class RegisterTokens(nn.Module):
         tokens = torch.empty(config.num_tokens, config.channels_out)
         call_init(config.init_weight, tokens)
         self.register_tokens = (
-            nn.Parameter(tokens)
-            if config.learnable
-            else nn.Buffer(tokens, persistent=True)
+            nn.Parameter(tokens) if config.learnable else nn.Buffer(tokens)
         )
 
     def reset_parameters(self) -> None:
@@ -235,51 +195,6 @@ class SparsePuzzleEmbedding(nn.Module):
             """Width of one prefix token: ``channels_in``, else ``channels_out``."""
             return self.channels_in if self.channels_in > 0 else self.channels_out
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one row gathered and the prefix scaled for the batch; nothing owned.
-
-            The table is a buffer, so there are no parameters, and the scatter
-            back into it is the sparse optimizer's work, which the counting
-            policy excludes: the adjoint holds only the scale. The pad is a
-            zero fill and the reshape a view. The puzzle id is one ``int64``
-            read, plus two more for the gather's bookkeeping.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-batch cost of this module.
-
-            """
-            del seq_len, kwargs
-            width = self.num_tokens * self.channels_token
-            copied = 4 * self.channels_out
-            if width > self.channels_out:
-                copied += self.channels_out + width
-            rows = batch_size
-            return (
-                traffic("primal", "selection", elements=3 * rows, dtype=torch.int64)
-                + traffic("primal", "selection", elements=copied * rows, dtype=dtype)
-                + elementwise_cost(
-                    primal=width * rows,
-                    adjoint=width * rows,
-                    channels=width,
-                    adjoint_inputs=1,
-                    rows=rows,
-                    dtype=self.dtype_scale if self.dtype_scale is not None else dtype,
-                )
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         if config.channels_out <= 0:
@@ -302,7 +217,7 @@ class SparsePuzzleEmbedding(nn.Module):
         table = torch.zeros(config.num_puzzles, config.channels_out)
         # A buffer, not a Parameter: autograd must not build a dense gradient
         # for a table this size. The sparse optimizer writes it directly.
-        self.weights = nn.Buffer(table, persistent=True)
+        self.weights = nn.Buffer(table)
         self.local_weights = nn.Buffer(
             torch.zeros(config.batch_size, config.channels_out, requires_grad=True),
             persistent=False,
@@ -321,7 +236,6 @@ class SparsePuzzleEmbedding(nn.Module):
                 truncated_normal(
                     self.weights,
                     std=self.config.init_std,
-                    depth_index=(),
                     variance_correction=True,
                 )
             self.local_weights.zero_()
@@ -434,46 +348,6 @@ class PrefixStack(nn.Module):
                     part.channels_out = self.channels_out
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Sum every part and the concatenation's input/output copy.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-batch cost of this module.
-
-            """
-            children = sum(
-                (
-                    cost(
-                        part,
-                        seq_len=seq_len,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                    for part in self.parts
-                ),
-                Cost(),
-            )
-            return children + traffic(
-                "primal",
-                "selection",
-                elements=2 * batch_size * self.num_tokens * self.channels_out,
-                dtype=dtype,
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         built: list[nn.Module] = []
@@ -557,77 +431,6 @@ class ComposedSparsePrefix(nn.Module):
             ):
                 self.residual_gate.channels_out = self.channels_out
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost composed memory, sparse lookup, projection, and padded prefix.
-
-            Args:
-              seq_len: Ignored; the prefix has its own configured token count.
-              batch_size: Puzzles in the complete invocation.
-              dtype: Activation dtype for composition and prefix output.
-              **kwargs: Open cost bus forwarded to each injectable child.
-
-            Returns:
-              cost: Whole-batch FLOPs, logical bytes, and parameter ownership.
-
-            """
-            del seq_len
-            total = cost(
-                self.composition,
-                seq_len=1,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-            total += cost(
-                self.residual,
-                seq_len=1,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-            total += cost(
-                self.residual_projection,
-                seq_len=1,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-            if self.residual_gate is not None:
-                total += cost(
-                    self.residual_gate,
-                    seq_len=1,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-            total += elementwise_cost(
-                primal=batch_size
-                * self.channels_out
-                * (1 + int(self.residual_gate is not None)),
-                adjoint=batch_size
-                * self.channels_out
-                * (2 if self.residual_gate is not None else 1),
-                channels=self.channels_out * (1 + int(self.residual_gate is not None)),
-                inputs=2 if self.residual_gate is not None else 1,
-                rows=batch_size,
-                dtype=dtype,
-            )
-            total += traffic(
-                "primal",
-                "selection",
-                elements=batch_size * self.channels_out
-                + batch_size * self.num_tokens * self.channels_out,
-                dtype=dtype,
-            )
-            return total
 
     def __init__(self, config: Config) -> None:
         super().__init__()

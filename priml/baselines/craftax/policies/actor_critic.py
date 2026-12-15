@@ -31,12 +31,6 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.baselines.craftax.lib.costs import (
-    activation_cost,
-    concat_cost,
-    weight_gradient_only,
-)
-from priml.cost import Cost
 from priml.math.custom_types import TensorFn
 from priml.model.linear import Linear
 
@@ -98,73 +92,6 @@ class ActorCritic(nn.Module):
             self.proj_value.channels_in = self.channels_hidden
             self.proj_value.channels_out = 1
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost both towers and the fused row's concatenation.
-
-            Each tower is ``num_layers`` projections, each followed by the
-            activation, then its head; every stage runs at the policy's
-            ``dtype``, as the forward casts the observations to it. The
-            observations take no gradient, so back each tower's first
-            projection forms its weight's alone.
-
-            Args:
-              seq_len: Steps per window.
-              batch_size: Windows in this invocation.
-              dtype: Unread; the policy's own ``dtype`` prices every stage.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            del dtype
-            dt, rows = self.dtype, seq_len * batch_size
-            hidden = self.proj_hidden.cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dt,
-                **kwargs,
-            ).tile(self.num_layers - 1, copies=self.num_layers - 1)
-            activations = activation_cost(
-                self.activation,
-                elements=rows * self.channels_hidden,
-                dtype=dt,
-            ).tile(self.num_layers)
-            first = self.proj_in.cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dt,
-                **kwargs,
-            )
-            towers = (weight_gradient_only(first) + hidden + activations).tile(
-                2,
-                copies=2,
-            )
-            heads = sum(
-                (
-                    head.cost(
-                        seq_len=seq_len,
-                        batch_size=batch_size,
-                        dtype=dt,
-                        **kwargs,
-                    )
-                    for head in (self.proj_policy, self.proj_value)
-                ),
-                Cost(),
-            )
-            return (
-                towers
-                + heads
-                + concat_cost(elements=rows * (self.num_actions + 1), dtype=dt)
-            )
 
     def __init__(self, config: Config) -> None:
         """Build both towers.

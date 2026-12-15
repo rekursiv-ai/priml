@@ -36,6 +36,11 @@ distance in ULPs. Their stream raises ``IndexError`` at the end of its last
 file where ours ends; the validation pass compares the batches theirs served
 and reports how many more ours serves.
 
+A saved reference is valid only on the host that made it: float32 CPU kernels
+differ between chips, so ``--reuse`` of a dump from another host can differ in
+the training steps while both codes are unchanged. Re-dump (omit ``--reuse``)
+after a hardware change.
+
 Examples:
   recpre_parity.py
   recpre_parity.py --reuse
@@ -407,7 +412,8 @@ def prove_forward(reference: Measurements, model: RecurrentGpt.Config) -> list[s
     ours = model.make()
     ours.train()
     torch.manual_seed(1)
-    logits = ours(theirs["input_ids"], step=1)
+    ours.step = 1
+    logits = ours(theirs["input_ids"])
     loss = functional.cross_entropy(
         logits.view(-1, logits.shape[-1]),
         theirs["labels"].view(-1),

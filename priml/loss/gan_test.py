@@ -2,39 +2,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 from torch import Tensor, nn
 
-import pytest
 import torch
 
-from priml.cost import MEASURES, Cost, Kernel, Phase, cost
 from priml.loss.gan import AdversarialLoss
 from priml.loss.weighted_loss import WeightedSum
-from priml.testing.cost import assert_cost_matches_torch
-
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
-
-
-def _fp32(
-    *,
-    primal: Mapping[str, Mapping[Kernel, int]] | None = None,
-    adjoint: Mapping[str, Mapping[Kernel, int]] | None = None,
-) -> Cost:
-    """Build a ``Cost`` from whole-invocation fp32 FLOPs and bytes."""
-    cells: dict[tuple[object, ...], int] = {}
-    phases: tuple[tuple[Phase, Mapping[str, Mapping[Kernel, int]] | None], ...] = (
-        ("primal", primal),
-        ("adjoint", adjoint),
-    )
-    for phase, silos in phases:
-        for measure in MEASURES:
-            for kernel, value in (silos or {}).get(measure, {}).items():
-                cells[(measure, phase, kernel, torch.float32)] = value
-    return Cost(cells=cells)
+from priml.testing.devices import assert_forward_placed
 
 
 def test_adversarial_loss_is_pointwise_over_batch() -> None:
@@ -54,65 +28,50 @@ def test_adversarial_loss_is_pointwise_over_batch() -> None:
     )
 
 
-def test_adversarial_loss_cost_spreads_per_sample_work_over_media() -> None:
-    """One logit's BCE and the two weights are per sample; L1 and its mean are per element."""
+def test_adversarial_loss_keeps_each_sample_its_own_two_terms() -> None:
+    """BCE of logit ``z`` against one is ``softplus(-z)``; the L1 means are 1 and 3."""
     config = AdversarialLoss.Config()
-    real_media = torch.randn(2, 3, 4)
+    config.adversarial_weight = 0.5
+    config.content_weight = 2.0
+    # AdversarialLoss production BCE consumes one scalar logit per sample.
+    fake_logits = torch.tensor([[0.0], [1.0]])
+    fake_media = torch.zeros(2, 3, 4)
+    real_media = torch.ones(2, 3, 4) * torch.tensor([1.0, 3.0]).view(2, 1, 1)
+    result = config.make()(
+        fake_media,
+        fake_logits=fake_logits,
+        fake_media=fake_media,
+        real_media=real_media,
+    )
+    expected = 0.5 * nn.functional.softplus(-fake_logits[:, 0]) + 2.0 * torch.tensor(
+        [1.0, 3.0],
+    )
+    torch.testing.assert_close(result["loss"], expected)
+
+
+def test_adversarial_loss_makes_its_tensors_where_its_inputs_live() -> None:
+    """The loss rides inside a one-term ``WeightedSum``, which is an ``nn.Module``."""
 
     def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
         assert isinstance(module, WeightedSum)
+        fake_logits, fake_media, real_media = inputs
         return module(
-            inputs[1],
-            fake_logits=inputs[0],
-            fake_media=inputs[1],
+            fake_media,
+            fake_logits=fake_logits,
+            fake_media=fake_media,
             real_media=real_media,
         )["loss"]
 
-    measured = assert_cost_matches_torch(
-        WeightedSum.Config(fns=[config], weights=[1.0]),
-        build_input=lambda: (
+    assert_forward_placed(
+        WeightedSum.Config(fns=[AdversarialLoss.Config()], weights=[1.0]).make(),
+        (
             # AdversarialLoss production BCE consumes one scalar logit per sample.
             torch.randn(2, 1, requires_grad=True),
             torch.randn(2, 3, 4, requires_grad=True),
+            torch.randn(2, 3, 4),
         ),
-        seq_len=12,
-        batch_size=2,
-        dtype=None,
-        run=run,
+        run,
     )
-    expected = _fp32(
-        primal={
-            "flops": {"elementwise": 70, "reduction": 22},
-            "bytes": {"elementwise": 744, "reduction": 120},
-        },
-        adjoint={
-            "flops": {"elementwise": 86},
-            "bytes": {"elementwise": 800, "reduction": 120},
-        },
-    )
-    assert cost(config, seq_len=12, batch_size=2, dtype=None) == expected
-    assert measured == expected + _fp32(
-        primal={
-            "flops": {"elementwise": 48},
-            "bytes": {"elementwise": 384, "reduction": 192},
-        },
-        adjoint={
-            "flops": {"elementwise": 48},
-            "bytes": {"elementwise": 192, "reduction": 192},
-        },
-    )
-    assert measured.params == 0
-    assert measured["flops", "matmul"].sum() == 0
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float64])
-def test_adversarial_loss_operand_traffic(dtype: torch.dtype) -> None:
-    costed = cost(AdversarialLoss.Config(), seq_len=12, batch_size=2, dtype=dtype)
-    itemsize = dtype.itemsize
-    assert costed["bytes", "primal", "elementwise"].sum() == 186 * itemsize
-    assert costed["bytes", "primal", "reduction"].sum() == 30 * itemsize
-    assert costed["bytes", "adjoint", "elementwise"].sum() == 200 * itemsize
-    assert costed["bytes", "adjoint", "reduction"].sum() == 30 * itemsize
 
 
 if __name__ == "__main__":

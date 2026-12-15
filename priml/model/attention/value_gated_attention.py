@@ -21,7 +21,7 @@ References:
 
 from __future__ import annotations
 
-from dataclasses import KW_ONLY, field, replace
+from dataclasses import KW_ONLY, field
 from typing import Self, override
 
 from configgle import Fig, Makeable
@@ -30,16 +30,6 @@ from torch.nn import functional
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    matmul_cost,
-    nbytes,
-    reduction_cost,
-    traffic,
-)
-from priml.model.attention.kernel import attention_kernel_cost
 from priml.model.attention.rope import rotate_conjugate
 from priml.model.attention.window import layer_window, window_mask
 from priml.model.custom_types import (
@@ -99,62 +89,14 @@ def sdpa_attention(
 
 
 class SdpaCausal:
-    """:func:`sdpa_attention` as a slot value that costs itself.
+    """:func:`sdpa_attention` as a slot value.
 
-    Holds no state. It exists so the default kernel is a config with a
-    ``cost`` -- the standard two products, bound the way every other priml
-    kernel binds them -- rather than a bare function the owner would have to
-    cost on its behalf.
+    Holds no state. It exists so the default kernel is a config, bound the way
+    every other priml kernel binds, rather than a bare function.
     """
 
     class Config(Fig["SdpaCausal"]):
-        @classmethod
-        def cost(
-            cls,
-            *,
-            seq_len: int,
-            batch_size: int = 1,
-            dtype: torch.dtype | None,
-            num_heads: int,
-            channels_head: int,
-            channels_v_head: int = -1,
-            window: int = -1,
-            dropout_p: float = 0.0,
-            rows: int = -1,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the kernel from the shapes its owner hands it.
-
-            See :func:`attention_kernel_cost` for every argument.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              num_heads: Query heads.
-              channels_head: Width of each query/key head.
-              channels_v_head: Value width; -1 uses the query/key width.
-              window: Previous keys each query reaches, plus itself; negative is unbounded.
-              dropout_p: Attention dropout rate.
-              rows: Query rows sharing K/V; negative uses the modeled key count.
-              **kwargs: The rest of the owner's bus, unread.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            """
-            del kwargs, window
-            return attention_kernel_cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                num_heads=num_heads,
-                channels_head=channels_head,
-                channels_v_head=channels_v_head,
-                window=-1,
-                dropout_p=dropout_p,
-                rows=rows,
-            )
+        """No fields: the kernel holds no state."""
 
     def __init__(self, config: Config) -> None:
         del config
@@ -189,18 +131,6 @@ class DropoutSdpaCausal(nn.Module):
 
         dropout: float = 0.0
         """Fraction of attention weights zeroed, in training only."""
-
-        def cost(self, **kwargs: object) -> Cost:
-            """Cost as :class:`SdpaCausal` with this dropout.
-
-            Args:
-              **kwargs: The owner's bus, forwarded unchanged.
-
-            Returns:
-              cost: Whole-invocation cost.
-
-            """
-            return cost(SdpaCausal.Config(), dropout_p=self.dropout, **kwargs)
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -364,112 +294,6 @@ class ValueGatedAttention(nn.Module):
             )
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int = 1,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost four projections, the gate, two norms, and the kernel.
-
-            The injected kernel owns its product geometry: masked SDPA is dense,
-            while a local-window kernel can use fewer keys. Rotation and the
-            value gate are counted here, since no child owns them.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            """
-            rows = seq_len * batch_size
-            dt = dtype
-            inner = self.num_heads * self.channels_head
-            total = matmul_cost(
-                channels_in=self.channels_in,
-                channels_out=inner,
-                rows=rows,
-                dtype=dt,
-            ).tile(3, copies=3) + matmul_cost(
-                channels_in=inner,
-                channels_out=self.channels_in,
-                rows=rows,
-                dtype=dt,
-            )
-            if self.gated:
-                total += matmul_cost(
-                    channels_in=self.gate_channels,
-                    channels_out=self.num_heads,
-                    rows=rows,
-                    dtype=dt,
-                )
-            total += cost(
-                self.norm_qk,
-                seq_len=seq_len,
-                batch_size=batch_size * self.num_heads,
-                dtype=dtype,
-                **kwargs,
-            )
-            total += cost(
-                self.norm_qk,
-                seq_len=seq_len,
-                batch_size=batch_size * self.num_heads,
-                dtype=dtype,
-                **kwargs,
-            )
-            total += cost(
-                self.kernel,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                num_heads=self.num_heads,
-                channels_head=self.channels_head,
-                window=self.window,
-            )
-            total += elementwise_cost(
-                primal=6 * inner * rows,
-                adjoint=6 * inner * rows,
-                channels=2 * inner,
-                inputs=6,
-                outputs=3,
-                adjoint_inputs=6,
-                adjoint_outputs=3,
-                rows=rows,
-                dtype=dt,
-            )
-            if self.gated:
-                # Sigmoid/scale, then broadcast product and addition. The head
-                # gradient reduces channels; the input slice merges two paths.
-                total += (
-                    traffic(
-                        "primal",
-                        "elementwise",
-                        elements=5 * self.num_heads + 5 * inner,
-                        flops=5 * self.num_heads + 2 * inner,
-                        dtype=dt,
-                    )
-                    + traffic(
-                        "adjoint",
-                        "elementwise",
-                        elements=6 * self.num_heads + 5 * inner + 3 * self.channels_in,
-                        flops=5 * self.num_heads + 2 * inner + self.channels_in,
-                        dtype=dt,
-                    )
-                    + reduction_cost(
-                        input_elements=inner,
-                        output_groups=self.num_heads,
-                        dtype=dt,
-                        phase="adjoint",
-                    )
-                ).tile(rows)
-            return replace(total, bytes_state=nbytes(2 * inner, dtype))
-
     def __init__(self, config: Config) -> None:
         # Only constraints torch cannot state: RoPE pairs the head width, and
         # the gate indexes into the layer input. A nonpositive extent is torch's
@@ -493,7 +317,6 @@ class ValueGatedAttention(nn.Module):
         projection = Linear.Config(
             channels_in=config.channels_in,
             channels_out=inner,
-            bias=False,
             init_weight=config.init_weight,
         )
         self.proj_q = projection.copy_tree().make()
@@ -502,7 +325,6 @@ class ValueGatedAttention(nn.Module):
         self.proj_out = Linear.Config(
             channels_in=inner,
             channels_out=config.channels_in,
-            bias=False,
             init_weight=nn.init.zeros_,
         ).make()
         # Zero-initialized: ``2 * sigmoid(0)`` is exactly 1, so a fresh gate
@@ -511,7 +333,6 @@ class ValueGatedAttention(nn.Module):
             Linear.Config(
                 channels_in=config.gate_channels,
                 channels_out=config.num_heads,
-                bias=False,
                 init_weight=nn.init.zeros_,
             ).make()
             if config.gated

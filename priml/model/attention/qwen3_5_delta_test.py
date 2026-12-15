@@ -10,12 +10,12 @@ from torch import nn
 import pytest
 import torch
 
+from priml.cost import cost
 from priml.model.attention import qwen3_5_delta
-from priml.model.attention.gated_delta_net import GatedDeltaNet
 from priml.model.attention.qwen3_5_delta import Qwen35GatedDeltaNet, Qwen35RMSNormGated
-from priml.model.norm import CenteredRMSNorm, RMSNorm
+from priml.model.norm import CenteredRMSNorm
 from priml.testing.bfb import portable_half_precision
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.qwen3_5 import hf_tensor, torch_reference
 
 
@@ -42,7 +42,12 @@ else:
     )
 
 
-def _reference() -> nn.Module:
+def _reference(
+    *,
+    key_heads: int = 1,
+    value_heads: int = 2,
+    kernel: int = 4,
+) -> nn.Module:
     pytest.importorskip("transformers")
     config = Qwen3_5TextConfig(
         hidden_size=8,
@@ -50,20 +55,26 @@ def _reference() -> nn.Module:
         layer_types=["linear_attention", "full_attention"],
         linear_key_head_dim=4,
         linear_value_head_dim=3,
-        linear_num_key_heads=1,
-        linear_num_value_heads=2,
-        linear_conv_kernel_dim=4,
+        linear_num_key_heads=key_heads,
+        linear_num_value_heads=value_heads,
+        linear_conv_kernel_dim=kernel,
     )
     return torch_reference(Qwen3_5GatedDeltaNet(config, layer_idx=0))
 
 
-def _native() -> Qwen35GatedDeltaNet:
+def _native(
+    *,
+    key_heads: int = 1,
+    value_heads: int = 2,
+    kernel: int = 4,
+) -> Qwen35GatedDeltaNet:
     config = Qwen35GatedDeltaNet.Config()
     config.channels_in = 8
-    config.num_heads_k = 1
-    config.num_heads_v = 2
+    config.num_heads_k = key_heads
+    config.num_heads_v = value_heads
     config.channels_k_head = 4
     config.channels_v_head = 3
+    config.conv_kernel_size = kernel
     return config.make()
 
 
@@ -82,6 +93,21 @@ _HF_NAMES: Final = {
     "proj_a.weight": "in_proj_a.weight",
     "proj_out.weight": "out_proj.weight",
 }
+
+
+def test_qwen_delta_traces() -> None:
+    """Placement is not checked: the gated delta rule uses a compiled scan."""
+    config = Qwen35GatedDeltaNet.Config()
+    config.channels_in = 8
+    config.num_heads_k = 2
+    config.num_heads_v = 4
+    config.channels_k_head = 4
+    config.channels_v_head = 3
+    module = config.make()
+
+    traced = cost(config, torch.randn(2, 3, 8))
+
+    assert traced.params == sum(p.numel() for p in module.parameters())
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -151,6 +177,111 @@ def test_delta_cache_continuation_and_serialization(tmp_path: Path) -> None:
     assert torch.equal(actual, expected)
 
 
+def test_delta_warm_chunk_matches_the_reference_rounding() -> None:
+    """Warm chunks round SiLU as Hugging Face does.
+
+    ``_convolve`` pads a warm chunk of several tokens and takes SiLU over the
+    whole cached-plus-new row before keeping the chunk; a decode step takes it
+    on the kept column only. CPU kernels round a row by its length and layout,
+    so a 2-token and a 33-token warm chunk each pin the order the reference uses.
+    """
+    reference = _reference()
+    native = _native()
+    native.load_state_dict(reference.state_dict(), strict=True)
+    reference_cache = DynamicCache(
+        config=Qwen3_5TextConfig(
+            num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
+        ),
+    )
+    cache = native.alloc_kv_cache(batch=2, max_seq=40)
+    generator = torch.Generator().manual_seed(0)
+    for length in (4, 1, 2, 33):
+        x = torch.randn(2, length, 8, generator=generator)
+        expected = hf_tensor(cast(object, reference(x, cache=reference_cache)))
+        assert torch.equal(native(x, cache=_layer_cache(native, cache)), expected)
+
+
+def test_delta_cold_chunk_shorter_than_a_long_kernel_matches_the_reference() -> None:
+    """A cached first chunk shorter than the kernel is left-padded to one kernel.
+
+    With a 40-tap convolution, a 20-token row is long enough that its SiLU
+    rounding depends on the padded length.
+    """
+    reference = _reference(kernel=40)
+    native = _native(kernel=40)
+    native.load_state_dict(reference.state_dict(), strict=True)
+    reference_cache = DynamicCache(
+        config=Qwen3_5TextConfig(
+            num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
+        ),
+    )
+    cache = native.alloc_kv_cache(batch=2, max_seq=20)
+    x = torch.randn(2, 20, 8, generator=torch.Generator().manual_seed(0))
+    expected = hf_tensor(cast(object, reference(x, cache=reference_cache)))
+    assert torch.equal(native(x, cache=_layer_cache(native, cache)), expected)
+    assert cache["conv_state"].shape == (2, 2 * 4 + 2 * 3, 40)
+
+
+def test_delta_grouped_key_heads_match_the_reference() -> None:
+    """Two key heads, each shared by two value heads, split and repeat per head."""
+    reference = _reference(key_heads=2, value_heads=4)
+    native = _native(key_heads=2, value_heads=4)
+    native.load_state_dict(reference.state_dict(), strict=True)
+    x = torch.randn(2, 5, 8, generator=torch.Generator().manual_seed(0))
+    expected = hf_tensor(cast(object, reference(x)))
+    assert torch.equal(native(x), expected)
+
+
+def test_delta_float64_mask_keeps_the_input_dtype() -> None:
+    native = _native()
+    x = torch.randn(2, 3, 8, generator=torch.Generator().manual_seed(0))
+    output = native(x, attention_mask=torch.ones(2, 3, dtype=torch.float64))
+    assert output.dtype == torch.float32
+    assert torch.equal(output, native(x))
+
+
+def test_delta_float32_convolution_in_a_bfloat16_layer_keeps_the_layer_dtype() -> None:
+    """The depthwise convolution runs at its own dtype; the chunk keeps the input's."""
+    native = _native().to(dtype=torch.bfloat16)
+    native.conv1d.float()
+    cache = native.alloc_kv_cache(batch=2, max_seq=3)
+    output = native(
+        torch.randn(2, 3, 8, dtype=torch.bfloat16),
+        cache=_layer_cache(native, cache),
+    )
+    assert output.dtype == torch.bfloat16
+    assert cache["conv_state"].dtype == torch.bfloat16
+
+
+def test_delta_cache_is_keyed_by_the_configured_depth_index() -> None:
+    config = Qwen35GatedDeltaNet.Config()
+    config.channels_in = 8
+    config.num_heads_k = 2
+    config.num_heads_v = 4
+    config.channels_k_head = 4
+    config.channels_v_head = 3
+    config.depth_index = ((1, 2),)
+    native = config.make()
+    cache: dict[str, torch.Tensor] = {}
+    native(torch.randn(2, 3, 8), cache={((1, 2),): cache})
+    assert set(cache) == {"conv_state", "recurrent_state"}
+
+
+def test_delta_decay_init_draws_log_rates_from_the_qwen_range() -> None:
+    """Each rate ``exp(A_log)`` lies in ``[0.01, 16]`` and the draws span it."""
+    weight = torch.empty(6, 7)
+    with torch.random.fork_rng():
+        torch.manual_seed(0)
+        Qwen35GatedDeltaNet.Config().init_decay(weight)
+    rates = weight.exp()
+    assert rates.min() >= 0.01 * (1 - 1e-6)
+    assert rates.max() <= 16 * (1 + 1e-6)
+    assert rates.min() < 1
+    assert rates.max() > 15
+
+
 def test_delta_forward_forwards_additional_keyword_arguments(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -199,7 +330,7 @@ def test_delta_masking_and_arbitrary_batch_shape() -> None:
 @pytest.mark.parametrize("attention_mask", [object(), "padding"])
 def test_delta_rejects_non_tensor_attention_mask(attention_mask: object) -> None:
     native = _native()
-    with pytest.raises(TypeError, match="attention_mask must be a Tensor or None"):
+    with pytest.raises(TypeError, match=r"^attention_mask must be a Tensor or None\.$"):
         native(torch.randn(2, 3, 8), attention_mask=attention_mask)
 
 
@@ -215,7 +346,11 @@ def test_delta_rejects_partial_cache_without_mutation(state_name: str) -> None:
     native = _native()
     cache = {state_name: torch.randn(2, 3, 4, 5)}
     original = cache[state_name].clone()
-    with pytest.raises(TypeError, match="cache must be empty or contain"):
+    with pytest.raises(
+        TypeError,
+        match=r"^cache must be empty or contain only Tensor conv_state and "
+        r"recurrent_state\.$",
+    ):
         native(torch.randn(2, 3, 8), cache=_layer_cache(native, cache))
     assert cache.keys() == {state_name}
     assert torch.equal(cache[state_name], original)
@@ -280,7 +415,7 @@ def test_delta_rejects_incompatible_cache_state_without_mutation(
         for name, tensor in cache.items()
         if tensor.device.type != "meta"
     }
-    with pytest.raises(ValueError, match="cache state is incompatible with input"):
+    with pytest.raises(ValueError, match=r"^cache state is incompatible with input\.$"):
         native(torch.randn(2, 3, 8), cache=_layer_cache(native, cache))
     assert cache.keys() == original.keys()
     for name, tensor in cache.items():
@@ -309,7 +444,7 @@ def test_delta_norm_rejects_nonpositive_or_nonfinite_eps(eps: float) -> None:
     config = Qwen35RMSNormGated.Config()
     config.channels_in = 3
     config.eps = eps
-    with pytest.raises(ValueError, match="eps must be finite and positive"):
+    with pytest.raises(ValueError, match=r"^eps must be finite and positive\.$"):
         config.make()
 
 
@@ -328,8 +463,8 @@ def test_delta_norm_slot_defaults_to_gated_transform_and_accepts_ordinary_norm()
 
     ordinary_config = Qwen35GatedDeltaNet.Config()
     ordinary_config.channels_in = 8
-    ordinary_config.num_heads_k = 1
-    ordinary_config.num_heads_v = 2
+    ordinary_config.num_heads_k = 2
+    ordinary_config.num_heads_v = 4
     ordinary_config.channels_k_head = 4
     ordinary_config.channels_v_head = 3
     ordinary_config.norm = CenteredRMSNorm.Config()
@@ -349,15 +484,15 @@ def test_delta_cache_requires_the_kernel_to_return_its_final_state(
     monkeypatch.setattr(qwen3_5_delta, "chunk_gated_delta_rule", stateless)
     native = _native()
     cache = native.alloc_kv_cache(batch=2, max_seq=4)
-    with pytest.raises(ValueError, match="Expected state is not None"):
+    with pytest.raises(ValueError, match=r"^Expected state is not None\.$"):
         native(torch.randn(2, 3, 8), cache=_layer_cache(native, cache))
 
 
 def test_delta_ordinary_norm_omits_gate_projection() -> None:
     gated_config = Qwen35GatedDeltaNet.Config()
     gated_config.channels_in = 8
-    gated_config.num_heads_k = 1
-    gated_config.num_heads_v = 2
+    gated_config.num_heads_k = 2
+    gated_config.num_heads_v = 4
     gated_config.channels_k_head = 4
     gated_config.channels_v_head = 3
     ordinary_config = gated_config.copy_tree()
@@ -369,120 +504,32 @@ def test_delta_ordinary_norm_omits_gate_projection() -> None:
     assert ordinary.proj_z is None
     assert "proj_z.weight" in gated.state_dict()
     assert "proj_z.weight" not in ordinary.state_dict()
-    projection_params = 8 * 2 * 3
+    projection_params = 8 * 4 * 3
     assert (
         sum(parameter.numel() for parameter in gated.parameters())
         - sum(parameter.numel() for parameter in ordinary.parameters())
         == projection_params
     )
-    gated_cost = (
-        gated_config.copy_tree().finalize().cost(seq_len=2, batch_size=1, dtype=None)
-    )
-    ordinary_cost = (
-        ordinary_config.copy_tree().finalize().cost(seq_len=2, batch_size=1, dtype=None)
-    )
-    projection_products = 2 * projection_params
-    assert gated_cost.params - ordinary_cost.params == projection_params
-    assert (
-        gated_cost["flops", "primal", "matmul"].sum()
-        - ordinary_cost["flops", "primal", "matmul"].sum()
-        == 2 * projection_products
-    )
-    assert (
-        gated_cost["flops", "adjoint", "matmul"].sum()
-        - ordinary_cost["flops", "adjoint", "matmul"].sum()
-        == 4 * projection_products
-    )
     assert ordinary(torch.randn(3, 2, 8)).shape == (3, 2, 8)
 
 
-def test_delta_norm_cost_is_an_affine_rms_norm_and_a_silu_gate() -> None:
-    """Torch counts no matmul; the per-channel scale is the only parameter.
-
-    Per row of width ``w``: square, mean, epsilon and rsqrt, scale, the
-    learned scale, SiLU on the gate, and the gating product are ``9w + 3``
-    scalar operations around one ``w - 1`` sum. The adjoint pulls back
-    through the affine norm (``6w + 4``), the product (``2w``), and SiLU's
-    saved-sigmoid derivative (``5w``); the scale's gradient sums over rows.
-    """
+def test_delta_norm_traces_and_places() -> None:
     config = Qwen35RMSNormGated.Config()
     config.channels_in = 8
-    model_cost = assert_cost_matches_torch(
-        config,
-        build_input=lambda: (torch.randn(3, 8, requires_grad=True), torch.randn(3, 8)),
-        seq_len=3,
-        batch_size=1,
-        dtype=None,
-        run=lambda module, inputs: cast(Qwen35RMSNormGated, module)(
+    module = config.make()
+    x, gate = torch.randn(3, 8), torch.randn(3, 8)
+
+    traced = cost(config, x, keywords={"gate": gate})
+
+    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(
+        module,
+        (x, gate),
+        lambda module, inputs: cast(Qwen35RMSNormGated, module)(
             inputs[0],
             gate=inputs[1],
         ),
     )
-    assert model_cost.params == 8
-    assert model_cost["flops", "matmul"].sum() == 0
-    assert model_cost["flops", "primal", "elementwise"].sum() == 3 * (9 * 8 + 3)
-    assert model_cost["flops", "adjoint", "elementwise"].sum() == 3 * (13 * 8 + 4)
-    assert model_cost["flops", "primal", "reduction"].sum() == 3 * (8 - 1)
-    assert model_cost["flops", "adjoint", "reduction"].sum() == (
-        3 * (8 - 1) + 8 * (3 - 1)
-    )
-
-
-def test_delta_norm_traffic_counts_row_reductions() -> None:
-    config = Qwen35RMSNormGated.Config()
-    config.channels_in = 8
-    small = config.cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    large = config.cost(seq_len=4, batch_size=1, dtype=None)
-    assert small["bytes", "primal", "reduction"].sum() == 2 * (4 * 8 + 4)
-    assert small["bytes", "adjoint", "reduction"].sum() == 2 * (4 * 8 + 4 + 4 * 8 + 8)
-    assert (
-        large["bytes", torch.float32].sum() == small["bytes", torch.bfloat16].sum() * 2
-    )
-    norm = RMSNorm.Config(8)
-    norm.elementwise_affine = True
-    base = norm.cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    assert (
-        small["bytes", "primal", "elementwise"].sum()
-        - base["bytes", "primal", "elementwise"].sum()
-        == 2 * 5 * 8 * 4
-    )
-    assert (
-        small["bytes", "adjoint", "elementwise"].sum()
-        - base["bytes", "adjoint", "elementwise"].sum()
-        == 2 * 9 * 8 * 4
-    )
-
-
-def test_qwen_delta_cost_does_not_repeat_the_norm_owned_output_gate() -> None:
-    config = Qwen35GatedDeltaNet.Config()
-    config.channels_in = 8
-    config.num_heads_k = 1
-    config.num_heads_v = 2
-    config.channels_k_head = 4
-    config.channels_v_head = 3
-    parent = GatedDeltaNet.Config().update(config, skip_missing=True)
-    reference = (
-        parent.copy_tree()
-        .finalize()
-        .cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    )
-    actual = (
-        config.copy_tree()
-        .finalize()
-        .cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    )
-    assert (
-        reference["flops", "primal", "elementwise"].sum()
-        - actual["flops", "primal", "elementwise"].sum()
-        == 6 * 6 * 4
-    )
-    assert (
-        reference["flops", "adjoint", "elementwise"].sum()
-        - actual["flops", "adjoint", "elementwise"].sum()
-        == 7 * 6 * 4
-    )
-    assert reference.params == actual.params
-    assert reference["flops", "matmul"].sum() == actual["flops", "matmul"].sum()
 
 
 if __name__ == "__main__":

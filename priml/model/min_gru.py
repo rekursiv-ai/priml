@@ -50,23 +50,24 @@ References:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, ClassVar, Protocol, Self, override
+
+import re
 
 from configgle import Fig, Makeable
 from torch import Tensor, nn
+from torch._subclasses.fake_tensor import FakeTensor
 
 import torch
 
-from priml.cost import Cost, elementwise_cost, matmul_cost
 from priml.kernel import jit_kernel, require_power_of_two
 from priml.model.linear import Linear
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from triton import language
 
     import triton
@@ -118,77 +119,11 @@ class MinGRU(nn.Module):
         highway: Makeable[Highway] | None = field(default_factory=SigmoidHighway.Config)
         """Mixes each carry with its layer input; None emits the carry itself."""
 
-        RECURRENCE_OPS: ClassVar[int] = 16
-        """Operations per carry channel per step without the highway: the
-        candidate 7, the gate sigmoid 4, the reset-masked decay 2, the
-        innovation 1 and one affine step 2. The parallel scan reassociates the
-        affine steps; its work is counted as the sequential recurrence's."""
-
-        HIGHWAY_OPS: ClassVar[int] = 8
-        """The highway's sigmoid 4 and mix 4, per carry channel per step."""
-
         @override
         def finalize(self) -> Self:
             if self.channels_hidden == -1:
                 self.channels_hidden = self.channels_in
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the input projection and every layer's projection and recurrence.
-
-            Everything runs in fp32 under a disabled autocast, so ``dtype`` is
-            ignored.
-
-            Args:
-              seq_len: Steps per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; unused, the module computes in fp32.
-              **kwargs: The open bus; unused.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del dtype, kwargs
-            rows = seq_len * batch_size
-            channels = self.channels_hidden
-            slices = 2 if self.highway is None else 3
-            ops = self.RECURRENCE_OPS + (
-                0 if self.highway is None else self.HIGHWAY_OPS
-            )
-            elements = rows * channels
-            layer = matmul_cost(
-                channels_in=channels,
-                channels_out=slices * channels,
-                rows=rows,
-                dtype=torch.float32,
-            ) + elementwise_cost(
-                primal=ops * elements,
-                adjoint=2 * ops * elements,
-                channels=channels,
-                rows=rows,
-                dtype=torch.float32,
-                inputs=slices + 1,
-                outputs=1,
-                adjoint_inputs=slices + 2,
-                adjoint_outputs=slices + 1,
-            )
-            total = layer.tile(self.num_layers, copies=self.num_layers)
-            if self.channels_in != channels:
-                total += matmul_cost(
-                    channels_in=self.channels_in,
-                    channels_out=channels,
-                    rows=rows,
-                    dtype=torch.float32,
-                )
-            return total
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -633,25 +568,17 @@ class TritonScan:
         if not _runs_triton(combined, inputs, initial):
             return self.reference(combined, inputs, initial, terminals)
         _check_layout(combined, inputs, initial, terminals)
-        batch, time, width = inputs.shape
-        outputs = torch.empty_like(inputs)
-        final = torch.empty_like(initial)
-        states = torch.empty_like(inputs, dtype=initial.dtype)
-        count = batch * width
-        _kernels(**self.helpers).forward[(triton.cdiv(count, self.block),)](
+        scan = type(self)
+        launch = partial(_launch_forward, scan=scan)
+        if isinstance(combined, FakeTensor):
+            launch = _scan_ops(scan).forward
+        outputs, final, states = launch(
             combined,
             inputs,
             initial,
             _terminals_view(terminals),
-            outputs,
-            final,
-            states,
-            count,
-            time,
-            width,
             block=self.block,
             num_warps=self.num_warps,
-            **self.launch_options,
         )
         return ScanForward(outputs=outputs, final=final, states=states)
 
@@ -732,30 +659,18 @@ class TritonScan:
                 grad_outputs,
             )
         _check_layout(combined, inputs, states, terminals, grad_outputs)
-        batch, time, width = inputs.shape
-        grad_combined = torch.empty_like(combined)
-        grad_inputs = torch.empty_like(inputs)
-        grad_initial = torch.empty(
-            (states.shape[0], states.shape[2]),
-            dtype=states.dtype,
-            device=states.device,
-        )
-        count = batch * width
-        _kernels(**self.helpers).backward[(triton.cdiv(count, self.block),)](
+        scan = type(self)
+        launch = partial(_launch_backward, scan=scan)
+        if isinstance(combined, FakeTensor):
+            launch = _scan_ops(scan).backward
+        grad_combined, grad_inputs, grad_initial = launch(
             combined,
             inputs,
             states,
             _terminals_view(terminals),
             grad_outputs,
-            grad_combined,
-            grad_inputs,
-            grad_initial,
-            count,
-            time,
-            width,
             block=self.block,
             num_warps=self.num_warps,
-            **self.launch_options,
         )
         return ScanBackward(
             grad_combined=grad_combined,
@@ -769,16 +684,6 @@ class MinGRUBlock(nn.Module):
 
     class Config(Fig["MinGRUBlock"]):
         """Configure one block; a parent may fill the width and dtype."""
-
-        SCAN_PRIMAL_OPS: ClassVar[int] = 23
-        """Recurrence operations per carry channel per step: the reset select 1,
-        the candidate 7 (compare, add, sigmoid, select), the gate and highway
-        sigmoids 4 each, the lerp 3 and the highway mix 4. A count of the rule,
-        not a knob."""
-
-        SCAN_ADJOINT_OPS: ClassVar[int] = 46
-        """The backward's operations per carry channel per step: about twice
-        :attr:`SCAN_PRIMAL_OPS`."""
 
         channels_hidden: int = -1
         """Width of the input, the carry and the output."""
@@ -799,53 +704,6 @@ class MinGRUBlock(nn.Module):
             if self.proj_gates.dtype is None:
                 self.proj_gates.dtype = self.dtype
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the gate projection and the recurrence over every step.
-
-            The recurrence is elementwise per carry channel: the reset select,
-            the candidate, two sigmoids, the lerp and the highway mix,
-            :attr:`SCAN_PRIMAL_OPS` operations, and :attr:`SCAN_ADJOINT_OPS` in
-            its backward.
-            It reads the three gate rows and the input and writes the output.
-
-            Args:
-              seq_len: Steps per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to the projection.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            rows = seq_len * batch_size
-            elements = rows * self.channels_hidden
-            scan = elementwise_cost(
-                primal=self.SCAN_PRIMAL_OPS * elements,
-                adjoint=self.SCAN_ADJOINT_OPS * elements,
-                channels=self.channels_hidden,
-                rows=rows,
-                dtype=dtype,
-                inputs=4,
-                outputs=1,
-                adjoint_inputs=5,
-                adjoint_outputs=4,
-            )
-            projection = self.proj_gates.cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-            return projection + scan
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -1044,6 +902,194 @@ def _kernels(**helpers: Callable[..., object]) -> _ScanKernels:
             _backward_operands_triton=jit_kernel(_backward_operands_triton),
         ),
         step=jit_kernel(_step_triton, **bound),
+    )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ScanOps:
+    forward: Callable[..., tuple[Tensor, Tensor, Tensor]]
+    backward: Callable[..., tuple[Tensor, Tensor, Tensor]]
+
+
+# A raw Triton launch cannot take fake tensors, so ``cost``'s trace calls these ops,
+# whose fake kernels allocate the outputs; real tensors launch directly, and never
+# pay the op's dispatch. One pair per scan class, since a subclass's helpers and
+# launch options are part of its arithmetic.
+@lru_cache
+def _scan_ops(scan: type[TritonScan]) -> _ScanOps:
+    """Register ``scan``'s forward and backward launches as torch custom ops."""
+    name = re.sub(r"\W", "_", f"{scan.__module__}.{scan.__qualname__}")
+
+    def forward(
+        combined: Tensor,
+        inputs: Tensor,
+        initial: Tensor,
+        terminals: Tensor,
+        *,
+        block: int,
+        num_warps: int,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        return _launch_forward(
+            combined,
+            inputs,
+            initial,
+            terminals,
+            scan=scan,
+            block=block,
+            num_warps=num_warps,
+        )
+
+    def backward(
+        combined: Tensor,
+        inputs: Tensor,
+        states: Tensor,
+        terminals: Tensor,
+        grad_outputs: Tensor,
+        *,
+        block: int,
+        num_warps: int,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        return _launch_backward(
+            combined,
+            inputs,
+            states,
+            terminals,
+            grad_outputs,
+            scan=scan,
+            block=block,
+            num_warps=num_warps,
+        )
+
+    forward_op = torch.library.custom_op(
+        f"priml_min_gru::{name}_forward",
+        forward,
+        mutates_args=(),
+    )
+    forward_op.register_fake(_fake_forward)
+    backward_op = torch.library.custom_op(
+        f"priml_min_gru::{name}_backward",
+        backward,
+        mutates_args=(),
+    )
+    backward_op.register_fake(_fake_backward)
+    return _ScanOps(forward=forward_op, backward=backward_op)
+
+
+def _launch_forward(
+    combined: Tensor,
+    inputs: Tensor,
+    initial: Tensor,
+    terminals: Tensor,
+    *,
+    scan: type[TritonScan],
+    block: int,
+    num_warps: int,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Launch the forward kernel; return outputs, final carry and per-step carries."""
+    batch, time, width = inputs.shape
+    outputs, final, states = _fake_forward(
+        combined,
+        inputs,
+        initial,
+        terminals,
+        block=block,
+        num_warps=num_warps,
+    )
+    count = batch * width
+    _kernels(**scan.helpers).forward[(triton.cdiv(count, block),)](
+        combined,
+        inputs,
+        initial,
+        terminals,
+        outputs,
+        final,
+        states,
+        count,
+        time,
+        width,
+        block=block,
+        num_warps=num_warps,
+        **scan.launch_options,
+    )
+    return outputs, final, states
+
+
+def _launch_backward(
+    combined: Tensor,
+    inputs: Tensor,
+    states: Tensor,
+    terminals: Tensor,
+    grad_outputs: Tensor,
+    *,
+    scan: type[TritonScan],
+    block: int,
+    num_warps: int,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Launch the backward kernel; return the gate, input and initial-carry gradients."""
+    batch, time, width = inputs.shape
+    grad_combined, grad_inputs, grad_initial = _fake_backward(
+        combined,
+        inputs,
+        states,
+        terminals,
+        grad_outputs,
+        block=block,
+        num_warps=num_warps,
+    )
+    count = batch * width
+    _kernels(**scan.helpers).backward[(triton.cdiv(count, block),)](
+        combined,
+        inputs,
+        states,
+        terminals,
+        grad_outputs,
+        grad_combined,
+        grad_inputs,
+        grad_initial,
+        count,
+        time,
+        width,
+        block=block,
+        num_warps=num_warps,
+        **scan.launch_options,
+    )
+    return grad_combined, grad_inputs, grad_initial
+
+
+def _fake_forward(
+    combined: Tensor,
+    inputs: Tensor,
+    initial: Tensor,
+    terminals: Tensor,
+    *,
+    block: int,
+    num_warps: int,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Allocate the forward's outputs, final carry and per-step carries."""
+    del combined, terminals, block, num_warps
+    return (
+        torch.empty_like(inputs),
+        torch.empty_like(initial),
+        torch.empty_like(inputs, dtype=initial.dtype),
+    )
+
+
+def _fake_backward(
+    combined: Tensor,
+    inputs: Tensor,
+    states: Tensor,
+    terminals: Tensor,
+    grad_outputs: Tensor,
+    *,
+    block: int,
+    num_warps: int,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Allocate the gate, input and initial-carry gradients."""
+    del terminals, grad_outputs, block, num_warps
+    return (
+        torch.empty_like(combined),
+        torch.empty_like(inputs),
+        states.new_empty((states.shape[0], states.shape[2])),
     )
 
 

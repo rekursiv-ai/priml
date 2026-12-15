@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from typing import cast
 
-from torch import Tensor
+from torch import Tensor, nn
 
 import pytest
 import torch
 
 from priml.baselines.sudoku import latent_recursion
+from priml.baselines.sudoku.hypotheses import HypothesisRecursion
 from priml.baselines.sudoku.latent_recursion import (
     LatentRecursion,
     _corrected,
@@ -20,10 +21,12 @@ from priml.baselines.sudoku.latent_recursion import (
 )
 from priml.cost import cost
 from priml.model.attention.attention import Attention
+from priml.model.attention.kernel import SdpaNaive
 from priml.model.init import truncated_normal
 from priml.model.norm import RMSNorm
 from priml.model.prefix import SparsePuzzleEmbedding
 from priml.model.swiglu import SwiGLU
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -53,12 +56,6 @@ def _config(**overrides: object) -> LatentRecursion.Config:
 def test_finalized_config_pprint() -> None:
     """Pins every recipe default the block factory sets, after propagation."""
     assert_pprint_golden(test_file=__file__, name="latent_recursion", config=_config())
-
-
-def test_config_cost_prices_the_full_grid_and_prefix() -> None:
-    config = _config().finalize()
-    priced = config.cost(batch_size=2, dtype=None)
-    assert priced.params > 0
 
 
 def test_config_finalizes_recipe_and_rejects_invalid_geometry() -> None:
@@ -172,6 +169,25 @@ def test_forward_returns_grid_logits_and_consumes_feedback() -> None:
     assert output["q_halt"].shape == (2,)
     assert not output["z_slow"].requires_grad
     assert model._feedback_ids is None
+
+
+def test_stashed_feedback_feeds_exactly_the_next_forward() -> None:
+    """``set_feedback`` acts as ``feedback_ids`` would, once."""
+    model = _config(feedback_init_std=1.0).make().eval()
+    inputs = torch.tensor([[1, 2, 3, 1, 4, 2], [3, 1, 2, 4, 1, 3]])
+    identifiers = torch.tensor([0, 1])
+    z_slow, z_fast = model.init_z(2)
+    feedback = torch.tensor([[2, 1, 3, 2, 1, 4], [1, 2, 3, 1, 2, 3]])
+    plain = model(inputs, z_slow, z_fast, identifiers)["logits"]
+    explicit = model(inputs, z_slow, z_fast, identifiers, feedback)["logits"]
+    assert not torch.equal(explicit, plain)
+
+    model.set_feedback(feedback)
+    stashed = model(inputs, z_slow, z_fast, identifiers)["logits"]
+    after = model(inputs, z_slow, z_fast, identifiers)["logits"]
+
+    assert torch.equal(stashed, explicit)
+    assert torch.equal(after, plain)
 
 
 def test_forward_requires_puzzle_ids_and_act_step_has_expected_keys() -> None:
@@ -779,38 +795,13 @@ def test_constructor_uses_corrected_head_initializer(
     assert calls[0] == (5, 12)
 
 
-def test_runtime_puzzle_embedding_is_the_shared_module_the_cost_prices() -> None:
+def test_runtime_puzzle_embedding_is_the_shared_module() -> None:
     """A vector narrower than the model pads to whole model-width tokens."""
     model = _config(puzzle_emb_ndim=5).make()
     assert isinstance(model.puzzle_emb, SparsePuzzleEmbedding)
     table = model.puzzle_emb.config
     assert (table.channels_out, table.num_tokens, table.channels_token) == (5, 2, 12)
-    priced = cost(table, seq_len=1, batch_size=3, dtype=None)
-    assert priced["flops", "primal", "elementwise"].sum() == 3 * 2 * 12
     assert "puzzle_emb.weights" in model.state_dict()
-
-
-def test_config_cost_requires_finalized_block() -> None:
-    config = _config()
-    config.block = None
-
-    with pytest.raises(ValueError, match=r"^cost\(\) needs a finalized config\.$"):
-        config.cost(batch_size=2, dtype=torch.float32)
-
-
-def test_config_cost_includes_optional_factored_positions() -> None:
-    with_positions = _config().finalize().cost(batch_size=2, dtype=torch.float32)
-    without_positions = (
-        _config(pos2d_grid_shape=None)
-        .finalize()
-        .cost(batch_size=2, dtype=torch.float32)
-    )
-
-    assert (
-        with_positions["flops", "primal"].sum()
-        > without_positions["flops", "primal"].sum()
-    )
-    assert with_positions.params > without_positions.params
 
 
 def test_rope_follows_an_explicit_attention_head_width() -> None:
@@ -906,6 +897,52 @@ def test_model_without_optional_embeddings_uses_plain_grid_sequence() -> None:
     assert model.embed_pos_box is None
     logits = output["logits"]
     assert logits.shape == (2, 6, 5)
+
+
+def test_unfilled_recursion_geometry_is_rejected() -> None:
+    with pytest.raises(ValueError, match="vocabulary and grid shape"):
+        LatentRecursion.Config().make()
+
+
+@pytest.mark.parametrize("config_class", [LatentRecursion, HypothesisRecursion])
+def test_latent_recursion_traces_and_runs_on_its_input_s_device(
+    config_class: type[LatentRecursion],
+) -> None:
+    config = config_class.Config()
+    config.vocab_size = 5
+    config.puzzle_grid_shape = (12,)
+    config.pos2d_grid_shape = (3, 4)
+    config.pos2d_box_shape = (3, 2)
+    config.channels_in = 8
+    config.num_layers = 1
+    config.num_heads = 2
+    config.slow_cycles = 2
+    config.fast_cycles = 1
+    config.num_puzzle_identifiers = 4
+    config.puzzle_emb_len = 5
+    config.puzzle_emb_batch_size = 3
+    config.compile = False
+    config.dtype = None
+    config.block = recipe_block()
+    assert isinstance(config.block.attn, Attention.Config)
+    config.block.attn.attn_kernel = SdpaNaive.Config()
+    assert isinstance(config.block.ffn, SwiGLU.Config)
+    config.block.ffn.round_to = 2
+    final = config.finalize()
+    model = final.make()
+    tokens = torch.randint(0, 5, (3, 12))
+    z_slow, z_fast = model.init_z(3)
+    traced = cost(final, tokens, z_slow, z_fast, torch.tensor([1, 2, 3]), tokens)
+    assert traced.params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, tokens, _run_recursion)
+
+
+def _run_recursion(module: nn.Module, tokens: Tensor) -> Tensor:
+    assert isinstance(module, LatentRecursion)
+    z_slow, z_fast = module.init_z(3)
+    identifiers = torch.tensor([1, 2, 3], device=tokens.device)
+    out = module(tokens, z_slow, z_fast, identifiers, feedback_ids=tokens)
+    return out["logits"].sum() + out["q_halt"].sum()
 
 
 if __name__ == "__main__":

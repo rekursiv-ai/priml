@@ -18,7 +18,6 @@ else:
 from configgle import PartialConfig
 
 from priml.baselines.motor_imagery.campaign import MotorImageryCampaign
-from priml.baselines.motor_imagery.data import NUM_CLASSES
 from priml.baselines.motor_imagery.folds import FixedCohort, GroupedFolds
 from priml.baselines.motor_imagery.metric import EEGAccuracy
 from priml.baselines.motor_imagery.model import (
@@ -85,7 +84,6 @@ def exp000() -> MotorImageryCampaign.Config:
     optimizer.optimizers = [adamw]
     objective = validation.step.loss = SimpleLoss.Config()
     objective.loss_fn = partial(cross_entropy_off_target, smoothing=0.05)
-    objective.channels_out = NUM_CLASSES
     schedule = validation.step.lr_schedule = RecursiveCosine.Config()
     schedule.T_max = 18
     schedule.eta_min = 1e-5

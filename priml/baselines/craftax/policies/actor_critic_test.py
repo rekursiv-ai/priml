@@ -10,8 +10,9 @@ import pytest
 import torch
 
 from priml.baselines.craftax.policies.actor_critic import ActorCritic
+from priml.cost import cost
 from priml.model.linear import Linear
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 def test_the_default_config_is_craftax_baselines_geometry() -> None:
@@ -70,9 +71,9 @@ def test_a_feature_is_refused_by_both_forwards() -> None:
     observations = torch.randn(5, 6)
     state = model.initial_state(5)
     feature = torch.zeros(5, 2)
-    with pytest.raises(ValueError, match="reads no feature"):
+    with pytest.raises(ValueError, match=r"^ActorCritic reads no feature$"):
         model.forward_fused(observations, state, None, features=feature)
-    with pytest.raises(ValueError, match="reads no feature"):
+    with pytest.raises(ValueError, match=r"^ActorCritic reads no feature$"):
         model.forward_sequence(
             # One observation over a window of 3 steps: a time axis of 1, expanded.
             observations.reshape(5, 1, 6).expand(5, 3, 6),
@@ -165,29 +166,37 @@ def test_the_towers_draw_different_weights() -> None:
     assert not torch.equal(actor.weight, critic.weight)
 
 
-def test_a_tower_needs_a_layer() -> None:
+def test_a_tower_needs_a_layer_and_one_is_enough() -> None:
     config = _tiny()
+    config.num_layers = 1
+    model = config.make()
+    assert [len(model.actor), len(model.critic)] == [2, 2]
     config.num_layers = 0
     with pytest.raises(ValueError, match="num_layers"):
         config.make()
 
 
-def test_the_cost_prices_both_towers_as_torch_runs_them() -> None:
-    """The observations take no gradient, so each first layer forms its weight's alone."""
-    assert_cost_matches_torch(
-        _tiny(),
-        build_input=lambda: torch.randn(2, 5, 6),
-        run=_window_sum,
-        seq_len=5,
-        batch_size=2,
-        dtype=None,
+def test_the_carry_is_made_where_asked_and_the_auxiliary_loss_stays_fp32() -> None:
+    config = _tiny()
+    config.dtype = torch.float64
+    model = config.make()
+    assert model.initial_state(5, device="meta").device.type == "meta"
+    window, _, auxiliary = model.forward_sequence(
+        torch.randn(5, 3, 6),
+        model.initial_state(5),
+        torch.zeros(5, 3),
     )
+    assert window.dtype == torch.float64
+    assert auxiliary.dtype == torch.float32
 
 
-def _window_sum(model: nn.Module, observations: Tensor) -> Tensor:
-    """Sum a window's fused rows."""
-    assert isinstance(model, ActorCritic)
-    return model(observations).sum()
+def test_the_towers_are_placed_and_trace() -> None:
+    config = _tiny()
+    observations = torch.randn(2, 5, 6)
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert cost(config, observations).params == params
+    assert_forward_placed(module, observations)
 
 
 def _widths(tower: nn.ModuleList) -> list[int]:

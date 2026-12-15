@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 
-from torch import nn
+from torch import Tensor, nn
 
 import pytest
 import torch
@@ -16,6 +16,7 @@ from priml.baselines.mlsbench.dl.multitask.losses import (
     UncertaintyLoss,
     graph_leaves,
 )
+from priml.testing.devices import Unchecked, assert_forward_placed
 
 
 def test_sum_adds_the_two_losses() -> None:
@@ -95,6 +96,36 @@ def test_pcgrad_projects_conflicting_gradients_off_each_other() -> None:
     assert torch.equal(w.grad, p0 + p1)
 
 
+def test_pcgrad_differentiates_both_losses_through_a_shared_graph() -> None:
+    """Both losses read ``h``; their gradients ``2 w`` and ``4 w`` agree and sum."""
+    w = torch.tensor([1.0, 2.0, 3.0], requires_grad=True)
+    h = w * w
+    PCGrad.Config().make()(h.sum(), (h * 2).sum(), 0, 3).backward()
+    assert w.grad is not None
+    assert torch.equal(w.grad, 6 * w.detach())
+
+
+def test_graph_leaves_keeps_walking_past_a_node_already_seen() -> None:
+    """The product ``h * q`` lists ``h``, seen through the first term, before ``q``."""
+    w = torch.tensor([1.0, 2.0], requires_grad=True)
+    q = torch.tensor([3.0, 4.0], requires_grad=True)
+    h = w * 2
+    leaves = graph_leaves((h * 3).sum() + (h * q).sum())
+    assert len(leaves) == 2
+    assert leaves[0] is w
+    assert leaves[1] is q
+
+
+def test_graph_leaves_finds_every_leaf_of_a_long_chain() -> None:
+    """A long walk frees no node wrapper early, so no address names two nodes."""
+    weights = [torch.tensor([1.0, 2.0], requires_grad=True) for _ in range(64)]
+    x = torch.ones(2)
+    for weight in weights:
+        x = torch.tanh(x * weight) + weight
+    leaves = graph_leaves(x.sum())
+    assert sorted(id(leaf) for leaf in leaves) == sorted(id(w) for w in weights)
+
+
 def test_pcgrad_keeps_the_leaves_of_its_first_call() -> None:
     a = torch.tensor(1.0, requires_grad=True)
     b = torch.tensor(2.0, requires_grad=True)
@@ -125,26 +156,46 @@ def test_graph_leaves_finds_every_parameter_once_in_walk_order() -> None:
 
 
 @pytest.mark.parametrize(
-    ("config", "params"),
-    [
-        (SumLoss.Config(), 0),
-        (UncertaintyLoss.Config(), 2),
-        (DynamicWeightAverage.Config(), 0),
-        (PCGrad.Config(), 0),
-    ],
-    ids=["sum", "uncertainty", "dwa", "pcgrad"],
+    "config",
+    [SumLoss.Config(), UncertaintyLoss.Config(), DynamicWeightAverage.Config()],
+    ids=["sum", "uncertainty", "dwa"],
 )
-def test_every_combination_costs_a_few_scalar_ops_and_owns_its_parameters(
-    config: SumLoss.Config
-    | UncertaintyLoss.Config
-    | DynamicWeightAverage.Config
-    | PCGrad.Config,
-    params: int,
+def test_each_scalar_combination_makes_its_tensors_on_the_losses_device(
+    config: SumLoss.Config | UncertaintyLoss.Config | DynamicWeightAverage.Config,
 ) -> None:
-    cost = config.cost(batch_size=7, dtype=None)
-    assert cost.params == params == sum(p.numel() for p in config.make().parameters())
-    assert cost == config.cost(batch_size=128, dtype=None)  # O(1) in the batch.
-    assert cost["flops", "primal", "matmul"].sum() == 0
+    """The step is one after the first epoch.
+
+    ``DynamicWeightAverage`` weights by its history only then, so it is given
+    one first.
+    """
+
+    def run_loss(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
+        assert isinstance(module, SumLoss | UncertaintyLoss | DynamicWeightAverage)
+        if isinstance(module, DynamicWeightAverage):
+            module.set_extra_state(torch.stack(inputs).detach() + 1)
+        return module(inputs[0], inputs[1], 1, 3)
+
+    assert_forward_placed(
+        config.make(),
+        (torch.tensor(2.0, requires_grad=True), torch.tensor(4.0, requires_grad=True)),
+        run_loss,
+    )
+
+
+def test_pcgrad_makes_its_tensors_on_the_losses_device() -> None:
+    def conflicting_losses(module: nn.Module, w: Tensor) -> Tensor:
+        assert isinstance(module, PCGrad)
+        return module((w * w).sum(), -w.sum(), 1, 3)
+
+    assert_forward_placed(
+        PCGrad.Config().make(),
+        torch.full((3,), 2.0, dtype=torch.float64, requires_grad=True),
+        conflicting_losses,
+        unchecked=Unchecked(
+            operation="torch.autograd",
+            reason="PCGrad takes each task's gradient inside its forward.",
+        ),
+    )
 
 
 if __name__ == "__main__":

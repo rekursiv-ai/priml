@@ -19,14 +19,6 @@ from configgle import Fig
 from torch import Tensor, nn
 from torch.nn import functional
 
-import torch
-
-from priml.baselines.mlsbench.dl.vision.model import BatchNorm, norm_cost
-from priml.cost import Cost, cost, elementwise_cost, matmul_cost
-from priml.model.conv import conv_cost
-from priml.model.pool import avg_pool_cost, max_pool_cost
-from priml.model.swiglu import relu
-
 
 class VGG(nn.Module):
     """Convolution stages, a global average pool and a dropout classifier."""
@@ -56,97 +48,6 @@ class VGG(nn.Module):
 
         dropout: float = 0.5
         """Probability each hidden classifier unit is zeroed in training."""
-
-        image_size: int = 32
-        """Side of the square input image, which the cost is spread over."""
-
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost every stage, the global pool and the classifier.
-
-            Args:
-              batch_size: Images in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to the norms.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes and ownership.
-
-            """
-            side, channels, total = self.image_size, self.channels_in, Cost()
-            for stage in self.channels_hidden:
-                for width in stage:
-                    total += (
-                        conv_cost(
-                            channels_in=channels,
-                            channels_out=width,
-                            kernel_size=3,
-                            ndim=2,
-                            groups=1,
-                            bias=True,
-                            input_grid=(side, side),
-                            batch_size=batch_size,
-                            padding=1,
-                            dtype=dtype,
-                        )
-                        + norm_cost(
-                            BatchNorm,
-                            channels=width,
-                            side=side,
-                            batch_size=batch_size,
-                            dtype=dtype,
-                            **kwargs,
-                        )
-                        + cost(relu, channels=width * batch_size * side**2, dtype=dtype)
-                    )
-                    channels = width
-                side //= 2
-                total += max_pool_cost(
-                    channels=channels,
-                    kernel_size=2,
-                    rows=batch_size * side**2,
-                    dtype=dtype,
-                )
-            total += avg_pool_cost(
-                channels=channels,
-                positions=side**2,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            for width in self.channels_head:
-                total += (
-                    matmul_cost(
-                        channels_in=channels,
-                        channels_out=width,
-                        bias=True,
-                        rows=batch_size,
-                        dtype=dtype,
-                    )
-                    + cost(relu, channels=width * batch_size, dtype=dtype)
-                    # A Bernoulli draw and a scaled mask multiply forward; the
-                    # mask multiply back.
-                    + elementwise_cost(
-                        primal=2 * width * batch_size,
-                        adjoint=width * batch_size,
-                        channels=width,
-                        rows=batch_size,
-                        dtype=dtype,
-                        inputs=2,
-                    )
-                )
-                channels = width
-            return total + matmul_cost(
-                channels_in=channels,
-                channels_out=self.channels_out,
-                bias=True,
-                rows=batch_size,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

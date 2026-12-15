@@ -18,8 +18,6 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, nbytes, reduction_cost, resolve_dtype
-
 
 class ResidualMix(nn.Module):
     """``running[i] * x + original[i] * x0``, per layer."""
@@ -27,12 +25,6 @@ class ResidualMix(nn.Module):
     class Config(Fig["ResidualMix"]):
         num_layers: int = -1
         """Layers being mixed; -1 inherits from the stack."""
-
-        channels_in: int = -1
-        """Width of the rows being mixed; -1 inherits from the stack.
-
-        Workload geometry for costing, not a parameter shape: each scalar
-        weight multiplies a whole row of this width."""
 
         running: float = 1.0
         """Initial weight on the running stream.
@@ -46,73 +38,6 @@ class ResidualMix(nn.Module):
         Small but nonzero: the path has to exist from step one for its weight
         to receive a gradient, while starting near zero keeps a fresh stack
         close to a plain residual network."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count two weighted streams over every layer at ``channels_in``.
-
-            Each scalar weight multiplies a whole row, so its gradient reduces
-            over ``channels_in`` per row before the primitive's reduction over
-            rows.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            Raises:
-              ValueError: ``channels_in`` was never inherited.
-
-            """
-            del kwargs
-            if self.channels_in <= 0:
-                raise ValueError(
-                    "ResidualMix.cost needs channels_in; the stack sets it.",
-                )
-            rows = seq_len * batch_size
-            dt = resolve_dtype(dtype)
-            width = self.channels_in * self.num_layers
-            params = 2 * self.num_layers
-            return (
-                Cost(
-                    cells={
-                        ("flops", "primal", "elementwise", dt): 3 * width * rows,
-                        ("flops", "adjoint", "elementwise", dt): 4 * width * rows,
-                        ("bytes", "primal", "elementwise", dt): nbytes(
-                            7 * width * rows + params,
-                            dt,
-                        ),
-                        ("bytes", "adjoint", "elementwise", dt): nbytes(
-                            10 * width * rows + params,
-                            dt,
-                        ),
-                    },
-                    params=params,
-                    params_active=params,
-                )
-                + reduction_cost(
-                    input_elements=params * self.channels_in * rows,
-                    output_groups=params * rows,
-                    dtype=dt,
-                    phase="adjoint",
-                )
-                + reduction_cost(
-                    input_elements=params * rows,
-                    output_groups=params,
-                    dtype=dt,
-                    phase="adjoint",
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

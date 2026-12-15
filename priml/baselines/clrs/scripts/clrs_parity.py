@@ -25,6 +25,14 @@ weights, and points from a few integers, so that ties, zero sums, and
 collinear points occur -- comparing every probe and every argument after the
 call.
 
+MODEL: their eager JAX from their initial weights, copied into ours, on their
+batches: the forward, the gradient, five updates, and ``evaluate`` on their
+predictions, at their width and depth with batches of 4.
+
+A saved reference record under ``--out`` is valid only on the host that made
+it: their float32 kernels round differently on another CPU. After a hardware
+change, pass ``--rerun`` so the reference is measured again before comparing.
+
 Examples:
   clrs_parity.py data
   clrs_parity.py data --algorithms bfs dfs

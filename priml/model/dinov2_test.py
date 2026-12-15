@@ -21,12 +21,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def test_frozen_teacher_cost_has_no_backward_work() -> None:
-    estimate = DinoV2Teacher.Config().cost(batch_size=2, dtype=torch.float32)
-    assert estimate["flops", "primal", "matmul", torch.float32] > 0
-    assert estimate["flops", "adjoint", "matmul", torch.float32] == 0
-
-
 def test_rank_zero_populates_hub_before_other_ranks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -60,13 +54,6 @@ def test_rank_zero_populates_hub_before_other_ranks(
         is encoder
     )
     assert events == ["load:0", "broadcast:0", "broadcast:1", "load:1"]
-
-
-def test_dino_cost_rejects_unknown_variant() -> None:
-    config = DinoV2Teacher.Config()
-    config.variant = "tiny"
-    with pytest.raises(ValueError, match="no cost model"):
-        config.cost(batch_size=2, dtype=torch.float32)
 
 
 def test_dino_teacher_requires_patch_aligned_image_size() -> None:

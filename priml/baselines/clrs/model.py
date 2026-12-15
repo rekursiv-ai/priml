@@ -17,7 +17,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
 from typing import TYPE_CHECKING, Final, cast, override
 
 from configgle import Fig
@@ -27,7 +26,6 @@ import numpy as np
 import torch
 
 from priml.baselines.clrs.specs import Location, Type
-from priml.cost import Cost, elementwise_cost, matmul_cost, reduction_cost
 
 
 if TYPE_CHECKING:
@@ -201,109 +199,6 @@ class Pgn(Processor):
         gated: bool = True
         """Gate the update against the old hidden state (``gated``)."""
 
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            nb_nodes: int,
-            edge_grad: bool,
-            graph_grad: bool,
-            triplet_grad: bool,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one message-passing step and its adjoint.
-
-            Args:
-              batch_size: Graphs in the invocation.
-              nb_nodes: Nodes per graph.
-              edge_grad: The edge features need a gradient (an encoder made them).
-              graph_grad: The graph features need a gradient.
-              triplet_grad: The triplet messages are read downstream, so their
-                layers run backward too; otherwise forward only.
-              dtype: Activation dtype.
-              **kwargs: Unconsumed bus messages.
-
-            Returns:
-              cost: Every linear's matmuls; the norm's and the gate's elementwise work.
-
-            """
-            del kwargs
-            c, t = self.channels, self.nb_triplet_fts
-            nodes = batch_size * nb_nodes
-            edges = nodes * nb_nodes
-
-            linear = partial(linear_cost, dtype=dtype)
-            total = (
-                linear(2 * c, c, nodes, grad=True).tile(3, copies=3)  # m_1, m_2, o1.
-                + linear(c, c, edges, grad=edge_grad)  # m_e.
-                + linear(c, c, batch_size, grad=graph_grad)  # m_g.
-                + linear(c, c, edges, grad=True).tile(2, copies=2)  # `mlp`.
-                + linear(c, c, nodes, grad=True)  # o2.
-                # Messages: four broadcast adds, two ReLUs, the masked max.
-                + elementwise_cost(
-                    primal=6 * edges * c,
-                    adjoint=4 * edges * c,
-                    channels=c,
-                    rows=edges,
-                    dtype=dtype,
-                )
-                + reduction_cost(
-                    input_elements=edges * c,
-                    output_groups=nodes * c,
-                    dtype=dtype,
-                )
-            )
-            if t:
-                layers = (
-                    linear(2 * c, t, nodes, grad=True).tile(3, copies=3)
-                    + linear(c, t, edges, grad=edge_grad).tile(3, copies=3)
-                    + linear(c, t, batch_size, grad=graph_grad)
-                    + linear(t, c, edges, grad=True)  # o3.
-                )
-                if not triplet_grad:
-                    layers = layers.only("primal") + Cost(
-                        params=layers.params,
-                        params_active=layers.params_active,
-                    )
-                total += (
-                    layers
-                    + elementwise_cost(
-                        primal=6 * edges * nb_nodes * t,
-                        adjoint=6 * edges * nb_nodes * t * int(triplet_grad),
-                        channels=t,
-                        rows=edges * nb_nodes,
-                        dtype=dtype,
-                    )
-                    + reduction_cost(
-                        input_elements=edges * nb_nodes * t,
-                        output_groups=edges * t,
-                        dtype=dtype,
-                    )
-                )
-            if self.use_ln:
-                total += elementwise_cost(
-                    primal=8 * nodes * c,
-                    adjoint=12 * nodes * c,
-                    channels=c,
-                    params=2 * c,
-                    rows=nodes,
-                    dtype=dtype,
-                )
-            if self.gated:
-                total += (
-                    linear(2 * c, c, nodes, grad=True)
-                    + linear(c, c, nodes, grad=True).tile(2, copies=2)
-                    + elementwise_cost(
-                        primal=6 * nodes * c,
-                        adjoint=8 * nodes * c,
-                        channels=c,
-                        rows=nodes,
-                        dtype=dtype,
-                    )
-                )
-            return total
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.adjacency = config.adjacency
@@ -373,37 +268,6 @@ class Pgn(Processor):
             gate = torch.sigmoid(gate3(torch.relu(gate1(z) + gate2(msgs))))
             ret = ret * gate + hidden * (1 - gate)
         return ret, tri_msgs
-
-
-def linear_cost(
-    width_in: int,
-    width_out: int,
-    rows: int,
-    *,
-    grad: bool,
-    dtype: torch.dtype | None,
-) -> Cost:
-    """Cost one biased linear over ``rows`` rows, as :func:`haiku_linear` builds it.
-
-    Args:
-      width_in: Input width.
-      width_out: Output width.
-      rows: Rows the layer is applied to.
-      grad: Its input needs a gradient, so the adjoint has an input matmul.
-      dtype: Activation dtype.
-
-    Returns:
-      cost: Its matmuls, bias, and parameters.
-
-    """
-    return matmul_cost(
-        channels_in=width_in,
-        channels_out=width_out,
-        bias=True,
-        rows=rows,
-        dtype=dtype,
-        input_grad=grad,
-    )
 
 
 def _triplet_msgs(

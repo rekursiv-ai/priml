@@ -8,8 +8,7 @@ ImageNetTrainLoop(
         │   model=TorchvisionResNet.Config(
         │       arch=PartialConfig(torchvision.models.resnet.resnet50),
         │       channels_out=1_000,
-        │       use_blurpool=True,
-        │       image_size=(160, 160)
+        │       use_blurpool=True
         │   ),
         │   optimizer=CompositeOptimizer.Config(
         │       optimizers=[
@@ -33,8 +32,7 @@ ImageNetTrainLoop(
         │   loss=SimpleLoss.Config(
         │       loss_fn=priml.loss.simple_loss.bce_with_logits,
         │       target_key='label',
-        │       kwargs={'reduction': 'none'},
-        │       channels_out=-1
+        │       kwargs={'reduction': 'none'}
         │   ),
         │   accumulate_grad_batches=1,
         │   drop_partial_accumulation_on_epoch_end=True,

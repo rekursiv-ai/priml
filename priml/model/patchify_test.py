@@ -9,11 +9,11 @@ from typing import Final, cast
 import pytest
 import torch
 
-from priml.cost import Cost
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.patchify import Patchify, Unpatchify
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -58,6 +58,7 @@ def test_patchify_2d():
     x = torch.randn(2, 3, 4, 6)
     out = m(x)
     assert out.shape == (2, 18, 2, 2)
+    assert (m.channels_in, m.channels_out) == (3, 18)
 
 
 def test_unpatchify_2d():
@@ -65,6 +66,7 @@ def test_unpatchify_2d():
     x = torch.randn(2, 18, 4, 5)
     out = m(x)
     assert out.shape == (2, 3, 8, 15)
+    assert (m.channels_in, m.channels_out) == (18, 3)
 
 
 def test_patchify_roundtrip():
@@ -84,6 +86,19 @@ def test_patchify_channels():
     assert ucfg.channels_in == 18
     reverse_unpatch = Unpatchify.Config(channels_in=18, patch_size=[2, 3]).finalize()
     assert reverse_unpatch.channels_out == 3
+    assert isinstance(reverse.channels_in, int)
+    assert isinstance(reverse_unpatch.channels_out, int)
+
+
+@pytest.mark.parametrize("config_type", [Patchify.Config, Unpatchify.Config])
+def test_a_patch_config_with_no_width_stays_unset(
+    config_type: type[Patchify.Config | Unpatchify.Config],
+) -> None:
+    """Only ``-1`` means unset; with neither width given there is nothing to infer."""
+    config = config_type()
+    config.patch_size = [2, 3]
+    finalized = config.finalize()
+    assert (finalized.channels_in, finalized.channels_out) == (-1, -1)
 
 
 def test_patchify_rejects_inconsistent_channel_boundaries() -> None:
@@ -98,20 +113,6 @@ def test_patchify_rejects_channels_indivisible_by_patch() -> None:
         Patchify.Config(channels_out=7, patch_size=[2, 3]).finalize()
     with pytest.raises(ValueError, match="channels_in=7 must be divisible"):
         Unpatchify.Config(channels_in=7, patch_size=[2, 3]).finalize()
-
-
-@pytest.mark.parametrize(
-    "config",
-    [
-        Patchify.Config(channels_in=3, patch_size=[1, 1]),
-        Unpatchify.Config(channels_out=3, patch_size=[1, 1]),
-    ],
-    ids=["patchify", "unpatchify"],
-)
-def test_unit_patch_costs_nothing(config: Patchify.Config | Unpatchify.Config) -> None:
-    """A 1x1 patch is the identity reshape, so it moves no payload."""
-    final = config.finalize()
-    assert final.cost(seq_len=4, batch_size=2, dtype=None) == Cost()
 
 
 def test_patchify_forward_accepts_messages_and_rejects_positional_extras():
@@ -135,6 +136,9 @@ def test_patchify_rejects_degenerate_patch_size():
             _ = Patchify.Config(channels_in=3, patch_size=bad).make()
         with pytest.raises(ValueError, match="patch_size"):
             _ = Unpatchify.Config(channels_out=3, patch_size=bad).make()
+    with pytest.raises(ValueError, match="at least one axis") as empty:
+        _ = Patchify.Config(channels_in=3, patch_size=list[int]()).make()
+    assert empty.value.args == ("patch_size must name at least one axis.",)
 
 
 @pytest.mark.parametrize(
@@ -145,27 +149,13 @@ def test_patchify_rejects_degenerate_patch_size():
     ],
     ids=["patchify", "unpatchify"],
 )
-def test_patchify_cost_counts_payload_reordering(
+def test_patchify_copies_traces_and_follows_its_input_device(
     config: Patchify.Config | Unpatchify.Config,
     shape: tuple[int, ...],
 ) -> None:
-    """The permute/reshape copies payloads but owns and multiplies nothing."""
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(*shape, requires_grad=True),
-        seq_len=2 * 2,
-        batch_size=2,
-        dtype=None,
-    )
-    moved_elements = 2 * 144
-    f32 = torch.float32
-    moved_bytes = moved_elements * f32.itemsize
-    assert analytical == Cost(
-        cells={
-            ("bytes", "primal", "selection", f32): moved_bytes,
-            ("bytes", "adjoint", "selection", f32): moved_bytes,
-        },
-    )
+    image = torch.randn(*shape, requires_grad=True)
+    assert cost(config, image).params == 0
+    assert_forward_placed(config.copy_tree().finalize().make(), image)
     source = torch.randn(*shape)
     assert config.make()(source).data_ptr() != source.data_ptr()
 

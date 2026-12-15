@@ -10,9 +10,6 @@ import math
 from configgle import Fig
 from torch import Tensor, nn
 
-import torch
-
-from priml.cost import Cost, traffic
 from priml.math.pixel import patchify, unpatchify
 
 
@@ -57,41 +54,6 @@ class Patchify(nn.Module):
                     f"channels_in={self.channels_in} * prod(patch_size)={factor}.",
                 )
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one materialized payload permutation per patch, without FLOPs.
-
-            The geometry is patch positions in both directions. Nontrivial
-            patches assume a copy; degenerate spatial shapes may permit views.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del kwargs
-            if math.prod(self.patch_size) == 1:
-                return Cost()
-            moved = 2 * seq_len * batch_size * max(self.channels_in, self.channels_out)
-            dt = dtype
-            return traffic("primal", "selection", elements=moved, dtype=dt) + traffic(
-                "adjoint",
-                "selection",
-                elements=moved,
-                dtype=dt,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -143,41 +105,6 @@ class Unpatchify(nn.Module):
                     f"channels_out={self.channels_out} * prod(patch_size)={factor}.",
                 )
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one materialized payload permutation per patch, without FLOPs.
-
-            The geometry is patch positions in both directions. Nontrivial
-            patches assume a copy; degenerate spatial shapes may permit views.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del kwargs
-            if math.prod(self.patch_size) == 1:
-                return Cost()
-            moved = 2 * seq_len * batch_size * max(self.channels_in, self.channels_out)
-            dt = dtype
-            return traffic("primal", "selection", elements=moved, dtype=dt) + traffic(
-                "adjoint",
-                "selection",
-                elements=moved,
-                dtype=dt,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

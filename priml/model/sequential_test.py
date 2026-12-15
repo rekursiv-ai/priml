@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final
+from typing import Final, Self, override
+
+from configgle import Fig
+from torch import Tensor, nn
 
 import pytest
 import torch
 
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.attention.attention import Attention
 from priml.model.conv import Conv2d
@@ -21,14 +24,122 @@ from priml.model.special import Skip
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-def test_spatial_cost_accounts_for_a_global_pool_before_an_affine() -> None:
+class _Probe(nn.Module):
+    """A width-less element whose config counts its finalizations."""
+
+    class Config(Fig["_Probe"]):
+        finalize_calls: int = 0
+        """How often ``finalize`` ran on this config."""
+
+        @override
+        def finalize(self) -> Self:
+            self.finalize_calls += 1
+            return super().finalize()
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+
+    def reset_parameters(self) -> None:
+        """Nothing to reset."""
+
+    @override
+    def forward(self, x: Tensor, **kwargs: object) -> Tensor:
+        del kwargs
+        return x
+
+
+def test_finalize_skips_a_width_less_element_and_finalizes_it_once() -> None:
+    """A width-less element takes no width and hands none to the next one."""
+    config = Sequential.Config()
+    config.channels_in = 4
+    config.elements = [
+        Linear.Config(channels_out=6),
+        _Probe.Config(),
+        Linear.Config(channels_out=5),
+    ]
+    finalized = config.finalize()
+    assert isinstance(finalized.elements, list)
+    first, probe, last = finalized.elements
+    assert isinstance(first, Linear.Config)
+    assert isinstance(probe, _Probe.Config)
+    assert isinstance(last, Linear.Config)
+    assert (first.channels_in, first.channels_out) == (4, 6)
+    assert probe.finalize_calls == 1
+    assert (last.channels_in, last.channels_out) == (5, 5)
+    assert (finalized.channels_in, finalized.channels_out) == (4, 5)
+
+
+def test_finalize_leaves_an_already_finalized_element_alone() -> None:
+    config = Sequential.Config()
+    config.elements = [_Probe.Config().finalize()]
+    finalized = config.finalize()
+    assert isinstance(finalized.elements, list)
+    probe = finalized.elements[0]
+    assert isinstance(probe, _Probe.Config)
+    assert probe.finalize_calls == 1
+
+
+def test_finalize_reads_each_width_after_the_element_before_derives_it() -> None:
+    """A norm fills its output width in its own finalize; the next reads that."""
+    config = Sequential.Config()
+    config.channels_in = 4
+    config.elements = [RMSNorm.Config(), Linear.Config(channels_out=6)]
+    finalized = config.finalize()
+    assert isinstance(finalized.elements, list)
+    norm, linear = finalized.elements
+    assert isinstance(norm, RMSNorm.Config)
+    assert isinstance(linear, Linear.Config)
+    assert (norm.channels_in, norm.channels_out) == (4, 4)
+    assert (linear.channels_in, linear.channels_out) == (4, 6)
+
+
+def test_finalize_pushes_the_output_width_into_the_last_element_only() -> None:
+    config = Sequential.Config()
+    config.channels_in = 4
+    config.channels_out = 6
+    config.elements = [Linear.Config(), Linear.Config()]
+    finalized = config.finalize()
+    assert isinstance(finalized.elements, list)
+    first, last = finalized.elements
+    assert isinstance(first, Linear.Config)
+    assert isinstance(last, Linear.Config)
+    assert (first.channels_in, first.channels_out) == (4, 4)
+    assert (last.channels_in, last.channels_out) == (4, 6)
+
+
+def test_finalize_keeps_its_own_boundary_widths_over_its_elements() -> None:
+    config = Sequential.Config()
+    config.channels_in = 4
+    config.channels_out = 6
+    config.elements = [Linear.Config(3, 5)]
+    finalized = config.finalize()
+    assert (finalized.channels_in, finalized.channels_out) == (4, 6)
+
+
+def test_finalize_propagates_a_width_of_one() -> None:
+    config = Sequential.Config()
+    # ``Sequential.Config.finalize`` treats only -1 as unset; one is a width.
+    config.channels_in = 1
+    config.channels_out = 1
+    config.elements = [Linear.Config(channels_out=3), Linear.Config()]
+    finalized = config.finalize()
+    assert isinstance(finalized.elements, list)
+    first, last = finalized.elements
+    assert isinstance(first, Linear.Config)
+    assert isinstance(last, Linear.Config)
+    assert (first.channels_in, first.channels_out) == (1, 3)
+    assert (last.channels_in, last.channels_out) == (3, 1)
+
+
+def test_a_global_pool_before_an_affine_traces_and_follows_its_input_device() -> None:
     config = Sequential.Config(
         channels_in=3,
         channels_out=7,
@@ -37,14 +148,10 @@ def test_spatial_cost_accounts_for_a_global_pool_before_an_affine() -> None:
             Linear.Config(5, 7),
         ],
     )
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 12, 20, requires_grad=True),
-        seq_len=12 * 20,
-        input_grid=(12, 20),
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    module = config.copy_tree().finalize().make()
+    image = torch.randn(2, 3, 12, 20, requires_grad=True)
+    assert cost(config, image).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, image)
 
 
 def test_sequential_config_pprint() -> None:
@@ -223,15 +330,11 @@ def test_the_last_element_takes_the_stacks_output_width() -> None:
 
 def test_output_grid_refuses_an_element_without_declared_geometry() -> None:
     config = Sequential.Config(elements=[SwiGLU.Config(channels_in=4)])
-    with pytest.raises(TypeError, match="declared spatial geometry"):
+    with pytest.raises(
+        TypeError,
+        match=r"^Sequential requires declared spatial geometry\.$",
+    ):
         config.output_grid((4, 5))
-
-
-def test_spatial_cost_refuses_an_element_without_declared_geometry() -> None:
-    config = Sequential.Config(elements=[SwiGLU.Config(channels_in=4)])
-    config = config.copy_tree().finalize()
-    with pytest.raises(TypeError, match="declared spatial geometry"):
-        config.cost(seq_len=20, batch_size=2, dtype=None, input_grid=(4, 5))
 
 
 def test_output_grid_chains_declared_transformations() -> None:
@@ -245,59 +348,28 @@ def test_output_grid_chains_declared_transformations() -> None:
     assert config.output_grid((12, 20)) == (3, 5)
 
 
-def test_sequential_cost_sums_every_expanded_element() -> None:
-    """``repeat`` is expanded by finalize, so each copy is costed once."""
-    config = Sequential.Config(
-        channels_in=4,
-        elements=[RMSNorm.Config(elementwise_affine=True), Linear.Config(4, 4)],
-        repeat=3,
-    )
-    finalized = config.copy_tree().finalize()
-    assert isinstance(finalized.elements, list)
-    assert len(finalized.elements) == 6
-    expected = sum(
-        (
-            cost(element, seq_len=3, batch_size=1, dtype=None)
-            for element in finalized.elements
-        ),
-        Cost(),
-    )
-    assert finalized.cost(seq_len=3, batch_size=1, dtype=None) == expected
-    assert expected.params == 3 * (4 + 4 * 4)
-    assert expected.params == sum(p.numel() for p in config.make().parameters())
-
-
-def test_sequential_cost_matches_torch() -> None:
-    """Every repeated projection is one matmul torch counts; the norms are free."""
+def test_a_repeated_stack_traces_and_follows_its_input_device() -> None:
     config = Sequential.Config(
         channels_in=4,
         elements=[RMSNorm.Config(elementwise_affine=True), Linear.Config(4, 4)],
         repeat=2,
     )
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(3, 4, requires_grad=True),
-        seq_len=3,
-        batch_size=1,
-        dtype=None,
-    )
-    assert analytical["flops", "primal", "matmul"].sum() == 3 * 2 * 2 * 4 * 4
+    module = config.copy_tree().finalize().make()
+    tokens = torch.randn(3, 4, requires_grad=True)
+    assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, tokens)
 
 
 @pytest.mark.parametrize("nested", [False, True])
-def test_spatial_cost_advances_through_every_projection(nested: bool) -> None:
+def test_a_projection_stack_traces_and_follows_its_input_device(nested: bool) -> None:
     first = Conv2d.Config(channels_out=5, kernel_size=2, stride=2, padding=0)
     second = Conv2d.Config(channels_out=7, kernel_size=2, stride=2, padding=0)
     tail = Sequential.Config(elements=[second]) if nested else second
     config = Sequential.Config(channels_in=3, elements=[first, tail])
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 12, 20, requires_grad=True),
-        input_grid=(12, 20),
-        seq_len=12 * 20,
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    module = config.copy_tree().finalize().make()
+    image = torch.randn(2, 3, 12, 20, requires_grad=True)
+    assert cost(config, image).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, image)
 
 
 if __name__ == "__main__":

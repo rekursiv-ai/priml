@@ -6,23 +6,18 @@ from dataclasses import KW_ONLY, field
 from functools import partial
 from typing import TYPE_CHECKING, Self, override
 
-import math
 import re
 
 from configgle import Fig
 from torch import Tensor, nn
 from torch.nn import functional
 
-import torch
-
-from priml.cost import Cost, cost, elementwise_cost, map_cost, set_cost
 from priml.math.custom_types import TensorFn
 from priml.model.conv import Conv2d
 from priml.model.custom_types import HasResetParameters
 from priml.model.init import InitFn, call_init
 from priml.model.linear import Linear
 from priml.model.norm import BatchNorm2d
-from priml.model.pool import avg_pool_cost, max_pool_cost
 from priml.model.state_dict import remap_state_dict, validate_state_dict
 
 
@@ -30,9 +25,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 
-@set_cost(map_cost(primal=1, adjoint=1))
 def relu_inplace(x: Tensor) -> Tensor:
-    """Rectify in place, with its elementwise cost."""
+    """Rectify in place."""
     return functional.relu(x, inplace=True)
 
 
@@ -140,73 +134,6 @@ class ResNetBlock(nn.Module):
             """Return the spatial extents after both residual convolutions."""
             return self.conv2.output_grid(self.conv1.output_grid(input_grid))
 
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count both normalized projections and the actual residual shortcut.
-
-            Args:
-                input_grid: Spatial extents entering the residual block.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Whole training work and independently owned parameters.
-
-            """
-            del kwargs
-            grid = input_grid
-            total = Cost()
-            for projection, norm in (
-                (self.conv1, self.norm1),
-                (self.conv2, self.norm2),
-            ):
-                total += cost(
-                    projection,
-                    input_grid=grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                grid = projection.output_grid(grid)
-                total += cost(
-                    norm,
-                    seq_len=math.prod(grid),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                total += cost(
-                    self.activation,
-                    channels=batch_size * math.prod(grid) * self.channels_out,
-                    dtype=dtype,
-                )
-            if self.projects():
-                total += cost(
-                    self.projection,
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                total += cost(
-                    self.norm_projection,
-                    seq_len=math.prod(grid),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            elements = batch_size * math.prod(grid) * self.channels_out
-            return total + elementwise_cost(
-                primal=elements,
-                adjoint=elements,
-                channels=elements,
-                inputs=2,
-                dtype=dtype,
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.conv1 = config.conv1.make()
@@ -296,40 +223,6 @@ class ResNetStage(nn.Sequential):
             for block in self.block:
                 grid = block.output_grid(grid)
             return grid
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count every residual block at its own grid.
-
-            Args:
-                input_grid: Spatial extents entering the stage.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Whole training work and independently owned parameters.
-
-            """
-            del kwargs
-            assert isinstance(self.block, list)
-            total = Cost()
-            grid = input_grid
-            for block in self.block:
-                total += cost(
-                    block,
-                    input_grid=grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                grid = block.output_grid(grid)
-            return total
 
     def __init__(self, config: Config) -> None:
         assert isinstance(config.block, list)
@@ -421,72 +314,6 @@ class ResNet(nn.Module):
                 width = channels
             self.stage = stages
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the stem, every residual grid and the pooled head.
-
-            Args:
-                input_grid: Spatial extents entering the image stem.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Whole training work and independently owned parameters.
-
-            """
-            del kwargs
-            assert isinstance(self.stage, list)
-            grid = self.stem.output_grid(input_grid)
-            total = cost(
-                self.stem,
-                input_grid=input_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            total += cost(
-                self.norm,
-                seq_len=math.prod(grid),
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            total += cost(
-                self.activation,
-                channels=batch_size * math.prod(grid) * self.stem.channels_out,
-                dtype=dtype,
-            )
-            grid = tuple((extent + 1) // 2 for extent in grid)
-            total += max_pool_cost(
-                channels=self.stem.channels_out,
-                kernel_size=3,
-                rows=batch_size * math.prod(grid),
-                dtype=dtype,
-            )
-            for stage in self.stage:
-                total += cost(
-                    stage,
-                    input_grid=grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                grid = stage.output_grid(grid)
-            return (
-                total
-                + avg_pool_cost(
-                    channels=self.channels_hidden[-1],
-                    positions=math.prod(grid),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(self.proj_out, seq_len=1, batch_size=batch_size, dtype=dtype)
-            )
 
     def __init__(self, config: Config) -> None:
         assert isinstance(config.stage, list)

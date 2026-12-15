@@ -25,6 +25,7 @@ from priml.baselines.name_that_llm.encoder import (
     mean_pool,
     selected_hidden_states,
 )
+from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.rope import RoPE, rotate_activation_dtype
@@ -34,6 +35,7 @@ from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3 import Qwen3, remap_hf_state_dict
 from priml.testing.bfb import host_agnostic_numerics
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_tensor_golden_part, mismatches
 
 
@@ -202,6 +204,15 @@ def test_native_qwen_replays_pooled_states_at_every_precision(
         prefix=prefix,
         record={f"{prefix}pool": torch.stack(pools)},
     )
+
+
+def test_qwen_rms_norm_traces_and_stays_on_its_input_device() -> None:
+    config = QwenRMSNorm.Config()
+    config.channels_in = 3
+    inputs = torch.randn(2, 4, 3, requires_grad=True)
+    module = config.make()
+    assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, inputs)
 
 
 def test_unweighted_qwen_norm_keeps_dtype_and_dtype_default_epsilon() -> None:

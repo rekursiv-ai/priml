@@ -27,6 +27,7 @@ from torch.nn import functional
 import torch
 
 from priml.baselines.long_range_arena.model import LraTransformer
+from priml.loss.custom_types import LossOutput
 from priml.math.schedules import Schedule
 from priml.optimizers.lr_schedule import AbsoluteRateSchedule
 from priml.train.train_step import TrainStep
@@ -65,6 +66,32 @@ class RsqrtWarmup:
         return initial_lr * ramp / cast(float, max(step, self.warmup_steps) ** 0.5)
 
 
+class WeightedCrossEntropy:
+    """Their ``compute_weighted_cross_entropy`` over its count: the mean they minimize."""
+
+    class Config(Fig["WeightedCrossEntropy"]):
+        """No options: the one-hot width is the logits'."""
+
+    def __init__(self, config: Config) -> None:
+        del config
+
+    def __call__(self, logits: Tensor, **batch: object) -> LossOutput:
+        """Return ``-sum(onehot * log_softmax(logits))`` over the one-hot count.
+
+        Args:
+          logits: ``[B, num_classes]``.
+          **batch: ``label`` ``[B]``.
+
+        Returns:
+          result: ``loss``, a scalar.
+
+        """
+        label = batch["label"]
+        assert isinstance(label, Tensor)
+        summed = metrics(logits, label, logits.shape[-1])
+        return {"loss": summed["loss"] / summed["denominator"]}
+
+
 class ListOpsTrainStep(TrainStep):
     """One update of their ``train_step``: forward with dropout, mean cross-entropy, AdamW."""
 
@@ -84,6 +111,13 @@ class ListOpsTrainStep(TrainStep):
         ) = None
         """Eager, as their parity is measured."""
 
+        loss: Makeable[Callable[..., LossOutput]] = field(
+            default_factory=WeightedCrossEntropy.Config,
+        )
+        """The mean loss both passes score with. Not ``SimpleLoss``'s
+        ``cross_entropy``: its float32 value differs from theirs by an ULP in
+        about half of batches (their gradient is the same)."""
+
     @override
     def train_step(self, **batch: object) -> TrainStepOutput:
         """Forward, their mean loss, backward, one update.
@@ -101,15 +135,16 @@ class ListOpsTrainStep(TrainStep):
         assert isinstance(media, Tensor)
         assert isinstance(label, Tensor)
         logits = cast(Tensor, self(media))
-        summed = metrics(logits, label)
-        mean = summed["loss"] / summed["denominator"]
+        mean = self.loss(logits, label=label)["loss"]
         mean.backward()
         self.step()
+        logits = logits.detach()
+        summed = metrics(logits, label, logits.shape[-1])
         return {
             "loss": mean.detach().reshape(1),
-            "model": logits.detach(),
+            "model": logits,
             "metrics": {
-                "loss": summed["loss"].detach(),
+                "loss": summed["loss"],
                 "accuracy": summed["accuracy"].to(logits.dtype),
                 "denominator": summed["denominator"],
             },
@@ -128,8 +163,10 @@ class ListOpsTrainStep(TrainStep):
 
         """
         logits, summed = self.eval_metrics(**preprocessed_batch)
+        with torch.inference_mode():
+            mean = self.loss(logits, label=preprocessed_batch["label"])["loss"]
         return {
-            "loss": (summed["loss"] / summed["denominator"]).reshape(1),
+            "loss": mean.reshape(1),
             "model": logits,
             "metrics": {
                 "loss": summed["loss"],
@@ -153,7 +190,7 @@ class ListOpsTrainStep(TrainStep):
         assert isinstance(label, Tensor)
         logits = cast(Tensor, self.call_eval(preprocessed_batch["media"]))
         with torch.inference_mode():
-            return logits, metrics(logits, label)
+            return logits, metrics(logits, label, logits.shape[-1])
 
 
 class Metrics(TypedDict):

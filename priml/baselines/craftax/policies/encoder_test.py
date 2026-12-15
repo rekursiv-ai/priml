@@ -27,6 +27,7 @@ from priml.baselines.craftax.policies.encoder import (
     ConvNextBlock,
     ConvNextTrunk,
     DepthwiseResidual,
+    FanInUniform,
     FilmBranch,
     MultiscaleMix,
 )
@@ -35,8 +36,9 @@ from priml.baselines.craftax.testing import (
     packed_observations,
     tiny_board_policy,
 )
+from priml.cost import cost
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -251,89 +253,97 @@ def test_the_tiny_c2_encoder_matches_its_bfb_golden() -> None:
     ],
     ids=["depthwise", "convnext_block", "convnext_trunk", "multiscale"],
 )
-def test_each_board_stage_costs_the_convolutions_torch_runs(
-    config: Makeable[nn.Module],
-) -> None:
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 4, 3, 5, requires_grad=True),
-        input_grid=(3, 5),
-        batch_size=2,
-        dtype=None,
+def test_each_board_stage_is_placed_and_traces(config: Makeable[nn.Module]) -> None:
+    board = torch.randn(2, 4, 3, 5, requires_grad=True)
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert cost(config, board).params == params
+    assert_forward_placed(module, board)
+
+
+def test_the_film_branch_is_placed_and_traces() -> None:
+    config = FilmBranch.Config(channels_in=4, channels_hidden=5, channels_condition=3)
+    inputs = (
+        torch.randn(2, 4, 3, 5, requires_grad=True),
+        torch.randn(2, 3, requires_grad=True),
     )
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert cost(config, *inputs).params == params
+    assert_forward_placed(module, inputs)
 
 
-def test_the_film_branch_costs_its_convolutions_and_the_conditions_projection() -> None:
-    analytical = assert_cost_matches_torch(
-        FilmBranch.Config(channels_in=4, channels_hidden=5, channels_condition=3),
-        build_input=lambda: (
-            torch.randn(2, 4, 3, 5, requires_grad=True),
-            torch.randn(2, 3, requires_grad=True),
-        ),
-        input_grid=(3, 5),
-        batch_size=2,
-        dtype=None,
-    )
-    # FiLM: one add per board's wide channel, then a multiply and an add per
-    # wide value; both activations are silu's five per value.
-    wide = 2 * 5 * 3 * 5
-    assert analytical["flops", "primal", "elementwise"].sum() == (
-        2 * wide + 2 * 5 + 2 * 5 * wide + 2 * 4 * 3 * 5
-    )
+def test_an_mlp_is_placed_and_traces() -> None:
+    config = MLP.Config(3, 5, channels_hidden=4)
+    rows = torch.randn(2, 6, 3, requires_grad=True)
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert cost(config, rows).params == params
+    assert_forward_placed(module, rows)
 
 
-def test_an_mlp_costs_both_projections_and_its_activation() -> None:
-    analytical = assert_cost_matches_torch(
-        MLP.Config(3, 5, channels_hidden=4),
-        build_input=lambda: torch.randn(2, 6, 3, requires_grad=True),
-        seq_len=6,
-        batch_size=2,
-        dtype=None,
-    )
-    assert analytical["flops", "primal", "elementwise"].sum() == 5 * 2 * 6 * 4
-
-
-def test_the_board_cnn_costs_one_board_per_row() -> None:
+def test_the_board_cnn_is_placed_and_traces() -> None:
     config = BoardCNN.Config(channels_in=2, channels_condition=4)
     config.spatial.channels_hidden = 5
     config.multiscale.channels_hidden = 7
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: (
-            torch.randn(2, 3, 99 * 2, requires_grad=True),
-            torch.randn(2, 3, 4, requires_grad=True),
-        ),
-        seq_len=3,
-        batch_size=2,
-        dtype=None,
+    inputs = (
+        torch.randn(2, 3, 99 * 2, requires_grad=True),
+        torch.randn(2, 3, 4, requires_grad=True),
     )
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert cost(config, *inputs).params == params
+    assert_forward_placed(module, inputs)
 
 
-def test_the_status_stage_costs_its_lookup_and_blocks() -> None:
+def test_the_status_stage_is_placed_and_traces() -> None:
     config = ActionConditionedStatus.Config(channels_in=5)
     config.embedding.channels_out = 3
     config.block.channels_hidden = 4
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: (
-            torch.randn(2, 3, 5, requires_grad=True),
-            torch.randint(0, 44, (2, 3)).float(),
-        ),
-        seq_len=3,
-        batch_size=2,
-        dtype=None,
+    inputs = (
+        torch.randn(2, 3, 5, requires_grad=True),
+        torch.randint(0, 44, (2, 3)).float(),
     )
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert cost(config, *inputs).params == params
+    assert_forward_placed(module, inputs)
 
 
-def test_the_tiny_encoder_costs_what_torch_runs() -> None:
-    config = tiny_board_policy(dtype=torch.float32)
-    assert_cost_matches_torch(
-        _tiny_encoder(config),
-        build_input=lambda: packed_observations(config, batch=2, time=3),
-        seq_len=3,
-        batch_size=2,
-        dtype=None,
-    )
+def test_the_tiny_encoder_is_placed_and_traces() -> None:
+    policy = tiny_board_policy(dtype=torch.float32)
+    config = _tiny_encoder(policy)
+    observations = packed_observations(policy, batch=2, time=3)
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert cost(config, observations).params == params
+    assert_forward_placed(module, observations)
+
+
+def test_an_mlp_without_a_hidden_width_takes_its_inputs() -> None:
+    config = MLP.Config()
+    config.channels_in = 3
+    config.channels_out = 5
+    config = config.finalize()
+    assert config.channels_hidden == 3
+    assert (config.proj_in.channels_out, config.proj_out.channels_in) == (3, 3)
+
+
+def test_a_convnext_block_draws_each_bias_from_its_projections_fan_in() -> None:
+    config = ConvNextBlock.Config()
+    config.channels_in = 4
+    config.expansion = 2
+    config = config.finalize()
+    assert config.mlp.proj_in.init_bias == FanInUniform(fan_in=4)
+    assert config.mlp.proj_out.init_bias == FanInUniform(fan_in=2 * 4)
+
+
+def test_the_status_blocks_read_the_status_and_the_action() -> None:
+    config = ActionConditionedStatus.Config()
+    config.channels_in = 5
+    config.embedding.channels_out = 4
+    config = config.finalize()
+    assert (config.block.channels_in, config.block.channels_out) == (5 + 4, 5)
 
 
 def _tiny_encoder(config: MinGRUPolicy.Config) -> BoardEncoder.Config:

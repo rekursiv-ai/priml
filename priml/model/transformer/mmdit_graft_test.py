@@ -20,7 +20,7 @@ from treekle import from_plain
 import pytest
 import torch
 
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
@@ -41,7 +41,7 @@ from priml.testing.bfb import (
     host_agnostic_numerics,
     randomize_parameters,
 )
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -473,54 +473,27 @@ def test_factory_rejects_unsupported_backbones(invalid: str) -> None:
     graft = MMDiTGraft.Config()
     graft.backbone = config
     graft.streams = streams
-    error = TypeError if invalid == "nonattention" else ValueError
-    with pytest.raises(
-        error,
-        match=r"Grafting requires|at least one additional stream",
-    ):
+    error, message = {
+        "postnorm": (
+            ValueError,
+            "Grafting requires native prenorm transformer blocks.",
+        ),
+        "nonattention": (TypeError, "Grafting requires native Attention blocks."),
+        "no_streams": (ValueError, "A graft requires at least one additional stream."),
+    }[invalid]
+    with pytest.raises(error) as raised:
         graft.make()
+    assert str(raised.value) == message
 
 
 @pytest.mark.parametrize("tie", [False, True])
-def test_graft_cost_prices_host_projections_and_joint_blocks_once(tie: bool) -> None:
-    """The host's layers live inside the joint blocks, so they are not re-added."""
-    config = _config(depth=2, tie=tie, conditioned=True)
-    finalized = config.copy_tree().finalize()
-    model_cost = finalized.cost(seq_len=8, batch_size=1, dtype=None)
-    backbone = finalized.backbone
-    projections = [p for p in (backbone.proj_in, backbone.proj_out) if p is not None]
-    expected = sum(
-        (
-            cost(c, seq_len=8, batch_size=1, dtype=None)
-            for c in (*projections, *finalized.block)
-        ),
-        Cost(),
-    )
-    assert model_cost == expected
-    assert model_cost.params == sum(p.numel() for p in config.make().parameters())
-    host = cost(backbone, seq_len=8, batch_size=1, dtype=None)
-    assert model_cost.params > host.params
-    assert model_cost["flops", "matmul"].sum() > host["flops", "matmul"].sum()
-
-
-@pytest.mark.parametrize("tie", [False, True])
-def test_graft_cost_matches_torch(tie: bool) -> None:
-    """Embedding, joint blocks over both streams, and the head are torch's count.
-
-    Both streams run three positions and the joint key length is six.
-    This path is unconditioned, so adaLN does not run.
-    """
-    assert_cost_matches_torch(
-        _config(depth=2, tie=tie),
-        build_input=lambda: (
-            torch.randint(0, 2, (2, 3)),
-            torch.randn(2, 3, 8, requires_grad=True),
-        ),
-        seq_len=3,
-        batch_size=2,
-        dtype=None,
-        run=run_graft,
-    )
+def test_graft_traces_on_meta_and_places_on_the_accelerator(tie: bool) -> None:
+    config = _config(depth=2, tie=tie)
+    module = config.make()
+    tokens, other = torch.randint(0, 2, (2, 3)), torch.randn(2, 3, 8)
+    traced = cost(config, tokens, [other], keywords={"attn_mask": [None, None]})
+    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, (tokens, other), run_graft)
 
 
 def run_graft(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
@@ -532,28 +505,42 @@ def run_graft(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
 
 
 def test_graft_finalize_skips_layers_that_are_not_prenorm_self_attention() -> None:
-    config = _config(depth=2)
+    """A foreign layer is passed over wherever it sits; the native one is grafted."""
+    config = _config(depth=3)
     block = config.backbone.block
     assert isinstance(block, TransformerBlock.Config)
-    config.backbone.block = [block.copy_tree(), Linear.Config(16, 16)]
-    config.backbone.num_layers = 2
-    assert len(config.finalize().block) == 1
+    unattended = block.copy_tree()
+    unattended.attn = Linear.Config(16, 16)
+    config.backbone.block = [Linear.Config(16, 16), unattended, block.copy_tree()]
+    config.backbone.num_layers = 3
+    joint = config.finalize().block
+    assert [layer.depth_index for layer in joint] == [((2, 3),)]
 
 
 def test_graft_rejects_a_backbone_with_no_layers() -> None:
     config = _config()
     finalized = config.finalize()
     finalized.backbone.block = []
-    with pytest.raises(ValueError, match="nonempty language backbone"):
+    with pytest.raises(ValueError, match="nonempty language backbone") as raised:
         MMDiTGraft(finalized)
+    assert str(raised.value) == "A graft requires a nonempty language backbone."
 
 
-def test_loading_rejects_a_source_whose_blocks_are_not_native() -> None:
+@pytest.mark.parametrize("foreign", ["block", "postnorm", "attention"])
+def test_loading_rejects_a_source_whose_blocks_are_not_native(foreign: str) -> None:
     source = _backbone().make()
-    source.blocks[0] = nn.Identity()
+    block = source.blocks[0]
+    assert isinstance(block, TransformerBlock)
+    if foreign == "block":
+        source.blocks[0] = nn.Identity()
+    elif foreign == "postnorm":
+        block.prenorm = False
+    else:
+        block.attn = Linear.Config(16, 16).make()
     graft = _config().make()
-    with pytest.raises(ValueError, match="native prenorm Attention"):
+    with pytest.raises(ValueError, match="native prenorm Attention") as raised:
         graft.load_backbone(source)
+    assert str(raised.value) == "Loading requires native prenorm Attention blocks."
 
 
 def test_reset_parameters_redraws_every_owned_module() -> None:

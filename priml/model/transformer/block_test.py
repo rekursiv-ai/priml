@@ -17,22 +17,24 @@ from unittest.mock import Mock, patch
 
 import warnings
 
+from configgle import Fig
 from torch.utils.checkpoint import checkpoint as real_checkpoint
 
 import pytest
 import torch
 
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.kvcache import KVCache, alloc_layer_cache
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
+from priml.model.special import Skip
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.testing.bfb import assert_bfb_against_golden, bfb_devices, move_to_device
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -323,6 +325,65 @@ def test_transformer_block_depth_propagation():
     assert cfg.ffn.depth_index == ((5, 6),)
 
 
+def test_block_depth_reaches_a_wrapped_child_and_spares_a_stated_one() -> None:
+    """A wrapper's depth lands on what it wraps; a child's own depth survives."""
+    config = TransformerBlock.Config()
+    config.channels_in = 8
+    config.depth_index = ((5, 6),)
+    config.attn = Skip.Config()
+    config.attn.inner = Attention.Config()
+    config.attn.inner.num_heads = 2
+    config.ffn = SwiGLU.Config()
+    config.ffn.depth_index = ((1, 2),)
+
+    finalized = config.finalize()
+
+    assert isinstance(finalized.attn, Skip.Config)
+    assert isinstance(finalized.attn.inner, Attention.Config)
+    assert finalized.attn.inner.depth_index == ((5, 6),)
+    assert isinstance(finalized.ffn, SwiGLU.Config)
+    assert finalized.ffn.depth_index == ((1, 2),)
+
+
+def test_block_pushes_its_width_into_a_child_stating_one_side_alone() -> None:
+    """Neither width is inferred from the other by a child that declares one."""
+
+    class OneSided(torch.nn.Module):
+        class InputWidth(Fig["OneSided"]):
+            channels_in: int = -1
+            """Input width."""
+
+        class OutputWidth(Fig["OneSided"]):
+            channels_out: int = -1
+            """Output width."""
+
+        def __init__(self, config: InputWidth | OutputWidth) -> None:
+            del config
+            super().__init__()
+
+        def reset_parameters(self) -> None:
+            pass
+
+        @override
+        def forward(self, x: torch.Tensor, **kwargs: object) -> torch.Tensor:
+            del kwargs
+            return x
+
+    config = TransformerBlock.Config()
+    config.channels_in = 6
+    config.attn = Attention.Config()
+    config.attn.num_heads = 2
+    config.norm1 = OneSided.InputWidth()
+    config.norm2 = OneSided.OutputWidth()
+
+    finalized = config.finalize()
+
+    assert isinstance(finalized.norm1, OneSided.InputWidth)
+    assert finalized.norm1.channels_in == 6
+    assert isinstance(finalized.norm2, OneSided.OutputWidth)
+    assert finalized.norm2.channels_out == 6
+
+
 def test_transformer_block_preserves_explicit_child_configuration() -> None:
     config = TransformerBlock.Config(
         channels_in=16,
@@ -408,7 +469,7 @@ def test_transformer_block_bfb(device: str) -> None:
     )
 
 
-def test_block_cost_sums_its_four_children() -> None:
+def test_block_traces_on_meta_and_places_on_the_accelerator() -> None:
     config = TransformerBlock.Config(
         channels_in=16,
         attn=Attention.Config(
@@ -419,39 +480,10 @@ def test_block_cost_sums_its_four_children() -> None:
         ffn=SwiGLU.Config(channels_hidden=32, round_to=1),
         norm1=RMSNorm.Config(elementwise_affine=True),
     )
-    model_cost = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 8, 16, requires_grad=True),
-        seq_len=8,
-        batch_size=2,
-        dtype=None,
-    )
-    finalized = config.copy_tree().finalize()
-    children = (finalized.attn, finalized.ffn, finalized.norm1, finalized.norm2)
-    f32 = torch.float32
-    expected = sum(
-        (cost(child, seq_len=8, batch_size=2, dtype=None) for child in children),
-        Cost(),
-    ) + Cost(
-        cells={
-            ("flops", "primal", "elementwise", f32): 8 * 2 * 16 * 2,
-            ("flops", "adjoint", "elementwise", f32): 8 * 2 * 16 * 2,
-            ("bytes", "primal", "elementwise", f32): 4 * 8 * 2 * 3 * 16 * 2,
-            ("bytes", "adjoint", "elementwise", f32): 4 * 8 * 2 * 3 * 16 * 2,
-        },
-    )
-    assert model_cost == expected
-
-
-def test_block_cost_ignores_checkpointing() -> None:
-    """Recompute is hardware work, not model work: MFU counts the model."""
-    plain = TransformerBlock.Config(channels_in=16)
-    checkpointed = TransformerBlock.Config(channels_in=16, checkpoint=True)
-    assert plain.copy_tree().finalize().cost(
-        seq_len=8,
-        batch_size=1,
-        dtype=None,
-    ) == checkpointed.copy_tree().finalize().cost(seq_len=8, batch_size=1, dtype=None)
+    module = config.make()
+    x = torch.randn(2, 8, 16)
+    assert cost(config, x).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, x)
 
 
 if __name__ == "__main__":

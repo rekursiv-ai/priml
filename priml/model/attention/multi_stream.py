@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import KW_ONLY, field, replace
+from dataclasses import KW_ONLY, field
 from typing import Self, cast, override
 
 from configgle import Fig, Makeable
@@ -12,7 +12,6 @@ from torch.distributed.tensor import DTensor
 
 import torch
 
-from priml.cost import Cost, cost, nbytes
 from priml.model.attention.attention import (
     AttentionProjections,
     _infer_head_dims,
@@ -20,7 +19,7 @@ from priml.model.attention.attention import (
 )
 from priml.model.attention.kernel import SdpaFused
 from priml.model.attention.kvcache import KVCache
-from priml.model.attention.rope import RoPE, rotation_cost
+from priml.model.attention.rope import RoPE
 from priml.model.attention.window import causal_chunk_mask
 from priml.model.custom_types import (
     AttentionKernel,
@@ -28,7 +27,7 @@ from priml.model.custom_types import (
     DepthIndex,
     HasResetParameters,
     LayerCache,
-    RotaryConfig,
+    RotaryFactors,
     RotaryRotation,
     TensorModule,
     infer_same_width,
@@ -86,8 +85,8 @@ class MultiStreamAttention(nn.Module):
         causal: bool = False
         """Apply causal (autoregressive) attention mask."""
 
-        rope: list[RotaryConfig | None] = field(
-            default_factory=list["RotaryConfig | None"],
+        rope: list[Makeable[RotaryFactors] | None] = field(
+            default_factory=list["Makeable[RotaryFactors] | None"],
         )
         """Per-stream rotary embeddings (empty = no internal RoPE)."""
 
@@ -161,133 +160,6 @@ class MultiStreamAttention(nn.Module):
                     stream.depth_index = self.depth_index
             infer_same_width(self)
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            context_len: int = 0,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost every stream's ``seq_len`` tokens, each stream attending jointly.
-
-            Each stream pays its own projections, runs the kernel at its own
-            dropout over every stream's concatenated cached and new keys, and
-            shares those keys only across its own ``seq_len`` query rows. A
-            shared norm runs on every stream's rows but is owned once.
-
-            Args:
-              seq_len: Tokens per sequence of one stream.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              context_len: Tokens each stream's KV cache already holds.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            """
-            rows = seq_len * batch_size
-            if self.streams:
-                total = sum(
-                    (
-                        cost(
-                            s,
-                            seq_len=seq_len,
-                            batch_size=batch_size,
-                            dtype=dtype,
-                            **kwargs,
-                        )
-                        for s in self.streams
-                    ),
-                    Cost(),
-                )
-            else:
-                template = AttentionProjections.Config(
-                    channels_in=self.channels_in,
-                    channels_out=self.channels_out,
-                    num_heads=self.num_heads,
-                    channels_head=self.channels_head,
-                    num_heads_kv=self.num_heads_kv,
-                    bias=self.bias,
-                )
-                total = cost(
-                    template,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                ).tile(self.num_streams, copies=self.num_streams)
-                for rope in self.rope:
-                    if rope is None:
-                        continue
-                    total += cost(
-                        rope,
-                        seq_len=seq_len,
-                        batch_size=1,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                    total += rotation_cost(
-                        rope,
-                        rows=rows,
-                        dtype=dtype,
-                        channels_head=self.channels_head,
-                        heads=self.num_heads + self.num_heads_kv,
-                    )
-                if self.norm_qk is not None:
-                    groups = (
-                        (self.num_heads + self.num_heads_kv,)
-                        if self.share_qk_norm
-                        else (self.num_heads, self.num_heads_kv)
-                    )
-                    for heads in groups:
-                        total += cost(
-                            self.norm_qk,
-                            seq_len=seq_len,
-                            batch_size=batch_size * self.num_streams * heads,
-                            dtype=dtype,
-                            **kwargs,
-                        )
-                if self.norm_out is not None:
-                    total += cost(
-                        self.norm_out,
-                        seq_len=seq_len,
-                        batch_size=batch_size * self.num_streams,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-            dropouts = (
-                [s.dropout for s in self.streams]
-                if self.streams
-                else [self.dropout] * self.num_streams
-            )
-            kernels = sum(
-                (
-                    cost(
-                        self.attn_kernel,
-                        seq_len=(context_len + seq_len) * self.num_streams,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        num_heads=self.num_heads,
-                        channels_head=self.channels_head,
-                        dropout_p=dropout,
-                        rows=seq_len,
-                        **kwargs,
-                    )
-                    for dropout in dropouts
-                ),
-                Cost(),
-            )
-            return replace(
-                total + kernels,
-                bytes_state=nbytes(
-                    self.num_streams * 2 * self.num_heads_kv * self.channels_head,
-                    dtype,
-                ),
-            )
 
     def __init__(self, config: Config) -> None:
         _validate_head_dims(

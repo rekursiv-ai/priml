@@ -684,10 +684,10 @@ def exp015() -> WorldModelLoop.Config:
     ``GridConvEncoder``: the board as its 9 x 11 grid through two 7 x 7
     depthwise-convolution blocks at width 512, FiLM-conditioned on the aux
     slots, one shared per-slot MLP over the aux, and attention pooling:
-    2.65M parameters and 0.26 GFLOP of matmuls and kernels per frame, against
-    the slot encoder's 12.5M and 3.76 GFLOP (``frame_macs``). Its depthwise
-    kernels train with AdamW: each filters one channel alone, and Muon's
-    orthogonalized update is defined for maps across channels.
+    2.65M parameters and 0.257 GFLOP of forward matmuls per frame, against the
+    slot encoder's 12.5M and 3.95 GFLOP. Its depthwise kernels train with
+    AdamW: each filters one channel alone, and Muon's orthogonalized update is
+    defined for maps across channels.
 
     Hypothesis:
       The frame encoder is about half of the RL feature step at the frozen
@@ -868,7 +868,7 @@ def exp003() -> WorldModelLoop.Config:
       Attending to every slot directly, the flat model trains stably and its
       Craftax bpb beats zstd -19 on the same records. It is the fidelity
       reference: the per-slot NLL the hierarchy (exp004) is measured against,
-      at about 8.6 times the hierarchy's FLOPs per decision.
+      at about 15 times the hierarchy's FLOPs per decision.
 
     References:
       https://arxiv.org/abs/2305.07185
@@ -898,14 +898,16 @@ def exp004() -> WorldModelLoop.Config:
     Not yet reproducible: it builds once exp003 does (TODO there).
 
     The hierarchical model and recipe unchanged, trained for as many updates as
-    spend exp003's matmul FLOPs: exp003's updates at 1.1153e14 each, as
-    ``flat_cost`` counts them, against 9.850e14 for one exp001 update, as
-    ``world_model_cost`` counted them over updates 440-500 of a pilot run:
-    2,722 updates of about 32,760 decisions, so
-    89M decisions sampled, 8.9 times the small corpus: they serve 86.2% of its
-    decisions at least once, its longest episodes about a quarter as often as
-    its shortest (replaying the training keys over the corpus's index). Both
-    counts exclude attention scores; exp003's are the larger.
+    spend exp003's matmul FLOPs: 2.600e14 per exp003 update against 1.347e15
+    per exp001 update, so 4,640 updates of 32,768 decisions, 152M decisions,
+    15.2 times the small corpus. Counted by ``priml.cost``, forward and
+    backward with FlashAttention 4's attention, on synthetic replay batches at
+    each experiment's geometry.
+
+    The recorded runs used the removed hand counters, three times the
+    forward's weight matrices without attention: 1.1153e14 against 9.850e14,
+    so 2,722 updates and 89M decisions, serving 86.2% of the corpus's
+    decisions at least once.
 
     Hypothesis:
       At equal FLOPs the hierarchy's Craftax bpb is within 10% of exp003's: one

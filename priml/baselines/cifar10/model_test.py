@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, cast
 
-from configgle import InlineConfig
-from torch import Tensor
+from configgle import InlineConfig, Makeable
+from torch import Tensor, nn
 
 import pytest
 import torch
@@ -19,11 +20,16 @@ from priml.baselines.cifar10.model import (
     SpeedNet,
     _activation,
 )
+from priml.cost import cost
 from priml.math.probability import weyl_randint, weyl_randn
 from priml.model.init import dirac
-from priml.model.norm import BatchNorm2d
+from priml.model.swiglu import relu, silu
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -40,7 +46,6 @@ def tiny_resnet() -> ResNet.Config:
 def tiny_speednet() -> SpeedNet.Config:
     """Return the smallest SpeedNet that still exercises every code path."""
     config = SpeedNet.Config(channels_in=3, channels_out=2)
-    config.image_size = (7, 8)
     config.channels_hidden = (4,)
     block = config.block = ConvBlock.Config()
     block.num_convs = 1
@@ -217,211 +222,112 @@ def test_speednet_bfb() -> None:
     )
 
 
-# Cost tests feed an input that REQUIRES grad, as ``conv_test.py`` does: priml
-# costs every layer's full adjoint, whereas a real image carries no gradient
-# and torch then skips the gradient into the first trainable layer's input.
-
-
-def test_scaled_linear_cost_is_a_matmul_plus_one_scale_per_logit() -> None:
-    analytical = assert_cost_matches_torch(
-        ScaledLinear.Config(channels_in=6, channels_out=4),
-        build_input=lambda: torch.randn(3, 6, requires_grad=True),
-        seq_len=3,
-        batch_size=1,
-        dtype=None,
-    )
-    assert analytical.params == 6 * 4
-    # ``1 / fan_in`` is a Python float, so the scale is one multiply per logit
-    # each way and no parameter.
-    assert analytical["flops", "primal", "elementwise"].sum() == 3 * 4
-    assert analytical["flops", "adjoint", "elementwise"].sum() == 3 * 4
-
-
-def test_residual_block_cost_prices_the_convolutions_at_the_strided_grid() -> None:
-    """A stride-2 block runs its convolutions on a quarter of the input positions."""
-    analytical = assert_cost_matches_torch(
-        ResidualBlock.Config(
-            channels_in=4,
-            channels_out=6,
-            stride=2,
-            image_size=(6, 8),
+@pytest.mark.parametrize(
+    ("build", "shape"),
+    [
+        (partial(ScaledLinear.Config, channels_in=6, channels_out=4), (3, 6)),
+        (
+            partial(ResidualBlock.Config, channels_in=4, channels_out=6, stride=2),
+            (2, 4, 6, 8),
         ),
-        build_input=lambda: torch.randn(2, 4, 6, 8, requires_grad=True),
-        seq_len=6 * 8,
-        batch_size=2,
-        dtype=None,
-    )
-    conv1, conv2, shortcut = 6 * 4 * 9, 6 * 6 * 9, 6 * 4
-    assert analytical["flops", "primal", "matmul"].sum() == 2 * 2 * 3 * 4 * (
-        conv1 + conv2 + shortcut
-    )
-    assert analytical.params == conv1 + conv2 + shortcut + 2 * 4 + 2 * 6
-    # Elementwise: norm1 and one ReLU compare per input channel at the input
-    # grid; norm2, a ReLU, and the residual add per output channel at the
-    # output grid. The adjoint adds one accumulation per input channel where the
-    # shortcut's and the branch's gradients meet.
-    norm1 = BatchNorm2d.Config(4, elementwise_affine=True).cost(
-        seq_len=96,
-        batch_size=1,
-        dtype=None,
-    )
-    norm2 = BatchNorm2d.Config(6, elementwise_affine=True).cost(
-        seq_len=24,
-        batch_size=1,
-        dtype=None,
-    )
-    assert analytical["flops", "primal", "elementwise"].sum() == (
-        norm1["flops", "primal", "elementwise"].sum()
-        + 4 * 96
-        + norm2["flops", "primal", "elementwise"].sum()
-        + 6 * 24
-        + 6 * 24
-    )
-    assert analytical["flops", "adjoint", "elementwise"].sum() == (
-        norm1["flops", "adjoint", "elementwise"].sum()
-        + 4 * 96
-        + 4 * 96
-        + norm2["flops", "adjoint", "elementwise"].sum()
-        + 6 * 24
-    )
+        (partial(ResidualBlock.Config, channels_in=5, channels_out=5), (2, 5, 3, 4)),
+        (
+            partial(ConvBlock.Config, channels_in=4, channels_out=6, num_convs=3),
+            (2, 4, 6, 8),
+        ),
+        (tiny_resnet, (2, 3, 6, 8)),
+        (tiny_speednet, (2, 3, 7, 8)),
+    ],
+    ids=[
+        "scaled_linear",
+        "residual_strided",
+        "residual_kept",
+        "conv",
+        "resnet",
+        "speednet",
+    ],
+)
+def test_module_traces_and_places_its_forward(
+    build: Callable[[], Makeable[nn.Module]],
+    shape: tuple[int, ...],
+) -> None:
+    config = build()
+    media = torch.randn(shape, requires_grad=True)
+    module = config.make()
+    assert cost(config, media).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, media)
 
 
-def test_residual_block_cost_omits_the_shortcut_when_shape_is_preserved() -> None:
-    # ResidualBlock cost resolves a missing image_size through _block_grids, which requires a square grid.
-    analytical = assert_cost_matches_torch(
-        ResidualBlock.Config(channels_in=5, channels_out=5),
-        build_input=lambda: torch.randn(2, 5, 4, 4, requires_grad=True),
-        seq_len=4 * 4,
-        batch_size=2,
-        dtype=None,
-    )
-    assert analytical.params == 2 * (5 * 5 * 9) + 2 * (2 * 5)
+def test_speednet_head_refuses_a_grid_that_pools_past_one_position() -> None:
+    """13x14 whitens to 12x13, the block pools to 6x6, the last pool to 2x2."""
+    with pytest.raises(RuntimeError, match="shapes cannot be multiplied"):
+        tiny_speednet().make()(torch.randn(2, 3, 13, 14))
 
 
-def test_conv_block_cost_pools_after_the_first_convolution() -> None:
-    """The first convolution runs at the input grid, the other two at a quarter of it."""
-    block = ConvBlock.Config(channels_in=4, channels_out=6)
-    block.num_convs = 3
-    block.image_size = (6, 8)
-    analytical = assert_cost_matches_torch(
-        block,
-        build_input=lambda: torch.randn(2, 4, 6, 8, requires_grad=True),
-        seq_len=6 * 8,
-        batch_size=2,
-        dtype=None,
-    )
-    first, later = 6 * 4 * 9, 6 * 6 * 9
-    assert (
-        analytical["flops", "primal", "matmul"].sum()
-        == 2 * first * 96 + 2 * 2 * later * 24
-    )
-    # ``affine=False`` norms own nothing.
-    assert analytical.params == first + 2 * later
-    # The 2x2 max pool is three compares per pooled channel forward and one
-    # gradient element routed back to the argmax; the norms add their own sums.
-    norm = BatchNorm2d.Config(6).cost(seq_len=12, batch_size=2, dtype=None)
-    assert analytical["flops", "primal", "reduction"].sum() == (
-        6 * 3 * 24 + 3 * norm["flops", "primal", "reduction"].sum()
-    )
-    assert analytical["flops", "adjoint", "selection"].sum() == 6 * 24
+@pytest.mark.parametrize(("stride", "channels_out"), [(1, 6), (2, 4)])
+def test_residual_block_projects_the_skip_when_either_shape_changes(
+    stride: int,
+    channels_out: int,
+) -> None:
+    config = ResidualBlock.Config()
+    config.channels_in = 4
+    config.channels_out = channels_out
+    config.stride = stride
+    config.norm_momentum = 0.3
+    block = config.make()
+    assert isinstance(block.shortcut, torch.nn.Conv2d)
+    assert (block.norm1.momentum, block.norm2.momentum) == (0.3, 0.3)
 
 
-def test_resnet_cost_counts_each_stage_for_the_complete_batch() -> None:
-    """Every matmul the forward issues is in the cost, and every parameter."""
-    config = tiny_resnet()
-    config.image_size = (6, 8)
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 6, 8, requires_grad=True),
-        batch_size=2,
-        dtype=None,
-    )
-    stem, stage0 = 2 * 3 * 9, 2 * (2 * 2 * 9)
-    stage1 = 4 * 2 * 9 + 4 * 4 * 9 + 4 * 2
-    head = 4 * 2
-    assert analytical["flops", "primal", "matmul"].sum() == 2 * (
-        stem * 96 + stage0 * 96 + stage1 * 24 + head * 2
-    )
-    # Five affine norms: three of width 2, two of width 4; the head owns a bias.
-    assert analytical.params == (
-        stem + stage0 + stage1 + head + 3 * (2 * 2) + 2 * (2 * 4) + 2
-    )
-    # Global average pooling sums 4x4 positions per channel once per image; the
-    # four norms sum at their own grids.
-    norm2 = BatchNorm2d.Config(2, elementwise_affine=True).cost(
-        seq_len=48,
-        batch_size=2,
-        dtype=None,
-    )
-    norm4 = BatchNorm2d.Config(4, elementwise_affine=True).cost(
-        seq_len=12,
-        batch_size=2,
-        dtype=None,
-    )
-    assert analytical["flops", "primal", "reduction"].sum() == (
-        3 * norm2["flops", "primal", "reduction"].sum()
-        + 2 * norm4["flops", "primal", "reduction"].sum()
-        + 4 * 2 * (12 - 1)
-    )
+def test_networks_push_their_activation_and_momentum_into_every_block() -> None:
+    residual = tiny_resnet()
+    residual.activation = silu
+    residual.norm_momentum = 0.3
+    residual.proj_out = ScaledLinear.Config()
+    model = residual.make()
+    assert isinstance(model.head, ScaledLinear)
+    assert model.norm.momentum == 0.3
+    blocks = [stage for stage in model.stages if isinstance(stage, ResidualBlock)]
+    assert len(blocks) == 2
+    for block in blocks:
+        assert block.act is silu
+        assert block.norm1.momentum == 0.3
+    speed = tiny_speednet()
+    speed.activation = relu
+    speed.norm_momentum = 0.3
+    (conv_block,) = speed.make().blocks
+    assert isinstance(conv_block, ConvBlock)
+    assert conv_block.act is relu
+    (norm,) = conv_block.norms
+    assert (norm.momentum, norm.eps) == (0.3, 1e-12)
 
 
-def test_speednet_cost_prices_the_frozen_whitening_and_every_pool() -> None:
-    """Every matmul the forward issues is in the cost, and every parameter.
-
-    The whitening weight is frozen but owned: ``parameters()`` lists it, so
-    it counts, while its adjoint forms only the input gradient.
-    """
-    config = tiny_speednet()
-    config.image_size = (7, 8)
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 7, 8, requires_grad=True),
-        batch_size=2,
-        dtype=None,
-    )
-    whiten = 24 * 3 * 4
-    block = 4 * 24 * 9
-    head = 2 * 4
-    assert analytical.params == whiten + block + head
-    # 7x8 -> 6x7 (whiten) -> 3x3 (block pool) -> 1x1 (final pool).
-    assert analytical["flops", "primal", "matmul"].sum() == 2 * 2 * (
-        whiten * 6 * 7 + block * 6 * 7 + head
-    )
-    assert analytical["flops", "adjoint", "matmul"].sum() == 2 * 2 * (
-        whiten * 6 * 7 + 2 * (block * 6 * 7 + head)
-    )
-    # One gradient element routed back per pooled channel: the block pool and
-    # the final 3x3 pool.
-    assert analytical["flops", "adjoint", "selection"].sum() == 2 * (4 * 3 * 3 + 4 * 1)
-
-
-@pytest.mark.parametrize("speednet", [False, True])
-def test_image_cost_scales_bytes_not_flops_with_itemsize(speednet: bool) -> None:
-    config = (tiny_speednet() if speednet else tiny_resnet()).finalize()
-    wide = config.cost(batch_size=2, dtype=torch.float64)
-    narrow = config.cost(batch_size=2, dtype=torch.bfloat16)
-    assert wide["flops", "primal"].sum() == narrow["flops", "primal"].sum()
-    assert wide["flops", "adjoint"].sum() == narrow["flops", "adjoint"].sum()
-    # Saved argmax indices stay int64 at either width; payload cells scale.
-    assert (
-        wide["bytes", torch.float64].sum() == narrow["bytes", torch.bfloat16].sum() * 4
-    )
-    assert wide["bytes", torch.int64] == narrow["bytes", torch.int64]
-
-
-def test_scaled_linear_traffic_counts_scale_input_and_output() -> None:
+def test_scaled_linear_keeps_an_explicit_scale_and_bias() -> None:
     config = ScaledLinear.Config()
-    config.channels_in = 6
-    config.channels_out = 4
-    costed = config.cost(seq_len=3, batch_size=1, dtype=torch.bfloat16)
-    assert costed["bytes", "primal", "elementwise"].sum() == 3 * 2 * (4 + 4)
-    assert costed["bytes", "adjoint", "elementwise"].sum() == 3 * 2 * (4 + 4)
+    config.channels_in = 4
+    config.channels_out = 5
+    assert config.make().scale == 1 / 4
+    assert config.make().bias is None
+    config.scale = 0.5
+    config.bias = True
+    scaled = config.make()
+    assert scaled.scale == 0.5
+    assert scaled.bias is not None
 
 
-def test_a_block_costed_alone_needs_a_square_grid() -> None:
-    block = ResidualBlock.Config(channels_in=4, channels_out=4)
-    with pytest.raises(ValueError, match="needs a square image; seq_len=12"):
-        _ = block.cost(seq_len=12, batch_size=1, dtype=None)
+def test_dirac_init_writes_only_the_square_slice_of_a_widening_conv() -> None:
+    config = tiny_speednet()
+    config.channels_hidden = (2, 4)
+    config.init_conv = dirac
+    block = config.make().blocks[1]
+    assert isinstance(block, ConvBlock)
+    weight = block.convs[0].weight.data
+    assert weight.shape == (4, 2, 3, 3)
+    square = torch.nn.init.dirac_(torch.empty_like(weight[:2]))
+    assert torch.equal(weight[:2], square)
+    # The two channels past the square keep their random draw.
+    assert bool(weight[2].any())
+    assert bool(weight[3].any())
 
 
 def test_scaled_linear_fills_an_unset_width_from_the_other() -> None:

@@ -10,10 +10,10 @@ from torch import Tensor, nn
 import pytest
 import torch
 
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.loss.simple_loss import SimpleLoss, mse
 from priml.loss.weighted_loss import WeightedSum
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -124,70 +124,31 @@ def test_weighted_sum_accepts_plain_callable_loss() -> None:
     assert "loss_0" in result
 
 
-def test_weighted_sum_cost_sums_children_plus_weighting() -> None:
-    """Children are costed through ``cost``; each adds a multiply and a stacked add."""
-    bce = SimpleLoss.Config()
-    regression = SimpleLoss.Config(loss_fn=mse)
-    config = WeightedSum.Config(fns=[bce, regression], weights=[0.5, 0.5])
-    label = torch.rand(4, 3)
+def test_weighted_sum_makes_its_tensors_where_its_inputs_live() -> None:
+    config = WeightedSum.Config(
+        fns=[SimpleLoss.Config(), SimpleLoss.Config(loss_fn=mse)],
+        weights=[0.5, 0.5],
+    )
 
-    def run(module: nn.Module, prediction: Tensor) -> Tensor:
+    def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
         assert isinstance(module, WeightedSum)
+        prediction, label = inputs
         return module(prediction, label=label)["loss"]
 
-    measured = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(4, 3, requires_grad=True),
-        seq_len=3,
-        batch_size=4,
-        dtype=None,
-        run=run,
+    assert_forward_placed(
+        config.make(),
+        (torch.randn(4, 3, requires_grad=True), torch.rand(4, 3)),
+        run,
     )
-    f32 = torch.float32
-    assert measured == cost(bce, seq_len=3, batch_size=4, dtype=None) + cost(
-        regression,
-        seq_len=3,
-        batch_size=4,
-        dtype=None,
-    ) + Cost(
-        cells={
-            ("flops", "primal", "elementwise", f32): 48,
-            ("flops", "adjoint", "elementwise", f32): 48,
-            ("bytes", "primal", "elementwise", f32): 384,
-            ("bytes", "primal", "reduction", f32): 144,
-            ("bytes", "adjoint", "elementwise", f32): 192,
-            ("bytes", "adjoint", "reduction", f32): 144,
-        },
-    )
-    assert measured.params == 0
-    assert measured["flops", "matmul"].sum() == 0
 
 
-def test_weighted_sum_cost_rejects_unpriced_child() -> None:
-    """A child without ``cost`` raises instead of costing zero."""
-    config = WeightedSum.Config(fns=[DummyLoss.Config()], weights=[1.0])
-    with pytest.raises(TypeError, match=r"DummyLoss\.Config has no cost"):
-        cost(config, seq_len=3, batch_size=2, dtype=None)
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float64])
-def test_weighted_sum_operand_traffic(dtype: torch.dtype) -> None:
+def test_weighted_sum_builds_on_meta_and_traces() -> None:
     config = WeightedSum.Config()
-    config.fns = [SimpleLoss.Config(), SimpleLoss.Config()]
+    config.fns = [_TensorLoss.Config(), _TensorLoss.Config()]
     config.weights = [0.5, 0.5]
-    itemsize = dtype.itemsize
-    costed = cost(config, seq_len=3, batch_size=2, dtype=dtype)
-    child = cost(config.fns[0], seq_len=3, batch_size=2, dtype=dtype)
-    assert (
-        costed["bytes", "primal", "elementwise"].sum()
-        == 2 * child["bytes", "primal", "elementwise"].sum() + 48 * itemsize
-    )
-    assert costed["bytes", "primal", "reduction"].sum() == 18 * itemsize
-    assert (
-        costed["bytes", "adjoint", "elementwise"].sum()
-        == 2 * child["bytes", "adjoint", "elementwise"].sum() + 24 * itemsize
-    )
-    assert costed["bytes", "adjoint", "reduction"].sum() == 18 * itemsize
+    inputs = (torch.randn(4, 3, requires_grad=True), torch.rand(4, 3))
+    module = config.make()
+    assert cost(config, *inputs).params == sum(p.numel() for p in module.parameters())
 
 
 class _TensorLoss(nn.Module):
@@ -255,6 +216,30 @@ def test_weighted_sum_suffixes_every_extra_key_with_the_loss_index() -> None:
     assert out["max_error_0"] == 3
     assert out["max_error_1"] == 3
     assert "max_error" not in out
+
+
+def test_weighted_sum_tracks_the_parameters_of_its_module_losses() -> None:
+    class _LearnedLoss(nn.Module):
+        class Config(Fig["_LearnedLoss"]):
+            pass
+
+        def __init__(self, config: Config) -> None:
+            del config
+            super().__init__()
+            self.scale = nn.Parameter(torch.ones(()))
+
+        @override
+        def forward(self, *args: object, **kwargs: object) -> Tensor:
+            del args, kwargs
+            return self.scale
+
+    config = WeightedSum.Config()
+    config.fns = [_LearnedLoss.Config(), SimpleLoss.Config()]
+    config.weights = [1.0, 1.0]
+    combined = config.make()
+    learned = combined.fns[0]
+    assert isinstance(learned, _LearnedLoss)
+    assert [p is learned.scale for p in combined.parameters()] == [True]
 
 
 if __name__ == "__main__":

@@ -9,7 +9,6 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, cost, reduction_cost, traffic
 from priml.math.custom_types import TensorableFn
 from priml.math.diffusion.schedule import (
     compute_log_alpha,
@@ -60,82 +59,6 @@ class DiffusionLoss(nn.Module):
 
         Reference: arXiv:2303.09556.
         """
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the complete diffusion loss invocation.
-
-            Vector work runs for every element of ``x0``. Schedules and target
-            coefficient preparation run once for every sample. The denoiser is
-            supplied at forward time and priced by its owning training step.
-
-            Args:
-              seq_len: Elements per sample.
-              batch_size: Samples per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete batch.
-
-            Raises:
-              TypeError: ``target_fn`` or a schedule function carries no
-                ``cost`` (see :func:`priml.cost.costed`).
-
-            """
-            del kwargs
-            elements = seq_len * batch_size
-            dt = dtype
-            schedules = [self.logsnr_fn, self.corruption_fn]
-            if self.time_transform is not None:
-                schedules.append(self.time_transform)
-            per_sample = sum(
-                (cost(fn, channels=1, dtype=dt) for fn in schedules),
-                traffic("primal", "elementwise", elements=6, flops=5, dtype=dt),
-            )
-            if self.snr_gamma > 0:
-                per_sample += traffic(
-                    "primal",
-                    "elementwise",
-                    elements=14,
-                    flops=5,
-                    dtype=dt,
-                ) + traffic("adjoint", "elementwise", elements=3, flops=1, dtype=dt)
-            return (
-                traffic(
-                    "primal",
-                    "elementwise",
-                    elements=13 * elements,
-                    flops=5 * elements,
-                    dtype=dt,
-                )
-                + cost(self.target_fn, dtype=dt, elements=elements, samples=batch_size)
-                + reduction_cost(
-                    input_elements=elements,
-                    output_groups=batch_size,
-                    dtype=dt,
-                )
-                + traffic(
-                    "adjoint",
-                    "elementwise",
-                    elements=7 * elements,
-                    flops=3 * elements,
-                    dtype=dt,
-                )
-                + traffic(
-                    "adjoint",
-                    "reduction",
-                    elements=elements + batch_size,
-                    dtype=dt,
-                )
-                + per_sample.tile(batch_size)
-            )
 
     class Output(TypedDict):
         """Output from diffusion loss."""

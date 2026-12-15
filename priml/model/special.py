@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import KW_ONLY, replace
+from dataclasses import KW_ONLY
 from operator import attrgetter
 from typing import Self, override
 
@@ -10,9 +10,6 @@ from configgle import Fig, LateBound, Makeable, Makes
 from torch import Tensor, nn
 from torch.nn import functional
 
-import torch
-
-from priml.cost import Cost, cost, elementwise_cost, matmul_cost, traffic
 from priml.math.custom_types import TensorFn
 from priml.model.custom_types import (
     PreservesGrid,
@@ -31,11 +28,11 @@ from priml.model.swiglu import silu
 
 
 class Dropout(nn.Dropout):
-    """Apply native elementwise dropout with explicit training cost."""
+    """Apply native elementwise dropout."""
 
     class Config(PreservesGrid, Fig["Dropout"], kw_only=False):
         channels_in: int = -1
-        """Width entering dropout, or supplied on the cost bus."""
+        """Width entering dropout."""
 
         channels_out: int = -1
         """Width preserved by dropout."""
@@ -53,41 +50,6 @@ class Dropout(nn.Dropout):
             infer_same_width(self)
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            channels: int = -1,
-            training: bool = True,
-            **kwargs: object,
-        ) -> Cost:
-            """Count native mask scaling and forward/backward products.
-
-            Args:
-              seq_len: Positions per example.
-              batch_size: Examples per invocation.
-              dtype: Activation dtype.
-              channels: Width when not configured on this leaf.
-              training: Cost training; evaluation is an identity.
-              **kwargs: Unused outer metadata.
-
-            Returns:
-              execution: Whole-invocation arithmetic and logical traffic.
-
-            """
-            del kwargs
-            width = self.channels_in if self.channels_in != -1 else channels
-            elements = width * seq_len * batch_size
-            return dropout_cost(
-                self.p,
-                elements=elements,
-                masks=elements,
-                dtype=dtype,
-                training=training,
-            )
-
     def __init__(self, config: Config) -> None:
         validate_same_width(config)
         super().__init__(p=config.p, inplace=config.inplace)
@@ -102,43 +64,10 @@ class Dropout(nn.Dropout):
 
 
 class Dropout2d(Dropout):
-    """Apply native channel dropout with explicit training cost."""
+    """Apply native channel dropout."""
 
     class Config(Makes["Dropout2d"], Dropout.Config):
-        @override
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            channels: int = -1,
-            training: bool = True,
-            **kwargs: object,
-        ) -> Cost:
-            """Count one mask per example and channel.
-
-            Args:
-              seq_len: Positions per example.
-              batch_size: Examples per invocation.
-              dtype: Activation dtype.
-              channels: Width when not configured on this leaf.
-              training: Cost training; evaluation is an identity.
-              **kwargs: Unused outer metadata.
-
-            Returns:
-              execution: Whole-invocation arithmetic and logical traffic.
-
-            """
-            del kwargs
-            width = self.channels_in if self.channels_in != -1 else channels
-            return dropout_cost(
-                self.p,
-                elements=width * seq_len * batch_size,
-                masks=width * batch_size,
-                dtype=dtype,
-                training=training,
-            )
+        """Zero whole channels rather than single elements."""
 
     @override
     def forward(self, input: Tensor, **kwargs: object) -> Tensor:
@@ -146,56 +75,12 @@ class Dropout2d(Dropout):
         return functional.dropout2d(input, self.p, self.training, self.inplace)
 
 
-def dropout_cost(
-    probability: float,
-    *,
-    elements: int,
-    masks: int,
-    dtype: torch.dtype | None,
-    training: bool = True,
-) -> Cost:
-    """Cost native dropout with one independent sample per mask element.
-
-    Bernoulli sampling writes each mask; scaling reads/writes it, then products
-    read it. Sampling itself has no assigned FLOPs. A channel mask is scaled
-    once per channel, while its forward and backward products visit every value.
-
-    Args:
-      probability: Probability of zeroing an activation.
-      elements: Complete input element count.
-      masks: Independent mask elements; may broadcast across input positions.
-      dtype: Activation and scaled-mask dtype.
-      training: Cost training; evaluation is an identity.
-
-    Returns:
-      execution: Mask scaling, products, and logical operand traffic.
-
-    """
-    if probability == 0 or not training:
-        return Cost()
-    if probability == 1:
-        masks = 0
-    return traffic(
-        "primal",
-        "elementwise",
-        elements=2 * elements + 4 * masks,
-        flops=elements + masks,
-        dtype=dtype,
-    ) + traffic(
-        "adjoint",
-        "elementwise",
-        elements=2 * elements + masks,
-        flops=elements,
-        dtype=dtype,
-    )
-
-
 class Activation(nn.Module):
-    """Apply an injected cost-bearing tensor function without changing its primitive."""
+    """Apply an injected tensor function without changing its primitive."""
 
     class Config(PreservesGrid, Fig["Activation"], kw_only=False):
         channels_in: int = -1
-        """Width entering the activation, or supplied on the cost bus."""
+        """Width entering the activation."""
 
         channels_out: int = -1
         """Width preserved by the activation."""
@@ -203,38 +88,12 @@ class Activation(nn.Module):
         _: KW_ONLY
 
         act: TensorFn = silu
-        """Injected activation carrying its own cost through set_cost."""
+        """Injected activation."""
 
         @override
         def finalize(self) -> Self:
             infer_same_width(self)
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            channels: int = -1,
-            **kwargs: object,
-        ) -> Cost:
-            """Delegate the whole activation geometry to its own cost.
-
-            Args:
-              seq_len: Positions per example.
-              batch_size: Examples per invocation.
-              dtype: Activation dtype.
-              channels: Width when not configured on this leaf.
-              **kwargs: Unused outer metadata.
-
-            Returns:
-              execution: Complete activation cost, owning no parameters.
-
-            """
-            del kwargs
-            width = self.channels_in if self.channels_in != -1 else channels
-            return cost(self.act, channels=width * seq_len * batch_size, dtype=dtype)
 
     def __init__(self, config: Config) -> None:
         validate_same_width(config)
@@ -268,29 +127,6 @@ class Identity(nn.Identity):
             infer_same_width(self)
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost nothing: no parameters, no arithmetic, no copy.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del seq_len, batch_size, dtype, kwargs
-            return Cost()
-
     def __init__(self, config: Config) -> None:
         del config
         super().__init__()
@@ -314,46 +150,6 @@ class Skip(ReadPassthroughMixin, nn.Module, passthrough="inner"):
 
         channels_in = PassthroughAttribute[int]()
         channels_out = PassthroughAttribute[int]()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the branch, residual add, and input-gradient accumulation.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            Raises:
-              ValueError: No ``inner`` to wrap.
-
-            """
-            if self.inner is None:
-                raise ValueError("Must specify `inner`.")
-            return cost(
-                self.inner,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ) + elementwise_cost(
-                primal=self.channels_out * seq_len * batch_size,
-                adjoint=self.channels_in * seq_len * batch_size,
-                channels=self.channels_out,
-                rows=seq_len * batch_size,
-                inputs=2,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         if config.inner is None:
@@ -404,38 +200,6 @@ class TiedLinear(nn.Module, LateBound):
 
         transpose: bool = True
         """Read the weight as ``weight.T``; the usual head-over-embedding tie."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the matmul; the weight is counted where it is owned.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del kwargs
-            return replace(
-                matmul_cost(
-                    channels_in=self.channels_in,
-                    channels_out=self.channels_out,
-                    bias=False,
-                    rows=seq_len * batch_size,
-                    dtype=dtype,
-                ),
-                params=0,
-            )
 
     def __init__(self, config: Config) -> None:
         if not config.tied:

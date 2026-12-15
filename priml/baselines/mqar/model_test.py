@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final, TypedDict, cast
+from typing import Final, cast
 
 import math
 
@@ -19,14 +19,10 @@ from priml.baselines.mqar.model import (
     ZoologyLm,
     init_weights,
 )
-from priml.cost import Cost, cost, elementwise_cost, matmul_cost
+from priml.cost import cost
 from priml.math.probability import weyl_randint, weyl_randn
-from priml.model.attention.kernel import attention_kernel_cost
-from priml.model.embedding import Embedding
-from priml.model.norm import LayerNorm
-from priml.model.special import dropout_cost
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed, fake_accelerator
 from priml.testing.golden import assert_tensor_golden, expect_golden_mismatch
 
 
@@ -104,7 +100,7 @@ def _block(depth: int) -> Block.Config:
     ],
     ids=["mha", "mha_without_bias_or_dropout", "first_block", "later_block"],
 )
-def test_each_piece_costs_what_torch_measures(
+def test_each_piece_traces_and_stays_on_its_input_device(
     config: Mha.Config | Block.Config,
 ) -> None:
     def run(module: nn.Module, x: Tensor) -> Tensor:
@@ -114,267 +110,50 @@ def test_each_piece_costs_what_torch_measures(
         out, residual = module(x, x * 2)
         return out + residual
 
-    assert_cost_matches_torch(
-        config,
-        # Inside the model every piece's input carries a gradient.
-        build_input=lambda: weyl_randn(BATCH, LENGTH, WIDTH).requires_grad_(),
-        run=run,
-        seq_len=LENGTH,
-        batch_size=BATCH,
-        dtype=None,
-    )
+    # Inside the model every piece's input carries a gradient.
+    x = weyl_randn(BATCH, LENGTH, WIDTH).requires_grad_()
+    residual = (x.detach() * 2).requires_grad_()
+    inputs = (x,) if isinstance(config, Mha.Config) else (x, residual)
+    module = config.make()
+    assert cost(config, *inputs).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, x, run)
 
 
-def test_the_kernel_costs_what_torch_measures() -> None:
-    assert_cost_matches_torch(
-        SelfAttention.Config(dropout=0.1),
-        build_input=lambda: weyl_randn(
-            BATCH,
-            LENGTH,
-            3,
-            HEADS,
-            WIDTH // HEADS,
-        ).requires_grad_(),
-        seq_len=LENGTH,
-        batch_size=BATCH,
-        dtype=None,
-        num_heads=HEADS,
-        channels_head=WIDTH // HEADS,
-    )
+def test_the_kernel_traces_and_stays_on_its_input_device() -> None:
+    config = SelfAttention.Config(dropout=0.1)
+    qkv = weyl_randn(BATCH, LENGTH, 3, HEADS, WIDTH // HEADS).requires_grad_()
+    module = config.make()
+    assert cost(config, qkv).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, qkv)
 
 
 @pytest.mark.parametrize("positions", [LENGTH, 0], ids=["placed", "unplaced"])
-def test_the_model_costs_what_torch_measures_with_its_head_tied(positions: int) -> None:
+def test_the_model_traces_and_stays_placed_with_its_head_tied(positions: int) -> None:
     config = tiny_model()
     config.max_seq_len = positions
-    measured = assert_cost_matches_torch(
-        config,
-        build_input=lambda: weyl_randint(0, VOCAB, (BATCH, LENGTH)),
-        seq_len=LENGTH,
-        batch_size=BATCH,
-        dtype=None,
-    )
+    tokens = weyl_randint(0, VOCAB, (BATCH, LENGTH))
+    module = config.make()
     # The table is the head's: owned once, by the head.
-    assert measured.params == sum(p.numel() for p in config.make().parameters())
-
-
-ROWS: Final = BATCH * LENGTH
-ELEMENTS: Final = ROWS * WIDTH
-
-
-def _residual(dtype: torch.dtype | None) -> Cost:
-    """One residual sum over the stream: two inputs, nothing back."""
-    return elementwise_cost(
-        primal=ELEMENTS,
-        adjoint=0,
-        channels=WIDTH,
-        rows=ROWS,
-        dtype=dtype,
-        inputs=2,
-    )
-
-
-def _dropout(rate: float, *, masks: int, dtype: torch.dtype | None) -> Cost:
-    return dropout_cost(rate, elements=ELEMENTS, masks=masks, dtype=dtype)
-
-
-def _norm(dtype: torch.dtype | None) -> Cost:
-    return LayerNorm.Config(channels_in=WIDTH, elementwise_affine=True).cost(
-        seq_len=LENGTH,
-        batch_size=BATCH,
-        dtype=dtype,
-    )
-
-
-class _Shape(TypedDict):
-    seq_len: int
-    batch_size: int
-    dtype: torch.dtype | None
-
-
-def _shape(dtype: torch.dtype | None) -> _Shape:
-    return {"seq_len": LENGTH, "batch_size": BATCH, "dtype": dtype}
-
-
-RATES: Final = (0.1, 0.2, 0.3)
-"""Embedding dropout, residual dropout, and drop path: nonzero and distinct."""
-
-
-def _rated_block(depth: int, rates: tuple[float, float, float] = RATES) -> Block.Config:
-    """Return a finalized block at ``depth`` with ``rates`` (see :data:`RATES`)."""
-    config = tiny_model()
-    config.dropout_embed, config.dropout_resid, config.drop_path = rates
-    block = config.copy_tree().finalize().block
-    block.depth = depth
-    return block
-
-
-def test_the_kernel_cost_is_both_products_the_scale_and_the_mask() -> None:
-    dtype = torch.float64
-    channels_head = WIDTH // HEADS
-    expected = (
-        attention_kernel_cost(
-            seq_len=LENGTH,
-            batch_size=BATCH,
-            dtype=dtype,
-            num_heads=HEADS,
-            channels_head=channels_head,
-            dropout_p=0.1,
-        )
-        # ``k * scale``: every key once, and its gradient once.
-        + elementwise_cost(
-            primal=ELEMENTS,
-            adjoint=ELEMENTS,
-            channels=WIDTH,
-            rows=ROWS,
-            dtype=dtype,
-        )
-        # The mask added to each of the heads x keys scores of every query.
-        + elementwise_cost(
-            primal=ROWS * HEADS * LENGTH,
-            adjoint=0,
-            channels=HEADS * LENGTH,
-            rows=ROWS,
-            dtype=dtype,
-            inputs=2,
-        )
-    )
-    measured = SelfAttention.Config(dropout=0.1).cost(
-        seq_len=LENGTH,
-        batch_size=BATCH,
-        dtype=dtype,
-        num_heads=HEADS,
-        channels_head=channels_head,
-    )
-    assert measured == expected
-
-
-@pytest.mark.parametrize("bias", [True, False], ids=["bias", "no_bias"])
-def test_mha_cost_is_its_projections_around_the_kernel(*, bias: bool) -> None:
-    dtype = torch.float64
-    config = Mha.Config(channels_in=WIDTH, num_heads=HEADS, bias=bias, dropout=0.1)
-    expected = (
-        matmul_cost(
-            channels_in=WIDTH,
-            channels_out=3 * WIDTH,
-            bias=bias,
-            rows=ROWS,
-            dtype=dtype,
-        )
-        + SelfAttention.Config(dropout=0.1).cost(
-            **_shape(dtype),
-            num_heads=HEADS,
-            channels_head=WIDTH // HEADS,
-        )
-        # The output projection always has a bias.
-        + matmul_cost(
-            channels_in=WIDTH,
-            channels_out=WIDTH,
-            bias=True,
-            rows=ROWS,
-            dtype=dtype,
-        )
-    )
-    assert config.cost(**_shape(dtype)) == expected
-
-
-@pytest.mark.parametrize("depth", [0, 1], ids=["first", "later"])
-@pytest.mark.parametrize(
-    "rates",
-    # A dropout's cost does not depend on a nonzero rate, so only a zero tells
-    # which rate a term reads.
-    [RATES, (0.0, 0.2, 0.0), (0.1, 0.0, 0.3)],
-    ids=["all", "resid_only", "no_resid"],
-)
-@pytest.mark.parametrize("ffn", [False, True], ids=["no_ffn", "ffn"])
-def test_block_cost_is_each_dropout_sum_norm_and_mixer(
-    depth: int,
-    rates: tuple[float, float, float],
-    *,
-    ffn: bool,
-) -> None:
-    """Drop path draws one mask per example; dropout one per value."""
-    dtype = torch.float64
-    config = _rated_block(depth, rates)
-    if ffn:
-        # Any priced state mixer; the paper's runs have none.
-        config.ffn = Mha.Config(channels_in=WIDTH, num_heads=HEADS)
-    embed, resid, path = rates
-    drop_path = _dropout(path, masks=BATCH, dtype=dtype)
-    expected = (
-        _dropout(embed if depth == 0 else resid, masks=ELEMENTS, dtype=dtype)
-        + drop_path
-        + _norm(dtype)
-        + cost(config.mixer, **_shape(dtype))
-        + _dropout(resid, masks=ELEMENTS, dtype=dtype)
-        + drop_path
-        + _residual(dtype)
-        + _norm(dtype)
-        + cost(config.ffn, **_shape(dtype))
-    )
-    # The first block starts the residual from its input: no first sum.
-    if depth > 0:
-        expected += _residual(dtype)
-    assert config.cost(**_shape(dtype)) == expected
+    assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, tokens)
 
 
 @pytest.mark.parametrize("positions", [LENGTH, 0], ids=["placed", "unplaced"])
-@pytest.mark.parametrize("resid", [0.2, 0.0], ids=["resid", "no_resid"])
-def test_model_cost_is_lookups_blocks_and_the_tied_head(
-    positions: int,
-    resid: float,
-) -> None:
-    dtype = torch.float64
+def test_every_tensor_is_made_where_the_inputs_live(positions: int) -> None:
+    """In training mode, so every dropout, drop path, and the mask are drawn.
+
+    A position index made on the host raises where it looks up the embedding
+    table, as it does beside a GPU batch.
+    """
     config = tiny_model()
     config.max_seq_len = positions
-    config.dropout_resid = resid
+    config.dropout_resid = 0.2
     config.drop_path = 0.3
-    finalized = config.copy_tree().finalize()
-    words = Embedding.Config(channels_in=VOCAB, channels_out=WIDTH)
-    # The table is the head's, so the lookup owns no parameters.
-    expected = Cost(cells=cost(words, **_shape(dtype)).cells)
-    if positions:
-        table = Embedding.Config(channels_in=positions, channels_out=WIDTH)
-        # One row per position, broadcast over the batch by a residual sum.
-        expected += cost(table, seq_len=LENGTH, batch_size=1, dtype=dtype)
-        expected += _residual(dtype)
-    for depth in range(LAYERS):
-        block = finalized.block.copy_tree()
-        block.depth = depth
-        expected += cost(block, **_shape(dtype))
-    expected += (
-        _dropout(resid, masks=ELEMENTS, dtype=dtype)
-        + _residual(dtype)
-        + _norm(dtype)
-        + matmul_cost(channels_in=WIDTH, channels_out=VOCAB, rows=ROWS, dtype=dtype)
-    )
-    assert finalized.cost(**_shape(dtype)) == expected
-
-
-@pytest.mark.parametrize(
-    "config",
-    [
-        Mha.Config(channels_in=WIDTH, num_heads=HEADS, dropout=0.1),
-        _rated_block(0),
-        _rated_block(1),
-        tiny_model(),
-    ],
-    ids=["mha", "first_block", "later_block", "model"],
-)
-def test_cost_is_priced_at_its_dtype(
-    config: Mha.Config | Block.Config | ZoologyLm.Config,
-) -> None:
-    finalized = config.copy_tree().finalize()
-    single = cost(finalized, **_shape(torch.float32))
-    double = cost(finalized, **_shape(torch.float64))
-    # Every activation cell, products, sums, norms, dropouts, and lookups, moves
-    # twice the bytes; the token ids stay int64 whatever the activations are.
-    assert (
-        double["bytes", torch.float64].sum() == 2 * single["bytes", torch.float32].sum()
-    )
-    assert double["bytes", torch.float32].sum() == 0
-    assert double["bytes", torch.int64].sum() == single["bytes", torch.int64].sum()
-    assert double["flops", torch.float64].sum() == single["flops"].sum()
+    model = config.make().train()
+    with fake_accelerator("ZoologyLm") as device:
+        logits = model.to(device)(weyl_randint(0, VOCAB, (BATCH, LENGTH)).to(device))
+    assert logits.device.type == "cuda"
+    assert logits.shape == (BATCH, LENGTH, VOCAB)
 
 
 def test_parameters_register_in_the_reference_s_order() -> None:
@@ -404,6 +183,7 @@ def test_the_model_propagates_its_sizes_and_rates_into_every_block() -> None:
     config.dropout_embed = 0.3
     config.dropout_resid = 0.2
     config.drop_path = 0.4
+    config.block.ffn = Mha.Config(num_heads=HEADS)
     block = config.copy_tree().finalize().block
     assert (block.channels_in, block.dropout_embed, block.dropout_resid) == (
         WIDTH,
@@ -414,6 +194,9 @@ def test_the_model_propagates_its_sizes_and_rates_into_every_block() -> None:
     mixer = block.mixer
     assert isinstance(mixer, Mha.Config)
     assert mixer.channels_in == WIDTH
+    ffn = block.ffn
+    assert isinstance(ffn, Mha.Config)
+    assert ffn.channels_in == WIDTH
     config.block.dropout_resid = 0.1
     assert config.copy_tree().finalize().block.dropout_resid == 0.1
 

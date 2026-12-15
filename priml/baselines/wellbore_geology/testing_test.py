@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Final, cast
 
 import csv
 
+from torch import Tensor, nn
+
 import numpy as np
 import pytest
 import torch
@@ -42,9 +44,10 @@ from priml.baselines.wellbore_geology.testing import (
     write_tiny_wells,
     write_training_wells,
 )
-from priml.cost import matmul_cost
+from priml.cost import cost
 from priml.runtime import SingleProcess
 from priml.testing.bfb import host_agnostic_numerics
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import PinnedDropout, assert_tensor_golden, mismatches
 from priml.train.epoch_loop import EarlyStopping
 from priml.train.profiler import PhaseTimer
@@ -554,16 +557,17 @@ def test_probe_step_runs_eager_without_inductor() -> None:
     assert step._compile_fn is None
 
 
-def test_probe_model_costs_its_one_mapping() -> None:
-    cost = ProbeModel.Config().cost(batch_size=3, dtype=torch.float32)
-    assert cost == matmul_cost(
-        channels_in=2,
-        channels_out=28,
-        bias=True,
-        rows=3,
-        dtype=torch.float32,
-    )
-    assert cost.params == 2 * 28 + 28
+def test_probe_model_traces_and_places_its_forward() -> None:
+    def run(module: nn.Module, inputs: Tensor) -> Tensor:
+        assert isinstance(module, ProbeModel)
+        depths, details = module(inputs)
+        return depths.sum() + details["alignment_logits"].sum()
+
+    config = ProbeModel.Config()
+    value = torch.randn(3, 2, requires_grad=True)
+    module = config.make()
+    assert cost(config, value).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, value, run)
 
 
 def test_probe_model_maps_each_sample_to_four_depths_and_six_logits() -> None:

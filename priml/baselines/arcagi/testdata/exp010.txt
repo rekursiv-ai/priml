@@ -273,8 +273,7 @@ CharmTrainLoop.Config(
         │   loss=SimpleLoss.Config(
         │       loss_fn=priml.loss.simple_loss.bce_with_logits,
         │       target_key='label',
-        │       kwargs={'reduction': 'none'},
-        │       channels_out=-1
+        │       kwargs={'reduction': 'none'}
         │   ),
         │   accumulate_grad_batches=1,
         │   drop_partial_accumulation_on_epoch_end=True,
@@ -342,8 +341,7 @@ CharmTrainLoop.Config(
         │       halt_loss=SimpleLoss.Config(
         │           loss_fn=priml.loss.simple_loss.bce_with_logits,
         │           target_key='halt_target',
-        │           kwargs={'reduction': 'sum'},
-        │           channels_out=-1
+        │           kwargs={'reduction': 'sum'}
         │       ),
         │       ignore_index=-100,
         │       halt_weight=0.5

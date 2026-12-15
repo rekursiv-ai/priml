@@ -11,11 +11,9 @@ from torch import Tensor, nn
 from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 from torch.distributed.tensor.parallel import ParallelStyle
 from torch.nn import functional
-from treekle import from_plain
 
 import torch
 
-from priml.cost import Cost, matmul_cost
 from priml.math.custom_types import LinearFn
 from priml.model.custom_types import DepthIndex, NonspatialGrid, ShardStyle
 from priml.model.init import InitFn, call_init, kaiming_uniform
@@ -68,36 +66,6 @@ class Linear(nn.Linear):
             if self.channels_out == -1:
                 self.channels_out = self.channels_in
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the complete linear invocation at the supplied batch geometry.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child. ``input_grad=False``
-                drops the input gradient, as for a first layer.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for every input row.
-
-            """
-            return matmul_cost(
-                channels_in=self.channels_in,
-                channels_out=self.channels_out,
-                bias=self.bias,
-                rows=seq_len * batch_size,
-                dtype=self.dtype if self.dtype is not None else dtype,
-                input_grad=from_plain(kwargs.get("input_grad", True), bool),
-            )
 
     def __init__(self, config: Config) -> None:
         self.depth_index = config.depth_index
@@ -177,35 +145,6 @@ class EnsembleLinear(nn.Module):
             if self.channels_out == -1:
                 self.channels_out = self.channels_in
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the flattened ensemble as one matrix, sharing its input row.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for every input row.
-
-            """
-            del kwargs
-            return matmul_cost(
-                channels_in=self.channels_in,
-                channels_out=self.channels_out * self.num_ensemble,
-                bias=self.bias,
-                rows=seq_len * batch_size,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

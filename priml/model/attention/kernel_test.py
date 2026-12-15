@@ -3,33 +3,22 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast, override
+from typing import Final, cast, override
 
 import itertools
 
-from configgle import Fig
 from torch import Tensor, nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 import pytest
 import torch
 
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.math.probability import weyl_randn
-from priml.model.attention.kernel import (
-    SdpaFused,
-    SdpaNaive,
-    SdpaVarlen,
-    attention_kernel_cost,
-)
-from priml.model.attention.rope import RoPE, RoPEMixed, rotation_cost
+from priml.model.attention.kernel import SdpaFused, SdpaNaive, SdpaVarlen
 from priml.testing.bfb import assert_bfb_against_golden, bfb_devices
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
-
-
-if TYPE_CHECKING:
-    from priml.model.custom_types import RotaryConfig
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -200,244 +189,29 @@ def test_the_kernels_agree_on_a_windowed_forward() -> None:
     torch.testing.assert_close(fused, naive, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("kernel", [SdpaFused.Config(), SdpaNaive.Config()])
-def test_a_kernel_config_prices_itself_from_the_shapes_its_owner_hands_it(
-    kernel: SdpaFused.Config | SdpaNaive.Config,
+@pytest.mark.parametrize("config", [SdpaNaive.Config(), SdpaFused.Config()])
+def test_kernel_traces_on_fake_tensors(
+    config: SdpaNaive.Config | SdpaFused.Config,
 ) -> None:
-    """The owner passes head geometry the way it passes q/k/v; the kernel answers."""
-    costed = cost(kernel, seq_len=32, dtype=None, num_heads=2, channels_head=8)
-    assert costed == attention_kernel_cost(
-        seq_len=32,
-        dtype=None,
-        num_heads=2,
-        channels_head=8,
-    )
-    windowed = cost(
-        kernel,
-        seq_len=32,
-        dtype=None,
-        num_heads=2,
-        channels_head=8,
-        window=4,
-    )
-    assert windowed == costed
-    # ``rows`` is the concrete query-row count for this invocation.
-    fewer_rows = cost(
-        kernel,
-        seq_len=32,
-        dtype=None,
-        num_heads=2,
-        channels_head=8,
-        rows=7,
-    )
-    assert fewer_rows["flops", "matmul"].sum() == (
-        7 * costed["flops", "matmul"].sum() // 32
-    )
-    assert fewer_rows["bytes", "matmul"].sum() < costed["bytes", "matmul"].sum()
-
-
-def test_kernel_cost_is_two_products_over_the_reachable_keys() -> None:
-    """QK^T and PV, two FLOPs per MAC, per head; softmax is elementwise plus sums.
-
-    Per head over ``keys``: the max and the normalizer are two ``keys - 1``
-    sums, and the adjoint's ``sum(g * p)`` one more.
-    """
-    f32 = torch.float32
-    full = attention_kernel_cost(seq_len=32, dtype=None, num_heads=2, channels_head=8)
-    assert full == Cost(
-        cells={
-            ("flops", "primal", "matmul", f32): 4 * 2 * 32 * 8 * 32,
-            ("flops", "primal", "elementwise", f32): 2 * 4 * 32 * 32,
-            ("flops", "primal", "reduction", f32): 2 * 2 * 32 * 31,
-            ("flops", "adjoint", "matmul", f32): 2 * 4 * 2 * 32 * 8 * 32,
-            ("flops", "adjoint", "elementwise", f32): 2 * 4 * 32 * 32,
-            ("flops", "adjoint", "reduction", f32): 2 * 32 * 31,
-            ("bytes", "primal", "matmul", f32): 4 * 2 * 2 * (32 * (8 + 32) + 8 * 32),
-            ("bytes", "primal", "elementwise", f32): 4 * 2 * 32 * (8 * 32 + 2),
-            ("bytes", "primal", "reduction", f32): 4 * 2 * 32 * 2 * (32 + 1),
-            ("bytes", "adjoint", "matmul", f32): 4
-            * 2
-            * 2
-            * 2
-            * (32 * (8 + 32) + 8 * 32),
-            ("bytes", "adjoint", "elementwise", f32): 4 * 2 * 32 * (10 * 32 + 1),
-            ("bytes", "adjoint", "reduction", f32): 4 * 2 * 32 * (32 + 1),
-        },
-    )
-    windowed = attention_kernel_cost(
-        seq_len=32,
-        dtype=None,
-        num_heads=2,
-        channels_head=8,
-        window=4,
-    )
-    assert windowed["flops", "primal", "matmul"].sum() == 4 * 2 * 32 * 8 * 5
-    assert windowed["flops", "primal", "elementwise"].sum() == 2 * 4 * 32 * 5
-    # A window past the sequence reaches every key and nothing more.
-    assert (
-        attention_kernel_cost(
-            seq_len=32,
-            dtype=None,
-            num_heads=2,
-            channels_head=8,
-            window=64,
-        )
-        == full
-    )
-    dropped = attention_kernel_cost(
-        seq_len=32,
-        dtype=None,
-        num_heads=2,
-        channels_head=8,
-        dropout_p=0.1,
-    )
-    assert (
-        dropped["flops", "primal", "elementwise"].sum()
-        == full["flops", "primal", "elementwise"].sum() + 2 * 2 * 32 * 32
-    )
-
-
-def test_kernel_cost_scales_with_batch_size() -> None:
-    single = attention_kernel_cost(
-        seq_len=8,
-        batch_size=1,
-        dtype=torch.bfloat16,
-        num_heads=2,
-        channels_head=4,
-    )
-    batched = attention_kernel_cost(
-        seq_len=8,
-        batch_size=2,
-        dtype=torch.bfloat16,
-        num_heads=2,
-        channels_head=4,
-    )
-    assert batched["flops"].sum() == 2 * single["flops"].sum()
-    assert batched["bytes"].sum() == 2 * single["bytes"].sum()
-
-
-@pytest.mark.parametrize("window", [-1, 4])
-def test_kernel_traffic_uses_sequence_reuse_not_batch_reuse(window: int) -> None:
-    small = attention_kernel_cost(
-        seq_len=8,
-        batch_size=1,
-        dtype=torch.bfloat16,
-        num_heads=2,
-        channels_head=4,
-        window=window,
-    )
-    batched = attention_kernel_cost(
-        seq_len=8,
-        batch_size=4,
-        dtype=torch.bfloat16,
-        num_heads=2,
-        channels_head=4,
-        window=window,
-    )
-    assert batched["flops"].sum() == 4 * small["flops"].sum()
-    assert batched["bytes"].sum() == 4 * small["bytes"].sum()
-    large = attention_kernel_cost(
-        seq_len=8,
-        dtype=None,
-        num_heads=2,
-        channels_head=4,
-        window=window,
-    )
-    assert (
-        large["bytes", "primal", torch.float32].sum()
-        == small["bytes", "primal", torch.bfloat16].sum() * 2
-    )
-    assert (
-        large["bytes", "adjoint", torch.float32].sum()
-        == small["bytes", "adjoint", torch.bfloat16].sum() * 2
-    )
-    keys = 5 if window == 4 else 8
-    assert small["bytes", "primal", "matmul"].sum() == 2 * 2 * 2 * (
-        8 * (4 + keys) + 4 * keys
-    )
-    assert small["flops", "primal"].sum() == large["flops", "primal"].sum()
-
-
-def test_rotation_cost_reads_the_rotated_width_from_the_rotary_config() -> None:
-    """A rotary that rotates a prefix declares it; a stranger cannot be costed."""
-    partial = RoPE.Config([4, 0])
-    whole = RoPE.Config(8)
-    assert partial.rotated_channels(8) == 4
-    assert whole.rotated_channels(8) == 8
-    assert RoPE.Config([4, 4], reduction_mode="sum").rotated_channels(8) == 4
-    narrow = rotation_cost(partial, rows=4, dtype=None, channels_head=8, heads=3)
-    wide = rotation_cost(whole, rows=4, dtype=None, channels_head=8, heads=3)
-    assert narrow["flops", "primal"].sum() * 2 == wide["flops", "primal"].sum()
-
-    class _Table(nn.Module):
-        class Config(Fig["_Table"]):
-            pass
-
-        def __init__(self, config: Config) -> None:
-            del config
-            super().__init__()
-
-    stranger = cast("RotaryConfig", _Table.Config())
-    with pytest.raises(AttributeError, match="rotated_channels"):
-        rotation_cost(stranger, rows=4, dtype=None, channels_head=8, heads=3)
-
-
-def test_rotary_traffic_counts_factors_and_rotated_operands() -> None:
-    config = RoPE.Config(8)
-    factors = config.cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    # Positions are read as int64; the angle table and factors are bf16.
-    assert factors["bytes", "primal", "elementwise", torch.int64] == 8 * 4
-    assert factors["bytes", "primal", "elementwise", torch.bfloat16] == 2 * (
-        4 + 4 * (4 + 8 * 4)
-    )
-    assert factors["bytes", "adjoint"].sum() == 0
-    rotation = rotation_cost(
-        config,
-        rows=4,
-        dtype=torch.bfloat16,
-        channels_head=8,
-        heads=3,
-    )
-    assert rotation["bytes", "primal", "elementwise"].sum() == 4 * 2 * 9 * 8 * 3
-    assert rotation["bytes", "adjoint", "elementwise"].sum() == 4 * 2 * 9 * 8 * 3
-    mixed = RoPEMixed.Config(8)
-    mixed.num_heads = 2
-    mixed.learnable = True
-    small = mixed.cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    large = mixed.cost(seq_len=4, batch_size=1, dtype=None)
-    # Positions stay int64 at either width; every payload cell doubles.
-    assert (
-        large["bytes", torch.float32].sum() == small["bytes", torch.bfloat16].sum() * 2
-    )
-    assert large["bytes", torch.int64] == small["bytes", torch.int64]
+    q, k, v = (torch.randn(2, 8, 3, 5, requires_grad=True) for _ in range(3))
+    assert cost(config, q, k, v).params == 0
 
 
 @pytest.mark.parametrize("config", [SdpaNaive.Config(), SdpaFused.Config()])
 @pytest.mark.parametrize("window", [-1, 0, 1, 4, 8, 12])
-def test_kernel_cost_matches_torch(
+def test_kernel_places_its_masks_on_the_inputs_device(
     config: SdpaNaive.Config | SdpaFused.Config,
     window: int,
 ) -> None:
-    """Measure both kernels' logical products, traffic, and parameter count."""
-    # CPU flash SDPA lacks a FLOP counter; math dispatch exposes the products.
-    with sdpa_kernel(SDPBackend.MATH):
-        analytical = assert_cost_matches_torch(
-            config,
-            build_input=lambda: tuple(
-                torch.randn(2, 8, 3, 5, requires_grad=True) for _ in range(3)
-            ),
-            batch_size=2,
-            seq_len=8,
-            dtype=None,
-            num_heads=3,
-            channels_head=5,
-            window=window,
-            run=lambda module, inputs: cast(
-                Tensor,
-                module(*inputs, is_causal=True, window=window),
-            ),
-        )
-    assert analytical["flops", "primal", "matmul"].sum() == 4 * 2 * 3 * 5 * 8 * 8
+    inputs = tuple(torch.randn(2, 8, 3, 5, requires_grad=True) for _ in range(3))
+    assert_forward_placed(
+        config.make(),
+        inputs,
+        lambda module, moved: cast(
+            Tensor,
+            module(*moved, is_causal=True, window=window),
+        ),
+    )
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
@@ -488,6 +262,7 @@ def test_sdpa_varlen_records_the_exact_max_logit_of_admitted_pairs() -> None:
     k[0, 4, 0] = 5 * q[0, 5, 1]
     v = torch.randn(2, 8, 3, 4)
     kernel = SdpaVarlen.Config().make()
+    assert kernel.max_logit is None
     kernel(q, k, v, cu_seqlens=cu_seqlens)
     assert kernel.max_logit is None
     kernel(q, k, v, cu_seqlens=cu_seqlens, record_max_logit=True)
@@ -520,28 +295,6 @@ def test_sdpa_varlen_refuses_what_its_segments_cannot_express(
             attn_mask=attn_mask,
             dropout_p=dropout_p,
         )
-
-
-def test_sdpa_varlen_cost_ignores_the_window() -> None:
-    expected = attention_kernel_cost(
-        seq_len=8,
-        batch_size=2,
-        dtype=None,
-        num_heads=2,
-        channels_head=4,
-        channels_v_head=3,
-        window=-1,
-    )
-    actual = SdpaVarlen.Config.cost(
-        seq_len=8,
-        batch_size=2,
-        dtype=None,
-        num_heads=2,
-        channels_head=4,
-        channels_v_head=3,
-        window=2,
-    )
-    assert actual == expected
 
 
 def test_sdpa_naive_full_dropout_zeroes_the_output() -> None:

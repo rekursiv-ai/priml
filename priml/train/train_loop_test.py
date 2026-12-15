@@ -43,7 +43,6 @@ if TYPE_CHECKING:
 from configgle import Fig, InlineConfig, Makeable, Makes, Makes2, PartialConfig
 from treekle import from_plain
 
-from priml.cost import Cost, matmul_cost
 from priml.data.dummy import DummyDataset
 from priml.math.seed import RngState, get_rng_state, salt, set_seed_local
 from priml.metrics.binary_accuracy import BinaryAccuracy
@@ -2877,40 +2876,6 @@ def test_terminal_no_update_with_complete_accumulation_saves_prefix(
         assert loop.checkpointer.available_steps() == [1]
 
 
-class _CostedLinearModel(nn.Module):
-    """A linear model whose config can cost itself, so an MFU meter binds."""
-
-    class Config(Fig["_CostedLinearModel"], make_with_kwargs=True):
-        in_features: int = -1
-        out_features: int = -1
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            del kwargs
-            return matmul_cost(
-                channels_in=self.in_features,
-                channels_out=self.out_features,
-                bias=True,
-                rows=seq_len * batch_size,
-                dtype=dtype,
-            )
-
-    def __init__(self, in_features: int, out_features: int) -> None:
-        super().__init__()
-        self.linear = nn.Linear(in_features, out_features)
-
-    @override
-    def forward(self, media: Tensor, **_kwargs: object) -> Tensor:
-        """Forward pass."""
-        return self.linear(media)
-
-
 @pytest.mark.gpu_torch_cuda
 @pytest.mark.parametrize("accumulate_grad_batches", [1, 2])
 def test_device_timing_metric_waits_for_every_microbatch(
@@ -2920,7 +2885,6 @@ def test_device_timing_metric_waits_for_every_microbatch(
         pytest.skip("Requires CUDA.")
     step = TrainStep.Config()
     config = _make_step_logging_loop_config(step_config=step)
-    step.model = _CostedLinearModel.Config(in_features=2, out_features=2)
     step.parallelism = NoParallel.Config(device="cuda")
     step.accumulate_grad_batches = accumulate_grad_batches
     config.runtime = SingleProcess.Config(device="cuda")
@@ -2975,7 +2939,6 @@ def test_cpu_timing_metric_does_not_synchronize_an_accelerator(
 ) -> None:
     step = TrainStep.Config()
     config = _make_step_logging_loop_config(step_config=step)
-    step.model = _CostedLinearModel.Config(in_features=2, out_features=2)
     config.runtime = SingleProcess.Config(device="cpu")
     metric = Utilization.Config()
     metric.tokens_key = "media"
@@ -3039,26 +3002,13 @@ def test_loop_without_device_timing_metric_does_not_synchronize(
 
 def test_a_train_metric_publishes_on_the_train_payload() -> None:
     """A metric in ``metrics_train`` sees every step's batch and its wall time."""
-    # ``_make_simple_loop_config`` pins its model slot to ``_LinearModel``, so
-    # the costed model gets its own step; no checkpointer, so no directory.
-    step: TrainStep.Config[_CostedLinearModel.Config] = TrainStep.Config()
-    step.model = _CostedLinearModel.Config(in_features=2, out_features=2)
-    step.optimizer = PartialConfig(torch.optim.Adam, lr=0.1)
-    step.loss = PartialConfig(_cross_entropy)
-    step.parallelism = NoParallel.Config(device="cpu")
-    step.compile = None
-    config = TrainLoop.Config(step=step, dataset=_simple_dummy_dataset())
-    config.runtime = SingleProcess.Config(device="cpu")
-    config.metrics_eval = {}
-    config.checkpointer = None
-    config.seed = 42
+    config = _make_step_logging_loop_config()
     config.tracker = _RecordingTracker.Config()
     mfu = Utilization.Config()
     mfu.tokens_key = "media"
     mfu.peak_flops_per_sec = 1e6
     config.metrics_train = {"": mfu}
     config.max_steps = 1
-    config.num_steps_eval = math.inf
     loop = config.make()
     tracker = cast(_RecordingTracker, loop.tracker)
 
@@ -3073,9 +3023,13 @@ def test_a_train_metric_publishes_on_the_train_payload() -> None:
     tokens_per_sec = train_log["train/tokens_per_sec"]
     assert isinstance(step_time, float)
     assert isinstance(tokens_per_sec, float)
-    # One [4, 2] media batch is 8 tokens; a 2x2 matmul is 24 FLOPs per token.
+    # One [4, 2] media batch is 8 tokens. The 2x2 linear's forward and weight
+    # gradient are each 2 * 4 * 2 * 2 FLOPs; media takes no gradient.
     assert tokens_per_sec == pytest.approx(8 / step_time)
-    assert train_log["train/mfu"] == pytest.approx(24 * tokens_per_sec / 1e6)
+    matmul_flops = 2 * (2 * 4 * 2 * 2)
+    assert train_log["train/mfu"] == pytest.approx(
+        matmul_flops / 8 * tokens_per_sec / 1e6,
+    )
 
 
 def test_train_metrics_accumulate_over_the_log_cadence() -> None:
@@ -3170,17 +3124,6 @@ def test_one_config_may_serve_both_phases() -> None:
         loop.train()
     keys = {key for payload, _ in tracker.metrics_by_step for key in payload}
     assert {"train/acc_top1", "eval/acc_top1"} <= keys
-
-
-def test_a_utilization_metric_binds_to_the_model_config_late() -> None:
-    """No loop wiring: ``LateBound`` hands the built loop to the metric."""
-    with tempfile.TemporaryDirectory() as tmp:
-        config = _make_simple_loop_config(tmp)
-        config.checkpointer = None
-        config.metrics_train = {"": Utilization.Config()}
-        config.max_steps = 0
-        with pytest.raises(TypeError, match=r"_LinearModel\.Config"):
-            config.make()
 
 
 def test_complete_update_still_writes_terminal_checkpoint_and_resumes() -> None:

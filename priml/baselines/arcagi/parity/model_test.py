@@ -15,6 +15,7 @@ from priml.baselines.arcagi.model import PuzzleEmbedding, RotaryBlock
 from priml.baselines.arcagi.parity.record_test import load
 from priml.baselines.arcagi.parity.train_step import ArcModelConfig
 from priml.baselines.arcagi.parity.train_step_test import training_config
+from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.embedding import Embedding
@@ -22,7 +23,7 @@ from priml.model.grid_embedding import GridEmbedding
 from priml.model.grid_solver import GridSolver
 from priml.model.init import corrected_fan_in_normal
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import mismatches
 
 
@@ -90,8 +91,8 @@ def test_reference_model_bites() -> None:
     )
 
 
-def test_full_model_cost_matches_torch() -> None:
-    """Count the recurrent rotary model and sparse prefix through the common harness."""
+def test_full_model_traces_and_places() -> None:
+    """Trace the recurrent rotary model and sparse prefix; place its forward."""
     config = port_model()
     assert isinstance(config.embedding, GridEmbedding.Config)
     assert isinstance(config.block, RotaryBlock.Config)
@@ -106,13 +107,12 @@ def test_full_model_cost_matches_torch() -> None:
         output = module(tokens, puzzle_identifiers=torch.tensor([0, 1]))
         return output.logits.sum() + output.halt.sum()
 
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.zeros(2, 3, dtype=torch.int32),
-        batch_size=2,
-        dtype=None,
-        run=run,
-    )
+    tokens = torch.zeros(2, 3, dtype=torch.int32)
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, tokens, run)
+    traced = cost(config, tokens, keywords={"puzzle_identifiers": torch.tensor([0, 1])})
+    assert traced.params == params
 
 
 def test_rotary_block_factor_branches() -> None:

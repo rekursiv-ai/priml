@@ -12,7 +12,7 @@ from torch import nn
 import pytest
 import torch
 
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.custom_types import ChannelsInOutConfig
 from priml.model.norm import (
@@ -25,10 +25,9 @@ from priml.model.norm import (
     LayerNorm,
     LayerNorm2d,
     RMSNorm,
-    _normalization_cost,
 )
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -74,28 +73,10 @@ def test_channel_norm_preserves_exact_nchw_permutation_and_complete_gradients(
         assert second.grad is not None
         assert torch.equal(first.grad, second.grad)
     assert config.finalized().output_grid((4, 5)) == (4, 5)
-    assert cost(
-        config.finalized(),
-        seq_len=20,
-        batch_size=2,
-        dtype=torch.float64,
-    ) == cost(
-        LayerNorm.Config(
-            3,
-            eps=1e-6,
-            elementwise_affine=affine,
-            dtype=torch.float64,
-        ).finalized(),
-        seq_len=20,
-        batch_size=2,
-        dtype=torch.float64,
+    assert cost(config, value.clone().requires_grad_()).params == (
+        3 + 3 if affine else 0
     )
-
-
-def test_normalization_cost_rejects_an_odd_parameter_count() -> None:
-    # Every norm passes a scale and shift per channel; no config reaches an odd count.
-    with pytest.raises(ValueError, match="parameter count must be even"):
-        _normalization_cost(channels=3, groups=2, params=3, rows=2, dtype=torch.float32)
+    assert_forward_placed(config.make(), value.clone().requires_grad_())
 
 
 def test_rmsnorm():
@@ -421,6 +402,68 @@ def test_batch_renorm_accepts_the_positive_width_and_zero_momentum_boundaries() 
 
 
 @pytest.mark.parametrize(
+    "config_type",
+    [
+        RMSNorm.Config,
+        LayerNorm.Config,
+        BatchNorm.Config,
+        BatchNorm2d.Config,
+        GroupNorm2d.Config,
+        GroupNorm.Config,
+    ],
+)
+def test_norm_builds_its_scale_at_the_configured_eps_device_and_dtype(
+    config_type: type[
+        RMSNorm.Config
+        | LayerNorm.Config
+        | BatchNorm.Config
+        | BatchNorm2d.Config
+        | GroupNorm2d.Config
+        | GroupNorm.Config
+    ],
+) -> None:
+    config = config_type()
+    config.channels_in = 8
+    config.eps = 0.25
+    config.elementwise_affine = True
+    config.device = "meta"
+    config.dtype = torch.float64
+    module = config.make()
+    assert module.eps == 0.25
+    assert module.weight is not None
+    assert module.weight.shape == (8,)
+    assert module.weight.device == torch.device("meta")
+    assert module.weight.dtype == torch.float64
+
+
+def test_rms_norm_records_whether_it_owns_a_scale() -> None:
+    config = RMSNorm.Config()
+    config.channels_in = 4
+    assert config.make().elementwise_affine is False
+    config.elementwise_affine = True
+    assert config.make().elementwise_affine is True
+
+
+@pytest.mark.parametrize("config_type", [BatchNorm.Config, BatchNorm2d.Config])
+def test_batch_norm_running_mean_moves_by_the_configured_momentum(
+    config_type: type[BatchNorm.Config | BatchNorm2d.Config],
+) -> None:
+    config = config_type()
+    config.channels_in = 4
+    config.momentum = 0.75
+    module = config.make()
+    assert module.running_mean is not None
+    batch = torch.arange(3 * 4 * 2 * 5, dtype=torch.float32).reshape(3, 4, 2, 5)
+    if isinstance(module, BatchNorm):
+        batch = batch.movedim(1, -1)
+        mean = batch.mean(dim=(0, 1, 2))
+    else:
+        mean = batch.mean(dim=(0, 2, 3))
+    module(batch)
+    torch.testing.assert_close(module.running_mean, 0.75 * mean)
+
+
+@pytest.mark.parametrize(
     "config",
     [
         RMSNorm.Config(),
@@ -438,6 +481,8 @@ def test_norm_infers_the_missing_width_and_rejects_unequal_widths(
     config: Fig[nn.Module],
 ) -> None:
     """One finalize serves every norm: either width fills the other, both must agree."""
+    # A copy: the parametrized config is shared by every run in the process.
+    config = config.copy_tree()
     assert isinstance(config, ChannelsInOutConfig)
     config.channels_out = 8
     finalized = config.copy_tree().finalize()
@@ -575,130 +620,6 @@ def _image() -> torch.Tensor:
     return torch.randn(2, 8, 3, 4, requires_grad=True)
 
 
-def _norm_flops(model_cost: Cost) -> tuple[int, int, int, int]:
-    return (
-        model_cost["flops", "primal", "elementwise"].sum(),
-        model_cost["flops", "adjoint", "elementwise"].sum(),
-        model_cost["flops", "primal", "reduction"].sum(),
-        model_cost["flops", "adjoint", "reduction"].sum(),
-    )
-
-
-@pytest.mark.parametrize(
-    ("config", "params", "primal", "adjoint"),
-    [
-        (RMSNorm.Config(8), 0, (2 * 8 + 3, 7), (4 * 8 + 4, 7)),
-        (RMSNorm.Config(8, elementwise_affine=True), 8, (3 * 8 + 3, 7), (6 * 8 + 4, 7)),
-        (CenteredRMSNorm.Config(8), 8, (4 * 8 + 3, 7), (6 * 8 + 4, 7)),
-        (
-            LayerNorm.Config(8, elementwise_affine=True),
-            16,
-            (3 * 8 + 4 + 16, 14),
-            (5 * 8 + 2 + 16, 14),
-        ),
-        (
-            BatchNorm.Config(8, elementwise_affine=True),
-            16,
-            (7 * 8 + 16 + 8 * 8, 0),
-            (7 * 8 + 16, 0),
-        ),
-        (
-            BatchRenorm.Config(channels_in=8),
-            16,
-            (7 * 8 + 16 + 18 * 8, 0),
-            (7 * 8 + 16 + 5 * 8, 0),
-        ),
-        (
-            GroupNorm.Config(8, elementwise_affine=True),
-            16,
-            (7 * 8 + 16, 0),
-            (7 * 8 + 16, 0),
-        ),
-        (
-            BatchNorm2d.Config(8, elementwise_affine=True),
-            16,
-            (7 * 8 + 16 + 8 * 8, 0),
-            (7 * 8 + 16, 0),
-        ),
-        (
-            GroupNorm2d.Config(8, elementwise_affine=True),
-            16,
-            (7 * 8 + 16, 0),
-            (7 * 8 + 16, 0),
-        ),
-    ],
-    ids=_config_id,
-)
-def test_norm_cost_splits_elementwise_from_row_sums(
-    config: Makeable[nn.Module],
-    params: int,
-    primal: tuple[int, int],
-    adjoint: tuple[int, int],
-) -> None:
-    """A norm is elementwise work plus sums over its group; never a matmul.
-
-    Costed at one token: a group spanning a whole row is ``groups_per_token =
-    1`` and holds two ``R - 1`` sums each way, while a group of one element
-    (the batch norms at one token, eight groups of one) sums nothing. The
-    expected pairs are ``(elementwise, reduction)``.
-    """
-    model_cost = cost(
-        config.copy_tree().finalize(),
-        seq_len=1,
-        batch_size=1,
-        dtype=None,
-    )
-    traffic: dict[type[Makeable[nn.Module]], tuple[int, int, int]] = {
-        RMSNorm.Config: (4 * 8 + 7 + 3 * params, 10 * 8 + 12 + 6 * params, 9),
-        CenteredRMSNorm.Config: (9 * 8 + 7, 16 * 8 + 12, 9),
-        LayerNorm.Config: (6 * 8 + 10 + 3 * params, 12 * 8 + 7 + 3 * params, 18),
-        BatchNorm.Config: (
-            6 * 8 + 10 * 8 + 3 * params + 18 * 8,
-            12 * 8 + 7 * 8 + 3 * params,
-            32,
-        ),
-        BatchNorm2d.Config: (
-            6 * 8 + 10 * 8 + 3 * params + 18 * 8,
-            12 * 8 + 7 * 8 + 3 * params,
-            32,
-        ),
-        BatchRenorm.Config: (
-            6 * 8 + 10 * 8 + 3 * params + 46 * 8,
-            12 * 8 + 7 * 8 + 3 * params + 13 * 8,
-            32,
-        ),
-        GroupNorm.Config: (
-            6 * 8 + 10 * 8 + 3 * params,
-            12 * 8 + 7 * 8 + 3 * params,
-            32,
-        ),
-        GroupNorm2d.Config: (
-            6 * 8 + 10 * 8 + 3 * params,
-            12 * 8 + 7 * 8 + 3 * params,
-            32,
-        ),
-    }
-    primal_io, adjoint_io, reduction_io = traffic[type(config)]
-    f32 = torch.float32
-    assert model_cost == Cost(
-        cells={
-            ("flops", "primal", "elementwise", f32): primal[0],
-            ("flops", "primal", "reduction", f32): primal[1],
-            ("flops", "adjoint", "elementwise", f32): adjoint[0],
-            ("flops", "adjoint", "reduction", f32): adjoint[1],
-            ("bytes", "primal", "elementwise", f32): 4 * primal_io,
-            ("bytes", "primal", "reduction", f32): 4 * reduction_io,
-            ("bytes", "adjoint", "elementwise", f32): 4 * adjoint_io,
-            ("bytes", "adjoint", "reduction", f32): 4 * (reduction_io + 2 * params),
-        },
-        params=params,
-        params_active=params,
-        bytes_state=(2 * 8 * 4 + 8)
-        if isinstance(config, (BatchNorm.Config, BatchNorm2d.Config))
-        else 0,
-    )
-
-
 @pytest.mark.parametrize(
     ("config", "build_input"),
     [
@@ -713,115 +634,31 @@ def test_norm_cost_splits_elementwise_from_row_sums(
     ],
     ids=_config_id,
 )
-def test_norm_cost_is_matmul_free(
+def test_norm_traces_and_follows_its_input_device(
     config: Makeable[nn.Module],
     build_input: Callable[[], torch.Tensor],
 ) -> None:
-    """Torch counts no matmul FLOPs in any norm, and the parameters agree."""
-    model_cost = assert_cost_matches_torch(
-        config,
-        build_input=build_input,
-        seq_len=6,
-        batch_size=1,
-        dtype=None,
-    )
-    assert model_cost["flops", "matmul"].sum() == 0
-    assert model_cost["flops", "elementwise"].sum() > 0
+    module = config.copy_tree().finalize().make()
+    module.train()
+    value = build_input()
+    assert cost(config, value).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, value)
 
 
-@pytest.mark.parametrize(
-    ("config", "params", "one", "four"),
-    [
-        (
-            RMSNorm.Config(8, elementwise_affine=True),
-            8,
-            (27, 52, 7, 7),
-            (108, 208, 28, 52),
-        ),
-        (CenteredRMSNorm.Config(8), 8, (35, 52, 7, 7), (116, 208, 28, 52)),
-        (
-            LayerNorm.Config(8, elementwise_affine=True),
-            16,
-            (44, 58, 14, 14),
-            (176, 232, 56, 104),
-        ),
-        (
-            GroupNorm.Config(8, elementwise_affine=True),
-            16,
-            (72, 72, 0, 0),
-            (288, 288, 0, 48),
-        ),
-    ],
-    ids=_config_id,
-)
-def test_affine_norm_costs_are_concrete_row_totals(
-    config: Makeable[nn.Module],
-    params: int,
-    one: tuple[int, int, int, int],
-    four: tuple[int, int, int, int],
-) -> None:
-    """Every cost cell reports the complete invocation at its concrete rows."""
-    finalized = config.copy_tree().finalize()
-    one_row = cost(finalized, seq_len=1, batch_size=1, dtype=None)
-    four_rows = cost(finalized, seq_len=1, batch_size=4, dtype=None)
-
-    assert one_row.params == four_rows.params == params
-    assert _norm_flops(one_row) == one
-    assert _norm_flops(four_rows) == four
+def test_batch_renorm_runs_in_the_batch_dtype() -> None:
+    """``forward`` promotes its float32 statistics to a float64 batch's dtype."""
+    config = BatchRenorm.Config()
+    config.channels_in = 4
+    module = config.make()
+    assert module(torch.ones(3, 4, dtype=torch.float64)).dtype == torch.float64
 
 
-@pytest.mark.parametrize(
-    ("config", "group_sums"),
-    argvalues=[
-        (LayerNorm.Config(4), 36),
-        (BatchNorm.Config(4), 40),
-        (BatchNorm2d.Config(4), 40),
-        (BatchRenorm.Config(channels_in=4), 40),
-        (GroupNorm.Config(4, num_groups=2), 40),
-        (GroupNorm2d.Config(4, num_groups=2), 40),
-    ],
-    ids=_config_id,
-)
-def test_centered_norm_cost_counts_both_group_sums(
-    config: Makeable[nn.Module],
-    group_sums: int,
-) -> None:
-    analytical = cost(
-        config.copy_tree().finalize(),
-        seq_len=3,
-        batch_size=2,
-        dtype=None,
-    )
-    assert analytical["flops", "primal", "reduction"].sum() == group_sums
-    assert analytical["flops", "adjoint", "reduction"].sum() == (
-        group_sums + 5 * analytical.params
-    )
-
-
-def test_layer_norm_total_includes_mean_and_variance_reductions() -> None:
-    analytical = LayerNorm.Config(4).cost(seq_len=1, batch_size=1, dtype=None)
-    assert analytical["flops", "primal"].sum() == 22
-    assert analytical["flops", "adjoint"].sum() == 28
-
-
-def test_affine_norm_pullback_reads_only_scale_not_shift() -> None:
-    config = LayerNorm.Config(8)
-    plain = config.cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    config.elementwise_affine = True
-    affine = config.cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    assert affine["bytes", "adjoint", "elementwise"].sum() - plain[
-        "bytes",
-        "adjoint",
-        "elementwise",
-    ].sum() == 2 * (5 * 8 * 4 + 8)
-
-
-def test_rms_norm_cost_counts_unfused_tensor_operands() -> None:
-    result = RMSNorm.Config(8).cost(seq_len=1, batch_size=1, dtype=torch.bfloat16)
-    # Square, three scalar transforms, then vector-by-scalar scaling.
-    assert result["bytes", "primal", "elementwise"].sum() == 2 * (2 * 8 + 6 + 2 * 8 + 1)
-    assert result["bytes", "primal", "reduction"].sum() == 2 * (8 + 1)
-    assert result["bytes", "adjoint", "reduction"].sum() == 2 * (8 + 1)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float64])
+def test_centered_rms_norm_returns_the_input_dtype(dtype: torch.dtype) -> None:
+    """``forward`` casts the input to float32, normalizes and scales there, casts back."""
+    config = CenteredRMSNorm.Config()
+    config.channels_in = 8
+    assert config.make()(torch.ones(2, 3, 8, dtype=dtype)).dtype == dtype
 
 
 if __name__ == "__main__":

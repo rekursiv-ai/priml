@@ -1,18 +1,18 @@
 """Check the world-model train step: optimizer split, schedule, and metrics."""
 
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 from typing import cast
 
 import copy
 import time
 
-from configgle import InlineConfig, PartialConfig
+from configgle import InlineConfig, Makeable, PartialConfig
 from torch import nn
 from torch._dynamo.exc import Unsupported
 from torch._dynamo.testing import CompileCounter
 from torch.distributed._composable.replicate import replicate
-from torch.utils.flop_counter import FlopCounterMode
 
 import pytest
 import torch
@@ -20,9 +20,15 @@ import torch.distributed as dist
 
 from priml.baselines.craftax.world_model import train_step
 from priml.baselines.craftax.world_model.attention import VarlenAttention
-from priml.baselines.craftax.world_model.batch import PackedBatch, Segment, pack_windows
+from priml.baselines.craftax.world_model.batch import (
+    PackedBatch,
+    Segment,
+    pack_windows,
+    register_packed_batch,
+)
 from priml.baselines.craftax.world_model.metric import craftax_target_nll
 from priml.baselines.craftax.world_model.model import (
+    BoardEmbedding,
     DecoderBlock,
     FrameEncoder,
     WorldModel,
@@ -31,12 +37,12 @@ from priml.baselines.craftax.world_model.model import (
 )
 from priml.baselines.craftax.world_model.testing import small_schema
 from priml.baselines.craftax.world_model.train_step import (
-    ForwardCost,
     WorldModelTrainStep,
     compile_forward,
-    world_model_cost,
+    world_model_positions,
     wsd,
 )
+from priml.cost import Cost, cost
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.transformer import Transformer
@@ -256,7 +262,7 @@ def test_training_lowers_the_loss_and_reports_nanochat_series(
     assert step.gradient_clip_norm == 1.0
     progress = (updates - 1) / step.config.train_budget_steps
     assert metrics["lrm"] == pytest.approx(wsd(progress, warmup=0.1, decay=0.1))
-    flops = 3 * world_model_cost(step.model, batch["media"]).flops
+    flops = cost(config.model, batch["media"])["flops", "matmul"].sum()
     assert metrics["total_training_flops"] == pytest.approx(updates * flops)
 
 
@@ -326,11 +332,12 @@ def test_throughput_divides_the_window_by_its_time() -> None:
     step = config.make()
     batch = next(_batches())
     metrics = _metrics(step.train_step(**batch))
-    cost = world_model_cost(step.model, batch["media"])
+    flops = cost(config.model, batch["media"])["flops", "matmul"].sum()
+    positions = world_model_positions(step.model, batch["media"])
     dt = float(metrics["dt"])
-    assert float(metrics["tok_per_sec"]) == pytest.approx(cost.positions / dt)
-    assert float(metrics["mfu"]) == pytest.approx(3 * cost.flops / dt / 1e9)
-    assert metrics["total_training_flops"] == pytest.approx(3 * cost.flops)
+    assert float(metrics["tok_per_sec"]) == pytest.approx(positions / dt)
+    assert float(metrics["mfu"]) == pytest.approx(flops / dt / 1e9)
+    assert metrics["total_training_flops"] == pytest.approx(flops)
 
 
 def test_throughput_counts_every_micro_batch_of_the_window() -> None:
@@ -341,13 +348,26 @@ def test_throughput_counts_every_micro_batch_of_the_window() -> None:
     window = [_batch(0), _batch(1)]
     step.train_step(media=window[0])
     metrics = _metrics(step.train_step(media=window[1]))
-    costs = [world_model_cost(step.model, media) for media in window]
     dt = float(metrics["dt"])
-    positions = sum(cost.positions for cost in costs)
-    flops = 3 * sum(cost.flops for cost in costs)
+    positions = sum(world_model_positions(step.model, media) for media in window)
+    flops = sum(cost(config.model, media)["flops", "matmul"].sum() for media in window)
     assert float(metrics["tok_per_sec"]) == pytest.approx(positions / dt)
     assert float(metrics["mfu"]) == pytest.approx(flops / dt / 1e9)
     assert metrics["total_training_flops"] == pytest.approx(flops)
+
+
+def test_a_repeated_batch_shape_reuses_its_traced_flops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    traced: list[PackedBatch] = []
+    monkeypatch.setattr(train_step, "cost", partial(_recorded_cost, traced=traced))
+    step = _step_config().make()
+    # Equal shapes, other values; then another frame and job count.
+    first, alike, other = _batch(0), _batch(1), _counted_batch(5)
+    assert len(first.aux) == len(alike.aux) != len(other.aux)
+    for media in (first, alike, other):
+        step.train_step(media=media)
+    assert [id(media) for media in traced] == [id(first), id(other)]
 
 
 def test_total_training_time_excludes_the_first_update() -> None:
@@ -514,26 +534,23 @@ def test_state_dict_keeps_the_cumulative_series() -> None:
     assert restored.total_training_time == step.total_training_time
 
 
-def test_cost_counts_every_matmul_but_attention() -> None:
+@pytest.mark.parametrize(
+    "embed_board",
+    [gathered_board, multi_hot_board],
+    ids=["gathered", "multi_hot"],
+)
+def test_the_world_model_traces_on_a_packed_batch(embed_board: BoardEmbedding) -> None:
     config = WorldModel.Config()
     _tiny_model(config)
+    config.embed_board = embed_board
     model = config.make()
     batch = _batch()
-    with FlopCounterMode(display=False) as counter:
-        model(batch)
-    assert world_model_cost(model, batch).flops == _matmul_flops(counter)
+    register_packed_batch()
+    traced = cost(config, batch)
+    assert traced.params == sum(p.numel() for p in model.parameters())
+    assert traced["flops", "matmul"].sum() > 0
     local = small_schema().local_slots
-    assert world_model_cost(model, batch).positions == 16 + local * len(batch.job_at)
-
-
-def test_cost_does_not_change_with_how_the_frame_embedding_runs() -> None:
-    costs: list[ForwardCost] = []
-    for embed_board in (gathered_board, multi_hot_board):
-        config = WorldModel.Config()
-        _tiny_model(config)
-        config.embed_board = embed_board
-        costs.append(world_model_cost(config.make(), _batch()))
-    assert costs[0] == costs[1]
+    assert world_model_positions(model, batch) == 16 + local * len(batch.job_at)
 
 
 def test_eval_uses_bfloat16_autocast_by_default() -> None:
@@ -694,11 +711,12 @@ def test_series_aggregate_over_ranks(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(train_step, "dist", peer)
     batch = next(_batches())
     metrics = _metrics(step.train_step(**batch))
-    cost = world_model_cost(step.model, batch["media"])
+    flops = cost(config.model, batch["media"])["flops", "matmul"].sum()
+    positions = world_model_positions(step.model, batch["media"])
     dt = float(metrics["dt"])
-    assert float(metrics["tok_per_sec"]) == pytest.approx(2 * cost.positions / dt)
-    assert float(metrics["mfu"]) == pytest.approx(3 * cost.flops / dt / 1e9)
-    assert metrics["total_training_flops"] == pytest.approx(2 * 3 * cost.flops)
+    assert float(metrics["tok_per_sec"]) == pytest.approx(2 * positions / dt)
+    assert float(metrics["mfu"]) == pytest.approx(flops / dt / 1e9)
+    assert metrics["total_training_flops"] == pytest.approx(2 * flops)
     local = float(model.transformer.max_attention_logit())
     reported = metrics["max_attention_logit"]
     assert isinstance(reported, torch.Tensor)
@@ -706,31 +724,23 @@ def test_series_aggregate_over_ranks(monkeypatch: pytest.MonkeyPatch) -> None:
     assert float(reported) == pytest.approx(4 * local)
 
 
+def _recorded_cost(
+    config: object,
+    media: PackedBatch,
+    *,
+    dtype: torch.dtype | None,
+    traced: list[PackedBatch],
+) -> Cost:
+    """Trace ``media`` as the train step does, recording that it was traced."""
+    traced.append(media)
+    return cost(cast("Makeable[nn.Module]", config), media, dtype=dtype)
+
+
 def _metrics(result: TrainStepOutput) -> dict[str, float | torch.Tensor]:
     """Return the series of a call that closed an accumulation window."""
     metrics = result.get("metrics")
     assert metrics is not None
     return metrics
-
-
-# ``SdpaVarlen`` forms its scores a second time, under no grad, to report the max logit;
-# those run inside the kernel module, as the scores do.
-def _matmul_flops(counter: FlopCounterMode) -> int:
-    """Return the counted FLOPs of every matmul except attention scores."""
-    counts = counter.get_flop_counts()
-    total = sum(
-        flops
-        for op, flops in cast("dict[object, int]", counts["Global"]).items()
-        if "attention" not in str(op)
-    )
-    probe = sum(
-        flops
-        for name, ops in counts.items()
-        if name.endswith("attn_kernel")
-        for op, flops in cast("dict[object, int]", ops).items()
-        if "attention" not in str(op)
-    )
-    return total - probe
 
 
 class _PeerRank:

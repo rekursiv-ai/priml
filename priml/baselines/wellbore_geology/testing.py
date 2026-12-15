@@ -27,7 +27,6 @@ from priml.baselines.wellbore_geology.recipes import (
     family_0803_v2,
 )
 from priml.baselines.wellbore_geology.train_loop import FoldData, WellboreFoldLoop
-from priml.cost import Cost, matmul_cost
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.lr_schedule import RecursiveCosine
 from priml.runtime import SingleProcess
@@ -432,33 +431,6 @@ class ProbeModel(DepthPosterior):
 
     class Config(Fig["ProbeModel"]):
         """Typed small-model constructor with no initialized parameters in config."""
-
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the one 2-to-28 mapping for every sample.
-
-            Args:
-              batch_size: Samples per invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: Unused outer cost arguments.
-
-            Returns:
-              cost: Complete mapping cost.
-
-            """
-            del kwargs
-            return matmul_cost(
-                channels_in=2,
-                channels_out=28,
-                bias=True,
-                rows=batch_size,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

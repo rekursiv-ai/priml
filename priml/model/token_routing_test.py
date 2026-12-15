@@ -2,10 +2,39 @@
 
 from __future__ import annotations
 
+from torch import Tensor, nn
+
 import pytest
 import torch
 
-from priml.model.token_routing import SparseDenseFusion, select_tokens
+from priml.cost import cost
+from priml.model.token_routing import SparseDenseFusion, kept_token_count, select_tokens
+from priml.testing.devices import assert_forward_placed
+
+
+@pytest.mark.parametrize(
+    ("drop_ratio", "kept"),
+    [
+        (0.0, 5),
+        # ``1 - 2**-54`` rounds to one in float64, so nothing is dropped.
+        (2.0**-54, 5),
+        # ``1 - 2**-53`` is the largest float below one: the floor drops a token.
+        (2.0**-53, 4),
+        (0.4, 3),
+        (0.5, 2),
+        (0.8, 1),
+        (0.99, 1),
+    ],
+)
+def test_kept_token_count_floors_the_kept_share_and_keeps_one(
+    drop_ratio: float,
+    kept: int,
+) -> None:
+    assert kept_token_count(5, drop_ratio) == kept
+    tokens = torch.zeros(2, 5, 3)
+    selected, ids = select_tokens(tokens, drop_ratio)
+    assert selected.shape[1] == kept
+    assert (ids is None) == (kept == 5)
 
 
 def test_select_tokens_keeps_all_or_returns_original_ids() -> None:
@@ -69,9 +98,7 @@ def test_select_tokens_samples_on_the_input_device(
 
 
 def test_sparse_dense_fusion_scatter_and_drop_path() -> None:
-    config = SparseDenseFusion.Config(channels=4)
-    assert config.cost(seq_len=2, batch_size=2, dtype=torch.float32).params == 40
-    fusion = config.make()
+    fusion = SparseDenseFusion.Config(channels=4).make()
     assert fusion.mask_token.shape == (1, 1, 4)
     assert fusion.mask_token.count_nonzero() == 0
     assert fusion.proj.weight.shape == (4, 8)
@@ -88,6 +115,41 @@ def test_sparse_dense_fusion_scatter_and_drop_path() -> None:
     mask = fusion.mask_token.expand_as(dense)
     assert torch.equal(dropped, fusion.proj(torch.cat((dense, mask), dim=-1)))
     assert fusion(dense, dense, None).shape == dense.shape
+
+
+@pytest.mark.parametrize("drop_path", [False, True])
+@pytest.mark.parametrize("kept", [0, 2])
+def test_sparse_dense_fusion_is_placed_and_traces(kept: int, drop_path: bool) -> None:
+    batch_size, seq_len, channels = 5, 3, 4
+    config = SparseDenseFusion.Config(channels=channels)
+    module = config.make()
+    dense = torch.randn(batch_size, seq_len, channels, requires_grad=True)
+    sparse = torch.randn(batch_size, kept or seq_len, channels, requires_grad=True)
+    ids = torch.tensor([[0, 2], [1, 2], [0, 1], [1, 2], [0, 2]]) if kept else None
+    traced = cost(config, dense, sparse, ids, keywords={"drop_path": drop_path})
+    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(
+        module,
+        (dense, sparse),
+        lambda module, inputs: _fuse(
+            module,
+            inputs,
+            ids=None if ids is None else ids.to(inputs[0].device),
+            drop_path=drop_path,
+        ),
+    )
+
+
+def _fuse(
+    module: nn.Module,
+    inputs: tuple[Tensor, ...],
+    *,
+    ids: Tensor | None,
+    drop_path: bool,
+) -> Tensor:
+    assert isinstance(module, SparseDenseFusion)
+    dense, sparse = inputs
+    return module(dense, sparse, ids, drop_path=drop_path)
 
 
 if __name__ == "__main__":

@@ -32,24 +32,18 @@ loss = F.mse_loss(target, predict)
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import NamedTuple, Protocol
 
 from torch import Tensor
 
 import torch
 
-from priml.cost import Cost, set_cost, traffic
 from priml.math.diffusion.schedule import compute_log_alpha
-
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 
 __all__ = [
     "TargetFn",
     "TargetResult",
-    "target_cost",
     "target_eps",
     "target_rectified_flow",
     "target_v",
@@ -85,63 +79,6 @@ class TargetFn(Protocol):
         ...
 
 
-def target_cost(
-    *,
-    primal: int,
-    adjoint: int,
-    vector_elements: int,
-    scalar_flops: int,
-    scalar_elements: int,
-) -> Callable[..., Cost]:
-    """Build a target's exact cost for concrete element and sample counts.
-
-    Vector work runs once per element of ``x0``. Coefficient preparation runs
-    once per sample. The adjoint includes the saved values, incoming gradient,
-    and one sample coefficient for every scaled prediction.
-
-    Args:
-      primal: Operations per element of ``x0``.
-      adjoint: Operations per element in the gradient through ``predict``.
-      vector_elements: Operands moved per element of ``x0``.
-      scalar_flops: Operations per sample preparing the coefficients.
-      scalar_elements: Operands moved per sample preparing the coefficients.
-
-    Returns:
-      cost_fn: ``cost_fn(*, dtype, elements, samples)``, for :func:`set_cost`.
-
-    """
-
-    def complete(*, dtype: torch.dtype | None, elements: int, samples: int) -> Cost:
-        return traffic(
-            "primal",
-            "elementwise",
-            elements=vector_elements * elements + scalar_elements * samples,
-            flops=primal * elements + scalar_flops * samples,
-            dtype=dtype,
-        ) + traffic(
-            "adjoint",
-            "elementwise",
-            elements=adjoint * (2 * elements + samples),
-            flops=adjoint * elements,
-            dtype=dtype,
-        )
-
-    return complete
-
-
-# ``target_x``/``target_eps`` pass ``model`` through as ``predict`` and build one
-# reconstruction from it (multiply, subtract, multiply); the other is ``model``.
-# Seven vector operands; coefficients are two exponentials over a log_alpha of
-# two ops: eight scalar ops, thirteen scalar operands.
-@set_cost(
-    target_cost(
-        primal=3,
-        adjoint=0,
-        vector_elements=7,
-        scalar_flops=8,
-        scalar_elements=13,
-    ),
-)
 def target_x(
     model: Tensor,
     x_noisy: Tensor,
@@ -178,15 +115,6 @@ def target_x(
     )
 
 
-@set_cost(
-    target_cost(
-        primal=3,
-        adjoint=0,
-        vector_elements=7,
-        scalar_flops=8,
-        scalar_elements=13,
-    ),
-)
 def target_eps(
     model: Tensor,
     x_noisy: Tensor,
@@ -227,16 +155,6 @@ def target_eps(
     )
 
 
-# The target ``α ε - σ x`` is three ops, each reconstruction three.
-@set_cost(
-    target_cost(
-        primal=9,
-        adjoint=0,
-        vector_elements=21,
-        scalar_flops=8,
-        scalar_elements=32,
-    ),
-)
 def target_v(
     model: Tensor,
     x_noisy: Tensor,
@@ -328,16 +246,6 @@ def target_v(
     )
 
 
-# The target is one subtract, each reconstruction three ops.
-@set_cost(
-    target_cost(
-        primal=7,
-        adjoint=0,
-        vector_elements=17,
-        scalar_flops=8,
-        scalar_elements=26,
-    ),
-)
 def target_rectified_flow(
     model: Tensor,
     x_noisy: Tensor,
@@ -426,17 +334,6 @@ def target_rectified_flow(
     )
 
 
-# ``predict`` is a two-multiply-one-add combination of ``model``, so the adjoint
-# through it is one multiply by the saved coefficient.
-@set_cost(
-    target_cost(
-        primal=6,
-        adjoint=1,
-        vector_elements=14,
-        scalar_flops=8,
-        scalar_elements=26,
-    ),
-)
 def target_v_x(
     model: Tensor,
     x_noisy: Tensor,
@@ -494,15 +391,6 @@ def target_v_x(
     )
 
 
-@set_cost(
-    target_cost(
-        primal=6,
-        adjoint=1,
-        vector_elements=14,
-        scalar_flops=8,
-        scalar_elements=26,
-    ),
-)
 def target_v_eps(
     model: Tensor,
     x_noisy: Tensor,

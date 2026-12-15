@@ -6,7 +6,9 @@ from dataclasses import field
 from typing import TYPE_CHECKING, cast, override
 from unittest import mock
 
-from configgle import Makes, PartialConfig
+import math
+
+from configgle import Fig, Makes, PartialConfig
 from torch import Tensor
 
 import pytest
@@ -26,11 +28,13 @@ from priml.cost import cost
 from priml.model.init import unit_fan_in_uniform
 from priml.model.sequential import Sequential
 from priml.model.swiglu import SwiGLU
+from priml.testing.devices import assert_forward_placed, fake_accelerator
 from priml.testing.golden import assert_pprint_golden
 from priml.train.train_step import TrainStep
 
 
 if TYPE_CHECKING:
+    from priml.baselines.oscillator.train_step import FitReport
     from priml.loss.custom_types import LossOutput
     from priml.train.custom_types import TrainStepOutput
 
@@ -55,6 +59,69 @@ def test_quadratic_kernel_learns_an_interaction_affine_features_cannot() -> None
     assert (prediction - target).square().mean() < 0.01 * target.square().mean()
 
 
+def test_kernel_correction_is_the_dual_ridge_solve_on_standardized_histories() -> None:
+    """Three training histories of four steps, five-step targets, float64.
+
+    A kernel that scores one for identical histories and zero otherwise makes
+    the gram the identity, so the dual weights are the centred residuals over
+    ``1 + penalty``: a training history gets its own residual shrunk toward
+    the mean residual, an unseen history gets the mean residual. The scale is
+    the population deviation of the three training histories.
+    """
+
+    class MatchKernel:
+        class Config(Fig["MatchKernel"]):
+            pass
+
+        def __init__(self, config: Config) -> None:
+            del config
+            self.calls: list[tuple[Tensor, Tensor]] = []
+
+        def __call__(self, left: Tensor, right: Tensor) -> Tensor:
+            self.calls.append((left, right))
+            return (left[:, None] == right[None]).all(dim=-1).to(left.dtype)
+
+    media = torch.arange(3 * 4 * 2, dtype=torch.float64).reshape(3, 4, 2).square() / 500
+    label = torch.arange(3 * 5 * 2, dtype=torch.float64).reshape(3, 5, 2).sin()
+    train = Windows(media=media, label=label)
+    cfg = KernelCorrection.Config()
+    cfg.kernel = MatchKernel.Config()
+    method = cfg.make()
+    simulator = Oscillator.Config().make()
+    report = method.fit(train, validation=train, synthetic=train, simulator=simulator)
+    assert report == {"updates": 0, "best_update": 0, "pretrain_updates": 0}
+
+    flat = media.flatten(start_dim=1)
+    mean = flat.sum(dim=0) / 3
+    scale = ((flat - mean).square().sum(dim=0) / 3).sqrt()
+    kernel = method.kernel
+    assert isinstance(kernel, MatchKernel)
+    for fitted in kernel.calls[0]:
+        torch.testing.assert_close(fitted, (flat - mean) / scale, rtol=0, atol=1e-12)
+
+    queries = torch.cat((media, media[:1] + 1))
+    prediction = method.predict(queries)
+    residual = (label - simulator.forecast_history(media, steps=5)).flatten(start_dim=1)
+    centre = residual.sum(dim=0) / 3
+    correction = torch.cat(
+        ((residual - centre) / (1 + cfg.penalty) + centre, centre[None]),
+    )
+    torch.testing.assert_close(
+        prediction,
+        simulator.forecast_history(queries, steps=5) + correction.reshape(4, 5, 2),
+        rtol=0,
+        atol=1e-12,
+    )
+    asked, known = kernel.calls[1]
+    torch.testing.assert_close(
+        asked,
+        (queries.flatten(start_dim=1) - mean) / scale,
+        rtol=0,
+        atol=1e-12,
+    )
+    assert torch.equal(known, kernel.calls[0][0])
+
+
 def test_kernel_gram_is_symmetric_positive_and_degree_changes_features() -> None:
     values = _windows().media.flatten(start_dim=1).double()
     cfg = PolynomialKernel.Config()
@@ -69,25 +136,44 @@ def test_kernel_gram_is_symmetric_positive_and_degree_changes_features() -> None
         PolynomialKernel.Config(degree=3, offset=0.5).make()(left, right),
         (0.5 + left @ right.T / values.shape[1]).pow(3),
     )
+    cfg.offset = 0.0
+    torch.testing.assert_close(
+        cfg.make()(left, right),
+        left @ right.T / values.shape[1],
+    )
 
 
-@pytest.mark.parametrize("bad", ["degree", "offset", "penalty"])
-def test_bad_kernel_settings_are_rejected(bad: str) -> None:
+@pytest.mark.parametrize(
+    ("degree", "offset"),
+    [(0, 1.0), (2, -1.0), (2, math.inf), (2, math.nan)],
+)
+def test_bad_kernel_settings_are_rejected(degree: int, offset: float) -> None:
     cfg = PolynomialKernel.Config()
-    if bad == "penalty":
-        with pytest.raises(ValueError, match="penalty"):
-            KernelCorrection.Config(penalty=0).make()
-    else:
-        if bad == "degree":
-            cfg.degree = 0
-        else:
-            cfg.offset = -1
-        with pytest.raises(ValueError, match="positive degree"):
-            cfg.make()
+    cfg.degree = degree
+    cfg.offset = offset
+    with pytest.raises(
+        ValueError,
+        match=r"^The kernel needs a positive degree and nonnegative offset\.$",
+    ):
+        cfg.make()
+
+
+@pytest.mark.parametrize("penalty", [0.0, -1.0, math.inf, math.nan])
+def test_kernel_penalty_must_be_finite_and_positive(penalty: float) -> None:
+    cfg = KernelCorrection.Config()
+    cfg.penalty = penalty
+    with pytest.raises(
+        ValueError,
+        match=r"^The kernel penalty must be finite and positive\.$",
+    ):
+        cfg.make()
 
 
 def test_kernel_prediction_requires_a_fit() -> None:
-    with pytest.raises(RuntimeError, match="Fit the kernel"):
+    with pytest.raises(
+        RuntimeError,
+        match=r"^Fit the kernel correction before predicting\.$",
+    ):
         KernelCorrection.Config().make().predict(_windows().media)
 
 
@@ -105,37 +191,25 @@ def test_network_geometry_reaches_the_injected_block() -> None:
         cfg.make()
 
 
-@pytest.mark.parametrize("composed", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_network_costs_one_flattened_history_per_trajectory(
-    composed: bool,
-    dtype: torch.dtype,
-) -> None:
-    cfg = _neural_config().step.model.copy_tree()
-    if composed:
-        cfg.block = Sequential.Config(
-            elements=[
-                SwiGLU.Config(channels_hidden=5, channels_out=7),
-                SwiGLU.Config(channels_hidden=4),
-            ],
-        )
-    else:
-        assert isinstance(cfg.block, SwiGLU.Config)
-        cfg.block.bias = True
-    cfg = cfg.finalize()
-    counted = cost(cfg, seq_len=3, batch_size=2, dtype=dtype)
-    assert counted == cost(cfg.block, seq_len=1, batch_size=2, dtype=dtype)
-    assert counted.params == sum(
-        parameter.numel() for parameter in cfg.make().parameters()
-    )
-    assert counted.params > 0
-    single = cost(cfg, seq_len=3, batch_size=1, dtype=dtype)
-    assert counted.params == single.params
-    assert counted["primal", "flops", "matmul", dtype] == (
-        2 * single["primal", "flops", "matmul", dtype]
-    )
-    with pytest.raises(ValueError, match="geometry"):
-        cost(cfg, seq_len=5, batch_size=2, dtype=dtype)
+def test_history_network_takes_one_step_and_rejects_none() -> None:
+    config = HistoryNetwork.Config()
+    config.seq_len = config.pred_len = 1
+    model = config.make()
+    assert model.config.seq_len == 1
+    config.pred_len = 0
+    with pytest.raises(
+        ValueError,
+        match=r"^History and forecast lengths must be positive\.$",
+    ):
+        config.make()
+
+
+def test_history_network_traces_and_stays_on_its_input_device() -> None:
+    config = _neural_config().step.model
+    inputs = torch.randn(5, 3, 2, requires_grad=True)
+    module = config.make()
+    assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, inputs)
 
 
 @pytest.mark.parametrize("accumulate", [1, 3])
@@ -154,6 +228,7 @@ def test_network_uses_common_updates_and_restores_the_selected_full_state(
         simulator=Oscillator.Config().make(),
     )
     assert report["updates"] == 3
+    assert report["pretrain_updates"] == 0
     assert 0 < report["best_update"] <= 3
     assert method.step.global_step == report["best_update"]
     assert method.step.accumulation_steps == 0
@@ -165,7 +240,7 @@ def test_network_uses_common_updates_and_restores_the_selected_full_state(
     assert actual == pytest.approx(report["validation_scaled_mse"], abs=1e-7)
     assert method.step.last_grad_norm is not None
     assert float(method.step.last_grad_norm) >= 0
-    with pytest.raises(RuntimeError, match="fresh network"):
+    with pytest.raises(RuntimeError, match=r"^Build a fresh network for each run\.$"):
         method.fit(
             train,
             validation=train,
@@ -204,16 +279,34 @@ def test_skipped_network_attempts_report_zero_actual_optimizer_updates() -> None
     )
 
 
-@pytest.mark.parametrize("bad", ["budget", "batch", "interval"])
-def test_bad_network_training_settings_are_rejected(bad: str) -> None:
+@pytest.mark.parametrize("budget", [0.0, -1.0, 1.5, math.inf, math.nan])
+def test_network_update_budget_must_be_a_finite_positive_integer(budget: float) -> None:
     cfg = _neural_config()
-    if bad == "budget":
-        cfg.step.train_budget_steps = float("inf")
-    elif bad == "batch":
+    cfg.step.train_budget_steps = budget
+    with pytest.raises(
+        ValueError,
+        match=r"^The network needs a finite positive integer update budget\.$",
+    ):
+        cfg.make()
+
+
+def test_network_accepts_a_single_update() -> None:
+    cfg = _neural_config()
+    cfg.updates = 1
+    assert cfg.make().config.updates == 1
+
+
+@pytest.mark.parametrize("bad", ["batch_size", "validation_every"])
+def test_network_batch_and_validation_interval_must_be_positive(bad: str) -> None:
+    cfg = _neural_config()
+    if bad == "batch_size":
         cfg.batch_size = 0
     else:
         cfg.validation_every = 0
-    with pytest.raises(ValueError, match=r"budget|positive"):
+    with pytest.raises(
+        ValueError,
+        match=r"^Batch size and validation interval must be positive\.$",
+    ):
         cfg.make()
 
 
@@ -229,23 +322,105 @@ def test_network_rejects_training_controls_it_cannot_honor(control: str) -> None
         cfg.step.train_budget_sec = 1.0
     else:
         cfg.step.train_budget_epochs = 1.0
-    with pytest.raises(ValueError, match=control):
+    with pytest.raises(
+        ValueError,
+        match=rf"^The history network does not support {control}\.$",
+    ):
         cfg.make()
 
 
 def test_network_rejects_wrong_geometry_and_prediction_before_fitting() -> None:
     method = _neural_config().make()
     train = _windows()
-    with pytest.raises(RuntimeError, match="Fit the network"):
+    with pytest.raises(RuntimeError, match=r"^Fit the network before predicting\.$"):
         method.predict(train.media)
     invalid = Windows(media=train.media, label=train.label[:, :3])
-    with pytest.raises(ValueError, match="geometry"):
+    with pytest.raises(
+        ValueError,
+        match=r"^Data does not match the history network geometry\.$",
+    ):
         method.fit(
             invalid,
             validation=train,
             synthetic=train,
             simulator=Oscillator.Config().make(),
         )
+
+
+def test_network_prediction_standardizes_its_input_and_restores_units() -> None:
+    class CountingStep(TrainStep):
+        class Config(Makes["CountingStep"], TrainStep.Config[HistoryNetwork.Config]):
+            model: HistoryNetwork.Config = field(default_factory=HistoryNetwork.Config)
+            """The network the step trains and evaluates."""
+
+        def __init__(self, config: Config) -> None:
+            super().__init__(config)
+            self.asked: list[Tensor] = []
+
+        @override
+        def call_eval(self, *args: object, **kwargs: object) -> object:
+            del args
+            media = kwargs["media"]
+            assert isinstance(media, Tensor)
+            self.asked.append(media)
+            return torch.arange(len(media) * 4 * 2).reshape(len(media), 4, 2) / 7
+
+    cfg = _neural_config()
+    step = CountingStep.Config()
+    step.update(cfg.step)
+    cfg.step = step
+    method = cfg.make()
+    base = _windows()
+    train = Windows(media=base.media + 0.5, label=base.label - 0.25)
+    method.fit(
+        train,
+        validation=train,
+        synthetic=train,
+        simulator=Oscillator.Config().make(),
+    )
+    mean, scale = train.channel_stats()
+    media = train.media[:5] * 2
+    prediction = method.predict(media)
+    assert isinstance(method.step, CountingStep)
+    assert torch.equal(method.step.asked[-1], (media - mean) / scale)
+    forecast = torch.arange(5 * 4 * 2).reshape(5, 4, 2) / 7
+    assert torch.equal(prediction, forecast * scale + mean)
+
+
+def test_network_prediction_returns_to_the_history_device() -> None:
+    class AwayStep(TrainStep):
+        class Config(Makes["AwayStep"], TrainStep.Config[HistoryNetwork.Config]):
+            model: HistoryNetwork.Config = field(default_factory=HistoryNetwork.Config)
+            """The network the step trains and evaluates."""
+
+        def __init__(self, config: Config) -> None:
+            super().__init__(config)
+            self.away = False
+
+        @override
+        def call_eval(self, *args: object, **kwargs: object) -> object:
+            output = super().call_eval(*args, **kwargs)
+            assert isinstance(output, Tensor)
+            return output.cuda() if self.away else output
+
+    cfg = _neural_config()
+    step = AwayStep.Config()
+    step.update(cfg.step)
+    cfg.step = step
+    method = cfg.make()
+    train = _windows()
+    method.fit(
+        train,
+        validation=train,
+        synthetic=train,
+        simulator=Oscillator.Config().make(),
+    )
+    assert isinstance(method.step, AwayStep)
+    # Differentiating needs a real device, so only the forecast leaves the host.
+    method.step.away = True
+    with fake_accelerator("NeuralForecast.predict"):
+        prediction = method.predict(train.media[:5])
+        assert prediction.device == train.media.device
 
 
 def test_network_requires_a_finite_validation_checkpoint() -> None:
@@ -259,14 +434,17 @@ def test_network_requires_a_finite_validation_checkpoint() -> None:
         media=train.media,
         label=torch.full_like(train.label, float("nan")),
     )
-    with pytest.raises(ValueError, match="finite validation"):
+    with pytest.raises(
+        ValueError,
+        match=r"^No finite validation checkpoint was found\.$",
+    ):
         method.fit(
             train,
             validation=invalid,
             synthetic=train,
             simulator=Oscillator.Config().make(),
         )
-    with pytest.raises(RuntimeError, match="Fit the network"):
+    with pytest.raises(RuntimeError, match=r"^Fit the network before predicting\.$"):
         method.predict(train.media)
 
 
@@ -303,8 +481,56 @@ def test_history_mask_is_applied_consistently_and_does_not_mutate_inputs() -> No
     cfg.visible_steps = train.media.shape[1] + 1
     assert torch.equal(cfg.make().mask(train.media), train.media)
     cfg.visible_steps = 0
-    with pytest.raises(ValueError, match="positive"):
+    with pytest.raises(ValueError, match=r"^The visible history must be positive\.$"):
         cfg.make()
+
+
+def test_history_ablation_fits_its_method_on_every_masked_history() -> None:
+    train = _windows()
+    validation = Windows(media=train.media + 1, label=train.label + 2)
+    synthetic = Windows(media=train.media - 1, label=train.label - 2)
+    counts: FitReport = {"updates": 7, "best_update": 5, "pretrain_updates": 3}
+
+    class Recorder:
+        class Config(Fig["Recorder"]):
+            pass
+
+        def __init__(self, config: Config) -> None:
+            del config
+            self.fitted: list[tuple[Windows, Windows, Windows, Oscillator]] = []
+
+        def fit(
+            self,
+            train: Windows,
+            *,
+            validation: Windows,
+            synthetic: Windows,
+            simulator: Oscillator,
+        ) -> FitReport:
+            self.fitted.append((train, validation, synthetic, simulator))
+            return counts
+
+        def predict(self, media: Tensor) -> Tensor:
+            return media
+
+    cfg = HistoryAblation.Config()
+    cfg.visible_steps = 2
+    cfg.method = Recorder.Config()
+    method = cfg.make()
+    simulator = Oscillator.Config().make()
+    report = method.fit(
+        train,
+        validation=validation,
+        synthetic=synthetic,
+        simulator=simulator,
+    )
+    assert report is counts
+    assert isinstance(method.method, Recorder)
+    ((*received, passed),) = method.method.fitted
+    for got, given in zip(received, (train, validation, synthetic), strict=True):
+        assert torch.equal(got.media, method.mask(given.media))
+        assert got.label is given.label
+    assert passed is simulator
 
 
 def test_history_ablation_forwards_study_geometry_to_a_wrapped_network() -> None:
@@ -437,7 +663,7 @@ def test_scripted_updates_restore_an_earlier_checkpoint_and_use_training_stats()
         )
         assert torch.equal(media, (train.media[indices] - mean) / scale)
         assert torch.equal(label, (train.label[indices] - mean) / scale)
-    with pytest.raises(RuntimeError, match="fresh network"):
+    with pytest.raises(RuntimeError, match=r"^Build a fresh network for each run\.$"):
         method.fit(
             train,
             validation=train,

@@ -33,12 +33,10 @@ from torch.nn import functional as f
 
 import pytest
 import torch
-import torch.distributed as dist
 
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.math.probability import weyl_randn
-from priml.model.attention.flash4 import Flash4Attention
-from priml.model.attention.kernel import SdpaFused, SdpaNaive, attention_kernel_cost
+from priml.model.attention.kernel import SdpaFused, SdpaNaive
 from priml.model.attention.mla import LatentAttention, MultiHeadLatentAttention
 from priml.model.attention.rope import HuggingFaceFrequencies, RoPE, RoPEMixed
 from priml.model.linear import Linear
@@ -49,7 +47,8 @@ from priml.testing.bfb import (
     host_agnostic_numerics,
     move_to_device,
 )
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
+from priml.testing.fixtures import single_rank_group
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -65,7 +64,7 @@ def _layer_cache(
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable
 
     from torch.distributed.device_mesh import DeviceMesh
 
@@ -253,41 +252,26 @@ def test_shard_heads_over_records_the_local_head_range() -> None:
     assert module._tp_mesh is mesh
 
 
-@pytest.fixture
-def single_rank_group(tmp_path: Path) -> Generator[None]:
-    """Open a 1-rank gloo group over a file rendezvous, enough to build a DTensor."""
-    dist.init_process_group(
-        backend="gloo",
-        init_method=(tmp_path / "gloo-rendezvous").resolve().as_uri(),
-        rank=0,
-        world_size=1,
-    )
-    try:
-        yield
-    finally:
-        dist.destroy_process_group()
-
-
 @pytest.mark.parametrize("q_lora_rank", [None, 8])
 def test_mla_parallel_style_shards_one_rank_without_changing_the_forward(
-    single_rank_group: None,
+    tmp_path: Path,
     q_lora_rank: int | None,
 ) -> None:
-    del single_rank_group
     torch.manual_seed(0)
     module, x = _tensor_parallel_mla(q_lora_rank=q_lora_rank)
     dense = first_tensor(module(x))
-    mesh = init_device_mesh("cpu", (1,))
+    with single_rank_group(tmp_path):
+        mesh = init_device_mesh("cpu", (1,))
 
-    sharded = parallelize_module(module, mesh, module.tensor_parallel_style())
+        sharded = parallelize_module(module, mesh, module.tensor_parallel_style())
 
-    assert isinstance(sharded, MultiHeadLatentAttention)
-    assert sharded._tp_mesh is mesh
-    assert isinstance(sharded.proj_out, Linear)
-    assert isinstance(sharded.proj_out.weight, DTensor)
-    out = first_tensor(sharded(x))
-    full = out.full_tensor() if isinstance(out, DTensor) else out
-    torch.testing.assert_close(full, dense)
+        assert isinstance(sharded, MultiHeadLatentAttention)
+        assert sharded._tp_mesh is mesh
+        assert isinstance(sharded.proj_out, Linear)
+        assert isinstance(sharded.proj_out.weight, DTensor)
+        out = first_tensor(sharded(x))
+        full = out.full_tensor() if isinstance(out, DTensor) else out
+        torch.testing.assert_close(full, dense)
 
 
 @pytest.mark.parametrize(
@@ -529,283 +513,18 @@ def test_mla_config_reports_derived_boundary_geometry() -> None:
     )
 
 
-def test_latent_attention_cost_attends_over_the_latent_when_absorbed() -> None:
-    """Absorbed: K is latent + rope key, V is the latent; both count once.
-
-    FLOPs equal half a symmetric summed-width kernel, while operand traffic
-    follows the separate key and value widths.
-    """
-    latent = LatentAttention.Config().copy_tree().finalize()
-    model_cost = latent.cost(
-        seq_len=32,
-        dtype=None,
-        num_heads=4,
-        channels_head=12,
-        channels_v_head=16,
-        kv_lora_rank=6,
-        channels_qk_rope_head=4,
-        dropout_p=0.0,
-    )
-    inner = attention_kernel_cost(
-        seq_len=32,
-        dtype=None,
-        num_heads=4,
-        channels_head=(6 + 4) + 6,
-    )
-    assert (
-        model_cost["flops", "primal", "matmul"].sum()
-        == inner["flops", "primal", "matmul"].sum() / 2
-    )
-    assert (
-        model_cost["flops", "adjoint", "matmul"].sum()
-        == inner["flops", "adjoint", "matmul"].sum() / 2
-    )
-    assert model_cost["flops", "primal", "matmul"].sum() == (
-        2 * 32 * 4 * 32 * ((6 + 4) + 6)
-    )
-    assert (
-        model_cost["flops", "primal", "elementwise"].sum()
-        == inner["flops", "primal", "elementwise"].sum()
-    )
-    assert model_cost.params == 0
-    kernel_geometry = attention_kernel_cost(
-        seq_len=32,
-        dtype=None,
-        num_heads=4,
-        channels_head=10,
-        channels_v_head=6,
-    )
-    moved = (2 * 4 - 1) * 6 * 32
-    assert model_cost["bytes", "primal", "matmul"].sum() == (
-        kernel_geometry["bytes", "primal", "matmul"].sum() + 4 * moved
-    )
-    assert (
-        model_cost["bytes", "primal", "elementwise"].sum()
-        == inner["bytes", "primal", "elementwise"].sum()
-    )
-
-
-@pytest.mark.parametrize("absorb", [False, True])
-def test_mla_cost_forwards_the_bus_to_the_kernel(absorb: bool) -> None:
-    config, kernel = _mla_config()
-    kernel.absorb = absorb
-    kernel.attn_kernel = Flash4Attention.Config()
-    finalized = config.copy_tree().finalize()
-    full = finalized.cost(seq_len=8, batch_size=1, dtype=None)
-    windowed = finalized.cost(seq_len=8, batch_size=1, dtype=None, window=2)
-    assert (
-        windowed["flops", "primal", "matmul"].sum()
-        < full["flops", "primal", "matmul"].sum()
-    )
-
-
-def test_latent_attention_cost_attends_over_expanded_heads_when_not() -> None:
-    latent = LatentAttention.Config(absorb=False).copy_tree().finalize()
-    model_cost = latent.cost(
-        seq_len=32,
-        dtype=None,
-        num_heads=4,
-        channels_head=12,
-        channels_v_head=16,
-        kv_lora_rank=6,
-        channels_qk_rope_head=4,
-        dropout_p=0.0,
-    )
-    inner = attention_kernel_cost(
-        seq_len=32,
-        dtype=None,
-        num_heads=4,
-        channels_head=12 + 16,
-    )
-    assert (
-        model_cost["flops", "primal", "matmul"].sum()
-        == inner["flops", "primal", "matmul"].sum() / 2
-    )
-    expected_kernel = attention_kernel_cost(
-        seq_len=32,
-        dtype=None,
-        num_heads=4,
-        channels_head=12,
-        channels_v_head=16,
-    )
-    assert (
-        model_cost["bytes", "primal", "matmul"].sum()
-        == expected_kernel["bytes", "primal", "matmul"].sum()
-    )
-    assert (
-        model_cost["bytes", "primal", "elementwise"].sum()
-        == inner["bytes", "primal", "elementwise"].sum()
-    )
-
-
-def test_mla_cost_refuses_a_cached_step() -> None:
-    config, _ = _mla_config()
-    finalized = config.copy_tree().finalize()
-    with pytest.raises(NotImplementedError, match="cached step"):
-        finalized.cost(seq_len=2, batch_size=3, dtype=None, context_len=5)
-
-
-def test_mla_cost_is_projections_plus_kernel_and_caches_the_latent() -> None:
-    config, _ = _mla_config()
-    finalized = config.copy_tree().finalize()
-    model_cost = finalized.cost(seq_len=32, batch_size=1, dtype=None)
-    projections = (
-        finalized.proj_q,
-        finalized.proj_kv_a,
-        finalized.norm_kv_lora,
-        finalized.proj_kv_b,
-        finalized.proj_out,
-    )
-    owned = sum(
-        (cost(child, seq_len=32, batch_size=1, dtype=None) for child in projections),
-        Cost(),
-    )
-    assert isinstance(finalized.attn_kernel, LatentAttention.Config)
-    kernel = finalized.attn_kernel.cost(
-        seq_len=32,
-        dtype=None,
-        num_heads=4,
-        channels_head=8 + 4,
-        channels_v_head=16,
-        kv_lora_rank=12,
-        channels_qk_rope_head=4,
-        dropout_p=0.0,
-    )
-    assert (
-        owned.params
-        == 32 * 4 * (8 + 4) + 32 * (12 + 4) + 12 * 4 * (8 + 16) + 4 * 16 * 32 + 12
-    )
-    assert model_cost.params == owned.params
-    assert model_cost.params == sum(p.numel() for p in config.make().parameters())
-    assert model_cost["flops", "primal", "matmul"].sum() == (
-        owned["flops", "primal", "matmul"].sum()
-        + kernel["flops", "primal", "matmul"].sum()
-    )
-    assert model_cost["flops", "adjoint", "matmul"].sum() == (
-        owned["flops", "adjoint", "matmul"].sum()
-        + kernel["flops", "adjoint", "matmul"].sum()
-    )
-    assert model_cost.bytes_state == 4 * (12 + 4)
-
-
-def test_mla_cost_matches_torch_over_the_absorbed_contraction() -> None:
-    """Every product torch counts is costed.
-
-    Projections, the ``W_KR``/``W_UV`` einsums, and the naive kernel's two
-    bmms: the einsums are ``proj_kv_b``'s matmul applied one factor at a time,
-    and the kernel's bmms run at the latent width.
-    """
-    config, _ = _mla_config()
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 8, 32, requires_grad=True),
-        seq_len=8,
-        batch_size=2,
-        dtype=None,
-    )
-
-
-def test_mla_cost_counts_the_q_lora_path_and_rotary() -> None:
-    config, _ = _mla_config()
-    config.q_lora_rank = 6
-    config.rope = RoPE.Config(channels_head=4)
-    cost = config.copy_tree().finalize().cost(seq_len=8, batch_size=1, dtype=None)
-    assert cost.params == sum(p.numel() for p in config.make().parameters())
-
-
-def test_mla_traffic_scales_all_children_and_cache() -> None:
-    config, _ = _mla_config()
-    config.rope = RoPE.Config(4)
-    config = config.copy_tree().finalize()
-    small = config.cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    large = config.cost(seq_len=4, batch_size=1, dtype=None)
-    assert (
-        large["bytes", torch.float32].sum() == small["bytes", torch.bfloat16].sum() * 2
-    )
-    assert small.bytes_state == 2 * (12 + 4)
-
-
-@pytest.mark.parametrize("absorb", [False, True])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_mla_cost_prices_absorbed_projection_intermediates(
-    absorb: bool,
-    dtype: torch.dtype,
+@pytest.mark.parametrize("q_lora_rank", [None, 6])
+def test_mla_traces_and_places_over_the_absorbed_contraction(
+    q_lora_rank: int | None,
 ) -> None:
-    config, latent = _mla_config()
-    latent.absorb = absorb
-    config = config.copy_tree().finalize()
-    itemsize = dtype.itemsize
-    projections = sum(
-        (
-            cost(child, seq_len=8, batch_size=1, dtype=dtype)
-            for child in (
-                config.proj_q,
-                config.proj_kv_a,
-                config.norm_kv_lora,
-                config.proj_kv_b,
-                config.proj_out,
-            )
-        ),
-        Cost(),
-    )
-    kernel = attention_kernel_cost(
-        seq_len=8,
-        dtype=dtype,
-        num_heads=4,
-        channels_head=16 if absorb else 12,
-        channels_v_head=12 if absorb else 16,
-    )
-    actual = config.cost(seq_len=8, batch_size=1, dtype=dtype)
-    extra = itemsize * (2 * 4 - 1) * 12 * 8 if absorb else 0
-    assert (
-        actual["bytes", "primal", "matmul"].sum()
-        == projections["bytes", "primal", "matmul"].sum()
-        + kernel["bytes", "primal", "matmul"].sum()
-        + extra
-    )
-    assert (
-        actual["bytes", "adjoint", "matmul"].sum()
-        == projections["bytes", "adjoint", "matmul"].sum()
-        + kernel["bytes", "adjoint", "matmul"].sum()
-        + 2 * extra
-    )
-    assert (
-        actual["flops", "matmul"].sum()
-        == projections["flops", "matmul"].sum() + kernel["flops", "matmul"].sum()
-    )
-    assert actual.params == projections.params
-
-
-def test_mla_cost_prices_configured_dropout() -> None:
     config, _ = _mla_config()
-    dry = (
-        config.copy_tree()
-        .finalize()
-        .cost(seq_len=8, batch_size=1, dtype=torch.bfloat16)
-    )
-    config.dropout = 0.25
-    config = config.copy_tree().finalize()
-    wet = config.cost(seq_len=8, batch_size=1, dtype=torch.bfloat16)
-    assert (
-        wet["flops", "primal", "elementwise"].sum()
-        - dry["flops", "primal", "elementwise"].sum()
-        == 2 * 4 * 8 * 8
-    )
-    assert (
-        wet["flops", "adjoint", "elementwise"].sum()
-        - dry["flops", "adjoint", "elementwise"].sum()
-        == 2 * 4 * 8 * 8
-    )
-    assert (
-        wet["bytes", "primal", "elementwise"].sum()
-        - dry["bytes", "primal", "elementwise"].sum()
-        == 2 * 5 * 4 * 8 * 8
-    )
-    assert (
-        wet["bytes", "adjoint", "elementwise"].sum()
-        - dry["bytes", "adjoint", "elementwise"].sum()
-        == 2 * 3 * 4 * 8 * 8
-    )
+    config.q_lora_rank = q_lora_rank
+    if q_lora_rank is not None:
+        config.rope = RoPE.Config(channels_head=4)
+    x = torch.randn(2, 8, 32, requires_grad=True)
+    module = config.make()
+    assert cost(config, x).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, x)
 
 
 @pytest.mark.parametrize("inner", [SdpaFused.Config, SdpaNaive.Config])

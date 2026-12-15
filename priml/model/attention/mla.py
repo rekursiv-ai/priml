@@ -50,7 +50,7 @@ attention in priml uses.
 
 from __future__ import annotations
 
-from dataclasses import KW_ONLY, field, fields, replace
+from dataclasses import KW_ONLY, field, fields
 from functools import partial
 from typing import TYPE_CHECKING, Literal, Self, override
 
@@ -66,10 +66,9 @@ from torch.distributed.tensor.parallel import (
 
 import torch
 
-from priml.cost import Cost, cost, nbytes, traffic
 from priml.model.attention.kernel import SdpaFused, SdpaNaive
 from priml.model.attention.kvcache import KVCache
-from priml.model.attention.rope import RoPE, rotation_cost
+from priml.model.attention.rope import RoPE
 from priml.model.attention.window import causal_chunk_mask
 from priml.model.custom_types import (
     AttentionKernel,
@@ -80,7 +79,7 @@ from priml.model.custom_types import (
     HasResetParameters,
     LatentAttentionKernel,
     LayerCache,
-    RotaryConfig,
+    RotaryFactors,
     TensorModule,
     WeightedTensorModule,
     infer_same_width,
@@ -132,79 +131,6 @@ class LatentAttention(nn.Module):
         under ``absorb`` the value is a head-shared BROADCAST view, and a
         fused kernel materializes it -- which spends exactly the memory the
         absorbed form was avoiding."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int = 1,
-            dtype: torch.dtype | None,
-            num_heads: int,
-            channels_head: int,
-            channels_v_head: int,
-            kv_lora_rank: int,
-            channels_qk_rope_head: int,
-            dropout_p: float,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the kernel's two products at the widths this form hands it.
-
-            Absorbed, K is the latent plus the rope key and V the latent alone;
-            re-expanded, they are the per-head Q/K width and ``channels_v_head``.
-            The owner costs projection FLOPs and weights as ``proj_kv_b``.
-            Absorption additionally moves two per-head latent rows where that
-            dense projection moves one shared row; charge that operand delta
-            here because this config owns the association choice.
-
-            The kernel receives separate query/key and value widths so each
-            product's operands are costed directly, without scaling unrelated
-            score or softmax traffic. This is not ``HasCost``: a kernel config
-            holds no shapes, so the owner states them, the way it hands the
-            latent to ``forward``.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              num_heads: Query heads.
-              channels_head: Width of each query/key head.
-              channels_v_head: Width of each value head.
-              kv_lora_rank: Width of the shared KV latent.
-              channels_qk_rope_head: Width of the rotated key slice.
-              dropout_p: Attention dropout rate.
-              **kwargs: The open bus, forwarded to the kernel.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            """
-            if self.absorb:
-                channels_k = kv_lora_rank + channels_qk_rope_head
-                channels_v = kv_lora_rank
-            else:
-                channels_k, channels_v = channels_head, channels_v_head
-            kernel = cost(
-                self.attn_kernel,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                num_heads=num_heads,
-                channels_head=channels_k,
-                channels_v_head=channels_v,
-                dropout_p=dropout_p,
-                **kwargs,
-            )
-            moved = (
-                (2 * num_heads - 1) * kv_lora_rank * seq_len * batch_size
-                if self.absorb
-                else 0
-            )
-            dt = dtype
-            return (
-                kernel
-                + traffic("primal", "matmul", elements=moved, dtype=dt)
-                + traffic("adjoint", "matmul", elements=2 * moved, dtype=dt)
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -297,7 +223,7 @@ class MultiHeadLatentAttention(nn.Module):
         softmax_scale: float | None = None
         """Override the SDPA scale. Default ``1/sqrt(qk_nope + qk_rope)``."""
 
-        rope: RotaryConfig | None = None
+        rope: Makeable[RotaryFactors] | None = None
         """Rotary embedding applied to the ``qk_rope`` slice. ``None`` ⇒ none.
 
         Typed by what MLA CALLS -- positions in, ``(cos, sin)`` out -- rather
@@ -403,104 +329,6 @@ class MultiHeadLatentAttention(nn.Module):
                 self.norm_kv_lora.channels_in = self.kv_lora_rank
             self._size_projections()
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            context_len: int = 0,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the projections, norms, rotary, kernel, and the latent cache.
-
-            ``bytes_state`` is what :meth:`alloc_kv_cache` stores per token: the
-            ``kv_lora_rank`` latent and the head-shared rope key, not the K/V the
-            kernel would expand them into.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              context_len: Tokens each sequence already holds in its cache; only
-                0 is priced.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            Raises:
-              TypeError: The kernel slot's config carries no ``cost``.
-              NotImplementedError: ``context_len`` is nonzero.
-
-            """
-            # A cached step re-expands every cached latent through ``proj_kv_b``,
-            # or absorbs it into the queries, so its cost is not the uncached
-            # one over more keys. Refuse rather than price it as uncached.
-            if context_len:
-                raise NotImplementedError("MLA does not price a cached step.")
-            q_path = (
-                (self.proj_q,)
-                if self.q_lora_rank is None
-                else (self.proj_q_a, self.norm_q_lora, self.proj_q_b)
-            )
-            children = (
-                *q_path,
-                self.proj_kv_a,
-                self.norm_kv_lora,
-                self.proj_kv_b,
-                self.proj_out,
-            )
-            total = sum(
-                (
-                    cost(
-                        child,
-                        seq_len=seq_len,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                    for child in children
-                ),
-                Cost(),
-            )
-            if self.rope is not None:
-                total += cost(
-                    self.rope,
-                    seq_len=seq_len,
-                    batch_size=1,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                # Every query head and the one shared key row are rotated.
-                total += rotation_cost(
-                    self.rope,
-                    rows=seq_len * batch_size,
-                    dtype=dtype,
-                    channels_head=self.channels_qk_rope_head,
-                    heads=self.num_heads + 1,
-                )
-            total += cost(
-                self.attn_kernel,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                num_heads=self.num_heads,
-                channels_head=self.channels_qk_head,
-                channels_v_head=self.channels_v_head,
-                kv_lora_rank=self.kv_lora_rank,
-                channels_qk_rope_head=self.channels_qk_rope_head,
-                dropout_p=self.dropout,
-                **kwargs,
-            )
-            return replace(
-                total,
-                bytes_state=nbytes(
-                    self.kv_lora_rank + self.channels_qk_rope_head,
-                    dtype,
-                ),
-            )
 
         # Every width here is DERIVED -- a head count times a per-head width, or a LoRA
         # rank -- so a caller states the shape once and swaps the projection class

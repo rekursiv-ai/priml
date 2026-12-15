@@ -7,7 +7,6 @@ from torch import Tensor, exp
 import pytest
 import torch
 
-from priml.cost import cost
 from priml.math.diffusion.schedule import (
     compute_log_alpha,
     log_sigma_from_log_snr_per_rectified_flow,
@@ -15,7 +14,6 @@ from priml.math.diffusion.schedule import (
 )
 from priml.math.diffusion.target import (
     TargetFn,
-    target_cost,
     target_eps,
     target_rectified_flow,
     target_v,
@@ -82,6 +80,8 @@ def test_target_x(target_fn: TargetFn, corrupt_fn: TensorFn) -> None:
         (target_v_eps, log_sigma_from_log_snr_per_variance_preserving),
         (target_v_eps, log_sigma_from_log_snr_per_rectified_flow),
         (target_rectified_flow, log_sigma_from_log_snr_per_rectified_flow),
+        # α + σ ≠ 1 here, so the normalizer is not 1.
+        (target_rectified_flow, log_sigma_from_log_snr_per_variance_preserving),
     ],
 )
 def test_target_reconstruction(target_fn: TargetFn, corrupt_fn: TensorFn) -> None:
@@ -135,41 +135,58 @@ def test_target_reconstruction(target_fn: TargetFn, corrupt_fn: TensorFn) -> Non
     )
 
 
-@pytest.mark.parametrize(
-    ("target_fn", "primal", "adjoint"),
-    [(target_x, 3, 0), (target_rectified_flow, 7, 0), (target_v_x, 6, 1)],
-)
-def test_target_cost_counts_elements_and_samples(
+def test_each_target_returns_its_label_and_matching_prediction() -> None:
+    """``target`` and ``predict`` are the pair the loss compares, in one space."""
+    torch.manual_seed(1)
+    x_original, eps_original, model = (torch.randn(2, 3) for _ in range(3))
+    log_snr = torch.tensor([3.0, -1.0]).unsqueeze(-1)
+    log_sigma = log_sigma_from_log_snr_per_variance_preserving(log_snr)
+    a, s = exp(compute_log_alpha(log_snr, log_sigma)), exp(log_sigma)
+    x_noisy = a * x_original + s * eps_original
+    for target_fn, label, predicted in (
+        (target_x, x_original, model),
+        (target_eps, eps_original, model),
+        (target_v, a * eps_original - s * x_original, model),
+        (target_rectified_flow, eps_original - x_original, model),
+        (target_v_x, x_original, None),
+        (target_v_eps, eps_original, None),
+    ):
+        result = target_fn(
+            model=model,
+            x_noisy=x_noisy,
+            log_snr=log_snr,
+            log_sigma=log_sigma,
+            x_original=x_original,
+            eps_original=eps_original,
+        )
+        assert result.target is not None
+        torch.testing.assert_close(result.target, label.expand_as(result.target))
+        # A reparameterized prediction is the reconstruction in the label's space.
+        reconstructed = result.x_clean if label is x_original else result.eps_clean
+        assert result.predict is not None
+        torch.testing.assert_close(
+            result.predict,
+            reconstructed if predicted is None else predicted,
+        )
+
+
+@pytest.mark.parametrize("target_fn", [target_v, target_rectified_flow])
+@pytest.mark.parametrize("known", ["x_original", "eps_original"])
+def test_a_target_built_from_both_originals_needs_both(
     target_fn: TargetFn,
-    primal: int,
-    adjoint: int,
+    known: str,
 ) -> None:
-    one = cost(target_fn, dtype=None, elements=6, samples=2)
-    assert one["flops", "primal", "elementwise"].sum() == primal * 6 + 8 * 2
-    assert one["flops", "adjoint", "elementwise"].sum() == adjoint * 6
-    assert all(isinstance(value, int) for value in one.cells.values())
-    assert cost(target_fn, dtype=None, elements=12, samples=4) == one.tile(2)
-
-
-def test_target_cost_closure_counts_vector_and_sample_work() -> None:
-    estimate = target_cost(
-        primal=2,
-        adjoint=3,
-        vector_elements=4,
-        scalar_flops=5,
-        scalar_elements=6,
+    x_noisy, model, original = (torch.randn(2, 3) for _ in range(3))
+    log_snr = torch.tensor([3.0, -1.0]).unsqueeze(-1)
+    log_sigma = log_sigma_from_log_snr_per_variance_preserving(log_snr)
+    result = target_fn(
+        model=model,
+        x_noisy=x_noisy,
+        log_snr=log_snr,
+        log_sigma=log_sigma,
+        **{known: original},
     )
-
-    result = estimate(dtype=None, elements=2, samples=3)
-
-    assert result["flops", "primal", "elementwise"].sum() == 19
-    assert result["flops", "adjoint", "elementwise"].sum() == 6
-    assert result["bytes", "primal", "elementwise"].sum() == 26 * 4
-    assert result["bytes", "adjoint", "elementwise"].sum() == 21 * 4
-
-    double = estimate(dtype=torch.float64, elements=2, samples=3)
-    assert double["bytes", "primal", "elementwise", torch.float64] == 208
-    assert double["bytes", "adjoint", "elementwise", torch.float64] == 168
+    assert result.target is None
 
 
 if __name__ == "__main__":

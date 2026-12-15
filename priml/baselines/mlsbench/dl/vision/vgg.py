@@ -16,10 +16,7 @@ from typing import Self, cast, override
 from configgle import Fig, Makeable
 from torch import Tensor, nn
 
-import torch
-
 from priml.baselines.mlsbench.dl.vision.model import (
-    BatchNorm,
     GlobalAvgPool,
     ModelInitFn,
     NormFn,
@@ -28,13 +25,9 @@ from priml.baselines.mlsbench.dl.vision.model import (
     kaiming_normal_fan_in,
     kaiming_normal_fan_out,
     keep_initialization,
-    norm_cost,
 )
-from priml.cost import Cost, cost, elementwise_cost, matmul_cost
-from priml.model.conv import conv_cost
 from priml.model.custom_types import ActivationFn
 from priml.model.init import InitFn
-from priml.model.pool import max_pool_cost
 from priml.model.swiglu import relu
 
 
@@ -51,9 +44,6 @@ class VGG16BN(nn.Module):
         """Output logits, one per class; the experiment sets it."""
 
         _: KW_ONLY
-
-        image_size: int = 32
-        """Side of the square input image, which the cost is spread over."""
 
         channels_hidden: tuple[tuple[int, ...], ...] = (
             (64, 64),
@@ -73,7 +63,7 @@ class VGG16BN(nn.Module):
         activation: ActivationFn = relu
         """Activation after every normalization and in the classifier."""
 
-        norm: NormFn = BatchNorm
+        norm: NormFn = nn.BatchNorm2d
         """Builds the normalization after every convolution."""
 
         pool: Makeable[nn.Module] = field(default_factory=GlobalAvgPool.Config)
@@ -99,79 +89,6 @@ class VGG16BN(nn.Module):
                 )
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost every stage, the pool and the classifier.
-
-            Args:
-              batch_size: Images in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to the norms and the pool.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes and ownership.
-
-            """
-            side, channels, total = self.image_size, self.channels_in, Cost()
-            for stage in self.channels_hidden:
-                for width in stage:
-                    total += (
-                        conv_cost(
-                            channels_in=channels,
-                            channels_out=width,
-                            kernel_size=3,
-                            ndim=2,
-                            groups=1,
-                            bias=True,
-                            input_grid=(side, side),
-                            batch_size=batch_size,
-                            padding=1,
-                            dtype=dtype,
-                        )
-                        + norm_cost(
-                            self.norm,
-                            channels=width,
-                            side=side,
-                            batch_size=batch_size,
-                            dtype=dtype,
-                            **kwargs,
-                        )
-                        + cost(
-                            self.activation,
-                            channels=width * batch_size * side**2,
-                            dtype=dtype,
-                        )
-                    )
-                    channels = width
-                side //= 2
-                total += max_pool_cost(
-                    channels=channels,
-                    kernel_size=2,
-                    rows=batch_size * side**2,
-                    dtype=dtype,
-                )
-            return (
-                total
-                + cost(
-                    self.pool,
-                    channels=channels,
-                    seq_len=side**2,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + self.head_cost(
-                    channels_out=self.channels_out,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            )
-
         def head(self, channels_out: int) -> nn.Sequential:
             """Build the classifier over the pooled features, ``channels_out`` wide.
 
@@ -190,53 +107,6 @@ class VGG16BN(nn.Module):
                 activation_layer(self.activation),
                 nn.Dropout(self.dropout),
                 nn.Linear(self.channels_hidden_head, channels_out),
-            )
-
-        def head_cost(
-            self,
-            *,
-            channels_out: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-        ) -> Cost:
-            """Cost one :meth:`head` of width ``channels_out``.
-
-            Args:
-              channels_out: Logits of the head.
-              batch_size: Images in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes and ownership.
-
-            """
-            hidden = self.channels_hidden_head
-            return (
-                matmul_cost(
-                    channels_in=self.channels_hidden[-1][-1],
-                    channels_out=hidden,
-                    bias=True,
-                    rows=batch_size,
-                    dtype=dtype,
-                )
-                + cost(self.activation, channels=hidden * batch_size, dtype=dtype)
-                # A Bernoulli draw and a scaled mask multiply forward; the mask
-                # multiply back.
-                + elementwise_cost(
-                    primal=2 * hidden * batch_size,
-                    adjoint=hidden * batch_size,
-                    channels=hidden,
-                    rows=batch_size,
-                    dtype=dtype,
-                    inputs=2,
-                )
-                + matmul_cost(
-                    channels_in=hidden,
-                    channels_out=channels_out,
-                    bias=True,
-                    rows=batch_size,
-                    dtype=dtype,
-                )
             )
 
     def __init__(self, config: Config) -> None:

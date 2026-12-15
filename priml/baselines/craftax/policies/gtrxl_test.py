@@ -10,10 +10,15 @@ from torch import Tensor, nn
 import pytest
 import torch
 
-from priml.baselines.craftax.policies.gtrxl import GTrXLPolicy
+from priml.baselines.craftax.policies.gtrxl import (
+    GTrXLBlock,
+    GTrXLPolicy,
+    _sinusoidal_positions,
+)
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -102,6 +107,7 @@ def test_a_window_equals_its_steps_taken_one_at_a_time(warmup: int) -> None:
     torch.testing.assert_close(decoded, stepped, rtol=0, atol=1e-12)
     torch.testing.assert_close(final, stepped_state, rtol=0, atol=1e-12)
     assert float(loss) == 0.0
+    assert loss.dtype == torch.float32
 
 
 def test_the_memory_changes_the_prediction() -> None:
@@ -220,28 +226,73 @@ def test_the_policy_head_starts_near_uniform() -> None:
     assert bool(decoded.isfinite().all())
 
 
-@pytest.mark.parametrize("name", ["num_layers", "memory_length", "channels_hidden"])
-def test_a_policy_without_layers_memory_or_width_is_refused(name: str) -> None:
+@pytest.mark.parametrize("name", ["num_layers", "memory_length"])
+def test_a_policy_without_layers_or_memory_is_refused(name: str) -> None:
     config = _config()
     setattr(config, name, 0)
-    with pytest.raises(ValueError, match="positive"):
+    with pytest.raises(
+        ValueError,
+        match=r"^num_layers and memory_length must be positive$",
+    ):
         config.make()
 
 
-@pytest.mark.parametrize("name", ["heads", "channels_head"])
-def test_a_block_without_heads_is_refused(name: str) -> None:
+@pytest.mark.parametrize(
+    ("owner", "name"),
+    [("policy", "channels_hidden"), ("block", "heads"), ("block", "channels_head")],
+)
+def test_a_block_without_width_or_heads_is_refused(owner: str, name: str) -> None:
     config = _config()
-    setattr(config.block, name, 0)
-    with pytest.raises(ValueError, match="positive"):
+    setattr(config if owner == "policy" else config.block, name, 0)
+    with pytest.raises(
+        ValueError,
+        match=r"^GTrXL block widths and heads must be positive$",
+    ):
         config.make()
+
+
+def test_a_block_of_one_head_is_built() -> None:
+    config = _block()
+    # One head: the smallest ``GTrXLBlock.__init__`` accepts.
+    config.heads = 1
+    assert config.make().attention.heads == 1
+
+
+def test_the_default_decoder_is_the_references_two_relu_layers_of_256() -> None:
+    decoder = GTrXLPolicy.Config().decoder
+    assert (decoder.channels_hidden, decoder.num_layers) == (256, 2)
+    assert decoder.activation is torch.relu
+
+
+def test_the_memory_is_made_where_and_as_asked() -> None:
+    model = _config(dtype=torch.float64).make()
+    assert model.initial_state(2).dtype == torch.float64
+    assert model.initial_state(2, device="meta").device.type == "meta"
+
+
+def test_the_positions_are_computed_in_fp32_whatever_the_default_dtype() -> None:
+    """The window's rows match the actor's bit for bit only at one precision."""
+    expected = _sinusoidal_positions(5, channels=6, device="cpu", dtype=torch.float64)
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        positions = _sinusoidal_positions(
+            5,
+            channels=6,
+            device="cpu",
+            dtype=torch.float64,
+        )
+    finally:
+        torch.set_default_dtype(default)
+    assert torch.equal(positions, expected)
 
 
 def test_a_feature_is_refused() -> None:
     model = _config().make()
     state = model.initial_state(2)
-    with pytest.raises(ValueError, match="reads no feature"):
+    with pytest.raises(ValueError, match=r"^GTrXLPolicy reads no feature$"):
         model.forward_fused(torch.randn(2, 9), state, None, features=torch.ones(2, 3))
-    with pytest.raises(ValueError, match="reads no feature"):
+    with pytest.raises(ValueError, match=r"^GTrXLPolicy reads no feature$"):
         model.forward_sequence(
             torch.randn(2, 3, 9),
             state,
@@ -250,87 +301,35 @@ def test_a_feature_is_refused() -> None:
         )
 
 
-def test_the_cost_matches_torch_on_a_step() -> None:
-    """One step of each environment attends over its whole memory.
-
-    Every key row -- seven remembered and the step's own -- is normalized and
-    projected once. The relative-position projection reads one constant table
-    the three environments share: its forward and weight-gradient rows are
-    counted, and no input gradient.
-    """
-    analytical = assert_cost_matches_torch(
-        _config(),
-        build_input=lambda: (
-            torch.randn(3, OBSERVATION_SIZE, requires_grad=True),
-            torch.randn(MEMORY, 3, CARRY, requires_grad=True),
-        ),
-        seq_len=1,
-        batch_size=3,
-        dtype=None,
-        run=_stepped,
-    )
-    keys = MEMORY + 1
-    # Per layer: the table projection's forward rows, which have no input gradient.
-    table = 2 * WIDTH * QKV * keys
-    assert analytical["flops", "adjoint", "matmul"].sum() == (
-        2 * analytical["flops", "primal", "matmul"].sum() - 2 * table
-    )
-    # The relative scores are gathered into place: elements moved forward, one
-    # scatter-add per element back. Per layer, environment and head: the score
-    # bytes and the int64 index.
-    assert analytical["flops", "primal", "selection"].sum() == 0
-    selected = 2 * 3 * 2 * keys
-    assert analytical["bytes", "primal", "selection", torch.float32] == 4 * selected
-    assert analytical["bytes", "primal", "selection", torch.int64] == 8 * selected
-    assert analytical["flops", "adjoint", "selection"].sum() == selected
-    # One memory row per environment per step.
-    assert analytical.bytes_state == 4 * 3 * CARRY
+def test_a_step_is_placed() -> None:
+    inputs = (torch.randn(3, OBSERVATION_SIZE), torch.randn(MEMORY, 3, CARRY))
+    assert_forward_placed(_config().make(), inputs, _stepped)
 
 
-def test_the_cost_matches_torch_on_a_window() -> None:
-    """A window's queries share its keys, so each key row is counted once.
-
-    Four steps over a seven-row memory: each query sees eleven keys, and the
-    eleven-row table is shared by the three windows of the invocation.
-    """
-    assert_cost_matches_torch(
-        _config(),
-        build_input=lambda: (
-            torch.randn(3, 4, OBSERVATION_SIZE, requires_grad=True),
-            torch.randn(MEMORY, 3, CARRY, requires_grad=True),
-        ),
-        seq_len=4,
-        batch_size=3,
-        dtype=None,
-        run=_windowed,
-    )
+def test_a_window_is_placed_and_traces() -> None:
+    config = _config()
+    inputs = (torch.randn(3, 4, OBSERVATION_SIZE), torch.randn(MEMORY, 3, CARRY))
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert cost(config, *inputs, torch.zeros(3, 4)).params == params
+    assert_forward_placed(module, inputs, _windowed)
 
 
-def test_the_cost_prices_every_stage_at_the_policys_dtype() -> None:
-    narrow_config = _config()
-    narrow_config.dtype = torch.bfloat16
-    narrow = (
-        narrow_config.copy_tree().finalize().cost(seq_len=4, batch_size=2, dtype=None)
+def test_a_block_is_placed_and_traces() -> None:
+    """A block alone: 3 windows of 4 queries over 9 keys, every key row differentiated."""
+    config = _block()
+    inputs = (
+        torch.randn(3, 9, WIDTH, requires_grad=True),
+        torch.randn(3, 4, WIDTH, requires_grad=True),
+        torch.randn(9, WIDTH),
+        # The 1 is the heads axis: ``GTrXLPolicy.forward`` builds the mask as
+        # ``[batch, 1, time, keys]``, one mask every head broadcasts.
+        torch.ones(3, 1, 4, 9, dtype=torch.bool),
     )
-    # The bus's dtype is unread: the policy runs at its own.
-    wide = (
-        _config()
-        .copy_tree()
-        .finalize()
-        .cost(seq_len=4, batch_size=2, dtype=torch.bfloat16)
-    )
-    assert (narrow.bytes_state, wide.bytes_state) == (2 * 2 * CARRY, 4 * 2 * CARRY)
-    assert (
-        wide["bytes", torch.float32].sum() == 2 * narrow["bytes", torch.bfloat16].sum()
-    )
-    assert wide["flops"].sum() == narrow["flops"].sum()
-    selected = 2 * 4 * 2 * (MEMORY + 4)
-    assert narrow["bytes", "primal", "selection", torch.bfloat16] == 2 * 2 * selected
-    assert narrow["bytes", "primal", "selection", torch.int64] == 8 * 2 * selected
-    assert narrow["bytes", "adjoint", "selection", torch.bfloat16] == (
-        2 * 2 * 2 * selected
-    )
-    assert narrow["bytes", "primal", "reduction"].sum() > 0
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert cost(config, *inputs).params == params
+    assert_forward_placed(module, inputs)
 
 
 def test_the_tiny_policy_matches_its_bfb_golden() -> None:
@@ -355,6 +354,15 @@ def _config(*, dtype: torch.dtype = torch.float32) -> GTrXLPolicy.Config:
     config.block.channels_head = QKV // 2
     config.decoder.channels_hidden = 10
     config.dtype = dtype
+    return config
+
+
+def _block() -> GTrXLBlock.Config:
+    """Return the tiny policy's block alone: width 6, 2 heads of 4."""
+    config = GTrXLBlock.Config()
+    config.channels_hidden = WIDTH
+    config.heads = 2
+    config.channels_head = QKV // 2
     return config
 
 
@@ -395,7 +403,7 @@ def _windowed(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
     """Score a window over a full memory; reduce the fused rows."""
     assert isinstance(module, GTrXLPolicy)
     observations, state = inputs
-    starts = torch.zeros(observations.shape[:2])
+    starts = torch.zeros(observations.shape[:2], device=observations.device)
     return module.forward_sequence(observations, state, starts)[0].sum()
 
 

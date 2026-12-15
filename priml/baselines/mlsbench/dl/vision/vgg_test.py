@@ -13,9 +13,10 @@ import torch
 
 from priml.baselines.mlsbench.dl.vision.model import Activation
 from priml.baselines.mlsbench.dl.vision.vgg import VGG16BN
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -30,7 +31,6 @@ def tiny() -> VGG16BN.Config:
     config = VGG16BN.Config()
     config.channels_in = 3
     config.channels_out = CLASSES
-    config.image_size = SIDE
     config.channels_hidden = ((4, 5), (6,), (9,))
     config.channels_hidden_head = 10
     return config
@@ -44,7 +44,7 @@ def test_forward_returns_one_score_per_class() -> None:
 def test_layers_are_registered_in_the_reference_order() -> None:
     model = tiny().make()
     kinds = [type(layer).__name__ for layer in model.layers]
-    block = ["Conv2d", "BatchNorm", "Activation"]
+    block = ["Conv2d", "BatchNorm2d", "Activation"]
     pool = "MaxPool2d"
     assert kinds == [*block, *block, pool, *block, pool, *block, pool]
     assert list(dict(model.named_children())) == ["layers", "pool", "head"]
@@ -131,20 +131,12 @@ def test_the_default_is_vgg16() -> None:
     assert (config.channels_hidden_head, config.dropout) == (512, 0.5)
 
 
-# A real image carries no gradient, so torch would skip the first layer's input
-# gradient; the cost counts it, so the input requires grad, as ``conv_test.py``'s do.
-def test_the_cost_counts_every_matmul_the_forward_issues() -> None:
-    analytical = assert_cost_matches_torch(
-        tiny(),
-        build_input=lambda: torch.randn(BATCH, 3, SIDE, SIDE, requires_grad=True),
-        batch_size=BATCH,
-        dtype=None,
-    )
-    convs = [(3, 4, 8), (4, 5, 8), (5, 6, 4), (6, 9, 2)]
-    products = sum(c_in * c_out * 9 * side**2 for c_in, c_out, side in convs)
-    assert analytical["flops", "primal", "matmul"].sum() == 2 * BATCH * (
-        products + 9 * 10 + 10 * CLASSES
-    )
+def test_the_network_traces_and_makes_its_tensors_on_the_inputs_device() -> None:
+    config = tiny()
+    media = torch.randn(BATCH, 3, SIDE, SIDE, requires_grad=True)
+    model = config.make()
+    assert cost(config, media).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, media)
 
 
 def test_vgg16bn_bfb() -> None:

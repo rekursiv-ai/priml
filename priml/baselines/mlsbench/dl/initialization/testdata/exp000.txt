@@ -8,7 +8,6 @@ VisionTrainLoop(
         │   model=ResNet.Config(
         │       channels_in=3,
         │       channels_out=100,
-        │       image_size=32,
         │       channels_hidden=(16, 32, 64),
         │       blocks_per_stage=(9, 9, 9),
         │       block=BasicBlock.Config(
@@ -16,10 +15,10 @@ VisionTrainLoop(
         │           channels_out=-1,
         │           stride=1,
         │           activation=priml.model.swiglu.relu,
-        │           norm=<class 'priml.baselines.mlsbench.dl.vision.model.BatchNorm'>
+        │           norm=<class 'torch.nn.modules.batchnorm.BatchNorm2d'>
         │       ),
         │       activation=priml.model.swiglu.relu,
-        │       norm=<class 'priml.baselines.mlsbench.dl.vision.model.BatchNorm'>,
+        │       norm=<class 'torch.nn.modules.batchnorm.BatchNorm2d'>,
         │       pool=GlobalAvgPool.Config(),
         │       init_conv=priml.baselines.mlsbench.dl.initialization.initializers.small_normal,
         │       init_head=priml.baselines.mlsbench.dl.initialization.initializers.small_normal,

@@ -39,6 +39,14 @@ run on the CPU, theirs with those factories moved there (see
 ``zoology_reference``). Each mismatch is printed with its count, first
 differing element, and largest distance in ULPs.
 
+A saved reference is valid only on the host that measured it. Both sides run
+native float32 kernels, whose reduction order depends on the CPU, so
+``--reuse`` against a dump from another machine compares two hosts' rounding,
+not two codes, and is no proof. After a hardware change, measure again
+without ``--reuse``: a dump made on the previous CPU differed from ours here
+from the first update's gradients onward, while a fresh dump matched on all
+nine proofs.
+
 Examples:
   zoology_parity.py
   zoology_parity.py --reuse

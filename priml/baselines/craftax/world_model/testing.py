@@ -3,8 +3,7 @@
 The engine, dream, session and script tests all decode a seeded world model a
 few positions wide over a cut-down schema, feed it random but schema-valid
 decisions, and force its jobs to known tokens. The codec and rules tests read
-frames of the game itself, and the models' cost tests run their attention as
-explicit products. They import those pieces from here rather than from
+frames of the game itself. They import those pieces from here rather than from
 another test module.
 """
 
@@ -12,12 +11,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 from functools import cache, partial
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, cast
 
 import dataclasses
-import math
 
-from configgle import Makes
 from torch import Tensor, nn
 
 import numpy as np
@@ -50,9 +47,6 @@ from priml.baselines.craftax.world_model.schema import (
     craftax_schema,
     done_id,
 )
-from priml.model.attention.attention import Attention
-from priml.model.attention.kernel import SdpaNaive, SdpaVarlen
-from priml.model.attention.window import segment_mask
 from priml.model.embedding import Embedding
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
@@ -440,84 +434,6 @@ def context_reference(model: WorldModel, contexts: Contexts, *, layers: int) -> 
         for step in range(steps)
     ]
     return context_features(model, layers=layers, windows=windows).view(rows, steps, -1)
-
-
-class NaiveVarlen(SdpaVarlen):
-    """``SdpaVarlen``'s attention as explicit products, priced as ``SdpaVarlen`` is.
-
-    A cost test measures what torch dispatches, and the CPU's fused attention
-    dispatches no product torch's FLOP counter sees; these products it does.
-    The max logit, a logging diagnostic ``SdpaVarlen`` forms by a second
-    product that the cost, counting model work, leaves out, is skipped.
-    """
-
-    class Config(Makes["NaiveVarlen"], SdpaVarlen.Config):
-        """``SdpaVarlen``'s cost; no options."""
-
-    @override
-    def forward(
-        self,
-        q: Tensor,
-        k: Tensor,
-        v: Tensor,
-        *,
-        cu_seqlens: Tensor,
-        window: int = -1,
-        is_causal: bool = True,
-        attn_mask: Tensor | None = None,
-        dropout_p: float = 0.0,
-        scale: float | None = None,
-        record_max_logit: bool = False,
-        **kwargs: object,
-    ) -> Tensor:
-        """Attend causally within each segment, as ``SdpaVarlen`` does by default.
-
-        Args:
-          q: Queries ``[..., S, H, D]``.
-          k: Keys ``[..., S, H_kv, D]``; ``H_kv`` divides ``H``.
-          v: Values, shaped like ``k``.
-          cu_seqlens: Int32 segment boundaries of the flattened leading and
-            ``S`` axes.
-          window: Unread; the default reach.
-          is_causal: Unread; always causal.
-          attn_mask: Unread; the segments are the mask.
-          dropout_p: Unread; no dropout.
-          scale: Unread; ``D**-0.5``.
-          record_max_logit: Unread; ``max_logit`` stays None.
-          **kwargs: The rest of the bus, unread.
-
-        Returns:
-          out: ``[..., S, H, D]``.
-
-        """
-        del window, is_causal, attn_mask, dropout_p, scale, record_max_logit, kwargs
-        lead, length = q.shape[:-3], q.shape[-3]
-        mask = segment_mask(cu_seqlens, rows=math.prod(lead), length=length)
-        groups = q.shape[-2] // k.shape[-2]
-        keys, values = (t.repeat_interleave(groups, dim=-2) for t in (k, v))
-        q, keys, values = (t.movedim(-3, -2) for t in (q, keys, values))
-        logits = q @ keys.transpose(-1, -2) * float(cast(float, q.shape[-1] ** -0.5))
-        masked = logits.masked_fill(~mask.view(*lead, 1, length, length), -math.inf)
-        return (masked.softmax(dim=-1) @ values).movedim(-2, -3)
-
-
-def naive_attention(block: object) -> None:
-    """Give a block's attentions explicit products: ``SdpaNaive``, or ``NaiveVarlen``.
-
-    Args:
-      block: A ``TransformerBlock`` or ``DecoderBlock`` config, edited in place.
-
-    """
-    assert isinstance(block, TransformerBlock.Config | DecoderBlock.Config)
-    attentions: list[object] = [block.attn]
-    if isinstance(block, DecoderBlock.Config):
-        attentions.append(block.cross_attn)
-    for attn in attentions:
-        if isinstance(attn, VarlenAttention.Config):
-            attn.attn_kernel = NaiveVarlen.Config()
-        else:
-            assert isinstance(attn, Attention.Config)
-            attn.attn_kernel = SdpaNaive.Config()
 
 
 # Building a tiny model takes 15 ms and copying one 3 ms, and the inference tests

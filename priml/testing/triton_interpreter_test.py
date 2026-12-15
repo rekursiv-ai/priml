@@ -190,6 +190,87 @@ def test_comparison_masks_keep_their_boolean_handle_and_restore_the_builder() ->
     assert triton_runtime_interpreter.InterpreterBuilder.binary_op is original
 
 
+@pytest.mark.parametrize(
+    ("dtype", "out_dtype"),
+    [
+        (torch.bfloat16, torch.float32),
+        (torch.float16, torch.float32),
+        (torch.float16, torch.float16),
+        (torch.float32, torch.float32),
+    ],
+    ids=["bf16", "fp16", "fp16-into-fp16", "fp32"],
+)
+def test_a_dot_of_16_bit_floats_accumulates_their_values_in_float32(
+    dtype: torch.dtype,
+    out_dtype: torch.dtype,
+) -> None:
+    """The interpreter stores bfloat16 as raw bits; the product must read values."""
+    original = triton_runtime_interpreter.InterpreterBuilder.create_dot
+    generator = torch.Generator().manual_seed(0)
+    a = torch.randn(16, 32, generator=generator).to(dtype)
+    b = torch.randn(32, 64, generator=generator).to(dtype)
+    out = torch.empty(16, 64, dtype=out_dtype)
+    with triton_interpreter():
+        triton.jit(_dot_kernel)[(1,)](
+            a,
+            b,
+            out,
+            rows=16,
+            inner=32,
+            columns=64,
+            out_half=out_dtype == torch.float16,
+        )
+    assert triton_runtime_interpreter.InterpreterBuilder.create_dot is original
+    torch.testing.assert_close(out, (a.float() @ b.float()).to(out_dtype))
+
+
+def test_a_float32_to_bfloat16_cast_rounds_to_nearest_even_and_leaves_others_alone() -> (
+    None
+):
+    """The interpreter truncates; the GPU and torch round, so the bits must match torch's."""
+    values = torch.randn(64, generator=torch.Generator().manual_seed(0))
+    rounded = torch.empty(64, dtype=torch.bfloat16)
+    widened = torch.empty(64, dtype=torch.float64)
+    with triton_interpreter():
+        triton.jit(_cast_kernel)[(1,)](values, rounded, widened, block=64)
+    assert torch.equal(rounded, values.to(torch.bfloat16))
+    assert torch.equal(widened, values.double())
+
+
+def _cast_kernel(
+    values_ptr: language.tensor,
+    rounded_ptr: language.tensor,
+    widened_ptr: language.tensor,
+    block: language.constexpr,
+) -> None:
+    index = language.arange(0, block)
+    value = language.load(values_ptr + index)
+    language.store(rounded_ptr + index, value.to(language.bfloat16))
+    language.store(widened_ptr + index, value.to(language.float64))
+
+
+def _dot_kernel(
+    a_ptr: language.tensor,
+    b_ptr: language.tensor,
+    out_ptr: language.tensor,
+    *,
+    rows: language.constexpr,
+    inner: language.constexpr,
+    columns: language.constexpr,
+    out_half: language.constexpr,
+) -> None:
+    r = language.arange(0, rows)
+    k = language.arange(0, inner)
+    c = language.arange(0, columns)
+    a = language.load(a_ptr + r[:, None] * inner + k[None, :])
+    b = language.load(b_ptr + k[:, None] * columns + c[None, :])
+    if out_half:
+        product = language.dot(a, b, out_dtype=language.float16)
+    else:
+        product = language.dot(a, b)
+    language.store(out_ptr + r[:, None] * columns + c[None, :], product)
+
+
 def _loop_kernel(
     values_ptr: language.tensor,
     out_ptr: language.tensor,

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Final
 
 from configgle import Makes2
-from torch import Tensor
+from torch import Tensor, nn
 
 import pytest
 import torch
@@ -17,7 +17,7 @@ from priml.math.probability import weyl_randint
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.value_gated_attention import ValueGatedAttention
 from priml.testing.bfb import randomize_parameters
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 VOCAB: Final = 5
@@ -145,6 +145,26 @@ def test_a_mix_built_alone_applies_the_weights_of_each_pass_s_block() -> None:
     assert mix.listeners == []
 
 
+def test_block_mix_places_its_tensors_and_traces() -> None:
+    """The mix owns two weights per layer."""
+    config = BlockMix.Config()
+    config.num_layers = 2
+    config.pass_blocks = [1, 0]
+    config = config.finalize()
+
+    def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
+        assert isinstance(module, BlockMix)
+        x, original = inputs
+        once = module(x, original=original, layer=0)
+        return module(once, original=original, layer=1)
+
+    x = torch.randn(BATCH, SEQ, 4, requires_grad=True)
+    original = torch.randn(BATCH, SEQ, 4, requires_grad=True)
+    assert_forward_placed(config.make(), (x, original), run)
+    traced = cost(config, x, keywords={"original": original, "layer": 0})
+    assert traced.params == 2 * 2
+
+
 def test_each_pass_aware_module_is_told_every_pass_once_in_order() -> None:
     config = _looped([0, 1, 1, 0])
     attention = config.template.attn
@@ -187,22 +207,34 @@ def test_value_embeddings_with_a_pass_order_are_refused() -> None:
 
 
 def test_a_repeat_costs_its_work_but_owns_no_new_weights() -> None:
+    """Five passes over two blocks add work to the plain model and own nothing."""
     config = _looped([0, 1, 1, 0, 1])
     attention = config.template.attn
     assert isinstance(attention, ValueGatedAttention.Config)
     attention.kernel = SdpaNaive.Config()
-    measured = assert_cost_matches_torch(
-        config,
-        build_input=_tokens,
-        seq_len=SEQ,
-        batch_size=BATCH,
-        dtype=None,
-    )
+    config = config.finalize()
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    tokens = _tokens()
+    assert_forward_placed(module, tokens)
+    measured = cost(config, tokens)
+    assert measured.params == params
     once = _looped(None)
     once.template.attn = attention
-    plain = cost(once.copy_tree().finalize(), seq_len=SEQ, batch_size=BATCH, dtype=None)
+    plain = cost(once.finalize(), tokens)
     assert measured.params == plain.params
     assert measured["flops", "matmul"].sum() > plain["flops", "matmul"].sum()
+
+
+def test_finalize_keeps_a_plain_mix_s_fields_when_it_makes_it_a_block_mix() -> None:
+    config = _looped([0, 1, 0])
+    config.mix.running = 0.5
+    config.mix.original = 0.25
+    mix = config.finalized().mix
+    assert isinstance(mix, BlockMix.Config)
+    assert (mix.running, mix.original) == (0.5, 0.25)
+    assert mix.pass_blocks == [0, 1, 0]
+    assert mix.num_layers == LAYERS
 
 
 if __name__ == "__main__":

@@ -24,8 +24,7 @@ Etth1TrainLoop.Config(
             loss=SimpleLoss.Config(
                 loss_fn=priml.loss.simple_loss.mse,
                 target_key='label',
-                kwargs={'reduction': 'mean'},
-                channels_out=-1
+                kwargs={'reduction': 'mean'}
             ),
             accumulate_grad_batches=1,
             drop_partial_accumulation_on_epoch_end=True,

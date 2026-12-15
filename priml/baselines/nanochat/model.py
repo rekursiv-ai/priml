@@ -26,8 +26,6 @@ from dataclasses import field
 from functools import partial
 from typing import Protocol, Self, cast, override
 
-import functools
-
 from configgle import Fig, Makeable, Makes, Makes2
 from torch import Tensor, nn
 
@@ -39,7 +37,6 @@ from priml.baselines.nanochat.ngram import (
     NgramSource,
     clear_marked_sinks,
 )
-from priml.cost import Cost, cost, elementwise_cost, reduction_cost, traffic
 from priml.model.attention.rope import RoPE
 from priml.model.attention.value_gated_attention import ValueGatedAttention
 from priml.model.custom_types import (
@@ -237,7 +234,12 @@ class NanoChatLM(nn.Module):
                 protocol=ChannelsIn,
             )
             self.mix.num_layers = self.num_layers
-            self.mix.channels_in = self.channels_in
+            propagate_attr(
+                self.mix,
+                "channels_in",
+                self.channels_in,
+                protocol=ChannelsIn,
+            )
             # Guarded rather than raised: an empty stack is rejected at build,
             # and finalize must still print the rest of the tree.
             if self.block:
@@ -247,52 +249,6 @@ class NanoChatLM(nn.Module):
                 ).channels_head
             self._propagate_layer_table_widths()
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Sum the tables, both norms, the mix, every block, and the head.
-
-            What the stack owns and no child can cost: the value tables, one
-            per gated layer and sized to the attention's inner width, and the
-            residual mix at the model width. The gate that reads a value table
-            is the attention's own and is costed there.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost of this module.
-
-            """
-            assert isinstance(self.block, list)
-            table = _value_table_config(self, width=_inner_width(self.block[0]))
-            child_cost = functools.partial(
-                cost,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-            return sum(
-                (child_cost(child) for child in (*self.block, self.lm_head)),
-                child_cost(self.embedding)
-                + child_cost(self.norm).tile(2, copies=2)
-                + child_cost(self.mix)
-                + child_cost(self.rope)
-                + child_cost(table).tile(
-                    len(self.value_embedding_layers),
-                    copies=len(self.value_embedding_layers),
-                ),
-            )
 
         def _propagate_layer_table_widths(self) -> None:
             """Propagate attention-value widths into subclass-owned layer tables."""
@@ -472,23 +428,6 @@ class NanoChatLM(nn.Module):
         tensor = next(self.parameters())
         return None if tensor.device.type == "meta" else tensor.device
 
-    def flops_per_token(self) -> float:
-        """Report matmul FLOPs per token at the configured context.
-
-        Derives this rate from one complete invocation and excludes non-matmul
-        arithmetic.
-
-        Returns:
-          flops: Whole-invocation matmul FLOPs divided by its token count.
-
-        """
-        whole = self.config.cost(
-            seq_len=self.config.max_seq_len,
-            batch_size=1,
-            dtype=None,
-        )["flops", "matmul"].sum()
-        return whole / self.config.max_seq_len
-
 
 def _value_table_config(
     config: NanoChatLM.Config,
@@ -503,7 +442,7 @@ def _value_table_config(
     table.channels_in = config.vocab_size
     table.dtype = config.embedding.dtype
     # Finalized here because it is not in the model's tree: nothing else pushes
-    # the width into ``inner``, and an unfinalized table costs a -1 row.
+    # the width into ``inner``, and an unfinalized table builds a -1 row.
     return table.finalize()
 
 
@@ -589,40 +528,6 @@ class OutputNormFeedForward(SwiGLUReluSquared):
             )
             return super().finalize()
 
-        @override
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the feed-forward and its output normalization.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost of this module.
-
-            """
-            return super().cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ) + cost(
-                self.norm_out,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__(config)
         self.norm_out = config.norm_out.make()
@@ -665,66 +570,6 @@ class GatedResidualMix(ResidualMix):
     class Config(Makes["GatedResidualMix"], ResidualMix.Config):
         gate_scale: float = 0.0
         """Initial gate scale; zero gives a neutral multiplier of one."""
-
-        @override
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the mean gate and its scalar parameter at every layer.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost of this module.
-
-            """
-            base = super().cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-            dt = dtype
-            gate = (
-                elementwise_cost(
-                    primal=8 * seq_len * batch_size,
-                    adjoint=8 * seq_len * batch_size,
-                    channels=1,
-                    inputs=6,
-                    outputs=5,
-                    adjoint_inputs=11,
-                    adjoint_outputs=5,
-                    params=1,
-                    rows=seq_len * batch_size,
-                    dtype=dt,
-                )
-                + elementwise_cost(
-                    primal=0,
-                    adjoint=2 * self.channels_in * seq_len * batch_size,
-                    channels=self.channels_in,
-                    inputs=0,
-                    outputs=0,
-                    adjoint_inputs=2,
-                    adjoint_outputs=2,
-                    rows=seq_len * batch_size,
-                    dtype=dt,
-                )
-                + reduction_cost(
-                    input_elements=self.channels_in * seq_len * batch_size,
-                    output_groups=seq_len * batch_size,
-                    dtype=dt,
-                )
-            )
-            return base + gate.tile(self.num_layers, copies=self.num_layers)
 
     def __init__(self, config: Config) -> None:
         super().__init__(config)
@@ -815,78 +660,6 @@ class MemoryNanoChatLM(NanoChatLM):
 
         attention_source_after_layer: int = 0
         """Save the residual after this zero-based layer, without detaching it."""
-
-        @override
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost inherited decoding, additional lookup tables, and layer pooling.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost of this module.
-
-            """
-            batch = kwargs
-            rows = seq_len * batch_size
-            dt = dtype
-            total = super().cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **batch,
-            )
-            for table in (*self.bigrams.values(), *self.trigrams.values()):
-                total += cost(
-                    table,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **batch,
-                )
-            pooled = self.num_pool_layers - 1
-            if pooled:
-                c = self.channels_in
-                total += (
-                    traffic(
-                        "primal",
-                        "elementwise",
-                        elements=5 * c * rows + 1,
-                        flops=2 * c * rows,
-                        dtype=dt,
-                    )
-                    + traffic(
-                        "adjoint",
-                        "elementwise",
-                        elements=6 * c * rows + 1,
-                        flops=2 * c * rows,
-                        dtype=dt,
-                    )
-                    + reduction_cost(
-                        input_elements=c * rows,
-                        output_groups=rows,
-                        dtype=dt,
-                        phase="adjoint",
-                    )
-                    + reduction_cost(
-                        input_elements=rows,
-                        output_groups=1,
-                        dtype=dt,
-                        phase="adjoint",
-                    )
-                    + Cost(params=1, params_active=1)
-                ).tile(pooled, copies=pooled)
-            return total
 
         @override
         def _propagate_layer_table_widths(self) -> None:
@@ -1075,6 +848,29 @@ def _validate_memory(config: MemoryNanoChatLM.Config) -> None:
     for gate, tables in (("bigram", config.bigrams), ("trigram", config.trigrams)):
         for name, table in tables.items():
             _validate_memory_table(config, name=name, gate=gate, table=table)
+    _reject_unread_gates(config)
+
+
+# The attention builds a gate from its own flag, and its forward runs one only
+# when the model hands it a table's values; a gate with no table would be built
+# and trained on nothing.
+def _reject_unread_gates(config: MemoryNanoChatLM.Config) -> None:
+    """Raise when a layer's attention builds a memory gate that has no table."""
+    assert isinstance(config.block, Sequence)
+    for layer, block in enumerate(config.block):
+        attention = block.attn
+        if not isinstance(attention, CausalAttention.Config):
+            continue
+        for gate, built, tables in (
+            ("bigram", attention.bigram, config.bigrams),
+            ("trigram", attention.trigram, config.trigrams),
+        ):
+            if built and str(layer) not in tables:
+                raise ValueError(
+                    f"layer {layer} builds a {gate} gate but holds no {gate} "
+                    f"table for it to read; add the table or clear "
+                    f"CausalAttention.Config.{gate}.",
+                )
 
 
 def _validate_memory_table(

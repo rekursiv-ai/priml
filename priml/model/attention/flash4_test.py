@@ -2,21 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import field
 from types import ModuleType
-from typing import TYPE_CHECKING, Final, cast, override
+from typing import TYPE_CHECKING, Final, cast
 
 import functools
 import math
 import sys
 
-from configgle import Fig
-from torch import Tensor, nn
+from torch import Tensor
+from torch.utils.flop_counter import FlopCounterMode
 
 import pytest
 import torch
 
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.model.attention import flash4
 from priml.model.attention.flash4 import (
     Flash4Attention,
@@ -26,9 +25,9 @@ from priml.model.attention.flash4 import (
     _flash4_backward_fake,
     _flash4_forward_fake,
 )
-from priml.model.attention.kernel import SdpaFused, SdpaNaive, SdpaVarlen
+from priml.model.attention.kernel import SdpaFused, SdpaVarlen
 from priml.model.attention.window import segment_mask
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -325,28 +324,48 @@ def test_the_kernels_refuse_what_fa4_cannot_express(
         )
 
 
-@pytest.mark.parametrize("config", [Flash4Attention.Config(), Flash4Varlen.Config()])
-@pytest.mark.parametrize("window", [-1, 0, 1, 4, 8, 12])
-def test_the_analytical_cost_matches_a_torch_reference(
-    config: Flash4Attention.Config | Flash4Varlen.Config,
+@pytest.mark.usefixtures("fake_flash4")
+def test_a_traced_cost_counts_fa4s_products_both_ways() -> None:
+    """Two rows of five queries, three heads, width four: every key, both products."""
+    q, k, v = (torch.randn(2, 5, 3, 4, requires_grad=True) for _ in range(3))
+    config = Flash4Attention.Config()
+    table = cost(config, q, k, v)
+    products = 2 * (2 * 5 * 3) * 5 * (4 + 4)
+    assert table["flops", "primal", "matmul"].sum() == products
+    assert table["flops", "adjoint", "matmul"].sum() == 2 * products
+    module = config.make()
+    assert table.params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, (q, k, v))
+
+
+@pytest.mark.usefixtures("fake_flash4")
+@pytest.mark.parametrize(("window", "keys"), [(-1, 5), (0, 1), (2, 3), (4, 5), (7, 5)])
+def test_the_dense_flop_formula_counts_the_keys_a_window_reaches(
     window: int,
+    keys: int,
 ) -> None:
-    """Exercise the real cost bodies; FA4 itself never runs."""
-    reference = _FlashCostReference.Config()
-    reference.estimate = config
-    reference.window = window
-    seq_len = 8 if window < 0 else min(window + 1, 8)
-    assert_cost_matches_torch(
-        reference,
-        build_input=lambda: tuple(
-            torch.randn(2, seq_len, 3, 4, requires_grad=True) for _ in range(3)
-        ),
-        seq_len=seq_len,
-        batch_size=2,
-        dtype=None,
-        num_heads=3,
-        channels_head=4,
-    )
+    q, k, v = (torch.randn(2, 5, 3, 4, requires_grad=True) for _ in range(3))
+    with FlopCounterMode(display=False) as counter:
+        Flash4Attention.Config().make()(q, k, v, window=window).sum().backward()
+    assert counter.get_total_flops() == 3 * 2 * (2 * 5 * 3) * keys * (4 + 4)
+
+
+@pytest.mark.usefixtures("fake_flash4")
+@pytest.mark.parametrize(("window", "keys"), [(-1, 8), (2, 3)])
+def test_the_varlen_flop_formula_bounds_each_segment_by_the_row(
+    window: int,
+    keys: int,
+) -> None:
+    """Six query heads over three key heads; a segment is priced as the whole row."""
+    inputs = [torch.randn(2, 8, heads, 4, requires_grad=True) for heads in (6, 3, 3)]
+    cu_seqlens = torch.tensor(CU_SEQLENS, dtype=torch.int32)
+    with FlopCounterMode(display=False) as counter:
+        Flash4Varlen.Config().make()(
+            *inputs,
+            cu_seqlens=cu_seqlens,
+            window=window,
+        ).sum().backward()
+    assert counter.get_total_flops() == 3 * 2 * (2 * 8 * 6) * keys * (4 + 4)
 
 
 @FA4_WARNINGS
@@ -499,32 +518,6 @@ def test_cuda_varlen_matches_fa4s_own_autograd_eager_and_compiled() -> None:
     for got, eager_got, want in zip(compiled, eager, expected, strict=True):
         torch.testing.assert_close(eager_got, want, rtol=0, atol=0)
         torch.testing.assert_close(got, want, rtol=0, atol=0)
-
-
-class _FlashCostReference(nn.Module):
-    """Price a FA4 config while a torch kernel does the work, FA4 never built."""
-
-    class Config(Fig["_FlashCostReference"]):
-        estimate: Flash4Attention.Config | Flash4Varlen.Config = field(
-            default_factory=Flash4Attention.Config,
-        )
-        """The FA4 config whose analytical cost is under test."""
-
-        window: int = -1
-        """Previous keys admitted in addition to the current position."""
-
-        def cost(self, **kwargs: object) -> Cost:
-            """Delegate accounting without constructing FA4."""
-            return cost(self.estimate, window=self.window, **kwargs)
-
-    def __init__(self, config: Config) -> None:
-        super().__init__()
-        self.window = config.window
-        self.reference = SdpaNaive.Config().make()
-
-    @override
-    def forward(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
-        return self.reference(q, k, v, is_causal=True, window=self.window)
 
 
 def _output_and_grads(

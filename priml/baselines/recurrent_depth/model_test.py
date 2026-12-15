@@ -22,14 +22,10 @@ from priml.baselines.recurrent_depth.model import (
     RmsNorm,
     truncated_normal,
 )
-from priml.cost import cost, matmul_cost
+from priml.cost import cost
 from priml.math.probability import weyl_randint, weyl_randn
-from priml.model.attention.kernel import SdpaNaive
-from priml.model.attention.rope import rotation_cost
-from priml.model.norm import RMSNorm
-from priml.model.swiglu import silu
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import Unchecked, assert_forward_placed
 from priml.testing.golden import assert_tensor_golden, expect_golden_mismatch
 
 
@@ -37,8 +33,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from configgle import Makeable
-
-    from priml.cost import Cost
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -226,28 +220,19 @@ def _activations() -> Tensor:
     return weyl_randn(BATCH, LENGTH, WIDTH).requires_grad_()
 
 
-def _priced(
+def _assert_traced_and_placed(
     config: Makeable[nn.Module],
-    *,
-    build_input: Callable[[], Tensor] = _activations,
-    run: Callable[[nn.Module, Tensor], Tensor] | None = None,
-) -> Cost:
-    """Return ``config``'s cost at the test sizes, once torch has agreed with it."""
-    return assert_cost_matches_torch(
-        config,
-        build_input=build_input,
-        run=run,
-        seq_len=LENGTH,
-        batch_size=BATCH,
-        dtype=None,
-    )
+    *inputs: Tensor,
+    placement: Unchecked | None = None,
+) -> None:
+    """Trace ``config`` on ``inputs``, then place its forward on a fake accelerator."""
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert cost(config, *inputs).params == params
+    assert_forward_placed(module, inputs, unchecked=placement)
 
 
-# Costs are checked with the unfused kernel, as priml checks its own attention:
-# the fused kernel shares the cost and its backward recomputes the scores, which
-# the counter counts and the MFU convention does not.
-def test_attention_s_cost_is_torch_s_products() -> None:
-    analytical: list[Cost] = []
+def test_attention_traces_and_places() -> None:
     # One key head of three repeated: the only divisor below HEADS.
     for num_heads_kv in (HEADS, 1):
         config = Attention.Config(
@@ -256,245 +241,31 @@ def test_attention_s_cost_is_torch_s_products() -> None:
             num_heads_kv=num_heads_kv,
         )
         config.std = config.std_out = 0.5
-        config.kernel = SdpaNaive.Config()
-        analytical.append(_priced(config))
-    full, shared = analytical
-    # The copy reads both kv heads' one head and writes all three; the adjoint
-    # sums the copies back into the one.
-    copied = BATCH * LENGTH * (2 * 2 + 2 * WIDTH) * 4
-    for phase, kernel in (("primal", "elementwise"), ("adjoint", "reduction")):
-        extra = (
-            shared["bytes", phase, kernel].sum() - full["bytes", phase, kernel].sum()
-        )
-        assert extra == copied
+        _assert_traced_and_placed(config, _activations())
 
 
-def test_the_norm_and_mlp_cost_is_torch_s_products() -> None:
-    norm = RmsNorm.Config(channels_in=WIDTH)
-    assert _priced(norm).params == WIDTH
+def test_the_norm_and_mlp_trace_and_place() -> None:
+    _assert_traced_and_placed(RmsNorm.Config(channels_in=WIDTH), _activations())
     mlp = GatedMlp.Config(channels_in=WIDTH, channels_hidden=HIDDEN)
     mlp.std = mlp.std_out = 0.5
-    analytical = _priced(mlp)
-    assert analytical["flops", "primal", "matmul"].sum() == 2 * BATCH * LENGTH * (
-        WIDTH * 2 * HIDDEN + HIDDEN * WIDTH
-    )
+    _assert_traced_and_placed(mlp, _activations())
 
 
-def test_a_block_s_cost_is_torch_s_products() -> None:
-    block = tiny_model().copy_tree().finalize().block
-    block.attn.kernel = SdpaNaive.Config()
-    assert _priced(block).params == sum(p.numel() for p in block.make().parameters())
+def test_a_block_traces_and_places() -> None:
+    _assert_traced_and_placed(tiny_model().copy_tree().finalize().block, _activations())
 
 
-def test_the_model_s_cost_runs_the_mean_depth_without_then_with_gradient() -> None:
-    config = tiny_model()
-    config.block.attn.kernel = SdpaNaive.Config()
-    analytical = _priced(
-        config,
-        build_input=lambda: weyl_randint(0, VOCAB, (BATCH, LENGTH)),
+def test_the_model_traces_and_places_at_the_mean_depth() -> None:
+    _assert_traced_and_placed(
+        tiny_model(),
+        weyl_randint(0, VOCAB, (BATCH, LENGTH)),
         # The sampler's mean: MEAN - BACKPROP iterations without gradient, then BACKPROP.
-        run=lambda model, media: cast(RecurrentGpt, model)(
-            media,
-            torch.as_tensor([MEAN - BACKPROP, BACKPROP]),
+        torch.as_tensor([MEAN - BACKPROP, BACKPROP]),
+        placement=Unchecked(
+            operation="aten::_local_scalar_dense",
+            reason="Torch's trunc_normal_ draws the initial state and reads its bounds.",
         ),
     )
-    one = _priced(config.copy_tree().finalize().block)
-    rows = BATCH * LENGTH
-    adapter = 2 * rows * 2 * WIDTH * WIDTH
-    # Prelude and coda once each, both ways; the core MEAN times forward and
-    # BACKPROP times back; the head's product, both ways.
-    primal = one["flops", "primal", "matmul"].sum()
-    adjoint = one["flops", "adjoint", "matmul"].sum()
-    head = 2 * rows * WIDTH * VOCAB
-    assert analytical["flops", "primal", "matmul"].sum() == (
-        2 * primal + MEAN * CORE * primal + MEAN * adapter + head
-    )
-    assert analytical["flops", "adjoint", "matmul"].sum() == (
-        2 * adjoint + BACKPROP * (CORE * adjoint + 2 * adapter) + 2 * head
-    )
-
-
-def _model() -> RecurrentGpt.Config:
-    """Return the tiny model's config, finalized: every part priced at its sizes."""
-    return tiny_model().copy_tree().finalize()
-
-
-@pytest.mark.parametrize("name", ["norm", "attn", "ffn", "block", "model"])
-def test_a_cost_is_priced_at_its_dtype(name: str) -> None:
-    model = _model()
-    config = {
-        "norm": model.norm_out,
-        "attn": model.block.attn,
-        "ffn": model.block.ffn,
-        "block": model.block,
-        "model": model,
-    }[name]
-    single = cost(config, seq_len=LENGTH, batch_size=BATCH, dtype=torch.float32)
-    double = cost(config, seq_len=LENGTH, batch_size=BATCH, dtype=torch.float64)
-    # Every float cell, products, norms, gathers, and reductions alike, moves
-    # twice the bytes; the rotary positions stay int64.
-    floats = single["bytes", torch.float32].sum()
-    assert floats > 0
-    assert double["bytes", torch.float64].sum() == 2 * floats
-    assert double["bytes", torch.float32].sum() == 0
-    assert double["bytes", torch.int64] == single["bytes", torch.int64]
-    assert double["flops", torch.float64].sum() == single["flops"].sum()
-
-
-def _rest(total: Cost, *known: Cost) -> dict[tuple[object, ...], int]:
-    """Return the cells of ``total`` that the ``known`` costs do not account for."""
-    cells = dict(total.cells)
-    for part in known:
-        for key, value in part.cells.items():
-            cells[key] = cells.get(key, 0) - value
-    return {key: value for key, value in cells.items() if value}
-
-
-_ROWS: Final = BATCH * LENGTH
-_F32: Final = torch.float32
-_BYTES: Final = 4
-
-
-def _elementwise(
-    phase: str,
-    *,
-    flops: int,
-    elements: int,
-) -> dict[tuple[object, ...], int]:
-    """One elementwise cell pair: its operations and its float32 bytes."""
-    return {
-        ("flops", phase, "elementwise", _F32): flops,
-        ("bytes", phase, "elementwise", _F32): _BYTES * elements,
-    }
-
-
-def test_the_norm_is_priml_s_affine_rms_norm() -> None:
-    mine = cost(_model().norm_out, seq_len=LENGTH, batch_size=BATCH, dtype=None)
-    priml = cost(
-        RMSNorm.Config(channels_in=WIDTH, elementwise_affine=True),
-        seq_len=LENGTH,
-        batch_size=BATCH,
-        dtype=None,
-    )
-    assert mine == priml
-
-
-def test_the_mlp_counts_its_gate_once_each_way() -> None:
-    total = cost(_model().block.ffn, seq_len=LENGTH, batch_size=BATCH, dtype=None)
-    elements = _ROWS * HIDDEN
-    rest = _rest(
-        total,
-        matmul_cost(channels_in=WIDTH, channels_out=2 * HIDDEN, rows=_ROWS),
-        matmul_cost(channels_in=HIDDEN, channels_out=WIDTH, rows=_ROWS),
-        cost(silu, channels=elements, dtype=None),
-    )
-    # ``silu(gate) * value``: one product, read two and write one; back, two
-    # products, read three and write two.
-    assert rest == (
-        _elementwise("primal", flops=elements, elements=3 * elements)
-        | _elementwise("adjoint", flops=2 * elements, elements=5 * elements)
-    )
-
-
-def test_attention_counts_its_q_and_k_biases_and_its_rotation() -> None:
-    config = _model().block.attn
-    total = cost(config, seq_len=LENGTH, batch_size=BATCH, dtype=None)
-    head = WIDTH // HEADS
-    rest = _rest(
-        total,
-        matmul_cost(channels_in=WIDTH, channels_out=3 * WIDTH, rows=_ROWS),
-        matmul_cost(channels_in=WIDTH, channels_out=WIDTH, rows=_ROWS),
-        cost(
-            config.kernel,
-            seq_len=LENGTH,
-            batch_size=BATCH,
-            dtype=None,
-            num_heads=HEADS,
-            channels_head=head,
-        ),
-        cost(config.rope, seq_len=LENGTH, batch_size=BATCH, dtype=None),
-        rotation_cost(
-            config.rope,
-            rows=_ROWS,
-            dtype=None,
-            channels_head=head,
-            heads=2 * HEADS,
-        ),
-    )
-    # The q and k biases: 2C adds a row; their gradient sums the rows.
-    biases = 2 * WIDTH
-    assert rest == (
-        _elementwise(
-            "primal",
-            flops=_ROWS * biases,
-            elements=2 * _ROWS * biases + biases,
-        )
-        | {
-            ("bytes", "adjoint", "elementwise", _F32): _BYTES
-            * (3 * _ROWS * biases + biases),
-            ("flops", "adjoint", "reduction", _F32): biases * (_ROWS - 1),
-            ("bytes", "adjoint", "reduction", _F32): _BYTES * (_ROWS * biases + biases),
-        }
-    )
-
-
-def test_a_block_counts_its_two_residual_adds() -> None:
-    config = _model().block
-    total = cost(config, seq_len=LENGTH, batch_size=BATCH, dtype=None)
-    children = [
-        cost(child, seq_len=LENGTH, batch_size=BATCH, dtype=None)
-        for child in (
-            config.norm1,
-            config.attn,
-            config.norm2,
-            config.ffn,
-            config.norm3,
-            config.norm4,
-        )
-    ]
-    elements = _ROWS * WIDTH
-    # Two adds: one operation an element, read two and write one; back, the
-    # gradient is read once and written to both summands.
-    assert _rest(total, *children) == (
-        _elementwise("primal", flops=2 * elements, elements=2 * 3 * elements)
-        | {("bytes", "adjoint", "elementwise", _F32): _BYTES * 2 * 3 * elements}
-    )
-
-
-def test_the_model_counts_its_table_state_and_concatenations() -> None:
-    config = _model()
-    total = cost(config, seq_len=LENGTH, batch_size=BATCH, dtype=None)
-    bus = {"seq_len": LENGTH, "batch_size": BATCH}
-    block = cost(config.block, dtype=None, **bus)
-    adapter = matmul_cost(channels_in=2 * WIDTH, channels_out=WIDTH, rows=_ROWS)
-    head = matmul_cost(channels_in=WIDTH, channels_out=VOCAB, rows=_ROWS)
-    without = MEAN - BACKPROP
-    rest = _rest(
-        total,
-        # Prelude and coda, then the core's iterations with gradient.
-        block.tile(2 + BACKPROP * CORE),
-        block.only("primal").tile(without * CORE),
-        adapter.tile(BACKPROP),
-        adapter.only("primal").tile(without),
-        cost(config.norm_out, dtype=None, **bus).tile(2),
-        head,
-    )
-    elements = _ROWS * WIDTH
-    table = VOCAB * WIDTH
-    expected = {
-        # The lookup gathers rows; back, it scatter-adds them into the table.
-        ("bytes", "primal", "selection", _F32): _BYTES * 2 * elements,
-        ("flops", "adjoint", "selection", _F32): elements,
-        ("bytes", "adjoint", "selection", _F32): _BYTES * (2 * elements + table),
-        # The embedding scale, one product each way; the state's draw, redraw,
-        # and scale, primal only; then a concatenation an iteration.
-        ("flops", "primal", "elementwise", _F32): 2 * elements,
-        ("bytes", "primal", "elementwise", _F32): _BYTES
-        * (2 * elements + 4 * elements + MEAN * 4 * elements),
-        ("flops", "adjoint", "elementwise", _F32): elements,
-        ("bytes", "adjoint", "elementwise", _F32): _BYTES * 3 * elements,
-    }
-    assert rest == expected
 
 
 def test_the_mlp_gates_the_second_half_by_silu_of_the_first() -> None:
@@ -621,10 +392,12 @@ def test_recomputing_each_iteration_in_backward_changes_no_bit() -> None:
 
 def test_a_drawn_depth_is_the_sampler_s_after_the_state() -> None:
     model = tiny_model().make()
+    assert model.step == 0
     media = weyl_randint(0, VOCAB, (BATCH, LENGTH))
     n, k = model.sampler(4, training=True)
+    model.step = 4
     torch.manual_seed(1)
-    drawn = model(media, step=4)
+    drawn = model(media)
     torch.manual_seed(1)
     given = model(media, torch.stack([n.reshape(()), k.reshape(())]))
     assert torch.equal(drawn, given)
@@ -633,6 +406,23 @@ def test_a_drawn_depth_is_the_sampler_s_after_the_state() -> None:
     evaluated = model(media)
     torch.manual_seed(1)
     assert torch.equal(evaluated, model(media, torch.as_tensor([MEAN, 0])))
+
+
+@pytest.mark.parametrize(
+    "function",
+    [RecurrentGpt.recur, PoissonLognormalFilling.__call__],
+    ids=["recur", "sampler"],
+)
+def test_the_depth_loop_and_its_sampler_run_outside_compilation(
+    function: Callable[..., object],
+) -> None:
+    """Their ``iterate_forward`` and sampler are ``_dynamo.disable(recursive=False)``.
+
+    The Python loop over a sampled depth and the step's seed stay out of the
+    graph, so neither is a guard, while each iteration's blocks still compile.
+    """
+    assert vars(function)["_torchdynamo_disable"] is True
+    assert vars(function)["_torchdynamo_disable_recursive"] is False
 
 
 def test_initialization_and_forward_match_the_golden() -> None:
@@ -667,7 +457,8 @@ def _model_record() -> dict[str, torch.Tensor]:
         model = tiny_model().make()
         record = {name: p.detach().clone() for name, p in model.named_parameters()}
         media = weyl_randint(0, VOCAB, (BATCH, LENGTH))
-        record["train_logits"] = model(media, step=1).detach()
+        model.step = 1
+        record["train_logits"] = model(media).detach()
         model.eval()
         with torch.inference_mode():
             record["eval_logits"] = model(media, torch.as_tensor([MEAN, 0]))

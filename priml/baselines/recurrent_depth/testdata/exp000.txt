@@ -82,10 +82,9 @@ RecurrentDepthLoop.Config(
         │       drop_empty=False
         │   ),
         │   loss=SimpleLoss.Config(
-        │       loss_fn=priml.loss.simple_loss.bce_with_logits,
+        │       loss_fn=priml.loss.simple_loss.cross_entropy,
         │       target_key='label',
-        │       kwargs={'reduction': 'none'},
-        │       channels_out=-1
+        │       kwargs={'reduction': 'mean'}
         │   ),
         │   accumulate_grad_batches=1,
         │   drop_partial_accumulation_on_epoch_end=True,
@@ -113,7 +112,11 @@ RecurrentDepthLoop.Config(
         │   device_init='eager',
         │   dtype_autocast=torch.bfloat16,
         │   autocast_cache_enabled=False,
-        │   pad_id=65_509
+        │   loss_eval=SimpleLoss.Config(
+        │       loss_fn=priml.loss.simple_loss.cross_entropy,
+        │       target_key='label',
+        │       kwargs={'reduction': 'mean', 'ignore_index': 65_509}
+        │   )
         ),
         dataset=Huginn.Config(
             base_dir='/opt/scratch',

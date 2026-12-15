@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import KW_ONLY
-from functools import partial
 from typing import Protocol, Self, override, runtime_checkable
 
 import math
@@ -13,12 +12,12 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, elementwise_cost, matmul_cost, traffic
 from priml.math.diffusion.conditioning import timestep_embedding
 from priml.model.custom_types import ChannelsInOut, ChannelsOut, WeightedTensorModule
 from priml.model.embedding import Embedding
-from priml.model.init import kaiming_uniform, normal
+from priml.model.init import normal
 from priml.model.linear import Linear
+from priml.model.swiglu import sigmoid
 
 
 class TimestepEmbedder(nn.Module):
@@ -40,49 +39,6 @@ class TimestepEmbedder(nn.Module):
 
         activation: Makeable[nn.Module] | None = None
         """Activation between the two projections; ``None`` uses ``SiLU``."""
-
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one timestep embedding.
-
-            Args:
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, unread here.
-
-            Returns:
-              cost: Whole-invocation cost of this module.
-
-            """
-            del kwargs
-            return (
-                matmul_cost(
-                    channels_in=self.channels_frequency,
-                    channels_out=self.channels_out,
-                    bias=True,
-                    rows=batch_size,
-                    dtype=dtype,
-                )
-                + matmul_cost(
-                    channels_in=self.channels_out,
-                    channels_out=self.channels_out,
-                    bias=True,
-                    rows=batch_size,
-                    dtype=dtype,
-                )
-                + elementwise_cost(
-                    primal=5,
-                    adjoint=5,
-                    channels=self.channels_out,
-                    rows=batch_size,
-                    dtype=dtype,
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -161,34 +117,6 @@ class LabelEmbedder(nn.Module):
             """
             return self.channels_in + int(self.dropout > 0)
 
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one label lookup.
-
-            Args:
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, unread here.
-
-            Returns:
-              cost: Whole-invocation cost of this module.
-
-            """
-            del kwargs
-            # One row read per lookup, as ``priml.model.embedding`` counts it.
-            table = self.num_rows * self.channels_out
-            return traffic(
-                "primal",
-                "selection",
-                elements=batch_size * self.channels_out,
-                dtype=dtype,
-            ) + Cost(params=table, params_active=self.channels_out)
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.num_classes = config.channels_in
@@ -256,18 +184,7 @@ class TaskComposer(Protocol):
 
 
 class TaskComposerConfig(Makeable[TaskComposer], ChannelsOut, Protocol):
-    """Injectable config for task composition, width, and its analytical cost."""
-
-    def cost(
-        self,
-        *,
-        seq_len: int,
-        batch_size: int,
-        dtype: torch.dtype | None,
-        **kwargs: object,
-    ) -> Cost:
-        """Price task composition for a complete batch."""
-        ...
+    """Injectable config for task composition and its width."""
 
 
 @runtime_checkable
@@ -286,18 +203,7 @@ class ResidualGate(Protocol):
 
 
 class ResidualGateConfig(Makeable[ResidualGate], ChannelsOut, Protocol):
-    """Injectable config for an instance-residual gate and its cost."""
-
-    def cost(
-        self,
-        *,
-        seq_len: int,
-        batch_size: int,
-        dtype: torch.dtype | None,
-        **kwargs: object,
-    ) -> Cost:
-        """Price gate projection and elementwise sigmoid."""
-        ...
+    """Injectable config for an instance-residual gate."""
 
 
 class ResettableProjection(WeightedTensorModule, Protocol):
@@ -310,18 +216,7 @@ class ResettableProjection(WeightedTensorModule, Protocol):
 
 
 class WeightedProjectionConfig(Makeable[ResettableProjection], ChannelsInOut, Protocol):
-    """Injectable weighted projection with explicit width and cost contracts."""
-
-    def cost(
-        self,
-        *,
-        seq_len: int,
-        batch_size: int,
-        dtype: torch.dtype | None,
-        **kwargs: object,
-    ) -> Cost:
-        """Price the projection for a complete batch."""
-        ...
+    """Injectable weighted projection with an explicit width contract."""
 
 
 class CategorySlotFiLM(nn.Module):
@@ -342,73 +237,6 @@ class CategorySlotFiLM(nn.Module):
         channels_out: int = -1
         """Composed task-vector width; inherited from the prefix."""
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost embeddings, slot gathering, FiLM projections, and composition.
-
-            Args:
-              seq_len: Ignored; one task vector is composed per puzzle.
-              batch_size: Puzzle rows in the complete batch.
-              dtype: Activation dtype used by the FiLM projections.
-              **kwargs: Unread cost bus entries.
-
-            Returns:
-              cost: FLOPs, logical bytes, and owned parameters.
-
-            """
-            del seq_len, kwargs
-            width = self.channels_out
-            slot_dim = width // (self.num_slots + 1)
-            base_dim = width - self.num_slots * slot_dim
-            rows = batch_size
-            projection = matmul_cost(
-                channels_in=2 * width,
-                channels_out=width,
-                bias=True,
-                rows=rows,
-                dtype=dtype,
-            )
-            projection = projection + projection
-            table_params = (
-                self.num_categories + self.num_augmentations
-            ) * width + width
-            active = (
-                min(rows, self.num_categories) * width
-                + min(rows, self.num_augmentations) * width
-                + width
-            )
-            embeddings = traffic(
-                "primal",
-                "selection",
-                elements=(2 + self.num_slots) * rows,
-                dtype=torch.int64,
-            ) + traffic(
-                "primal",
-                "selection",
-                elements=rows * (2 * width + self.num_slots * slot_dim + base_dim),
-                dtype=dtype,
-            )
-            formula = elementwise_cost(
-                primal=3 * rows * width,
-                adjoint=4 * rows * width,
-                channels=3 * width,
-                inputs=2,
-                rows=rows,
-                dtype=dtype,
-            )
-            return (
-                projection
-                + embeddings
-                + formula
-                + Cost(params=table_params, params_active=active)
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         if config.channels_out <= 0:
@@ -423,17 +251,18 @@ class CategorySlotFiLM(nn.Module):
                 "slot and the base.",
             )
         self.channels_out = config.channels_out
+        # Both tables are zeroed below; the draw only advances the generator.
         self.category_embed = Embedding.Config(
             channels_in=config.num_categories,
             channels_out=config.channels_out,
-            init_weight=partial(normal, std=1.0),
+            init_weight=normal,
         ).make()
         with torch.no_grad():
             self.category_embed.weight.zero_()
         self.augmentation_embed = Embedding.Config(
             channels_in=config.num_augmentations,
             channels_out=config.channels_out,
-            init_weight=partial(normal, std=1.0),
+            init_weight=normal,
         ).make()
         with torch.no_grad():
             self.augmentation_embed.weight.zero_()
@@ -449,14 +278,12 @@ class CategorySlotFiLM(nn.Module):
             channels_in=config.channels_out * 2,
             channels_out=config.channels_out,
             bias=True,
-            init_weight=kaiming_uniform,
             init_bias=None,
         ).make()
         self.film_beta = Linear.Config(
             channels_in=config.channels_out * 2,
             channels_out=config.channels_out,
             bias=True,
-            init_weight=kaiming_uniform,
             init_bias=None,
         ).make()
 
@@ -518,42 +345,6 @@ class SigmoidResidualGate(nn.Module):
         channels_out: int = -1
         """Task-vector width; inherited from the prefix."""
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the gate projection and sigmoid.
-
-            Args:
-              seq_len: Ignored; one gate is computed per puzzle.
-              batch_size: Puzzle rows in the complete batch.
-              dtype: Activation dtype used by the gate projection.
-              **kwargs: Unread cost bus entries.
-
-            Returns:
-              cost: FLOPs, logical bytes, and owned parameters.
-
-            """
-            del seq_len, kwargs
-            width = self.channels_out
-            return matmul_cost(
-                channels_in=width,
-                channels_out=width,
-                bias=True,
-                rows=batch_size,
-                dtype=dtype,
-            ) + elementwise_cost(
-                primal=batch_size * width,
-                adjoint=2 * batch_size * width,
-                channels=width,
-                rows=batch_size,
-                dtype=dtype,
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.channels_out = config.channels_out
@@ -561,7 +352,6 @@ class SigmoidResidualGate(nn.Module):
             channels_in=config.channels_out,
             channels_out=config.channels_out,
             bias=True,
-            init_weight=kaiming_uniform,
             init_bias=None,
         ).make()
         nn.init.zeros_(self.linear.weight)
@@ -587,4 +377,4 @@ class SigmoidResidualGate(nn.Module):
           gate: ``[B, channels_out]`` multiplicative residual gates.
 
         """
-        return torch.sigmoid(self.linear(task))
+        return sigmoid(self.linear(task))

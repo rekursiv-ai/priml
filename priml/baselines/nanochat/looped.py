@@ -23,19 +23,13 @@ References:
 
 from __future__ import annotations
 
-from collections import Counter
 from dataclasses import field
 from typing import Protocol, Self, override, runtime_checkable
-
-import functools
 
 from configgle import Makes
 from torch import Tensor, nn
 
-import torch
-
 from priml.baselines.nanochat.model import NanoChatLM
-from priml.cost import Cost, cost
 from priml.model.residual_mix import ResidualMix
 
 
@@ -122,53 +116,6 @@ class LoopedNanoChatLM(NanoChatLM):
                 self.mix = mix
             self.mix.pass_blocks = self.passes
             return super().finalize()
-
-        @override
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Add, to one run of each block, the passes that run it again.
-
-            A repeat runs a block and its mix again but owns no new weights.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost of this module.
-
-            """
-            run = functools.partial(
-                cost,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-            total = super().cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-            assert isinstance(self.block, list)
-            repeats = Counter(self.passes)
-            for layer, block in enumerate(self.block):
-                total += run(block).tile(repeats[layer] - 1, copies=0)
-            again = len(self.passes) - self.num_layers
-            if again:
-                mix = self.mix.copy_tree()
-                mix.num_layers = again
-                total += run(mix).tile(1, copies=0)
-            return total
 
     def __init__(self, config: Config) -> None:
         passes = config.passes

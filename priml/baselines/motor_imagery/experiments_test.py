@@ -11,7 +11,7 @@ import math
 
 from priml.baselines.motor_imagery import experiments
 from priml.baselines.motor_imagery.campaign import MotorImageryCampaign
-from priml.baselines.motor_imagery.data import NUM_CLASSES, Preprocessing, WindowData
+from priml.baselines.motor_imagery.data import Preprocessing, WindowData
 from priml.baselines.motor_imagery.experiments import exp000, exp_smoke
 from priml.baselines.motor_imagery.folds import FixedCohort, GroupedFolds
 from priml.baselines.motor_imagery.metric import EEGAccuracy
@@ -209,7 +209,6 @@ def test_smoke_retains_every_architecture_and_all_numerical_choices() -> None:
     objective = cast("partial[Tensor]", loss.loss_fn)
     assert objective.func is cross_entropy_off_target
     assert objective.keywords == {"smoothing": 0.05}
-    assert loss.channels_out == NUM_CLASSES
     assert "Not a result" in (exp_smoke.__doc__ or "")
 
 

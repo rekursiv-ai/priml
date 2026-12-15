@@ -10,13 +10,13 @@ from torch.distributed.tensor import Replicate, Shard
 import pytest
 import torch
 
-from priml.cost import Cost, matmul_cost
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model import linear
 from priml.model.init import kaiming_uniform
 from priml.model.linear import EnsembleLinear, Linear
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -92,6 +92,46 @@ def test_linear():
 def test_linear_bias():
     m = Linear.Config(32, 64, bias=True).make()
     assert m.bias is not None
+    assert torch.equal(m.bias, torch.zeros(64))
+
+
+def test_linear_builds_its_parameters_on_the_configured_device() -> None:
+    config = Linear.Config()
+    config.channels_in = 3
+    config.channels_out = 2
+    config.bias = True
+    config.device = "meta"
+    module = config.make()
+    assert module.bias is not None
+    assert module.weight.device == module.bias.device == torch.device("meta")
+
+
+@pytest.mark.parametrize("config_type", [Linear.Config, EnsembleLinear.Config])
+def test_linear_module_records_its_shard_style(
+    config_type: type[Linear.Config | EnsembleLinear.Config],
+) -> None:
+    config = config_type()
+    config.channels_in = 3
+    config.channels_out = 2
+    if isinstance(config, EnsembleLinear.Config):
+        config.num_ensemble = 4
+    assert config.make().shard is None
+    config.shard = "colwise"
+    assert config.make().shard == "colwise"
+
+
+def test_ensemble_linear_scales_every_member_by_its_depth() -> None:
+    config = EnsembleLinear.Config()
+    config.channels_in = 3
+    config.channels_out = 2
+    config.num_ensemble = 4
+    torch.manual_seed(7)
+    shallow = config.make()
+    config.depth_index = ((3, 5),)
+    torch.manual_seed(7)
+    deep = config.make()
+    assert shallow.weight.abs().min() > 0
+    assert torch.equal(deep.weight, shallow.weight / 2)
 
 
 @pytest.mark.parametrize("channels_in", [7, 352])
@@ -120,6 +160,31 @@ def test_linear_none_bias_initializer_uses_torch_fan_in_uniform(
     assert expected.bias is not None
     assert torch.equal(actual.bias, expected.bias)
     assert torch.equal(torch.get_rng_state(), expected_rng)
+
+
+def test_linear_reset_draws_a_widened_bias_in_its_construction_dtype() -> None:
+    """Torch steps the generator differently for float64, so the draw stays float32."""
+    config = Linear.Config()
+    config.channels_in = 7
+    config.channels_out = 5
+    config.bias = True
+    config.init_weight = torch.nn.init.zeros_
+    config.init_bias = None
+    torch.manual_seed(19)
+    built = config.make()
+    assert built.bias is not None
+    expected = built.bias.detach().clone()
+    expected_rng = torch.get_rng_state()
+    assert expected.abs().max() > 0
+
+    widened = built.double()
+    assert widened.bias is not None
+    torch.manual_seed(19)
+    widened.reset_parameters()
+
+    assert widened.bias.dtype == torch.float64
+    assert torch.equal(widened.bias, expected.double())
+    assert torch.get_rng_state().equal(expected_rng)
 
 
 def test_linear_reset_preserves_construction_dtype_bias_draw_after_cast() -> None:
@@ -305,100 +370,21 @@ def test_ensemble_parallel_input_is_replicated(monkeypatch: pytest.MonkeyPatch) 
     assert replicated.redistributions == [(mesh, [Replicate()])]
 
 
-def test_linear_cost_is_the_matmul() -> None:
-    analytical = assert_cost_matches_torch(
+@pytest.mark.parametrize(
+    "config",
+    [
         Linear.Config(4, 3),
-        build_input=lambda: torch.randn(2, 4, requires_grad=True),
-        seq_len=2,
-        batch_size=1,
-        dtype=None,
-    )
-    assert analytical == matmul_cost(channels_in=4, channels_out=3, rows=2)
-    f32 = torch.float32
-    assert analytical["flops", "primal"].cells == {("matmul", f32): 2 * 2 * 4 * 3}
-    assert analytical["flops", "adjoint"].cells == {("matmul", f32): 4 * 2 * 4 * 3}
-    assert analytical["bytes", "primal"].cells == {
-        ("matmul", f32): 4 * (2 * 4 + 2 * 3 + 12),
-    }
-
-
-def test_linear_cost_forwards_input_grad_to_the_matmul() -> None:
-    execution = Linear.Config(4, 3).cost(
-        seq_len=2,
-        batch_size=1,
-        dtype=None,
-        input_grad=False,
-    )
-    assert execution == matmul_cost(
-        channels_in=4,
-        channels_out=3,
-        rows=2,
-        input_grad=False,
-    )
-
-
-@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
-def test_linear_cost_prices_bytes_at_the_bus_dtype(dtype: torch.dtype) -> None:
-    result = Linear.Config(4, 3).cost(seq_len=2, batch_size=1, dtype=dtype)
-    s = dtype.itemsize
-    assert result["bytes", "primal", "matmul", dtype] == s * (2 * 4 + 2 * 3 + 12)
-    assert result["bytes", "adjoint", "matmul", dtype] == 2 * s * (2 * 4 + 2 * 3 + 12)
-    assert (
-        result["bytes", torch.float32 if dtype != torch.float32 else torch.float16]
-        == Cost()
-    )
-
-
-def test_linear_cost_uses_its_own_storage_dtype_over_the_bus() -> None:
-    config = Linear.Config(4, 3, dtype=torch.bfloat16)
-    result = config.cost(seq_len=2, batch_size=1, dtype=torch.float32)
-    assert result["bytes", torch.float32] == Cost()
-    assert result["bytes", "primal", "matmul", torch.bfloat16] == 2 * (
-        2 * 4 + 2 * 3 + 12
-    )
-
-
-def test_linear_cost_counts_bias_separately_from_matmuls() -> None:
-    biased = assert_cost_matches_torch(
         Linear.Config(4, 3, bias=True),
-        build_input=lambda: torch.randn(2, 4, requires_grad=True),
-        seq_len=2,
-        batch_size=1,
-        dtype=None,
-    )
-    plain = (
-        Linear.Config(4, 3)
-        .copy_tree()
-        .finalize()
-        .cost(seq_len=2, batch_size=1, dtype=None)
-    )
-    assert biased.params == plain.params + 3
-    assert biased["bytes", "primal", "matmul"] == plain["bytes", "primal", "matmul"]
-    assert biased["bytes", "primal", "elementwise"].sum() == 4 * (2 * 2 * 3 + 3)
-    assert biased["flops", "matmul"].sum() == plain["flops", "matmul"].sum()
-    assert biased["flops", "primal", "elementwise"].sum() == 2 * 3
-    assert biased["flops", "adjoint", "reduction"].sum() == 3 * (2 - 1)
-
-
-def test_ensemble_linear_cost_is_every_member() -> None:
-    analytical = assert_cost_matches_torch(
         EnsembleLinear.Config(4, 3, num_ensemble=5, bias=True),
-        build_input=lambda: torch.randn(2, 4, requires_grad=True),
-        seq_len=2,
-        batch_size=1,
-        dtype=None,
-    )
-    assert analytical["flops", "primal", "matmul"].sum() == 2 * 2 * 4 * 3 * 5
-    assert analytical["bytes", "primal", "matmul"].sum() == 4 * (
-        2 * 4 + 2 * 3 * 5 + 4 * 3 * 5
-    )
-    assert (
-        analytical["flops", "adjoint", "matmul"].sum()
-        == 2 * analytical["flops", "primal", "matmul"].sum()
-    )
-    assert analytical["bytes", "primal", "elementwise"].sum() == 4 * (
-        2 * 2 * 3 * 5 + 3 * 5
-    )
+    ],
+)
+def test_linear_traces_and_follows_its_input_device(
+    config: Linear.Config | EnsembleLinear.Config,
+) -> None:
+    module = config.copy_tree().finalize().make()
+    inputs = torch.randn(2, 4, requires_grad=True)
+    assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, inputs)
 
 
 if __name__ == "__main__":

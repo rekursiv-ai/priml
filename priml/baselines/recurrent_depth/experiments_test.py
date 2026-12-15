@@ -17,12 +17,23 @@ from priml.baselines.recurrent_depth.experiments import (
     exp001,
     exp_smoke,
 )
-from priml.baselines.recurrent_depth.model_test import BATCH, LENGTH, VOCAB, tiny_model
+from priml.baselines.recurrent_depth.model_test import (
+    BACKPROP,
+    BATCH,
+    CORE,
+    HEADS,
+    HIDDEN,
+    LENGTH,
+    MEAN,
+    VOCAB,
+    WIDTH,
+)
 from priml.baselines.recurrent_depth.optimizer import EllisAdam
 from priml.baselines.recurrent_depth.train_step import (
     RecurrentDepthTrainStep,
     Trapezoid,
 )
+from priml.loss.simple_loss import SimpleLoss
 from priml.math.probability import weyl_randint
 from priml.optimizers.composite import CompositeOptimizer
 from priml.runtime import SingleProcess
@@ -45,7 +56,6 @@ if TYPE_CHECKING:
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
-_GOLDEN: Final[Path] = _CWD / "testdata" / "exp_smoke.pt"
 PAD: Final = 5
 """A token of the tiny vocabulary standing in for their pad."""
 
@@ -75,11 +85,9 @@ def test_exp000_is_the_paper_s_run() -> None:
         determinism_check="none",
     )
     step = cfg.step
-    assert (step.gradient_clip_norm, step.dtype_autocast, step.pad_id) == (
-        1.0,
-        torch.bfloat16,
-        65_509,
-    )
+    assert (step.gradient_clip_norm, step.dtype_autocast) == (1.0, torch.bfloat16)
+    assert isinstance(step.loss_eval, SimpleLoss.Config)
+    assert step.loss_eval.kwargs["ignore_index"] == 65_509
     assert step.lr_schedule == Trapezoid.Config()
     optimizer = step.optimizer
     assert isinstance(optimizer, CompositeOptimizer.Config)
@@ -153,13 +161,12 @@ def test_exp_smoke_shrinks_sizes_and_the_run() -> None:
 
 def _shards(root: Path) -> None:
     """Two train and two validation files of rows from the tiny vocabulary."""
-    for split in ("train", "validation"):
+    for split, rows_per_file in (("train", 25), ("validation", 13)):
         for index in range(2):
-            # Thirteen rows: three full training batches and a short one.
             ids = weyl_randint(
                 0,
                 VOCAB,
-                (13, LENGTH + 1),
+                (rows_per_file, LENGTH + 1),
                 salt=index + 3 * (split == "train"),
             )
             rows = [[int(token) for token in row] for row in ids]
@@ -167,22 +174,42 @@ def _shards(root: Path) -> None:
 
 
 def tiny_loop(tmp_path: Path) -> RecurrentDepthLoop.Config:
-    """exp_smoke at the tiny model's sizes, on the CPU, reading shards in ``tmp_path``."""
+    """exp000 shrunk by size only, on the CPU, reading shards in ``tmp_path``.
+
+    The recipe is exp000's: the sandwich blocks, Takase init, sampler scheme,
+    per-iteration recompute, ELLISAdam groups, clip, trapezoid, the two
+    cross-entropies, seed 233. Changed are sizes (vocabulary, width, heads, MLP,
+    layers, mean depth, batch, the evaluated depths) and the pad and end ids the
+    smaller vocabulary holds; the CPU runs float32 eagerly (no bf16 autocast,
+    no compile), the path ``scripts/recpre_parity.py`` proves; no checkpoints.
+    Training reads one shard: 25 rows are six full batches and a short one,
+    enough for six steps; validation, three and a short one.
+    """
     _shards(tmp_path / "data")
-    cfg = exp_smoke()
+    cfg = exp000()
     cfg.base_dir = tmp_path
-    # A skipped first update, one taken, and the final validation.
-    cfg.max_steps = 2
-    model = tiny_model()
-    model.checkpoint = cfg.step.model.checkpoint
-    cfg.step.model = model
+    cfg.max_steps = 6
+    model = cfg.step.model
+    model.vocab_size = VOCAB
+    model.channels_in = WIDTH
+    model.num_layers_prelude = model.num_layers_coda = 1
+    model.num_layers_core = CORE
+    model.block.attn.num_heads = model.block.attn.num_heads_kv = HEADS
+    model.block.ffn.channels_hidden = HIDDEN
+    model.sampler.mean_recurrence = MEAN
+    model.sampler.mean_backprop_depth = BACKPROP
+    cfg.partial_depth_eval = [1]
+    cfg.step.compile = None
     cfg.step.dtype_autocast = None
-    cfg.step.pad_id = PAD
+    cfg.checkpointer = None
+    assert isinstance(cfg.step.loss_eval, SimpleLoss.Config)
+    cfg.step.loss_eval.kwargs["ignore_index"] = PAD
     cfg.dataset.working_dir = "/data"
     cfg.dataset.batch_size = BATCH
     cfg.dataset.pad_id = PAD
     cfg.dataset.eos_id = PAD + 1
-    runtime = cfg.runtime = SingleProcess.Config()
+    runtime = cfg.runtime
+    assert isinstance(runtime, SingleProcess.Config)
     runtime.device = "cpu"
     return cfg
 
@@ -229,7 +256,7 @@ def _recording_eval(
 
 def test_validation_is_each_depth_s_mean_over_its_batches(tmp_path: Path) -> None:
     cfg = tiny_loop(tmp_path)
-    cfg.eval_iters = 2
+    cfg.eval_iters = 3
     loop = cfg.make()
     try:
         step = loop.step
@@ -237,11 +264,11 @@ def test_validation_is_each_depth_s_mean_over_its_batches(tmp_path: Path) -> Non
         torch.manual_seed(0)
         metrics = loop.eval()
         torch.manual_seed(0)
-        depths = [1, 2, step.model.mean_recurrence]
-        table = torch.zeros(2, 3)
+        depths = [1, step.model.mean_recurrence]
+        table = torch.zeros(3, 2)
         for column, depth in enumerate(depths):
             loader = iter(loop.dataset.eval_dataloader())
-            for row in range(2):
+            for row in range(3):
                 batch = cast(Batch, next(loader))
                 table[row, column] = step.validation_loss(
                     batch["media"],
@@ -298,7 +325,7 @@ def test_validation_averages_its_means_over_ranks(
 
 
 def _record(cfg: RecurrentDepthLoop.Config) -> dict[str, Tensor]:
-    """Two steps and the final validation from the seeded init: losses, metrics, weights."""
+    """Six steps and the final validation from the seeded init: losses, metrics, weights."""
     with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
         loop, losses, tests = _run(cfg)
         step = loop.step
@@ -313,21 +340,25 @@ def _record(cfg: RecurrentDepthLoop.Config) -> dict[str, Tensor]:
     return record
 
 
-def test_exp_smoke_matches_the_golden(tmp_path: Path) -> None:
-    """Pin OUR whole loop at the tiny size: seeded init, two steps, their validation.
+def test_exp000_matches_its_golden(tmp_path: Path) -> None:
+    """Pin exp000, shrunk by size only: loader, init, six steps, their validation.
 
-    Minted from this code after ``scripts/recpre_parity.py`` proved init,
-    loader, seven steps, and validation equal to theirs; compares with that
+    Six steps are their skipped first update and five more; the record is every
+    parameter after them, each step's loss, and every validation metric. Minted
+    from this code after ``scripts/recpre_parity.py`` proved loader, init,
+    forward, seven steps, and validation equal to theirs; compares with that
     snapshot, not with theirs.
     """
-    assert_tensor_golden(_GOLDEN, _record(tiny_loop(tmp_path)))
+    assert_tensor_golden(_CWD / "testdata" / "exp000.pt", _record(tiny_loop(tmp_path)))
 
 
-def test_the_loop_golden_detects_another_seed(tmp_path: Path) -> None:
+def test_the_exp000_golden_detects_a_one_step_longer_warmup(tmp_path: Path) -> None:
     cfg = tiny_loop(tmp_path)
-    cfg.seed = 234
+    schedule = cfg.step.lr_schedule
+    assert isinstance(schedule, Trapezoid.Config)
+    schedule.warmup_steps += 1
     with expect_golden_mismatch("adapter.weight"):
-        assert_tensor_golden(_GOLDEN, _record(cfg))
+        assert_tensor_golden(_CWD / "testdata" / "exp000.pt", _record(cfg))
 
 
 if __name__ == "__main__":

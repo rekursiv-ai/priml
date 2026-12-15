@@ -21,17 +21,16 @@ from priml.baselines.clrs.model import (
     full_adjacency,
     given_adjacency,
     haiku_linear,
-    linear_cost,
     log_sinkhorn,
     one_hot,
     probe,
 )
 from priml.baselines.clrs.probing import DataPoint
 from priml.baselines.clrs.specs import Location, Type
-from priml.cost import Cost, cost, elementwise_cost, reduction_cost
+from priml.cost import cost
 from priml.math.probability import weyl_rand, weyl_randn
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_tensor_golden, expect_golden_mismatch
 
 
@@ -282,152 +281,25 @@ def test_plain_mpnn_has_no_triplets_norm_or_gate() -> None:
     assert torch.equal(out, expected)
 
 
-@pytest.mark.parametrize(
-    ("fields", "graph_grad", "triplet_grad"),
-    [
-        ({"nb_triplet_fts": 5}, True, True),
-        ({"nb_triplet_fts": 5}, False, True),
-        ({"nb_triplet_fts": 5}, True, False),
-        ({"nb_triplet_fts": 0, "use_ln": False, "gated": False}, True, True),
-    ],
-)
-def test_pgn_cost_matches_torch(
-    fields: dict[str, object],
-    *,
-    graph_grad: bool,
-    triplet_grad: bool,
-) -> None:
-    config = Pgn.Config()
-    config.channels = 4
-    config.update(SimpleNamespace(**fields))
-
-    def build_input() -> tuple[Tensor, ...]:
-        node, edge, graph, hidden = _features()
-        # Nodes x nodes: Pgn.forward's adjacency.
-        adj = torch.ones(2, 3, 3)
-        for x in (node, edge, hidden):
-            x.requires_grad_(True)
-        graph.requires_grad_(graph_grad)
-        return node, edge, graph, adj, hidden
-
-    def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-        out, triplets = cast(Pgn, module)(*inputs)
-        if triplets is None or not triplet_grad:
-            return out.sum()
-        return out.sum() + triplets.sum()
-
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=build_input,
-        run=run,
-        batch_size=2,
-        nb_nodes=3,
-        edge_grad=True,
-        graph_grad=graph_grad,
-        triplet_grad=triplet_grad,
-        dtype=None,
-    )
-    assert analytical["flops", "elementwise"].sum() > 0
+def _pgn_output(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
+    out, _ = cast(Pgn, module)(*inputs)
+    return out
 
 
 @pytest.mark.parametrize(
-    ("fields", "flags"),
-    [
-        ({"nb_triplet_fts": 5}, (True, True, True)),
-        ({"nb_triplet_fts": 5}, (False, False, False)),
-        ({"nb_triplet_fts": 0, "use_ln": False, "gated": False}, (True, False, True)),
-    ],
+    "fields",
+    [{"nb_triplet_fts": 5}, {"nb_triplet_fts": 0, "use_ln": False, "gated": False}],
 )
-def test_pgn_cost_is_the_sum_of_its_layers_and_maps(
-    fields: dict[str, object],
-    flags: tuple[bool, bool, bool],
-) -> None:
-    # Two graphs of three nodes, width 4, triplets of 5 (Pgn.forward's shapes).
+def test_pgn_traces_on_meta_and_keeps_its_devices(fields: dict[str, object]) -> None:
     config = Pgn.Config()
     config.channels = 4
     config.update(SimpleNamespace(**fields))
-    edge_grad, graph_grad, triplet_grad = flags
-    nodes, edges, triples = 2 * 3, 2 * 3 * 3, 2 * 3 * 3 * 3
-
-    def layer(width_in: int, width_out: int, rows: int, grad: bool = True) -> Cost:
-        return linear_cost(width_in, width_out, rows, grad=grad, dtype=None)
-
-    parts = [
-        layer(8, 4, nodes).tile(3, copies=3),  # m_1, m_2, o1.
-        layer(4, 4, edges, edge_grad),  # m_e.
-        layer(4, 4, 2, graph_grad),  # m_g.
-        layer(4, 4, edges).tile(2, copies=2),  # `mlp`.
-        layer(4, 4, nodes),  # o2.
-        elementwise_cost(primal=6 * 18 * 4, adjoint=4 * 18 * 4, channels=4, rows=18),
-        reduction_cost(input_elements=18 * 4, output_groups=6 * 4),
-    ]
-    if config.nb_triplet_fts:
-        layers = (
-            layer(8, 5, nodes).tile(3, copies=3)
-            + layer(4, 5, edges, edge_grad).tile(3, copies=3)
-            + layer(4, 5, 2, graph_grad)
-            + layer(5, 4, edges)
-        )
-        if not triplet_grad:
-            layers = layers.only("primal") + Cost(
-                params=layers.params,
-                params_active=layers.params,
-            )
-        parts += [
-            layers,
-            elementwise_cost(
-                primal=6 * triples * 5,
-                adjoint=6 * triples * 5 * triplet_grad,
-                channels=5,
-                rows=triples,
-            ),
-            reduction_cost(input_elements=triples * 5, output_groups=edges * 5),
-        ]
-    if config.use_ln:
-        parts.append(
-            elementwise_cost(
-                primal=8 * 6 * 4,
-                adjoint=12 * 6 * 4,
-                channels=4,
-                params=2 * 4,
-                rows=6,
-            ),
-        )
-    if config.gated:
-        parts += [
-            layer(8, 4, nodes),
-            layer(4, 4, nodes).tile(2, copies=2),
-            elementwise_cost(primal=6 * 6 * 4, adjoint=8 * 6 * 4, channels=4, rows=6),
-        ]
-    priced = cost(
-        config,
-        batch_size=2,
-        nb_nodes=3,
-        edge_grad=edge_grad,
-        graph_grad=graph_grad,
-        triplet_grad=triplet_grad,
-        dtype=None,
-    )
-    assert priced == sum(parts, start=Cost())
-
-
-def test_pgn_cost_is_priced_at_its_dtype() -> None:
-    config = Pgn.Config()
-    config.channels = 4
-    config.nb_triplet_fts = 5
-    bus: dict[str, object] = {
-        "batch_size": 2,
-        "nb_nodes": 3,
-        "edge_grad": False,
-        "graph_grad": False,
-        "triplet_grad": False,
-    }
-    single = cost(config, dtype=torch.float32, **bus)
-    double = cost(config, dtype=torch.float64, **bus)
-    # Every cell, matmul, norm, gate, and reduction alike, moves twice the bytes.
-    assert double["bytes", torch.float64].sum() == 2 * single["bytes"].sum()
-    assert double["bytes", torch.float32].sum() == 0
-    assert double["flops", torch.float64].sum() == single["flops"].sum()
+    node, edge, graph, hidden = _features()
+    # Nodes x nodes: Pgn.forward's adjacency.
+    inputs = (node, edge, graph, torch.ones(2, 3, 3), hidden)
+    model = config.make()
+    assert cost(config, *inputs).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, inputs, _pgn_output)
 
 
 def test_given_adjacency_masks_messages_from_non_neighbours() -> None:

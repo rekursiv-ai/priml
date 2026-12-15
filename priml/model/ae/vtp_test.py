@@ -13,10 +13,10 @@ from typing import Final
 
 import json
 import math
+import re
 
 from safetensors.torch import save_file
 from torch import Tensor, nn
-from torch.nn.attention import SDPBackend, sdpa_kernel
 from treekle import json_loads
 
 import pytest
@@ -30,15 +30,15 @@ from priml.model.ae.latent_norm import ChannelLatentStats
 from priml.model.ae.vtp import (
     PUBLISHED,
     VTP,
+    _rotate_after_prefix,
     published_latent_norm,
     remap_hf_state_dict,
     vtp_base,
     vtp_large,
     vtp_small,
 )
-from priml.model.norm import RMSNorm
 from priml.testing.bfb import assert_bfb_against_golden, host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden, mismatches, read_tensors
 
 
@@ -176,6 +176,19 @@ def test_from_hf_parses_each_published_architecture_into_its_factory(
     assert parsed.latent_shape() == (64, 16, 16)
 
 
+def test_from_hf_reads_the_image_size_and_numeric_text_ratios() -> None:
+    hf = _json("vtp_small_config.json")
+    hf.update(image_size=512, vision_mlp_ratio="2.5", decoder_ffn_ratio="3.0")
+    parsed = VTP.Config.from_hf(hf)
+    assert parsed.encoder is not None
+    assert parsed.decoder is not None
+    assert (parsed.image_size, parsed.encoder.expansion, parsed.decoder.expansion) == (
+        512,
+        2.5,
+        3.0,
+    )
+
+
 def test_from_hf_of_an_unpublished_architecture_has_no_statistics() -> None:
     hf = _json("vtp_small_config.json")
     hf["vision_depth"] = 3
@@ -211,9 +224,43 @@ def test_published_halves_load_exactly_the_published_tensors() -> None:
         assert {k: (tuple(v.shape), v.dtype) for k, v in remapped.items()} == expected
 
 
-def test_remap_refuses_an_unknown_tensor_in_its_half() -> None:
-    with pytest.raises(ValueError, match=r"trunk\.logit_bias"):
-        _ = remap_hf_state_dict({"trunk.logit_bias": torch.ones(())}, half="encoder")
+def test_remap_refuses_every_unknown_tensor_in_its_half() -> None:
+    state = {name: torch.ones(()) for name in ("trunk.logit_bias", "trunk.temp")}
+    with pytest.raises(
+        ValueError,
+        match=r"^No encoder parameter takes \['trunk\.logit_bias', 'trunk\.temp'\]\.$",
+    ):
+        _ = remap_hf_state_dict(state, half="encoder")
+
+
+def test_remap_fuses_a_gate_named_up_to_its_last_marker() -> None:
+    """A block path holding the MLP marker itself fuses at the final one."""
+    state = {
+        "trunk.a.mlp.w1.b.mlp.w1.weight": torch.ones(2),
+        "trunk.a.mlp.w2.b.mlp.w2.weight": torch.zeros(3),
+    }
+    remapped = remap_hf_state_dict(state, half="encoder")
+    assert list(remapped) == ["a.mlp.w1.b.mlp.up_proj.weight"]
+    assert torch.equal(
+        remapped["a.mlp.w1.b.mlp.up_proj.weight"],
+        torch.tensor([1, 1, 0, 0, 0.0]),
+    )
+
+
+def test_rotation_reads_the_token_axis_from_the_end_at_any_rank() -> None:
+    """A rank-3 input rotates as the rank-4 input's first batch.
+
+    Heads, then 5 tokens of which the last 4 are rotated, 8 channels.
+    """
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(2, 3, 5, 8, generator=generator)
+    rope = (
+        torch.randn(4, 8, generator=generator).to(torch.bfloat16),
+        torch.randn(4, 8, generator=generator).to(torch.bfloat16),
+    )
+    rotated = _rotate_after_prefix(x, rope=rope)
+    assert rotated.shape == x.shape
+    assert torch.equal(_rotate_after_prefix(x[0], rope=rope), rotated[0])
 
 
 def test_each_half_loads_only_its_own_tensors(tmp_path: Path) -> None:
@@ -267,9 +314,9 @@ def test_either_half_can_be_left_out() -> None:
     encoder, decoder = encode_only.make(), decode_only.make()
     latent = encoder.encode(_image()).mode()
     assert decoder.decode(latent).shape == (2, 3, 8, 12)
-    with pytest.raises(ValueError, match="without a decoder"):
+    with pytest.raises(ValueError, match=r"^This VTP was built without a decoder\.$"):
         _ = encoder.decode(latent)
-    with pytest.raises(ValueError, match="without an encoder"):
+    with pytest.raises(ValueError, match=r"^This VTP was built without an encoder\.$"):
         _ = decoder.encode(_image())
 
 
@@ -297,12 +344,38 @@ def test_encode_matches_the_configured_latent_shape() -> None:
 
 
 def test_decode_returns_the_image_shape_in_the_unit_interval() -> None:
+    """The pixel statistics are float32 whatever torch's default dtype."""
     model = tiny().make()
     image = model.decode(model.encode(_image()).mode())
     assert image.shape == (2, 3, 8, 12)
     assert image.dtype == torch.float32
     assert image.min() >= 0
     assert image.max() <= 1
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        under = tiny().make()
+    finally:
+        torch.set_default_dtype(default)
+    for name in ("pixel_mean", "pixel_std", "inverse_mean", "inverse_std"):
+        assert under.get_buffer(name).dtype == model.get_buffer(name).dtype
+        assert torch.equal(under.get_buffer(name), model.get_buffer(name))
+
+
+def test_rejects_unequal_pixel_mean_and_std() -> None:
+    config = tiny()
+    config.update(pixel_mean=(0.5, 0.5))
+    with pytest.raises(
+        ValueError,
+        match=r"^zip\(\) argument 2 is longer than argument 1$",
+    ):
+        _ = config.make()
+
+
+def test_encoder_keeps_its_patch_size() -> None:
+    config = tiny().encoder
+    assert config is not None
+    assert config.make().patch_size == 4
 
 
 def test_dtype_autocast_reaches_the_encoder_and_decode_casts_back() -> None:
@@ -331,7 +404,14 @@ def test_rejects_pixel_statistics_that_would_make_latents_nonfinite(
     config = tiny()
     config.pixel_mean = mean
     config.pixel_std = std
-    with pytest.raises(ValueError, match="finite pixel statistics"):
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"^VTP needs finite pixel statistics and a nonzero std; got mean "
+            + re.escape(f"{mean}, std {std}.")
+            + "$"
+        ),
+    ):
         _ = config.make()
 
 
@@ -386,11 +466,35 @@ def test_encode_refuses_a_float_image() -> None:
 @pytest.mark.parametrize(
     ("field", "value", "match"),
     [
-        ("model_type", "clip", "'vtp'"),
-        ("vision_ffn_layer", "mlp", "vision_ffn_layer"),
-        ("decoder_norm_layer", "rmsnorm", "decoder_norm_layer"),
-        ("vision_use_qk_norm", True, "vision_use_qk_norm"),
-        ("decoder_init_values", 1e-5, "LayerScale"),
+        ("model_type", "clip", r"^Expected model_type 'vtp', got 'clip'\.$"),
+        ("vision_ffn_layer", "mlp", r"^Only vision_ffn_layer='swiglu' is supported\.$"),
+        (
+            "decoder_ffn_layer",
+            "mlp",
+            r"^Only decoder_ffn_layer='swiglu' is supported\.$",
+        ),
+        (
+            "vision_norm_layer",
+            "layernorm",
+            r"^Only vision_norm_layer='rmsnorm' is supported\.$",
+        ),
+        (
+            "decoder_norm_layer",
+            "rmsnorm",
+            r"^Only decoder_norm_layer='layernorm' is supported\.$",
+        ),
+        ("vision_use_qk_norm", True, r"^vision_use_qk_norm=true is unsupported\.$"),
+        ("decoder_use_qk_norm", True, r"^decoder_use_qk_norm=true is unsupported\.$"),
+        (
+            "vision_init_values",
+            1e-5,
+            r"^vision_init_values \(LayerScale\) is unsupported\.$",
+        ),
+        (
+            "decoder_init_values",
+            1e-5,
+            r"^decoder_init_values \(LayerScale\) is unsupported\.$",
+        ),
     ],
 )
 def test_from_hf_refuses_an_architecture_it_does_not_build(
@@ -402,6 +506,27 @@ def test_from_hf_refuses_an_architecture_it_does_not_build(
     config[field] = value
     with pytest.raises(ValueError, match=match):
         _ = VTP.Config.from_hf(config)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "vision_ffn_layer",
+        "decoder_ffn_layer",
+        "vision_norm_layer",
+        "decoder_norm_layer",
+        "vision_use_qk_norm",
+        "decoder_use_qk_norm",
+        "vision_init_values",
+        "decoder_init_values",
+    ],
+)
+def test_from_hf_reads_a_missing_option_as_the_supported_one(field: str) -> None:
+    config = _json("vtp_large_config.json")
+    del config[field]
+    assert VTP.Config.from_hf(config) == VTP.Config.from_hf(
+        _json("vtp_large_config.json"),
+    )
 
 
 def test_latent_norm_standardizes_by_the_published_stats() -> None:
@@ -423,97 +548,26 @@ def test_each_size_pins_its_own_weights() -> None:
     assert len(repos) == 3
 
 
-def test_encoder_keeps_the_norms_in_the_weights_dtype_under_autocast() -> None:
-    config = tiny().encoder
-    assert config is not None
-    analytical = config.cost(
-        input_grid=8,
-        batch_size=2,
-        dtype=None,
-        dtype_autocast=torch.bfloat16,
-    )
-    norm = RMSNorm.Config(16, eps=1e-5, elementwise_affine=True).cost(
-        seq_len=5,
-        batch_size=2,
-        dtype=torch.float32,
-    )
-    # Two norms in the one block, then the final norm.
-    assert (
-        analytical["flops", "primal", "reduction", torch.float32]
-        == 3 * norm["flops", "primal", "reduction", torch.float32]
-    )
-    assert analytical["matmul", torch.float32].sum() == 0
-
-
-def test_encoder_cost_matches_torch() -> None:
-    """The math backend runs attention as ``bmm``, which ``FlopCounterMode`` counts."""
-    config = tiny().encoder
-    assert config is not None
-    # ``Encoder.Config.cost`` prices a square image of side ``input_grid``.
-    with sdpa_kernel(SDPBackend.MATH):
-        analytical = assert_cost_matches_torch(
-            config,
-            build_input=lambda: torch.randn(2, 3, 8, 8, requires_grad=True),
-            input_grid=8,
-            batch_size=2,
-            dtype=None,
-        )
-    assert analytical["flops", "adjoint", "matmul"].sum() > 0
-
-
-def test_decoder_cost_matches_torch() -> None:
-    config = tiny().decoder
-    assert config is not None
-    # ``Decoder.Config.cost`` prices a square latent of side ``input_grid``.
-    with sdpa_kernel(SDPBackend.MATH):
-        analytical = assert_cost_matches_torch(
-            config,
-            build_input=lambda: torch.randn(3, 4, 2, 2, requires_grad=True),
-            input_grid=2,
-            batch_size=3,
-            dtype=None,
-        )
-    assert analytical["flops", "adjoint", "matmul"].sum() > 0
-
-
-def test_cost_is_one_frozen_round_trip() -> None:
+@pytest.mark.parametrize(
+    ("half", "shape"),
+    [("encoder", (2, 3, 8, 12)), ("decoder", (3, 4, 2, 5))],
+)
+def test_each_half_places_its_forward_and_traces_on_meta(
+    half: str,
+    shape: tuple[int, ...],
+) -> None:
     config = tiny()
-    # ``VTP.Config.cost`` prices a square image of side ``image_size``.
-    with sdpa_kernel(SDPBackend.MATH):
-        analytical = assert_cost_matches_torch(
-            config,
-            build_input=lambda: torch.randint(0, 256, (2, 3, 8, 8), dtype=torch.uint8),
-            run=_decode_encode,
-            batch_size=2,
-            dtype=None,
-        )
-    assert analytical["adjoint"].sum() == 0
+    selected = config.encoder if half == "encoder" else config.decoder
+    assert selected is not None
+    module = selected.make()
+    params = sum(p.numel() for p in module.parameters())
+    inputs = torch.randn(shape, requires_grad=True)
+    assert_forward_placed(module, inputs)
+    assert cost(selected, inputs).params == params
 
 
-def test_cost_charges_the_decoder_cast_under_autocast() -> None:
-    config = tiny()
-    config.dtype_autocast = torch.bfloat16
-    assert config.encoder is not None
-    assert config.decoder is not None
-    analytical = cost(config, batch_size=2, dtype=None)
-    parts = config.encoder.cost(
-        input_grid=8,
-        batch_size=2,
-        dtype=None,
-        dtype_autocast=torch.bfloat16,
-    ) + config.decoder.cost(input_grid=2, batch_size=2, dtype=None)
-    latents = 2 * 4 * 2 * 2
-    assert (
-        analytical["bytes", "primal", "elementwise", torch.bfloat16]
-        == parts["bytes", "primal", "elementwise", torch.bfloat16] + 2 * latents
-    )
-
-
-def test_encoder_cost_rejects_a_side_off_the_patch_grid() -> None:
-    config = tiny().encoder
-    assert config is not None
-    with pytest.raises(ValueError, match="divisible by patch_size 4"):
-        _ = config.cost(input_grid=10, batch_size=2, dtype=None)
+def test_round_trip_places_its_forward() -> None:
+    assert_forward_placed(tiny().make(), _image(), _decode_encode)
 
 
 def _decode_encode(module: nn.Module, image: Tensor) -> Tensor:
@@ -535,9 +589,12 @@ def test_vtp_config_pprint(name: str, factory: object) -> None:
 def test_config_needs_a_half() -> None:
     config = tiny()
     config.encoder = config.decoder = None
-    with pytest.raises(ValueError, match="needs an encoder or a decoder"):
+    with pytest.raises(
+        ValueError,
+        match=r"^VTP\.Config needs an encoder or a decoder\.$",
+    ):
         _ = config.latent_shape()
-    with pytest.raises(ValueError, match="needs an encoder or a decoder"):
+    with pytest.raises(ValueError, match=r"^VTP needs an encoder or a decoder\.$"):
         _ = config.make()
 
 
@@ -552,21 +609,16 @@ def test_halves_removed_while_validating_statistics_are_refused(
         return real_isnan(value)
 
     monkeypatch.setattr(math, "isnan", isnan_dropping_halves)
-    with pytest.raises(ValueError, match=r"Expected config\.decoder is not None\."):
+    with pytest.raises(ValueError, match=r"^Expected config\.decoder is not None\.$"):
         VTP(config)
 
 
 def test_a_decoder_alone_reads_its_latent_shape_from_the_upscale() -> None:
     config = tiny()
     config.encoder = None
-    assert config.latent_shape() == (4, 2, 2)
-
-
-def test_cost_needs_both_halves() -> None:
-    config = tiny()
-    config.decoder = None
-    with pytest.raises(ValueError, match="prices both halves"):
-        _ = config.cost(batch_size=1, dtype=None)
+    shape = config.latent_shape()
+    assert shape == (4, 2, 2)
+    assert all(type(n) is int for n in shape)
 
 
 def test_load_of_a_published_repository_takes_its_statistics(
@@ -580,10 +632,11 @@ def test_load_of_a_published_repository_takes_its_statistics(
     assert isinstance(loaded, VTP.Config)
     assert loaded.latent_norm == published_latent_norm("small")
     assert loaded.encoder is not None
-    assert loaded.encoder.checkpoint == HubFile.Config(
-        repo_id=repo,
-        filename="model.safetensors",
-        revision=revision,
+    assert loaded.decoder is not None
+    assert (
+        loaded.encoder.checkpoint
+        == loaded.decoder.checkpoint
+        == HubFile.Config(repo_id=repo, filename="model.safetensors", revision=revision)
     )
 
 

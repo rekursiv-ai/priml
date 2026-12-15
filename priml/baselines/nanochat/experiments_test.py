@@ -35,7 +35,6 @@ from priml.baselines.nanochat.model import MemoryNanoChatLM
 from priml.baselines.nanochat.ngram import NgramEmbedding
 from priml.baselines.nanochat.optimizers import BiasCorrectedRMSProp
 from priml.baselines.nanochat.train_step import NanoChatTrainStep, nanochat_optimizer
-from priml.cost import cost
 from priml.metrics.bits_per_byte import BitsPerByte
 from priml.model.attention.flash4 import Flash4Attention
 from priml.model.attention.value_gated_attention import ValueGatedAttention
@@ -306,29 +305,6 @@ def test_exp000_pins_flash4() -> None:
     attn = experiments.exp000().step.model.template.attn
     assert isinstance(attn, ValueGatedAttention.Config)
     assert isinstance(attn.kernel, Flash4Attention.Config)
-
-
-def test_the_reference_kernel_prices_like_the_portable_one() -> None:
-    """FA4 fuses the same two products SDPA issues, so the MFU numerator is shared.
-
-    FA4 needs SM90 or SM100 to construct, so it cannot be run against
-    torch's counter here; the portable rung's kernel is, and the two configs
-    must cost identically for exp000 and exp001 to report comparable MFU.
-    """
-    base, fork = experiments.exp000(), experiments.exp001()
-    base_attn, fork_attn = base.step.model.template.attn, fork.step.model.template.attn
-    assert isinstance(base_attn, ValueGatedAttention.Config)
-    assert isinstance(fork_attn, ValueGatedAttention.Config)
-    assert type(base_attn.kernel) is not type(fork_attn.kernel)
-    # A kernel config holds no shapes, so the models that own them are costed;
-    # every other field of the two recipes is identical (the next test), so an
-    # equal cost means the kernels cost alike.
-    assert cost(
-        base.step.model.finalize(),
-        seq_len=16,
-        batch_size=1,
-        dtype=None,
-    ) == cost(fork.step.model.finalize(), seq_len=16, batch_size=1, dtype=None)
 
 
 def test_exp001_changes_only_the_kernel() -> None:

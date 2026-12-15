@@ -14,7 +14,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 import pytest
 import torch
 
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.attention.attention import Attention
 from priml.model.attention.gated_delta_net import GatedDeltaNet
@@ -52,14 +52,13 @@ from priml.model.special import (
     Identity,
     Skip,
     TiedLinear,
-    dropout_cost,
 )
 from priml.model.swiglu import relu, silu
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.mmdit import MMDiTBlock, MMDiTStream
 from priml.model.transformer.transformer import Transformer
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -106,30 +105,7 @@ def test_dropout_matches_torch_values_gradients_and_next_draw(
     assert finalized.output_grid((4, 5)) == (4, 5)
 
 
-def test_dropout_cost_distinguishes_channel_masks_and_disabled_modes() -> None:
-    dtype = torch.float64
-    per_element = dropout_cost(0.25, elements=24, masks=24, dtype=dtype)
-    per_channel = dropout_cost(0.25, elements=24, masks=6, dtype=dtype)
-    assert per_element["flops", "primal"].sum() == 48
-    assert per_channel["flops", "primal"].sum() == 30
-    assert per_channel["flops", "adjoint"].sum() == 24
-    assert per_channel["bytes", "primal"].sum() == 8 * (2 * 24 + 4 * 6)
-    assert per_channel["bytes", "adjoint"].sum() == 8 * (2 * 24 + 6)
-    assert dropout_cost(0.0, elements=24, masks=24, dtype=dtype) == Cost()
-    assert (
-        dropout_cost(0.25, elements=24, masks=24, dtype=dtype, training=False) == Cost()
-    )
-    zeros = dropout_cost(1.0, elements=24, masks=24, dtype=dtype)
-    assert zeros["flops", "primal"].sum() == zeros["flops", "adjoint"].sum() == 24
-    config = Dropout.Config()
-    config.channels_in = 3
-    config.p = 0.25
-    assert config.cost(seq_len=4, batch_size=2, dtype=dtype) == per_element
-    config.channels_in = -1
-    assert config.cost(channels=3, seq_len=4, batch_size=2, dtype=dtype) == per_element
-
-
-def test_dropout2d_matches_torch_and_costs_one_mask_per_channel() -> None:
+def test_dropout2d_matches_torch_with_one_mask_per_channel() -> None:
     config = Dropout2d.Config()
     config.p = 0.25
     config.channels_out = 3
@@ -141,12 +117,6 @@ def test_dropout2d_matches_torch_and_costs_one_mask_per_channel() -> None:
         actual = config.make()(source, ignored=True)
     assert torch.equal(actual, expected)
     assert not torch.equal(actual, nn.Dropout(0.25).train()(source))
-    dtype = torch.float64
-    assert config.finalize().cost(
-        seq_len=20,
-        batch_size=2,
-        dtype=dtype,
-    ) == dropout_cost(0.25, elements=120, masks=6, dtype=dtype)
 
 
 def test_inplace_dropout_preserves_storage_and_complete_gradient() -> None:
@@ -182,7 +152,7 @@ def test_dropout_rejects_inconsistent_widths(width: int) -> None:
 
 
 @pytest.mark.parametrize("function", [relu, silu])
-def test_activation_uses_its_injected_function_and_cost(function: TensorFn) -> None:
+def test_activation_uses_its_injected_function(function: TensorFn) -> None:
     config = Activation.Config()
     config.channels_in = 3
     config.act = function
@@ -196,21 +166,9 @@ def test_activation_uses_its_injected_function_and_cost(function: TensorFn) -> N
         torch.autograd.grad(actual.sum(), left)[0],
         torch.autograd.grad(expected.sum(), right)[0],
     )
-    assert config.cost(seq_len=4, batch_size=2, dtype=torch.float64) == cost(
-        function,
-        channels=24,
-        dtype=torch.float64,
-    )
     assert native.state_dict() == {}
     native.reset_parameters()
     assert config.copy_tree().finalize().output_grid((4, 5)) == (4, 5)
-
-
-def test_activation_rejects_an_uncosted_function() -> None:
-    config = Activation.Config()
-    config.act = torch.neg
-    with pytest.raises(TypeError, match="has no cost"):
-        config.cost(channels=3, seq_len=4, batch_size=2, dtype=torch.float32)
 
 
 class _MaskTrace(TorchDispatchMode):
@@ -663,7 +621,10 @@ def test_tied_linear_rejects_a_source_without_a_weight() -> None:
 
 
 def test_tied_linear_requires_a_path() -> None:
-    with pytest.raises(ValueError, match="tied"):
+    with pytest.raises(
+        ValueError,
+        match=r"^TiedLinear requires `tied`, a path to a sibling\.$",
+    ):
         TiedLinear.Config().make()
 
 
@@ -673,62 +634,39 @@ def test_tied_linear_built_alone_is_unbound() -> None:
         TiedLinear.Config(tied="embed").make()
 
 
-def test_identity_cost_is_free() -> None:
-    free = assert_cost_matches_torch(
-        Identity.Config(8),
-        build_input=lambda: torch.randn(2, 8, requires_grad=True),
-        seq_len=2,
-        batch_size=1,
-        dtype=None,
-    )
-    assert free == Cost()
+@pytest.mark.parametrize(
+    ("config", "shape"),
+    [
+        (Identity.Config(8), (2, 8)),
+        (Skip.Config(inner=Linear.Config(4, 4)), (2, 4)),
+        (Dropout2d.Config(3, p=0.25), (2, 3, 4, 5)),
+    ],
+    ids=["identity", "skip", "dropout2d"],
+)
+def test_utility_module_traces_and_follows_its_input_device(
+    config: Makeable[nn.Module],
+    shape: tuple[int, ...],
+) -> None:
+    module = config.copy_tree().finalize().make()
+    value = torch.randn(*shape, requires_grad=True)
+    assert cost(config, value).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, value)
 
 
-def test_skip_cost_is_the_inner_cost_plus_residual_additions() -> None:
-    inner = Linear.Config(4, 4)
-    skip = assert_cost_matches_torch(
-        Skip.Config(inner=inner),
-        build_input=lambda: torch.randn(2, 4, requires_grad=True),
-        seq_len=2,
-        batch_size=1,
-        dtype=None,
-    )
-    f32 = torch.float32
-    assert skip == inner.copy_tree().finalize().cost(
-        seq_len=2,
-        batch_size=1,
-        dtype=None,
-    ) + Cost(
-        cells={
-            ("flops", "primal", "elementwise", f32): 4 * 2,
-            ("flops", "adjoint", "elementwise", f32): 4 * 2,
-            ("bytes", "primal", "elementwise", f32): 4 * 3 * 4 * 2,
-            ("bytes", "adjoint", "elementwise", f32): 4 * 3 * 4 * 2,
-        },
-    )
-
-
-def test_skip_cost_without_inner_raises() -> None:
-    with pytest.raises(ValueError, match="inner"):
-        Skip.Config().cost(seq_len=1, batch_size=1, dtype=None)
-
-
-def test_tied_linear_cost_pays_flops_and_owns_nothing() -> None:
-    tied = (
-        TiedLinear.Config(4, 8, tied="embed")
-        .copy_tree()
-        .finalize()
-        .cost(seq_len=1, batch_size=1, dtype=None)
-    )
-    owned = (
-        Linear.Config(4, 8)
-        .copy_tree()
-        .finalize()
-        .cost(seq_len=1, batch_size=1, dtype=None)
-    )
-    assert tied["flops", "matmul"].sum() == owned["flops", "matmul"].sum()
-    assert tied.params == 0
-    assert tied["bytes", "matmul"].sum() == owned["bytes", "matmul"].sum()
+def test_tied_linear_head_traces_under_its_root() -> None:
+    """``TiedLinear`` binds to a sibling, so it traces under the root owning the table."""
+    config = _LanguageModel.Config()
+    config.embed = Embedding.Config()
+    config.embed.channels_in = 5
+    config.embed.channels_out = 4
+    config.head = TiedLinear.Config()
+    config.head.channels_in = 4
+    config.head.channels_out = 5
+    config.head.tied = "embed"
+    module = config.copy_tree().finalize().make()
+    tokens = torch.tensor([[1, 2, 3], [4, 0, 2]])
+    assert cost(config, tokens).params == 5 * 4
+    assert_forward_placed(module, tokens)
 
 
 if __name__ == "__main__":

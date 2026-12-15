@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 from unittest import mock
 
 import math
 
-from configgle import Makeable, PartialConfig
+from configgle import Fig, Makeable, PartialConfig
+from torch import Tensor, nn
 
 import pytest
 import torch
@@ -33,7 +34,7 @@ from priml.cost import cost
 from priml.model.sequential import Sequential
 from priml.model.special import Identity
 from priml.model.swiglu import SwiGLU
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.train.ema import EMA
 
 
@@ -69,29 +70,19 @@ def test_nonlinear_block_receives_all_observed_geometry() -> None:
 
 
 @pytest.mark.parametrize("channels", [1, 4])
-def test_dlinear_cost_preserves_child_work_and_inactive_decoder(channels: int) -> None:
+def test_dlinear_adapter_traces_and_stays_on_its_input_device(channels: int) -> None:
     cfg = ObservedDLinear.Config()
     cfg.seq_len, cfg.pred_len, cfg.channels = 7, 5, channels
     # PositionObservation forces a single visible coordinate in the masked task.
-    counted = assert_cost_matches_torch(
-        cfg,
-        build_input=lambda: torch.randn(3, 7, channels, requires_grad=True),
-        seq_len=7,
-        batch_size=3,
-        dtype=torch.float32,
-    )
-    assert counted == cost(
-        cfg.model.finalized(),
-        seq_len=7,
-        batch_size=3,
-        dtype=torch.float32,
-    )
-    assert counted.params > counted.params_active > 0
+    inputs = torch.randn(3, 7, channels, requires_grad=True)
+    module = cfg.make()
+    assert cost(cfg, inputs).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, inputs)
 
 
 @pytest.mark.parametrize("channels", [1, 2])
 @pytest.mark.parametrize("composed", [False, True])
-def test_history_cost_counts_one_flattened_invocation(
+def test_history_traces_and_stays_on_its_input_device(
     channels: int,
     composed: bool,
 ) -> None:
@@ -107,51 +98,45 @@ def test_history_cost_counts_one_flattened_invocation(
         assert isinstance(cfg.block, SwiGLU.Config)
         cfg.block.channels_hidden = 11
     # PositionObservation forces one channel; the full physical state has two.
-    counted = assert_cost_matches_torch(
-        cfg,
-        build_input=lambda: torch.randn(3, 7, channels, requires_grad=True),
-        seq_len=7,
-        batch_size=3,
-        dtype=torch.float32,
-    )
-    finalized = cfg.finalized()
-    assert counted == cost(
-        finalized.block,
-        seq_len=1,
-        batch_size=3,
-        dtype=torch.float32,
-    )
-    smaller = cost(finalized, seq_len=7, batch_size=2, dtype=torch.float32)
-    assert counted.params == smaller.params > 0
-    assert (
-        2 * counted["primal", "flops", "matmul"].sum()
-        == 3 * smaller["primal", "flops", "matmul"].sum()
-    )
+    inputs = torch.randn(3, 7, channels, requires_grad=True)
+    module = cfg.make()
+    assert cost(cfg, inputs).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, inputs)
 
 
-@pytest.mark.parametrize("dtype", [None, torch.float32, torch.float64])
-def test_observed_costs_forward_dtype_and_reject_inconsistent_history(
-    dtype: torch.dtype | None,
-) -> None:
-    dlinear = ObservedDLinear.Config()
-    dlinear.seq_len, dlinear.pred_len, dlinear.channels = 7, 5, 2
-    dlinear = dlinear.finalized()
-    history = ObservedHistory.Config(seq_len=7, pred_len=5, channels=2).finalized()
-    assert cost(dlinear, seq_len=7, batch_size=3, dtype=dtype) == cost(
-        dlinear.model,
-        seq_len=7,
-        batch_size=3,
-        dtype=dtype,
-    )
-    assert cost(history, seq_len=7, batch_size=3, dtype=dtype) == cost(
-        history.block,
-        seq_len=1,
-        batch_size=3,
-        dtype=dtype,
-    )
-    for cfg in (dlinear, history):
-        with pytest.raises(ValueError, match="history"):
-            cost(cfg, seq_len=11, batch_size=3, dtype=dtype)
+def test_history_finalize_leaves_a_block_that_declares_no_width_alone() -> None:
+    """``propagate_attr`` skips a child its width checks reject.
+
+    Those checks read declared members only (``inspect.getattr_static``), while
+    ``hasattr`` also asks ``__getattr__``: widths answered only there make the
+    one child the checks reject and a check-free propagation would overwrite.
+    """
+
+    class Undeclared(nn.Module):
+        class Config(Fig["Undeclared"]):
+            def __getattr__(self, name: str) -> int:
+                if name in {"channels_in", "channels_out"}:
+                    return 3
+                raise AttributeError(name)
+
+        @override
+        def forward(self, x: Tensor) -> Tensor:
+            return x
+
+    history = ObservedHistory.Config()
+    history.seq_len, history.pred_len, history.channels = 7, 5, 2
+    block = history.block = Undeclared.Config()
+    history.finalize()
+    assert (block.channels_in, block.channels_out) == (3, 3)
+
+
+def test_history_finalize_gives_the_block_the_flattened_widths() -> None:
+    history = ObservedHistory.Config()
+    history.seq_len, history.pred_len, history.channels = 7, 5, 2
+    block = history.block
+    assert isinstance(block, SwiGLU.Config)
+    history.finalize()
+    assert (block.channels_in, block.channels_out) == (7 * 2, 5 * 2)
 
 
 def test_pooled_ridge_learns_affine_history_mapping_without_validation_targets() -> (

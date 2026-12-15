@@ -27,8 +27,7 @@ last. :meth:`LatentRecursion.act_step` is the eval unit: one full ``slow_cycles`
 per ACT step, exactly the unit training carries latents across.
 
 The per-puzzle prefix is the shared :class:`~priml.model.prefix.
-SparsePuzzleEmbedding`, so the cost model prices the module that runs. The
-position and feedback tables stay local: composing
+SparsePuzzleEmbedding`. The position and feedback tables stay local: composing
 :mod:`~priml.model.grid_embedding` would nest their state_dict keys
 under a slot name, and this class exists to load the reference checkpoints,
 whose keys are flat.
@@ -67,11 +66,9 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost, traffic
 from priml.model.attention.attention import Attention
 from priml.model.attention.rope import RoPE
 from priml.model.embedding import Embedding
-from priml.model.grid_embedding import FactoredPositions, PredictionFeedback
 from priml.model.init import truncated_normal
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
@@ -218,68 +215,8 @@ class LatentRecursion(nn.Module):
             """Return the total sequence length."""
             return self.num_prefix_tokens + self.num_puzzle_grid_tokens
 
-        def cost(self, *, batch_size: int, dtype: torch.dtype | None) -> Cost:
-            """Cost one forward (``slow_cycles`` core applications) and its backward.
-
-            Mirrors :meth:`GridSolver.Config.cost`: every slow cycle runs the core
-            forward, only the last runs backward, and one core runs the block
-            stack ``fast_cycles + 1`` times over weights owned once.
-
-            Args:
-              batch_size: Puzzles in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            if self.block is None:
-                raise ValueError("cost() needs a finalized config.")
-            width = self.channels_in
-            latent = self.total_seq_len
-            rows = latent * batch_size
-            stack = cost(
-                self.block,
-                seq_len=latent,
-                batch_size=batch_size,
-                dtype=dtype,
-            ).tile(self.num_layers, copies=self.num_layers)
-            adds = elementwise_cost(
-                primal=(self.fast_cycles + 2) * width * rows,
-                adjoint=(self.fast_cycles + 2) * width * rows,
-                channels=(self.fast_cycles + 2) * width,
-                inputs=2,
-                rows=rows,
-                dtype=dtype,
-            )
-            head = Linear.Config(channels_in=width, channels_out=self.vocab_size)
-            q_head = Linear.Config(
-                channels_in=width,
-                channels_out=self.q_head_outputs,
-                bias=True,
-            )
-            core = (
-                stack.tile(self.fast_cycles + 1)
-                + adds
-                + cost(head, seq_len=latent, batch_size=batch_size, dtype=dtype)
-                + cost(q_head, seq_len=1, batch_size=batch_size, dtype=dtype)
-            )
-            total = (
-                self._embedding_cost(batch_size=batch_size, dtype=dtype)
-                + core
-                + core.only("primal").tile(self.slow_cycles - 1)
-            )
-            if self.num_prefix_tokens > 0:
-                total += cost(
-                    self.puzzle_emb_config(),
-                    seq_len=1,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            return total
-
         def puzzle_emb_config(self) -> SparsePuzzleEmbedding.Config:
-            """Return the per-puzzle prefix config; the runtime and cost share it.
+            """Return the per-puzzle prefix config.
 
             Returns:
               config: Rows of ``puzzle_emb_ndim`` padded to ``puzzle_emb_len``
@@ -299,60 +236,6 @@ class LatentRecursion(nn.Module):
             # the prefix a second time.
             table.dtype_scale = None if self.dtype is None else torch.float32
             return table
-
-        def _embedding_cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-        ) -> Cost:
-            """Token table and scale, plus the pos2d and feedback channels."""
-            width = self.channels_in
-            grid_len = self.num_puzzle_grid_tokens
-            rows = grid_len * batch_size
-            bus = {"seq_len": grid_len, "batch_size": batch_size, "dtype": dtype}
-            add = traffic(
-                "primal",
-                "elementwise",
-                elements=3 * width * rows,
-                flops=width * rows,
-                dtype=dtype,
-            )
-            total = (
-                cost(
-                    Embedding.Config(channels_in=self.vocab_size, channels_out=width),
-                    **bus,
-                )
-                + elementwise_cost(
-                    primal=width * rows,
-                    adjoint=width * rows,
-                    channels=width,
-                    adjoint_inputs=1,
-                    rows=rows,
-                    dtype=dtype,
-                )
-                + cost(
-                    PredictionFeedback.Config(
-                        channels_in=self.vocab_size,
-                        channels_out=width,
-                    ),
-                    **bus,
-                )
-                + add
-            )
-            if self.pos2d_grid_shape is not None:
-                total += (
-                    cost(
-                        FactoredPositions.Config(
-                            grid_shape=self.pos2d_grid_shape,
-                            box_shape=self.pos2d_box_shape,
-                            channels_out=width,
-                        ),
-                        **bus,
-                    )
-                    + add
-                )
-            return total
 
         @override
         def finalize(self) -> Self:

@@ -7,14 +7,12 @@ from typing import Final
 import torch
 
 from priml.baselines.mlsbench.opt.gradient_compression.model import VGG
-from priml.testing.cost import assert_cost_matches_torch
+from priml.cost import cost
+from priml.testing.devices import assert_forward_placed
 
 
 BATCH: Final = 2
-"""Images of the cost run."""
-
-SIDE: Final = 4
-"""Side of the cost run's images: two stages halve it to 1."""
+"""Images of the traced run."""
 
 
 def tiny() -> VGG:
@@ -27,26 +25,17 @@ def tiny() -> VGG:
     return config.make()
 
 
-# A real image carries no gradient, so torch would skip the first layer's input
-# gradient; the cost counts it, so the input requires grad, as ``conv_test.py``'s do.
-def test_the_cost_counts_every_matmul_the_forward_issues() -> None:
+def test_the_network_traces_and_makes_its_tensors_on_the_inputs_device() -> None:
     config = VGG.Config()
     config.channels_in = 3
     config.channels_out = 5
     config.channels_hidden = ((4,), (6, 7))
     config.channels_head = (8, 9)
-    config.image_size = SIDE
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(BATCH, 3, SIDE, SIDE, requires_grad=True),
-        batch_size=BATCH,
-        dtype=None,
-    )
-    convs = [(3, 4, 4), (4, 6, 2), (6, 7, 2)]
-    products = sum(c_in * c_out * 9 * side**2 for c_in, c_out, side in convs)
-    assert analytical["flops", "primal", "matmul"].sum() == 2 * BATCH * (
-        products + 7 * 8 + 8 * 9 + 9 * 5
-    )
+    # Two stages halve both sides to 1.
+    media = torch.randn(BATCH, 3, 4, 5, requires_grad=True)
+    model = config.make()
+    assert cost(config, media).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, media)
 
 
 def test_the_default_is_vgg11_with_a_three_layer_classifier() -> None:
@@ -57,6 +46,9 @@ def test_the_default_is_vgg11_with_a_three_layer_classifier() -> None:
 
 
 def test_layers_are_registered_in_the_reference_order() -> None:
+    """The reference's ReLUs run in place: five of them, three convolutions and two hidden layers."""
+    relus = [m for m in tiny().modules() if isinstance(m, torch.nn.ReLU)]
+    assert [relu.inplace for relu in relus] == [True] * 5
     names = [name for name, _ in tiny().state_dict().items()]
     assert names[:2] == ["features.0.weight", "features.0.bias"]
     # Conv, norm, ReLU, then the stage's max pool at index 3: the next conv is 4.

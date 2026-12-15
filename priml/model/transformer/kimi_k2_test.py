@@ -19,6 +19,7 @@ import pytest
 import torch
 
 from priml import hub
+from priml.cost import cost
 from priml.model.attention.mla import MultiHeadLatentAttention
 from priml.model.attention.rope import HuggingFaceFrequencies, RoPE, YarnScaling
 from priml.model.embedding import Embedding
@@ -30,7 +31,7 @@ from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.kimi_k2 import KimiK2, remap_hf_state_dict
 from priml.model.transformer.transformer import head_is_tied
 from priml.testing.bfb import assert_bfb_against_golden, host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import Unchecked, assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -108,37 +109,37 @@ def test_kimi_k2_bfb() -> None:
 
 
 @pytest.mark.parametrize("q_lora_rank", [None, 6])
-def test_kimi_k2_cost_requires_realized_routing(q_lora_rank: int | None) -> None:
-    """Exact MoE bytes require the realized per-layer routing occupancy.
-
-    The whole-invocation harness rejects this model without that geometry;
-    top-k alone does not identify which routed experts executed.
-    """
+def test_kimi_k2_traces_on_meta_and_places_on_the_accelerator(
+    q_lora_rank: int | None,
+) -> None:
     config = KimiK2.Config.from_hf(
         hf_config(
-            vocab_size=32,
-            hidden_size=16,
+            vocab_size=9,
+            hidden_size=8,
             num_hidden_layers=2,
             num_attention_heads=2,
-            qk_nope_head_dim=4,
+            qk_nope_head_dim=6,
             qk_rope_head_dim=4,
-            v_head_dim=4,
+            v_head_dim=7,
             q_lora_rank=q_lora_rank,
-            kv_lora_rank=8,
-            intermediate_size=32,
-            moe_intermediate_size=16,
-            n_routed_experts=4,
+            kv_lora_rank=3,
+            intermediate_size=10,
+            moe_intermediate_size=11,
+            n_routed_experts=2,
             num_experts_per_tok=2,
         ),
     )
-    with pytest.raises(ValueError, match="expert_rows"):
-        assert_cost_matches_torch(
-            config,
-            build_input=lambda: torch.randint(0, 32, (2, 5)),
-            seq_len=5,
-            batch_size=2,
-            dtype=None,
-        )
+    module = config.make()
+    tokens = torch.randint(0, 9, (3, 5))
+    assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(
+        module,
+        tokens,
+        unchecked=Unchecked(
+            operation="aten::unique_consecutive",
+            reason="MoE dispatch groups tokens by their realized expert routes.",
+        ),
+    )
 
 
 def _router(cfg: KimiK2.Config, layer: int = -1) -> Router.Config:
@@ -509,6 +510,15 @@ class TestSlots:
         assert isinstance(block.ffn, SwiGLU.Config)
         assert block.ffn.channels_hidden == 17
 
+    def test_a_dense_layer_already_holding_a_swiglu_is_sized_in_place(self):
+        cfg = KimiK2.Config.from_hf(hf_config(intermediate_size=6))
+        block = cfg.block
+        assert isinstance(block, TransformerBlock.Config)
+        block.ffn = SwiGLU.Config()
+        cfg._size_block(block, 0)
+        assert isinstance(block.ffn, SwiGLU.Config)
+        assert (block.ffn.channels_in, block.ffn.channels_hidden) == (4, 6)
+
 
 class TestLoad:
     @pytest.mark.parametrize(
@@ -555,7 +565,12 @@ class TestLoad:
         load_transformers_model = Mock(return_value=hf_model)
         monkeypatch.setattr(hub, "load_transformers_model", load_transformers_model)
 
-        model = KimiK2.load("moonshotai/tiny-kimi", device="meta", dtype=torch.bfloat16)
+        model = KimiK2.load(
+            "moonshotai/tiny-kimi",
+            device="meta",
+            dtype=torch.bfloat16,
+            trust_remote_code=True,
+        )
 
         assert isinstance(model.proj_in, Embedding)
         assert model.proj_in.weight.dtype == torch.bfloat16
@@ -564,6 +579,13 @@ class TestLoad:
             "moonshotai/tiny-kimi",
             "AutoModelForCausalLM",
             dtype=torch.bfloat16,
+            trust_remote_code=True,
+        )
+        KimiK2.load("moonshotai/tiny-kimi")
+        load_transformers_model.assert_called_with(
+            "moonshotai/tiny-kimi",
+            "AutoModelForCausalLM",
+            dtype=None,
             trust_remote_code=False,
         )
 
@@ -653,6 +675,17 @@ class TestRemap:
                 remapped[f"{key}.down_proj.weight"],
                 down[:, start : start + width],
             )
+
+    def test_a_fused_shared_weight_with_too_few_experts_is_rejected(self) -> None:
+        cfg = KimiK2.Config.from_hf(hf_config(n_shared_experts=2)).finalize()
+        sd = _synth_hf(cfg)
+        # One row cannot split into two experts, so the three splits disagree.
+        sd["model.layers.1.mlp.shared_experts.gate_proj.weight"] = torch.randn(
+            1,
+            cfg.channels_in,
+        )
+        with pytest.raises(ValueError, match=r"zip\(\) argument"):
+            remap_hf_state_dict(sd, cfg)
 
     @pytest.mark.parametrize("bad_part", ["block", "attention", "ffn"])
     def test_remap_rejects_incompatible_layer_configs(self, bad_part: str):

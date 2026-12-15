@@ -12,7 +12,6 @@ from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost
 from priml.model.attention.attention import Attention
 from priml.model.custom_types import (
     ChannelsIn,
@@ -110,49 +109,6 @@ class TransformerBlock(nn.Module):
             if isinstance(self.ffn, Shardable) and self.ffn.shard is None:
                 self.ffn.shard = "colwise"
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Sum the four sublayers; ``checkpoint`` is recompute, not model work.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost of this module.
-
-            """
-            rows = seq_len * batch_size
-            residual_adds = elementwise_cost(
-                primal=rows * 2 * self.channels_in,
-                adjoint=rows * 2 * self.channels_in,
-                channels=2 * self.channels_in,
-                rows=rows,
-                inputs=2,
-                dtype=dtype,
-            )
-            return sum(
-                (
-                    cost(
-                        child,
-                        seq_len=seq_len,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                    for child in (self.attn, self.ffn, self.norm1, self.norm2)
-                ),
-                residual_adds,
-            )
 
     def __init__(self, config: Config) -> None:
         # A one-channel FFN would silently broadcast across the residual stream.

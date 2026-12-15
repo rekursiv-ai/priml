@@ -196,8 +196,7 @@ MotorImageryCampaign.Config(
         │   │   loss=SimpleLoss.Config(
         │   │       loss_fn=functools.partial(priml.baselines.motor_imagery.train_step.cross_entropy_off_target, smoothing=0.05),
         │   │       target_key='label',
-        │   │       kwargs={'reduction': 'none'},
-        │   │       channels_out=2
+        │   │       kwargs={'reduction': 'none'}
         │   │   ),
         │   │   accumulate_grad_batches=1,
         │   │   drop_partial_accumulation_on_epoch_end=True,
@@ -298,8 +297,7 @@ MotorImageryCampaign.Config(
         │       loss=SimpleLoss.Config(
         │           loss_fn=functools.partial(priml.baselines.motor_imagery.train_step.cross_entropy_off_target, smoothing=0.05),
         │           target_key='label',
-        │           kwargs={'reduction': 'none'},
-        │           channels_out=2
+        │           kwargs={'reduction': 'none'}
         │       ),
         │       accumulate_grad_batches=1,
         │       drop_partial_accumulation_on_epoch_end=True,

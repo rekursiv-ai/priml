@@ -1,85 +1,67 @@
-"""Analytical whole-invocation cost of a model, read from its config.
+"""Whole-invocation cost of a model, traced from what torch dispatches.
 
-Work is attributed to five kernel silos, one per roofline regime:
+:func:`cost` builds the module a config makes on ``meta``, runs one forward
+and one backward on fake tensors, and counts every dispatched aten op. Work is
+attributed to six kernel silos, one per roofline regime:
 
-- ``matmul``: mm, bmm, conv, sdpa. Tensor-core work; the MFU numerator and
-  what ``torch.utils.flop_counter`` counts.
-- ``elementwise``: one output per input element.
-- ``reduction``: many inputs to one output; a scan is a reduction that keeps
-  its prefixes.
-- ``selection``: gather in the primal, scatter-add in the adjoint.
-- ``sort``: argsort, top-k; operand traffic depends on input/output geometry.
+- ``matmul``: any op with a FLOP formula in torch's registry (mm, bmm, addmm,
+  convolution, sdpa). A custom op joins it by
+  :func:`torch.utils.flop_counter.register_flop_formula`.
+- ``elementwise``: every op not named below; one FLOP per floating output
+  element.
+- ``reduction``: sum, mean, max, softmax and their kin; one FLOP per input
+  element.
+- ``selection``: gather, index, scatter, embedding; no FLOPs.
+- ``sort``: sort, argsort, topk; no FLOPs.
+- ``copy``: ops that only move values (cast, copy, clone, cat, pad, fill);
+  no FLOPs, bounded by bandwidth alone.
 
-The silo follows the kernel dispatched, not the algebra: ``sum(x)`` is a
-reduction, ``ones @ x`` is a matmul. Softmax is elementwise, reduction,
-elementwise.
-
-Counting policy:
-
-- A multiply-accumulate is two FLOPs; any other floating op is one. A
-  nonempty reduction over n is n-1. A gather is zero FLOPs and reads/writes
-  its selected values; scatter-add adds once per element and reads/writes
-  the destination.
-- Analytical training algorithm with saved primal values, not a fused
-  kernel. The adjoint includes local derivatives and parameter-gradient
-  reductions; not the optimizer.
-- Primitive geometry is concrete: execution rows and tensor elements are
-  counted for the complete invocation. Parameter gradients reduce over the
-  rows sharing those parameters in ``adjoint.flops.reduction``.
-- Dense masked attention counts full-sequence products. Local-window kernels
-  count ``min(window + 1, seq_len)`` keys with no causal discount (PaLM
-  convention); negative windows use the whole sequence. ``window`` is
-  previous-key history, so zero includes self only. Recompute excluded:
-  MFU, not HFU.
-- ``bytes`` and ``bytes_state`` hold bytes, not element counts. Each leaf
-  costs its tensors at its own storage dtype (``None`` is torch's default)
-  and tags every cell with it, so traffic can be read per dtype. Bytes come
-  from :func:`nbytes`, never a bare ``itemsize``, which counts a packed fp4
-  value at a whole byte.
-- Traffic is the analytical unfused algorithm's minimum tensor operand I/O:
-  each primitive reads its inputs and writes its outputs once. Intermediates
-  between primitives count even when a fused implementation keeps them on chip.
-  This does not predict HBM traffic, cache reuse, or physical memory transactions.
-  Traffic geometry is explicit and never inferred from FLOP counts. Nonlinear
-  tensor operators move operands once, not once per internal scalar operation.
-  Convolution reads whole input/weight tensors and writes whole outputs;
-  its joint backward counts only operands needed by requested gradients.
-  Attention counts each sequence's complete query, key, and value tensors.
-  These conventions are logical I/O, not a dispatched-operand or HBM prediction.
-
-``cost(**kwargs)`` takes named arguments only. A leaf declares the ones it
-reads -- typically ``seq_len``, ``batch_size``, ``dtype`` -- as required
-keywords, so a caller that forgets one fails there rather than costing a
-guessed batch, and forwards the rest of the bus unchanged. Every result is a
-complete invocation; reporting derives rates and per-token views afterward.
-
-:func:`matmul_cost` (``weight=False`` for ``QK^T``) and
-:func:`elementwise_cost` are the two primitives that own parameters. The other
-silos are ``Cost`` literals. A module-level function assigned as a class
-attribute (``cost = attention_kernel_cost``) binds as the method. A plain
-function receives cost metadata through :func:`set_cost`, and
-:func:`map_cost` builds the per-element cost function an activation or schedule
-transform needs.
+``bytes`` count every tensor an op reads or writes, each at its own dtype, so
+traffic reads per dtype; views and allocations move nothing. These are the
+operands torch dispatches, not HBM traffic: a fused kernel that keeps an
+intermediate on chip still counts it.
 
 A :class:`Cost` is a sparse table over ``measure x phase x kernel x dtype``,
-with integer FLOP and byte counts for a concrete invocation, plus three owned
-integers. :class:`Report` is the separate floating table for derived ratios,
-ceilings, and utilization. The phases are ``primal`` and ``adjoint`` (VJP)
-today; a ``tangent`` (JVP) or ``hessian_vector`` is one more phase and one line
-in each operator when a consumer needs it.
+with integer counts for one invocation, plus the parameters it owns.
+:class:`Report` is the separate floating table for derived ratios, ceilings,
+and utilization.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, fields, is_dataclass
 from types import MappingProxyType
-from typing import Final, Literal, cast, overload, override
+from typing import TYPE_CHECKING, Final, Literal, cast, overload, override
 
-import functools
 import math
 
+from torch import Tensor, nn
+from torch._dynamo.source import LocalSource
+from torch._subclasses.fake_tensor import (
+    DataDependentOutputException,
+    DynamicOutputShapeException,
+    FakeTensorMode,
+)
+from torch.fx.experimental.symbolic_shapes import (
+    DimDynamic,
+    GuardOnDataDependentSymNode,
+    ShapeEnv,
+    StatelessSymbolicContext,
+)
+from torch.multiprocessing.reductions import StorageWeakRef
+from torch.nn.utils.stateless import _reparametrize_module
+from torch.utils._python_dispatch import TorchDispatchMode, _disable_current_modes
+from torch.utils._pytree import tree_leaves, tree_map_only
+from torch.utils.flop_counter import flop_registry, shape_wrapper
+
+import sympy
 import torch
+
+
+if TYPE_CHECKING:
+    from configgle import Makeable
+    from torch._ops import OpOverload
 
 
 __all__ = [
@@ -88,6 +70,7 @@ __all__ = [
     "PHASES",
     "Axis",
     "Cost",
+    "CostFormula",
     "Device",
     "Index",
     "Kernel",
@@ -96,23 +79,17 @@ __all__ = [
     "Phase",
     "Report",
     "cost",
-    "elementwise_cost",
     "intensity",
-    "map_cost",
-    "matmul_cost",
     "nbytes",
     "peak",
-    "reduction_cost",
     "resolve_dtype",
-    "set_cost",
-    "traffic",
     "utilization",
 ]
 
 
 type Measure = Literal["flops", "bytes"]
 type Phase = Literal["primal", "adjoint"]
-type Kernel = Literal["matmul", "elementwise", "reduction", "selection", "sort"]
+type Kernel = Literal["matmul", "elementwise", "reduction", "selection", "sort", "copy"]
 type Axis = str | torch.dtype
 type Key = tuple[Axis, Axis, Axis, Axis]
 """Every axis of a four-axis table named, in any order: reads one value."""
@@ -124,7 +101,7 @@ _REPORT_AXES: Final = ("phase", "kernel", "dtype")
 MEASURES: Final = ("flops", "bytes")
 _REPORT_MEASURES: Final = (*MEASURES, "intensity")
 PHASES: Final = ("primal", "adjoint")
-KERNELS: Final = ("matmul", "elementwise", "reduction", "selection", "sort")
+KERNELS: Final = ("matmul", "elementwise", "reduction", "selection", "sort", "copy")
 DTYPE_ALIASES: Final[Mapping[str, torch.dtype]] = {
     "bf16": torch.bfloat16,
     "f16": torch.float16,
@@ -397,42 +374,6 @@ class Report:
         return _grid(self.cells)
 
 
-def traffic(
-    phase: Phase,
-    kernel: Kernel,
-    *,
-    elements: int,
-    dtype: torch.dtype | None = None,
-    flops: int = 0,
-) -> Cost:
-    """Record whole-invocation tensor I/O and optional FLOPs.
-
-    Args:
-      phase: Pass the traffic belongs to.
-      kernel: Silo the kernel dispatches to.
-      elements: Concrete integer elements moved.
-      dtype: Element type; ``None`` is torch's default.
-      flops: Concrete integer operations in the same cell.
-
-    Returns:
-      cost: The one-cell integer ledger.
-
-    Raises:
-      TypeError: ``elements`` or ``flops`` is not an integer.
-      ValueError: A count is negative.
-
-    """
-    _validate_nonnegative_integer("elements", elements)
-    _validate_nonnegative_integer("flops", flops)
-    dt = resolve_dtype(dtype)
-    return Cost(
-        cells={
-            ("flops", phase, kernel, dt): flops,
-            ("bytes", phase, kernel, dt): nbytes(elements, dt),
-        },
-    )
-
-
 def resolve_dtype(dtype: torch.dtype | None) -> torch.dtype:
     """Return ``dtype``, or torch's default when a config left it ``None``."""
     return torch.get_default_dtype() if dtype is None else dtype
@@ -457,40 +398,279 @@ def nbytes(elements: int, dtype: torch.dtype | None) -> int:
     return -(-elements // per_element) * dt.itemsize
 
 
-def cost(config: object, **kwargs: object) -> Cost:
-    """Cost one complete invocation, forwarding the bus unchanged.
+@overload
+def cost(
+    config: Makeable[nn.Module],
+    /,
+    *inputs: object,
+    keywords: Mapping[str, object] | None = None,
+    dtype: torch.dtype | None = None,
+    dynamic: None = None,
+) -> Cost: ...
+@overload
+def cost(
+    config: Makeable[nn.Module],
+    /,
+    *inputs: object,
+    keywords: Mapping[str, object] | None = None,
+    dtype: torch.dtype | None = None,
+    dynamic: Mapping[str, tuple[int, int]],
+) -> CostFormula: ...
+def cost(
+    config: Makeable[nn.Module],
+    /,
+    *inputs: object,
+    keywords: Mapping[str, object] | None = None,
+    dtype: torch.dtype | None = None,
+    dynamic: Mapping[str, tuple[int, int]] | None = None,
+) -> Cost | CostFormula:
+    """Count one forward and one backward of the module ``config`` makes.
+
+    Builds the module on ``meta`` and runs it on fake tensors, counting what
+    torch dispatches, at no real compute. A module whose work depends on the
+    values it reads (routing, ``nonzero``) is counted on a real run of these
+    inputs instead. Given ``dynamic``, the counts come back as a
+    :class:`CostFormula` over the named input sizes.
 
     Args:
-      config: A config with ``cost``.
-      **kwargs: The open bus; the config names what it reads.
+      config: Makes the module.
+      *inputs: Positional forward arguments; tensors, alone or inside lists,
+        tuples and dicts, are read for shape and dtype only; anything else is
+        passed as is.
+      keywords: Keyword forward arguments, read the same way; their sizes stay
+        fixed in a formula.
+      dtype: The autocast dtype; ``None`` runs without autocast.
+      dynamic: Size names, each the ``(input, dim)`` of a positional tensor it
+        measures.
 
     Returns:
-      cost: The config's whole-invocation integer cost.
-
-    Raises:
-      TypeError: ``config`` has no ``cost``.
+      cost: The whole-invocation integer cost, or its formula.
 
     """
-    # A ``partial`` binds hyperparameters, not work; the cost is the function's.
-    # Duck-typed rather than ``isinstance(config, HasCost)``: the protocol
-    # lives in ``custom_types`` and names ``Cost`` in its signature, so
-    # importing it here would close an import cycle.
-    original: object = config
-    method = getattr(original, "cost", None)
-    # Unnarrowed by the ``isinstance(partial)`` below, which would leave
-    # ``partial[Unknown]`` in the name lookup.
-    name_target: object = original
-    if not callable(method) and isinstance(original, functools.partial):
-        method = getattr(cast(object, original.func), "cost", None)
-    if not callable(method):
-        name = getattr(name_target, "__qualname__", type(name_target).__qualname__)
-        raise TypeError(
-            f"{name} has no cost(); every slot under a costed container must "
-            "implement HasCost, or be a function decorated with @set_cost.",
+    named = dict(keywords or {})
+    if dynamic is None:
+        return _trace(config, inputs, named, dtype, {}).concrete()
+    return CostFormula(config, inputs, named, dtype, dynamic)
+
+
+class CostFormula:
+    """Traced cost as integer polynomials in named input sizes.
+
+    One symbolic trace gives a polynomial per cell, valid where the shape
+    guards torch recorded hold. A size outside every traced region is traced
+    once more and kept, so callers see one formula however many regions the
+    model's branches create.
+    """
+
+    def __init__(
+        self,
+        config: Makeable[nn.Module],
+        inputs: Sequence[object],
+        keywords: Mapping[str, object],
+        dtype: torch.dtype | None,
+        dynamic: Mapping[str, tuple[int, int]],
+    ) -> None:
+        self.config = config
+        self.inputs = tuple(inputs)
+        self.keywords = dict(keywords)
+        self.dtype = dtype
+        self.dynamic = dict(dynamic)
+        self.pieces = [_trace(config, inputs, self.keywords, dtype, self.dynamic)]
+
+    def __call__(self, **sizes: int) -> Cost:
+        """Evaluate at ``sizes``, one integer per name in ``dynamic``.
+
+        Raises:
+          TypeError: ``sizes`` names differ from ``dynamic``.
+          ValueError: The work depends on input values and ``sizes`` lie
+            outside the traced ones, so no example values exist there.
+
+        """
+        if sizes.keys() != self.dynamic.keys():
+            raise TypeError(
+                f"Formula takes sizes {sorted(self.dynamic)}, not {sorted(sizes)}.",
+            )
+        for piece in self.pieces:
+            if piece.holds(sizes):
+                return piece.at(sizes)
+        unknown = ValueError(
+            "The work depends on the inputs' values, so it is known only at the "
+            f"traced sizes; trace real inputs at {sizes}.",
         )
-    result: object = method(**kwargs)
-    assert isinstance(result, Cost)
-    return result
+        if self.pieces[0].measured:
+            raise unknown
+        inputs = list(self.inputs)
+        for name, (index, dim) in self.dynamic.items():
+            tensor = cast(Tensor, inputs[index])
+            shape = list(tensor.shape)
+            shape[dim] = sizes[name]
+            inputs[index] = torch.empty(shape, dtype=tensor.dtype)
+        piece = _trace(self.config, inputs, self.keywords, self.dtype, self.dynamic)
+        if piece.measured:
+            raise unknown
+        self.pieces.append(piece)
+        return piece.at(sizes)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Traced:
+    """One trace's cells: integers, or SymInts over the named sizes."""
+
+    cells: Mapping[tuple[object, ...], int | torch.SymInt]
+    params: int
+    params_active: int
+    values: Callable[..., Sequence[int]]
+    """Each cell's count at keyword sizes, in ``cells`` order."""
+
+    guards: Callable[..., Sequence[bool]]
+    """Each recorded shape guard's truth at keyword sizes."""
+
+    measured: bool
+    """Counted on a real run: the work depends on these inputs' values."""
+
+    def concrete(self) -> Cost:
+        return Cost(
+            cells={key: int(value) for key, value in self.cells.items()},
+            params=self.params,
+            params_active=self.params_active,
+        )
+
+    def holds(self, sizes: Mapping[str, int]) -> bool:
+        return all(self.guards(**sizes))
+
+    def at(self, sizes: Mapping[str, int]) -> Cost:
+        return Cost(
+            cells=dict(zip(self.cells, self.values(**sizes), strict=True)),
+            params=self.params,
+            params_active=self.params_active,
+        )
+
+
+_SILO_MEMBERS: Final[Mapping[Kernel, tuple[str, ...]]] = {
+    "matmul": (
+        "mm",
+        "bmm",
+        "addmm",
+        "baddbmm",
+        "addbmm",
+        "convolution",
+        "_convolution",
+        "convolution_backward",
+    ),
+    "reduction": (
+        "sum",
+        "mean",
+        "max",
+        "min",
+        "amax",
+        "amin",
+        "argmax",
+        "argmin",
+        "var",
+        "var_mean",
+        "std",
+        "norm",
+        "linalg_vector_norm",
+        "logsumexp",
+        "_softmax",
+        "_log_softmax",
+        "_softmax_backward_data",
+        "_log_softmax_backward_data",
+        "cumsum",
+        "cumprod",
+        "prod",
+        "any",
+        "all",
+        "max_pool2d_with_indices",
+        "max_pool2d_with_indices_backward",
+        "avg_pool2d",
+        "avg_pool2d_backward",
+    ),
+    "selection": (
+        "index",
+        "index_select",
+        "gather",
+        "scatter",
+        "scatter_add",
+        "index_add",
+        "index_put",
+        "index_put_",
+        "_index_put_impl_",
+        "index_add_",
+        "scatter_",
+        "scatter_add_",
+        "embedding",
+        "embedding_dense_backward",
+        "embedding_backward",
+        "take",
+        "masked_select",
+        "masked_scatter",
+    ),
+    "sort": ("sort", "argsort", "topk"),
+    "copy": (
+        "_to_copy",
+        "copy",
+        "copy_",
+        "clone",
+        "cat",
+        "stack",
+        "constant_pad_nd",
+        "fill",
+        "fill_",
+        "zero_",
+        "zeros",
+        "zeros_like",
+        "ones",
+        "ones_like",
+        "full",
+        "full_like",
+        "new_zeros",
+        "new_ones",
+        "new_full",
+        "scalar_tensor",
+        "arange",
+        "lift_fresh_copy",
+        "_unsafe_view",
+    ),
+}
+"""Aten op names by silo; an op with a FLOP formula is matmul, any other elementwise."""
+
+_SILO_OPS: Final[Mapping[str, Kernel]] = {
+    op: silo for silo, ops in _SILO_MEMBERS.items() for op in ops
+}
+
+_ALLOCATIONS: Final = frozenset(
+    {
+        "empty",
+        "empty_like",
+        "empty_strided",
+        "new_empty",
+        "new_empty_strided",
+        "empty_permuted",
+    },
+)
+"""Ops that reserve memory without writing values."""
+
+
+def _convolution_backward_flops(
+    grad_out_shape: tuple[int, ...],
+    x_shape: tuple[int, ...],
+    w_shape: tuple[int, ...],
+    *args: object,
+    **kwargs: object,
+) -> int:
+    # Torch's weight-gradient formula drops groups; the weight shape retains them.
+    del kwargs
+    transposed = args[4]
+    output_mask = cast("Sequence[bool]", args[7])
+    shape = x_shape if transposed else grad_out_shape
+    products = shape[0] * math.prod(shape[2:]) * math.prod(w_shape)
+    return 2 * products * (int(output_mask[0]) + int(output_mask[1]))
+
+
+_FLOP_OVERRIDES: Final[Mapping[object, Callable[..., int]]] = {
+    torch.ops.aten.convolution_backward: shape_wrapper(_convolution_backward_flops),
+}
 
 
 def intensity(execution: Cost) -> Report:
@@ -511,270 +691,6 @@ def intensity(execution: Cost) -> Report:
             for key, value in flops.cells.items()
         },
         axes=flops.axes,
-    )
-
-
-def set_cost[**P, R](
-    cost_fn: Callable[..., Cost],
-) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    """Attach a cost to a plain function so a slot can hold it.
-
-    A module whose slot takes a bare function (an activation, a schedule, a
-    loss, a target parameterization) costs the slot by calling
-    ``cost(fn, ...)`` with whatever ``cost_fn`` reads. ``functools.partial``
-    of the result keeps the cost. A function without one is refused by
-    :func:`cost`, never costed as zero.
-
-    Args:
-      cost_fn: Answers ``cost`` for the function; see :func:`map_cost` for the
-        per-element case.
-
-    Returns:
-      decorator: Returns the original function with ``cost_fn`` stored as its
-        ``cost`` attribute, which :func:`cost` reads like a config's method.
-
-    """
-
-    def decorate(function: Callable[P, R]) -> Callable[P, R]:
-        # On the function, not in a registry: a registry would keep every
-        # decorated closure alive for the life of the process.
-        vars(function)["cost"] = cost_fn
-        return function
-
-    return decorate
-
-
-def map_cost(
-    *,
-    primal: int,
-    adjoint: int,
-    inputs: int = 1,
-    outputs: int = 1,
-    adjoint_inputs: int = 2,
-    adjoint_outputs: int = 1,
-) -> Callable[..., Cost]:
-    """Build the cost of an elementwise map as a function of ``channels`` and ``dtype``.
-
-    The counts are per element; the returned function scales them by the
-    ``channels`` it is asked about and answers with :func:`elementwise_cost`.
-
-    Args:
-      primal: Operations per element evaluating the map.
-      adjoint: Operations per element in its derivative.
-      inputs: Primal input operands.
-      outputs: Primal output operands.
-      adjoint_inputs: Adjoint input operands (saved values, incoming gradient).
-      adjoint_outputs: Adjoint output operands.
-
-    Returns:
-      cost_fn: ``cost_fn(*, channels, dtype)``, for :func:`set_cost`.
-
-    """
-
-    def per_channels(*, channels: int, dtype: torch.dtype | None) -> Cost:
-        return elementwise_cost(
-            primal=primal * channels,
-            adjoint=adjoint * channels,
-            channels=channels,
-            dtype=dtype,
-            inputs=inputs,
-            outputs=outputs,
-            adjoint_inputs=adjoint_inputs,
-            adjoint_outputs=adjoint_outputs,
-        )
-
-    return per_channels
-
-
-def matmul_cost(
-    *,
-    channels_in: int,
-    channels_out: int,
-    bias: bool = False,
-    weight: bool = True,
-    rows: int = 1,
-    dtype: torch.dtype | None = None,
-    weight_bytes: int = 0,
-    dequant_flops: int = 0,
-    input_grad: bool = True,
-) -> Cost:
-    """Cost one complete ``[M, K] @ [K, N]`` invocation and its adjoint.
-
-    Args:
-      channels_in: Inner dimension K.
-      channels_out: Output width N.
-      bias: Add a separate bias map and its gradient reduction.
-      weight: Own the right matrix as parameters; False keeps its activation
-        traffic but owns no matrix parameters.
-      rows: Concrete rows M processed by this invocation.
-      dtype: Element type of every operand, gradients included; ``None`` is
-        torch's default. Tags every cell and sets the bytes per element.
-      weight_bytes: Stored bytes of a packed right matrix -- codes, scales,
-        and codebooks together -- read once per invocation in place of
-        ``K * N`` elements at ``dtype``. Zero stores it at ``dtype``.
-      dequant_flops: Operations per weight to unpack a packed matrix once per
-        invocation, charged to the ``elementwise`` silo at ``dtype``.
-      input_grad: Compute the input gradient; False drops its adjoint matmul.
-
-    Returns:
-      cost: Integer FLOPs and logical tensor bytes for the complete invocation.
-        Bias and dequantization belong to the elementwise silo.
-
-    Raises:
-      TypeError: ``rows`` is not an integer.
-      ValueError: ``rows`` is below one, or ``dequant_flops`` is set for an
-        unpacked matrix.
-
-    """
-    _validate_nonnegative_integer("channels_in", channels_in)
-    _validate_nonnegative_integer("channels_out", channels_out)
-    _validate_nonnegative_integer("weight_bytes", weight_bytes)
-    _validate_nonnegative_integer("dequant_flops", dequant_flops)
-    _validate_rows(rows)
-    if dequant_flops and not weight_bytes:
-        raise ValueError("dequant_flops needs a packed matrix; set weight_bytes.")
-    dt = resolve_dtype(dtype)
-    products = channels_in * channels_out
-    biases = channels_out if bias else 0
-    params = (products if weight else 0) + biases
-    stored = weight_bytes or nbytes(products, dt)
-    moved = nbytes(rows * (channels_in + channels_out), dt) + stored
-    gradients = 1 + int(input_grad)
-    return Cost(
-        cells={
-            ("flops", "primal", "matmul", dt): 2 * rows * products,
-            ("flops", "primal", "elementwise", dt): rows * biases
-            + dequant_flops * products,
-            ("flops", "adjoint", "matmul", dt): 2 * gradients * rows * products,
-            ("flops", "adjoint", "reduction", dt): biases * (rows - 1),
-            ("bytes", "primal", "matmul", dt): moved,
-            ("bytes", "primal", "elementwise", dt): nbytes(
-                2 * rows * biases + biases,
-                dt,
-            ),
-            ("bytes", "adjoint", "matmul", dt): gradients * moved,
-            ("bytes", "adjoint", "reduction", dt): nbytes(rows * biases + biases, dt),
-        },
-        params=params,
-        params_active=params,
-    )
-
-
-def elementwise_cost(
-    *,
-    primal: int,
-    adjoint: int,
-    channels: int = 0,
-    params: int = 0,
-    rows: int = 1,
-    dtype: torch.dtype | None = None,
-    inputs: int = 1,
-    outputs: int = 1,
-    adjoint_inputs: int = 2,
-    adjoint_outputs: int = 1,
-) -> Cost:
-    """Cost a complete elementwise invocation and owned parameter gradients.
-
-    The default geometry is a unary map: primal input/output and adjoint
-    saved value/incoming gradient/outgoing gradient. Compound maps specify
-    operand counts explicitly; FLOPs never determine traffic. ``primal`` and
-    ``adjoint`` are already whole-invocation counts.
-
-    Args:
-      primal: Concrete integer operations evaluating the complete map.
-      adjoint: Concrete integer backward operations excluding reductions.
-      channels: Elements in one operand row.
-      params: Owned parameters, read once per pass across ``rows`` rows.
-      rows: Concrete rows sharing parameters and their gradient reduction.
-      dtype: Element type of every operand, gradients included; ``None`` is
-        torch's default.
-      inputs: Primal input operands, excluding owned parameters.
-      outputs: Primal output operands.
-      adjoint_inputs: Adjoint input operands, excluding owned parameters.
-      adjoint_outputs: Adjoint outputs, excluding parameter-gradient temporaries.
-
-    Returns:
-      cost: Whole-invocation operand I/O and parameter reductions.
-
-    Raises:
-      TypeError: A count is not an integer.
-      ValueError: A count is negative or ``rows`` is below one.
-
-    """
-    for name, value in (
-        ("primal", primal),
-        ("adjoint", adjoint),
-        ("channels", channels),
-        ("params", params),
-        ("rows", rows),
-        ("inputs", inputs),
-        ("outputs", outputs),
-        ("adjoint_inputs", adjoint_inputs),
-        ("adjoint_outputs", adjoint_outputs),
-    ):
-        _validate_nonnegative_integer(name, value)
-    if rows < 1:
-        raise ValueError("rows must be at least one.")
-    dt = resolve_dtype(dtype)
-    return Cost(
-        cells={
-            ("flops", "primal", "elementwise", dt): primal,
-            ("flops", "adjoint", "elementwise", dt): adjoint,
-            ("flops", "adjoint", "reduction", dt): params * (rows - 1),
-            ("bytes", "primal", "elementwise", dt): nbytes(
-                rows * channels * (inputs + outputs) + params,
-                dt,
-            ),
-            ("bytes", "adjoint", "elementwise", dt): nbytes(
-                rows * channels * (adjoint_inputs + adjoint_outputs)
-                + rows * params
-                + params,
-                dt,
-            ),
-            ("bytes", "adjoint", "reduction", dt): nbytes(rows * params + params, dt),
-        },
-        params=params,
-        params_active=params,
-    )
-
-
-def reduction_cost(
-    *,
-    input_elements: int,
-    output_groups: int = 1,
-    dtype: torch.dtype | None = None,
-    phase: Phase = "primal",
-) -> Cost:
-    """Cost one reduction's complete tensor geometry.
-
-    Args:
-      input_elements: Total concrete elements read across all output groups.
-      output_groups: Concrete reduced elements written; each group uses n-1
-        operations.
-      dtype: Element type of the input and output; ``None`` is torch's default.
-      phase: Which pass runs the reduction.
-
-    Returns:
-      cost: Reduction FLOPs and minimum unfused operand I/O, owning nothing.
-        Singleton groups copy their elements; empty groups write the identity.
-        Both use zero FLOPs. This describes one reduction, not its derivative.
-
-    Raises:
-      TypeError: A geometry count is not an integer.
-      ValueError: A geometry count is negative.
-
-    """
-    _validate_nonnegative_integer("input_elements", input_elements)
-    _validate_nonnegative_integer("output_groups", output_groups)
-    dt = resolve_dtype(dtype)
-    return Cost(
-        cells={
-            ("flops", phase, "reduction", dt): max(0, input_elements - output_groups),
-            ("bytes", phase, "reduction", dt): nbytes(
-                input_elements + output_groups,
-                dt,
-            ),
-        },
     )
 
 
@@ -1153,12 +1069,6 @@ def _validate_nonnegative_integer(name: str, value: object) -> None:
         raise ValueError(f"{name} must be nonnegative; got {value}.")
 
 
-def _validate_rows(rows: int) -> None:
-    _validate_integer("rows", rows)
-    if rows < 1:
-        raise ValueError("rows must be at least one.")
-
-
 # The ``measure`` axis, wherever it sits, becomes the column group; the last other
 # axis joins it as columns (or, with only one other axis, labels the rows); every
 # axis between labels the rows.
@@ -1309,3 +1219,250 @@ def _div(numerator: float, denominator: float) -> float:
     if math.copysign(1, denominator) == -1:
         return -math.copysign(math.inf, numerator)
     return math.copysign(math.inf, numerator)
+
+
+def _compile(
+    symbols: Mapping[str, sympy.Basic],
+    exprs: Sequence[object],
+) -> Callable[..., object]:
+    """Compile ``exprs`` to plain arithmetic over keyword sizes."""
+    arguments = [sympy.Symbol(name) for name in symbols]
+    renamed = dict(zip(symbols.values(), arguments, strict=True))
+    return sympy.lambdify(
+        arguments,
+        [sympy.sympify(expr).xreplace(renamed) for expr in exprs],
+        "math",
+    )
+
+
+# An enclosing dispatch mode (a float64 upcast under test) would recount every
+# op at its own dtype, and on fake tensors it never returns.
+@_disable_current_modes()
+def _trace(
+    config: Makeable[nn.Module],
+    inputs: Sequence[object],
+    keywords: Mapping[str, object],
+    dtype: torch.dtype | None,
+    dynamic: Mapping[str, tuple[int, int]],
+) -> _Traced:
+    """Count one fake forward and backward of ``config`` on ``inputs``."""
+    shape_env = ShapeEnv() if dynamic else None
+    # A module may hold a plain tensor attribute that is no parameter or buffer.
+    mode = FakeTensorMode(shape_env=shape_env, allow_non_fake_inputs=True)
+    sized = {location: name for name, location in dynamic.items()}
+    fakes: list[object] = []
+    for index, tensor in enumerate(inputs):
+        if not isinstance(tensor, Tensor) or not any(i == index for i, _ in sized):
+            fakes.append(_fake(mode, tensor))
+            continue
+        sizes = [
+            DimDynamic.DYNAMIC if (index, dim) in sized else DimDynamic.STATIC
+            for dim in range(tensor.dim())
+        ]
+        fakes.append(
+            mode.from_tensor(
+                tensor,
+                symbolic_context=StatelessSymbolicContext[..., object](
+                    dynamic_sizes=sizes,
+                ),
+                source=LocalSource(f"input{index}"),
+            ),
+        )
+    symbols = {
+        name: cast(torch.SymInt, cast(Tensor, fakes[index]).shape[dim]).node.expr
+        for name, (index, dim) in dynamic.items()
+    }
+    placed = next(
+        t for t in tree_leaves((inputs, dict(keywords))) if isinstance(t, Tensor)
+    ).device
+    device = placed.type
+    autocast = torch.autocast(
+        device,
+        dtype=resolve_dtype(dtype),
+        enabled=dtype is not None,
+    )
+    # Built on ``meta``: no storage and no initializer arithmetic. Its tensors
+    # are re-made as fakes on the inputs' device, keeping shape and grad flag.
+    with torch.device("meta"):
+        module = config.make()
+    module.train()
+    with mode:
+        state = {
+            key: torch.empty_strided(
+                value.shape,
+                value.stride(),
+                dtype=value.dtype,
+                device=placed,
+            ).requires_grad_(value.requires_grad)
+            for key, value in (*module.named_parameters(), *module.named_buffers())
+        }
+        named = {key: _fake(mode, value) for key, value in keywords.items()}
+
+        cells: dict[tuple[object, ...], int | torch.SymInt] | None
+        active = 0
+        try:
+            # Spans the backward: a checkpointed block reruns its forward there.
+            with _reparametrize_module(module, state, tie_weights=True):
+                cells, active = _count(
+                    lambda: cast(object, module(*fakes, **named)),
+                    autocast,
+                    [state[key] for key, _ in module.named_parameters()],
+                )
+        except (
+            DataDependentOutputException,
+            DynamicOutputShapeException,
+            GuardOnDataDependentSymNode,
+        ):
+            cells = None
+    sizes_named = set(symbols.values())
+    if cells is not None and any(
+        value.node.expr.free_symbols - sizes_named
+        for value in cells.values()
+        if isinstance(value, torch.SymInt)
+    ):
+        # A symbolic trace gives a value-dependent size its own symbol
+        # rather than raising.
+        cells = None
+    measured = cells is None
+    if cells is None:
+        # Work that depends on values (routing, ``nonzero``) has no fake
+        # count; count this example's real run instead, valid at its sizes only.
+        real = config.make().to(placed)
+        real.train()
+        cells, active = _count(
+            lambda: cast(object, real(*inputs, **keywords)),
+            autocast,
+            list(real.parameters()),
+        )
+        symbols = {name: sympy.Symbol(name) for name in dynamic}
+        guards: list[object] = [
+            sympy.Eq(symbols[name], cast(Tensor, inputs[index]).shape[dim])
+            for name, (index, dim) in dynamic.items()
+        ]
+    else:
+        guards = [guard.expr for guard in shape_env.guards] if shape_env else []
+    exprs = [v.node.expr if isinstance(v, torch.SymInt) else v for v in cells.values()]
+    return _Traced(
+        cells=cells,
+        params=sum(p.numel() for p in module.parameters()),
+        params_active=active,
+        # ``lambdify`` is untyped: integer polynomials evaluate to ints and
+        # relations to bools.
+        values=cast("Callable[..., Sequence[int]]", _compile(symbols, exprs)),
+        guards=cast("Callable[..., Sequence[bool]]", _compile(symbols, guards)),
+        measured=measured,
+    )
+
+
+def _tensors(tree: object) -> list[Tensor]:
+    """Every tensor in ``tree``, looking inside dataclasses as well as pytrees."""
+    found: list[Tensor] = []
+    for leaf in tree_leaves(tree):
+        if isinstance(leaf, Tensor):
+            found.append(leaf)
+        elif is_dataclass(leaf) and not isinstance(leaf, type):
+            for item in fields(leaf):
+                found.extend(_tensors(cast(object, getattr(leaf, item.name))))
+    return found
+
+
+def _fake(mode: FakeTensorMode, tree: object) -> object:
+    """Re-make every tensor in ``tree`` as a fake of fixed shape under ``mode``."""
+    return tree_map_only(
+        Tensor,
+        lambda t: mode.from_tensor(t, static_shapes=True),
+        tree,
+    )
+
+
+def _count(
+    forward: Callable[[], object],
+    autocast: torch.autocast,
+    params: Sequence[Tensor],
+) -> tuple[dict[tuple[object, ...], int | torch.SymInt], int]:
+    """Tally one forward under ``autocast`` and the backward of its outputs."""
+    # A first forward builds what a module caches lazily (a rotary table),
+    # which one training step does not pay.
+    with autocast:
+        forward()
+    # A storage's identity is shared by every view of the parameter.
+    owned = {StorageWeakRef(p.untyped_storage()): p.numel() for p in params}
+    primal, adjoint = _Tally("primal", owned), _Tally("adjoint", owned)
+    with primal, autocast:
+        output = forward()
+    leaves = [t for t in _tensors(output) if t.requires_grad]
+    if leaves:
+        seeds = [torch.ones_like(t) for t in leaves]
+        with adjoint:
+            torch.autograd.backward(leaves, seeds)
+    cells = dict(primal.cells)
+    for key, value in adjoint.cells.items():
+        cells[key] = cells.get(key, 0) + value
+    return cells, sum(owned[key] for key in primal.read)
+
+
+class _Tally(TorchDispatchMode):
+    """Sum each dispatched op's FLOPs and operand bytes into Cost cells.
+
+    Every tensor an op reads or writes counts at its own dtype. An op with a
+    FLOP formula -- torch's registry, which :func:`register_flop_formula`
+    extends to custom ops -- is matmul and counts that formula; a reduction
+    counts its input's elements; an elementwise op writing floats counts its
+    output's elements; a copy counts none. Views, allocations, and
+    queries that return no tensor (``prim::device``, ``sym_size``) move
+    nothing. ``read`` collects which ``owned`` storages any op read, views
+    included, so a parameter no op touches is not active.
+    """
+
+    def __init__(self, phase: Phase, owned: Mapping[StorageWeakRef, int]) -> None:
+        super().__init__()
+        self.phase = phase
+        self.owned = owned
+        self.cells: dict[tuple[object, ...], int | torch.SymInt] = {}
+        self.read: set[StorageWeakRef] = set()
+
+    def _add(self, key: tuple[object, ...], value: int | torch.SymInt) -> None:
+        self.cells[key] = self.cells.get(key, 0) + value
+
+    @override
+    def __torch_dispatch__(
+        self,
+        func: OpOverload[..., object],
+        types: tuple[type, ...],
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+    ) -> object:
+        del types
+        kwargs = kwargs or {}
+        out = func(*args, **kwargs)
+        name = func.name().split("::")[-1].split(".")[0]
+        written = [t for t in tree_leaves(out) if isinstance(t, Tensor)]
+        if func.is_view or name in _ALLOCATIONS or not written:
+            return out
+        read = [t for t in tree_leaves((args, kwargs)) if isinstance(t, Tensor)]
+        self.read |= {
+            storage
+            for t in read
+            if (storage := StorageWeakRef(t.untyped_storage())) in self.owned
+        }
+        packet = func.overloadpacket
+        formula = _FLOP_OVERRIDES.get(packet) or flop_registry.get(packet)
+        kernel: Kernel = "matmul" if formula else _SILO_OPS.get(name, "elementwise")
+        for tensor in (*read, *written):
+            self._add(
+                ("bytes", self.phase, kernel, tensor.dtype),
+                nbytes(tensor.numel(), tensor.dtype),
+            )
+        floating = [t.dtype for t in (*read, *written) if t.is_floating_point()]
+        if not floating:
+            return out
+        if formula:
+            flops = formula(*args, **kwargs, out_val=out)
+        elif kernel == "reduction":
+            flops = read[0].numel()
+        elif kernel == "elementwise":
+            flops = written[0].numel()
+        else:
+            return out
+        self._add(("flops", self.phase, kernel, floating[0]), flops)
+        return out

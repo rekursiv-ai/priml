@@ -14,7 +14,11 @@ import pytest
 import torch
 
 from priml.testing import fixtures
-from priml.testing.fixtures import poison_free_pool, torch_compiler_isolation
+from priml.testing.fixtures import (
+    poison_free_pool,
+    single_rank_group,
+    torch_compiler_isolation,
+)
 
 
 if TYPE_CHECKING:
@@ -94,6 +98,22 @@ def test_compiler_isolation_resets_cleanly_with_warnings_as_errors() -> None:
             module=r"torch\..*",
         )
         torch._dynamo.reset()
+
+
+def test_single_rank_group_holds_one_gloo_rank_for_the_block(tmp_path: Path) -> None:
+    with single_rank_group(tmp_path):
+        assert torch.distributed.get_world_size() == 1
+        assert torch.distributed.get_rank() == 0
+        assert torch.distributed.get_backend() == "gloo"
+    assert not torch.distributed.is_initialized()
+
+
+def test_single_rank_group_releases_the_group_when_the_block_raises(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(RuntimeError, match="block failed"), single_rank_group(tmp_path):
+        raise RuntimeError("block failed")
+    assert not torch.distributed.is_initialized()
 
 
 def test_poison_free_pool_makes_a_later_empty_read_back_nan() -> None:

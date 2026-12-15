@@ -7,31 +7,18 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, Self, override, runtime_checkable
 
-import math
-
 from configgle import Fig, Makeable
-from configgle.walk import traverse
 from torch import Tensor, nn
 from torch.nn import functional
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    nbytes,
-    reduction_cost,
-    resolve_dtype,
-    traffic,
-)
 from priml.math.custom_types import TensorFn
 from priml.model.conv import Conv2d
 from priml.model.convnext import ConvNeXt, ConvNeXtBlock, ConvNeXtStage
 from priml.model.custom_types import (
     ChannelsIn,
     ChannelsOut,
-    HasOutputGrid,
     PreservesGrid,
     TensorModule,
     infer_same_width,
@@ -84,52 +71,6 @@ class ImageNorm(nn.Module):
             infer_same_width(self)
             self.bn.channels_in = self.channels_in
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count state-precision normalization, casts, and running buffers.
-
-            Args:
-                seq_len: Spatial positions per example in either layout.
-                batch_size: Examples per invocation.
-                dtype: Activation dtype.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete normalization work and carried state.
-
-            """
-            del kwargs
-            narrow = dtype in (torch.float16, torch.bfloat16)
-            normalization_dtype = resolve_dtype(self.bn.dtype) if narrow else dtype
-            total = cost(
-                self.bn,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=normalization_dtype,
-            )
-            if narrow and normalization_dtype != dtype:
-                elements = self.channels_in * seq_len * batch_size
-                for phase in ("primal", "adjoint"):
-                    total += traffic(
-                        phase,
-                        "elementwise",
-                        elements=2 * elements,
-                        dtype=dtype,
-                    )
-                    total += traffic(
-                        phase,
-                        "elementwise",
-                        elements=2 * elements,
-                        dtype=normalization_dtype,
-                    )
-            return total
 
     def __init__(self, config: Config) -> None:
         validate_same_width(config)
@@ -197,64 +138,6 @@ class ConvNormAct(nn.Module):
                 protocol=ChannelsIn,
             )
             return super().finalize()
-
-        def output_grid(self, input_grid: tuple[int, ...]) -> tuple[int, ...]:
-            """Return the configured convolution's spatial extents.
-
-            Args:
-                input_grid: Spatial extents entering the block.
-
-            Returns:
-                output: Spatial extents preserved by normalization and activation.
-
-            """
-            return self.conv.output_grid(input_grid)
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count convolution followed by normalization, activation and dropout.
-
-            Args:
-                input_grid: Spatial extents entering the convolution.
-                batch_size: Examples per invocation.
-                dtype: Activation dtype.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete composition cost at the projected grid.
-
-            """
-            del kwargs
-            grid = self.output_grid(input_grid)
-            rows = batch_size * math.prod(grid)
-            return (
-                cost(
-                    self.conv,
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(
-                    self.norm,
-                    seq_len=math.prod(grid),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(self.activation, channels=self.channels_out * rows, dtype=dtype)
-                + cost(
-                    self.drop,
-                    seq_len=math.prod(grid),
-                    batch_size=batch_size,
-                    channels=self.channels_out,
-                    dtype=dtype,
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -329,94 +212,6 @@ class ResidualBlock(nn.Module):
             )
             return super().finalize()
 
-        def output_grid(self, input_grid: tuple[int, ...]) -> tuple[int, ...]:
-            """Propagate matching residual branches' spatial geometry.
-
-            Args:
-                input_grid: Spatial extents entering the block.
-
-            Returns:
-                output: Spatial extents shared by the merged branches.
-
-            Raises:
-                ValueError: Update and shortcut spatial extents disagree.
-
-            """
-            grid = self.conv2.output_grid(self.conv1.conv.output_grid(input_grid))
-            skip_grid = (
-                self.skip.output_grid(input_grid)
-                if isinstance(self.skip, HasOutputGrid)
-                else input_grid
-            )
-            if grid != skip_grid:
-                raise ValueError("Decoder residual branches must share their grid.")
-            return grid
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count both residual branches and the complete merge.
-
-            Args:
-                input_grid: Spatial extents entering both branches.
-                batch_size: Examples per invocation.
-                dtype: Activation dtype.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete branch, merge and activation cost.
-
-            """
-            del kwargs
-            first_grid = self.conv1.conv.output_grid(input_grid)
-            grid = self.output_grid(input_grid)
-            positions = math.prod(grid)
-            rows = batch_size * positions
-            return (
-                cost(
-                    self.conv1,
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(
-                    self.conv2,
-                    input_grid=first_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(self.norm, seq_len=positions, batch_size=batch_size, dtype=dtype)
-                + cost(
-                    self.skip,
-                    input_grid=input_grid,
-                    seq_len=math.prod(input_grid),
-                    channels=self.channels_in,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(
-                    self.drop,
-                    seq_len=positions,
-                    batch_size=batch_size,
-                    channels=self.channels_out,
-                    dtype=dtype,
-                )
-                + elementwise_cost(
-                    primal=rows * self.channels_out,
-                    adjoint=rows * self.channels_out,
-                    channels=self.channels_out,
-                    rows=rows,
-                    inputs=2,
-                    dtype=dtype,
-                )
-                + cost(self.activation, channels=self.channels_out * rows, dtype=dtype)
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.conv1 = config.conv1.make()
@@ -469,69 +264,6 @@ class ConcatUp(nn.Module):
             self.block.channels_in = self.block.channels_out = self.channels_out
             return super().finalize()
 
-        def output_grid(self, skip_grid: tuple[int, ...]) -> tuple[int, ...]:
-            """Propagate the joined skip through projection and refinement.
-
-            Args:
-                skip_grid: Encoder skip-map spatial extents.
-
-            Returns:
-                output: Complete decoder block output extents.
-
-            """
-            return self.block.output_grid(self.proj.output_grid(skip_grid))
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            output_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count bilinear resize, channel concatenation and both projections.
-
-            Args:
-                input_grid: Spatial extents before resizing.
-                output_grid: Actual skip-map spatial extents.
-                batch_size: Examples per invocation.
-                dtype: Activation dtype.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete decoder invocation cost.
-
-            """
-            del kwargs
-            elements = (
-                batch_size
-                * math.prod(output_grid)
-                * (self.channels_in + self.channels_skip)
-            )
-            return (
-                bilinear_cost(
-                    input_grid=input_grid,
-                    output_grid=output_grid,
-                    channels=self.channels_in,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + traffic("primal", "selection", elements=2 * elements, dtype=dtype)
-                + cost(
-                    self.proj,
-                    input_grid=output_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(
-                    self.block,
-                    input_grid=self.proj.output_grid(output_grid),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.proj = config.proj.make()
@@ -563,66 +295,6 @@ class AddUp(nn.Module):
             self.block.channels_in = self.block.channels_out = self.channels_in
             return super().finalize()
 
-        def output_grid(self, skip_grid: tuple[int, ...]) -> tuple[int, ...]:
-            """Propagate the resized skip through residual refinement.
-
-            Args:
-                skip_grid: Encoder skip-map spatial extents.
-
-            Returns:
-                output: Complete decoder block output extents.
-
-            """
-            return self.block.output_grid(skip_grid)
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            output_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count bilinear resize, skip addition and residual refinement.
-
-            Args:
-                input_grid: Spatial extents before resizing.
-                output_grid: Actual skip-map spatial extents.
-                batch_size: Examples per invocation.
-                dtype: Activation dtype.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete decoder invocation cost.
-
-            """
-            del kwargs
-            rows = batch_size * math.prod(output_grid)
-            return (
-                bilinear_cost(
-                    input_grid=input_grid,
-                    output_grid=output_grid,
-                    channels=self.channels_in,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + elementwise_cost(
-                    primal=rows * self.channels_in,
-                    adjoint=rows * self.channels_in,
-                    channels=self.channels_in,
-                    rows=rows,
-                    inputs=2,
-                    dtype=dtype,
-                )
-                + cost(
-                    self.block,
-                    input_grid=output_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.block = config.block.make()
@@ -638,44 +310,6 @@ class AddUp(nn.Module):
         if upsampled.shape != skip.shape:
             raise ValueError("Additive skip branches must have equal shapes.")
         return self.block(upsampled + skip)
-
-
-def bilinear_cost(
-    *,
-    input_grid: tuple[int, ...],
-    output_grid: tuple[int, ...],
-    channels: int,
-    batch_size: int,
-    dtype: torch.dtype | None,
-) -> Cost:
-    """Count four-tap bilinear interpolation and scatter-add gradients.
-
-    Args:
-        input_grid: Spatial extents before resizing.
-        output_grid: Actual target spatial extents.
-        channels: Feature width.
-        batch_size: Examples per invocation.
-        dtype: Activation dtype.
-
-    Returns:
-        execution: Weighted interpolation and input-gradient accumulation.
-
-    """
-    outputs = batch_size * channels * math.prod(output_grid)
-    inputs = batch_size * channels * math.prod(input_grid)
-    return traffic(
-        "primal",
-        "selection",
-        elements=5 * outputs,
-        flops=7 * outputs,
-        dtype=dtype,
-    ) + traffic(
-        "adjoint",
-        "selection",
-        elements=9 * outputs + inputs,
-        flops=8 * outputs,
-        dtype=dtype,
-    )
 
 
 def backbone_mlp(*, channels_in: int = -1, channels_out: int = -1) -> SwiGLU.Config:
@@ -788,36 +422,6 @@ class Backbone:
                 stage.set_submodule(name, replacement)
 
 
-def retained_stage_configs(config: Backbone.Config) -> list[ConvNeXtStage.Config]:
-    """Copy the executed stages with the same LayerNorm-to-ImageNorm conversion.
-
-    The complete temporary ConvNeXt stem and head are discarded by Backbone;
-    neither their parameters nor their work belong to the retained U-Net.
-
-    Args:
-        config: Finalized complete pretrained allocation configuration.
-
-    Returns:
-        stages: Independent cost-only configurations of the retained modules.
-
-    """
-    assert isinstance(config.network.stage, list)
-    stages = [stage.copy_tree() for stage in config.network.stage]
-    for stage in stages:
-        assert isinstance(stage.block, list)
-        for child in [stage.downsample, *stage.block]:
-            for match in traverse(child, LayerNorm.Config):
-                norm = ImageNorm.Config(
-                    channels_in=match.config.channels_in,
-                    channels_last=not isinstance(match.config, LayerNorm2d.Config),
-                )
-                norm.bn.dtype = match.config.dtype
-                norm.bn.device = match.config.device
-                norm.finalize()
-                match.replace(norm)
-    return stages
-
-
 class PosteriorUNet(nn.Module):
     """Decode all four ConvNeXt stages into the complete input grid."""
 
@@ -902,104 +506,6 @@ class PosteriorUNet(nn.Module):
             self.full_up_block.channels_in = self.channels_out
             self.out.channels_in = self.out.channels_out = self.channels_out
             return super().finalize()
-
-        def output_grid(self, input_grid: tuple[int, ...]) -> tuple[int, ...]:
-            """Propagate the actual full-resolution skip to the output projection.
-
-            Args:
-                input_grid: Spatial extents entering the U-Net.
-
-            Returns:
-                output: Spatial extents produced by the output projection.
-
-            """
-            stem_grid = self.stem.output_grid(input_grid)
-            return self.out.output_grid(self.full_up_block.output_grid(stem_grid))
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count retained encoder stages, complete skips and decoder work.
-
-            Args:
-                input_grid: Full input spatial extents.
-                batch_size: Examples per invocation.
-                dtype: Activation dtype.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Whole U-Net cost without the discarded backbone stem/head.
-
-            """
-            del kwargs
-            total = cost(
-                self.stem,
-                input_grid=input_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            stem_grid = self.stem.output_grid(input_grid)
-            grid = self.stem_down.output_grid(stem_grid)
-            total += cost(
-                self.stem_down,
-                input_grid=stem_grid,
-                channels=self.channels_out,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            total += cost(
-                self.to_backbone,
-                input_grid=grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            grid = self.to_backbone.output_grid(grid)
-            stages = retained_stage_configs(self.backbone)
-            skips: list[tuple[int, ...]] = []
-            for index, stage in enumerate(stages):
-                total += cost(
-                    stage,
-                    input_grid=grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                grid = stage.output_grid(grid)
-                if index < len(stages) - 1:
-                    skips.append(grid)
-            for block, skip in zip(self.up_blocks, reversed(skips), strict=True):
-                total += cost(
-                    block,
-                    input_grid=grid,
-                    output_grid=skip,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                grid = block.output_grid(skip)
-            total += cost(
-                self.to_full_resolution,
-                input_grid=grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            grid = self.to_full_resolution.output_grid(grid)
-            total += cost(
-                self.full_up_block,
-                input_grid=grid,
-                output_grid=stem_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            return total + cost(
-                self.out,
-                input_grid=self.full_up_block.output_grid(stem_grid),
-                batch_size=batch_size,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         if len(config.up_blocks) != len(config.channels_hidden) - 1:
@@ -1261,116 +767,6 @@ class SequenceModel(DepthPosterior):
                     block.conv1.drop.p = block.drop.p = self.dropout
             finalize_heads(self)
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the spatial model, shared logits and both posterior heads.
-
-            Args:
-                input_grid: Full horizontal-by-typewell spatial extents.
-                batch_size: Examples per invocation.
-                dtype: Activation dtype.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete model cost, including nonpersistent axis buffers.
-
-            """
-            del kwargs
-            unet_grid = self.unet.output_grid(input_grid)
-            height, width = self.proj_out.output_grid(unet_grid)
-            rows = batch_size * height
-            pixels = rows * width
-            total = cost(
-                self.unet,
-                input_grid=input_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            total += cost(
-                self.proj_out,
-                input_grid=unet_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            # Stable softmax: row max, subtraction, exp, row sum and division.
-            total += elementwise_cost(
-                primal=3 * pixels,
-                adjoint=3 * pixels,
-                channels=width,
-                rows=rows,
-                dtype=dtype,
-            )
-            total += reduction_cost(
-                input_elements=pixels,
-                output_groups=rows,
-                dtype=dtype,
-            ).tile(2)
-            total += reduction_cost(
-                input_elements=pixels,
-                output_groups=rows,
-                dtype=dtype,
-                phase="adjoint",
-            )
-            # The frozen depth axis has no gradient; the two logit names alias.
-            total += elementwise_cost(
-                primal=pixels,
-                adjoint=pixels,
-                channels=width,
-                rows=rows,
-                inputs=2,
-                dtype=dtype,
-            )
-            total += reduction_cost(
-                input_elements=pixels,
-                output_groups=rows,
-                dtype=dtype,
-            )
-            # Average only the typewell axis before the auxiliary affine head.
-            feature_rows = batch_size * unet_grid[0]
-            feature_pixels = batch_size * math.prod(unet_grid)
-            total += reduction_cost(
-                input_elements=feature_pixels * self.channels_hidden,
-                output_groups=feature_rows * self.channels_hidden,
-                dtype=dtype,
-            )
-            total += traffic(
-                "primal",
-                "elementwise",
-                elements=2 * feature_rows * self.channels_hidden,
-                flops=feature_rows * self.channels_hidden,
-                dtype=dtype,
-            )
-            total += traffic(
-                "adjoint",
-                "elementwise",
-                elements=(feature_pixels + feature_rows) * self.channels_hidden,
-                flops=feature_pixels * self.channels_hidden,
-                dtype=dtype,
-            )
-            total += cost(
-                self.unet_gr_rmse_head,
-                channels=self.channels_hidden,
-                seq_len=unet_grid[0],
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            total += elementwise_cost(
-                primal=4 * feature_rows,
-                adjoint=4 * feature_rows,
-                channels=1,
-                rows=feature_rows,
-                dtype=dtype,
-            )
-            return total + Cost(
-                bytes_state=nbytes(2 * self.reference_columns, torch.float32),
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

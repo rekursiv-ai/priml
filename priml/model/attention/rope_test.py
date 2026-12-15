@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final, Literal, cast, override
+from typing import Final, Literal, cast
 
 import math
+import re
 
 from configgle import Fig
 from torch import Tensor
@@ -13,14 +14,13 @@ from torch import Tensor
 import pytest
 import torch
 
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.model.attention.rope import (
     GeometricFrequencies,
     HuggingFaceFrequencies,
     RoPE,
     RoPEMixed,
     YarnScaling,
-    _learned_frequency_cost,
     _split_dim,
     _yarn_apply,
     _yarn_correction_dim,
@@ -28,16 +28,11 @@ from priml.model.attention.rope import (
     _yarn_mscale,
     rotate_activation_dtype,
     rotate_conjugate,
-    rotation_cost,
 )
 from priml.model.init import fill_truncated_normal
 from priml.testing.bfb import assert_bfb_against_golden, bfb_devices
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
-
-
-def _config_id(value: object) -> str | None:
-    return type(value).__qualname__ if isinstance(value, Fig) else None
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -740,158 +735,6 @@ def test_frequency_table_bfb(device: str, name: str, frequencies: object) -> Non
 
 
 @pytest.mark.parametrize(
-    "frequencies",
-    [
-        GeometricFrequencies.Config(),
-        HuggingFaceFrequencies.Config(),
-        YarnScaling.Config(),
-    ],
-    ids=_config_id,
-)
-def test_frequency_table_cost_is_free(
-    frequencies: GeometricFrequencies.Config
-    | HuggingFaceFrequencies.Config
-    | YarnScaling.Config,
-) -> None:
-    """A table is constants: no products, no parameters, nothing per token."""
-    assert (
-        cost(frequencies.copy_tree().finalize(), seq_len=8, batch_size=1, dtype=None)
-        == Cost()
-    )
-    model = RoPE.Config(8, frequencies=frequencies).make()
-    assert sum(p.numel() for p in model.parameters()) == 0
-
-
-class _LearnedTable:
-    """A frequency table that owns parameters, so costing it is not free."""
-
-    class Config(Fig["_LearnedTable"]):
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            del seq_len, batch_size, dtype, kwargs
-            return Cost(
-                cells={("bytes", "primal", "matmul", torch.float32): 7},
-                params=7,
-                params_active=7,
-            )
-
-    def __init__(self, config: Config) -> None:
-        del config
-
-    def __call__(self, *, channels: int, device: torch.device) -> tuple[Tensor, float]:
-        return HuggingFaceFrequencies(HuggingFaceFrequencies.Config())(
-            channels=channels,
-            device=device,
-        )
-
-
-def test_yarn_cost_is_its_inner_table() -> None:
-    """The wrapper rescales constants; whatever the inner table owns is costed."""
-    yarn = YarnScaling.Config(inner=_LearnedTable.Config())
-    assert cost(yarn, seq_len=1, batch_size=1, dtype=None) == cost(
-        _LearnedTable.Config(),
-        seq_len=1,
-        batch_size=1,
-        dtype=None,
-    )
-
-
-def test_rope_cost_is_factors_plus_one_table_per_axis() -> None:
-    """A template is copied per axis in ``__init__``, so it is costed per axis."""
-    plain = (
-        RoPE.Config([8, 8])
-        .copy_tree()
-        .finalize()
-        .cost(seq_len=1, batch_size=1, dtype=None)
-    )
-    learned = RoPE.Config([8, 8], frequencies=_LearnedTable.Config())
-    assert learned.copy_tree().finalize().cost(
-        seq_len=1,
-        batch_size=1,
-        dtype=None,
-    ) == plain + cost(_LearnedTable.Config(), seq_len=1, batch_size=1, dtype=None).tile(
-        2,
-        copies=2,
-    )
-    # ``cat`` over [8, 8]: 8 frequencies, 8 outputs, no reductions. The two
-    # position reads are int64; the angles and factors are fp32.
-    f32 = torch.float32
-    assert plain == Cost(
-        cells={
-            ("flops", "primal", "elementwise", f32): 8 + 4 * 8,
-            ("bytes", "primal", "elementwise", torch.int64): 8 * 2,
-            ("bytes", "primal", "elementwise", f32): 4 * (8 + 8 + 8 * 8),
-        },
-    )
-    # ``sum`` over [8, 8]: two axes' angles added into 4 outputs.
-    summed = (
-        RoPE.Config([8, 8], reduction_mode="sum")
-        .copy_tree()
-        .finalize()
-        .cost(seq_len=1, batch_size=1, dtype=None)
-    )
-    assert summed["flops", "primal"].cells == {
-        ("elementwise", f32): 8 + 4 * 4,
-        ("reduction", f32): 4,
-    }
-
-
-def test_rope_cost_prices_an_explicit_table_list_once_each() -> None:
-    config = RoPE.Config([8, 8])
-    config.frequencies = [_LearnedTable.Config(), HuggingFaceFrequencies.Config()]
-    plain = (
-        RoPE.Config([8, 8])
-        .copy_tree()
-        .finalize()
-        .cost(seq_len=1, batch_size=1, dtype=None)
-    )
-    assert config.copy_tree().finalize().cost(
-        seq_len=1,
-        batch_size=1,
-        dtype=None,
-    ) == plain + cost(_LearnedTable.Config(), seq_len=1, batch_size=1, dtype=None)
-
-
-def test_rope_mixed_cost_scales_factors_per_head_and_tables_once() -> None:
-    """Heads multiply the emitted factors; the seed tables are built once."""
-    heads = 3
-    plain = (
-        RoPE.Config(8).copy_tree().finalize().cost(seq_len=1, batch_size=1, dtype=None)
-    )
-    mixed = RoPEMixed.Config(8, num_heads=heads, frequencies=_LearnedTable.Config())
-    fixed = mixed.copy_tree().finalize().cost(seq_len=1, batch_size=1, dtype=None)
-    assert (
-        fixed["flops", "primal", "elementwise"].sum()
-        == heads * plain["flops", "primal", "elementwise"].sum()
-    )
-    assert fixed["flops", "adjoint", "elementwise"].sum() == 0
-    # Fixed per-head frequency tensors remain owned parameters, plus the seed table.
-    assert fixed.params == heads * 4 + 7
-    mixed.learnable = True
-    learned = mixed.copy_tree().finalize().cost(seq_len=4, batch_size=1, dtype=None)
-    assert learned["flops", "adjoint", "elementwise"].sum() == 4 * (
-        5 * (heads * 4) + heads * 4
-    )
-    assert learned["flops", "adjoint", "reduction"].sum() == heads * 4 * (4 - 1)
-    assert (
-        learned.params
-        == sum(
-            p.numel()
-            for p in RoPEMixed.Config(8, num_heads=heads, learnable=True)
-            .make()
-            .parameters()
-        )
-        + 7
-    )
-
-
-@pytest.mark.parametrize(
     "config",
     [
         RoPE.Config(8),
@@ -903,26 +746,19 @@ def test_rope_mixed_cost_scales_factors_per_head_and_tables_once() -> None:
     ],
     ids=["rope", "geometric", "yarn", "summed_axes", "mixed", "mixed_learnable"],
 )
-def test_rope_cost_matches_torch(config: RoPE.Config) -> None:
-    """Every rotary is elementwise: torch counts no matmul, and the params agree.
-
-    The frequency tables ride along: none owns a matmul, and only a learnable
-    RoPE-Mixed owns parameters, which the harness checks against the module.
-    """
+def test_rope_traces_and_places_its_factors(config: RoPE.Config) -> None:
     positions = (
         torch.arange(4)
         if isinstance(config.channels_head, int)
         else (torch.arange(8).reshape(4, 2))
     )
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: positions,
-        seq_len=4,
-        batch_size=1,
-        dtype=None,
-        run=lambda module, pos: torch.cat(cast(RoPE, module)(pos), dim=-1),
+    module = config.make()
+    assert cost(config, positions).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(
+        module,
+        positions,
+        lambda rope, pos: torch.cat(cast(RoPE, rope)(pos), dim=-1),
     )
-    assert analytical["flops", "matmul"].sum() == 0
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
@@ -1130,11 +966,28 @@ def test_rotate_activation_dtype_rounds_each_product_and_keeps_the_tail() -> Non
         assert torch.equal(got[..., 4:], x[..., 4:])
     float32_rotation = RoPE.rotate(q, k, cos, sin)[0]
     assert not torch.equal(q_embed, float32_rotation)
-    with pytest.raises(ValueError, match="exceeds attention head width"):
+    with pytest.raises(
+        ValueError,
+        match=r"^Rotary width 4 exceeds attention head width 2\.$",
+    ):
         rotate_activation_dtype(q[..., :2], k[..., :2], cos, sin)
 
 
-def test_rope_conjugate_and_rotation_cost_are_exact() -> None:
+def test_rotate_activation_dtype_rotates_a_whole_head_under_leading_axes() -> None:
+    """Factors as wide as the head rotate every channel, whatever leads the sequence."""
+    q = torch.linspace(-1, 1, 2 * 3 * 4 * 5 * 6).reshape(2, 3, 4, 5, 6)
+    k = q.flip(-1) * 3
+    # ``RoPE.forward`` emits one shared head: [S, 1, rotated // 2].
+    cos = torch.linspace(0.1, 0.9, 4 * 3).reshape(4, 1, 3)
+    sin = cos.flip(-1) / 3
+    full_cos, full_sin = torch.cat((cos, cos), -1), torch.cat((sin, sin), -1)
+    q_embed, k_embed = rotate_activation_dtype(q, k, cos, sin)
+    for x, got in ((q, q_embed), (k, k_embed)):
+        turned = torch.cat((-x[..., 3:], x[..., :3]), -1)
+        assert torch.equal(got, x * full_cos + turned * full_sin)
+
+
+def test_rope_conjugate_is_exact() -> None:
     x = torch.tensor([[[[1.0, 2.0, 3.0, 4.0]]]])
     cos = torch.tensor([[[2.0, 3.0]]])
     sin = torch.tensor([[[5.0, 7.0]]])
@@ -1142,23 +995,6 @@ def test_rope_conjugate_and_rotation_cost_are_exact() -> None:
         rotate_conjugate(x, cos=cos, sin=sin),
         torch.tensor([[[[17.0, 34.0, 1.0, -2.0]]]]),
     )
-
-    class _WidthAwareConfig(RoPE.Config):
-        @override
-        def rotated_channels(self, channels_head: int) -> int:
-            return channels_head - 2
-
-    result = rotation_cost(
-        _WidthAwareConfig(4),
-        rows=2,
-        dtype=torch.float16,
-        channels_head=4,
-        heads=3,
-    )
-    assert result["flops", "primal", "elementwise"].sum() == 36
-    assert result["flops", "adjoint", "elementwise"].sum() == 36
-    assert result["bytes", "primal", "elementwise"].sum() == 216
-    assert result["bytes", "adjoint", "elementwise"].sum() == 216
 
 
 def test_yarn_formulas_pin_frequency_ramp_and_scale() -> None:
@@ -1260,20 +1096,6 @@ def test_rope_list_frequencies_expand_a_single_explicit_axis() -> None:
     assert config.make().channels_head == (8, 8)
 
 
-def test_learned_frequency_cost_has_exact_cells() -> None:
-    result = _learned_frequency_cost(rows=3, outputs=5, params=2, dtype=torch.float16)
-    assert result == Cost(
-        cells={
-            ("flops", "adjoint", "elementwise", torch.float16): 81,
-            ("flops", "adjoint", "reduction", torch.float16): 4,
-            ("bytes", "adjoint", "elementwise", torch.float16): 316,
-            ("bytes", "adjoint", "reduction", torch.float16): 16,
-        },
-        params=2,
-        params_active=2,
-    )
-
-
 def test_rope_mixed_requires_equal_active_widths_for_sum() -> None:
     config = RoPEMixed.Config([8, 4], num_heads=2, reduction_mode="sum")
     with pytest.raises(ValueError, match=r"^Sum mode requires uniform dims"):
@@ -1303,10 +1125,18 @@ def test_rope_mixed_parameters_keep_empty_axes_and_learning_flags() -> None:
     one_channel = RoPEMixed.Config(2, num_heads=2, learnable=True).make()
     assert one_channel._inv_freqs[0].requires_grad
 
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        promoted = RoPEMixed.Config([8, 0], num_heads=2).make()
+    finally:
+        torch.set_default_dtype(default)
+    assert promoted._inv_freqs[0].dtype == torch.float64
+
 
 def test_rope_mixed_reset_parameters_scales_every_active_axis() -> None:
     heads = 2
-    mixed = RoPEMixed.Config([8, 0, 4], num_heads=heads, learnable=True).make()
+    mixed = RoPEMixed.Config([8, 0, 4, 6], num_heads=heads, learnable=True).make()
     active = [base for base in mixed._base_inv_freqs if base.numel()]
     torch.manual_seed(194)
     expected_directions = torch.nn.functional.normalize(
@@ -1381,7 +1211,12 @@ def test_rope_rejects_disagreeing_axis_mscales() -> None:
         [8, 8],
         frequencies=[HuggingFaceFrequencies.Config(), YarnScaling.Config(factor=32.0)],
     )
-    with pytest.raises(ValueError, match=r"^frequency tables disagree on mscale \("):
+    scaled = _yarn_mscale(32.0, 1.0)
+    with pytest.raises(
+        ValueError,
+        match=rf"^frequency tables disagree on mscale \(\[1\.0, {re.escape(str(scaled))}\]\); "
+        r"one scalar scales every axis, so they must agree\.$",
+    ):
         _ = config.make()
 
 
@@ -1446,14 +1281,96 @@ def test_yarn_rejects_nonfinite_mscale(field: str, value: float) -> None:
         config.mscale = value
     else:
         config.mscale_all_dim = value
-    with pytest.raises(ValueError, match=field):
+    with pytest.raises(ValueError, match=rf"^{field} must be finite; got {value}\.$"):
         config.make()
 
 
 def test_yarn_rejects_zero_scale_denominator() -> None:
     config = YarnScaling.Config(factor=math.e, mscale_all_dim=-10.0)
-    with pytest.raises(ValueError, match="denominator"):
+    with pytest.raises(
+        ValueError,
+        match=r"^mscale_all_dim produces a zero attention-scale denominator\.$",
+    ):
         config.make()
+
+
+@pytest.mark.parametrize(
+    "table",
+    [HuggingFaceFrequencies.Config, GeometricFrequencies.Config],
+)
+def test_frequency_base_just_above_one_is_accepted(table: type[Fig[object]]) -> None:
+    config = table()
+    config.update(base=1.5)
+    built = config.make()
+    assert isinstance(built, (HuggingFaceFrequencies, GeometricFrequencies))
+    assert built.base == 1.5
+
+
+def test_rope_mixed_reset_builds_its_frequencies_on_the_module_device() -> None:
+    class _RecordingTable:
+        class Config(Fig["_RecordingTable"]):
+            pass
+
+        def __init__(self, config: Config) -> None:
+            del config
+            self.devices: list[torch.device] = []
+
+        def __call__(
+            self,
+            *,
+            channels: int,
+            device: torch.device,
+        ) -> tuple[Tensor, float]:
+            self.devices.append(device)
+            return torch.ones(channels // 2, device=device), 1.0
+
+    config = RoPEMixed.Config()
+    config.channels_head = [4, 6]
+    config.num_heads = 3
+    config.learnable = True
+    config.frequencies = _RecordingTable.Config()
+    model = config.make().to("meta")
+    tables = model._frequencies
+    for table in tables:
+        assert isinstance(table, _RecordingTable)
+        table.devices.clear()
+    model.reset_parameters()
+    for table in tables:
+        assert isinstance(table, _RecordingTable)
+        assert table.devices == [torch.device("meta")]
+    assert all(f.device == torch.device("meta") for f in model._inv_freqs)
+    assert [tuple(f.shape) for f in model._inv_freqs] == [(3, 2), (3, 3)]
+
+
+def test_yarn_from_hf_reads_every_setting_and_defaults_the_absent_ones() -> None:
+    read = YarnScaling.Config.from_hf(
+        {
+            "rope_scaling": {
+                "type": "yarn",
+                "factor": 2.0,
+                "original_max_position_embeddings": 8_192,
+                "beta_fast": 3.0,
+                "beta_slow": 0.5,
+                "mscale": 0.75,
+                "mscale_all_dim": 0.25,
+            },
+        },
+    )
+    expected = YarnScaling.Config()
+    expected.factor = 2.0
+    expected.original_max_position_embeddings = 8_192
+    expected.beta_fast = 3.0
+    expected.beta_slow = 0.5
+    expected.mscale = 0.75
+    expected.mscale_all_dim = 0.25
+    assert read == expected
+
+    defaulted = YarnScaling.Config.from_hf(
+        {"rope_scaling": {"type": "yarn", "factor": 2.0}},
+    )
+    expected = YarnScaling.Config()
+    expected.factor = 2.0
+    assert defaulted == expected
 
 
 def test_rope_sum_rejects_broadcastable_unequal_widths() -> None:
@@ -1466,7 +1383,7 @@ def test_rope_rotation_rejects_excess_width(interleave: bool) -> None:
     query = torch.randn(2, 3, 4, 6)
     # RoPE.forward emits one shared head: [S, 1, D_rot / 2].
     factors = torch.ones(3, 1, 5)
-    with pytest.raises(ValueError, match="channels"):
+    with pytest.raises(ValueError, match=r"^cos/sin cover more channels than q/k\.$"):
         RoPE.rotate(query, query, factors, factors, interleave=interleave)
 
 
@@ -1494,19 +1411,6 @@ def test_rope_mixed_reset_on_cuda_default_device() -> None:
 def test_rope_mixed_double_keeps_parameter_dtype() -> None:
     model = RoPEMixed.Config(4, num_heads=3, learnable=True).make().double()
     assert all(parameter.dtype == torch.float64 for parameter in model.parameters())
-
-
-@pytest.mark.parametrize(
-    ("channels_head", "reduction_mode", "expected"),
-    [(6, "cat", 6), ([4, 2], "cat", 6), ([4, 4], "sum", 4)],
-)
-def test_rope_rotated_channels_follow_the_reduction(
-    channels_head: int | list[int],
-    reduction_mode: Literal["cat", "sum"],
-    expected: int,
-) -> None:
-    config = RoPE.Config(channels_head, reduction_mode=reduction_mode)
-    assert config.rotated_channels(16) == expected
 
 
 def test_rope_rejects_an_unknown_reduction_mode_at_forward() -> None:
@@ -1560,7 +1464,10 @@ def test_yarn_from_hf_accepts_matching_aliases() -> None:
 
 
 def test_yarn_from_hf_rejects_conflicting_aliases() -> None:
-    with pytest.raises(ValueError, match="disagree"):
+    with pytest.raises(
+        ValueError,
+        match=r"^rope_parameters and rope_scaling disagree\.$",
+    ):
         YarnScaling.Config.from_hf(
             {
                 "rope_parameters": {"type": "yarn", "factor": 2.0},

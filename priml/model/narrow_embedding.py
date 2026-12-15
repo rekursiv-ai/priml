@@ -28,7 +28,6 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, cost
 from priml.model.custom_types import ChannelsOut, LookupTable, propagate_attr
 from priml.model.embedding import Embedding
 
@@ -61,35 +60,6 @@ class NarrowEmbedding(nn.Module):
             )
             propagate_attr(self.inner, "channels_in", self.channels_in)
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the table it narrows, at the narrowed dtype.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del dtype
-            return cost(
-                self.inner,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=self.dtype,
-                **kwargs,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

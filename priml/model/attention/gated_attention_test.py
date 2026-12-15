@@ -11,17 +11,17 @@ import pytest
 import torch
 
 from priml.cost import cost
-from priml.model.attention.flash4 import Flash4Attention
 from priml.model.attention.gated_attention import (
     GatedAttention,
     _causal_bias,
     _is_text_positions,
     _validate_cache_geometry,
 )
-from priml.model.attention.kernel import SdpaFused, SdpaNaive, attention_kernel_cost
+from priml.model.attention.kernel import SdpaFused, SdpaNaive
 from priml.model.attention.kvcache import KVCache
-from priml.model.attention.rope import RoPE, RoPEMixed, rotation_cost
-from priml.testing.cost import assert_cost_matches_torch
+from priml.model.attention.rope import RoPE, RoPEMixed
+from priml.model.norm import CenteredRMSNorm
+from priml.testing.devices import assert_forward_placed
 
 
 def _layer_cache(module: GatedAttention, state: KVCache) -> dict[object, object]:
@@ -72,22 +72,24 @@ def test_gated_attention_rejects_invalid_dropout(dropout: float) -> None:
     config.channels_head = 4
     config.dropout = dropout
 
-    with pytest.raises(ValueError, match="dropout"):
+    with pytest.raises(ValueError, match=r"^dropout must be finite and in \[0, 1\]\.$"):
         config.make()
 
 
 @pytest.mark.parametrize(
-    ("num_heads", "num_heads_kv", "channels_head", "match"),
+    ("num_heads", "num_heads_kv", "channels_head", "message"),
     [
-        (2, 1, 0, "head counts and widths must be positive"),
-        (3, 2, 4, "divisible by key/value heads"),
+        (0, 1, 4, "Attention head counts and widths must be positive."),
+        (2, 0, 4, "Attention head counts and widths must be positive."),
+        (2, 1, 0, "Attention head counts and widths must be positive."),
+        (3, 2, 4, "Query heads must be divisible by key/value heads."),
     ],
 )
-def test_gated_attention_rejects_invalid_head_geometry(
+def test_gated_attention_names_the_invalid_head_geometry(
     num_heads: int,
     num_heads_kv: int,
     channels_head: int,
-    match: str,
+    message: str,
 ) -> None:
     config = GatedAttention.Config()
     config.channels_in = 8
@@ -95,8 +97,63 @@ def test_gated_attention_rejects_invalid_head_geometry(
     config.num_heads_kv = num_heads_kv
     config.channels_head = channels_head
 
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match="head") as error:
         config.make()
+    assert str(error.value) == message
+
+
+def test_gated_attention_accepts_a_dropout_of_one() -> None:
+    config = GatedAttention.Config()
+    config.channels_in = 8
+    config.num_heads = 2
+    config.num_heads_kv = 1
+    config.channels_head = 4
+    config.dropout = 1.0
+    assert config.make().dropout == 1.0
+
+
+def test_gated_attention_builds_each_projection_from_its_config() -> None:
+    config = GatedAttention.Config()
+    config.channels_in = 8
+    config.num_heads = 2
+    config.num_heads_kv = 1
+    config.channels_head = 4
+    config.bias = True
+    config.depth_index = ((1, 3),)
+
+    model = config.make()
+
+    assert model.depth_index == ((1, 3),)
+    for projection in (model.proj_q, model.proj_k, model.proj_v, model.proj_out):
+        assert projection.bias is not None
+
+
+def test_gated_attention_loads_a_state_dict_with_the_old_projection_names() -> None:
+    config = GatedAttention.Config()
+    config.channels_in = 8
+    config.num_heads = 2
+    config.num_heads_kv = 1
+    config.channels_head = 4
+    source = config.make()
+    renames = {
+        "proj_q": "q_proj",
+        "proj_k": "k_proj",
+        "proj_v": "v_proj",
+        "proj_out": "out_proj",
+    }
+    legacy = {
+        ".".join((renames.get(head, head), *rest)): value
+        for (head, *rest), value in (
+            (name.split("."), value) for name, value in source.state_dict().items()
+        )
+    }
+    assert "q_proj.weight" in legacy
+
+    target = config.make()
+    target.load_state_dict(legacy)
+
+    for name, value in source.state_dict().items():
+        assert torch.equal(target.state_dict()[name], value), name
 
 
 def test_gated_attention_rejects_cache_overflow_before_mutation() -> None:
@@ -491,100 +548,24 @@ def test_gated_attention_reaches_causal_fast_path() -> None:
     assert spy.received["is_causal"] is True
 
 
-def test_gated_attention_cost_is_projections_norms_rotary_kernel_and_gate() -> None:
-    """Four projections and the naive kernel are torch's whole matmul count.
-
-    The query projection is twice the query width because it emits the gate
-    beside the queries; the gate itself is scalar work, so the elementwise
-    silo decomposes into the two norms (each over its own head rows), the
-    rotary factors and rotation, the kernel's softmax, and a sigmoid plus a
-    product per inner channel.
-    """
+@pytest.mark.parametrize("bias", [False, True])
+def test_gated_attention_traces_and_places(bias: bool) -> None:
     config = GatedAttention.Config()
     config.channels_in = 16
     config.num_heads = 2
     config.num_heads_kv = 1
     config.channels_head = 8
+    config.bias = bias
     config.rope = RoPE.Config(4)
-    model_cost = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 8, 16, requires_grad=True),
-        seq_len=8,
-        batch_size=2,
-        dtype=None,
-    )
-    finalized = config.copy_tree().finalize()
-    kernel = attention_kernel_cost(seq_len=8, dtype=None, num_heads=2, channels_head=8)
-    inner = 2 * 8
-    projections = 16 * 2 * inner + 2 * 16 * 8 + inner * 16
-    norms = 2 * 8  # norm_q and norm_k each own one head-width scale.
-    assert model_cost.params == projections + norms
-    assert model_cost["flops", "primal", "matmul"].sum() == (
-        2 * (2 * 8 * projections + kernel["flops", "primal", "matmul"].sum())
-    )
-    assert model_cost["flops", "adjoint", "matmul"].sum() == (
-        2 * (4 * 8 * projections + kernel["flops", "adjoint", "matmul"].sum())
-    )
-    assert model_cost.bytes_state == 4 * 2 * 1 * 8
-    assert finalized.rope is not None
-    scalar = (
-        kernel
-        + cost(finalized.norm_qk, seq_len=8, batch_size=2, dtype=None)
-        + cost(finalized.norm_qk, seq_len=8, batch_size=2, dtype=None)
-        + cost(finalized.rope, seq_len=8, batch_size=2, dtype=None)
-        + rotation_cost(finalized.rope, rows=8, dtype=None, channels_head=8, heads=3)
-    )
-    assert model_cost["flops", "primal", "elementwise"].sum() == (
-        scalar["flops", "primal", "elementwise"].sum() + 19 * inner * 8
-    )
-    assert model_cost["flops", "adjoint", "elementwise"].sum() == (
-        scalar["flops", "adjoint", "elementwise"].sum() + (99 * inner * 8) // 4
-    )
+    module = config.make()
+    x = torch.randn(2, 8, 16)
 
-
-def test_gated_attention_cost_forwards_the_bus_to_the_kernel() -> None:
-    config = GatedAttention.Config()
-    config.channels_in = 8
-    config.num_heads = 2
-    config.num_heads_kv = 1
-    config.channels_head = 4
-    config.attn_kernel = Flash4Attention.Config()
-    finalized = config.copy_tree().finalize()
-    full = finalized.cost(seq_len=8, batch_size=1, dtype=None)
-    windowed = finalized.cost(seq_len=8, batch_size=1, dtype=None, window=2)
-    assert (
-        windowed["flops", "primal", "matmul"].sum()
-        < full["flops", "primal", "matmul"].sum()
-    )
-
-
-def test_gated_attention_cost_hands_dropout_to_the_kernel() -> None:
-    """Attention dropout is a mask and a rescale over each head's key row, both ways."""
-    config = GatedAttention.Config()
-    config.channels_in = 16
-    config.num_heads = 2
-    config.num_heads_kv = 1
-    config.channels_head = 8
-    dry = config.copy_tree().finalize().cost(seq_len=32, batch_size=1, dtype=None)
-    config.dropout = 0.1
-    wet = config.copy_tree().finalize().cost(seq_len=32, batch_size=1, dtype=None)
-    dropped = attention_kernel_cost(
-        seq_len=32,
-        dtype=None,
-        num_heads=2,
-        channels_head=8,
-        dropout_p=0.1,
-    )
-    plain = attention_kernel_cost(seq_len=32, dtype=None, num_heads=2, channels_head=8)
-    assert (
-        wet["flops", "elementwise"].sum() - dry["flops", "elementwise"].sum()
-        == dropped["flops", "elementwise"].sum() - plain["flops", "elementwise"].sum()
-    )
-    assert wet["flops", "matmul"].sum() == dry["flops", "matmul"].sum()
+    assert cost(config, x).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, x)
 
 
 @pytest.mark.parametrize("seq_len", [1, 6])
-def test_gated_attention_cached_step_cost_matches_torch(seq_len: int) -> None:
+def test_gated_attention_cached_step_is_placed(seq_len: int) -> None:
     """Queries after a filled cache attend to every cached key and their own.
 
     ``seq_len=1`` is one decode step, which emits one token; 6 is a chunk.
@@ -594,31 +575,25 @@ def test_gated_attention_cached_step_cost_matches_torch(seq_len: int) -> None:
     config.num_heads = 4
     config.num_heads_kv = 2
     config.channels_head = 5
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(3, seq_len, 7, requires_grad=True),
-        run=partial(_step_after_cache, context_len=9),
-        seq_len=seq_len,
-        batch_size=3,
-        dtype=None,
-        context_len=9,
+    assert_forward_placed(
+        config.make(),
+        torch.randn(3, seq_len, 7),
+        partial(_step_after_cache, context_len=9),
     )
 
 
-def test_gated_attention_traffic_propagates_itemsize() -> None:
+def test_gated_attention_fills_only_an_unset_norm_width() -> None:
     config = GatedAttention.Config()
-    config.channels_in = 8
-    config.num_heads = 2
-    config.num_heads_kv = 1
-    config.channels_head = 4
-    config.rope = RoPE.Config(2)
-    config = config.copy_tree().finalize()
-    small = config.cost(seq_len=8, batch_size=1, dtype=torch.bfloat16)
-    large = config.cost(seq_len=8, batch_size=1, dtype=None)
-    assert (
-        large["bytes", torch.float32].sum() == small["bytes", torch.bfloat16].sum() * 2
-    )
-    assert small.bytes_state == 2 * 2 * 1 * 4
+    config.channels_in = 7
+    config.channels_head = 5
+    assert isinstance(config.norm_qk, CenteredRMSNorm.Config)
+    filled = config.copy_tree().finalize().norm_qk
+    assert isinstance(filled, CenteredRMSNorm.Config)
+    assert filled.channels_in == 5
+    config.norm_qk.channels_in = 3
+    kept = config.copy_tree().finalize().norm_qk
+    assert isinstance(kept, CenteredRMSNorm.Config)
+    assert kept.channels_in == 3
 
 
 def test_gated_attention_causal_bias_exact_values() -> None:

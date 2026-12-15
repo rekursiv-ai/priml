@@ -16,8 +16,6 @@ from __future__ import annotations
 from dataclasses import KW_ONLY
 from typing import TYPE_CHECKING, Self, cast, override
 
-import math
-
 from configgle import Fig, Makeable, Makes
 from torch import Tensor, nn
 
@@ -25,13 +23,9 @@ import torch
 
 from priml.baselines.mlsbench.dl.vision.model import (
     BasicBlock,
-    BatchNorm,
     NormFn,
     built_activation,
-    conv2d_cost,
-    norm_cost,
 )
-from priml.cost import Cost, cost, elementwise_cost
 from priml.model.custom_types import ActivationFn
 from priml.model.swiglu import relu
 
@@ -68,7 +62,7 @@ class PreActivationBlock(nn.Module):
         activation: ActivationFn = relu
         """Activation after each of the two normalizations."""
 
-        norm: NormFn = BatchNorm
+        norm: NormFn = nn.BatchNorm2d
         """Builds each normalization: before each convolution and in the projection."""
 
         scale: float = 0.1
@@ -81,85 +75,6 @@ class PreActivationBlock(nn.Module):
             if self.channels_out == -1:
                 self.channels_out = self.channels_in
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the normalizations, activations, convolutions, scale and sum.
-
-            Args:
-              seq_len: Positions of the block's input, a square grid.
-              batch_size: Images in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes and ownership.
-
-            """
-            side, side_out = _sides(seq_len, self.stride)
-            c_in, c_out = self.channels_in, self.channels_out
-            rows_in, rows_out = batch_size * side**2, batch_size * side_out**2
-            norm_out = norm_cost(
-                self.norm,
-                channels=c_out,
-                side=side_out,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-            total = (
-                norm_cost(
-                    self.norm,
-                    channels=c_in,
-                    side=side,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + cost(self.activation, channels=c_in * rows_in, dtype=dtype)
-                + conv2d_cost(
-                    c_in,
-                    c_out,
-                    kernel_size=3,
-                    side=side,
-                    stride=self.stride,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + norm_out
-                + cost(self.activation, channels=c_out * rows_out, dtype=dtype)
-                + conv2d_cost(
-                    c_out,
-                    c_out,
-                    kernel_size=3,
-                    side=side_out,
-                    stride=1,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + _scale_cost(c_out, rows_out, dtype)
-                + _sum_cost(c_out, rows_out, dtype)
-            )
-            if self.stride != 1 or c_in != c_out:
-                total += (
-                    conv2d_cost(
-                        c_in,
-                        c_out,
-                        kernel_size=1,
-                        side=side,
-                        stride=self.stride,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                    )
-                    + norm_out
-                )
-            return total
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -222,35 +137,6 @@ class GatedResidualBlock(BasicBlock):
         gate: float = 1.0
         """Value the learned multiplier of the residual branch starts at."""
 
-        @override
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the basic block and the gate's multiply.
-
-            Args:
-              seq_len: Positions of the block's input, a square grid.
-              batch_size: Images in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes and ownership.
-
-            """
-            _, side_out = _sides(seq_len, self.stride)
-            return super().cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ) + _scale_cost(self.channels_out, batch_size * side_out**2, dtype)
-
     def __init__(self, config: Config) -> None:
         super().__init__(config)
         self.gate = nn.Parameter(torch.full((1,), config.gate))
@@ -271,8 +157,7 @@ class StochasticDepthBlock(BasicBlock):
     num_layers) * (1 - survival_last)``, decided by one ``torch.rand(1)``
     draw from the global generator after the shortcut runs, so every training
     forward takes exactly one draw. In evaluation the branch is scaled by that
-    probability instead. The cost is the basic block's: the surviving path. As
-    a ``ResNet`` template it numbers its own copies through
+    probability instead. As a ``ResNet`` template it numbers its own copies through
     :meth:`Config.place`, so one config serves any depth.
 
     References:
@@ -362,37 +247,3 @@ class StochasticDepthBlock(BasicBlock):
             )
             return self.act(h + shortcut)
         return self.act(shortcut)
-
-
-def _sides(seq_len: int, stride: int) -> tuple[int, int]:
-    """Return the side of a square input grid and of the strided output grid."""
-    side = math.isqrt(seq_len)
-    if side * side != seq_len:
-        raise ValueError(f"A block needs a square input grid; got {seq_len}.")
-    return side, (side - 1) // stride + 1
-
-
-def _scale_cost(channels: int, rows: int, dtype: torch.dtype | None) -> Cost:
-    """Cost multiplying a ``(rows, channels)`` branch by one learned scalar."""
-    return elementwise_cost(
-        primal=channels * rows,
-        adjoint=2 * channels * rows,
-        channels=channels,
-        params=1,
-        rows=rows,
-        dtype=dtype,
-    )
-
-
-def _sum_cost(channels: int, rows: int, dtype: torch.dtype | None) -> Cost:
-    """Cost adding the shortcut to the branch; the gradient passes through unchanged."""
-    return elementwise_cost(
-        primal=channels * rows,
-        adjoint=0,
-        channels=channels,
-        inputs=2,
-        adjoint_inputs=0,
-        adjoint_outputs=0,
-        rows=rows,
-        dtype=dtype,
-    )

@@ -9,17 +9,18 @@ from torch import Tensor, nn
 import pytest
 import torch
 
+from priml.cost import cost
 from priml.model.conv import Conv2d, ConvTranspose2d
 from priml.model.custom_types import ChannelsInOutConfig
 from priml.model.norm import BatchNorm2d
 from priml.model.special import Dropout2d
 from priml.model.swiglu import elu
 from priml.model.vnet import ConvNorm, VNet, VNetDown, VNetInput, VNetOutput, VNetUp
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
-    from configgle import Fig
+    from configgle import Fig, Makeable
 
 
 def _config() -> VNet.Config:
@@ -202,9 +203,9 @@ def test_down_stage_dropout_is_applied_before_refinement() -> None:
     "component",
     ["conv", "input", "down", "transpose", "output", "network"],
 )
-def test_costs_count_actual_geometry_and_owned_state(component: str) -> None:
+def test_components_are_placed_and_trace(component: str) -> None:
     channels, grid = 3, (6, 10)
-    config: object
+    config: Makeable[nn.Module]
     if component == "conv":
         config = ConvNorm.Config(channels_in=channels, channels_out=5)
     elif component == "input":
@@ -224,32 +225,24 @@ def test_costs_count_actual_geometry_and_owned_state(component: str) -> None:
         config = VNet.Config(channels_in=channels, channels_out=5)
         config.channels_hidden = (6, 8, 10, 12, 14)
         grid = (16, 32)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, channels, *grid, requires_grad=True),
-        input_grid=grid,
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    module = config.make()
+    inputs = torch.randn(2, channels, *grid, requires_grad=True)
+    assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, inputs)
 
 
-def test_skip_decoder_cost_counts_both_inputs() -> None:
+def test_skip_decoder_is_placed_and_traces() -> None:
     config = VNetUp.Config(
         channels_in=11,
         channels_skip=7,
         dropout=Dropout2d.Config(p=0.2),
     )
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: (
-            torch.randn(2, 11, 3, 5, requires_grad=True),
-            torch.randn(2, 7, 6, 10, requires_grad=True),
-        ),
-        run=_run_up,
-        input_grid=(3, 5),
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    module = config.make()
+    x = torch.randn(2, 11, 3, 5, requires_grad=True)
+    skip = torch.randn(2, 7, 6, 10, requires_grad=True)
+    traced = cost(config, x, keywords={"skip": skip})
+    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, (x, skip), _run_up)
 
 
 def _run_up(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:

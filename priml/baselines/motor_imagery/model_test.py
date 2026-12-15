@@ -1,4 +1,4 @@
-"""Construction, costing, and the init-and-forward golden of the EEG networks."""
+"""Construction, tracing, and the init-and-forward golden of the EEG networks."""
 
 from __future__ import annotations
 
@@ -16,16 +16,16 @@ from priml.baselines.motor_imagery.model import (
     ShallowConvNet,
 )
 from priml.baselines.motor_imagery.testing import compare_record, model_record
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.model.conv import Conv2d
 from priml.model.linear import Linear
 from priml.model.norm import BatchNorm2d
 from priml.model.pool import AvgPool2d
-from priml.model.special import Dropout, Identity
+from priml.model.special import Dropout
 from priml.model.squeeze_excitation import SqueezeExcitation
 from priml.model.swiglu import elu, relu
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import (
     PinnedRandom,
     assert_tensor_golden_part,
@@ -128,7 +128,7 @@ def test_projection_respects_an_explicit_child_initializer(
     [MultiScaleEEGNet, ShallowConvNet, AttentionEEGNet],
 )
 @pytest.mark.parametrize("change", ["conv_bias", "normalization", "projection"])
-def test_configured_child_parameter_ownership_is_costed(
+def test_configured_child_parameter_ownership_is_traced(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
     change: str,
 ) -> None:
@@ -150,24 +150,12 @@ def test_configured_child_parameter_ownership_is_costed(
     resolved = cfg.finalized()
     model = resolved.make()
     expected = sum(parameter.numel() for parameter in model.parameters())
-    assert cost(resolved, seq_len=100, batch_size=4, dtype=None).params == expected
-
-
-def test_default_gate_cost_respects_both_child_linear_biases() -> None:
-    cfg = _as(AttentionEEGNet.Config().gate, SqueezeExcitation.Config)
-    cfg.channels_in = 5
-    cfg.channels_hidden = 1
-    _as(cfg.fc1, Linear.Config).bias = True
-    _as(cfg.fc2, Linear.Config).bias = True
-    resolved = cfg.finalized()
-    counted = cost(resolved, seq_len=4, batch_size=3, dtype=None)
-    assert counted.params == sum(
-        parameter.numel() for parameter in resolved.make().parameters()
-    )
+    # EEG convolutions require one input plane.
+    assert cost(resolved, torch.randn(4, 1, 3, 100)).params == expected
 
 
 class IdentityPool(torch.nn.Identity):
-    """Declare identity geometry and cost for an injected spatial transform."""
+    """Declare identity geometry for an injected spatial transform."""
 
     def reset_parameters(self) -> None:
         """Retain the stateless identity transform."""
@@ -179,11 +167,6 @@ class IdentityPool(torch.nn.Identity):
             """Return the input grid unchanged."""
             return input_grid
 
-        def cost(self, **kwargs: object) -> Cost:
-            """Perform no work and own no parameters."""
-            del kwargs
-            return Cost()
-
     def __init__(self, config: Config) -> None:
         del config
         super().__init__()
@@ -194,7 +177,7 @@ class IdentityPool(torch.nn.Identity):
     [MultiScaleEEGNet, ShallowConvNet, AttentionEEGNet],
 )
 @pytest.mark.parametrize("kind", ["identity", "average"])
-def test_injected_pool_geometry_sizes_the_projection_and_cost(
+def test_injected_pool_geometry_sizes_the_projection(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
     kind: str,
 ) -> None:
@@ -220,30 +203,14 @@ def test_injected_pool_geometry_sizes_the_projection_and_cost(
     resolved = cfg.finalized()
     model = resolved.make()
     # EEG convolutions require one input plane.
-    media = torch.randn(4, 1, 3, 100)
+    media = torch.randn(4, 1, 3, 100, requires_grad=True)
     assert model(media).shape == (4, 2)
-    assert_cost_matches_torch(
-        resolved,
-        build_input=media.requires_grad_,
-        seq_len=100,
-        batch_size=4,
-        dtype=None,
-    )
-
-
-@pytest.mark.parametrize("kind", ["identity", "zero_probability"])
-def test_disabling_dropout_removes_its_analytical_work(kind: str) -> None:
-    cfg = ShallowConvNet.Config(3, 2)
-    cfg.num_samples = 100
-    cfg.channels_hidden = 2
-    before = cost(cfg.finalized(), seq_len=100, batch_size=4, dtype=None)
-    cfg.drop = Identity.Config() if kind == "identity" else Dropout.Config(p=0)
-    after = cost(cfg.finalized(), seq_len=100, batch_size=4, dtype=None)
-    assert after["flops", "elementwise"].sum() < before["flops", "elementwise"].sum()
+    assert cost(resolved, media).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, media)
 
 
 @pytest.mark.parametrize("model_type", [MultiScaleEEGNet, AttentionEEGNet])
-def test_activation_slot_sets_the_nonlinearity_and_its_cost(
+def test_activation_slot_sets_the_nonlinearity(
     model_type: type[MultiScaleEEGNet | AttentionEEGNet],
 ) -> None:
     cfg = _small(model_type)
@@ -253,15 +220,10 @@ def test_activation_slot_sets_the_nonlinearity_and_its_cost(
     media = torch.randn(4, 1, 3, 100)
     with host_agnostic_numerics(), PinnedRandom():
         baseline_model = cfg.make().eval()
-    baseline = cost(cfg.finalized(), seq_len=100, batch_size=4, dtype=None)
     cfg.activation = relu
     with host_agnostic_numerics(), PinnedRandom():
         swapped_model = cfg.make().eval()
-    swapped = cost(cfg.finalized(), seq_len=100, batch_size=4, dtype=None)
     assert not torch.equal(baseline_model(media), swapped_model(media))
-    assert (
-        swapped["flops", "elementwise"].sum() < baseline["flops", "elementwise"].sum()
-    )
 
 
 def test_activation_slot_accepts_a_config_building_a_module() -> None:
@@ -344,6 +306,42 @@ def test_gate_bottleneck_is_the_integer_reduction_of_its_position_width(
     "model_type",
     [MultiScaleEEGNet, ShallowConvNet, AttentionEEGNet],
 )
+def test_constructor_warms_the_features_with_exactly_one_window(
+    model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
+) -> None:
+    class RecordingDrop(torch.nn.Module):
+        """Pass features through, recording the shape of each call."""
+
+        class Config(Fig["RecordingDrop"]):
+            """Nothing to configure."""
+
+        def __init__(self, config: Config) -> None:
+            del config
+            super().__init__()
+            self.shapes: list[tuple[int, ...]] = []
+
+        @override
+        def forward(self, media: torch.Tensor) -> torch.Tensor:
+            self.shapes.append(tuple(media.shape))
+            return media
+
+    cfg = _small(model_type)
+    if isinstance(cfg, ShallowConvNet.Config):
+        cfg.drop = RecordingDrop.Config()
+    else:
+        assert isinstance(cfg, (MultiScaleEEGNet.Config, AttentionEEGNet.Config))
+        cfg.drop2 = RecordingDrop.Config()
+    model = cfg.make()
+    last = model.drop if isinstance(model, ShallowConvNet) else model.drop2
+    assert isinstance(last, RecordingDrop)
+    # Each network's __init__ warms its features on a single zero window.
+    assert [shape[0] for shape in last.shapes] == [1]
+
+
+@pytest.mark.parametrize(
+    "model_type",
+    [MultiScaleEEGNet, ShallowConvNet, AttentionEEGNet],
+)
 def test_constructor_dummy_updates_every_batch_norm_running_buffer(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
 ) -> None:
@@ -391,7 +389,7 @@ def test_model_init_and_forward_match_golden(
     "model_type",
     [MultiScaleEEGNet, ShallowConvNet, AttentionEEGNet],
 )
-def test_complete_model_cost_matches_dispatched_products_and_parameters(
+def test_complete_model_traces_and_places_its_forward(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
 ) -> None:
     cfg = model_type.Config(3, 8)
@@ -401,71 +399,23 @@ def test_complete_model_cost_matches_dispatched_products_and_parameters(
         cfg.channels_projection = 7
     if isinstance(cfg, AttentionEEGNet.Config):
         cfg.reduction = 2
-    counted = assert_cost_matches_torch(
-        cfg,
-        # All three model __init__ methods fix one input plane; their _features
-        # methods derive the pooling widths and depthwise channel ties.
-        build_input=lambda: torch.randn(5, 1, 3, 100, requires_grad=True),
-        seq_len=100,
-        batch_size=5,
-        dtype=None,
-    )
-    assert counted.params_active == counted.params
-    for phase in ("primal", "adjoint"):
-        for kernel in ("matmul", "elementwise", "reduction"):
-            assert counted["flops", phase, kernel].sum() > 0
-            assert counted["bytes", phase, kernel].sum() > 0
+    # All three model __init__ methods fix one input plane; their _features
+    # methods derive the pooling widths and depthwise channel ties.
+    media = torch.randn(5, 1, 3, 100, requires_grad=True)
+    model = cfg.make()
+    assert cost(cfg, media).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, media)
 
 
-def test_default_gate_cost_matches_dispatched_products_and_parameters() -> None:
+def test_default_gate_traces_and_places_its_forward() -> None:
     cfg = _as(AttentionEEGNet.Config().gate, SqueezeExcitation.Config)
     cfg.channels_in = 5
     cfg.channels_hidden = 2
-    counted = assert_cost_matches_torch(
-        cfg,
-        # SqueezeExcitation.forward requires collapsed spatial height one.
-        build_input=lambda: torch.randn(3, 5, 1, 4, requires_grad=True),
-        seq_len=4,
-        batch_size=3,
-        dtype=torch.float32,
-    )
-    assert counted.params == counted.params_active == 20
-    assert counted["flops", "primal", "reduction"].sum() == 45
-    assert counted["flops", "adjoint", "elementwise"].sum() == 291
-
-
-def test_overlapping_pool_cost_counts_covered_positions_before_unused_tail() -> None:
-    cfg = ShallowConvNet.Config(3, 4)
-    cfg.channels_hidden = 2
-    cfg.num_samples = 139
-    counted = cost(cfg.finalized(), seq_len=139, batch_size=5, dtype=None)
-    assert counted["flops", "adjoint", "reduction"].sum() == (
-        2 * (5 * 2 * 115 - 2) + 4 * (5 * 115 - 1) + 5 * 2 * (3 * 75 - 105) + 4 * (5 - 1)
-    )
-
-
-def test_attention_cost_requires_the_injected_gate_to_price_itself() -> None:
-    cfg = AttentionEEGNet.Config(8, 2)
-    cfg.channels_in = 3
-    cfg.channels_hidden = 2
-    cfg.channels_projection = 3
-    cfg.num_samples = 100
-    cfg.gate = DerivedGate.Config()
-    with pytest.raises(TypeError, match=r"DerivedGate\.Config has no cost"):
-        cost(cfg.finalized(), seq_len=100, batch_size=2, dtype=None)
-
-
-@pytest.mark.parametrize(
-    "model_type",
-    [MultiScaleEEGNet, ShallowConvNet, AttentionEEGNet],
-)
-def test_projection_cost_rejects_a_different_temporal_geometry(
-    model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
-) -> None:
-    cfg = model_type.Config(3, 4)
-    cfg.num_samples = 500
-    with pytest.raises(ValueError, match="sequence length must match num_samples"):
-        cost(cfg.finalized(), seq_len=100, batch_size=2, dtype=None)
+    # SqueezeExcitation.forward requires collapsed spatial height one.
+    media = torch.randn(3, 5, 1, 4, requires_grad=True)
+    gate = cfg.make()
+    assert cost(cfg, media).params == sum(p.numel() for p in gate.parameters())
+    assert_forward_placed(gate, media)
 
 
 if __name__ == "__main__":

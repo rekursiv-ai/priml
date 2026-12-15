@@ -12,7 +12,8 @@ import torch
 from priml.baselines.etth1.model import ReferenceLinear
 from priml.baselines.etth1.projections import LowRankProjection
 from priml.baselines.etth1.testing import tiny_config
-from priml.testing.cost import assert_cost_matches_torch
+from priml.cost import cost
+from priml.testing.devices import assert_forward_placed
 
 
 def test_projection_starts_at_the_window_mean() -> None:
@@ -44,7 +45,7 @@ def test_projection_matches_composed_weights_and_gradients() -> None:
         torch.testing.assert_close(actual_value, expected_value)
 
 
-def test_injected_layers_own_their_weights_and_costs() -> None:
+def test_injected_layers_own_their_weights() -> None:
     cfg = LowRankProjection.Config(5, 3, channels_hidden=2)
     cfg.proj_in = ReferenceLinear.Config(bias=True)
     cfg.proj_out = ReferenceLinear.Config(bias=False)
@@ -55,30 +56,19 @@ def test_injected_layers_own_their_weights_and_costs() -> None:
     assert model.proj_out.bias is None
     assert (model.proj_in.in_features, model.proj_in.out_features) == (5, 2)
     assert (model.proj_out.in_features, model.proj_out.out_features) == (2, 3)
-    result = assert_cost_matches_torch(
-        cfg,
-        build_input=lambda: torch.randn(2, 4, 5, requires_grad=True),
-        seq_len=4,
-        batch_size=2,
-        dtype=torch.float32,
-    )
-    assert result.params == 5 * 2 + 2 + 2 * 3
+    x = torch.randn(2, 4, 5, requires_grad=True)
+    assert cost(cfg, x).params == 5 * 2 + 2 + 2 * 3
+    assert_forward_placed(model, x)
 
 
-def test_compact_model_cost_matches_its_training_graph() -> None:
+def test_compact_model_traces_on_meta_and_keeps_its_devices() -> None:
     cfg = tiny_config().model
     cfg.seasonal = LowRankProjection.Config(channels_hidden=2)
     cfg.trend = LowRankProjection.Config(channels_hidden=2)
-    result = assert_cost_matches_torch(
-        cfg,
-        build_input=lambda: torch.randn(2, 5, 4, requires_grad=True),
-        seq_len=5,
-        batch_size=2,
-        dtype=torch.float32,
-    )
-    assert result.params_active == 2 * (5 * 2 + 2 * 3 + 3)
-    assert result.params == result.params_active + (5 + 1) * 3
-    assert result["flops", "primal", "matmul"].sum() == 2 * 2 * 2 * 4 * (5 * 2 + 2 * 3)
+    x = torch.randn(2, 5, 4, requires_grad=True)
+    model = cfg.make()
+    assert cost(cfg, x).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, x)
 
 
 @pytest.mark.parametrize(

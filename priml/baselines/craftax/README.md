@@ -441,7 +441,7 @@ differ.
 | `data.py` | The loop's cadence: one tick per epoch |
 | `policies/` | The other policies: exp002's encoder, exp010's MLPs, the GRU, PQN and GTrXL |
 | `learners/` | The other learners, frontier practice and self-imitation |
-| `lib/` | PufferLib's kernel arithmetic, Adam, typed array reads, cost helpers |
+| `lib/` | PufferLib's kernel arithmetic, Adam, typed array reads |
 | `world_model/` | The world model, its full loop and the frozen feature; its own README |
 | `ghosts/` | The blog post's ghost overlay; `ghosts/FORMAT.md` |
 | `scripts/` | The references the game's kernels are checked against, and the joint world-model smoke |

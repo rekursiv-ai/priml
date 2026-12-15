@@ -10,10 +10,11 @@ import pytest
 import torch
 
 from priml.baselines.craftax.policies.rnn import ActorCriticRNN
+from priml.cost import cost
 from priml.model.linear import Linear
 from priml.model.swiglu import relu
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 BATCH: Final = 2
@@ -253,41 +254,19 @@ def test_a_feature_is_refused() -> None:
         )
 
 
-def test_the_cost_prices_the_window_as_torch_runs_it() -> None:
-    """The cell runs per step; its first step's state, the window's carry, has no gradient."""
-    analytical = assert_cost_matches_torch(
-        _tiny(),
-        build_input=lambda: (
-            torch.randn(BATCH, TIME, OBSERVATION),
-            # One layer: ``ActorCriticRNN.initial_state`` carries the cell's one state.
-            torch.randn(1, BATCH, WIDTH),
-            (torch.rand(BATCH, TIME) < 0.3).float(),
-        ),
-        run=_window_sum,
-        seq_len=TIME,
-        batch_size=BATCH,
-        dtype=None,
+def test_the_window_is_placed_and_the_step_traces() -> None:
+    config = _tiny()
+    inputs = (
+        torch.randn(BATCH, TIME, OBSERVATION),
+        # One layer: ``ActorCriticRNN.initial_state`` carries the cell's one state.
+        torch.randn(1, BATCH, WIDTH),
+        (torch.rand(BATCH, TIME) < 0.3).float(),
     )
-    rows = BATCH * TIME
-    # The embedding's weight gradient alone; the cell's two products per step,
-    # the first state's weight gradient alone; two heads of two hidden layers.
-    embedding = 2 * 2 * rows * OBSERVATION * WIDTH
-    gates = 2 * BATCH * WIDTH * 3 * WIDTH
-    cell = 3 * gates * TIME + 3 * gates * (TIME - 1) + 2 * gates
-    heads = 3 * 2 * rows * WIDTH * (2 * 2 * WIDTH + ACTIONS + 1)
-    assert analytical["flops", "matmul"].sum() == embedding + cell + heads
-    # Biases: the embedding's, both gates' every step, each head layer's and
-    # output's. Per unit and row: the ReLUs after the embedding and the four
-    # hidden head layers, the reset, then eleven in the cell, seventeen back.
-    biases = rows * (WIDTH + 2 * 3 * WIDTH + 2 * 2 * WIDTH + ACTIONS + 1)
-    units = rows * WIDTH
-    assert analytical["flops", "primal", "elementwise"].sum() == biases + units * (
-        1 + 2 * 2 + 1 + 11
-    )
-    assert analytical["flops", "adjoint", "elementwise"].sum() == units * (
-        1 + 2 * 2 + 1 + 17
-    )
-    assert analytical.bytes_state == 4 * BATCH * WIDTH
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    traced = cost(config, torch.randn(BATCH, OBSERVATION), torch.randn(BATCH, WIDTH))
+    assert traced.params == params
+    assert_forward_placed(module, inputs, _window_sum)
 
 
 def _window_sum(model: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:

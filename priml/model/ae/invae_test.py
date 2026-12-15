@@ -21,14 +21,14 @@ from treekle import json_loads, to_plain
 import pytest
 import torch
 
-from priml.cost import KERNELS, PHASES, cost
+from priml.cost import cost
 from priml.math.probability import weyl_randint
 from priml.model.ae.checkpoint import HubFile, LocalFile
 from priml.model.ae.distribution import DiagonalGaussian
-from priml.model.ae.invae import INVAE, Decoder, Encoder, remap_hf_state_dict
+from priml.model.ae.invae import INVAE, remap_hf_state_dict
 from priml.model.ae.latent_norm import ScaleLatents
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -269,9 +269,12 @@ def test_either_half_can_be_left_out() -> None:
     decoder = decode_only.make()
     assert encoder.decoder is None
     assert decoder.encoder is None
-    with pytest.raises(ValueError, match="without a decoder"):
+    with pytest.raises(ValueError, match=r"^This INVAE was built without a decoder\.$"):
         _ = encoder.decode(torch.zeros(3, 2, 8, 6))
-    with pytest.raises(ValueError, match="without an encoder"):
+    with pytest.raises(
+        ValueError,
+        match=r"^This INVAE was built without an encoder\.$",
+    ):
         _ = decoder.encode(_image())
 
 
@@ -329,6 +332,21 @@ def test_encode_refuses_a_float_image() -> None:
         _ = tiny().make().encode(torch.rand(2, 3, 16, 12))
 
 
+def test_every_norm_takes_its_half_s_epsilon() -> None:
+    config = tiny()
+    assert config.encoder is not None
+    assert config.decoder is not None
+    config.encoder.eps = 1e-4
+    config.decoder.eps = 1e-3
+    model = config.make()
+    assert model.encoder is not None
+    assert model.decoder is not None
+    for half, eps in ((model.encoder, 1e-4), (model.decoder, 1e-3)):
+        norms = [m for m in half.modules() if isinstance(m, nn.GroupNorm)]
+        assert norms
+        assert {norm.eps for norm in norms} == {eps}
+
+
 def test_train_leaves_the_frozen_model_in_eval_mode() -> None:
     model = tiny().make()
     _ = model.train()
@@ -353,7 +371,10 @@ def test_rejects_halves_that_disagree_on_the_latent() -> None:
     config = tiny()
     assert config.decoder is not None
     config.decoder.channels_latent = 3
-    with pytest.raises(ValueError, match="channels_latent"):
+    with pytest.raises(
+        ValueError,
+        match=r"^The encoder and decoder disagree on channels_latent\.$",
+    ):
         _ = config.make()
 
 
@@ -363,7 +384,13 @@ def test_rejects_halves_that_disagree_on_the_grid() -> None:
     assert config.decoder is not None
     config.decoder.channels_hidden = (2, 4, 4)
     config.decoder.attention = (False, True, True)
-    with pytest.raises(ValueError, match="stages"):
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"^The encoder and decoder disagree on their number of stages, so the "
+            r"decoder would not return image_size\.$"
+        ),
+    ):
         _ = config.make()
 
 
@@ -384,10 +411,18 @@ def test_each_half_refuses_attention_without_one_entry_per_stage(
 @pytest.mark.parametrize(
     ("field", "value", "match"),
     [
-        ("_class_name", "AutoencoderTiny", "AutoencoderKL"),
-        ("act_fn", "gelu", "silu"),
-        ("use_quant_conv", False, "use_quant_conv"),
-        ("down_block_types", ["CrossAttnDownBlock2D"], "down_block_types"),
+        (
+            "_class_name",
+            "AutoencoderTiny",
+            r"^Expected _class_name 'AutoencoderKL', got 'AutoencoderTiny'\.$",
+        ),
+        ("act_fn", "gelu", r"^Only the swish \(silu\) AutoencoderKL is supported\.$"),
+        ("use_quant_conv", False, r"^use_quant_conv=false is unsupported\.$"),
+        (
+            "down_block_types",
+            ["CrossAttnDownBlock2D"],
+            r"^Unsupported down_block_types: \['CrossAttnDownBlock2D'\]\.$",
+        ),
     ],
 )
 def test_from_hf_refuses_an_architecture_it_does_not_build(
@@ -498,238 +533,31 @@ def _to_diffusers(state: dict[str, Tensor], *, half: str) -> dict[str, Tensor]:
     return out
 
 
-def test_cost_matches_torch_for_a_forward_round_trip() -> None:
-    analytical = assert_cost_matches_torch(
-        tiny(),
-        build_input=_image,
-        run=_round_trip_decode,
-        batch_size=2,
-        dtype=None,
-    )
-    assert analytical["adjoint"].sum() == 0
-    assert analytical["flops", "primal", "elementwise"].sum() > 0
+@pytest.mark.parametrize(
+    ("half", "shape"),
+    [("encoder", (5, 3, 8, 8)), ("decoder", (3, 2, 4, 4))],
+)
+def test_each_half_places_its_forward_and_traces_on_meta(
+    half: str,
+    shape: tuple[int, ...],
+) -> None:
+    config = tiny()
+    selected = config.encoder if half == "encoder" else config.decoder
+    assert selected is not None
+    module = selected.make()
+    params = sum(p.numel() for p in module.parameters())
+    inputs = torch.randn(shape, requires_grad=True)
+    assert_forward_placed(module, inputs)
+    assert cost(selected, inputs).params == params
 
 
-def test_cost_prices_the_pixel_maps_at_the_configured_channels() -> None:
-    """Grayscale in: the uint8 read and the float maps cover one channel, not three."""
-    rgb, gray = tiny(), tiny()
-    assert gray.encoder is not None
-    gray.encoder.channels_in = 1
-    rgb_cost, gray_cost = (
-        cost(config, batch_size=2, dtype=None) for config in (rgb, gray)
-    )
-    pixels = 2 * 16 * 16
-    key = ("bytes", "primal", "elementwise", torch.uint8)
-    assert rgb_cost[key] - gray_cost[key] == 2 * pixels
+def test_round_trip_places_its_forward() -> None:
+    assert_forward_placed(tiny().make(), _image(), _round_trip_decode)
 
 
 def _round_trip_decode(module: nn.Module, image: Tensor) -> Tensor:
     assert isinstance(module, INVAE)
     return module.decode(module.encode(image).sample())
-
-
-def test_cost_params_are_every_parameter() -> None:
-    config = tiny()
-    model = config.make()
-    analytical = cost(config.copy_tree().finalize(), batch_size=2, dtype=None)
-    assert analytical.params == sum(p.numel() for p in model.parameters())
-
-
-def test_published_cost_is_linear_in_batch_size() -> None:
-    """The pinned FLOPs are torch's for one 256px image through the published build."""
-    config = INVAE.Config().copy_tree().finalize()
-    one = cost(config, batch_size=1, dtype=torch.bfloat16)
-    two = cost(config, batch_size=2, dtype=torch.bfloat16)
-    assert one["flops", "primal", "matmul", torch.bfloat16] == 390_131_613_696
-    assert one.params == 69_836_067
-    assert two["flops"] == one["flops"].tile(2)
-
-
-def test_half_costs_preserve_dtype_in_every_silo() -> None:
-    for half in (Encoder.Config(), Decoder.Config()):
-        half.channels_hidden = (4, 6)
-        half.attention = (False, True)
-        half.num_groups = 2
-        half.channels_latent = 5
-        half.blocks_per_stage = 2
-        half.checkpoint = None
-        single, double = (
-            cost(half, input_grid=6, batch_size=3, dtype=dtype)
-            for dtype in (torch.float32, torch.float64)
-        )
-        assert single.params == double.params > 0
-        assert single.params_active == double.params_active == single.params
-        assert single.only(torch.float32).cells == single.cells
-        assert double.only(torch.float64).cells == double.cells
-        for phase in PHASES:
-            for kernel in KERNELS:
-                assert (
-                    single["flops", phase, kernel, torch.float32]
-                    == double["flops", phase, kernel, torch.float64]
-                )
-                assert (
-                    2 * single["bytes", phase, kernel, torch.float32]
-                    == double["bytes", phase, kernel, torch.float64]
-                )
-
-
-def test_half_cost_group_count_changes_normalization_statistics() -> None:
-    config = Encoder.Config()
-    config.channels_hidden = (4,)
-    config.attention = (False,)
-    config.blocks_per_stage = 1
-    config.num_groups = 2
-    before = cost(config, input_grid=6, batch_size=3, dtype=torch.float32)
-    config.num_groups = 4
-    after = cost(config, input_grid=6, batch_size=3, dtype=torch.float32)
-    groups_added = 8 * 3 * (4 - 2)
-    assert (
-        after["flops", "primal", "elementwise", torch.float32]
-        - before["flops", "primal", "elementwise", torch.float32]
-    ) == 4 * groups_added
-    assert (
-        before["flops", "primal", "reduction", torch.float32]
-        - after["flops", "primal", "reduction", torch.float32]
-    ) == 2 * groups_added
-
-
-def test_half_cost_extra_residual_has_binary_operand_traffic() -> None:
-    config = Encoder.Config()
-    config.channels_hidden = (4,)
-    config.attention = (False,)
-    config.num_groups = 2
-    elements, groups, channels = 3 * 4 * 6 * 6, 3 * 2, 4
-    for dtype in (torch.float32, torch.float64):
-        config.blocks_per_stage = 1
-        before = cost(config, input_grid=6, batch_size=3, dtype=dtype)
-        config.blocks_per_stage = 2
-        after = cost(config, input_grid=6, batch_size=3, dtype=dtype)
-        assert (
-            after["flops", "primal", "elementwise", dtype]
-            - before["flops", "primal", "elementwise", dtype]
-        ) == 23 * elements + 8 * groups
-        assert (
-            after["bytes", "primal", "elementwise", dtype]
-            - before["bytes", "primal", "elementwise", dtype]
-        ) == (33 * elements + 6 * channels + 20 * groups) * dtype.itemsize
-
-
-def test_half_cost_attention_has_binary_operand_and_softmax_traffic() -> None:
-    config = Encoder.Config()
-    config.channels_hidden = (4,)
-    config.blocks_per_stage = 1
-    config.num_groups = 2
-    batch, channels, positions, groups = 3, 4, 6 * 6, 3 * 2
-    elements = batch * channels * positions
-    for dtype in (torch.float32, torch.float64):
-        config.attention = (False,)
-        before = cost(config, input_grid=6, batch_size=batch, dtype=dtype)
-        config.attention = (True,)
-        after = cost(config, input_grid=6, batch_size=batch, dtype=dtype)
-        assert (
-            after["flops", "primal", "elementwise", dtype]
-            - before["flops", "primal", "elementwise", dtype]
-        ) == 10 * elements + 4 * groups + 4 * batch * positions * positions
-        assert (
-            after["bytes", "primal", "elementwise", dtype]
-            - before["bytes", "primal", "elementwise", dtype]
-        ) == (
-            13 * elements
-            + 6 * channels
-            + 10 * groups
-            + batch * positions * (8 * positions + 2)
-        ) * dtype.itemsize
-
-
-def test_two_stage_half_costs_include_padding_and_interpolation_traffic() -> None:
-    batch, channels, coarse, fine, latent, output = 2, 4, 3, 6, 5, 3
-    groups = batch * 2
-    small, large = batch * channels * coarse**2, batch * channels * fine**2
-    residual_small = 33 * small + 6 * channels + 20 * groups
-    residual_large = 33 * large + 6 * channels + 20 * groups
-    attention_small = (
-        13 * small
-        + 6 * channels
-        + 10 * groups
-        + batch * coarse**2 * (8 * coarse**2 + 2)
-    )
-    for half in (Encoder.Config(), Decoder.Config()):
-        # Equal stage widths are supported by Encoder and Decoder constructors.
-        half.channels_hidden = (channels, channels)
-        half.attention = (False, False)
-        half.blocks_per_stage = 1
-        half.num_groups = 2
-        half.channels_latent = latent
-        if isinstance(half, Encoder.Config):
-            side = fine
-            expected = (
-                2 * channels
-                + residual_large
-                + 3 * residual_small
-                + attention_small
-                + 10 * small
-                + 2 * channels
-                + 10 * groups
-                + 5 * small
-                + 4 * latent
-                + batch * channels * (fine**2 + (fine + 1) ** 2)
-            )
-        else:
-            side = coarse
-            expected = (
-                latent
-                + 2 * channels
-                + output
-                + 3 * residual_small
-                + attention_small
-                + 5 * small
-                + residual_large
-                + 10 * large
-                + 2 * channels
-                + 10 * groups
-                + 5 * large
-            )
-        for dtype in (torch.float32, torch.float64):
-            analytical = cost(half, input_grid=side, batch_size=batch, dtype=dtype)
-            assert analytical["bytes", "primal", "elementwise", dtype] == (
-                expected * dtype.itemsize
-            )
-
-
-def test_round_trip_cost_adds_only_pixel_and_posterior_maps() -> None:
-    config = tiny()
-    assert config.encoder is not None
-    assert config.decoder is not None
-    config.image_size = 6
-    config.encoder.channels_in = 4
-    config.decoder.channels_out = 5
-    config.encoder.channels_latent = config.decoder.channels_latent = 7
-    batch = 2
-    pixels_in = batch * 4 * 6 * 6
-    pixels_out = batch * 5 * 6 * 6
-    latents = batch * 7 * 3 * 3
-    full = cost(config, batch_size=batch, dtype=torch.float32)
-    halves = cost(
-        config.encoder,
-        input_grid=6,
-        batch_size=batch,
-        dtype=torch.float32,
-    ) + cost(config.decoder, input_grid=3, batch_size=batch, dtype=torch.float32)
-    expected: dict[tuple[object, ...], int] = {
-        ("flops", "primal", "elementwise", torch.float32): (
-            2 * pixels_in + 6 * latents + 4 * pixels_out
-        ),
-        ("bytes", "primal", "elementwise", torch.float32): (
-            4 * (5 * pixels_in + 13 * latents + 6 * pixels_out)
-        ),
-        ("bytes", "primal", "elementwise", torch.uint8): pixels_in,
-    }
-    primal = halves.only("primal")
-    for key in full.cells.keys() | primal.cells.keys() | expected.keys():
-        assert full.cells.get(key, 0) - primal.cells.get(key, 0) == expected.get(key, 0)
-    assert full.params == halves.params
-    assert full.params_active == halves.params_active
-    assert full["adjoint"].sum() == 0
 
 
 def test_invae_config_pprint() -> None:
@@ -739,17 +567,35 @@ def test_invae_config_pprint() -> None:
 def test_config_needs_a_half_for_its_latent_shape() -> None:
     config = tiny()
     config.encoder = config.decoder = None
-    with pytest.raises(ValueError, match="needs an encoder or a decoder"):
+    with pytest.raises(
+        ValueError,
+        match=r"^INVAE\.Config needs an encoder or a decoder\.$",
+    ):
         _ = config.latent_shape()
-    with pytest.raises(ValueError, match="needs an encoder or a decoder"):
+    with pytest.raises(ValueError, match=r"^INVAE needs an encoder or a decoder\.$"):
         _ = config.make()
 
 
-def test_cost_needs_both_halves() -> None:
+@pytest.mark.parametrize("dropped", ["encoder", "decoder"])
+def test_either_half_alone_gives_the_latent_shape(dropped: str) -> None:
     config = tiny()
-    config.decoder = None
-    with pytest.raises(ValueError, match="prices both halves"):
-        _ = config.cost(batch_size=1, dtype=None)
+    if dropped == "encoder":
+        config.encoder = None
+    else:
+        config.decoder = None
+    assert config.latent_shape() == (2, 16 // 2, 16 // 2)
+
+
+def test_from_hf_reads_the_pixel_channels_of_each_half() -> None:
+    hf = json_loads(
+        (_TESTDATA / "e2e_invae_hf_config.json").read_text(),
+        dict[str, object],
+    )
+    hf.update(in_channels=1, out_channels=4)
+    parsed = INVAE.Config.from_hf(hf)
+    assert parsed.encoder is not None
+    assert parsed.decoder is not None
+    assert (parsed.encoder.channels_in, parsed.decoder.channels_out) == (1, 4)
 
 
 if __name__ == "__main__":

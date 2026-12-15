@@ -15,9 +15,10 @@ from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.kvcache import KVCache, alloc_layer_cache
 from priml.model.attention.output_gate import OutputGate
 from priml.model.attention.rope import RoPE
+from priml.model.embedding import Embedding
 from priml.model.norm import RMSNorm
 from priml.testing.bfb import assert_bfb_against_golden, bfb_devices
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -76,6 +77,7 @@ def test_output_gate_cached():
     out = m(torch.randn(2, 8, 64), cache=cache)
 
     assert out.shape == (2, 8, 64)
+    assert m.gate_proj.depth_index == ((0, 1),)
     assert isinstance(m.inner, Attention)
     state = cache[m.inner.depth_index]
     assert isinstance(state, KVCache)
@@ -111,6 +113,22 @@ def test_output_gate_finalize_propagates():
     assert cfg.inner.channels_in == 128
 
 
+def test_output_gate_finalize_pushes_each_width_to_an_inner_that_infers_neither() -> (
+    None
+):
+    """The gate writes back into its own stream, so both inner widths are its own."""
+    cfg = OutputGate.Config()
+    cfg.channels_in = 8
+    cfg.inner = RMSNorm.Config()
+    normed = cfg.copy_tree().finalize()
+    assert isinstance(normed.inner, RMSNorm.Config)
+    assert normed.inner.channels_in == 8
+    cfg.inner = Embedding.Config()
+    table = cfg.copy_tree().finalize()
+    assert isinstance(table.inner, Embedding.Config)
+    assert (table.inner.channels_in, table.inner.channels_out) == (8, 8)
+
+
 def test_output_gate_geometry_rejects_an_unheaded_inner() -> None:
     """The gate mirrors its inner attention's geometry, never a stand-in."""
     cfg = OutputGate.Config(channels_in=8)
@@ -140,64 +158,33 @@ def test_output_gate_bfb(device: str) -> None:
     )
 
 
-def test_output_gate_cost_is_the_inner_plus_a_square_gate_matmul() -> None:
+def test_output_gate_around_attention_traces_and_places() -> None:
     config = OutputGate.Config(
         channels_in=16,
-        inner=Attention.Config(num_heads=2, channels_head=8),
+        inner=Attention.Config(
+            num_heads=2,
+            channels_head=8,
+            attn_kernel=SdpaNaive.Config(),
+        ),
     )
-    config.inner = Attention.Config(
-        num_heads=2,
-        channels_head=8,
-        attn_kernel=SdpaNaive.Config(),
-    )
-    model_cost = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 16, requires_grad=True),
-        seq_len=3,
-        batch_size=2,
-        dtype=None,
-    )
-    inner = cost(
-        config.copy_tree().finalize().inner,
-        seq_len=3,
-        batch_size=2,
-        dtype=None,
-    )
-    gate = 16 * 16
-    assert (
-        model_cost["flops", "primal", "matmul"].sum()
-        == inner["flops", "primal", "matmul"].sum() + 4 * 3 * gate
-    )
-    assert (
-        model_cost["flops", "adjoint", "matmul"].sum()
-        == inner["flops", "adjoint", "matmul"].sum() + 8 * 3 * gate
-    )
-    assert model_cost.params == inner.params + gate
-    assert model_cost.bytes_state == inner.bytes_state
+    module = config.make()
+    x = torch.randn(2, 3, 16)
+
+    assert cost(config, x).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, x)
 
 
-def test_output_gate_traffic_prices_projection_and_scalar_operands() -> None:
+@pytest.mark.parametrize("bias", [False, True])
+def test_output_gate_around_a_norm_traces_and_places(bias: bool) -> None:
     config = OutputGate.Config()
-    config.channels_in = 8
+    config.channels_in = 4
+    config.bias = bias
     config.inner = RMSNorm.Config()
-    config = config.copy_tree().finalize()
-    inner = cost(config.inner, seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    actual = config.cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    assert actual["bytes", "primal", "matmul"].sum() == 2 * (4 * 8 + 4 * 8 + 64)
-    assert (
-        actual["bytes", "primal", "elementwise"].sum()
-        - inner["bytes", "primal", "elementwise"].sum()
-        == 2 * 5 * 8 * 4
-    )
-    assert (
-        actual["bytes", "adjoint", "elementwise"].sum()
-        - inner["bytes", "adjoint", "elementwise"].sum()
-        == 2 * 12 * 8 * 4
-    )
-    wide = config.cost(seq_len=4, batch_size=1, dtype=None)
-    assert (
-        wide["bytes", torch.float32].sum() == actual["bytes", torch.bfloat16].sum() * 2
-    )
+    module = config.make()
+    x = torch.randn(2, 3, 4)
+
+    assert cost(config, x).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, x)
 
 
 def test_output_gate_allocates_one_logical_cache_slot() -> None:

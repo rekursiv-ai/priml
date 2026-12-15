@@ -15,6 +15,7 @@ from treekle import ReadError
 import pytest
 import torch
 
+from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.gated_attention import GatedAttention
 from priml.model.attention.kernel import SdpaNaive
@@ -26,6 +27,7 @@ from priml.model.special import TiedLinear
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3_5 import Qwen35, _full_attention_mask, _layer_types
 from priml.model.transformer.qwen3_5_weights import _sources
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 from priml.testing.qwen3_5 import hf_config
 
@@ -67,6 +69,14 @@ def test_qwen35_config_pprint() -> None:
         name="qwen3_5",
         config=Qwen35.Config.from_hf(hf_config()),
     )
+
+
+def test_qwen35_traces_on_meta_and_places_on_the_accelerator() -> None:
+    config = Qwen35.Config.from_hf(hf_config())
+    module = config.make()
+    tokens = torch.randint(0, 32, (2, 3))
+    assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, tokens)
 
 
 def test_hybrid_config_preserves_injected_blocks() -> None:

@@ -18,18 +18,12 @@ from __future__ import annotations
 from dataclasses import KW_ONLY, field
 from typing import Self, cast, override
 
-import math
-
 from configgle import Fig, Makeable
 from configgle.walk import copy_tree
 from torch import Tensor, nn
 
-import torch
-
-from priml.cost import Cost, cost, elementwise_cost, matmul_cost
 from priml.math.custom_types import TensorFn
 from priml.math.stats import PcaDecompose, pca_eigh
-from priml.model.conv import conv_cost
 from priml.model.custom_types import (
     ActivationFn,
     ChannelsIn,
@@ -38,8 +32,6 @@ from priml.model.custom_types import (
     propagate_attr,
 )
 from priml.model.init import InitFn, call_init
-from priml.model.norm import BatchNorm2d
-from priml.model.pool import avg_pool_cost, max_pool_cost
 from priml.model.swiglu import relu, silu
 from priml.model.whitening import PCAWhiteningConv2d
 
@@ -67,15 +59,6 @@ class ResidualBlock(nn.Module):
         norm_momentum: float = 0.1
         """BatchNorm running-statistic momentum."""
 
-        image_size: tuple[int, int] = (0, 0)
-        """``(height, width)`` of the network's input image: the token grid
-        the cost is spread over. The network sets it; ``(0, 0)`` alone means
-        the block stands alone and its own grid is the image."""
-
-        grid: tuple[int, int] = (0, 0)
-        """``(height, width)`` this block reads. The network sets it from the
-        strides before it; ``(0, 0)`` alone means the block reads the image."""
-
         @override
         def finalize(self) -> Self:
             if self.channels_in == -1:
@@ -83,110 +66,6 @@ class ResidualBlock(nn.Module):
             if self.channels_out == -1:
                 self.channels_out = self.channels_in
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost norm-act-conv twice and the shortcut for one invocation.
-
-            ``grid`` is this block's concrete input grid. ``norm1`` and its
-            activation run there; ``conv1`` and the shortcut read it and write
-            the strided grid, where everything else runs. The adjoint
-            accumulates the shortcut's and branch's gradients into the
-            activated input, one add per element.
-
-            Args:
-              seq_len: Rows per sequence.
-              batch_size: Sequences in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            c_in, c_out = self.channels_in, self.channels_out
-            grid = _block_grids(self.image_size, self.grid, seq_len=seq_len)[1]
-            dt = dtype
-            strided = _grid(grid, kernel_size=3, stride=self.stride, padding=1)
-            rows_input = batch_size * math.prod(grid)
-            rows_strided = batch_size * math.prod(strided)
-            at_input = (
-                cost(
-                    BatchNorm2d.Config(c_in, elementwise_affine=True),
-                    seq_len=math.prod(grid),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + cost(self.activation, channels=c_in * rows_input, dtype=dt)
-                + elementwise_cost(
-                    primal=0,
-                    adjoint=c_in * rows_input,
-                    channels=c_in,
-                    inputs=0,
-                    outputs=0,
-                    rows=rows_input,
-                    dtype=dt,
-                )
-            )
-            at_output = (
-                _conv2d_cost(
-                    c_in,
-                    c_out,
-                    kernel_size=3,
-                    input_grid=grid,
-                    batch_size=batch_size,
-                    stride=self.stride,
-                    padding=1,
-                    dtype=dt,
-                )
-                + cost(
-                    BatchNorm2d.Config(c_out, elementwise_affine=True),
-                    seq_len=math.prod(strided),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + cost(self.activation, channels=c_out * rows_strided, dtype=dt)
-                + _conv2d_cost(
-                    c_out,
-                    c_out,
-                    kernel_size=3,
-                    input_grid=strided,
-                    batch_size=batch_size,
-                    stride=1,
-                    padding=1,
-                    dtype=dt,
-                )
-                + elementwise_cost(
-                    primal=c_out * rows_strided,
-                    adjoint=0,
-                    channels=c_out,
-                    inputs=2,
-                    adjoint_inputs=0,
-                    adjoint_outputs=0,
-                    rows=rows_strided,
-                    dtype=dt,
-                )
-            )
-            if self.stride != 1 or c_in != c_out:
-                at_output += _conv2d_cost(
-                    c_in,
-                    c_out,
-                    kernel_size=1,
-                    input_grid=grid,
-                    batch_size=batch_size,
-                    stride=self.stride,
-                    padding=0,
-                    dtype=dt,
-                )
-            return at_input + at_output
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -228,70 +107,6 @@ class ResidualBlock(nn.Module):
         return self.shortcut(h) + self.conv2(self.act(self.norm2(self.conv1(h))))
 
 
-def _conv2d_cost(
-    channels_in: int,
-    channels_out: int,
-    *,
-    kernel_size: int,
-    input_grid: tuple[int, int],
-    batch_size: int,
-    stride: int = 1,
-    padding: int | str = 1,
-    dtype: torch.dtype | None,
-    weight_grad: bool = True,
-) -> Cost:
-    """Cost one complete bias-free, ungrouped 2-d convolution invocation."""
-    return conv_cost(
-        channels_in=channels_in,
-        channels_out=channels_out,
-        kernel_size=kernel_size,
-        ndim=2,
-        groups=1,
-        bias=False,
-        input_grid=input_grid,
-        batch_size=batch_size,
-        stride=stride,
-        padding=padding,
-        dtype=dtype,
-        weight_grad=weight_grad,
-    )
-
-
-def _grid(
-    size: tuple[int, int],
-    *,
-    kernel_size: int,
-    stride: int,
-    padding: int,
-) -> tuple[int, int]:
-    """Return the grid a window sweep writes, as torch's conv and pool shape it."""
-    height, width = ((s + 2 * padding - kernel_size) // stride + 1 for s in size)
-    return height, width
-
-
-# A block inside a network has both set by the network's finalize. A block standing
-# alone reads the image, whose positions are ``seq_len``; a square is assumed, since a
-# length alone cannot say otherwise.
-def _block_grids(
-    image_size: tuple[int, int],
-    grid: tuple[int, int],
-    *,
-    seq_len: int,
-) -> tuple[tuple[int, int], tuple[int, int]]:
-    """Resolve a block's image and input grids."""
-    if image_size == (0, 0):
-        side = math.isqrt(seq_len)
-        if side * side != seq_len:
-            raise ValueError(
-                f"A block costed alone needs a square image; seq_len={seq_len} "
-                "is not a square. Set image_size on the block.",
-            )
-        image_size = (side, side)
-    if grid == (0, 0):
-        grid = image_size
-    return image_size, grid
-
-
 class ConvBlock(nn.Module):
     """Convolution block for :class:`SpeedNet`: conv, pool, norm, activate."""
 
@@ -315,15 +130,6 @@ class ConvBlock(nn.Module):
         norm_momentum: float = 0.4
         """BatchNorm momentum; high because runs are only a few epochs long."""
 
-        image_size: tuple[int, int] = (0, 0)
-        """``(height, width)`` of the network's input image: the token grid
-        the cost is spread over. The network sets it; ``(0, 0)`` alone means
-        the block stands alone and its own grid is the image."""
-
-        grid: tuple[int, int] = (0, 0)
-        """``(height, width)`` this block reads. The network sets it from the
-        pools before it; ``(0, 0)`` alone means the block reads the image."""
-
         @override
         def finalize(self) -> Self:
             if self.channels_in == -1:
@@ -333,86 +139,6 @@ class ConvBlock(nn.Module):
             if self.num_convs not in (1, 2, 3):
                 raise ValueError(f"num_convs must be 1, 2, or 3; got {self.num_convs}.")
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the first convolution on the block's grid, the rest on the pooled one.
-
-            The first convolution keeps ``grid`` (``padding="same"``); the
-            pool halves it, and every norm, activation, and later convolution
-            runs there. Three convolutions add a residual: one add forward and
-            one gradient accumulation into the skip.
-
-            Args:
-              seq_len: Rows per sequence.
-              batch_size: Sequences in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            c_in, c_out = self.channels_in, self.channels_out
-            grid = _block_grids(self.image_size, self.grid, seq_len=seq_len)[1]
-            pooled_grid = _grid(grid, kernel_size=2, stride=2, padding=0)
-            rows_pooled = batch_size * math.prod(pooled_grid)
-            norm_act = cost(
-                BatchNorm2d.Config(c_out),
-                seq_len=math.prod(pooled_grid),
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ) + cost(self.activation, channels=c_out * rows_pooled, dtype=dtype)
-            pooled = (
-                max_pool_cost(
-                    channels=c_out,
-                    kernel_size=2,
-                    rows=rows_pooled,
-                    dtype=dtype,
-                )
-                + norm_act
-            )
-            for _ in range(self.num_convs - 1):
-                pooled += _conv2d_cost(
-                    c_out,
-                    c_out,
-                    kernel_size=3,
-                    input_grid=pooled_grid,
-                    batch_size=batch_size,
-                    stride=1,
-                    padding=1,
-                    dtype=dtype,
-                )
-                pooled += norm_act
-            if self.num_convs == 3:
-                pooled += elementwise_cost(
-                    primal=c_out * rows_pooled,
-                    adjoint=c_out * rows_pooled,
-                    channels=c_out,
-                    inputs=2,
-                    rows=rows_pooled,
-                    dtype=dtype,
-                )
-            return (
-                _conv2d_cost(
-                    c_in,
-                    c_out,
-                    kernel_size=3,
-                    input_grid=grid,
-                    batch_size=batch_size,
-                    stride=1,
-                    padding=1,
-                    dtype=dtype,
-                )
-                + pooled
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -492,46 +218,6 @@ class ScaledLinear(nn.Linear):
                 self.channels_out = self.channels_in
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the projection plus one scale multiply per output each way.
-
-            The scale is a Python float, not a parameter, so it adds no
-            gradient of its own.
-
-            Args:
-              seq_len: Rows per sequence.
-              batch_size: Sequences in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            del kwargs
-            rows = seq_len * batch_size
-            return matmul_cost(
-                channels_in=self.channels_in,
-                channels_out=self.channels_out,
-                bias=self.bias,
-                rows=rows,
-                dtype=dtype,
-            ) + elementwise_cost(
-                primal=self.channels_out * rows,
-                adjoint=self.channels_out * rows,
-                channels=self.channels_out,
-                adjoint_inputs=1,
-                rows=rows,
-                dtype=dtype,
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__(config.channels_in, config.channels_out, bias=config.bias)
         self.scale = config.scale if config.scale > 0 else 1.0 / config.channels_in
@@ -579,10 +265,6 @@ class ResNet(nn.Module):
         """Output logits, one per class."""
 
         _: KW_ONLY
-
-        image_size: tuple[int, int] = (32, 32)
-        """``(height, width)`` of the input image: the token grid every cost
-        is spread over. CIFAR's 32x32 by default."""
 
         channels_hidden: tuple[int, ...] = (64, 128, 256)
         """Width of each stage; the first also sizes the stem."""
@@ -632,94 +314,6 @@ class ResNet(nn.Module):
                 )
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the stem, every block, final norm, pool, and head.
-
-            Each block receives the concrete grid it reads; a stride-2 block
-            leaves ``ceil(size / 2)`` for the next. The pool and head run once
-            per image, and every operation is counted for this invocation.
-
-            Args:
-              batch_size: Images in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            image_size = self.image_size
-            seq_len = math.prod(image_size)
-            costed = _conv2d_cost(
-                self.channels_in,
-                self.channels_hidden[0],
-                kernel_size=3,
-                input_grid=image_size,
-                batch_size=batch_size,
-                stride=1,
-                padding=1,
-                dtype=dtype,
-            )
-            grid = image_size
-            for stage_blocks in _resnet_blocks(self):
-                for block, stride in stage_blocks:
-                    propagate_attr(block, "image_size", image_size)
-                    propagate_attr(block, "grid", grid)
-                    costed += cost(
-                        block,
-                        seq_len=seq_len,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                    grid = _grid(grid, kernel_size=3, stride=stride, padding=1)
-            c_last = self.channels_hidden[-1]
-            at_output = cost(
-                BatchNorm2d.Config(c_last, elementwise_affine=True),
-                seq_len=math.prod(grid),
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ) + cost(
-                self.activation,
-                channels=c_last * batch_size * math.prod(grid),
-                dtype=dtype,
-            )
-            head = (
-                matmul_cost(
-                    channels_in=c_last,
-                    channels_out=self.channels_out,
-                    bias=True,
-                    rows=batch_size,
-                    dtype=dtype,
-                )
-                if self.proj_out is None
-                else cost(
-                    self.proj_out,
-                    seq_len=1,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-            )
-            return (
-                costed
-                + at_output
-                + avg_pool_cost(
-                    channels=c_last,
-                    positions=math.prod(grid),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + head
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.stem = nn.Conv2d(
@@ -731,7 +325,7 @@ class ResNet(nn.Module):
         )
         stages: list[nn.Module] = []
         for stage_blocks in _resnet_blocks(config):
-            stages.extend(block.make() for block, _ in stage_blocks)
+            stages.extend(block.make() for block in stage_blocks)
             stages.append(nn.Identity())
         self.stages = nn.Sequential(*stages)
         channels = config.channels_hidden[-1]
@@ -785,10 +379,6 @@ class SpeedNet(nn.Module):
         """Output logits, one per class."""
 
         _: KW_ONLY
-
-        image_size: tuple[int, int] = (32, 32)
-        """``(height, width)`` of the input image: the token grid every cost
-        is spread over. CIFAR's 32x32 by default."""
 
         channels_hidden: tuple[int, ...] = (128, 384, 512)
         """Width of each convolution block."""
@@ -849,90 +439,12 @@ class SpeedNet(nn.Module):
             )
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost whitening, every block, final pool, and head.
-
-            The unpadded whitening convolution shrinks the grid by
-            ``whiten_kernel - 1``; each block pools it by two; the final pool
-            by three. Every layer is costed at its own concrete grid.
-
-            The whitening weight is frozen but owned: it is in ``params``, and
-            its adjoint is the input gradient alone -- one convolution of the
-            primal's size, not the two a trainable layer pays.
-
-            Args:
-              batch_size: Images in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            image_size = self.image_size
-            seq_len = math.prod(image_size)
-            grid = _grid(
-                image_size,
-                kernel_size=self.whiten_kernel,
-                stride=1,
-                padding=0,
-            )
-            output_rows = batch_size * math.prod(grid)
-            whitening = _conv2d_cost(
-                self.channels_in,
-                self.whiten_width,
-                kernel_size=self.whiten_kernel,
-                input_grid=image_size,
-                batch_size=batch_size,
-                stride=1,
-                padding=0,
-                dtype=dtype,
-                weight_grad=False,
-            )
-            costed = whitening + cost(
-                self.activation,
-                channels=self.whiten_width * output_rows,
-                dtype=dtype,
-            )
-            for block in _speednet_blocks(self):
-                propagate_attr(block, "image_size", image_size)
-                propagate_attr(block, "grid", grid)
-                costed += cost(
-                    block,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                grid = _grid(grid, kernel_size=2, stride=2, padding=0)
-            grid = _grid(grid, kernel_size=3, stride=3, padding=0)
-            tail = max_pool_cost(
-                channels=self.channels_hidden[-1],
-                kernel_size=3,
-                rows=batch_size * math.prod(grid),
-                dtype=dtype,
-            ) + cost(
-                self.proj_out,
-                seq_len=math.prod(grid),
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-            return costed + tail
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.whiten = PCAWhiteningConv2d(
             config.channels_in,
             config.whiten_width,
             config.whiten_kernel,
-            padding=0,
             bias=False,
         )
         self.act = _activation(config.activation)
@@ -997,8 +509,8 @@ def _speednet_blocks(config: SpeedNet.Config) -> list[Makeable[nn.Module]]:
 
 
 # A shared config would be mutated once per stage and every block would end up carrying
-# the last stage's width. A caller's list is copied too, so wiring it -- from ``cost``
-# as much as from ``__init__`` -- leaves the caller's configs untouched.
+# the last stage's width. A caller's list is copied too, so wiring it leaves the
+# caller's configs untouched.
 def _block_grid(
     block: Makeable[nn.Module] | list[Makeable[nn.Module]],
     num_stages: int,
@@ -1024,11 +536,9 @@ def _block_grid(
     ]
 
 
-def _resnet_blocks(
-    config: ResNet.Config,
-) -> list[list[tuple[Makeable[nn.Module], int]]]:
-    """Wire each stage's blocks and pair each with the stride it was given."""
-    stages: list[list[tuple[Makeable[nn.Module], int]]] = []
+def _resnet_blocks(config: ResNet.Config) -> list[list[Makeable[nn.Module]]]:
+    """Wire each stage's blocks with its widths, stride, and activation."""
+    stages: list[list[Makeable[nn.Module]]] = []
     channels = config.channels_hidden[0]
     grid = _block_grid(
         config.block,
@@ -1036,7 +546,7 @@ def _resnet_blocks(
         config.blocks_per_stage,
     )
     for stage_index, stage_blocks in enumerate(grid):
-        stage: list[tuple[Makeable[nn.Module], int]] = []
+        stage: list[Makeable[nn.Module]] = []
         for block_index, block in enumerate(stage_blocks):
             propagate_attr(block, "channels_in", channels, protocol=ChannelsIn)
             channels = config.channels_hidden[stage_index]
@@ -1044,10 +554,9 @@ def _resnet_blocks(
             # Downsample once per stage, on its first block. The first stage
             # keeps full resolution: 32x32 is already small, and halving it
             # here costs accuracy outright.
-            stride = 2 if stage_index and not block_index else 1
-            propagate_attr(block, "stride", stride)
+            propagate_attr(block, "stride", 2 if stage_index and not block_index else 1)
             propagate_attr(block, "activation", config.activation)
             propagate_attr(block, "norm_momentum", config.norm_momentum)
-            stage.append((block, stride))
+            stage.append(block)
         stages.append(stage)
     return stages

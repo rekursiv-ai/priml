@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, override
 
+import re
+
+from configgle import Fig
 from torch import Tensor, nn
 from torch.nn import functional
 
 import pytest
 import torch
 
+from priml.cost import cost
 from priml.model.conditioning import (
     CategorySlotFiLM,
     SigmoidResidualGate,
@@ -22,13 +26,11 @@ from priml.model.prefix import (
     SparsePuzzleEmbedding,
 )
 from priml.model.special import Identity
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
     from priml.model.prefix import PrefixConfig
-from priml.cost import cost
-from priml.model.norm import RMSNorm
-from priml.testing.cost import assert_cost_matches_torch
 
 
 def _sparse(**overrides: object) -> SparsePuzzleEmbedding:
@@ -55,6 +57,50 @@ def test_register_tokens_can_be_frozen() -> None:
     config.channels_out = 8
     module = config.make()
     assert not any(p.requires_grad for p in module.parameters())
+    # The basis is drawn once, so a checkpoint must carry it.
+    assert module.state_dict().keys() == {"register_tokens"}
+    assert module.register_tokens.shape == (2, 8)
+    assert module(3).shape == (3, 2, 8)
+
+
+@pytest.mark.parametrize("embed_scale", [-1.0, 0.0, 0.5])
+def test_register_tokens_scale_by_the_configured_or_derived_multiplier(
+    embed_scale: float,
+) -> None:
+    """Only a negative scale is the sentinel; zero is a legitimate multiplier."""
+    config = RegisterTokens.Config(num_tokens=2)
+    config.channels_out = 9
+    config.embed_scale = embed_scale
+    module = config.make()
+    expected = 9**0.5 if embed_scale < 0 else embed_scale
+    assert module.embed_scale == expected
+    assert torch.equal(module(3)[2], expected * module.register_tokens)
+    assert torch.count_nonzero(module.register_tokens) > 0
+
+
+def test_register_tokens_accept_one_channel_and_reject_none() -> None:
+    config = RegisterTokens.Config(num_tokens=2)
+    # ``RegisterTokens.__init__`` rejects a width below one: this is its boundary.
+    config.channels_out = 1
+    assert config.make()(3).shape == (3, 2, 1)
+    config.channels_out = 0
+    message = (
+        "channels_out must be positive; got 0. It is normally inherited from the "
+        "model during finalize."
+    )
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        config.make()
+
+
+def test_register_tokens_reset_on_meta_draws_nothing() -> None:
+    """The fresh basis is made on the tokens' device, where meta holds no values."""
+    config = RegisterTokens.Config(num_tokens=2)
+    config.channels_out = 4
+    module = config.make().to("meta")
+    before = torch.get_rng_state()
+    module.reset_parameters()
+    assert torch.get_rng_state().equal(before)
+    assert module.register_tokens.device.type == "meta"
 
 
 def test_sparse_embedding_is_inert_at_zero_init() -> None:
@@ -64,6 +110,66 @@ def test_sparse_embedding_is_inert_at_zero_init() -> None:
     out = module(4, puzzle_identifiers=torch.arange(4, dtype=torch.int32))
     assert out.shape == (4, 2, 8)
     assert bool((out == 0).all())
+
+
+def test_sparse_embedding_checkpoints_only_the_master_table() -> None:
+    """The per-batch buffers are scratch: integer ids and a gradient-bearing copy."""
+    module = _sparse()
+    assert module.state_dict().keys() == {"weights"}
+    assert module.local_ids.dtype is torch.int32
+    assert module.local_weights.requires_grad
+
+
+@pytest.mark.parametrize("embed_scale", [-1.0, 0.0, 0.5])
+def test_sparse_embedding_scales_by_the_configured_or_derived_multiplier(
+    embed_scale: float,
+) -> None:
+    """Only a negative scale is the sentinel; zero is a legitimate multiplier."""
+    module = _sparse(init_std=1.0, embed_scale=embed_scale)
+    module.eval()
+    identifiers = torch.tensor([3, 1, 0, 2])
+    out = module(4, puzzle_identifiers=identifiers)
+    # Two tokens of eight channels: the derived scale is the token width's root.
+    expected = 8**0.5 if embed_scale < 0 else embed_scale
+    assert module.embed_scale == expected
+    assert torch.equal(out[:, 0], expected * module.weights[identifiers])
+    assert torch.count_nonzero(module.weights) > 0
+
+
+def test_sparse_embedding_draws_the_table_at_the_realized_scale() -> None:
+    """``init_std`` is the realized deviation, after the truncation correction.
+
+    Uncorrected, a normal clipped at two deviations realizes 0.88 of the
+    request; 4,096 entries place the sample deviation within 0.05 of it.
+    """
+    config = SparsePuzzleEmbedding.Config(num_puzzles=128, num_tokens=2, batch_size=4)
+    config.channels_out = 32
+    config.init_std = 0.5
+    torch.manual_seed(0)
+    module = config.make()
+    assert abs(float(module.weights.std()) / 0.5 - 1) < 0.05
+    with torch.no_grad():
+        module.weights.zero_()
+    module.reset_parameters()
+    assert abs(float(module.weights.std()) / 0.5 - 1) < 0.05
+
+
+@pytest.mark.parametrize("training", [True, False])
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int32, torch.int64])
+def test_sparse_embedding_reads_rows_by_identifiers_of_any_integer_dtype(
+    dtype: torch.dtype,
+    training: bool,
+) -> None:
+    """A byte tensor names rows too; torch alone would read it as a mask."""
+    module = _sparse(init_std=1.0)
+    module.train(training)
+    identifiers = torch.tensor([3, 1, 3, 0], dtype=dtype)
+    out = module(4, puzzle_identifiers=identifiers)
+    rows = module.weights[torch.tensor([3, 1, 3, 0])]
+    assert torch.equal(out[:, 0], module.embed_scale * rows)
+    if training:
+        assert module.local_ids.dtype is torch.int32
+        assert module.local_ids.tolist() == [3, 1, 3, 0]
 
 
 def test_training_reads_through_the_gradient_buffer() -> None:
@@ -155,7 +261,7 @@ def test_a_vector_narrower_than_the_model_pads_out_to_model_width_tokens() -> No
     """``channels_out`` sizes the stored row; ``channels_in`` sizes each token.
 
     The row is zero-padded to ``num_tokens * channels_in`` and scaled like the
-    grid tokens it precedes, and the cost prices that padded prefix.
+    grid tokens it precedes.
     """
     config = SparsePuzzleEmbedding.Config(num_puzzles=8, num_tokens=2, batch_size=4)
     config.channels_in = 8
@@ -169,8 +275,6 @@ def test_a_vector_narrower_than_the_model_pads_out_to_model_width_tokens() -> No
     assert torch.equal(out[:, 0, :5], module.weights[identifiers] * 8**0.5)
     assert bool((out[:, 0, 5:] == 0).all())
     assert bool((out[:, 1] == 0).all())
-    costed = cost(config, seq_len=1, batch_size=4, dtype=None)
-    assert costed["flops", "primal", "elementwise"].sum() == 4 * 2 * 8
 
 
 def test_a_vector_wider_than_its_tokens_is_rejected_at_construction() -> None:
@@ -178,7 +282,11 @@ def test_a_vector_wider_than_its_tokens_is_rejected_at_construction() -> None:
     config = SparsePuzzleEmbedding.Config(num_puzzles=8, num_tokens=2, batch_size=4)
     config.channels_in = 4
     config.channels_out = 9
-    with pytest.raises(ValueError, match=r"channels_out=9 exceeds num_tokens"):
+    message = (
+        "channels_out=9 exceeds num_tokens * channels_token=2 * 4; the per-puzzle "
+        "vector cannot be reshaped into its prefix tokens."
+    )
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         config.make()
 
 
@@ -216,57 +324,20 @@ def test_channels_must_be_inherited() -> None:
         RegisterTokens.Config().make()
 
 
-def test_register_tokens_cost_is_one_scale_over_the_owned_tokens() -> None:
-    """Cost one scale over every register token in the complete batch."""
-    analytical = assert_cost_matches_torch(
-        RegisterTokens.Config(num_tokens=2, channels_out=8),
-        build_input=lambda: torch.arange(4, dtype=torch.int32),
-        seq_len=1,
-        batch_size=4,
-        dtype=None,
-        run=_run_prefix,
+@pytest.mark.parametrize("learnable", [True, False])
+def test_register_tokens_are_placed_and_trace(learnable: bool) -> None:
+    _assert_placed_and_traces(
+        RegisterTokens.Config(num_tokens=2, channels_out=8, learnable=learnable),
     )
-    assert analytical.params == analytical.params_active == 2 * 8
-    assert analytical["flops", "primal", "elementwise"].sum() == 4 * 2 * 8
-    assert analytical["flops", "adjoint", "elementwise"].sum() == 4 * 2 * 8
-    # The gradient is summed back over the four puzzles sharing the tokens.
-    assert analytical["flops", "adjoint", "reduction"].sum() == 2 * 8 * (4 - 1)
-    frozen = cost(
-        RegisterTokens.Config(num_tokens=2, channels_out=8, learnable=False),
-        seq_len=1,
-        batch_size=1,
-        dtype=None,
-    )
-    assert frozen.params == frozen.params_active == 0
 
 
-def test_sparse_embedding_cost_owns_no_parameters() -> None:
-    """The table is a buffer: one row gathered, padded, scaled; nothing to own.
-
-    The scatter back into the master table is the sparse optimizer's, which
-    the counting policy excludes, so the adjoint holds only the scale.
-    """
+def test_sparse_embedding_is_placed_and_traces() -> None:
     config = SparsePuzzleEmbedding.Config(num_puzzles=8, num_tokens=2, batch_size=4)
     config.channels_out = 8
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.arange(4, dtype=torch.int32),
-        seq_len=1,
-        batch_size=4,
-        dtype=None,
-        run=_run_prefix,
-    )
-    assert analytical.params == analytical.params_active == 0
-    assert analytical["bytes", "primal", "selection", torch.int64] == 4 * 3 * 8
-    assert analytical["bytes", "primal", "selection", torch.float32] == 4 * 4 * (
-        4 * 8 + 8 + 16
-    )
-    assert analytical["flops", "adjoint", "selection"].sum() == 0
-    assert analytical["flops", "primal", "elementwise"].sum() == 4 * 2 * 8
-    assert analytical["flops", "adjoint", "elementwise"].sum() == 4 * 2 * 8
+    _assert_placed_and_traces(config)
 
 
-def test_stack_cost_sums_its_parts() -> None:
+def test_stack_is_placed_and_traces() -> None:
     puzzle = SparsePuzzleEmbedding.Config(num_puzzles=8, num_tokens=2, batch_size=4)
     puzzle.channels_out = 8
     registers = RegisterTokens.Config(num_tokens=3)
@@ -274,29 +345,16 @@ def test_stack_cost_sums_its_parts() -> None:
     config = PrefixStack.Config()
     config.channels_out = 8
     config.parts = [puzzle, registers]
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.arange(4, dtype=torch.int32),
-        seq_len=1,
-        batch_size=4,
-        dtype=None,
-        run=_run_prefix,
-    )
-    children = cost(puzzle, seq_len=1, batch_size=4, dtype=None) + cost(
-        registers,
-        seq_len=1,
-        batch_size=4,
-        dtype=None,
-    )
-    assert analytical["flops", "primal"] == children["flops", "primal"]
-    assert analytical["flops", "adjoint"] == children["flops", "adjoint"]
-    assert analytical["bytes", "adjoint"] == children["bytes", "adjoint"]
-    assert analytical.params == children.params
-    assert (
-        analytical["bytes", "primal", "selection"].sum()
-        - children["bytes", "primal", "selection"].sum()
-        == 4 * 4 * 2 * 5 * 8
-    )
+    _assert_placed_and_traces(config)
+
+
+def _assert_placed_and_traces(config: PrefixConfig) -> None:
+    """Trace a prefix fed four puzzles; place its forward on a fake accelerator."""
+    module = config.make()
+    identifiers = torch.arange(4, dtype=torch.int32)
+    traced = cost(config, 4, keywords={"puzzle_identifiers": identifiers})
+    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, identifiers, _run_prefix)
 
 
 def test_a_stack_counts_its_tokens_from_its_parts() -> None:
@@ -314,34 +372,6 @@ def test_a_stack_counts_its_tokens_from_its_parts() -> None:
     ]
     assert inner.num_tokens == 3
     assert outer.num_tokens == 5
-
-
-def test_a_stack_part_without_a_token_count_cannot_be_priced() -> None:
-    """A stacked module that declares no tokens gives the concatenation no size."""
-    config = PrefixStack.Config()
-    config.parts = [cast("PrefixConfig", RMSNorm.Config(channels_in=8))]
-    with pytest.raises(AttributeError, match="num_tokens"):
-        cost(config, seq_len=1, batch_size=1, dtype=None)
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float64])
-def test_sparse_prefix_traffic_counts_lookup_copy_padding_and_scale(
-    dtype: torch.dtype,
-) -> None:
-    config = SparsePuzzleEmbedding.Config()
-    config.channels_out = 8
-    config.num_tokens = 2
-    costed = config.cost(seq_len=1, batch_size=1, dtype=dtype)
-    itemsize = dtype.itemsize
-    # Three int64 bookkeeping reads; the row, pad, and prefix at ``dtype``.
-    assert costed["bytes", "primal", "selection", torch.int64] == 8 * 3
-    assert costed["bytes", "primal", "selection", dtype] == itemsize * (4 * 8 + 8 + 16)
-    assert costed["bytes", "primal", "elementwise"].sum() == itemsize * 2 * 16
-    assert costed["bytes", "adjoint", "elementwise"].sum() == itemsize * 2 * 16
-    config.dtype_scale = torch.float32
-    scaled = config.cost(seq_len=1, batch_size=1, dtype=torch.bfloat16)
-    assert scaled["bytes", "primal", "elementwise"].sum() == 4 * 2 * 16
-    assert scaled["bytes", "adjoint", "elementwise"].sum() == 4 * 2 * 16
 
 
 def _run_prefix(module: nn.Module, identifiers: Tensor) -> Tensor:
@@ -411,6 +441,7 @@ def test_composed_sparse_prefix_builds_padded_prefix(residual_gate: bool) -> Non
         puzzle_identifiers=torch.tensor([1, 2, 3, 4, 5]),
     )
     assert output.shape == (5, 3, 4)
+    assert module.channels_out == output.shape[-1]
     assert output.dtype is torch.bfloat16
     assert torch.equal(output[:, 1:], torch.zeros_like(output[:, 1:]))
 
@@ -583,13 +614,16 @@ def test_composed_sparse_prefix_reset_reinitializes_each_owned_child() -> None:
 
 def test_composed_sparse_prefix_rejects_invalid_construction() -> None:
     config = _composed_config(residual_gate=False)
-    config.channels_out = -1
-    with pytest.raises(ValueError, match="positive channels_out"):
+    config.channels_out = 0
+    with pytest.raises(
+        ValueError,
+        match=r"^ComposedSparsePrefix requires positive channels_out\.$",
+    ):
         config.make()
 
     config = _composed_config(residual_gate=False)
     config.num_tokens = 0
-    with pytest.raises(ValueError, match="num_tokens must be positive"):
+    with pytest.raises(ValueError, match=r"^num_tokens must be positive\.$"):
         config.make()
 
     config = _composed_config(residual_gate=False)
@@ -597,42 +631,103 @@ def test_composed_sparse_prefix_rejects_invalid_construction() -> None:
         WeightedProjectionConfig,
         Identity.Config(channels_in=4, channels_out=4),
     )
-    with pytest.raises(TypeError, match="must expose a weight tensor"):
+    with pytest.raises(
+        TypeError,
+        match=r"^residual_projection must expose a weight tensor\.$",
+    ):
         config.make()
 
     assert ComposedSparsePrefix.Config(num_tokens=5).num_prefix_tokens == 5
 
 
+def test_composed_sparse_prefix_accepts_one_channel() -> None:
+    class OnesComposer(nn.Module):
+        """A composer with no width floor of its own: one vector of ones per row."""
+
+        class Config(Fig["OnesComposer"]):
+            channels_out: int = -1
+
+        def __init__(self, config: Config) -> None:
+            super().__init__()
+            self.channels_out = config.channels_out
+
+        def reset_parameters(self) -> None:
+            """Own nothing to reset."""
+
+        @override
+        def forward(
+            self,
+            category_indices: Tensor,
+            augmentation_indices: Tensor,
+            slot_permutation: Tensor,
+        ) -> Tensor:
+            del augmentation_indices, slot_permutation
+            return torch.ones(category_indices.shape[0], self.channels_out)
+
+    config = _composed_config(residual_gate=False)
+    # ``ComposedSparsePrefix.__init__`` rejects a width below one: its boundary.
+    config.channels_out = 1
+    config.composition = OnesComposer.Config(channels_out=1)
+    module = config.make()
+    module.eval()
+    output = _run_composed(module, torch.tensor([1, 2, 3, 4, 5]))
+    assert output.shape == (5, 3, 1)
+    assert torch.equal(output[:, 0], torch.ones_like(output[:, 0]))
+
+
+@pytest.mark.parametrize("num_tokens", [1, 3])
 @pytest.mark.parametrize("residual_gate", [True, False])
-def test_composed_sparse_prefix_cost_matches_torch(residual_gate: bool) -> None:
+def test_composed_sparse_prefix_is_placed_and_traces(
+    residual_gate: bool,
+    num_tokens: int,
+) -> None:
     config = _composed_config(residual_gate=residual_gate)
+    # ``ComposedSparsePrefix.forward`` skips the pad at one token.
+    config.num_tokens = num_tokens
+    config.forward_dtype = torch.float32
+    config.residual.dtype = torch.float32
+    config.residual.dtype_scale = torch.float32
+    module = config.make()
+    identifiers = torch.tensor([1, 2, 3, 4, 5])
+    traced = cost(
+        config,
+        5,
+        keywords={
+            "category_indices": identifiers % 3,
+            "augmentation_indices": identifiers % 2,
+            "slot_permutation": torch.stack([identifiers % 2, 1 - identifiers % 2], -1),
+            "puzzle_identifiers": identifiers,
+        },
+    )
+    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, identifiers, _run_composed)
+
+
+def test_composed_sparse_prefix_gives_an_unsized_composition_its_width() -> None:
+    config = _composed_config(residual_gate=False)
     config.composition = CategorySlotFiLM.Config(
         num_categories=3,
         num_augmentations=2,
         num_slots=2,
     )
-    config.forward_dtype = torch.float32
-    config.residual.dtype = torch.float32
-    config.residual.dtype_scale = torch.float32
-
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.tensor([1, 2, 3, 4, 5]),
-        seq_len=1,
-        batch_size=5,
-        dtype=torch.float32,
-        run=_run_composed,
-    )
-
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalize()
     assert isinstance(finalized.composition, CategorySlotFiLM.Config)
     assert finalized.composition.channels_out == 4
-    assert analytical.params == sum(p.numel() for p in finalized.make().parameters())
 
 
 def test_sparse_embedding_requires_a_positive_width() -> None:
     config = SparsePuzzleEmbedding.Config(num_puzzles=8, num_tokens=2, batch_size=4)
-    with pytest.raises(ValueError, match="channels_out must be positive"):
+    # ``SparsePuzzleEmbedding.__init__`` rejects a width below one: its boundary.
+    config.channels_out = 1
+    module = config.make()
+    module.eval()
+    assert module(4, puzzle_identifiers=torch.arange(4)).shape == (4, 2, 1)
+    config.channels_out = 0
+    message = (
+        "channels_out must be positive; it is normally inherited from the model "
+        "during finalize. Got 0."
+    )
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         config.make()
 
 

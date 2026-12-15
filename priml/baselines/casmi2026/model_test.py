@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final, cast, override
+from typing import TYPE_CHECKING, Final, cast, override
 
 import itertools
 import math
@@ -13,11 +13,12 @@ import warnings
 from configgle import InlineConfig
 from torch import Tensor, nn
 from torch.nn import functional
-from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import pytest
 import torch
 
+from priml.baselines.casmi2026.isolated import SIMULATOR_HYDROGEN_MASS
 from priml.baselines.casmi2026.model import (
     Block,
     Breakpoints,
@@ -33,7 +34,6 @@ from priml.baselines.casmi2026.model import (
     FPNet,
     FragmentAttention,
     FragmentBlock,
-    FragmentKernel,
     GenerationBatch,
     Glacier,
     GlacierBatch,
@@ -53,9 +53,14 @@ from priml.baselines.casmi2026.model import (
     SinEmb,
     Slots,
     feed_forward,
+    fragment_feed_forward,
+    intensity_ggnn,
     pad_atoms,
     precise_float,
     rectified_stack,
+    released_ggnn,
+    released_graphormer,
+    released_swiglu,
     size_stack,
 )
 from priml.baselines.casmi2026.testing import float32_comparands, set_heads
@@ -71,8 +76,14 @@ from priml.model.special import Activation, Dropout, Identity
 from priml.model.swiglu import SwiGLU, gelu, relu
 from priml.model.transformer.block import TransformerBlock
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import Unchecked, assert_forward_placed
 from priml.testing.golden import assert_tensor_golden, mismatches, rng_fingerprint
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from torch._ops import OpOverload
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -266,52 +277,119 @@ def test_sinusoidal_basis_matches_the_closed_form_expression() -> None:
     assert torch.equal(layer.forward(values), torch.cat([phase.sin(), phase.cos()], -1))
 
 
-def test_invalid_mass_embedding_geometry_fails_before_training() -> None:
+@pytest.mark.parametrize("width", [0, 4, 12])
+def test_invalid_mass_embedding_geometry_fails_before_training(width: int) -> None:
     config = tiny_model()
-    config.channels_hidden = 4
-    with pytest.raises(ValueError, match="multiple of eight"):
+    config.channels_hidden = width
+    with pytest.raises(
+        ValueError,
+        match=r"^channels_hidden must be a positive multiple of eight\.$",
+    ):
         _ = config.make()
 
 
-def test_sinusoidal_cost_matches_complete_adjoint() -> None:
+def test_fpnet_encoding_feeds_each_child_its_released_feature() -> None:
+    """The arithmetic ``encode`` applies before its embeddings and projections.
+
+    The neutral loss is the precursor less the peak mass, floored at zero. The
+    collision energy enters as ``ce / 10 + 1``. The global projection reads,
+    after the two embeddings, the measured-energy flag, the merged count, the
+    polarity and ``log1p(prec) / 10``; the adduct row is added to its output.
+    """
+    model = tiny_model().make().eval()
+    seen: dict[str, Tensor] = {}
+
+    names: dict[nn.Module, str] = {
+        model.nl_emb: "loss",
+        model.ce_emb: "energy",
+        model.gl: "context",
+        model.blocks[0]: "tokens",
+    }
+
+    def keep(module: nn.Module, args: tuple[Tensor, ...]) -> None:
+        seen[names[module]] = args[0]
+
+    for module in names:
+        _ = module.register_forward_pre_hook(keep)
+    mz, it, padding, prec, ad, ce, ce_known, merged, mode = inputs()
+    _ = model.encode(
+        mz,
+        it=it,
+        pad=padding,
+        prec=prec,
+        ad=ad,
+        ce=ce,
+        ce_known=ce_known,
+        merged=merged,
+        mode=mode,
+    )
+    assert seen["loss"].tolist() == [
+        [80.0, 79.0, 78.0, 77.0, 76.0],
+        [175.0, 174.0, 173.0, 172.0, 171.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0],
+    ]
+    assert seen["energy"].tolist() == [2.0, 1.0, 4.0]
+    context = seen["context"]
+    assert context[:, -4:-1].tolist() == [
+        [1.0, 0.25, 1.0],
+        [0.0, 0.5, -1.0],
+        [1.0, 1.0, 1.0],
+    ]
+    torch.testing.assert_close(
+        context[:, -1],
+        torch.tensor([math.log(101.0), math.log(201.0), math.log(31.0)]) / 10,
+    )
+    assert torch.equal(seen["tokens"][:, 0], model.gl(context) + model.adduct(ad))
+
+
+def test_fpnet_encoding_puts_the_global_padding_slot_on_the_mask_device() -> None:
+    """A meta default would capture any tensor made without naming a device."""
+    model = tiny_model().make().eval()
+    mz, it, padding, prec, ad, ce, ce_known, merged, mode = inputs()
+    with torch.device("meta"):
+        _, pad = model.encode(
+            mz,
+            it=it,
+            pad=padding,
+            prec=prec,
+            ad=ad,
+            ce=ce,
+            ce_known=ce_known,
+            merged=merged,
+            mode=mode,
+        )
+    assert pad.device == padding.device
+    assert not pad[:, 0].any()
+    assert torch.equal(pad[:, 1:], padding)
+
+
+def test_sinusoidal_embedding_traces_on_meta_and_keeps_its_devices() -> None:
     config = SinEmb.Config()
     config.channels_out = 8
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(3, 5, requires_grad=True),
-        seq_len=5,
-        batch_size=3,
-        dtype=torch.float32,
-    )
+    masses = torch.randn(3, 5, requires_grad=True)
+    model = config.make()
+    assert cost(config, masses).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, masses)
 
 
 @pytest.mark.parametrize("dropout", [0.0, 0.1])
-def test_block_cost_matches_complete_adjoint(dropout: float) -> None:
+def test_block_traces_on_meta_and_keeps_its_devices(dropout: float) -> None:
     config = Block.Config()
     config.channels_in = 8
     set_block_heads(config, 2)
     set_dropout(config, dropout)
-    # CPU flash SDPA has no Torch FLOP formula; math exposes the same dense products.
-    with sdpa_kernel(SDPBackend.MATH):
-        assert_cost_matches_torch(
-            config,
-            build_input=lambda: torch.randn(3, 5, 8, requires_grad=True),
-            seq_len=5,
-            batch_size=3,
-            dtype=torch.float32,
-        )
+    states = torch.randn(3, 5, 8, requires_grad=True)
+    model = config.make()
+    assert cost(config, states).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, states)
 
 
-def test_fpnet_cost_includes_both_heads_and_input_gradients() -> None:
-    with sdpa_kernel(SDPBackend.MATH):
-        assert_cost_matches_torch(
-            tiny_model(),
-            build_input=_differentiable_inputs,
-            run=_both_heads,
-            seq_len=5,
-            batch_size=3,
-            dtype=torch.float32,
-        )
+def test_fpnet_traces_on_meta_and_keeps_its_devices() -> None:
+    config = tiny_model()
+    values = _differentiable_inputs()
+    model = config.make()
+    assert cost(config, *values).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, values, _both_heads)
 
 
 def set_dropout(block: Block.Config, dropout: float) -> None:
@@ -416,18 +494,15 @@ def test_released_dream_precision_requires_its_actual_kernel_policy() -> None:
         _ = config.precision
 
 
-def test_feedforward_cost_matches_the_complete_training_invocation() -> None:
+def test_feedforward_traces_on_meta_and_keeps_its_devices() -> None:
     config = DreamFFN.Config()
     config.channels_in = 6
     assert isinstance(config.ffn.middle, Dropout.Config)
     config.ffn.middle.p = 0.0
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(3, 5, 6, requires_grad=True),
-        seq_len=5,
-        batch_size=3,
-        dtype=torch.float32,
-    )
+    states = torch.randn(3, 5, 6, requires_grad=True)
+    model = config.make()
+    assert cost(config, states).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, states)
 
 
 def test_feedforward_reset_repeats_the_constructor_draws() -> None:
@@ -458,31 +533,66 @@ def test_feedforward_preserves_an_injected_final_initializer() -> None:
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_fourier_cost_counts_only_the_unfrozen_input_adjoint(
-    dtype: torch.dtype,
-) -> None:
+def test_fourier_basis_traces_on_meta_and_keeps_its_devices(dtype: torch.dtype) -> None:
     config = FourierFeatures.Config()
     config.num_fractional = 2
     config.num_integer = 3
-    measured = assert_cost_matches_torch(
-        config,
-        # FourierFeatures.forward requires scalar masses on its final axis.
-        build_input=lambda: torch.randn(3, 5, 1, dtype=dtype, requires_grad=True),
-        seq_len=5,
-        batch_size=3,
-        dtype=dtype,
-    )
-    assert measured.params == 0
-    assert (
-        measured.bytes_state
-        == (config.num_fractional + config.num_integer)
-        * torch.tensor(0.0).element_size()
-    )
+    # FourierFeatures.forward requires scalar masses on its final axis.
+    masses = torch.randn(3, 5, 1, dtype=dtype, requires_grad=True)
+    model = config.make()
+    assert cost(config, masses).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, masses)
+
+
+def test_dream_attention_adds_its_float_bias_to_every_head_and_sums_it_back() -> None:
+    """Torch's dispatch of the attention bias, through the explicit kernel.
+
+    Forward, one add joins the ``[batch, heads, queries, keys]`` scores with
+    the ``[batch, 1, queries, keys]`` bias. Backward, one sum over the head
+    axis returns the bias's gradient.
+    """
+
+    class Dispatched(TorchDispatchMode):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen: list[tuple[str, tuple[torch.Size, ...]]] = []
+
+        @override
+        def __torch_dispatch__(
+            self,
+            func: OpOverload[..., object],
+            types: tuple[type, ...],
+            args: tuple[object, ...] = (),
+            kwargs: dict[str, object] | None = None,
+        ) -> object:
+            del types
+            shapes = tuple(value.shape for value in args if isinstance(value, Tensor))
+            self.seen.append((func.name(), shapes))
+            return func(*args, **(kwargs or {}))
+
+    config = DreamAttention.Config()
+    config.channels_in = 8
+    config.attention.num_heads = 2
+    config.attention.dropout = 0.0
+    config.dropout.p = 0.0
+    config.precision.kernel = SdpaNaive.Config()
+    module = config.make()
+    states = torch.randn(3, 5, 8, requires_grad=True)
+    # DreamAttention.forward broadcasts one square bias and one mask across heads.
+    bias = torch.zeros(3, 1, 5, 5, requires_grad=True)
+    mask = torch.zeros(3, 1, 5, 1, dtype=torch.bool)
+    dispatched = Dispatched()
+    with dispatched:
+        module(states, bias=bias, query_mask=mask).sum().backward()
+    scores = torch.Size((3, 2, 5, 5))
+    assert dispatched.seen.count(("aten::add.Tensor", (scores, bias.shape))) == 1
+    assert dispatched.seen.count(("aten::sum.dim_IntList", (scores,))) == 1
+    assert bias.grad is not None
 
 
 @pytest.mark.parametrize("fp32", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_attention_cost_matches_the_complete_masked_training_invocation(
+def test_dream_attention_traces_on_meta_and_keeps_its_devices(
     fp32: bool,
     dtype: torch.dtype,
 ) -> None:
@@ -492,34 +602,28 @@ def test_attention_cost_matches_the_complete_masked_training_invocation(
     config.attention.dropout = 0.0
     config.dropout.p = 0.0
     config.precision.dtype = torch.float32 if fp32 else None
-    # CPU math SDPA promotes BF16 internally; the logical byte convention
-    # is measured through explicit products at the configured operand dtype.
     config.precision.kernel = SdpaNaive.Config()
+    autocast = dtype if dtype == torch.bfloat16 else None
 
     def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
         assert isinstance(module, DreamAttention)
         states, bias, mask = inputs
-        with torch.autocast(
-            "cpu",
-            dtype=torch.bfloat16,
-            enabled=dtype == torch.bfloat16,
-        ):
+        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast is not None):
             return module.forward(states, bias=bias, query_mask=mask)
 
-    with sdpa_kernel(SDPBackend.MATH):
-        assert_cost_matches_torch(
-            config,
-            # DreamAttention.forward broadcasts the bias and mask across heads.
-            build_input=lambda: (
-                torch.randn(3, 5, 8, requires_grad=True),
-                torch.zeros(3, 1, 5, 5, requires_grad=True),
-                torch.zeros(3, 1, 5, 1, dtype=torch.bool),
-            ),
-            run=run,
-            seq_len=5,
-            batch_size=3,
-            dtype=dtype,
-        )
+    # DreamAttention.forward broadcasts the bias and mask across heads.
+    states = torch.randn(3, 5, 8, requires_grad=True)
+    bias = torch.zeros(3, 1, 5, 5, requires_grad=True)
+    mask = torch.zeros(3, 1, 5, 1, dtype=torch.bool)
+    model = config.make()
+    traced = cost(
+        config,
+        states,
+        keywords={"bias": bias, "query_mask": mask},
+        dtype=autocast,
+    )
+    assert traced.params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, (states, bias, mask), run)
 
 
 DREAMS_GOLDEN: Final = _BASELINE / "testdata" / "dreams.pt"
@@ -552,7 +656,7 @@ def tiny_dreams() -> DreamsFP.Config:
     return config
 
 
-def test_encoder_cost_counts_each_owned_residual_pair_and_final_norm() -> None:
+def test_encoder_traces_on_meta_and_keeps_its_devices() -> None:
     config = tiny_dreams().backbone.encoder
     config.channels_in = 8
     config.num_layers = 2
@@ -562,29 +666,20 @@ def test_encoder_cost_counts_each_owned_residual_pair_and_final_norm() -> None:
         states, bias, mask = values
         return module.forward(states, bias=bias, query_mask=mask)
 
-    with sdpa_kernel(SDPBackend.MATH):
-        assert_cost_matches_torch(
-            config,
-            # DreamEncoder.forward uses dense self-attention and broadcast masks.
-            build_input=lambda: (
-                torch.randn(3, 5, 8, requires_grad=True),
-                torch.zeros(3, 1, 5, 5, requires_grad=True),
-                torch.zeros(3, 1, 5, 1, dtype=torch.bool),
-            ),
-            run=run,
-            seq_len=5,
-            batch_size=3,
-            dtype=torch.float32,
-        )
+    # DreamEncoder.forward uses dense self-attention and broadcast masks.
+    states = torch.randn(3, 5, 8, requires_grad=True)
+    bias = torch.zeros(3, 1, 5, 5, requires_grad=True)
+    mask = torch.zeros(3, 1, 5, 1, dtype=torch.bool)
+    model = config.make()
+    traced = cost(config, states, keywords={"bias": bias, "query_mask": mask})
+    assert traced.params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, (states, bias, mask), run)
 
 
 @pytest.mark.parametrize("chunk_size", [None, 7])
-def test_backbone_cost_counts_complete_and_uneven_chunks_with_shared_weights(
-    chunk_size: int | None,
-) -> None:
+def test_backbone_traces_on_meta_and_keeps_its_devices(chunk_size: int | None) -> None:
     config = tiny_dreams().backbone
     config.chunk_size = chunk_size
-    # Priml costs exclude activation-checkpoint recomputation by convention.
     config.checkpoint_fourier = False
 
     def run(module: nn.Module, values: tuple[Tensor, ...]) -> Tensor:
@@ -592,26 +687,15 @@ def test_backbone_cost_counts_complete_and_uneven_chunks_with_shared_weights(
         spectrum, condition = values
         return module.forward(spectrum, condition=condition)
 
-    with sdpa_kernel(SDPBackend.MATH):
-        measured = assert_cost_matches_torch(
-            config,
-            build_input=lambda: (
-                torch.rand(3, 5, 2, requires_grad=True),
-                torch.randn(3, 8, requires_grad=True),
-            ),
-            run=run,
-            seq_len=5,
-            batch_size=3,
-            dtype=torch.float32,
-        )
-    assert (
-        measured.bytes_state
-        == (config.basis.num_fractional + config.basis.num_integer)
-        * torch.tensor(0.0).element_size()
-    )
+    spectrum = torch.rand(3, 5, 2, requires_grad=True)
+    condition = torch.randn(3, 8, requires_grad=True)
+    model = config.make()
+    traced = cost(config, spectrum, keywords={"condition": condition})
+    assert traced.params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, (spectrum, condition), run)
 
 
-def test_dreams_cost_matches_both_heads_and_all_preparation_paths() -> None:
+def test_dreams_traces_on_meta_and_keeps_its_devices() -> None:
     config = tiny_dreams()
     config.backbone.checkpoint_fourier = False
     config.backbone.chunk_size = 7
@@ -621,18 +705,10 @@ def test_dreams_cost_matches_both_heads_and_all_preparation_paths() -> None:
         logits, elements = module.forward(*values)
         return torch.cat([logits, elements], dim=-1)
 
-    with sdpa_kernel(SDPBackend.MATH):
-        assert_cost_matches_torch(
-            config,
-            build_input=lambda: tuple(
-                value.requires_grad_() if value.is_floating_point() else value
-                for value in inputs()
-            ),
-            run=run,
-            seq_len=5,
-            batch_size=3,
-            dtype=torch.float32,
-        )
+    values = _differentiable_inputs()
+    model = config.make()
+    assert cost(config, *values).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, values, run)
 
 
 def test_condition_and_prediction_heads_preserve_injected_activations() -> None:
@@ -743,14 +819,33 @@ def test_the_zeroed_condition_projection_must_have_a_bias() -> None:
     output = config.condition.elements[-1]
     assert isinstance(output, Linear.Config)
     output.bias = False
-    with pytest.raises(ValueError, match="bias"):
+    with pytest.raises(ValueError, match=r"^Expected output\.bias is not None\.$"):
         _ = config.make()
+
+
+def test_dreams_checkpoint_numbers_two_norms_per_block_then_the_final_norm() -> None:
+    config = tiny_dreams()
+    config.backbone.encoder.num_layers = 2
+    parts = config.make().checkpoint_parts()
+    blocks = "backbone.encoder.blocks"
+    assert [
+        parts[f"backbone.transformer_encoder.scales.{index}.weight"]
+        for index in range(5)
+    ] == [
+        (f"{blocks}.0.norm1.weight",),
+        (f"{blocks}.0.norm2.weight",),
+        (f"{blocks}.1.norm1.weight",),
+        (f"{blocks}.1.norm2.weight",),
+        ("backbone.encoder.proj_out.weight",),
+    ]
 
 
 def test_full_record_detects_one_packed_projection_ulp() -> None:
     model = tiny_dreams().make()
     expected = {name: tensor.clone() for name, tensor in model.released_state().items()}
-    attn = cast(object, model.backbone.encoder.blocks[0].attn)
+    block = model.backbone.encoder.blocks[0]
+    assert isinstance(block, TransformerBlock)
+    attn = block.attn
     assert isinstance(attn, DreamAttention)
     weight = attn.attention.proj_qkv.weight
     with torch.no_grad():
@@ -833,7 +928,7 @@ def test_checkpoint_remap_is_complete_and_detects_a_single_ulp() -> None:
 @pytest.mark.parametrize("oversized", [0, 12, 40])
 @pytest.mark.parametrize("counts_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("token_dtype", [None, torch.float16])
-def test_formula_cost_includes_frozen_table_and_only_learned_token_adjoint(
+def test_formula_encoding_traces_on_meta_and_keeps_its_devices(
     oversized: int,
     counts_dtype: torch.dtype,
     token_dtype: torch.dtype | None,
@@ -843,56 +938,22 @@ def test_formula_cost_includes_frozen_table_and_only_learned_token_adjoint(
     config.extra.dtype = token_dtype
     counts = torch.arange(40, dtype=counts_dtype).remainder(7)
     counts[:oversized] = 9
-    normal_rows = 0 if oversized == 40 else 7
-    # FormulaEncoding.finalize forces one oversized-count embedding row.
-    execution = assert_cost_matches_torch(
-        config,
-        build_input=lambda: counts.reshape(2, 5, 4).clone(),
-        seq_len=5,
-        batch_size=2,
-        num_elements=4,
-        oversized=oversized,
-        normal_rows=normal_rows,
-        counts_dtype=counts_dtype,
-        dtype=torch.float32,
+    model = config.make()
+    traced = cost(config, counts.reshape(2, 5, 4).clone())
+    assert traced.params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(
+        model,
+        counts.reshape(2, 5, 4).clone(),
+        unchecked=Unchecked(
+            operation="aten::nonzero",
+            reason="Counts past the table are clamped through a boolean mask.",
+        ),
     )
-    assert execution.params == (7 + 1) * 3
-    assert execution.params_active == normal_rows * 3 + (3 if oversized else 0)
-    assert execution.bytes_state == 0
-    learned = token_dtype or torch.float32
-    assert execution["flops", "adjoint", "selection", learned] == oversized * 3
-
-
-@pytest.mark.parametrize(
-    ("oversized", "normal_rows", "message"),
-    [
-        (-1, 7, "oversized"),
-        (41, 0, "oversized"),
-        (0, 8, "Normal rows"),
-        (40, 1, "Normal rows"),
-    ],
-)
-def test_formula_cost_rejects_metadata_that_cannot_describe_its_input(
-    oversized: int,
-    normal_rows: int,
-    message: str,
-) -> None:
-    config = FormulaEncoding.Config()
-    config.max_count = 7
-    with pytest.raises(ValueError, match=message):
-        _ = config.finalized().cost(
-            seq_len=5,
-            batch_size=2,
-            dtype=torch.float32,
-            num_elements=4,
-            oversized=oversized,
-            normal_rows=normal_rows,
-        )
 
 
 @pytest.mark.parametrize("missing_collision", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
-def test_frozen_graph_condition_cost_matches_real_sinusoidal_input_adjoint(
+def test_graph_conditions_trace_on_meta_and_keep_their_devices(
     missing_collision: bool,
     dtype: torch.dtype,
 ) -> None:
@@ -900,55 +961,18 @@ def test_frozen_graph_condition_cost_matches_real_sinusoidal_input_adjoint(
     config.adduct_groups = [[0, 1], [2, 3], [1]]
     config.collision_channels = 10
     config.num_instruments = 8
-    # GraphConditions.__init__ forces the instrument table to be a square identity.
-    execution = assert_cost_matches_torch(
-        config,
-        build_input=lambda: (
-            torch.tensor(
-                [2.0, 3.0, float("nan") if missing_collision else 4.0, 5.0, 7.0, 11.0],
-                dtype=dtype,
-                requires_grad=True,
-            ),
-            torch.tensor([0, 1, 0, 1, 0, 1], dtype=torch.int32),
-            torch.tensor([0, 2, 4, 0, 2, 4], dtype=torch.int32),
+    values = (
+        torch.tensor(
+            [2.0, 3.0, float("nan") if missing_collision else 4.0, 5.0, 7.0, 11.0],
+            dtype=dtype,
+            requires_grad=True,
         ),
-        seq_len=2,
-        batch_size=3,
-        dtype=dtype,
-        adduct_rows=2,
-        instrument_rows=3,
-        missing_collision=missing_collision,
-        index_dtype=torch.int32,
+        torch.tensor([0, 1, 0, 1, 0, 1], dtype=torch.int32),
+        torch.tensor([0, 2, 4, 0, 2, 4], dtype=torch.int32),
     )
-    assert execution.params == 3 * (3 + 4) + 10 // 2 + 10 + 8 * 8
-    assert execution.params_active == (
-        2 * (3 + 4) + 3 * 8 + 10 // 2 + (10 if missing_collision else 0)
-    )
-    assert execution["flops", "adjoint"].sum() > 0
-    assert execution.bytes_state == 0
-
-
-@pytest.mark.parametrize(
-    ("adduct_rows", "instrument_rows"),
-    [(0, 1), (1, 0), (7, 1), (1, 7)],
-)
-def test_graph_condition_cost_rejects_impossible_selected_row_counts(
-    adduct_rows: int,
-    instrument_rows: int,
-) -> None:
-    with pytest.raises(ValueError, match="Distinct condition rows"):
-        _ = (
-            GraphConditions.Config()
-            .finalized()
-            .cost(
-                seq_len=2,
-                batch_size=3,
-                dtype=torch.float32,
-                adduct_rows=adduct_rows,
-                instrument_rows=instrument_rows,
-                missing_collision=False,
-            )
-        )
+    model = config.make()
+    assert cost(config, *values).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, values)
 
 
 def test_attention_rejects_indivisible_head_geometry() -> None:
@@ -960,9 +984,7 @@ def test_attention_rejects_indivisible_head_geometry() -> None:
 
 
 @pytest.mark.parametrize("cross", [False, True])
-def test_packed_attention_cost_includes_complete_self_or_cross_products(
-    cross: bool,
-) -> None:
+def test_packed_attention_traces_on_meta_and_keeps_its_devices(cross: bool) -> None:
     config = PackedAttention.Config()
     config.projections.channels_in = 8
     config.projections.num_heads = 2
@@ -976,25 +998,17 @@ def test_packed_attention_cost_includes_complete_self_or_cross_products(
         output, _ = module.forward(query, key, key, need_weights=False)
         return output
 
-    with sdpa_kernel(SDPBackend.MATH):
-        assert_cost_matches_torch(
-            config,
-            build_input=lambda: (
-                torch.randn(3, 5, 8, requires_grad=True),
-                torch.randn(3, 7, 8, requires_grad=True),
-            ),
-            run=run,
-            seq_len=5,
-            batch_size=3,
-            memory_len=7 if cross else -1,
-            dtype=torch.float32,
-        )
+    query = torch.randn(3, 5, 8, requires_grad=True)
+    memory = torch.randn(3, 7, 8, requires_grad=True)
+    key = memory if cross else query
+    model = config.make()
+    traced = cost(config, query, key, key, keywords={"need_weights": False})
+    assert traced.params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, (query, memory), run)
 
 
 @pytest.mark.parametrize("cross", [False, True])
-def test_transformer_layer_cost_counts_independent_attention_and_norms(
-    cross: bool,
-) -> None:
+def test_transformer_layer_traces_on_meta_and_keeps_its_devices(cross: bool) -> None:
     config = Decoder.Config() if cross else Encoder.Config()
     config.channels_in = 8
     config.attention.projections.num_heads = 2
@@ -1008,22 +1022,15 @@ def test_transformer_layer_cost_counts_independent_attention_and_norms(
         assert isinstance(module, Encoder)
         return module.forward(query)
 
-    with sdpa_kernel(SDPBackend.MATH):
-        assert_cost_matches_torch(
-            config,
-            build_input=lambda: (
-                torch.randn(3, 5, 8, requires_grad=True),
-                torch.randn(3, 7, 8, requires_grad=True),
-            ),
-            run=run,
-            seq_len=5,
-            batch_size=3,
-            dtype=torch.float32,
-            **({"memory_len": 7} if cross else {}),
-        )
+    query = torch.randn(3, 5, 8, requires_grad=True)
+    memory = torch.randn(3, 7, 8, requires_grad=True)
+    model = config.make()
+    traced = cost(config, *((query, memory) if cross else (query,)))
+    assert traced.params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, (query, memory), run)
 
 
-def test_slot_cost_counts_all_independent_decoder_layers_and_query_ownership() -> None:
+def test_slots_trace_on_meta_and_keep_their_devices() -> None:
     config = Slots.Config()
     config.count = 5
     config.num_layers = 2
@@ -1031,19 +1038,14 @@ def test_slot_cost_counts_all_independent_decoder_layers_and_query_ownership() -
     config.decoder.attention.projections.num_heads = 2
     config.decoder.attention.projections.dropout = 0.0
     config.decoder.dropout.p = 0.0
-    with sdpa_kernel(SDPBackend.MATH):
-        assert_cost_matches_torch(
-            config,
-            build_input=lambda: (
-                torch.randn(3, 2, 8, requires_grad=True),
-                torch.randn(3, 7, 8, requires_grad=True),
-                torch.zeros(3, 9, dtype=torch.bool),
-            ),
-            seq_len=7,
-            root_len=2,
-            batch_size=3,
-            dtype=torch.float32,
-        )
+    values = (
+        torch.randn(3, 2, 8, requires_grad=True),
+        torch.randn(3, 7, 8, requires_grad=True),
+        torch.zeros(3, 9, dtype=torch.bool),
+    )
+    model = config.make()
+    assert cost(config, *values).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, values)
 
 
 GLACIER_GOLDEN: Final = _BASELINE / "testdata" / "glacier.pt"
@@ -1236,28 +1238,62 @@ def test_fragment_attention_reset_repeats_complete_constructor(bias: bool) -> No
         assert not mismatches(initial, attention.state_dict())
 
 
-def test_fragment_kernel_cost_is_the_shared_fused_kernel_cost() -> None:
-    geometry = {
-        "seq_len": 5,
-        "batch_size": 3,
-        "num_heads": 2,
-        "channels_head": 4,
-        "channels_v_head": 4,
-        "dropout_p": 0.0,
-        "dtype": torch.float32,
-    }
-    assert FragmentKernel.Config.cost(**geometry) == cost(
-        SdpaFused.Config(),
-        **geometry,
-    )
-
-
 def test_fragment_attention_rejects_missing_padding_at_its_message_boundary() -> None:
     config = FragmentAttention.Config()
     config.attention.channels_in = 4
     config.attention.num_heads = 2
     with pytest.raises(TypeError, match="requires a padding tensor"):
         config.make()(torch.ones(2, 3, 4))
+
+
+@pytest.mark.parametrize("dropout", [0.0, 0.1])
+def test_fragment_attention_traces_on_meta_and_keeps_its_devices(
+    dropout: float,
+) -> None:
+    config = FragmentAttention.Config()
+    config.channels_in = 4
+    config.attention.num_heads = 2
+    config.attention.dropout = dropout
+    config.drop.p = dropout
+
+    def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
+        assert isinstance(module, FragmentAttention)
+        return module(inputs[0], padding=inputs[1])
+
+    states = torch.randn(3, 5, 4, requires_grad=True)
+    padding = torch.zeros(3, 5, dtype=torch.bool)
+    model = config.make()
+    traced = cost(config, states, keywords={"padding": padding})
+    assert traced.params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, (states, padding), run)
+
+
+@pytest.mark.parametrize("dropout", [0.0, 0.1])
+def test_fragment_block_traces_on_meta_and_keeps_its_devices(dropout: float) -> None:
+    config = FragmentBlock.Config()
+    config.channels_in = 4
+    assert isinstance(config.attn, FragmentAttention.Config)
+    config.attn.attention.num_heads = 2
+    config.attn.attention.dropout = dropout
+    config.attn.drop.p = dropout
+    assert isinstance(config.ffn, Sequential.Config)
+    assert isinstance(config.ffn.elements, list)
+    swiglu, residual = config.ffn.elements
+    assert isinstance(swiglu, SwiGLU.Config)
+    assert isinstance(swiglu.middle, Dropout.Config)
+    assert isinstance(residual, Dropout.Config)
+    swiglu.middle.p = residual.p = dropout
+
+    def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
+        assert isinstance(module, FragmentBlock)
+        return module(inputs[0], padding=inputs[1])
+
+    states = torch.randn(3, 5, 4, requires_grad=True)
+    padding = torch.zeros(3, 5, dtype=torch.bool)
+    model = config.make()
+    traced = cost(config, states, keywords={"padding": padding})
+    assert traced.params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, (states, padding), run)
 
 
 GEN_GOLDEN: Final = _BASELINE / "testdata" / "gen.pt"
@@ -1356,23 +1392,19 @@ def test_complete_checkpoint_loading_rejects_alias_conflicts_atomically() -> Non
         _ = model.checkpoint_names()
 
 
-def test_molecule_mlp_cost_excludes_constructor_only_discarded_affine() -> None:
+def test_molecule_mlp_excludes_constructor_only_discarded_affine() -> None:
     config = MoleculeMLP.Config()
     config.channels_in = 5
     config.channels_hidden = 7
     config.channels_out = 11
-    execution = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 5, requires_grad=True),
-        seq_len=3,
-        batch_size=2,
-        dtype=torch.float32,
-    )
-    assert execution.params == (5 * 7 + 7) + (7 * 11 + 11)
+    features = torch.randn(2, 3, 5, requires_grad=True)
+    model = config.make()
+    assert cost(config, features).params == (5 * 7 + 7) + (7 * 11 + 11)
+    assert_forward_placed(model, features)
 
 
 @pytest.mark.parametrize("edge_counts", [(2, 3, 0, 0), (0, 0, 0, 0)])
-def test_molecule_encoder_cost_composes_projection_and_shared_messages(
+def test_molecule_encoder_traces_on_meta_and_keeps_its_devices(
     edge_counts: tuple[int, ...],
 ) -> None:
     config = MoleculeEncoder.Config()
@@ -1387,16 +1419,20 @@ def test_molecule_encoder_cost_composes_projection_and_shared_messages(
         edge_type=torch.repeat_interleave(torch.arange(4), torch.tensor(edge_counts)),
         node_counts=torch.tensor([2, 4]),
     )
-    execution = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(6, 7, requires_grad=True),
-        run=lambda module, features: cast(Tensor, module(graph, features)),
-        seq_len=2,
-        batch_size=3,
-        dtype=torch.float32,
-        edge_counts=edge_counts,
+    features = torch.randn(6, 7, requires_grad=True)
+    model = config.make()
+    assert cost(config, graph, features).params == (
+        7 * 5 + 5 + 4 * (5 * 5 + 5) + 3 * 5 * (5 + 5) + 6 * 5
     )
-    assert execution.params == (7 * 5 + 5 + 4 * (5 * 5 + 5) + 3 * 5 * (5 + 5) + 6 * 5)
+    assert_forward_placed(
+        model,
+        features,
+        lambda module, values: cast(Tensor, module(graph, values)),
+        unchecked=Unchecked(
+            operation="aten::nonzero",
+            reason="GGNN gathers each edge type's edges by their indices.",
+        ),
+    )
 
 
 INTENSITY_GOLDEN: Final = _BASELINE / "testdata" / "intensity.pt"
@@ -1516,20 +1552,99 @@ def test_rank_projects_equal_logits_equally_and_zeroes_padded_atoms() -> None:
 def test_rank_scales_logits_by_the_temperature_before_each_projection() -> None:
     config = Breakpoints.Config()
     logits = torch.zeros(2, 3, 4)
-    # Atom 0 holds `tau * log(2)`: the scaled softmax is 1/2, 1/4, 1/4, 0 (padding).
-    logits[0, 1, 0] = config.tau * math.log(2)
+    # Atom 0 holds `tau * log(3)`: the scaled softmax is 3/5, 1/5, 1/5, 0 (padding).
+    logits[0, 1, 0] = config.tau * math.log(3)
     ranked = config.make().rank(logits, torch.tensor([3, 4]))
     # Cardinality c over four atoms projects softmax s to c s / (c s + (4 - c) / 4).
     expected = torch.tensor(
         [
-            [0.0, 2 / 5, 2 / 3, 6 / 7],
-            [0.0, 1 / 4, 1 / 2, 3 / 4],
-            [0.0, 1 / 4, 1 / 2, 3 / 4],
+            [0.0, 4 / 9, 12 / 17, 36 / 41],
+            [0.0, 4 / 19, 4 / 9, 12 / 17],
+            [0.0, 4 / 19, 4 / 9, 12 / 17],
             [0.0, 0.0, 0.0, 0.0],
         ],
     )
-    # The float32 chain lands 1 ulp below 2/5 and exactly on every other value.
+    # The float32 chain lands within 1 ulp of every value.
     torch.testing.assert_close(ranked[0, 1], expected, rtol=2.0**-23, atol=0)
+
+
+def test_rank_removes_every_atom_when_the_cardinality_is_the_atom_count() -> None:
+    ranked = (
+        Breakpoints.Config().make().rank(torch.zeros(2, 4, 3), torch.tensor([3, 3]))
+    )
+    assert torch.equal(ranked[..., 3], torch.ones(2, 4, 3))
+
+
+def test_patterns_ignore_bonds_between_padded_atoms_and_keep_a_lone_first_atom() -> (
+    None
+):
+    breakpoints = Breakpoints.Config().make()
+    # Breakpoints.patterns reshapes each bond matrix to (atoms, atoms).
+    adjacency = torch.zeros(2, 5, 5)
+    adjacency[0, 0, 1] = adjacency[0, 1, 0] = 1
+    adjacency[0, 3, 4] = adjacency[0, 4, 3] = 1
+    adjacency[1, 1, 0] = 1
+    patterns, sizes = breakpoints.patterns(
+        torch.zeros(2, 3, 5, dtype=torch.bool),
+        adjacency,
+        torch.tensor([3, 5]),
+    )
+    assert sizes.tolist() == [1, 1]
+    assert patterns.tolist() == [[[1, 1, 0, 0, 0]], [[1, 0, 0, 0, 0]]]
+
+
+def test_breakpoints_make_every_index_on_the_device_of_their_inputs() -> None:
+    """A meta default would capture any tensor made without naming a device."""
+    breakpoints = Breakpoints.Config().make()
+    logits = torch.arange(30.0).reshape(2, 3, 5).remainder(7)
+    cards = functional.one_hot(
+        torch.tensor([[2, 3, 1], [1, 0, 2]]),
+        num_classes=4,
+    ).float()
+    counts = torch.tensor([5, 3])
+    chain = torch.arange(4)
+    # Breakpoints.patterns reshapes each bond matrix to (atoms, atoms).
+    adjacency = torch.zeros(2, 5, 5)
+    adjacency[:, chain, chain + 1] = adjacency[:, chain + 1, chain] = 1
+    removed = breakpoints.select(logits, cards, counts)
+    expected = (
+        breakpoints.rank(logits, counts),
+        removed,
+        *breakpoints.patterns(removed, adjacency, counts),
+        breakpoints.closure(adjacency, counts=counts),
+    )
+    with torch.device("meta"):
+        actual = (
+            breakpoints.rank(logits, counts),
+            breakpoints.select(logits, cards, counts),
+            *breakpoints.patterns(removed, adjacency, counts),
+            breakpoints.closure(adjacency, counts=counts),
+        )
+    assert all(torch.equal(a, b) for a, b in zip(actual, expected, strict=True))
+
+
+def test_select_removes_one_atom_per_slot_at_cardinality_one() -> None:
+    breakpoints = Breakpoints.Config().make()
+    logits = torch.tensor(
+        [
+            [
+                [3.0, 1.0, 2.0, 0.0, 5.0],
+                [0.0, 4.0, 1.0, 3.0, 2.0],
+                [2.0, 0.0, 1.0, 3.0, 4.0],
+            ],
+            [
+                [1.0, 2.0, 3.0, 9.0, 8.0],
+                [2.0, 1.0, 0.0, 8.0, 7.0],
+                [0.0, 3.0, 1.0, 7.0, 6.0],
+            ],
+        ],
+    )
+    cards = functional.one_hot(torch.ones(2, 3, dtype=torch.long), num_classes=4)
+    removed = breakpoints.select(logits, cards.float(), torch.tensor([5, 3]))
+    assert removed.int().tolist() == [
+        [[0, 0, 0, 0, 1], [0, 1, 0, 0, 0], [0, 0, 0, 0, 1]],
+        [[0, 0, 1, 0, 0], [1, 0, 0, 0, 0], [0, 1, 0, 0, 0]],
+    ]
 
 
 def test_select_removes_the_largest_real_logits_at_the_chosen_cardinality() -> None:
@@ -1649,14 +1764,9 @@ def test_parameterless_leaves_accept_bus_and_reset(
     module = config.make()
     module.reset_parameters()
     assert module(torch.zeros(2, 3, 5), unused="bus").shape == (2, 3, 5)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 5, requires_grad=True),
-        seq_len=3,
-        batch_size=2,
-        channels_in=5,
-        dtype=torch.float32,
-    )
+    values = torch.randn(2, 3, 5, requires_grad=True)
+    assert cost(config, values).params == 0
+    assert_forward_placed(module, values)
 
 
 def test_feed_forward_is_the_released_affine_gelu_affine_pair_with_two_dropouts() -> (
@@ -1705,7 +1815,7 @@ def test_residual_width_reaches_the_kernel_and_is_read_back_from_it() -> None:
     assert read.channels_in == read.channels_out == read.drop.channels_in == 6
 
 
-def test_attention_cost_and_reset_cover_the_complete_branch() -> None:
+def test_attention_trace_placement_and_reset_cover_the_complete_branch() -> None:
     config = PeakAttention.Config()
     config.attention.channels_in = 6
     config.attention.num_heads = 2
@@ -1713,14 +1823,10 @@ def test_attention_cost_and_reset_cover_the_complete_branch() -> None:
     expected = attention.attention.proj_qkv.weight.clone()
     attention.reset_parameters()
     assert not torch.equal(attention.attention.proj_qkv.weight, expected)
-    with sdpa_kernel(SDPBackend.MATH):
-        assert_cost_matches_torch(
-            config,
-            build_input=lambda: torch.randn(4, 5, 6, requires_grad=True),
-            seq_len=5,
-            batch_size=4,
-            dtype=torch.float32,
-        )
+    states = torch.randn(4, 5, 6, requires_grad=True)
+    params = sum(p.numel() for p in attention.parameters())
+    assert cost(config, states).params == params
+    assert_forward_placed(attention, states)
 
 
 def test_attention_uses_the_injected_kernel_before_the_real_output_affine() -> None:
@@ -1753,6 +1859,237 @@ class _ZeroAttention(nn.Module):
         return torch.zeros_like(q)
 
 
+def test_fpnet_heads_default_to_the_released_ungated_gelu_geometry() -> None:
+    config = FPNet.Config()
+    # SwiGLU.Config.finalize would round 4 * 65 up to 512, off either released width.
+    config.head.channels_in = config.head_elements.channels_in = 65
+    config.head.channels_out = 3
+    with torch.random.fork_rng(devices=[]):
+        _ = torch.manual_seed(0)
+        fingerprints = config.head.make()
+        elements = config.head_elements.make().eval()
+    assert fingerprints.up_proj.weight.shape == (2_048, 65)
+    assert isinstance(fingerprints.middle, Dropout)
+    assert fingerprints.middle.p == 0.1
+    assert elements.up_proj.weight.shape == (256, 65)
+    assert elements.down_proj.weight.shape == (10, 256)
+    assert elements.middle is None
+    for projection, fan_in in ((elements.up_proj, 65), (elements.down_proj, 256)):
+        assert projection.bias is not None
+        assert 0 < projection.bias.abs().max() <= fan_in**-0.5
+    features = torch.randn(2, 65)
+    assert torch.equal(
+        elements(features),
+        elements.down_proj(functional.gelu(elements.up_proj(features))),
+    )
+
+
+def test_dreams_heads_default_to_the_released_hidden_widths() -> None:
+    config = DreamsFP.Config()
+    for head, hidden in (
+        (config.condition, 256),
+        (config.head, 2_048),
+        (config.elements, 256),
+    ):
+        head.channels_in = 3
+        head.channels_out = 5
+        first = head.make()[0]
+        assert isinstance(first, Linear)
+        assert first.weight.shape == (hidden, 3)
+
+
+@pytest.mark.parametrize("factory", [feed_forward, fragment_feed_forward])
+def test_block_feed_forwards_keep_an_unrounded_hidden_width(
+    factory: Callable[[], Sequential.Config],
+) -> None:
+    config = factory()
+    assert isinstance(config.elements, list)
+    swiglu = config.elements[0]
+    assert isinstance(swiglu, SwiGLU.Config)
+    swiglu.channels_in = 3
+    swiglu.expansion = 3.5
+    assert swiglu.make().up_proj.weight.shape == (11, 3)
+
+
+def test_released_swiglu_keeps_default_draws_and_an_unrounded_hidden_width() -> None:
+    config = released_swiglu()
+    config.channels_in = 3
+    config.expansion = 3.5
+    with torch.random.fork_rng(devices=[]):
+        _ = torch.manual_seed(0)
+        model = config.make()
+    assert model.up_proj.weight.shape == (11, 3)
+    assert model.down_proj.weight.shape == (3, 11)
+    assert 0 < model.up_proj.weight.abs().max() <= 3**-0.5
+    assert 0 < model.down_proj.weight.abs().max() <= 11**-0.5
+
+
+@pytest.mark.parametrize(
+    ("owner", "steps"),
+    [(GraphIntensity.Config, 4), (GraphGenerator.Config, 6)],
+)
+def test_released_message_networks_reach_exactly_their_step_count(
+    owner: type[GraphIntensity.Config | GraphGenerator.Config],
+    steps: int,
+) -> None:
+    """A change at the head of a directed chain moves one bond per step."""
+    config = owner().encoder.messages
+    config.channels_hidden = 3
+    with torch.random.fork_rng(devices=[]):
+        _ = torch.manual_seed(0)
+        model = config.make()
+    nodes = steps + 2
+    chain = torch.arange(nodes - 1)
+    graph = GraphBatch(
+        source=chain,
+        destination=chain + 1,
+        edge_type=chain.remainder(4),
+        node_counts=torch.tensor([nodes]),
+    )
+    features = torch.ones(nodes, 3)
+    moved_head = features.clone()
+    moved_head[0] = 2.0
+    changed = (model(graph, features) != model(graph, moved_head)).any(dim=-1)
+    assert changed.tolist() == [True] * (steps + 1) + [False]
+
+
+def test_released_factories_carry_the_released_geometry_on_their_own() -> None:
+    graph = released_graphormer()
+    assert (graph.channels_hidden, graph.heads, graph.num_layers) == (256, 8, 5)
+    messages = released_ggnn()
+    assert (messages.channels_hidden, messages.num_layers) == (256, 4)
+    deeper = intensity_ggnn()
+    assert (deeper.channels_hidden, deeper.num_layers) == (256, 6)
+
+
+def test_glacier_root_defaults_to_the_released_graphormer_geometry() -> None:
+    root = Glacier.Config().root
+    root.channels_in = 7
+    root.channels_hidden = 6
+    root.heads = 2
+    model = root.make()
+    assert len(model.blocks) == 5
+    assert model.degree.weight.shape == (8, 6)
+    assert model.spatial.weight.shape == (1_025, 2)
+    assert model.edge.weight.shape == (2, 28)
+    assert model.distance.weight.shape == (10 * 2 * 2, 1)
+    # Graphormer.attention_bias adds the graph token to both square node axes.
+    bias = torch.zeros(3, 5, 5)
+    # Graphormer.attention_bias reads one distance per ordered node pair.
+    spatial = torch.ones(3, 4, 4, dtype=torch.long)
+    # Eleven hops of bond features per node pair: one more than is retained.
+    paths = torch.randn(3, 4, 4, 11, 28)
+    assert torch.equal(
+        model.attention_bias(bias, spatial, paths),
+        model.attention_bias(bias, spatial, paths[..., :10, :]),
+    )
+
+
+def test_only_the_physical_tables_are_frozen() -> None:
+    shared = {
+        "broken",
+        "conditions.adduct",
+        "conditions.collision_denominators",
+        "conditions.collision_missing",
+        "conditions.instrument",
+        "formula.table",
+    }
+    generator, intensity = (
+        {
+            name
+            for name, parameter in model.named_parameters()
+            if not parameter.requires_grad
+        }
+        for model in (tiny_generator().make(), tiny_intensity().make())
+    )
+    assert generator == shared
+    assert intensity == shared | {"boundaries"}
+
+
+def test_packed_attention_keeps_the_stock_multihead_state() -> None:
+    config = PackedAttention.Config()
+    config.projections.channels_in = 6
+    config.projections.num_heads = 2
+    assert isinstance(config.projections.proj_qkv, Linear.Config)
+    config.projections.proj_qkv.init_bias = nn.init.ones_
+    attention = config.make()
+    assert attention.head_dim == 3
+    # Torch reads the three split matrices by name, absent when one is packed.
+    assert [
+        attention._parameters[name]
+        for name in ("q_proj_weight", "k_proj_weight", "v_proj_weight")
+    ] == [None, None, None]
+    assert attention.in_proj_bias is not None
+    assert torch.equal(attention.in_proj_bias, torch.zeros(3 * 6))
+
+
+def test_glacier_makes_every_index_on_the_device_of_its_batch() -> None:
+    """A meta default would capture any tensor made without naming a device."""
+    with torch.random.fork_rng(devices=[]):
+        _ = torch.manual_seed(42)
+        model = tiny_glacier().make().eval()
+    expected = glacier_inference(model, prepared_batch())
+    batch = prepared_batch()
+    with torch.device("meta"):
+        actual = glacier_inference(model, batch)
+    # Torch's encoder takes its slower layer path under a meta default, so the
+    # spectrum agrees to rounding and not to the bit.
+    torch.testing.assert_close(
+        actual["inten_pred_end_to_end"]["output"],
+        expected["inten_pred_end_to_end"]["output"],
+    )
+    assert torch.equal(
+        actual["frags_pred"]["fragments"],
+        expected["frags_pred"]["fragments"],
+    )
+
+
+def test_intensities_place_each_unbroken_fragment_at_its_adduct_mass() -> None:
+    """Massless fragments without hydrogens or broken bonds, one atom each.
+
+    Every fragment's mass is then its adduct offset plus the hydrogen shift,
+    kept where positive, and only the unshifted position is permitted.
+    """
+    with torch.random.fork_rng(devices=[]):
+        _ = torch.manual_seed(0)
+        model = tiny_glacier().make().eval()
+        # Glacier.intensities reads one root token per molecule.
+        root = torch.randn(3, 1, 4)
+        atoms = torch.randn(3, 6, 4)
+    counts = torch.tensor([1, 5, 2])
+    masks = torch.zeros(8, 6, dtype=torch.bool)
+    masks[torch.arange(8), torch.arange(8).remainder(4)] = True
+    chemistry = {
+        "root_forms": torch.full((3, 2), 2),
+        "atom_forms": torch.ones(15, 2, dtype=torch.long),
+        "atom_counts": torch.tensor([6, 4, 5]),
+        "atom_hs": torch.zeros(3, 6, dtype=torch.long),
+        "total_hs": torch.zeros(3, dtype=torch.long),
+        # Glacier.intensities reads one bond per ordered atom pair.
+        "adjacency": torch.zeros(3, 6, 6),
+        "adduct_shifts": torch.full((3, 2), 0.5),
+        "masses": torch.zeros(3, 6),
+    }
+    with torch.device("meta"), torch.inference_mode():
+        spectrum = model.intensities(
+            root=root,
+            atoms=atoms,
+            masks=masks,
+            counts=counts,
+            **chemistry,
+        )
+    # Five padded fragments, two ion groups and seven hydrogen shifts.
+    mass, values = spectrum.reshape(3, 5, 2, 7, 2).unbind(-1)
+    shifts = torch.arange(-3, 4) * SIMULATOR_HYDROGEN_MASS + 0.5
+    torch.testing.assert_close(mass, shifts.clamp(min=0).expand(3, 5, 2, 7))
+    real = torch.arange(5)[None, :] < counts[:, None]
+    unshifted = torch.arange(7) == 3
+    assert torch.equal(
+        values != 0,
+        (real[:, :, None, None] & unshifted).expand_as(mass),
+    )
+
+
 def test_packed_rows_scatter_into_zero_padded_segments_in_encounter_order() -> None:
     features = torch.arange(1, 7, dtype=torch.float32).reshape(3, 2)
     padded = pad_atoms(features, torch.tensor([2, 1]))
@@ -1774,14 +2111,16 @@ def test_dreams_spectra_rank_peaks_shift_negative_mode_and_pad_to_the_cap() -> N
     with torch.random.fork_rng(devices=[]):
         model = tiny_dreams().make()
     spectrum = model.prepare_spectrum(
-        torch.tensor([[50.0, 30.0], [-1.0, 40.0], [20.0, 60.0]]),
-        intensity=torch.tensor([[0.5, 1.0], [0.9, 0.6], [0.4, 0.8]]),
-        pad=torch.tensor([[False, False], [False, False], [False, True]]),
-        precursor=torch.tensor([100.0, 200.0, 150.0]),
-        mode=torch.tensor([-1.0, 1.0, -1.0]),
+        torch.tensor([[50.0, 30.0], [-1.0, 40.0], [20.0, 60.0], [70.0, 10.0]]),
+        intensity=torch.tensor([[0.5, 1.0], [0.9, 0.6], [0.4, 0.8], [0.0, 0.3]]),
+        pad=torch.tensor(
+            [[False, False], [False, False], [False, True], [False, False]],
+        ),
+        precursor=torch.tensor([100.0, 200.0, 150.0, 120.0]),
+        mode=torch.tensor([-1.0, 1.0, -1.0, 0.0]),
     )
     # One precursor token, then four peak slots that stay empty past the kept peaks.
-    assert spectrum.shape == (3, 5, 2)
+    assert spectrum.shape == (4, 5, 2)
     shift = 2 * 1.007276467
     masses = [
         [100.0 + shift, 30.0 + shift, 50.0 + shift, 0.0, 0.0],
@@ -1789,11 +2128,13 @@ def test_dreams_spectra_rank_peaks_shift_negative_mode_and_pad_to_the_cap() -> N
         [200.0, 40.0, 0.0, 0.0, 0.0],
         # The padded peak is dropped although it is the stronger one.
         [150.0 + shift, 20.0 + shift, 0.0, 0.0, 0.0],
+        [120.0, 10.0, 0.0, 0.0, 0.0],
     ]
     assert spectrum[..., 0].tolist() == [pytest.approx(row, abs=1e-4) for row in masses]
     # Squared intensities relative to the strongest peak, after the 1.1 precursor token.
     intensities = [
         [1.1, 1.0, 0.5**2 / 1.0**2, 0.0, 0.0],
+        [1.1, 1.0, 0.0, 0.0, 0.0],
         [1.1, 1.0, 0.0, 0.0, 0.0],
         [1.1, 1.0, 0.0, 0.0, 0.0],
     ]

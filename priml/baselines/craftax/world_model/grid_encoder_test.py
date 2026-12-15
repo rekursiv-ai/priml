@@ -1,6 +1,7 @@
 """Tests for the grid convolution frame encoder."""
 
 from torch import Tensor, nn
+from torch.nn import functional
 
 import pytest
 import torch
@@ -11,9 +12,10 @@ from priml.baselines.craftax.world_model.batch import PackedBatch, Segment, pack
 from priml.baselines.craftax.world_model.grid_encoder import GridConvEncoder
 from priml.baselines.craftax.world_model.model import DecoderBlock, WorldModel
 from priml.baselines.craftax.world_model.schema import FrameSchema, craftax_schema
+from priml.cost import cost
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 def test_encoder_maps_slots_to_pooled_and_per_slot_memory() -> None:
@@ -67,22 +69,105 @@ def test_memory_is_final_normed() -> None:
 
 
 def test_config_rejects_bad_geometry() -> None:
-    with pytest.raises(ValueError, match="rows x columns"):
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"^num_slots=99 must exceed rows x columns=99: "
+            r"the aux slots follow the cells\.$"
+        ),
+    ):
         GridConvEncoder.Config(channels_in=16, num_slots=99).make()
     with pytest.raises(ValueError, match="odd"):
         GridConvEncoder.Config(channels_in=16, num_slots=150, kernel_size=4).make()
-    with pytest.raises(ValueError, match="multiple of num_heads"):
+    with pytest.raises(
+        ValueError,
+        match=r"^channels_in must be a multiple of num_heads\.$",
+    ):
         GridConvEncoder.Config(channels_in=18, num_slots=150, num_heads=4).make()
 
 
-def test_frame_macs_counts_convolutions_mlps_and_film() -> None:
-    encoder = _encoder(num_blocks=2, kernel_size=3)
-    per_cell = 2 * (16 * 9 + 3 * 16 * 8)
-    want = 99 * per_cell + 51 * 3 * 16 * 8 + 2 * 2 * 16 * 16
-    assert encoder.frame_macs() == want
+def test_a_reset_starts_every_norm_at_one_and_film_at_zero() -> None:
+    encoder = _encoder()
+    for name, parameter in encoder.named_parameters():
+        if name.endswith("norm") or name == "final":
+            assert torch.equal(parameter, torch.ones_like(parameter)), name
+        elif name == "film":
+            assert not parameter.any()
+        else:
+            assert not torch.equal(parameter, torch.ones_like(parameter)), name
+            assert parameter.any(), name
 
 
-def test_the_encoder_costs_the_convolutions_products_and_pooling_torch_runs() -> None:
+def test_the_encoder_computes_its_documented_stages() -> None:
+    """Against a reference that norms by hand and pools a head at a time.
+
+    The reference orders its float32 operations differently, so it agrees to
+    rounding, not bit for bit.
+
+    Every weight is redrawn, FiLM's included, and the epsilon is large, so a
+    stage that is skipped, signed wrongly or normed without it moves the output.
+    """
+    config = GridConvEncoder.Config()
+    config.channels_in = 10
+    config.num_slots = 9
+    config.rows = 2
+    config.columns = 3
+    config.kernel_size = 3
+    config.channels_hidden = 7
+    config.num_heads = 2
+    config.eps = 0.5
+    encoder = config.make()
+    generator = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for parameter in encoder.parameters():
+            parameter.copy_(torch.rand(parameter.shape, generator=generator) * 2 - 1)
+        slots = torch.randn(4, 9, 10, generator=generator)
+        pooled, memory = encoder(slots)
+        weights = dict(encoder.named_parameters())
+        x = slots + weights["slot_embedding"]
+        aux = x[:, 6:]
+        normed = aux * (aux.square().mean(-1, keepdim=True) + 0.5).rsqrt()
+        gate, value = (normed * weights["aux.norm"] @ weights["aux.up"].T).chunk(2, -1)
+        aux = aux + (gate * torch.sigmoid(gate) * value) @ weights["aux.down"].T
+        # Per block: 10 scales, then 10 shifts.
+        film = (aux.mean(1) @ weights["film"].T).split(10, dim=1)
+        board = x[:, :6]
+        for index in range(2):
+            scale, shift = film[2 * index], film[2 * index + 1]
+            window = functional.conv2d(
+                board.unflatten(1, (2, 3)).permute(0, 3, 1, 2),
+                weights[f"blocks.{index}.depthwise"],
+                padding=1,
+                groups=10,
+            )
+            h = window.permute(0, 2, 3, 1).flatten(1, 2)
+            h = h * (h.square().mean(-1, keepdim=True) + 0.5).rsqrt()
+            h = h * weights[f"blocks.{index}.norm"] * (1 + scale[:, None])
+            h = h + shift[:, None]
+            gate, value = (h @ weights[f"blocks.{index}.up"].T).chunk(2, dim=-1)
+            mixed = (gate * torch.sigmoid(gate) * value) @ weights[
+                f"blocks.{index}.down"
+            ].T
+            board = board + mixed
+        joined = torch.cat([board, aux], dim=1)
+        joined = joined * (joined.square().mean(-1, keepdim=True) + 0.5).rsqrt()
+        expected_memory = joined * weights["final"]
+        heads: list[Tensor] = []
+        for keys, query in zip(
+            expected_memory.chunk(2, dim=-1),
+            weights["query"].chunk(2),
+            strict=True,
+        ):
+            attention = torch.softmax(keys @ query * 5**-0.5, dim=1)
+            heads.append((attention[..., None] * keys).sum(1))
+        attended = torch.cat(heads, dim=-1)
+        attended = attended * (attended.square().mean(-1, keepdim=True) + 0.5).rsqrt()
+        expected_pooled = attended * weights["pooled_norm"]
+    torch.testing.assert_close(memory, expected_memory, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(pooled, expected_pooled, rtol=1e-5, atol=1e-6)
+
+
+def test_the_encoder_is_placed_and_traces() -> None:
     config = GridConvEncoder.Config(
         channels_in=12,
         num_slots=11,
@@ -92,13 +177,11 @@ def test_the_encoder_costs_the_convolutions_products_and_pooling_torch_runs() ->
         channels_hidden=7,
         num_heads=2,
     )
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(4, 11, 12, requires_grad=True),
-        run=_encoded,
-        batch_size=4,
-        dtype=None,
-    )
+    slots = torch.randn(4, 11, 12, requires_grad=True)
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert cost(config, slots).params == params
+    assert_forward_placed(module, slots, _encoded)
 
 
 def test_world_model_trains_and_reloads_with_a_grid_encoder() -> None:

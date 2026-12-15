@@ -10,10 +10,13 @@ import pytest
 import torch
 import torch.nn.functional as F  # noqa: N812 -- torch's own idiom.
 
-from priml.baselines.clrs.losses import hint_loss, output_loss
+from priml.baselines.clrs.data import as_batch
+from priml.baselines.clrs.losses import ClrsLoss, hint_loss, output_loss
 from priml.baselines.clrs.model import Probe
+from priml.baselines.clrs.samplers import build_sampler
 from priml.baselines.clrs.specs import Location, Type
 from priml.math.probability import weyl_randn
+from priml.testing.devices import fake_accelerator
 
 
 BATCH: Final = 2
@@ -51,8 +54,8 @@ def test_a_mask_stored_as_integers_scores_as_its_floats() -> None:
     hint = truth.expand(STEPS, -1, -1)
     preds = list(weyl_randn(STEPS - 1, BATCH, NODES))
     assert torch.equal(
-        hint_loss(_probe(Type.MASK, hint.long()), preds, LENGTHS, NODES),
-        hint_loss(_probe(Type.MASK, hint), preds, LENGTHS, NODES),
+        hint_loss(_probe(Type.MASK, hint.long()), preds, LENGTHS, NODES, eps=1e-12),
+        hint_loss(_probe(Type.MASK, hint), preds, LENGTHS, NODES, eps=1e-12),
     )
 
 
@@ -91,18 +94,21 @@ def test_masked_classes_are_not_scored() -> None:
 def test_pointer_output_is_cross_entropy_per_node() -> None:
     truth = torch.tensor([[0, 0, 1], [2, 0, 2]])
     pred = weyl_randn(BATCH, NODES, NODES)
-    expected = F.cross_entropy(pred.reshape(-1, NODES), truth.reshape(-1))
-    torch.testing.assert_close(
-        output_loss(_probe(Type.POINTER, truth), pred, NODES),
-        expected,
-    )
+    expected = F.cross_entropy(
+        pred.reshape(-1, NODES),
+        truth.reshape(-1),
+        reduction="none",
+    ).mean()
+    assert torch.equal(output_loss(_probe(Type.POINTER, truth), pred, NODES), expected)
 
 
 def test_permutation_output_is_the_negative_log_likelihood_of_its_rows() -> None:
-    truth = torch.eye(NODES).expand(BATCH, NODES, NODES)
+    """Each row's one-hot target, two rows sharing a column: the rows are read."""
+    targets = torch.tensor([1, 1, 0])
+    truth = F.one_hot(targets, NODES).to(torch.float32).expand(BATCH, NODES, NODES)
     pred = weyl_randn(BATCH, NODES, NODES)
-    expected = -pred.diagonal(dim1=-2, dim2=-1).mean()
-    torch.testing.assert_close(
+    expected = -pred[:, torch.arange(NODES), targets].mean()
+    assert torch.equal(
         output_loss(_probe(Type.PERMUTATION_POINTER, truth), pred, NODES),
         expected,
     )
@@ -122,7 +128,7 @@ def test_scalar_hint_is_squared_error_over_live_steps() -> None:
     live = _not_done(LENGTHS)[..., None].expand(-1, -1, NODES)
     expected = (((torch.stack(preds) - truth[1:]) ** 2) * live).sum() / live.sum()
     torch.testing.assert_close(
-        hint_loss(_probe(Type.SCALAR, truth), preds, LENGTHS, NODES),
+        hint_loss(_probe(Type.SCALAR, truth), preds, LENGTHS, NODES, eps=1e-12),
         expected,
     )
 
@@ -137,7 +143,7 @@ def test_mask_hint_skips_masked_entries_and_ended_steps() -> None:
         reduction="none",
     )
     torch.testing.assert_close(
-        hint_loss(_probe(Type.MASK, truth), preds, LENGTHS, NODES),
+        hint_loss(_probe(Type.MASK, truth), preds, LENGTHS, NODES, eps=1e-12),
         (bce * live).sum() / live.sum(),
     )
 
@@ -150,7 +156,7 @@ def test_one_hot_hints_are_cross_entropy_over_live_steps() -> None:
     expected = (ce * live).sum() / live.sum()
     for t in (Type.MASK_ONE, Type.CATEGORICAL):
         torch.testing.assert_close(
-            hint_loss(_probe(t, truth), preds, LENGTHS, NODES),
+            hint_loss(_probe(t, truth), preds, LENGTHS, NODES, eps=1e-12),
             expected,
         )
 
@@ -161,7 +167,7 @@ def test_categorical_hint_skips_rows_without_a_positive_class() -> None:
     ce = -(truth[1:] * torch.log_softmax(torch.stack(preds), -1)).sum(-1)
     live = _not_done(LENGTHS) * torch.tensor([1.0, 0.0])
     torch.testing.assert_close(
-        hint_loss(_probe(Type.CATEGORICAL, truth), preds, LENGTHS, NODES),
+        hint_loss(_probe(Type.CATEGORICAL, truth), preds, LENGTHS, NODES, eps=1e-12),
         (ce * live).sum() / live.sum(),
     )
 
@@ -175,16 +181,73 @@ def test_pointer_hint_is_cross_entropy_per_node() -> None:
         reduction="none",
     ).reshape(STEPS - 1, BATCH, NODES)
     live = _not_done(LENGTHS)[..., None].expand(-1, -1, NODES)
-    torch.testing.assert_close(
-        hint_loss(_probe(Type.POINTER, truth), preds, LENGTHS, NODES),
+    assert torch.equal(
+        hint_loss(_probe(Type.POINTER, truth), preds, LENGTHS, NODES, eps=1e-12),
         (ce * live).sum() / live.sum(),
     )
+
+
+def test_the_clrs_loss_sums_every_output_then_every_hint_from_zero() -> None:
+    """BFS's pointer output, then its two hints, added to 0.0 one at a time."""
+    feedback = build_sampler("bfs", -1, seed=0, length=3, track_max_steps=False).next(2)
+    batch = as_batch(feedback)
+    steps = batch["hints"][0].data.shape[0] - 1
+    pi = weyl_randn(2, 3, 3, salt=1)
+    hint_preds = [
+        {
+            "pi_h": weyl_randn(2, 3, 3, salt=2 + i),
+            "reach_h": weyl_randn(2, 3, salt=9 + i),
+        }
+        for i in range(steps)
+    ]
+    assert ClrsLoss.Config().eps == 1e-12
+    loss = ClrsLoss.Config(eps=0.5).make()(
+        ({"pi": pi}, hint_preds),
+        hints=batch["hints"],
+        lengths=batch["lengths"],
+        outputs=batch["outputs"],
+        nb_nodes=3,
+    )
+    (truth,) = batch["outputs"]
+    expected = 0.0 + output_loss(truth, pi, 3)
+    for hint in batch["hints"]:
+        preds = [step[hint.name] for step in hint_preds]
+        expected = expected + hint_loss(hint, preds, batch["lengths"], 3, eps=0.5)
+    assert torch.equal(loss["loss"], expected)
+    alone = ClrsLoss.Config().make()(
+        ({"pi": pi}, hint_preds),
+        hints=(),
+        lengths=batch["lengths"],
+        outputs=batch["outputs"],
+        nb_nodes=3,
+    )
+    assert torch.equal(alone["loss"], 0.0 + output_loss(truth, pi, 3))
+
+
+def test_a_hint_loss_is_computed_where_its_tensors_live() -> None:
+    with fake_accelerator("hint_loss") as device:
+        truth = weyl_randn(STEPS, BATCH, NODES).to(device)
+        preds = list(weyl_randn(STEPS - 1, BATCH, NODES).to(device))
+        loss = hint_loss(
+            _probe(Type.SCALAR, truth),
+            preds,
+            LENGTHS.to(device),
+            NODES,
+            eps=1e-12,
+        )
+    assert loss.device.type == "cuda"
 
 
 def test_a_hint_with_no_live_step_costs_nothing() -> None:
     truth = weyl_randn(STEPS, BATCH, NODES)
     preds = list(weyl_randn(STEPS - 1, BATCH, NODES, salt=1))
-    loss = hint_loss(_probe(Type.SCALAR, truth), preds, torch.tensor([1, 1]), NODES)
+    loss = hint_loss(
+        _probe(Type.SCALAR, truth),
+        preds,
+        torch.tensor([1, 1]),
+        NODES,
+        eps=1e-12,
+    )
     assert loss.item() == 0.0
     # The floor turns the empty mask's 0 / 0 into 0; without it the loss is NaN.
     lengths = torch.tensor([1, 1])

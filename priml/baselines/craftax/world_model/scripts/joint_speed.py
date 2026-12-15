@@ -39,11 +39,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
 import argparse
+import copy
 import json
 import time
 import warnings
 
-from configgle import PartialConfig
+from configgle import InlineConfig, PartialConfig
 from torch import Tensor, nn
 
 import torch
@@ -71,6 +72,7 @@ from priml.baselines.craftax.world_model.feature import (
 )
 from priml.baselines.craftax.world_model.model import FrameEncoder, WorldModel
 from priml.baselines.craftax.world_model.schema import craftax_schema
+from priml.cost import cost
 from priml.loss.policy_gradient import PPO
 from priml.model.attention.flash4 import Flash4Varlen
 from priml.model.linear import Linear
@@ -413,34 +415,49 @@ def _tokens(plan: ReplayPlan) -> tuple[int, int]:
     return real, sum(batch.kind.numel() for batch in plan.batches)
 
 
-# The model's dense FLOPs, times four for the forward without a graph, the forward
-# with one and the backward's two: every matrix on every token it runs on, padding
-# included, and each query against the keys it attends to (two products of the
-# width per key). The encoder is counted at every position of every block, though
-# its last block runs the pooling position alone. Norms, rotations, embeddings and
-# the optimizer are left out.
+# The replay runs the first ``layers`` blocks over every bin and the frame encoder over
+# every frame twice forward, without a graph and with one, then backward: twice each
+# traced forward plus its adjoint. Padding tokens count. Each block is traced with its
+# own attention kernel, which the replay's may differ from in what it skips.
 def _dense_flops(model: WorldModel, plan: ReplayPlan, *, layers: int) -> float:
-    """Return the dense FLOPs one window's replay and backward spend."""
-    blocks = list(model.transformer.blocks)[:layers]
-    width = model.start.shape[-1]
-    matrices = sum(
-        p.numel() for block in blocks for p in block.parameters() if p.ndim >= 2
-    )
-    keys = sum(
-        float((batch.positions + 1)[batch.kind != Kind.PAD.value].sum())
+    """Return the matmul FLOPs one window's replay and backward spend, as traced."""
+    start = model.start
+    traces = [
+        cost(
+            InlineConfig(copy.deepcopy, x=block),
+            torch.zeros(
+                *batch.kind.shape,
+                start.shape[-1],
+                dtype=start.dtype,
+                device=start.device,
+                requires_grad=True,
+            ),
+            keywords={"positions": batch.positions, "cu_seqlens": batch.cu_seqlens},
+        )
+        for block in list(model.transformer.blocks)[:layers]
         for batch in plan.batches
-    )
+    ]
     encoder = model.encoder
     assert isinstance(encoder, FrameEncoder)
-    positions = len(encoder.slot_embedding) + 1
-    attended = 4 * len(encoder.pool) * positions**2 * len(encoder.stack.blocks)
-    frame = 2 * encoder.frame_macs() + attended
-    forward = (
-        2 * matrices * _tokens(plan)[1]
-        + 4 * width * keys * layers
-        + frame * len(plan.frame_cells)
+    traces.append(
+        cost(
+            InlineConfig(copy.deepcopy, x=encoder),
+            torch.zeros(
+                len(plan.frame_cells),
+                *encoder.slot_embedding.shape,
+                dtype=start.dtype,
+                device=start.device,
+                requires_grad=True,
+            ),
+        ),
     )
-    return 4.0 * float(forward)
+    return float(
+        sum(
+            2 * traced["flops", "primal", "matmul"].sum()
+            + traced["flops", "adjoint", "matmul"].sum()
+            for traced in traces
+        ),
+    )
 
 
 def _add_arguments(parser: argparse.ArgumentParser) -> None:

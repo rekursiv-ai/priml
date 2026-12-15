@@ -23,9 +23,6 @@ from typing_extensions import ParamSpec
 from configgle import Fig, Makeable
 from torch import Tensor, nn
 
-import torch
-
-from priml.cost import Cost, cost, elementwise_cost
 from priml.model.attention.attention import AttentionProjections
 from priml.model.attention.multi_stream import (
     MultiStreamAttention,
@@ -131,44 +128,6 @@ class AdaLNZero(nn.Module):
                 self.proj.channels_out = 6 * self.channels_in
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the projection; the SiLU is elementwise.
-
-            The caller supplies the conditioning tensor's concrete invocation
-            geometry through ``seq_len`` and ``batch_size``.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost of this module.
-
-            """
-            rows = seq_len * batch_size
-            return cost(
-                self.proj,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ) + elementwise_cost(
-                primal=rows * 5 * self.cond_dim,
-                adjoint=rows * 5 * self.cond_dim,
-                channels=self.cond_dim,
-                rows=rows,
-                dtype=dtype,
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.act = nn.SiLU()
@@ -237,68 +196,6 @@ class MMDiTStream(nn.Module):
                 if isinstance(target, HasDepthIndex) and not target.depth_index:
                     target.depth_index = self.depth_index
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Sum the residual branches; ``attn`` is costed by the joint attention.
-
-            The joint attention registers ``attn`` as one of its own streams and
-            builds it, so it costs it too; counting it here would charge every
-            stream's projections twice.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost of this module.
-
-            """
-            rows = seq_len * batch_size
-            children = (self.norm1, self.norm2, self.ffn)
-            total = sum(
-                (
-                    cost(
-                        child,
-                        seq_len=seq_len,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                    for child in children
-                ),
-                Cost(),
-            )
-            if self.adaln is not None:
-                total += cost(
-                    self.adaln,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-            # Per branch: scale offset, scale, shift, gate, residual.
-            modulated = self.adaln is not None
-            adds = (10 if modulated else 2) * self.channels_in
-            return total + elementwise_cost(
-                primal=rows * adds,
-                adjoint=rows * adds,
-                channels=2 * self.channels_in,
-                rows=rows,
-                inputs=9 if modulated else 2,
-                outputs=5 if modulated else 1,
-                adjoint_inputs=13 if modulated else 2,
-                adjoint_outputs=7 if modulated else 1,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -414,73 +311,6 @@ class MMDiTBlock(nn.Module):
                     protocol=HasDepthIndex,
                 )
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Sum the joint attention and every stream's residual branches.
-
-            ``seq_len`` is the JOINT key length -- every stream's
-            tokens concatenated -- as :class:`MultiStreamAttention` defines it,
-            so a caller holding per-stream lengths passes their sum. Every
-            stream's branches are summed, matching the joint attention's
-            convention that each stream's token pays its own projections.
-            Implicit streams are costed from the same templates ``__init__``
-            builds.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost of this module.
-
-            """
-            total = cost(
-                self.attn,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-            if self.streams:
-                return total + sum(
-                    (
-                        cost(
-                            s,
-                            seq_len=seq_len,
-                            batch_size=batch_size,
-                            dtype=dtype,
-                            **kwargs,
-                        )
-                        for s in self.streams
-                    ),
-                    Cost(),
-                )
-            stream = MMDiTStream.Config()
-            stream.channels_in = self.channels_in
-            stream.norm1 = LayerNorm.Config(channels_in=self.channels_in)
-            stream.norm2 = LayerNorm.Config(channels_in=self.channels_in)
-            stream.ffn = self.ffn
-            if self.cond_dim > 0:
-                adaln = AdaLNZero.Config()
-                adaln.channels_in = self.channels_in
-                adaln.cond_dim = self.cond_dim
-                stream.adaln = adaln.finalize()
-            return total + cost(
-                stream,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ).tile(self.num_streams, copies=self.num_streams)
 
     def __init__(self, config: Config) -> None:
         super().__init__()

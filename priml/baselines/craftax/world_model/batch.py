@@ -10,10 +10,13 @@ the padding tail, so its shape never depends on the data.
 """
 
 from collections.abc import Sequence
+from functools import cache
 from typing import cast
 
 import dataclasses
 import enum
+
+from torch.utils._pytree import register_dataclass
 
 import torch
 
@@ -109,6 +112,13 @@ class PackedBatch:
             for field in dataclasses.fields(self)
         }
         return PackedBatch(**moved)
+
+
+# Once per process: torch refuses to register a class twice.
+@cache
+def register_packed_batch() -> None:
+    """Make ``PackedBatch`` a pytree node, so ``priml.cost`` fakes a batch's tensors."""
+    register_dataclass(PackedBatch)
 
 
 def pack(

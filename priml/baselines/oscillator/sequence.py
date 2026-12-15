@@ -10,10 +10,7 @@ import math
 from configgle import Fig, Makeable
 from torch import Tensor, nn
 
-import torch
-
 from priml.baselines.oscillator.data import STATE_CHANNELS
-from priml.cost import Cost, cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.rope import RoPE
 from priml.model.custom_types import (
@@ -81,51 +78,6 @@ class PatchSequence(nn.Module):
             self.proj_out.channels_out = self.channels_out
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count patch projection, sequence mixing, and one flattened head.
-
-            Args:
-              seq_len: Flattened histories per invocation; HistoryNetwork passes one.
-              batch_size: Independent trajectories.
-              dtype: Activation dtype; None uses torch's default.
-              **kwargs: Forwarded to the child costs.
-
-            Returns:
-              cost: Whole invocation, with each child's parameters counted once.
-
-            """
-            tokens = self.channels_in // (self.patch_size * STATE_CHANNELS)
-            return (
-                cost(
-                    self.proj_in,
-                    seq_len=tokens * seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + cost(
-                    self.block,
-                    seq_len=tokens * seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + cost(
-                    self.proj_out,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         if min(config.channels_in, config.channels_out, config.patch_size) <= 0:
@@ -187,34 +139,6 @@ class RecurrentSequence(nn.Module):
             if self.block.channels_hidden == -1:
                 self.block.channels_hidden = self.channels_out
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Delegate the full recurrent invocation to its owned stack.
-
-            Args:
-              seq_len: Tokens processed per trajectory.
-              batch_size: Independent trajectories.
-              dtype: Activation dtype; None uses torch's default.
-              **kwargs: Forwarded to the recurrent stack's cost calculation.
-
-            Returns:
-              cost: Full recurrent invocation, counting its parameters once.
-
-            """
-            return cost(
-                self.block,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

@@ -17,13 +17,40 @@ from priml.baselines.tmax.scoring import (
     score_hidden_labels,
 )
 from priml.baselines.tmax.train_step import tiny_qwen35_config
+from priml.cost import cost
 from priml.model.custom_types import has_weight
 from priml.model.transformer.qwen3_5 import Qwen35
+from priml.testing.devices import assert_forward_placed
 from priml.testing.qwen3_5 import hf_config
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+
+def test_scoring_linear_traces_and_places_its_forward() -> None:
+    config = ScoringLinear.Config()
+    config.channels_in = 4
+    config.channels_out = 5
+    hidden = torch.randn(2, 3, 4, requires_grad=True)
+    head = config.make()
+    assert cost(config, hidden).params == sum(p.numel() for p in head.parameters())
+    assert_forward_placed(head, hidden)
+
+
+def test_scoring_tied_linear_traces() -> None:
+    """Qwen35's linear-attention layer dispatches a compiled recurrent kernel.
+
+    The fake accelerator cannot run that kernel, so no placement check.
+    """
+    config = tiny_qwen35_config(tie_word_embeddings=True)
+    assert isinstance(config.block, list)
+    config.block = [config.block[-1].copy_tree()]
+    config.num_layers = 1
+    model = config.make()
+    assert cost(config, torch.tensor([[1, 2, 3], [3, 2, 1]])).params == sum(
+        p.numel() for p in model.parameters()
+    )
 
 
 def test_each_packed_segment_is_scored_with_a_fresh_hybrid_state() -> None:

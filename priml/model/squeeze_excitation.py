@@ -6,14 +6,11 @@ from dataclasses import KW_ONLY, field
 from functools import partial
 from typing import Self, override
 
-import math
-
 from configgle import Fig, Makeable
 from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, cost, reduction_cost, traffic
 from priml.math.custom_types import TensorFn
 from priml.model.conv import Conv2d
 from priml.model.custom_types import (
@@ -25,7 +22,6 @@ from priml.model.custom_types import (
     propagate_attr,
     validate_same_width,
 )
-from priml.model.pool import avg_pool_cost
 from priml.model.swiglu import relu, sigmoid
 
 
@@ -61,10 +57,10 @@ class SqueezeExcitation(nn.Module):
         """View projected gates in broadcast layout; None retains the squeeze layout."""
 
         act: TensorFn = relu
-        """Cost-bearing activation between projections."""
+        """Activation between projections."""
 
         gate: TensorFn = sigmoid
-        """Cost-bearing gate applied after the second projection."""
+        """Gate applied after the second projection."""
 
         @override
         def finalize(self) -> Self:
@@ -76,85 +72,6 @@ class SqueezeExcitation(nn.Module):
                 propagate_attr(child, "channels_in", incoming, protocol=ChannelsIn)
                 propagate_attr(child, "channels_out", outgoing, protocol=ChannelsOut)
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            seq_len: int = 1,
-            input_grid: tuple[int, ...] = (),
-            **kwargs: object,
-        ) -> Cost:
-            """Cost a per-channel mean, projections, gate, and both input-gradient paths.
-
-            Squeeze must compute one mean per channel and expand may only view
-            those gates; alternate layouts preserve this arithmetic contract.
-
-            Args:
-              batch_size: Images per invocation.
-              dtype: Activation dtype.
-              seq_len: Positions per channel when no spatial grid is supplied.
-              input_grid: Optional spatial extents, taking precedence over seq_len.
-              **kwargs: Metadata forwarded to projection costs.
-
-            Returns:
-              execution: Complete ownership, arithmetic, and logical traffic.
-
-            """
-            positions = math.prod(input_grid) if input_grid else seq_len
-            gates = batch_size * self.channels_in
-            elements = gates * positions
-            return (
-                avg_pool_cost(
-                    channels=self.channels_in,
-                    positions=positions,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(
-                    self.fc1,
-                    seq_len=1,
-                    input_grid=(1, 1),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + cost(
-                    self.act,
-                    channels=batch_size * self.channels_hidden,
-                    dtype=dtype,
-                )
-                + cost(
-                    self.fc2,
-                    seq_len=1,
-                    input_grid=(1, 1),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + cost(self.gate, channels=gates, dtype=dtype)
-                + traffic(
-                    "primal",
-                    "elementwise",
-                    elements=2 * elements + gates,
-                    flops=elements,
-                    dtype=dtype,
-                )
-                + traffic(
-                    "adjoint",
-                    "elementwise",
-                    elements=8 * elements + gates,
-                    flops=3 * elements,
-                    dtype=dtype,
-                )
-                + reduction_cost(
-                    input_elements=elements,
-                    output_groups=gates,
-                    phase="adjoint",
-                    dtype=dtype,
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         validate_same_width(config)
