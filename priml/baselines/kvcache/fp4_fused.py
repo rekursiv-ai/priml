@@ -21,15 +21,18 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import TYPE_CHECKING, override
 
+import math
+
 from configgle import Fig
 from torch import Tensor, nn
+from torch._subclasses.fake_tensor import FakeTensor
+from torch.utils.flop_counter import register_flop_formula
 
 import torch
 
 from priml.baselines.kvcache.fp4 import _CODE_VALUES, SCALE_COLUMNS, FP4KVCache
 from priml.kernel import jit_kernel, require_power_of_two
 from priml.model.attention.attention import Attention
-from priml.model.attention.kernel import attention_kernel_cost
 from priml.model.attention.kvcache import KVCache, alloc_layer_cache
 from priml.model.custom_types import is_cached_attention
 
@@ -39,7 +42,6 @@ if TYPE_CHECKING:
 
     import triton
 
-    from priml.cost import Cost
     from priml.model.attention.kvcache import HasModules
     from priml.model.custom_types import DepthIndex
 else:
@@ -64,54 +66,6 @@ class Fp4TritonAttention(nn.Module):
     class Config(Fig["Fp4TritonAttention"]):
         block_l: int = 128
         """Keys streamed per loop iteration; a power of two of at least 16."""
-
-        @classmethod
-        def cost(
-            cls,
-            *,
-            seq_len: int,
-            batch_size: int = 1,
-            dtype: torch.dtype | None,
-            num_heads: int,
-            channels_head: int,
-            channels_v_head: int = -1,
-            window: int = -1,
-            dropout_p: float = 0.0,
-            rows: int = -1,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the logical attention; the fusion hides no FLOPs.
-
-            See :func:`attention_kernel_cost` for every argument.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              num_heads: Query heads.
-              channels_head: Width of each query/key head.
-              channels_v_head: Value width; -1 uses the query/key width.
-              window: Ignored; the dense accounting overreaches by policy.
-              dropout_p: Attention dropout rate.
-              rows: Query rows sharing K/V, or ``-1`` to use the key count.
-              **kwargs: The rest of the owner's bus, unread.
-
-            Returns:
-              cost: Whole-invocation FLOPs and logical tensor bytes.
-
-            """
-            del kwargs, window
-            return attention_kernel_cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                num_heads=num_heads,
-                channels_head=channels_head,
-                channels_v_head=channels_v_head,
-                window=-1,
-                dropout_p=dropout_p,
-                rows=rows,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -190,59 +144,10 @@ class Fp4TritonAttention(nn.Module):
             raise ValueError(
                 f"Got an empty launch: batch={batch} seq={seq} length={length}.",
             )
-        k = k.movedim(-3, -2).contiguous()
-        v = v.movedim(-3, -2).contiguous()
-        ks = (
-            k[..., channels // 2 :]
-            .clone(memory_format=torch.contiguous_format)
-            .view(torch.float32)
-        )
-        vs = (
-            v[..., channels // 2 :]
-            .clone(memory_format=torch.contiguous_format)
-            .view(torch.float32)
-        )
-        out = torch.empty(q.shape, device=q.device, dtype=torch.float32)
-        table = _code_table(q.device)
-        block_s = max(16, 1 << (seq - 1).bit_length())
-        _compiled_fp4_attention()[(batch * heads,)](
-            q,
-            k,
-            v,
-            ks,
-            vs,
-            out,
-            table,
-            q_b=q.stride(0),
-            q_s=q.stride(1),
-            q_h=q.stride(2),
-            q_d=q.stride(3),
-            k_b=k.stride(0),
-            k_h=k.stride(1),
-            k_l=k.stride(2),
-            v_b=v.stride(0),
-            v_h=v.stride(1),
-            v_l=v.stride(2),
-            ks_b=ks.stride(0),
-            ks_h=ks.stride(1),
-            ks_l=ks.stride(2),
-            vs_b=vs.stride(0),
-            vs_h=vs.stride(1),
-            vs_l=vs.stride(2),
-            out_b=out.stride(0),
-            out_s=out.stride(1),
-            out_h=out.stride(2),
-            heads=heads,
-            seq=seq,
-            length=length,
-            channels=channels,
-            block_l=self.block_l,
-            block_s=block_s,
-            causal=is_causal,
-            logit_scale=channels**-0.5 if scale is None else scale,
-            value_limit=torch.finfo(q.dtype).max,
-        )
-        return out.to(q.dtype)
+        # The op's dispatch costs 5 us of host time per decode call; only a
+        # tracer's fake tensors need it, since they cannot reach Triton.
+        attend = _fp4_attention if isinstance(q, FakeTensor) else _fp4_attention_launch
+        return attend(q, k, v, block_l=self.block_l, causal=is_causal, scale=scale)
 
 
 class FP4PackedKVCache(FP4KVCache):
@@ -252,6 +157,81 @@ class FP4PackedKVCache(FP4KVCache):
     def _served(self, k: Tensor, v: Tensor) -> tuple[Tensor, Tensor]:
         del k, v
         return self.k[..., : self.length, :], self.v[..., : self.length, :]
+
+
+@torch.library.custom_op("priml_kvcache::fp4_attention", mutates_args=())
+def _fp4_attention(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    *,
+    block_l: int,
+    causal: bool,
+    scale: float | None,
+) -> Tensor:
+    """Run :func:`_fp4_attention_launch` as an op a tracer can see."""
+    return _fp4_attention_launch(q, k, v, block_l=block_l, causal=causal, scale=scale)
+
+
+def _fp4_attention_launch(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    *,
+    block_l: int,
+    causal: bool,
+    scale: float | None,
+) -> Tensor:
+    """Launch the Triton kernel over packed ``k``/``v``; shapes are checked."""
+    batch, seq, heads, channels = q.shape
+    length = k.shape[1]
+    k = k.transpose(1, 2).contiguous()
+    v = v.transpose(1, 2).contiguous()
+    # A row is ``channels / 2 + 4`` bytes, a multiple of four for every width
+    # the dot accepts, so each scale reads in place as one strided float32.
+    ks = k[..., channels // 2 :].view(torch.float32)[..., 0]
+    vs = v[..., channels // 2 :].view(torch.float32)[..., 0]
+    out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
+    table = _code_table(q.device)
+    block_s = max(16, triton.next_power_of_2(seq))
+    _compiled_fp4_attention()[(batch * heads,)](
+        q,
+        k,
+        v,
+        ks_ptr=ks,
+        vs_ptr=vs,
+        out_ptr=out,
+        table_ptr=table,
+        q_b=q.stride(0),
+        q_s=q.stride(1),
+        q_h=q.stride(2),
+        q_d=q.stride(3),
+        k_b=k.stride(0),
+        k_h=k.stride(1),
+        k_l=k.stride(2),
+        v_b=v.stride(0),
+        v_h=v.stride(1),
+        v_l=v.stride(2),
+        ks_b=ks.stride(0),
+        ks_h=ks.stride(1),
+        ks_l=ks.stride(2),
+        vs_b=vs.stride(0),
+        vs_h=vs.stride(1),
+        vs_l=vs.stride(2),
+        out_b=out.stride(0),
+        out_s=out.stride(1),
+        out_h=out.stride(2),
+        heads=heads,
+        seq=seq,
+        length=length,
+        channels=channels,
+        block_l=block_l,
+        block_s=block_s,
+        causal=causal,
+        logit_scale=channels**-0.5 if scale is None else scale,
+        value_limit=torch.finfo(q.dtype).max,
+    )
+    return out
 
 
 def fp4_fused_layer_cache(
@@ -310,10 +290,11 @@ def _compiled_fp4_attention() -> triton.JITFunction[..., object]:
     return jit_kernel(_fp4_attention_forward_triton)
 
 
-def _fp4_attention_forward_triton(  # noqa: PLR0917 -- The signature is the kernel's positional ABI.
+def _fp4_attention_forward_triton(
     q_ptr: language.tensor,
     k_ptr: language.tensor,
     v_ptr: language.tensor,
+    *,
     ks_ptr: language.tensor,
     vs_ptr: language.tensor,
     out_ptr: language.tensor,
@@ -433,3 +414,31 @@ def _fp4_attention_forward_triton(  # noqa: PLR0917 -- The signature is the kern
 def _code_table(device: torch.device) -> Tensor:
     """Return the 16 signed e2m1 values as a bf16 lookup row, once per device."""
     return torch.tensor(_CODE_VALUES, device=device, dtype=torch.bfloat16)
+
+
+@_fp4_attention.register_fake
+def _fp4_attention_fake(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    *,
+    block_l: int,
+    causal: bool,
+    scale: float | None,
+) -> Tensor:
+    del k, v, block_l, causal, scale
+    return torch.empty(q.shape, device=q.device, dtype=q.dtype)
+
+
+# The Triton launch is opaque to fake tensors, so a traced cost reads its
+# products from here.
+@register_flop_formula(torch.ops.priml_kvcache.fp4_attention)
+def _fp4_attention_flops(
+    q_shape: torch.Size,
+    k_shape: torch.Size,
+    *args: object,
+    **kwargs: object,
+) -> int:
+    """Count ``QK^T`` and ``PV``: every query against every key, causal or not."""
+    del args, kwargs
+    return 2 * math.prod(q_shape[:-1]) * k_shape[1] * 2 * q_shape[-1]

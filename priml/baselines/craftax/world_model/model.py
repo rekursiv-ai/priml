@@ -33,14 +33,6 @@ from torch.utils.checkpoint import (
 
 import torch
 
-from priml.baselines.craftax.lib.costs import (
-    broadcast_add_cost,
-    cast_cost,
-    concat_cost,
-    gather_cost,
-    logits_cost,
-    residual_cost,
-)
 from priml.baselines.craftax.world_model.attention import VarlenAttention
 from priml.baselines.craftax.world_model.batch import Kind, PackedBatch
 from priml.baselines.craftax.world_model.loss import (
@@ -52,16 +44,6 @@ from priml.baselines.craftax.world_model.loss import (
     scalar_nll,
 )
 from priml.baselines.craftax.world_model.schema import FrameSchema, craftax_schema
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    matmul_cost,
-    reduction_cost,
-    set_cost,
-    traffic,
-)
-from priml.loss import simple_loss
 from priml.math.custom_types import TensorFn
 from priml.model.attention.attention import Attention
 from priml.model.attention.rope import HuggingFaceFrequencies, RoPE
@@ -104,10 +86,6 @@ class FrameEncoderLike(Protocol):
 
     def reset_parameters(self) -> None:
         """Initialize every parameter in place."""
-        ...
-
-    def frame_macs(self) -> int:
-        """Return one frame's multiply-adds in its matrices (attention excluded)."""
         ...
 
 
@@ -214,64 +192,6 @@ class DecoderBlock(nn.Module):
                 if isinstance(child, ChannelsOut) and child.channels_out == -1:
                     propagate_attr(child, "channels_out", self.channels_in)
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            memory_len: int,
-            **kwargs: object,
-        ) -> Cost:
-            """Sum the sublayers, their norms, and the three residual adds.
-
-            ``checkpoint`` is recompute, not model work, as priml's block counts it.
-
-            Args:
-              seq_len: Positions per job.
-              batch_size: Jobs in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              memory_len: Memory positions each job cross-attends to.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            sublayers = sum(
-                (
-                    cost(
-                        child,
-                        seq_len=seq_len,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                    for child in (
-                        self.attn,
-                        self.ffn,
-                        self.norm1,
-                        self.norm2,
-                        self.norm3,
-                    )
-                ),
-                Cost(),
-            )
-            cross = cost(
-                self.cross_attn,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                memory_len=memory_len,
-                **kwargs,
-            )
-            adds = residual_cost(
-                channels=3 * self.channels_in,
-                rows=seq_len * batch_size,
-                dtype=dtype,
-            )
-            return sublayers + cross + adds
 
     def __init__(self, config: Config) -> None:
         if config.channels_in != config.channels_out:
@@ -454,57 +374,6 @@ class FrameEncoder(nn.Module):
                 self.stack.channels_in = self.channels_in
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the slot embeddings' add, the pooling token, and the stack.
-
-            The stack runs over every slot and the pooling token; its outputs
-            split into views.
-
-            Args:
-              batch_size: Frames in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to the stack.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            width, positions = self.channels_in, self.num_slots + 1
-            values = batch_size * positions * width
-            # The pooling token is copied in by the concatenation; its gradient
-            # sums over the frames.
-            pool = elementwise_cost(
-                primal=0,
-                adjoint=0,
-                channels=width,
-                params=width,
-                rows=batch_size,
-                dtype=dtype,
-            )
-            inputs = (
-                broadcast_add_cost(
-                    params=self.num_slots * width,
-                    rows=batch_size,
-                    dtype=dtype,
-                )
-                + pool
-                + concat_cost(elements=values, dtype=dtype)
-            )
-            if self.cast_stream is not None:
-                inputs += cast_cost(elements=values, dtype=dtype)
-            return inputs + self.stack.cost(
-                seq_len=positions,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.slot_embedding = nn.Parameter(
@@ -521,11 +390,6 @@ class FrameEncoder(nn.Module):
         call_init(self._init_weight, self.slot_embedding)
         call_init(self._init_weight, self.pool)
         self.stack.reset_parameters()
-
-    def frame_macs(self) -> int:
-        """Return the stack's matrices times the positions they run: slots and pool."""
-        matrices = sum(p.numel() for p in self.stack.parameters() if p.ndim >= 2)
-        return matrices * (len(self.slot_embedding) + 1)
 
     @override
     def forward(self, slots: Tensor) -> tuple[Tensor, Tensor]:
@@ -575,59 +439,6 @@ class LocalDecoder(nn.Module):
             if self.stack.channels_in == -1:
                 self.stack.channels_in = self.channels_in
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            memory_len: int,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the null memory's select, the slot embeddings' add, and the stack.
-
-            The select does no arithmetic: it reads the memory and the null
-            vector and writes one, and back routes the gradient, the null
-            vector's share summed over every memory position.
-
-            Args:
-              batch_size: Jobs in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              memory_len: Memory positions per job.
-              **kwargs: The open bus, forwarded to the stack.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            width = self.channels_in
-            memory = batch_size * memory_len
-            select = elementwise_cost(
-                primal=0,
-                adjoint=0,
-                channels=width,
-                params=width,
-                rows=memory,
-                adjoint_inputs=1,
-                dtype=dtype,
-            )
-            inputs = select + broadcast_add_cost(
-                params=self.num_slots * width,
-                rows=batch_size,
-                dtype=dtype,
-            )
-            if self.cast_stream is not None:
-                inputs += cast_cost(
-                    elements=(batch_size * self.num_slots + memory) * width,
-                    dtype=dtype,
-                )
-            return inputs + self.stack.cost(
-                seq_len=self.num_slots,
-                batch_size=batch_size,
-                dtype=dtype,
-                memory_len=memory_len,
-                **kwargs,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -690,46 +501,6 @@ class GlobalLanguageModel(nn.Module):
         init_weight: InitFn = partial(nn.init.normal_, std=0.02)
         """Init of the tied token table."""
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the token lookup, the stack, and the tied head, which owns nothing.
-
-            Args:
-              seq_len: Tokens per row.
-              batch_size: Rows in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to the stack.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            width, rows = self.transformer.channels_in, seq_len * batch_size
-            table = Embedding.Config(channels_out=width, channels_in=self.vocab_size)
-            return (
-                table.cost(seq_len=seq_len, batch_size=batch_size, dtype=dtype)
-                + cost(
-                    self.transformer,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + logits_cost(
-                    channels_in=width,
-                    channels_out=self.vocab_size,
-                    rows=rows,
-                    weight=False,
-                    dtype=dtype,
-                )
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.embedding = Embedding.Config(
@@ -785,62 +556,11 @@ class WorldModelLogits:
     local: Tensor
 
 
-# A board embedding answers ``cost`` for ``rows`` cells of ``fields`` IDs each into a
-# ``vocab`` x ``width`` table it never owns: the world model's table owns it.
-def _gathered_board_cost(
-    *,
-    rows: int,
-    fields: int,
-    vocab: int,
-    width: int,
-    dtype: torch.dtype | None,
-) -> Cost:
-    return gather_cost(
-        rows=rows * fields,
-        width=width,
-        source=vocab,
-        dtype=dtype,
-    ) + reduction_cost(
-        input_elements=rows * fields * width,
-        output_groups=rows * width,
-        dtype=dtype,
-    )
-
-
-# The multi-hot rows are built without a gradient, so back the matmul computes
-# only the table's gradient: a second product the primal's size.
-def _multi_hot_board_cost(
-    *,
-    rows: int,
-    fields: int,
-    vocab: int,
-    width: int,
-    dtype: torch.dtype | None,
-) -> Cost:
-    product = matmul_cost(
-        channels_in=vocab,
-        channels_out=width,
-        rows=rows,
-        weight=False,
-        dtype=dtype,
-    ).only("primal")
-    hot = traffic(
-        "primal",
-        "selection",
-        elements=rows * vocab + 2 * rows * fields,
-        flops=rows * fields,
-        dtype=dtype,
-    )
-    return hot + product + product.relabel("adjoint")
-
-
-@set_cost(_gathered_board_cost)
 def gathered_board(table: nn.Embedding, ids: Tensor) -> Tensor:
     """Return each cell's embedding: its field IDs' rows of ``table``, summed."""
     return table(ids).sum(-2)
 
 
-@set_cost(_multi_hot_board_cost)
 def multi_hot_board(table: nn.Embedding, ids: Tensor) -> Tensor:
     """Return each cell's embedding as one multi-hot row times ``table``'s weight.
 
@@ -919,65 +639,6 @@ class WorldModel(nn.Module):
                 if self.output_table.channels_out == -1:
                     self.output_table.channels_out = self.encoder.channels_in
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            frames: int,
-            jobs: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one packed batch's forward: the three modules, the heads, the loss.
-
-            A packed batch's shape does not fix how many frames and jobs it
-            holds, so both are named: ``len(batch.aux)`` and
-            ``len(batch.job_at)``. The encoder runs once per frame, the global
-            stack over every position, and the decoder once per job against
-            its frame's memory. The logits and the loss are float32.
-
-            Args:
-              seq_len: Global positions per window, ``t_g``.
-              batch_size: Windows in this invocation.
-              frames: Frames the encoder embeds and encodes.
-              jobs: Local jobs the decoder generates.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every module.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            schema = self.schema
-            frame_slots = schema.frame_slots
-            return (
-                _frame_cost(self, frames=frames, dtype=dtype)
-                + cost(self.encoder, batch_size=frames, dtype=dtype, **kwargs)
-                + _global_cost(
-                    self,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    frames=frames,
-                    jobs=jobs,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + self.decoder.cost(
-                    batch_size=jobs,
-                    dtype=dtype,
-                    memory_len=frame_slots,
-                    **kwargs,
-                )
-                + _local_cost(self, frames=frames, jobs=jobs, dtype=dtype)
-                + slot_loss_cost(
-                    schema,
-                    positions=seq_len * batch_size,
-                    jobs=jobs,
-                    num_actions=self.num_actions,
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         schema = config.schema
@@ -1230,72 +891,6 @@ def slot_terms(
     }
 
 
-def slot_loss_cost(
-    schema: FrameSchema,
-    *,
-    positions: int,
-    jobs: int,
-    num_actions: int,
-) -> Cost:
-    """Cost what :func:`slot_terms` and its loss compute, on float32 logits.
-
-    Each target is one row of priml's ``cross_entropy`` over the IDs its slot
-    allows: an action's row is the action head's logits, a single-ID slot's
-    is all ``vocab_size`` logits plus a ``-inf`` bias, and a cell field's is
-    its padded column of the index table. The per-modality sums and means, a
-    few values per target, are left out.
-
-    Args:
-      schema: The local slot layout.
-      positions: Global positions, each scoring one action.
-      jobs: Local jobs, each scoring its prefix and next frame.
-      num_actions: The action head's width.
-
-    Returns:
-      cost: Whole-invocation FLOPs and logical bytes; it owns nothing.
-
-    """
-    fp32, vocab = torch.float32, schema.vocab_size
-    single = jobs * (len(schema.prefix_ranges) + len(schema.scalar_ranges))
-    terms = _cross_entropy_rows(rows=positions, classes=num_actions)
-    terms += (
-        gather_cost(
-            rows=single,
-            width=vocab,
-            source=jobs * schema.local_slots,
-            dtype=fp32,
-        )
-        + elementwise_cost(
-            primal=single * vocab,
-            adjoint=0,
-            channels=vocab,
-            rows=single,
-            inputs=2,
-            dtype=fp32,
-        )
-        + _cross_entropy_rows(rows=single, classes=vocab)
-    )
-    if not schema.cell_fields:
-        return terms
-    fields = len(schema.cell_fields)
-    columns = max(field.size for field in schema.cell_fields)
-    cells = jobs * schema.cell_slots
-    padded = concat_cost(elements=cells * (vocab + 1), dtype=fp32)
-    picked = gather_cost(
-        rows=cells * fields,
-        width=columns,
-        source=cells * (vocab + 1),
-        dtype=fp32,
-    )
-    summed = reduction_cost(
-        input_elements=cells * fields,
-        output_groups=cells,
-        dtype=fp32,
-    )
-    scored = _cross_entropy_rows(rows=cells * fields, classes=columns)
-    return terms + padded + picked + scored + summed
-
-
 def embed_frames(
     table: nn.Embedding,
     cells: Tensor,
@@ -1419,7 +1014,7 @@ def prefix_ids(
     is_start = batch.job_is_start
     reward = torch.where(is_start, 0, batch.job_reward.long()) + scalar_offset
     done = (batch.job_done & ~is_start).long() + schema.prefix_ranges[1][0]
-    return torch.stack([reward, done], dim=-1)
+    return torch.column_stack((reward, done))
 
 
 def _next(frames: Tensor, batch: PackedBatch) -> Tensor:
@@ -1441,145 +1036,6 @@ def _recompute(
         use_reentrant=False,
         context_fn=partial(create_selective_checkpoint_contexts, policy),
     )
-
-
-def _frame_cost(
-    config: WorldModel.Config,
-    *,
-    frames: int,
-    dtype: torch.dtype | None,
-) -> Cost:
-    """Cost embedding frames: cells through ``embed_board``, scalars one ID each."""
-    schema = config.schema
-    width = config.encoder.channels_in
-    board = cost(
-        config.embed_board,
-        rows=frames * schema.cell_slots,
-        fields=len(schema.cell_fields),
-        vocab=schema.vocab_size,
-        width=width,
-        dtype=dtype,
-    )
-    # The scalar lookup owns the table every other lookup of it reads.
-    table = Embedding.Config(channels_in=schema.vocab_size, channels_out=width)
-    scalars = table.cost(
-        seq_len=schema.frame_slots - schema.cell_slots,
-        batch_size=frames,
-        dtype=dtype,
-    )
-    slots = concat_cost(elements=frames * schema.frame_slots * width, dtype=dtype)
-    return board + scalars + slots
-
-
-# The action rows are masked by one multiply; two selects place the projected frames and
-# the start vector, whose gradient sums over every position.
-def _global_cost(
-    config: WorldModel.Config,
-    *,
-    seq_len: int,
-    batch_size: int,
-    frames: int,
-    jobs: int,
-    dtype: torch.dtype | None,
-    **kwargs: object,
-) -> Cost:
-    """Cost the global inputs, the stack, the action head, and the jobs' conditions."""
-    width, wide = config.encoder.channels_in, config.transformer.channels_in
-    positions = seq_len * batch_size
-    actions = Embedding.Config(channels_in=config.num_actions, channels_out=wide)
-    placed = elementwise_cost(
-        primal=positions * wide,
-        adjoint=positions * wide,
-        channels=wide,
-        rows=positions,
-        inputs=2,
-        dtype=dtype,
-    ) + elementwise_cost(
-        primal=0,
-        adjoint=0,
-        channels=wide,
-        params=wide,
-        rows=positions,
-        inputs=2,
-        adjoint_inputs=1,
-        adjoint_outputs=2,
-        dtype=dtype,
-    )
-    inputs = (
-        matmul_cost(channels_in=width, channels_out=wide, rows=frames, dtype=dtype)
-        + gather_cost(rows=positions, width=wide, source=frames, dtype=dtype)
-        + actions.cost(seq_len=seq_len, batch_size=batch_size, dtype=dtype)
-        + placed
-    )
-    conditions = gather_cost(
-        rows=jobs,
-        width=wide,
-        source=positions,
-        dtype=dtype,
-    ) + matmul_cost(channels_in=wide, channels_out=width, rows=jobs, dtype=dtype)
-    return (
-        inputs
-        + cost(
-            config.transformer,
-            seq_len=seq_len,
-            batch_size=batch_size,
-            dtype=dtype,
-            **kwargs,
-        )
-        + logits_cost(
-            channels_in=wide,
-            channels_out=config.num_actions,
-            rows=positions,
-            weight=True,
-            dtype=dtype,
-        )
-        + conditions
-    )
-
-
-# A job's inputs are its condition, its prefix IDs' rows of the table, and its next
-# frame's slots but the last; its memory is its frame's encoder output. The logits score
-# against the tied table, or ``output_table``.
-def _local_cost(
-    config: WorldModel.Config,
-    *,
-    frames: int,
-    jobs: int,
-    dtype: torch.dtype | None,
-) -> Cost:
-    """Cost the jobs' inputs and memory, gathered per job, and the local logits."""
-    schema = config.schema
-    width = config.encoder.channels_in
-    frame = schema.frame_slots * width
-    table = Embedding.Config(channels_in=schema.vocab_size, channels_out=width)
-    prefix = table.cost(
-        seq_len=len(schema.prefix_ranges),
-        batch_size=jobs,
-        dtype=dtype,
-    ).tile(1, copies=0)
-    gathered = gather_cost(rows=jobs, width=frame, source=frames, dtype=dtype)
-    return (
-        gathered.tile(2)
-        + prefix
-        + concat_cost(elements=jobs * schema.local_slots * width, dtype=dtype)
-        + logits_cost(
-            channels_in=width,
-            channels_out=schema.vocab_size,
-            rows=jobs * schema.local_slots,
-            weight=config.output_table is not None,
-            dtype=dtype,
-        )
-    )
-
-
-def _cross_entropy_rows(*, rows: int, classes: int) -> Cost:
-    """Cost ``rows`` float32 rows of priml's ``cross_entropy`` over ``classes``."""
-    return cost(
-        simple_loss.cross_entropy,
-        dtype=torch.float32,
-        channels_out=classes,
-        rescale=0,
-    ).tile(rows)
 
 
 def _column(value: Nll, *, index: int) -> Nll:
@@ -1621,9 +1077,8 @@ def _swiglu(channels_hidden: int) -> SwiGLU.Config:
 
 
 def _local_attention(*, causal: bool) -> Attention.Config:
-    """Return 8-head SDPA self-attention with QK-norm and no position encoding."""
+    """Return SDPA self-attention of priml's 8 heads, QK-norm, no position encoding."""
     return Attention.Config(
-        num_heads=8,
         causal=causal,
         share_qk_norm=False,
         norm_qk=_norm(),

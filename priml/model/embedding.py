@@ -20,18 +20,18 @@ import itertools
 
 from configgle import Fig
 from torch import Tensor, nn
+from torch._subclasses.fake_tensor import FakeTensor
 from torch.nn import functional
 
 import torch
 
-from priml.cost import Cost, nbytes, resolve_dtype
 from priml.kernel import jit_kernel
 from priml.model.custom_types import DepthIndex, ShardStyle
 from priml.model.init import InitFn, call_init, normal, truncated_normal
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Sequence
 
     from triton import language
     from triton.language.extra.cuda import libdevice
@@ -88,53 +88,6 @@ class Embedding(nn.Embedding):
         of what READS the table: one feeding an RMS norm has its scale divided
         out and wants unit variance, while one summed into a residual stream
         does not."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost a gather and its dense scatter-add adjoint.
-
-            Every gradient element is added to a zero-initialized table, so
-            repeated indices do not change the count. Padding rows skip it, so
-            this is an upper bound when padding is present. Include the index,
-            row read/write, and dense gradient-table zeroing shared over rows.
-            The index is one ``int64`` per pass; the table and its gradient are
-            at this layer's dtype.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del kwargs
-            rows = seq_len * batch_size
-            dt = self.dtype if self.dtype is not None else resolve_dtype(dtype)
-            index = torch.int64
-            row = self.channels_out
-            return Cost(
-                cells={
-                    ("flops", "adjoint", "selection", dt): rows * row,
-                    ("bytes", "primal", "selection", index): nbytes(rows, index),
-                    ("bytes", "primal", "selection", dt): nbytes(2 * rows * row, dt),
-                    ("bytes", "adjoint", "selection", index): nbytes(rows, index),
-                    ("bytes", "adjoint", "selection", dt): nbytes(
-                        3 * rows * row + self.channels_in * row,
-                        dt,
-                    ),
-                },
-                params=self.channels_in * row,
-                params_active=row,
-            )
 
     def __init__(self, config: Config) -> None:
         self.shard = config.shard
@@ -235,57 +188,6 @@ class MultiHotEmbedding(nn.Module):
             """Width of the features: every cell's embedding, then the scalars."""
             return self.num_cells * self.channels_out + self.num_scalars
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the cells' gathers and sums and their scatter-add adjoint.
-
-            Each cell gathers one table row per field and sums them; the
-            scalars are copied. The adjoint scatter-adds each cell's gradient
-            into every field's row of a zeroed table gradient. Ids are read in
-            the row's dtype, as the packed row carries them.
-
-            Args:
-              seq_len: Rows per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus; unused.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del kwargs
-            rows = seq_len * batch_size
-            dt = self.dtype if self.dtype is not None else resolve_dtype(dtype)
-            fields = len(self.offsets)
-            gathered = rows * self.num_cells * fields * self.channels_out
-            summed = rows * self.num_cells * self.channels_out
-            ids = rows * self.num_cells * fields
-            scalars = rows * self.num_scalars
-            table = self.channels_in * self.channels_out
-            return Cost(
-                cells={
-                    ("flops", "primal", "elementwise", dt): gathered - summed,
-                    ("bytes", "primal", "selection", dt): nbytes(
-                        ids + gathered + 2 * scalars + summed,
-                        dt,
-                    ),
-                    ("flops", "adjoint", "selection", dt): gathered,
-                    ("bytes", "adjoint", "selection", dt): nbytes(
-                        ids + summed + 2 * gathered + table,
-                        dt,
-                    ),
-                },
-                params=table,
-                params_active=fields * self.channels_out,
-            )
-
     def __init__(self, config: Config) -> None:
         """Allocate the table and draw it.
 
@@ -311,18 +213,13 @@ class MultiHotEmbedding(nn.Module):
         self.num_scalars = config.num_scalars
         self.field_offsets = config.offsets
         """The offsets on the host: reading the device buffer would sync."""
-        self.offsets = torch.tensor(config.offsets)
+        self.offsets: Tensor
+        self.register_buffer(
+            "offsets",
+            torch.tensor(config.offsets, device=self.weight.device),
+            persistent=False,
+        )
         self.reset_parameters()
-
-    @override
-    def _apply(
-        self,
-        fn: Callable[[Tensor], Tensor],
-        recurse: bool = True,
-    ) -> MultiHotEmbedding:
-        super()._apply(fn, recurse=recurse)
-        self.offsets = fn(self.offsets)
-        return self
 
     def reset_parameters(self) -> None:
         """Draw the table with the config's initializer, undivided by any depth."""
@@ -335,7 +232,7 @@ class MultiHotEmbedding(nn.Module):
 
         On a CUDA device with a bf16 table this is one Triton launch per batch;
         elsewhere the torch reference. Either way autograd differentiates the
-        table through :meth:`backward`.
+        table through :func:`multi_hot_backward`.
 
         Args:
           input: Packed rows, ``[..., observation_size]``, in any float dtype
@@ -345,261 +242,355 @@ class MultiHotEmbedding(nn.Module):
           features: ``[..., channels_concat]`` in the table's dtype.
 
         """
-        return _MultiHotLookup.apply(self, input, self.weight)
-
-    def forward_torch(self, input: Tensor) -> Tensor:
-        """Embed with torch ops, in field order: the reference, and the CPU path.
-
-        Args:
-          input: As for :meth:`forward`.
-
-        Returns:
-          features: As for :meth:`forward`.
-
-        """
-        cells = self.num_cells * self.offsets.shape[0]
-        ids = input[..., :cells].reshape(*input.shape[:-1], self.num_cells, -1).long()
-        rows = functional.embedding(ids + self.offsets, self.weight).float()
-        # Sequential in field order: a reduction would add in another order.
-        summed = rows[..., 0, :]
-        for field in range(1, rows.shape[-2]):
-            summed = summed + rows[..., field, :]
-        dtype = self.weight.dtype
-        return torch.cat(
-            (summed.to(dtype).flatten(-2), input[..., cells:].to(dtype)),
-            dim=-1,
-        )
-
-    def forward_triton(self, input: Tensor) -> Tensor:
-        """Embed with one Triton launch per batch (CUDA, bf16 table).
-
-        Args:
-          input: As for :meth:`forward`, on the table's device.
-
-        Returns:
-          features: As for :meth:`forward`.
-
-        Raises:
-          TypeError: The table is not bf16.
-
-        """
-        if self.weight.dtype != torch.bfloat16:
-            msg = f"the Triton embedding stores bf16, not {self.weight.dtype}"
-            raise TypeError(msg)
-        width = self.weight.shape[1]
-        fields = self.offsets.shape[0]
-        # The input's own dtype, as the backward and the torch path read the ids: a
-        # cast to bf16 would round every id above 256 (fp32 holds them exactly up
-        # to 2^24), and the forward would read another row than the backward writes.
-        packed = input.reshape(-1, input.shape[-1]).contiguous()
-        output = torch.empty(
-            packed.shape[0],
-            self.num_cells * width + self.num_scalars,
-            dtype=self.weight.dtype,
-            device=packed.device,
-        )
-        _embed_kernel()[(packed.shape[0],)](
-            packed,
+        return _MultiHotLookup.apply(
+            input,
             self.weight,
             self.offsets,
-            output,
+            list(self.field_offsets),
             self.num_cells,
-            self.num_scalars,
-            num_fields=fields,
-            width=width,
-            width_block=_power_of_two(width),
-            cell_block=_power_of_two(self.num_cells),
-            scalar_block=_power_of_two(self.num_scalars),
-            table_rows=self.weight.shape[0],
-            num_warps=4,
         )
-        return output.reshape(
-            *input.shape[:-1],
-            self.num_cells * width + self.num_scalars,
-        )
-
-    def backward(self, input: Tensor, grad_output: Tensor) -> Tensor:
-        """Return the table's gradient, accumulated in 2^-24 fixed point.
-
-        Each contribution is rounded to a multiple of 2^-24, the integers are
-        summed in int64 -- exact whatever the scatter order, and wrapping as
-        unsigned atomics do -- and the sums are decoded through double and
-        float before rounding to the table's dtype. On a CUDA device with a
-        bf16 table in the layout its kernels unroll (eight fields, rows a power
-        of two of at least 16 wide) this is :meth:`backward_triton`, two
-        launches and no host read, so a captured graph can hold it; otherwise
-        :meth:`backward_torch`, whose sums are the same integers.
-
-        Args:
-          input: The forward's packed rows.
-          grad_output: Gradient of the forward's features; the scalar
-            columns carry none.
-
-        Returns:
-          grad_weight: The table's, ``[channels_in, channels_out]`` in its dtype.
-
-        """
-        width = self.weight.shape[1]
-        if (
-            input.is_cuda
-            and self.weight.dtype == torch.bfloat16
-            and len(self.field_offsets) == 8
-            and width >= 16
-            and _power_of_two(width) == width
-        ):
-            return self.backward_triton(input, grad_output)
-        return self.backward_torch(input, grad_output)
-
-    def backward_torch(self, input: Tensor, grad_output: Tensor) -> Tensor:
-        """Return the table's gradient with torch ops: the reference and the CPU path.
-
-        Args:
-          input: As for :meth:`backward`.
-          grad_output: As for :meth:`backward`.
-
-        Returns:
-          grad_weight: ``[channels_in, channels_out]`` in the table's dtype.
-
-        """
-        fields = self.offsets.shape[0]
-        width = self.weight.shape[1]
-        ids = input[..., : self.num_cells * fields].reshape(-1, fields).long()
-        fixed = (
-            (grad_output[..., : self.num_cells * width].float() * 2.0**24)
-            .round()
-            .long()
-            .reshape(-1, width)
-        )
-        total = torch.zeros(self.weight.shape, dtype=torch.int64, device=input.device)
-        for field in range(fields):
-            total.index_add_(0, ids[:, field] + self.offsets[field], fixed)
-        return (total.double() * 2.0**-24).float().to(self.weight.dtype)
-
-    def backward_triton(self, input: Tensor, grad_output: Tensor) -> Tensor:
-        """Return the table's gradient as exact int8 tensor-core products.
-
-        Every program owns a share of the ``(row, cell)`` pairs. Per tile of
-        pairs and per field, ``hits[value, pair]`` is 1 where the pair's id is
-        ``value``, and each pair's fixed-point contributions are split into a
-        balanced low digit in ``[-128, 127]`` and the rest; ``hits @ digit`` is
-        an int8 GEMM whose int32 sums are exact. The rest, and any id outside
-        its field's vocabulary (added to row ``offset + id`` wherever that
-        is), are zero on a normal tile; a tile where they are not adds its
-        higher digits' products, and those rows, into the program's int64
-        partials directly. A second launch adds the programs' partials and
-        decodes them. Integer sums modulo 2^64 in any order are
-        :meth:`backward_torch`'s sums, so the result is its to the bit.
-
-        Args:
-          input: As for :meth:`backward`, on the table's device.
-          grad_output: As for :meth:`backward`.
-
-        Returns:
-          grad_weight: ``[channels_in, channels_out]`` in the table's dtype.
-
-        Raises:
-          ValueError: The layout is not the eight fields the kernel unrolls,
-            or a row is not a power of two of at least 16 lanes, as its int8
-            products need.
-
-        """
-        rows, width = self.weight.shape
-        starts = [*self.field_offsets, rows]
-        sizes = [end - start for start, end in itertools.pairwise(starts)]
-        if len(sizes) != 8:
-            msg = f"the Triton embedding backward unrolls 8 fields, not {len(sizes)}"
-            raise ValueError(msg)
-        if width < 16 or _power_of_two(width) != width:
-            msg = f"the Triton embedding backward needs 2^k >= 16 lanes, not {width}"
-            raise ValueError(msg)
-        observations = input.reshape(-1, input.shape[-1]).contiguous()
-        grad = grad_output.reshape(-1, grad_output.shape[-1]).contiguous()
-        pairs = observations.shape[0] * self.num_cells
-        tile = 128
-        # A program's int32 low-digit sums stay exact below 2^31 / 128 pairs.
-        programs = max(
-            2 * torch.cuda.get_device_properties(grad.device).multi_processor_count,
-            -(-pairs // (2**31 // 128)),
-        )
-        partials = torch.zeros(
-            programs,
-            rows * width,
-            dtype=torch.int64,
-            device=grad.device,
-        )
-        kernels = _backward_kernels()
-        kernels.accumulate[(programs,)](
-            (observations, grad, self.offsets, partials),
-            pairs,
-            -(-pairs // tile),
-            observations.shape[1],
-            grad.shape[1],
-            rows,
-            num_cells=self.num_cells,
-            width=width,
-            tile=tile,
-            vocab_first=_power_of_two(max(sizes[0], 16)),
-            vocab_rest=_power_of_two(max(*sizes[1:], 16)),
-            num_warps=4,
-        )
-        output = torch.empty_like(self.weight)
-        block = 128
-        kernels.decode[(-(-output.numel() // block),)](
-            partials,
-            output,
-            programs,
-            output.numel(),
-            partials.shape[1],
-            program_block=64,
-            block=block,
-            num_warps=4,
-        )
-        return output
-
-
-class _LookupContext(Protocol):
-    """What :class:`_MultiHotLookup` keeps between its forward and its backward."""
-
-    embedding: MultiHotEmbedding
-    saved_tensors: tuple[Tensor, ...]
-
-    def save_for_backward(self, *tensors: Tensor) -> None: ...
 
 
 def _lookup_backward(
     ctx: _LookupContext,
     /,
     *grad_outputs: Tensor,
-) -> tuple[None, None, Tensor]:
-    """Return the table's fixed-point gradient; the ids and the module take none."""
+) -> tuple[None, Tensor, None, None, None]:
+    """Return the table's fixed-point gradient; nothing else takes one."""
     (grad,) = grad_outputs
-    (input,) = ctx.saved_tensors
-    return None, None, ctx.embedding.backward(input, grad)
+    input, weight, offsets = ctx.saved_tensors
+    backward = (
+        _multi_hot_backward_op if isinstance(grad, FakeTensor) else multi_hot_backward
+    )
+    return (
+        None,
+        backward(
+            input,
+            grad,
+            weight,
+            offsets,
+            field_offsets=ctx.field_offsets,
+            num_cells=ctx.num_cells,
+        ),
+        None,
+        None,
+        None,
+    )
 
 
-# The table enters as an argument, not only through the module, so that autograd
-# records the lookup as a function of it; the packed ids carry no gradient.
-class _MultiHotLookup(torch.autograd.Function):
-    """The lookup as an autograd node whose backward is the fixed-point one."""
+def multi_hot_forward(
+    input: Tensor,
+    weight: Tensor,
+    offsets: Tensor,
+    field_offsets: list[int],
+    num_cells: int,
+) -> Tensor:
+    """Embed packed rows: Triton for a CUDA bf16 table, else the torch reference.
 
-    @classmethod
-    @override
-    def forward(
-        cls,
-        ctx: _LookupContext,
-        /,
-        embedding: MultiHotEmbedding,
-        input: Tensor,
-        weight: Tensor,
-    ) -> Tensor:
-        ctx.embedding = embedding
-        ctx.save_for_backward(input)
-        if input.is_cuda and weight.dtype == torch.bfloat16:
-            return embedding.forward_triton(input)
-        return embedding.forward_torch(input)
+    Args:
+      input: Packed rows, ``[..., num_cells * fields + scalars]``.
+      weight: The table, ``[rows, width]``.
+      offsets: Each field's first table row, on the table's device.
+      field_offsets: The same offsets on the host, kept for the backward.
+      num_cells: Cells per packed row.
 
-    # Torch declares ``backward`` a staticmethod, and an override must stay one.
-    backward = staticmethod(_lookup_backward)
+    Returns:
+      features: ``[..., num_cells * width + scalars]`` in the table's dtype.
+
+    """
+    del field_offsets
+    if input.is_cuda and weight.dtype == torch.bfloat16:
+        return multi_hot_forward_triton(input, weight, offsets, num_cells)
+    return multi_hot_forward_torch(input, weight, offsets, num_cells)
+
+
+def multi_hot_forward_torch(
+    input: Tensor,
+    weight: Tensor,
+    offsets: Tensor,
+    num_cells: int,
+) -> Tensor:
+    """Embed with torch ops, in field order: the reference, and the CPU path.
+
+    Args:
+      input: As for :func:`multi_hot_forward`.
+      weight: As for :func:`multi_hot_forward`.
+      offsets: As for :func:`multi_hot_forward`.
+      num_cells: As for :func:`multi_hot_forward`.
+
+    Returns:
+      features: As for :func:`multi_hot_forward`.
+
+    """
+    cells = num_cells * offsets.shape[0]
+    ids = input[..., :cells].reshape(*input.shape[:-1], num_cells, -1).long()
+    rows = functional.embedding(ids + offsets, weight).float()
+    # Sequential in field order: a reduction would add in another order.
+    summed = rows[..., 0, :]
+    for field in range(1, rows.shape[-2]):
+        summed = summed + rows[..., field, :]
+    dtype = weight.dtype
+    return torch.cat(
+        (summed.to(dtype).flatten(-2), input[..., cells:].to(dtype)),
+        dim=-1,
+    )
+
+
+def multi_hot_forward_triton(
+    input: Tensor,
+    weight: Tensor,
+    offsets: Tensor,
+    num_cells: int,
+) -> Tensor:
+    """Embed with one Triton launch per batch (CUDA, bf16 table).
+
+    Args:
+      input: As for :func:`multi_hot_forward`, on the table's device.
+      weight: As for :func:`multi_hot_forward`.
+      offsets: As for :func:`multi_hot_forward`.
+      num_cells: As for :func:`multi_hot_forward`.
+
+    Returns:
+      features: As for :func:`multi_hot_forward`.
+
+    Raises:
+      TypeError: The table is not bf16.
+
+    """
+    if weight.dtype != torch.bfloat16:
+        msg = f"the Triton embedding stores bf16, not {weight.dtype}"
+        raise TypeError(msg)
+    width = weight.shape[1]
+    fields = offsets.shape[0]
+    num_scalars = input.shape[-1] - num_cells * fields
+    # The input's own dtype, as the backward and the torch path read the ids: a
+    # cast to bf16 would round every id above 256 (fp32 holds them exactly up
+    # to 2^24), and the forward would read another row than the backward writes.
+    packed = input.reshape(-1, input.shape[-1]).contiguous()
+    output = torch.empty(
+        packed.shape[0],
+        num_cells * width + num_scalars,
+        dtype=weight.dtype,
+        device=packed.device,
+    )
+    _embed_kernel()[(packed.shape[0],)](
+        packed,
+        weight,
+        offsets,
+        output,
+        num_cells=num_cells,
+        num_scalars=num_scalars,
+        num_fields=fields,
+        width=width,
+        width_block=_power_of_two(width),
+        cell_block=_power_of_two(num_cells),
+        scalar_block=_power_of_two(num_scalars),
+        table_rows=weight.shape[0],
+        num_warps=4,
+    )
+    return output.reshape(*input.shape[:-1], num_cells * width + num_scalars)
+
+
+def multi_hot_backward(
+    input: Tensor,
+    grad_output: Tensor,
+    weight: Tensor,
+    offsets: Tensor,
+    *,
+    field_offsets: list[int],
+    num_cells: int,
+) -> Tensor:
+    """Return the table's gradient, accumulated in 2^-24 fixed point.
+
+    Each contribution is rounded to a multiple of 2^-24, the integers are
+    summed in int64 -- exact whatever the scatter order, and wrapping as
+    unsigned atomics do -- and the sums are decoded through double and
+    float before rounding to the table's dtype. On a CUDA device with a
+    bf16 table in the layout its kernels unroll (eight fields, rows a power
+    of two of at least 16 wide) this is :func:`multi_hot_backward_triton`, two
+    launches and no host read, so a captured graph can hold it; otherwise
+    :func:`multi_hot_backward_torch`, whose sums are the same integers.
+
+    Args:
+      input: The forward's packed rows.
+      grad_output: Gradient of the forward's features; the scalar
+        columns carry none.
+      weight: The forward's table; only its shape and dtype are read.
+      offsets: The forward's field offsets, on its device; the kernel reads them.
+      field_offsets: The same offsets on the host.
+      num_cells: Cells per packed row.
+
+    Returns:
+      grad_weight: The table's, ``[rows, width]`` in its dtype.
+
+    """
+    width = weight.shape[1]
+    if (
+        input.is_cuda
+        and weight.dtype == torch.bfloat16
+        and len(field_offsets) == 8
+        and width >= 16
+        and _power_of_two(width) == width
+    ):
+        return multi_hot_backward_triton(
+            input,
+            grad_output,
+            weight,
+            offsets,
+            field_offsets=field_offsets,
+            num_cells=num_cells,
+        )
+    return multi_hot_backward_torch(
+        input,
+        grad_output,
+        weight,
+        offsets,
+        field_offsets=field_offsets,
+        num_cells=num_cells,
+    )
+
+
+def multi_hot_backward_torch(
+    input: Tensor,
+    grad_output: Tensor,
+    weight: Tensor,
+    offsets: Tensor,
+    *,
+    field_offsets: Sequence[int],
+    num_cells: int,
+) -> Tensor:
+    """Return the table's gradient with torch ops: the reference and the CPU path.
+
+    Args:
+      input: As for :func:`multi_hot_backward`.
+      grad_output: As for :func:`multi_hot_backward`.
+      weight: As for :func:`multi_hot_backward`.
+      offsets: Unread; the host offsets index on any device without a sync.
+      field_offsets: As for :func:`multi_hot_backward`.
+      num_cells: As for :func:`multi_hot_backward`.
+
+    Returns:
+      grad_weight: As for :func:`multi_hot_backward`.
+
+    """
+    del offsets
+    fields = len(field_offsets)
+    width = weight.shape[1]
+    ids = input[..., : num_cells * fields].reshape(-1, fields).long()
+    fixed = (
+        (grad_output[..., : num_cells * width].float() * 2.0**24)
+        .round()
+        .long()
+        .reshape(-1, width)
+    )
+    total = torch.zeros(weight.shape, dtype=torch.int64, device=input.device)
+    for field, offset in enumerate(field_offsets):
+        total.index_add_(0, ids[:, field] + offset, fixed)
+    return (total.double() * 2.0**-24).float().to(weight.dtype)
+
+
+def multi_hot_backward_triton(
+    input: Tensor,
+    grad_output: Tensor,
+    weight: Tensor,
+    offsets: Tensor,
+    *,
+    field_offsets: Sequence[int],
+    num_cells: int,
+) -> Tensor:
+    """Return the table's gradient as exact int8 tensor-core products.
+
+    Every program owns a share of the ``(row, cell)`` pairs. Per tile of
+    pairs and per field, ``hits[value, pair]`` is 1 where the pair's id is
+    ``value``, and each pair's fixed-point contributions are split into a
+    balanced low digit in ``[-128, 127]`` and the rest; ``hits @ digit`` is
+    an int8 GEMM whose int32 sums are exact. The rest, and any id outside
+    its field's vocabulary (added to row ``offset + id`` wherever that
+    is), are zero on a normal tile; a tile where they are not adds its
+    higher digits' products, and those rows, into the program's int64
+    partials directly. A second launch adds the programs' partials and
+    decodes them. Integer sums modulo 2^64 in any order are
+    :func:`multi_hot_backward_torch`'s sums, so the result is its to the bit.
+
+    Args:
+      input: As for :func:`multi_hot_backward`, on the gradient's device.
+      grad_output: As for :func:`multi_hot_backward`.
+      weight: As for :func:`multi_hot_backward`.
+      offsets: As for :func:`multi_hot_backward`.
+      field_offsets: As for :func:`multi_hot_backward`.
+      num_cells: As for :func:`multi_hot_backward`.
+
+    Returns:
+      grad_weight: As for :func:`multi_hot_backward`.
+
+    Raises:
+      ValueError: The layout is not the eight fields the kernel unrolls,
+        or a row is not a power of two of at least 16 lanes, as its int8
+        products need.
+
+    """
+    rows, width = weight.shape
+    starts = [*field_offsets, rows]
+    sizes = [end - start for start, end in itertools.pairwise(starts)]
+    if len(sizes) != 8:
+        msg = f"the Triton embedding backward unrolls 8 fields, not {len(sizes)}"
+        raise ValueError(msg)
+    if width < 16 or _power_of_two(width) != width:
+        msg = f"the Triton embedding backward needs 2^k >= 16 lanes, not {width}"
+        raise ValueError(msg)
+    observations = input.reshape(-1, input.shape[-1]).contiguous()
+    grad = grad_output.reshape(-1, grad_output.shape[-1]).contiguous()
+    pairs = observations.shape[0] * num_cells
+    tile = 128
+    # A program's int32 low-digit sums stay exact below 2^31 / 128 pairs.
+    programs = max(
+        2 * torch.cuda.get_device_properties(grad.device).multi_processor_count,
+        -(-pairs // (2**31 // 128)),
+    )
+    partials = torch.zeros(
+        programs,
+        rows * width,
+        dtype=torch.int64,
+        device=grad.device,
+    )
+    kernels = _backward_kernels()
+    kernels.accumulate[(programs,)](
+        (observations, grad, offsets, partials),
+        pairs=pairs,
+        tiles=-(-pairs // tile),
+        observation_size=observations.shape[1],
+        feature_size=grad.shape[1],
+        table_rows=rows,
+        num_cells=num_cells,
+        width=width,
+        tile=tile,
+        vocab_first=_power_of_two(max(sizes[0], 16)),
+        vocab_rest=_power_of_two(max(*sizes[1:], 16)),
+        num_warps=4,
+    )
+    output = torch.empty(weight.shape, dtype=weight.dtype, device=grad.device)
+    block = 128
+    kernels.decode[(-(-output.numel() // block),)](
+        partials,
+        output,
+        programs=programs,
+        entries=output.numel(),
+        stride=partials.shape[1],
+        program_block=64,
+        block=block,
+        num_warps=4,
+    )
+    return output
+
+
+class _LookupContext(Protocol):
+    """What the lookup keeps between its forward and its backward."""
+
+    field_offsets: list[int]
+    num_cells: int
+    saved_tensors: tuple[Tensor, ...]
+
+    def save_for_backward(self, *tensors: Tensor) -> None: ...
 
 
 def _power_of_two(n: int) -> int:
@@ -647,11 +638,12 @@ def _backward_kernels() -> _BackwardKernels:
 # Each cell's table rows are added in field order from ``0.0``, in fp32, then rounded
 # once to bf16; the scalars are copied through, rounded to bf16 by the store as
 # torch's cast rounds them.
-def _embed_triton(  # noqa: PLR0917 -- The signature is the kernel's positional ABI.
+def _embed_triton(
     input_ptr: language.tensor,
     table_ptr: language.tensor,
     offsets_ptr: language.tensor,
     output_ptr: language.tensor,
+    *,
     num_cells: int,
     num_scalars: int,
     num_fields: language.constexpr,
@@ -706,8 +698,9 @@ def _embed_triton(  # noqa: PLR0917 -- The signature is the kernel's positional 
 # is 1 where the pair's id is ``value``, and ``digit[pair, lane]`` is the balanced low
 # digit of the lane's fixed-point gradient, so ``hits @ digit`` sums the field's rows
 # exactly in int32. The eight fields are unrolled by hand: each keeps its own sums.
-def _embed_backward_triton(  # noqa: PLR0917 -- The signature is the kernel's positional ABI.
+def _embed_backward_triton(
     tensors: language.tuple,
+    *,
     pairs: int,
     tiles: int,
     observation_size: int,
@@ -748,41 +741,106 @@ def _embed_backward_triton(  # noqa: PLR0917 -- The signature is the kernel's po
         fixed = libdevice.float2ll_rn(gradient.to(language.float32) * 16777216.0)
         low = ((fixed + 128) & 255) - 128
         digit = low.to(language.int8)
-        sums0 = _hits_dot_triton(ids, live, digit, sums0, 0, vocab_first)
-        sums1 = _hits_dot_triton(ids, live, digit, sums1, 1, vocab_rest)
-        sums2 = _hits_dot_triton(ids, live, digit, sums2, 2, vocab_rest)
-        sums3 = _hits_dot_triton(ids, live, digit, sums3, 3, vocab_rest)
-        sums4 = _hits_dot_triton(ids, live, digit, sums4, 4, vocab_rest)
-        sums5 = _hits_dot_triton(ids, live, digit, sums5, 5, vocab_rest)
-        sums6 = _hits_dot_triton(ids, live, digit, sums6, 6, vocab_rest)
-        sums7 = _hits_dot_triton(ids, live, digit, sums7, 7, vocab_rest)
+        sums0 = _hits_dot_triton(ids, live, digit, sums0, field=0, vocab=vocab_first)
+        sums1 = _hits_dot_triton(ids, live, digit, sums1, field=1, vocab=vocab_rest)
+        sums2 = _hits_dot_triton(ids, live, digit, sums2, field=2, vocab=vocab_rest)
+        sums3 = _hits_dot_triton(ids, live, digit, sums3, field=3, vocab=vocab_rest)
+        sums4 = _hits_dot_triton(ids, live, digit, sums4, field=4, vocab=vocab_rest)
+        sums5 = _hits_dot_triton(ids, live, digit, sums5, field=5, vocab=vocab_rest)
+        sums6 = _hits_dot_triton(ids, live, digit, sums6, field=6, vocab=vocab_rest)
+        sums7 = _hits_dot_triton(ids, live, digit, sums7, field=7, vocab=vocab_rest)
         _spill_triton(
             partials,
             ids,
             offsets_ptr,
             live,
             fixed,
-            (fixed - low) >> 8,
-            table_rows,
-            width,
-            vocab_first,
-            vocab_rest,
+            rest=(fixed - low) >> 8,
+            table_rows=table_rows,
+            width=width,
+            vocab_first=vocab_first,
+            vocab_rest=vocab_rest,
         )
-    _add_rows_triton(partials, sums0, offsets_ptr, table_rows, 0, vocab_first, width)
-    _add_rows_triton(partials, sums1, offsets_ptr, table_rows, 1, vocab_rest, width)
-    _add_rows_triton(partials, sums2, offsets_ptr, table_rows, 2, vocab_rest, width)
-    _add_rows_triton(partials, sums3, offsets_ptr, table_rows, 3, vocab_rest, width)
-    _add_rows_triton(partials, sums4, offsets_ptr, table_rows, 4, vocab_rest, width)
-    _add_rows_triton(partials, sums5, offsets_ptr, table_rows, 5, vocab_rest, width)
-    _add_rows_triton(partials, sums6, offsets_ptr, table_rows, 6, vocab_rest, width)
-    _add_rows_triton(partials, sums7, offsets_ptr, table_rows, 7, vocab_rest, width)
+    _add_rows_triton(
+        partials,
+        sums0,
+        offsets_ptr,
+        table_rows,
+        field=0,
+        vocab=vocab_first,
+        width=width,
+    )
+    _add_rows_triton(
+        partials,
+        sums1,
+        offsets_ptr,
+        table_rows,
+        field=1,
+        vocab=vocab_rest,
+        width=width,
+    )
+    _add_rows_triton(
+        partials,
+        sums2,
+        offsets_ptr,
+        table_rows,
+        field=2,
+        vocab=vocab_rest,
+        width=width,
+    )
+    _add_rows_triton(
+        partials,
+        sums3,
+        offsets_ptr,
+        table_rows,
+        field=3,
+        vocab=vocab_rest,
+        width=width,
+    )
+    _add_rows_triton(
+        partials,
+        sums4,
+        offsets_ptr,
+        table_rows,
+        field=4,
+        vocab=vocab_rest,
+        width=width,
+    )
+    _add_rows_triton(
+        partials,
+        sums5,
+        offsets_ptr,
+        table_rows,
+        field=5,
+        vocab=vocab_rest,
+        width=width,
+    )
+    _add_rows_triton(
+        partials,
+        sums6,
+        offsets_ptr,
+        table_rows,
+        field=6,
+        vocab=vocab_rest,
+        width=width,
+    )
+    _add_rows_triton(
+        partials,
+        sums7,
+        offsets_ptr,
+        table_rows,
+        field=7,
+        vocab=vocab_rest,
+        width=width,
+    )
 
 
-def _hits_dot_triton(  # noqa: PLR0917 -- A device function's positional ABI.
+def _hits_dot_triton(
     ids: language.tensor,
     live: language.tensor,
     digit: language.tensor,
     sums: language.tensor,
+    *,
     field: language.constexpr,
     vocab: language.constexpr,
 ) -> language.tensor:
@@ -804,12 +862,13 @@ def _hits_dot_triton(  # noqa: PLR0917 -- A device function's positional ABI.
 # vocabulary, which land in row ``offset + id`` wherever that falls. Both are zero
 # on a normal tile, so one reduction skips them; where they are not, this adds
 # them to the program's int64 partials with atomics, which keep repeated rows exact.
-def _spill_triton(  # noqa: PLR0917 -- A device function's positional ABI.
+def _spill_triton(
     partials: language.tensor,
     ids: language.tensor,
     offsets_ptr: language.tensor,
     live: language.tensor,
     fixed: language.tensor,
+    *,
     rest: language.tensor,
     table_rows: int,
     width: language.constexpr,
@@ -841,11 +900,11 @@ def _spill_triton(  # noqa: PLR0917 -- A device function's positional ABI.
                     offsets_ptr,
                     live,
                     digit.to(language.int8),
-                    8 * plane,
-                    table_rows,
-                    0,
-                    vocab_first,
-                    width,
+                    shift=8 * plane,
+                    table_rows=table_rows,
+                    field=0,
+                    vocab=vocab_first,
+                    width=width,
                 )
                 for field in language.static_range(1, 8):
                     _higher_rows_triton(
@@ -854,11 +913,11 @@ def _spill_triton(  # noqa: PLR0917 -- A device function's positional ABI.
                         offsets_ptr,
                         live,
                         digit.to(language.int8),
-                        8 * plane,
-                        table_rows,
-                        field,
-                        vocab_rest,
-                        width,
+                        shift=8 * plane,
+                        table_rows=table_rows,
+                        field=field,
+                        vocab=vocab_rest,
+                        width=width,
                     )
         for field in language.static_range(8):
             first, size = _field_rows_triton(offsets_ptr, table_rows, field)
@@ -879,12 +938,13 @@ def _spill_triton(  # noqa: PLR0917 -- A device function's positional ABI.
             )
 
 
-def _higher_rows_triton(  # noqa: PLR0917 -- A device function's positional ABI.
+def _higher_rows_triton(
     partials: language.tensor,
     ids: language.tensor,
     offsets_ptr: language.tensor,
     live: language.tensor,
     digit: language.tensor,
+    *,
     shift: language.tensor,
     table_rows: int,
     field: language.constexpr,
@@ -893,23 +953,24 @@ def _higher_rows_triton(  # noqa: PLR0917 -- A device function's positional ABI.
 ) -> None:
     """Add one field's ``hits @ digit``, weighted by ``2^shift``, to its rows."""
     sums = language.zeros([vocab, width], dtype=language.int32)
-    sums = _hits_dot_triton(ids, live, digit, sums, field, vocab)
+    sums = _hits_dot_triton(ids, live, digit, sums, field=field, vocab=vocab)
     _add_rows_triton(
         partials,
         sums.to(language.int64) << shift,
         offsets_ptr,
         table_rows,
-        field,
-        vocab,
-        width,
+        field=field,
+        vocab=vocab,
+        width=width,
     )
 
 
-def _add_rows_triton(  # noqa: PLR0917 -- A device function's positional ABI.
+def _add_rows_triton(
     partials: language.tensor,
     sums: language.tensor,
     offsets_ptr: language.tensor,
     table_rows: int,
+    *,
     field: language.constexpr,
     vocab: language.constexpr,
     width: language.constexpr,
@@ -941,9 +1002,10 @@ def _field_rows_triton(
     return first, size
 
 
-def _embed_decode_triton(  # noqa: PLR0917 -- The signature is the kernel's positional ABI.
+def _embed_decode_triton(
     partials_ptr: language.tensor,
     output_ptr: language.tensor,
+    *,
     programs: int,
     entries: int,
     stride: int,
@@ -966,3 +1028,99 @@ def _embed_decode_triton(  # noqa: PLR0917 -- The signature is the kernel's posi
         )
     value = (total.to(language.float64) * (1.0 / 16777216.0)).to(language.float32)
     language.store(output_ptr + entry, value.to(language.bfloat16), mask=live)
+
+
+# Real tensors launch directly, as before the ops existed: dispatching through a
+# custom op measured 30 us more per step. Only fake tensors (a traced cost, a
+# compile), which a Triton launch cannot take, go through the ops and their
+# fakes. Every tensor the backward reads is saved from the forward's arguments,
+# never read off a module, which a ``functional_call`` swaps back once the
+# forward returns.
+class _MultiHotLookup(torch.autograd.Function):
+    """The lookup as an autograd node whose backward is the fixed-point one."""
+
+    @classmethod
+    @override
+    def forward(
+        cls,
+        ctx: _LookupContext,
+        /,
+        input: Tensor,
+        weight: Tensor,
+        offsets: Tensor,
+        field_offsets: list[int],
+        num_cells: int,
+    ) -> Tensor:
+        ctx.field_offsets = field_offsets
+        ctx.num_cells = num_cells
+        ctx.save_for_backward(input, weight, offsets)
+        forward = (
+            _multi_hot_forward_op
+            if isinstance(input, FakeTensor)
+            else multi_hot_forward
+        )
+        return forward(input, weight, offsets, field_offsets, num_cells)
+
+    # Torch declares ``backward`` a staticmethod, and an override must stay one.
+    backward = staticmethod(_lookup_backward)
+
+
+@torch.library.custom_op("priml::multi_hot_forward", mutates_args=())
+def _multi_hot_forward_op(
+    input: Tensor,
+    weight: Tensor,
+    offsets: Tensor,
+    field_offsets: list[int],
+    num_cells: int,
+) -> Tensor:
+    return multi_hot_forward(input, weight, offsets, field_offsets, num_cells)
+
+
+@_multi_hot_forward_op.register_fake
+def _multi_hot_forward_fake(
+    input: Tensor,
+    weight: Tensor,
+    offsets: Tensor,
+    field_offsets: list[int],
+    num_cells: int,
+) -> Tensor:
+    del offsets
+    scalars = input.shape[-1] - num_cells * len(field_offsets)
+    return input.new_empty(
+        (*input.shape[:-1], num_cells * weight.shape[1] + scalars),
+        dtype=weight.dtype,
+    )
+
+
+@torch.library.custom_op("priml::multi_hot_backward", mutates_args=())
+def _multi_hot_backward_op(
+    input: Tensor,
+    grad_output: Tensor,
+    weight: Tensor,
+    offsets: Tensor,
+    *,
+    field_offsets: list[int],
+    num_cells: int,
+) -> Tensor:
+    return multi_hot_backward(
+        input,
+        grad_output,
+        weight,
+        offsets,
+        field_offsets=field_offsets,
+        num_cells=num_cells,
+    )
+
+
+@_multi_hot_backward_op.register_fake
+def _multi_hot_backward_fake(
+    input: Tensor,
+    grad_output: Tensor,
+    weight: Tensor,
+    offsets: Tensor,
+    *,
+    field_offsets: list[int],
+    num_cells: int,
+) -> Tensor:
+    del input, offsets, field_offsets, num_cells
+    return grad_output.new_empty(weight.shape, dtype=weight.dtype)

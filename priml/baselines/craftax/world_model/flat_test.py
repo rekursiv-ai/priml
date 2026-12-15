@@ -8,24 +8,28 @@ each window out by hand from its segments, as the design's sequence
 
 from collections.abc import Callable, Sequence
 from functools import partial
-from typing import Final, cast
+from typing import Final
 
 import dataclasses
 
 from torch import Tensor, nn
-from torch.utils.flop_counter import FlopCounterMode
 
 import pytest
 import torch
 
 from priml.baselines.craftax.world_model.attention import VarlenAttention
-from priml.baselines.craftax.world_model.batch import PackedBatch, Segment, pack_windows
+from priml.baselines.craftax.world_model.batch import (
+    PackedBatch,
+    Segment,
+    pack_windows,
+    register_packed_batch,
+)
 from priml.baselines.craftax.world_model.data import _pad_counts
 from priml.baselines.craftax.world_model.flat import (
     HEAD,
     FlatModel,
-    flat_cost,
     flat_layout,
+    flat_model_positions,
     flat_positions,
 )
 from priml.baselines.craftax.world_model.metric import craftax_target_nll
@@ -35,12 +39,18 @@ from priml.baselines.craftax.world_model.model import (
     WorldModel,
     WorldModelLogits,
 )
-from priml.baselines.craftax.world_model.schema import action_id, done_id, number_id
-from priml.baselines.craftax.world_model.testing import naive_attention, small_schema
+from priml.baselines.craftax.world_model.schema import (
+    action_id,
+    craftax_schema,
+    done_id,
+    number_id,
+)
+from priml.baselines.craftax.world_model.testing import small_schema
+from priml.cost import cost
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.transformer import Transformer
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 SCHEMA: Final = small_schema()
@@ -356,48 +366,19 @@ def test_a_schema_without_the_reward_and_done_prefix_is_rejected() -> None:
         config.make()
 
 
-def test_cost_counts_every_matmul_but_attention() -> None:
-    model, batch = _flat(), _batch()
-    with FlopCounterMode(display=False) as counter:
-        model(batch)
-    counts = counter.get_flop_counts()
-    matmuls = sum(
-        flops
-        for op, flops in cast("dict[object, int]", counts["Global"]).items()
-        if "attention" not in str(op)
-    )
-    # ``SdpaVarlen`` forms its scores again, under no grad, for the max logit.
-    probe = sum(
-        flops
-        for name, ops in counts.items()
-        if name.endswith("attn_kernel")
-        for op, flops in cast("dict[object, int]", ops).items()
-        if "attention" not in str(op)
-    )
-    cost = flat_cost(model, batch)
-    assert cost.flops == matmuls - probe
-    assert cost.positions == 2 * CONTEXT
-
-
-def test_the_config_cost_prices_the_products_torch_runs() -> None:
+def test_the_flat_model_is_placed_and_traces() -> None:
     config = FlatModel.Config()
     config.schema = SCHEMA
     config.context = CONTEXT
     _shrink_global(config.lm.transformer)
-    naive_attention(config.lm.transformer.block)
-    # One short episode: the cost counts positions, so a bigger batch adds
-    # only time.
     batch = _batch([[_segment(2, frames=2, starts=True, terminal=True)]])
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: batch.kind,
-        run=partial(_flat_loss, batch=batch),
-        seq_len=T_G,
-        batch_size=len(batch.kind),
-        frames=len(batch.aux),
-        jobs=len(batch.job_at),
-        dtype=None,
-    )
+    model = config.make()
+    register_packed_batch()
+    traced = cost(config, batch)
+    assert traced.params == sum(p.numel() for p in model.parameters())
+    assert traced["flops", "matmul"].sum() > 0
+    assert flat_model_positions(model, batch) == CONTEXT
+    assert_forward_placed(model, batch.kind, partial(_flat_loss, batch=batch))
 
 
 def test_default_model_is_the_plan_size_stack_over_craftax_ids() -> None:
@@ -408,13 +389,25 @@ def test_default_model_is_the_plan_size_stack_over_craftax_ids() -> None:
     assert config.context == 8_192
     # The longest replay window whose flat form fits 8,192 positions.
     assert flat_positions(105) <= 8_192 < flat_positions(106)
+    # A frame is Craftax's 150 slots unless told.
+    assert flat_positions(105) == flat_positions(
+        105,
+        frame_slots=craftax_schema().frame_slots,
+    )
+
+
+def test_the_schema_tables_are_buffers_no_checkpoint_holds() -> None:
+    """They are derived from the schema, so a checkpoint saved without them loads."""
+    model = _flat()
+    tables = {"cell_offsets", "cell_index", "scalar_rows", "scalar_allowed"}
+    assert tables <= {name for name, _ in model.named_buffers()}
+    assert not tables & model.state_dict().keys()
 
 
 def _flat_loss(model: nn.Module, inputs: Tensor, *, batch: PackedBatch) -> Tensor:
-    """Return ``model``'s loss on ``batch``; ``inputs`` only stands in for it."""
-    del inputs
+    """Return ``model``'s loss on ``batch``, moved to where ``inputs`` lives."""
     assert isinstance(model, FlatModel)
-    return model(batch).loss
+    return model(batch.to(inputs.device)).loss
 
 
 def _perturb(batch: PackedBatch, *, field: str, job: int, slot: int) -> PackedBatch:

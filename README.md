@@ -27,7 +27,7 @@ See [Install](#install) for additional details.
 - **data** -- the data pipeline and dataset utilities.
 - **inference** -- inference helpers.
 
-Modules, costs, and metrics pass open keyword arguments down the tree; see
+Modules and metrics pass open keyword arguments down the tree; see
 [the keyword bus](docs/kwargs_bus.md) for the rule and why it is sound.
 
 ### Training Loops
@@ -243,16 +243,18 @@ NanoChatLoop.Config(
 
 ### Computational Cost
 
-Priml has rich support for understanding where compute is (theoretically) being
-spent.
+Priml counts where compute is spent by tracing the model: `cost` builds it on
+fake tensors, runs one forward and one backward, and counts what torch
+dispatches, so no cost is written by hand.
 
 For example,
 
 ```python
 from priml import cost as theoretical
-from priml.baselines.sudoku import experiments as sudoku
+from priml.baselines.cifar10 import experiments as cifar10
 
-sudoku.exp000().finalize().step.model.cost(batch_size=64, dtype=torch.bfloat16)
+model = cifar10.exp000().finalize().step.model
+theoretical.cost(model, torch.zeros(64, 3, 32, 32), dtype=torch.bfloat16)
 
 theoretical.peak()["rtx5090", torch.bfloat16]
 theoretical.peak()["h100", torch.bfloat16]
@@ -261,18 +263,16 @@ theoretical.peak()["h100", torch.bfloat16]
 prints,
 
 ```
-Cost(params=6833666, params_active=6823426, bytes_state=20480)
-                     flops  flops  bytes  bytes  bytes intensity intensity
-                      bf16    f32   bf16    f32  int64      bf16       f32
-primal  matmul      1.307T      - 4.807G      -      -     271.8         -
-primal  elementwise 3.506G 524.3K 12.24G 4.194M      -    0.2864     0.125
-primal  reduction   762.3M      - 1.539G      -      -    0.4954         -
-primal  selection        -      - 22.61M      - 84.48K         -         -
-adjoint matmul        871G      - 3.205G      -      -     271.8         -
-adjoint elementwise 1.585G 524.3K 7.525G 4.194M      -    0.2106     0.125
-adjoint reduction   206.4M      - 415.6M      -      -    0.4967         -
-adjoint selection   5.308M      - 31.87M      - 82.94K    0.1665         -
-total               2.184T 1.049M 29.79G 8.389M 167.4K     73.31     0.125
+Cost(params=2776906, params_active=2776906, bytes_state=0)
+                     flops  bytes  bytes bytes intensity
+                      bf16   bf16    f32 int64      bf16
+primal  matmul      53.91G   157M      -     -     343.5
+primal  elementwise 81.79M 362.5M 11.91M   208    0.2256
+primal  reduction   1.049M  2.13M      -     -    0.4923
+adjoint matmul      107.6G 240.1M      -     -     448.1
+adjoint elementwise 85.98M 519.4M 11.13M     -    0.1656
+adjoint reduction      640   1.3K      -     -    0.4923
+total               161.7G 1.281G 23.04M   208     126.2
 
 
              flops  bytes intensity
@@ -291,10 +291,20 @@ selection     67T 3.35T        20
 sort          67T 3.35T        20
 ```
 
-The H100's BF16 matmul roofline knee is `295.2` FLOPs/byte. The
-transformer's matmul intensity is about 8% below this knee
-(`271.8 / 295.2 - 1 = -0.07927`). The knee is the crossover from
-memory-bound to compute-bound operation.
+The H100's BF16 matmul roofline knee is `295.2` FLOPs/byte. The ResNet's
+forward matmul intensity is about 16% above this knee
+(`343.5 / 295.2 - 1 = 0.1636`). The knee is the crossover from memory-bound
+to compute-bound operation.
+
+Given `dynamic`, `cost` returns a formula in the named input sizes instead:
+one symbolic trace, then each call is plain integer arithmetic.
+
+```python
+formula = theoretical.cost(
+    model, torch.zeros(64, 3, 32, 32), dtype=torch.bfloat16, dynamic={"batch": (0, 0)}
+)
+formula(batch=256)
+```
 
 Without a duration, `utilization` returns intensity divided by the device's
 roofline knee for each cell. With `duration_sec`, it returns achieved FLOP/s
@@ -305,7 +315,7 @@ or a single-device report such as `theoretical.peak()["h100"]`.
 
 ```python
 theoretical.utilization(
-    sudoku.exp000().finalize().step.model.cost(batch_size=64, dtype=torch.bfloat16),
+    theoretical.cost(model, torch.zeros(64, 3, 32, 32), dtype=torch.bfloat16),
     device="h100",
 )
 ```
@@ -313,24 +323,23 @@ theoretical.utilization(
 prints,
 
 ```
-                        bf16     f32
-primal  matmul        0.9206       -
-primal  elementwise  0.01432 0.00625
-primal  reduction    0.02477       -
-adjoint matmul        0.9206       -
-adjoint elementwise  0.01053 0.00625
-adjoint reduction    0.02484       -
-adjoint selection   0.008327       -
-total                  1.924  0.0125
+                        bf16
+primal  matmul         1.163
+primal  elementwise  0.01128
+primal  reduction    0.02462
+adjoint matmul         1.518
+adjoint elementwise 0.008278
+adjoint reduction    0.02462
+total                   2.75
 ```
 
 The displayed utilization `total` sums per-cell ratios; it is not a
 whole-model utilization and should not be interpreted as one.
 
-These bytes describe logical operand I/O for the analytical unfused algorithm.
-They are not measured HBM traffic: fusion and cache reuse can change physical
-memory transfers. The roofline comparisons above use that analytical traffic
-model; they do not establish achieved hardware utilization.
+These bytes are the operands of the ops torch dispatches. They are not
+measured HBM traffic: fusion and cache reuse can change physical memory
+transfers. The roofline comparisons above use that traffic model; they do not
+establish achieved hardware utilization.
 
 
 ## Install

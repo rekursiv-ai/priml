@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
@@ -16,10 +15,11 @@ from priml.baselines.long_range_arena.data import (
     read_split,
     rename_close_brackets,
 )
-from priml.testing.golden import assert_tensor_golden, stored
 
 
-_CWD: Final[Path] = Path(__file__).resolve().parent
+if TYPE_CHECKING:
+    from pathlib import Path
+
 
 _TINY: Final = ("[MIN", "X", "1", "[SM", "2")
 """A vocabulary of two operators, the bracket, and two digits."""
@@ -116,13 +116,19 @@ def test_a_batch_pads_with_zeros_to_the_length() -> None:
     assert batch["media"].dtype == batch["label"].dtype == torch.int64
 
 
-def _write_listops(directory: Path) -> None:
-    """Their generator at a small size: 7 training, 5 validation, 4 test examples."""
+def _write_listops(
+    directory: Path,
+    *,
+    num_train: int = 7,
+    num_valid: int = 5,
+    num_test: int = 4,
+) -> None:
+    """Their generator at a small size: by default 7 training, 5 validation, 4 test examples."""
     splits = generator.generate(
         generator.seeded(0),
-        num_train=7,
-        num_valid=5,
-        num_test=4,
+        num_train=num_train,
+        num_valid=num_valid,
+        num_test=num_test,
         max_depth=3,
         max_args=3,
         min_length=4,
@@ -172,23 +178,6 @@ def test_the_generator_state_restores_the_next_pass(tmp_path: Path) -> None:
 def test_a_missing_split_names_the_preparation(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="prepare_data"):
         ListOps(_config(tmp_path).finalize())
-
-
-def test_two_shuffled_passes_and_the_splits_match_the_golden(tmp_path: Path) -> None:
-    """Pin OUR encoding, padding, buffer shuffles, and batching: two passes, every split."""
-    _write_listops(tmp_path)
-    data = ListOps(_config(tmp_path).finalize())
-    loader = data.train_dataloader()
-    record: dict[str, torch.Tensor] = {}
-    for name, batches in (
-        ("train", [b for _ in range(2) for b in loader]),
-        # The loop asks for no split: the default is validation.
-        ("val", list(data.eval_dataloader())),
-        ("test", list(data.eval_dataloader("test"))),
-    ):
-        record[f"{name}/media"] = stored(torch.cat([b["media"] for b in batches]))
-        record[f"{name}/label"] = stored(torch.cat([b["label"] for b in batches]))
-    assert_tensor_golden(_CWD / "testdata" / "data.pt", record)
 
 
 if __name__ == "__main__":

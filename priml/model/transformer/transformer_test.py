@@ -10,12 +10,12 @@ from unittest.mock import Mock
 import warnings
 
 from configgle import Fig, PartialConfig
-from torch import Tensor, nn
+from torch import Tensor
 
 import pytest
 import torch
 
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.rope import RoPE
@@ -29,7 +29,7 @@ from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.transformer import Transformer, head_is_tied
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -291,8 +291,16 @@ def test_construction_requires_a_finalized_block_list() -> None:
     config = _tiny_config().copy_tree().finalize()
     assert isinstance(config.block, list)
     config.block = config.block[0]
-    with pytest.raises(TypeError, match="must contain a block list"):
+    with pytest.raises(
+        TypeError,
+        match=r"^A finalized Transformer config must contain a block list\.$",
+    ):
         Transformer(config)
+
+
+def test_the_module_records_its_widths_and_depth() -> None:
+    model = _tiny_config().make()
+    assert (model.channels_in, model.channels_out, model.num_layers) == (32, 128, 2)
 
 
 def test_num_layers_materialized():
@@ -465,81 +473,15 @@ def test_transformer_reset_visits_every_parameterized_module(
         reset.assert_called_once_with()
 
 
-def test_transformer_cost_is_the_palm_formula() -> None:
-    """``6N`` over matrix params plus ``12 * L * inner * seq_len`` attention."""
-    config = _tiny_config()
-    finalized = config.copy_tree().finalize()
-    cost = finalized.cost(seq_len=16, batch_size=1, dtype=None)
-
-    model = config.make()
-    params = sum(p.numel() for p in model.parameters())
-    assert cost.params == params
-    embedding = 128 * 32
-    matrix = params - embedding
-    attention = 12 * 2 * (4 * 8) * 16 * 16
-    assert cost["flops", "matmul"].sum() == 6 * matrix * 16 + attention
-    assert cost.bytes_state == 4 * 2 * 2 * 4 * 8
-
-
-def test_transformer_cost_matches_torch_through_a_naive_kernel() -> None:
-    """The dispatcher's count is the oracle for every ``mm`` and ``bmm``.
-
-    With the naive kernel every product is a registered op, so the whole
-    model -- embedding excluded, attention included -- is torch's count.
-    """
+def test_transformer_traces_on_meta_and_places_on_the_accelerator() -> None:
     config = _tiny_config()
     assert isinstance(config.block, TransformerBlock.Config)
     assert isinstance(config.block.attn, Attention.Config)
     config.block.attn.attn_kernel = SdpaNaive.Config()
-
-    def logits_float(module: nn.Module, tokens: Tensor) -> Tensor:
-        assert isinstance(module, Transformer)
-        return module(tokens).float()
-
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randint(0, 128, (2, 8)),
-        seq_len=8,
-        batch_size=2,
-        dtype=None,
-        run=logits_float,
-    )
-
-
-def test_tied_head_cost_owns_no_parameters_but_pays_the_matmul() -> None:
-    tied = (
-        _tiny_config(tie=True)
-        .copy_tree()
-        .finalize()
-        .cost(seq_len=8, batch_size=1, dtype=None)
-    )
-    untied = (
-        _tiny_config(tie=False)
-        .copy_tree()
-        .finalize()
-        .cost(seq_len=8, batch_size=1, dtype=None)
-    )
-    assert tied["flops", "matmul"].sum() == untied["flops", "matmul"].sum()
-    assert tied.params == untied.params - 128 * 32
-
-
-def test_transformer_cost_reads_every_block_of_a_list() -> None:
-    config = _tiny_config()
-    wide = TransformerBlock.Config(
-        attn=Attention.Config(num_heads=8, channels_head=8, causal=True),
-    )
-    assert isinstance(config.block, TransformerBlock.Config)
-    config.block = [config.block, wide]
-    finalized = config.copy_tree().finalize()
-    assert isinstance(finalized.block, list)
-    blocks = sum(
-        (cost(block, seq_len=8, batch_size=1, dtype=None) for block in finalized.block),
-        Cost(),
-    )
-    assert (
-        finalized.cost(seq_len=8, batch_size=1, dtype=None).params
-        == blocks.params + 2 * 128 * 32
-    )
+    module = config.make()
+    tokens = torch.randint(0, 128, (2, 8))
+    assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, tokens)
 
 
 class _Uncosted(torch.nn.Module):
@@ -560,11 +502,58 @@ class _Uncosted(torch.nn.Module):
         return x
 
 
-def test_transformer_cost_rejects_an_unpriced_slot() -> None:
-    config = _tiny_config()
+@pytest.mark.parametrize("num_layers", [-1, 0])
+def test_a_template_without_a_positive_layer_count_builds_no_block(
+    num_layers: int,
+) -> None:
+    config = Transformer.Config()
+    config.channels_in = 6
+    config.num_layers = num_layers
+    assert config.finalize().block == []
+
+
+def test_every_block_takes_both_hidden_widths() -> None:
+    """A block that infers neither width from the other is handed each."""
+    config = Transformer.Config()
+    config.channels_in = 6
+    config.channels_out = 8
+    config.num_layers = 2
+    config.block = _Uncosted.Config()
+
+    finalized = config.finalize()
+
+    assert isinstance(finalized.block, list)
+    assert [(b.channels_in, b.channels_out) for b in finalized.block] == [(6, 6)] * 2
+
+
+def test_a_head_that_states_no_output_width_leaves_the_hidden_width() -> None:
+    config = Transformer.Config()
+    config.channels_in = 6
+    config.num_layers = 2
     config.proj_out = _Uncosted.Config()
-    with pytest.raises(TypeError, match=r"_Uncosted\.Config has no cost"):
-        config.copy_tree().finalize().cost(seq_len=8, batch_size=1, dtype=None)
+
+    finalized = config.finalize()
+
+    assert isinstance(finalized.proj_out, _Uncosted.Config)
+    assert finalized.proj_out.channels_out == -1
+    assert finalized.channels_out == 6
+
+
+@pytest.mark.parametrize("channels_out", [-2, 1, 8])
+def test_any_stated_output_width_reaches_a_head_that_states_none(
+    channels_out: int,
+) -> None:
+    """Only -1 is unset: the widths on either side of it are stated."""
+    config = Transformer.Config()
+    config.channels_in = 6
+    config.channels_out = channels_out
+    config.num_layers = 2
+    config.proj_out = _Uncosted.Config()
+
+    finalized = config.finalize()
+
+    assert isinstance(finalized.proj_out, _Uncosted.Config)
+    assert finalized.proj_out.channels_out == channels_out
 
 
 def test_channels_in_is_read_from_proj_in_or_falls_back_to_channels_out() -> None:
@@ -606,7 +595,10 @@ def test_transformer_rejects_a_block_that_does_not_build_a_module(
     config = Transformer.Config(channels_in=8, channels_out=8, num_layers=1)
     config = config.finalize()
     monkeypatch.setattr(TransformerBlock.Config, "make", Mock(return_value=object()))
-    with pytest.raises(TypeError, match=r"must build an nn\.Module"):
+    with pytest.raises(
+        TypeError,
+        match=r"^A Transformer block config must build an nn\.Module\.$",
+    ):
         Transformer(config)
 
 

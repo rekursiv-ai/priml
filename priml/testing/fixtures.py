@@ -14,6 +14,7 @@ import pytest
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
+    from pathlib import Path
     from types import ModuleType
 
     from torch.overrides import TorchFunctionMode
@@ -84,6 +85,29 @@ def torch_compiler_isolation() -> Generator[None]:
 
             torch._dynamo.reset()  # noqa: SLF001 -- The fixture resets the private runtime state under test.
             clear_caches()
+
+
+@contextmanager
+def single_rank_group(rendezvous: Path) -> Generator[None]:
+    """Hold a one-rank gloo process group, enough to build a DTensor on CPU.
+
+    Args:
+      rendezvous: A directory the test owns; the group meets in a file there.
+
+    Yields:
+      None: Control to the block, with the default group initialized.
+
+    """
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=(rendezvous / "gloo-rendezvous").resolve().as_uri(),
+        rank=0,
+        world_size=1,
+    )
+    try:
+        yield
+    finally:
+        torch.distributed.destroy_process_group()
 
 
 def poison_free_pool(*shapes: tuple[int, ...], blocks: int = 32) -> None:

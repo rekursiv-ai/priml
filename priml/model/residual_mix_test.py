@@ -16,10 +16,11 @@ from torch import Tensor, nn
 import pytest
 import torch
 
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.residual_mix import ResidualMix
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -56,49 +57,34 @@ def test_residual_mix_bfb() -> None:
     )
 
 
-def test_residual_mix_cost_is_two_scalars_per_layer() -> None:
-    """Two learned scalar weights per layer contribute only elementwise work."""
-    config = ResidualMix.Config(num_layers=3, channels_in=4)
-
+def test_residual_mix_is_placed_and_traces() -> None:
     def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
         assert isinstance(module, ResidualMix)
         return module(inputs[0], original=inputs[1], layer=1)
 
-    cost = assert_cost_matches_torch(
-        config,
-        build_input=lambda: (
-            torch.randn(2, 4, requires_grad=True),
-            torch.randn(2, 4, requires_grad=True),
-        ),
-        seq_len=2,
-        batch_size=1,
-        dtype=None,
-        run=run,
-    )
-    assert cost["flops", "matmul"].sum() == 0
-    assert cost["flops", "primal", "elementwise"].sum() == 3 * 4 * 3 * 2
-    assert cost["flops", "adjoint", "elementwise"].sum() == 4 * 4 * 3 * 2
-    # Each scalar's gradient sums over the row, then over the two rows.
-    assert cost["flops", "adjoint", "reduction"].sum() == 2 * (
-        4 - 1
-    ) * 3 * 2 + 2 * 3 * (2 - 1)
-    assert cost.params == 2 * 3
-    assert cost["bytes", "primal", "elementwise"].sum() == 4 * (7 * 4 * 3 * 2 + 2 * 3)
-    assert cost["bytes", "adjoint", "elementwise"].sum() == 4 * (10 * 4 * 3 * 2 + 2 * 3)
-    assert cost["bytes", "adjoint", "reduction"].sum() == 4 * (
-        2 * (4 + 1) * 3 * 2 + 6 * (2 + 1)
-    )
-
-
-def test_residual_mix_cost_needs_the_inherited_width() -> None:
-    config = ResidualMix.Config(num_layers=3)
-    with pytest.raises(ValueError, match="needs channels_in"):
-        config.cost(seq_len=2, batch_size=1, dtype=None)
+    config = ResidualMix.Config(num_layers=5)
+    module = config.make()
+    x = torch.randn(2, 3, 4, requires_grad=True)
+    original = torch.randn(2, 3, 4, requires_grad=True)
+    assert_forward_placed(module, (x, original), run)
+    traced = cost(config, x, keywords={"original": original, "layer": 1})
+    assert traced.params == sum(p.numel() for p in module.parameters())
 
 
 def test_residual_mix_needs_a_positive_layer_count() -> None:
-    with pytest.raises(ValueError, match="num_layers must be positive"):
-        ResidualMix.Config(channels_in=4).make()
+    config = ResidualMix.Config()
+    with pytest.raises(ValueError, match="num_layers must be positive") as error:
+        config.make()
+    assert str(error.value) == (
+        "num_layers must be positive; got -1. It is normally inherited from the "
+        "stack during finalize."
+    )
+    config.num_layers = 0
+    with pytest.raises(ValueError, match="got 0"):
+        config.make()
+    # One layer is the smallest stack ``ResidualMix.__init__`` accepts.
+    config.num_layers = 1
+    assert config.make().running.shape == (1,)
 
 
 if __name__ == "__main__":

@@ -24,29 +24,6 @@ from torch.nn import functional
 
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost, matmul_cost
-from priml.model.attention.kernel import attention_kernel_cost
-from priml.model.norm import LayerNorm as PrimlLayerNorm
-
-
-def _dropout_cost(
-    rate: float,
-    *,
-    rows: int,
-    width: int,
-    dtype: torch.dtype | None,
-) -> Cost:
-    """Count one dropout: a mask draw and a scaled product each way, or nothing."""
-    if rate <= 0.0:
-        return Cost()
-    return elementwise_cost(
-        primal=2 * rows * width,
-        adjoint=rows * width,
-        channels=width,
-        rows=rows,
-        dtype=dtype,
-    )
-
 
 class LayerNorm(nn.Module):
     """nanoGPT's ``LayerNorm`` with ``bias=False``: a learned scale, eps 1e-5."""
@@ -56,44 +33,6 @@ class LayerNorm(nn.Module):
 
         channels_in: int = -1
         """Normalized width; -1 takes the block's."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count priml's unscaled layer norm, then the learned scale.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, unread.
-
-            Returns:
-              cost: Whole-invocation cost.
-
-            """
-            del kwargs
-            rows = seq_len * batch_size
-            width = self.channels_in
-            unscaled = PrimlLayerNorm.Config(channels_in=width).cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            scale = elementwise_cost(
-                primal=rows * width,
-                adjoint=2 * rows * width,
-                channels=width,
-                params=width,
-                rows=rows,
-                dtype=dtype,
-            )
-            return unscaled + scale
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -119,43 +58,6 @@ class CausalSelfAttention(nn.Module):
 
         dropout: float = -1.0
         """Dropout on attention weights and on the output; -1 takes the model's."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the fused q/k/v and output products, the kernel, and the dropout.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, unread.
-
-            Returns:
-              cost: Whole-invocation cost.
-
-            """
-            del kwargs
-            rows = seq_len * batch_size
-            c = self.channels_in
-            return (
-                matmul_cost(channels_in=c, channels_out=3 * c, rows=rows, dtype=dtype)
-                + attention_kernel_cost(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    num_heads=self.num_heads,
-                    channels_head=c // self.num_heads,
-                    dropout_p=self.dropout,
-                )
-                + matmul_cost(channels_in=c, channels_out=c, rows=rows, dtype=dtype)
-                + _dropout_cost(self.dropout, rows=rows, width=c, dtype=dtype)
-            )
 
     def __init__(self, config: Config) -> None:
         if config.channels_in % config.num_heads:
@@ -209,44 +111,6 @@ class Mlp(nn.Module):
 
         dropout: float = -1.0
         """Dropout on the output; -1 takes the model's."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count both products, the exact GELU between them, and the dropout.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, unread.
-
-            Returns:
-              cost: Whole-invocation cost.
-
-            """
-            del kwargs
-            rows = seq_len * batch_size
-            c = self.channels_in
-            # erf-based GELU: about eight operations forward, ten backward.
-            gelu = elementwise_cost(
-                primal=8 * rows * 4 * c,
-                adjoint=10 * rows * 4 * c,
-                channels=4 * c,
-                rows=rows,
-                dtype=dtype,
-            )
-            return (
-                matmul_cost(channels_in=c, channels_out=4 * c, rows=rows, dtype=dtype)
-                + gelu
-                + matmul_cost(channels_in=4 * c, channels_out=c, rows=rows, dtype=dtype)
-                + _dropout_cost(self.dropout, rows=rows, width=c, dtype=dtype)
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -312,49 +176,6 @@ class Block(nn.Module):
                     child.dropout = self.dropout
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the four sublayers and the two residual sums.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every sublayer.
-
-            Returns:
-              cost: Whole-invocation cost.
-
-            """
-            rows = seq_len * batch_size
-            residual = elementwise_cost(
-                primal=rows * self.channels_in,
-                adjoint=0,
-                channels=self.channels_in,
-                rows=rows,
-                dtype=dtype,
-                inputs=2,
-            )
-            return sum(
-                (
-                    cost(
-                        child,
-                        seq_len=seq_len,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                    for child in (self.norm1, self.attn, self.norm2, self.ffn)
-                ),
-                residual + residual,
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.norm1 = config.norm1.make()
@@ -401,62 +222,6 @@ class NanoGpt(nn.Module):
                 self.block.dropout = self.dropout
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the two lookups, the blocks, the final norm, and the tied head.
-
-            The token table is the head's weight, so the head owns it and the
-            lookup owns nothing.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every block.
-
-            Returns:
-              cost: Whole-invocation cost.
-
-            """
-            rows = seq_len * batch_size
-            c = self.channels_in
-            shape = {"seq_len": seq_len, "batch_size": batch_size, "dtype": dtype}
-            lookups = elementwise_cost(
-                primal=2 * rows * c,
-                adjoint=2 * rows * c,
-                channels=c,
-                params=self.max_seq_len * c,
-                rows=rows,
-                dtype=dtype,
-                inputs=2,
-            )
-            blocks = cost(self.block, **shape, **kwargs).tile(
-                self.num_layers,
-                copies=self.num_layers,
-            )
-            return (
-                lookups
-                + _dropout_cost(self.dropout, rows=rows, width=c, dtype=dtype)
-                + blocks
-                + LayerNorm.Config(channels_in=c).cost(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + matmul_cost(
-                    channels_in=c,
-                    channels_out=self.vocab_size,
-                    rows=rows,
-                    dtype=dtype,
-                )
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         c = config.channels_in
@@ -478,12 +243,12 @@ class NanoGpt(nn.Module):
         # head comes last, so its draw is the one the tied table keeps.
         for module in self.modules():
             if isinstance(module, (nn.Linear, nn.Embedding)):
-                nn.init.normal_(module.weight, mean=0.0, std=0.02)
+                nn.init.normal_(module.weight, std=0.02)
         # GPT-2's scaled initialization of each block's two residual projections.
         for name, parameter in self.named_parameters():
             if name.endswith("proj_out.weight"):
                 std = cast(float, 0.02 / (2 * config.num_layers) ** 0.5)
-                nn.init.normal_(parameter, mean=0.0, std=std)
+                nn.init.normal_(parameter, std=std)
 
     @override
     def forward(self, media: Tensor) -> Tensor:

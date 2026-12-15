@@ -16,9 +16,8 @@ decoders' Gumbel noise in training.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import field, replace
-from functools import partial
 from types import MappingProxyType
 from typing import Final, Self, override
 
@@ -32,12 +31,10 @@ from priml.baselines.clrs.model import (
     Probe,
     Processor,
     haiku_linear,
-    linear_cost,
     log_sinkhorn,
     one_hot,
 )
 from priml.baselines.clrs.specs import SPECS, Location, Spec, Stage, Type
-from priml.cost import Cost, cost
 
 
 SINKHORN_HINT_STEPS: Final = 25
@@ -97,109 +94,6 @@ class ClrsNet(nn.Module):
             if isinstance(self.processor, Pgn.Config):
                 self.processor.channels = self.hidden_dim
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            nb_nodes: int,
-            steps: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one training forward over ``steps`` hint steps, and its adjoint.
-
-            Each step encodes every input and hint, runs the processor, and
-            decodes every output and hint. Hints from the second step on are the
-            decoded ones, so their encoders also pass a gradient back, unless
-            every hint is teacher-forced or none is decoded.
-
-            Args:
-              batch_size: Graphs in the batch.
-              nb_nodes: Nodes per graph.
-              steps: Processor steps: hint steps less one, at least one.
-              dtype: Activation dtype.
-              **kwargs: Forwarded to the processor.
-
-            Returns:
-              cost: Every linear's matmuls and the processor's own cost.
-
-            """
-            h = self.hidden_dim
-            nodes = batch_size * nb_nodes
-            rows = {
-                Location.NODE: nodes,
-                Location.EDGE: nodes * nb_nodes,
-                Location.GRAPH: batch_size,
-            }
-            fed_back = self.decode_hints and self.hint_teacher_forcing < 1.0
-
-            linear = partial(linear_cost, dtype=dtype)
-            encoded = [
-                (name, stage, loc, t)
-                for name, (stage, loc, t) in self.spec.items()
-                if stage == Stage.INPUT or (stage == Stage.HINT and self.encode_hints)
-            ]
-            edge_grad = any(
-                loc == Location.EDGE or (loc == Location.NODE and t in _POINTERS)
-                for _, _, loc, t in encoded
-            )
-            graph_grad = any(loc == Location.GRAPH for _, _, loc, _ in encoded)
-            processor = self.processor
-            triplets = (
-                isinstance(processor, Pgn.Config) and processor.nb_triplet_fts > 0
-            )
-            edge_width = 2 * h if triplets else h
-            # Only pointer and edge decoders read the processor's edge messages.
-            triplet_grad = any(
-                loc == Location.EDGE or (loc == Location.NODE and t in _POINTERS)
-                for stage, loc, t in self.spec.values()
-                if stage == Stage.OUTPUT or (stage == Stage.HINT and self.decode_hints)
-            )
-            total = Cost()
-            for step in range(steps):
-                for name, stage, loc, t in encoded:
-                    width = self.categories.get(name, 1)
-                    grad = stage == Stage.HINT and fed_back and step > 0
-                    if loc == Location.EDGE and t == Type.POINTER:
-                        # One-hot over targets: one row per (i, j, target).
-                        layer = linear(width, h, rows[loc] * nb_nodes, grad=grad)
-                        total += layer.tile(2, copies=2 if step == 0 else 0)
-                    elif loc == Location.NODE and t in _POINTERS:
-                        total += linear(width, h, rows[Location.EDGE], grad=grad).tile(
-                            1,
-                            copies=int(step == 0),
-                        )
-                    else:
-                        total += linear(width, h, rows[loc], grad=grad).tile(
-                            1,
-                            copies=int(step == 0),
-                        )
-                total += cost(
-                    processor,
-                    batch_size=batch_size,
-                    nb_nodes=nb_nodes,
-                    edge_grad=edge_grad,
-                    graph_grad=graph_grad,
-                    triplet_grad=triplet_grad,
-                    dtype=dtype,
-                    **kwargs,
-                ).tile(self.nb_msg_passing_steps, copies=int(step == 0))
-                for name, (stage, loc, t) in self.spec.items():
-                    if stage == Stage.INPUT or (
-                        stage == Stage.HINT and not self.decode_hints
-                    ):
-                        continue
-                    width = self.categories.get(name, 1)
-                    total += _decoder_cost(
-                        linear,
-                        (loc, t),
-                        (h, edge_width, width),
-                        (rows, nb_nodes),
-                        edges_grad=triplets or edge_grad,
-                        graph_grad=graph_grad,
-                    ).tile(1, copies=int(step == 0))
-            return total
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -267,7 +161,10 @@ class ClrsNet(nn.Module):
         """
         batch_size, nb_nodes = _dimensions(inputs)
         steps = max(1, hints[0].data.shape[0] - 1)
-        hidden = torch.zeros((batch_size, nb_nodes, self.hidden_dim))
+        hidden = torch.zeros(
+            (batch_size, nb_nodes, self.hidden_dim),
+            device=inputs[0].data.device,
+        )
         outputs: dict[str, Tensor] = {}
         hint_preds: list[dict[str, Tensor]] = []
         for i in range(steps):
@@ -306,7 +203,10 @@ class ClrsNet(nn.Module):
             return tuple(decoded[name] for name in decoded)
         if self.hint_teacher_forcing >= 1.0:
             return true
-        force = torch.rand(true[0].data.shape[0]) < self.hint_teacher_forcing
+        force = (
+            torch.rand(true[0].data.shape[0], device=true[0].data.device)
+            < self.hint_teacher_forcing
+        )
         chosen: list[Probe] = []
         for hint in true:
             data, t = hint.data, self.spec[hint.name][2]
@@ -336,10 +236,15 @@ class ClrsNet(nn.Module):
         """Encode, process, and decode once (``_one_step_pred``)."""
         batch_size, nb_nodes = hidden.shape[0], hidden.shape[1]
         h = self.hidden_dim
-        node_fts = torch.zeros((batch_size, nb_nodes, h))
-        edge_fts = torch.zeros((batch_size, nb_nodes, nb_nodes, h))
-        graph_fts = torch.zeros((batch_size, h))
-        adj_mat = torch.eye(nb_nodes).expand(batch_size, nb_nodes, nb_nodes)
+        device = hidden.device
+        node_fts = torch.zeros((batch_size, nb_nodes, h), device=device)
+        edge_fts = torch.zeros((batch_size, nb_nodes, nb_nodes, h), device=device)
+        graph_fts = torch.zeros((batch_size, h), device=device)
+        adj_mat = torch.eye(nb_nodes, device=device).expand(
+            batch_size,
+            nb_nodes,
+            nb_nodes,
+        )
         for dp in (*inputs, *hints) if self.encode_hints else inputs:
             dp = _preprocess(dp, nb_nodes)  # noqa: PLW2901 -- The reference rebinds it.
             encoders = self.encoder_layers[dp.name]
@@ -357,7 +262,7 @@ class ClrsNet(nn.Module):
                 nxt_hidden,
             )
         if not repred and self.dropout:
-            keep = torch.rand(nxt_hidden.shape) < 1.0 - self.dropout
+            keep = torch.rand(nxt_hidden.shape, device=device) < 1.0 - self.dropout
             nxt_hidden = torch.where(keep, nxt_hidden / (1.0 - self.dropout), 0)
         h_t = torch.cat([node_fts, hidden, nxt_hidden], dim=-1)
         e_t = edge_fts if nxt_edge is None else torch.cat([edge_fts, nxt_edge], dim=-1)
@@ -401,7 +306,7 @@ class ClrsNet(nn.Module):
                 torch.minimum(torch.tensor(-1.0), per_batch_min - 1.0),
             )
         if t == Type.PERMUTATION_POINTER:
-            noise = None if repred else torch.rand(preds.shape)
+            noise = None if repred else torch.rand(preds.shape, device=preds.device)
             preds = log_sinkhorn(
                 preds,
                 steps=SINKHORN_DECODER_STEPS,
@@ -502,49 +407,6 @@ def _decoder(
     else:
         sizes, ins = [width] * 2, [3 * h, h]
     return nn.ModuleList([haiku_linear(i, o) for i, o in zip(ins, sizes, strict=True)])
-
-
-def _decoder_cost(
-    linear: Callable[..., Cost],
-    probe: tuple[Location, Type],
-    widths: tuple[int, int, int],
-    geometry: tuple[Mapping[Location, int], int],
-    *,
-    edges_grad: bool,
-    graph_grad: bool,
-) -> Cost:
-    """Cost one probe's decoder, as :func:`_decoder` builds it and ``_one_step`` runs it."""
-    loc, t = probe
-    h, e, width = widths
-    rows, nb_nodes = geometry
-    nodes, edges = rows[Location.NODE], rows[Location.EDGE]
-    if loc == Location.NODE and t in _POINTERS:
-        return (
-            linear(3 * h, h, nodes, grad=True).tile(2, copies=2)
-            + linear(e, h, edges, grad=edges_grad)
-            + linear(h, 1, edges, grad=True)
-        )
-    if loc == Location.NODE:
-        return linear(3 * h, width, nodes, grad=True)
-    if loc == Location.EDGE and t == Type.POINTER:
-        return (
-            linear(3 * h, h, nodes, grad=True).tile(3, copies=3)
-            + linear(e, h, edges, grad=edges_grad)
-            + linear(h, 1, edges * nb_nodes, grad=True)
-        )
-    if loc == Location.EDGE:
-        return linear(3 * h, width, nodes, grad=True).tile(2, copies=2) + linear(
-            e,
-            width,
-            edges,
-            grad=edges_grad,
-        )
-    return linear(3 * h, width, rows[Location.GRAPH], grad=True) + linear(
-        h,
-        width,
-        rows[Location.GRAPH],
-        grad=graph_grad,
-    )
 
 
 def _dimensions(inputs: tuple[Probe, ...]) -> tuple[int, int]:

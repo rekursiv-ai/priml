@@ -755,7 +755,7 @@ PublicRecipe.Config(
         │   │   │   activation=Activation.Config(
         │   │   │       channels_in=256,
         │   │   │       channels_out=256,
-        │   │   │       act=priml.baselines.rsna_knee.model.tanh
+        │   │   │       act=priml.model.swiglu.tanh
         │   │   │   ),
         │   │   │   dropout=Dropout.Config(
         │   │   │       channels_in=256,
@@ -1268,7 +1268,7 @@ PublicRecipe.Config(
         │   │   │   activation=Activation.Config(
         │   │   │       channels_in=256,
         │   │   │       channels_out=256,
-        │   │   │       act=priml.baselines.rsna_knee.model.tanh
+        │   │   │       act=priml.model.swiglu.tanh
         │   │   │   ),
         │   │   │   dropout=Dropout.Config(
         │   │   │       channels_in=256,

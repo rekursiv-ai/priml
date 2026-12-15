@@ -17,13 +17,8 @@ from priml.baselines.long_range_arena.model import (
     LraTransformer,
     sinusoid,
 )
-from priml.cost import cost, elementwise_cost, matmul_cost
-from priml.model.attention.kernel import attention_kernel_cost
-from priml.model.norm import LayerNorm
-from priml.model.special import dropout_cost
-from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
-from priml.testing.golden import assert_tensor_golden, expect_golden_mismatch
+from priml.cost import cost
+from priml.testing.devices import assert_forward_placed, fake_accelerator
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -157,122 +152,23 @@ def test_training_drops_in_their_order(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("dropout", [0.1, 0.0])
-def test_the_model_costs_what_torch_measures(dropout: float) -> None:
-    """Every product and parameter, ``CLS`` included; dropout or none."""
+def test_traces_on_meta_and_keeps_its_devices(dropout: float) -> None:
     config = tiny_model()
     config.dropout = config.dropout_attention = dropout
-    measured = assert_cost_matches_torch(
-        config,
-        build_input=tiny_media,
-        seq_len=LENGTH,
-        batch_size=BATCH,
-        dtype=None,
-    )
-    assert measured.params == sum(p.numel() for p in config.make().parameters())
+    media = tiny_media()
+    model = config.make()
+    assert cost(config, media).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, media)
 
 
-@pytest.mark.parametrize(("p", "p_attention"), [(0.1, 0.0), (0.0, 0.2)])
-def test_the_model_cost_counts_each_dropout(p: float, p_attention: float) -> None:
-    """Embeddings, then per block the attention and MLP outputs (width C) and the
-    MLP hidden (width M); the attention weights' dropout is the kernel's. Each
-    rate is on alone, so neither stands in for the other.
-    """
-    rows = (LENGTH + 1) * BATCH
-    dropped = tiny_model()
-    dropped.dropout, dropped.dropout_attention = p, p_attention
-    plain = tiny_model()
-    plain.dropout, plain.dropout_attention = 0.0, 0.0
-    per_width = dropout_cost(p, elements=rows * WIDTH, masks=rows * WIDTH, dtype=None)
-    per_hidden = dropout_cost(
-        p,
-        elements=rows * HIDDEN,
-        masks=rows * HIDDEN,
-        dtype=None,
-    )
-    kernels = [
-        attention_kernel_cost(
-            seq_len=LENGTH + 1,
-            batch_size=BATCH,
-            dtype=None,
-            num_heads=HEADS,
-            channels_head=HEAD,
-            dropout_p=rate,
-        ).tile(LAYERS, copies=LAYERS)
-        for rate in (0.0, p_attention)
-    ]
-    assert cost(dropped, seq_len=LENGTH, batch_size=BATCH, dtype=None) + kernels[0] == (
-        cost(plain, seq_len=LENGTH, batch_size=BATCH, dtype=None)
-        + per_width.tile(2 * LAYERS + 1, copies=2 * LAYERS + 1)
-        + per_hidden.tile(LAYERS, copies=LAYERS)
-        + kernels[1]
-    )
-
-
-def test_the_model_cost_counts_its_maps() -> None:
-    """With dropout off, the maps beside the library-priced products, kernel and
-    norms: the lookup (2 ops a value each way), per block two residual sums (1
-    forward) and the tanh GELU (8 forward, 10 backward), and the head's ReLU.
-    """
-    config = tiny_model()
-    config.dropout = config.dropout_attention = 0.0
-    t, c, m, hd = LENGTH + 1, WIDTH, HIDDEN, HEADS * HEAD
-    rows = t * BATCH
-    norm = LayerNorm.Config(channels_in=c, elementwise_affine=True).cost(
-        seq_len=t,
-        batch_size=BATCH,
-        dtype=None,
-    )
-    products = (
-        matmul_cost(channels_in=c, channels_out=hd, rows=rows).tile(3, copies=3)
-        + attention_kernel_cost(
-            seq_len=t,
-            batch_size=BATCH,
-            dtype=None,
-            num_heads=HEADS,
-            channels_head=HEAD,
-        )
-        + matmul_cost(channels_in=hd, channels_out=c, rows=rows)
-        + matmul_cost(channels_in=c, channels_out=m, bias=True, rows=rows)
-        + matmul_cost(channels_in=m, channels_out=c, bias=True, rows=rows)
-    )
-    residual = elementwise_cost(
-        primal=rows * c,
-        adjoint=0,
-        channels=c,
-        rows=rows,
-        inputs=2,
-    )
-    gelu = elementwise_cost(
-        primal=8 * rows * m,
-        adjoint=10 * rows * m,
-        channels=m,
-        rows=rows,
-    )
-    block = norm + norm + products + residual + residual + gelu
-    lookup = elementwise_cost(
-        primal=2 * rows * c,
-        adjoint=2 * rows * c,
-        channels=c,
-        params=VOCAB * c + c,
-        rows=rows,
-        inputs=2,
-    )
-    head = (
-        matmul_cost(channels_in=c, channels_out=m, bias=True, rows=BATCH)
-        + elementwise_cost(primal=BATCH * m, adjoint=BATCH * m, channels=m, rows=BATCH)
-        + matmul_cost(channels_in=m, channels_out=CLASSES, bias=True, rows=BATCH)
-    )
-    expected = lookup + block.tile(LAYERS, copies=LAYERS) + norm + head
-    assert cost(config, seq_len=LENGTH, batch_size=BATCH, dtype=None) == expected
-
-
-def test_the_model_cost_is_priced_at_its_dtype() -> None:
-    bus: dict[str, object] = {"seq_len": LENGTH, "batch_size": BATCH}
-    single = cost(tiny_model(), dtype=torch.float32, **bus)
-    double = cost(tiny_model(), dtype=torch.float64, **bus)
-    assert double["bytes", torch.float64].sum() == 2 * single["bytes"].sum()
-    assert double["bytes", torch.float32].sum() == 0
-    assert double["flops", torch.float64].sum() == single["flops"].sum()
+@pytest.mark.parametrize("training", [True, False])
+def test_every_tensor_is_made_where_the_inputs_live(*, training: bool) -> None:
+    model = tiny_model().make()
+    model.train(training)
+    with fake_accelerator("LraTransformer") as device:
+        logits = model.to(device)(tiny_media().to(device))
+    assert logits.device.type == "cuda"
+    assert logits.shape == (BATCH, CLASSES)
 
 
 def test_positions_are_their_sinusoid_table() -> None:
@@ -298,50 +194,16 @@ def test_positions_cover_cls_and_are_not_saved() -> None:
     model = tiny_model().make()
     assert model.positions.shape == (1, LENGTH + 1, WIDTH)
     assert "positions" not in model.state_dict()
+    assert model.state_dict()["cls"].shape == (1, 1, WIDTH)
 
 
-# ``nudge`` adds one ULP to the first query weight after initialization.
-def _record(
-    config: LraTransformer.Config,
-    *,
-    nudge: bool = False,
-) -> dict[str, torch.Tensor]:
-    """Record the seeded initial parameters, then eval and train logits."""
-    with host_agnostic_numerics(), torch.random.fork_rng():
-        torch.manual_seed(0)
-        model = config.make()
-        if nudge:
-            # On the bits: a float nextafter would run in float64 here and round back.
-            with torch.no_grad():
-                model.blocks[0].attn.query.weight.view(-1).view(torch.int32)[0] += 1
-        record = {f"init/{n}": p.detach().clone() for n, p in model.named_parameters()}
-        model.eval()
-        with torch.no_grad():
-            record["eval"] = model(tiny_media())
-            model.train()
-            record["train"] = model(tiny_media())
-    return record
-
-
-def test_initialization_and_both_forwards_match_the_golden() -> None:
-    """Pin OUR seeded initialization and forward, bit for bit."""
-    assert_tensor_golden(_CWD / "testdata" / "model.pt", _record(tiny_model()))
-
-
-def test_the_golden_detects_a_changed_epsilon() -> None:
+def test_every_layer_norm_takes_the_configured_epsilon() -> None:
     config = tiny_model()
-    config.eps = 1e-5
-    with expect_golden_mismatch("eval: "):
-        assert_tensor_golden(_CWD / "testdata" / "model.pt", _record(config))
-
-
-def test_the_golden_detects_one_ulp_in_one_weight() -> None:
-    """One ULP on one query weight is reported where it lands."""
-    with expect_golden_mismatch("init/blocks.0.attn.query.weight: 1/40 differ"):
-        assert_tensor_golden(
-            _CWD / "testdata" / "model.pt",
-            _record(tiny_model(), nudge=True),
-        )
+    config.eps = 1e-3
+    model = config.make()
+    norms = {n: m.eps for n, m in model.named_modules() if isinstance(m, nn.LayerNorm)}
+    names = [f"blocks.{i}.{norm}" for i in range(LAYERS) for norm in ("norm1", "norm2")]
+    assert norms == dict.fromkeys([*names, "norm_out"], 1e-3)
 
 
 if __name__ == "__main__":

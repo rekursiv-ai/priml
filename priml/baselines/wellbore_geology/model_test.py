@@ -26,13 +26,13 @@ from priml.baselines.wellbore_geology.model import (
     ResidualBlock,
     SequenceModel,
     backbone_mlp,
-    bilinear_cost,
+    backbone_network,
     finalize_heads,
     mismatch_head,
-    retained_stage_configs,
+    posterior_prediction,
 )
 from priml.baselines.wellbore_geology.testing import tiny_model_config
-from priml.cost import cost, map_cost, set_cost, traffic
+from priml.cost import cost
 from priml.model.conv import Conv2d
 from priml.model.convnext import ConvNeXtBlock, ConvNeXtStage
 from priml.model.custom_types import ChannelsInOutConfig
@@ -41,9 +41,9 @@ from priml.model.norm import BatchNorm, BatchNorm2d, LayerNorm, LayerNorm2d
 from priml.model.pool import AvgPool2d
 from priml.model.sequential import Sequential
 from priml.model.special import Activation, Dropout
-from priml.model.swiglu import SwiGLU, gelu, relu, silu
+from priml.model.swiglu import SwiGLU, gelu
 from priml.testing.bfb import host_agnostic_numerics, portable_half_precision
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_tensor_golden
 
 
@@ -52,15 +52,12 @@ if TYPE_CHECKING:
 
     from configgle import Fig
 
-    from priml.math.custom_types import TensorFn
-
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-@set_cost(map_cost(primal=1, adjoint=1))
 def negative(value: torch.Tensor) -> torch.Tensor:
-    """Negate a tensor with the shared elementwise cost convention."""
+    """Negate a tensor."""
     return torch.neg(value)
 
 
@@ -89,18 +86,14 @@ def test_preserving_adapters_declare_spatial_geometry(
     config.channels_in = 3
     chain = Sequential.Config(elements=[config])
     assert chain.finalized().output_grid((5, 7)) == (5, 7)
-    assert_cost_matches_torch(
-        chain,
-        build_input=lambda: torch.randn(2, 3, 5, 7, requires_grad=True),
-        input_grid=(5, 7),
-        seq_len=5 * 7,
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    value = torch.randn(2, 3, 5, 7, requires_grad=True)
+    module = chain.make()
+    assert cost(chain, value).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, value)
 
 
 @pytest.mark.parametrize("kind", ["activation", "dropout", "norm", "conv", "residual"])
-def test_spatial_composition_costs_match_whole_torch_invocations(kind: str) -> None:
+def test_spatial_compositions_trace_and_place_their_forward(kind: str) -> None:
     config = {
         "activation": Activation.Config(),
         "dropout": Dropout.Config(p=0.2),
@@ -112,103 +105,26 @@ def test_spatial_composition_costs_match_whole_torch_invocations(kind: str) -> N
             skip=Conv2d.Config(kernel_size=1),
         ),
     }[kind]
-    execution = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 5, 11, requires_grad=True),
-        input_grid=(5, 11),
-        seq_len=55,
-        channels=3,
-        batch_size=2,
-        dtype=torch.float32,
-    )
-    assert execution["flops", "primal", "elementwise"].sum() > 0
-    if kind == "norm":
-        assert execution.bytes_state == 2 * 3 * 4 + 8
+    value = torch.randn(2, 3, 5, 11, requires_grad=True)
+    module = config.make()
+    assert cost(config, value).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, value)
 
 
 @pytest.mark.parametrize("concatenate", [False, True])
-def test_decoder_costs_follow_rectangular_skip_geometry(concatenate: bool) -> None:
+def test_decoders_trace_rectangular_skip_geometry(concatenate: bool) -> None:
     config = (
         ConcatUp.Config(channels_in=3, channels_skip=7, channels_out=7)
         if concatenate
         else AddUp.Config(channels_in=3)
     )
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: (
-            torch.randn(2, 3, 5, 11, requires_grad=True),
-            torch.randn(2, 7 if concatenate else 3, 13, 23, requires_grad=True),
-        ),
-        input_grid=(5, 11),
-        output_grid=(13, 23),
-        batch_size=2,
-        dtype=torch.float32,
+    inputs = (
+        torch.randn(2, 3, 5, 11, requires_grad=True),
+        torch.randn(2, 7 if concatenate else 3, 13, 23, requires_grad=True),
     )
-
-
-@pytest.mark.parametrize(
-    ("activation", "primal", "adjoint"),
-    [(silu, 5, 5), (gelu, 5, 11), (negative, 1, 1), (relu, 1, 1)],
-)
-def test_activation_cost_uses_the_shared_elementwise_convention(
-    activation: TensorFn,
-    primal: int,
-    adjoint: int,
-) -> None:
-    execution = cost(
-        Activation.Config(act=activation),
-        channels=3,
-        seq_len=5,
-        batch_size=2,
-        dtype=torch.float32,
-    )
-    assert execution["flops", "primal"].sum() == primal * 30
-    assert execution["flops", "adjoint"].sum() == adjoint * 30
-    assert execution["bytes", "primal"].sum() == 2 * 30 * 4
-    assert execution["bytes", "adjoint"].sum() == 3 * 30 * 4
-
-
-@pytest.mark.parametrize("probability", [0.0, 0.25, 1.0])
-def test_dropout_cost_distinguishes_identity_random_masks_and_complete_drop(
-    probability: float,
-) -> None:
-    execution = cost(
-        Dropout.Config(p=probability),
-        channels=3,
-        seq_len=5,
-        batch_size=2,
-        dtype=torch.float32,
-    )
-    assert execution["flops", "primal"].sum() == (
-        0 if probability == 0 else 30 if probability == 1 else 60
-    )
-    assert execution["flops", "adjoint"].sum() == (0 if probability == 0 else 30)
-
-
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_narrow_image_norm_cost_keeps_float32_statistics_and_casts(
-    dtype: torch.dtype,
-) -> None:
-    config = ImageNorm.Config(channels_in=3).finalize()
-    execution = cost(config, seq_len=35, batch_size=2, dtype=dtype)
-    full = cost(config, seq_len=35, batch_size=2, dtype=torch.float32)
-    for phase in ("primal", "adjoint"):
-        assert execution["bytes", phase, dtype].sum() == 2 * 210 * dtype.itemsize
-        assert (
-            execution["bytes", phase, torch.float32].sum()
-            == full["bytes", phase].sum() + 2 * 210 * 4
-        )
-
-
-def test_uncosted_activation_is_rejected() -> None:
-    with pytest.raises(TypeError, match="has no cost"):
-        cost(
-            Activation.Config(act=torch.sin),
-            channels=3,
-            seq_len=5,
-            batch_size=2,
-            dtype=torch.float32,
-        )
+    module = config.make()
+    assert cost(config, *inputs).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, inputs)
 
 
 @pytest.mark.parametrize("channels_last", [False, True])
@@ -358,34 +274,15 @@ def test_narrow_norm_state_preserves_leaf_values_gradients_and_buffers(
     assert layer.bn.running_mean.dtype == torch.bfloat16
 
 
-def test_narrow_norm_cost_uses_configured_state_without_spurious_casts() -> None:
-    config = ImageNorm.Config(channels_in=3)
-    config.bn.dtype = torch.bfloat16
-    execution = cost(config.finalized(), seq_len=20, batch_size=2, dtype=torch.bfloat16)
-    leaf = cost(config.finalized().bn, seq_len=20, batch_size=2, dtype=torch.bfloat16)
-    for phase in ("primal", "adjoint"):
-        assert execution["bytes", phase].sum() == leaf["bytes", phase].sum()
-        assert execution["bytes", phase, torch.float32].sum() == 0
-    assert execution.bytes_state == 2 * 3 * 2 + 8
-
-
-@pytest.mark.parametrize("entry", ["forward", "cost"])
-def test_decoder_residual_rejects_singleton_grid_broadcast(entry: str) -> None:
+def test_decoder_residual_rejects_singleton_grid_broadcast() -> None:
     config = ResidualBlock.Config(channels_in=3)
     config.conv1.conv.kernel_size = 4
     config.conv1.conv.stride = 4
     config.conv1.conv.padding = 0
-    if entry == "forward":
-        with pytest.raises(ValueError, match=r"residual.*grid"):
-            config.make()(torch.randn(2, 3, 4, 5))
-    else:
-        with pytest.raises(ValueError, match=r"residual.*grid"):
-            cost(
-                config.finalized(),
-                input_grid=(4, 5),
-                batch_size=2,
-                dtype=torch.float32,
-            )
+    message = r"^Decoder residual branches must share their grid\.$"
+    layer = config.make()
+    with pytest.raises(ValueError, match=message):
+        layer(torch.randn(2, 3, 4, 5))
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -396,16 +293,11 @@ def test_decoder_residual_accepts_matching_spatial_projection(nested: bool) -> N
     config.skip = Conv2d.Config(kernel_size=1, stride=2, padding=0)
     if nested:
         config.skip = Sequential.Config(elements=[config.skip])
-    resolved = config.finalized()
     value = torch.randn(2, 3, 4, 6)
-    assert resolved.output_grid((4, 6)) == resolved.make()(value).shape[-2:]
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: value.clone().requires_grad_(),
-        input_grid=(4, 6),
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    module = config.make()
+    assert module(value).shape == (2, 3, 2, 3)
+    assert cost(config, value).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, value)
 
 
 @pytest.mark.parametrize("axis", ["batch", "channels"])
@@ -421,7 +313,7 @@ def test_additive_skip_rejects_broadcastable_branch_shapes(axis: str) -> None:
 
 @pytest.mark.parametrize("dropout", [False, True])
 @pytest.mark.parametrize("nested", [False, True])
-def test_transparent_adapters_preserve_composed_width_and_cost(
+def test_transparent_adapters_preserve_composed_width_and_trace(
     dropout: bool,
     nested: bool,
 ) -> None:
@@ -431,13 +323,9 @@ def test_transparent_adapters_preserve_composed_width_and_cost(
     config.elements = [Linear.Config(channels_out=3), middle, Linear.Config()]
     layer = config.make()
     assert layer(torch.randn(5, 2)).shape == (5, 1)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(5, 2, requires_grad=True),
-        seq_len=1,
-        batch_size=5,
-        dtype=torch.float32,
-    )
+    value = torch.randn(5, 2, requires_grad=True)
+    assert cost(config, value).params == sum(p.numel() for p in layer.parameters())
+    assert_forward_placed(layer, value)
 
 
 @pytest.mark.parametrize("convolution", [False, True])
@@ -507,38 +395,6 @@ def test_zero_input_convolution_initializes_bias_and_preserves_empty_output(
     assert actual(value).shape == (2, 0, 4, 6)
 
 
-def test_bilinear_cost_counts_weighted_taps_and_scatter_add_gradients() -> None:
-    execution = bilinear_cost(
-        input_grid=(3, 5),
-        output_grid=(4, 6),
-        channels=2,
-        batch_size=3,
-        dtype=torch.bfloat16,
-    )
-    outputs, inputs = 3 * 2 * 24, 3 * 2 * 15
-    expected = traffic(
-        "primal",
-        "selection",
-        elements=5 * outputs,
-        flops=7 * outputs,
-        dtype=torch.bfloat16,
-    ) + traffic(
-        "adjoint",
-        "selection",
-        elements=9 * outputs + inputs,
-        flops=8 * outputs,
-        dtype=torch.bfloat16,
-    )
-    assert execution == expected
-    assert execution["flops", "primal"].sum() == 7 * outputs
-    assert execution["flops", "adjoint"].sum() == 8 * outputs
-    assert execution["bytes", "primal", torch.bfloat16].sum() == 5 * outputs * 2
-    assert (
-        execution["bytes", "adjoint", torch.bfloat16].sum()
-        == (9 * outputs + inputs) * 2
-    )
-
-
 def test_narrow_image_norm_requires_running_statistics() -> None:
     norm = ImageNorm.Config(channels_in=3).make()
     norm.bn.running_mean = None
@@ -559,45 +415,12 @@ def test_source_backbone_uses_shared_leaves_at_small_depths() -> None:
     assert type(config.stage.block.mlp) is SwiGLU.Config
 
 
-def test_feedforward_cost_matches_both_complete_affine_projections() -> None:
-    assert_cost_matches_torch(
-        backbone_mlp(channels_in=3, channels_out=7),
-        build_input=lambda: torch.randn(2, 5, 11, 3, requires_grad=True),
-        seq_len=55,
-        batch_size=2,
-        dtype=torch.float32,
-    )
-
-
-def test_cost_stages_match_native_buffers_without_mutation() -> None:
-    config = Backbone.Config()
-    config.network.channels_hidden = (2, 3)
-    config.network.blocks_per_stage = (1, 1)
-    config = config.finalize()
-    before = repr(config)
-    native = config.make()
-    stages = retained_stage_configs(config)
-    assert repr(config) == before
-    assert len(stages) == len(native.stages) == 2
-    grid = (5, 11)
-    for index, (stage, actual) in enumerate(zip(stages, native.stages, strict=True)):
-        assert isinstance(stage.block, list)
-        assert isinstance(stage.block[0].norm, ImageNorm.Config)
-        assert stage.block[0].norm.channels_last
-        if index:
-            assert isinstance(stage.downsample, Sequential.Config)
-            assert isinstance(stage.downsample.elements, list)
-            norm = stage.downsample.elements[0]
-            assert isinstance(norm, ImageNorm.Config)
-            assert not norm.channels_last
-        execution = cost(stage, input_grid=grid, batch_size=2, dtype=torch.float32)
-        assert execution.params == sum(
-            parameter.numel() for parameter in actual.parameters()
-        )
-        assert execution.bytes_state == sum(
-            buffer.numel() * buffer.element_size() for buffer in actual.buffers()
-        )
-        grid = tuple(actual(torch.randn(2, stage.channels_in, *grid)).shape[-2:])
+def test_feedforward_traces_and_places_both_affine_projections() -> None:
+    config = backbone_mlp(channels_in=3, channels_out=7)
+    value = torch.randn(2, 5, 11, 3, requires_grad=True)
+    module = config.make()
+    assert cost(config, value).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, value)
 
 
 def test_complete_pretrained_state_loads_before_norm_conversion(tmp_path: Path) -> None:
@@ -659,7 +482,7 @@ def test_non_affine_backbone_norm_fails_before_replacement() -> None:
     assert isinstance(stage.block, ConvNeXtBlock.Config)
     stage.block.norm = LayerNorm.Config(elementwise_affine=False)
     config.network.stage = stage
-    with pytest.raises(ValueError, match="must be affine"):
+    with pytest.raises(ValueError, match=r"^Backbone normalization must be affine\.$"):
         config.make()
 
 
@@ -697,6 +520,105 @@ def test_backbone_keeps_injected_leaf_configuration() -> None:
             assert block.mlp.act is torch.neg
 
 
+def test_factories_declare_the_source_geometry_and_identity_dropout() -> None:
+    feedforward = backbone_mlp()
+    assert not feedforward.gate
+    assert type(feedforward.expansion) is float
+    assert feedforward.expansion == 4
+    assert feedforward.round_to == 1
+    assert feedforward.act is gelu
+    sized = backbone_mlp(channels_in=3, channels_out=7)
+    assert (sized.channels_in, sized.channels_out) == (3, 7)
+    network = backbone_network()
+    stem = network.stem.conv
+    assert (stem.kernel_size, stem.stride, stem.padding) == (4, 4, 0)
+    assert isinstance(network.stage, ConvNeXtStage.Config)
+    assert isinstance(network.stage.downsample, Sequential.Config)
+    assert isinstance(network.stage.downsample.elements, list)
+    down = network.stage.downsample.elements[1]
+    assert isinstance(down, Conv2d.Config)
+    assert (down.kernel_size, down.stride, down.padding) == (2, 2, 0)
+    assert isinstance(network.stage.block, ConvNeXtBlock.Config)
+    depthwise = network.stage.block.conv_dw
+    assert (depthwise.kernel_size, depthwise.padding) == (7, 3)
+    head = mismatch_head().elements
+    assert isinstance(head, list)
+    assert isinstance(head[3], Dropout.Config)
+    assert head[3].p == 0
+
+
+def test_posterior_prediction_moves_the_depth_axis_to_the_features() -> None:
+    with torch.device("meta"):
+        projection = Conv2d.Config()
+        projection.channels_in = 3
+        # posterior_prediction squeezes the projection's one logit channel.
+        projection.channels_out = 1
+        projection.kernel_size = 1
+        projection.dtype = torch.bfloat16
+        affine = Linear.Config()
+        affine.channels_in = 3
+        # posterior_prediction reshapes one mismatch value per row.
+        affine.channels_out = 1
+        affine.dtype = torch.bfloat16
+        head = Sequential.Config()
+        head.elements = [affine]
+        features = torch.empty(2, 3, 4, 5, dtype=torch.bfloat16)
+        logits, mismatch = projection.make(), head.make()
+    prediction, extra = posterior_prediction(
+        features,
+        projection=logits,
+        depth_axis=torch.linspace(-1, 1, 5),
+        mismatch_head=mismatch,
+    )
+    assert prediction.shape == (2, 4)
+    assert prediction.dtype == torch.bfloat16
+    assert prediction.device.type == "meta"
+    assert extra["unet_GR_RMSE_pred"].shape == (2, 4)
+
+
+def test_checkpoint_without_classifier_keys_loads(tmp_path: Path) -> None:
+    config = Backbone.Config()
+    config.network.channels_hidden = (2, 3)
+    config.network.blocks_per_stage = (1, 1)
+    raw = config.copy_tree().finalize().network.make()
+    with torch.no_grad():
+        for index, parameter in enumerate(raw.parameters()):
+            parameter.fill_(index / 100)
+    state = {
+        name.replace("stem.conv.", "stem.0.")
+        .replace("stem.norm.", "stem.1.")
+        .replace(".mlp.up_proj.", ".mlp.fc1.")
+        .replace(".mlp.down_proj.", ".mlp.fc2."): value.contiguous()
+        for name, value in raw.state_dict().items()
+    }
+    config.checkpoint = tmp_path / "weights.safetensors"
+    save_file(state, str(config.checkpoint))
+    loaded = config.make()
+    expected = raw.stages[0].state_dict()["blocks.0.conv_dw.weight"]
+    assert torch.equal(
+        loaded.stages[0].state_dict()["blocks.0.conv_dw.weight"],
+        expected,
+    )
+
+
+def test_converted_norms_stay_on_their_layer_norm_s_device() -> None:
+    config = Backbone.Config()
+    config.network.channels_hidden = (4, 5)
+    config.network.blocks_per_stage = (1, 1)
+    stage = config.network.stage
+    assert isinstance(stage, ConvNeXtStage.Config)
+    assert isinstance(stage.block, ConvNeXtBlock.Config)
+    norm = stage.block.norm = LayerNorm.Config()
+    norm.elementwise_affine = True
+    norm.device = "meta"
+    converted = [
+        module.bn.weight.device.type
+        for module in config.make().stages.modules()
+        if isinstance(module, ImageNorm) and module.channels_last
+    ]
+    assert converted == ["meta", "meta"]
+
+
 def test_backbone_declares_source_children_before_finalization() -> None:
     config = Backbone.Config()
     assert isinstance(config.network.stem.conv, Conv2d.Config)
@@ -720,13 +642,9 @@ def test_feedforward_preserves_injected_affine_bias_and_precision() -> None:
     assert layer.down_proj.bias is None
     assert layer.up_proj.weight.dtype == torch.float64
     assert layer.down_proj.weight.dtype == torch.float64
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, dtype=torch.float64, requires_grad=True),
-        seq_len=1,
-        batch_size=2,
-        dtype=torch.float64,
-    )
+    value = torch.randn(2, 3, dtype=torch.float64, requires_grad=True)
+    assert cost(config, value).params == sum(p.numel() for p in layer.parameters())
+    assert_forward_placed(layer, value)
 
 
 def test_backbone_normalization_conversion_preserves_configured_precision() -> None:
@@ -744,26 +662,12 @@ def test_backbone_normalization_conversion_preserves_configured_precision() -> N
         dtype=torch.float64,
         device="cpu",
     )
-    resolved = config.finalized()
-    native = resolved.make()
-    for declared, actual in zip(
-        retained_stage_configs(resolved),
-        native.stages,
-        strict=True,
-    ):
-        assert isinstance(declared.block, list)
-        for block in declared.block:
-            assert isinstance(block.norm, ImageNorm.Config)
-            assert block.norm.bn.device == "cpu"
-        for module in actual.modules():
-            if isinstance(module, ImageNorm):
-                assert module.bn.weight.dtype == torch.float64
-                assert module.bn.running_mean is not None
-                assert module.bn.running_mean.dtype == torch.float64
-        execution = cost(declared, input_grid=(5, 7), batch_size=2, dtype=torch.float32)
-        assert execution.bytes_state == sum(
-            value.numel() * value.element_size() for value in actual.buffers()
-        )
+    for module in config.finalized().make().stages.modules():
+        if isinstance(module, ImageNorm):
+            assert module.bn.weight.dtype == torch.float64
+            assert module.bn.weight.device.type == "cpu"
+            assert module.bn.running_mean is not None
+            assert module.bn.running_mean.dtype == torch.float64
 
 
 @pytest.fixture(autouse=True)
@@ -856,22 +760,13 @@ def test_pool_geometry_rejects_a_missing_spatial_axis() -> None:
 
 
 @pytest.mark.parametrize("heads", [False, True])
-def test_complete_model_cost_counts_retained_stages_and_all_heads(heads: bool) -> None:
-    config = tiny_model_config(dropout=0)
-    finalized = config.copy_tree().finalize()
+def test_complete_model_and_unet_trace_and_place_their_forward(heads: bool) -> None:
+    finalized = tiny_model_config(dropout=0).copy_tree().finalize()
     chosen = finalized if heads else finalized.unet
-    execution = assert_cost_matches_torch(
-        chosen,
-        build_input=lambda: torch.randn(2, 3, 16, 32, requires_grad=True),
-        run=_all_cost_outputs,
-        input_grid=(16, 32),
-        batch_size=2,
-        dtype=torch.float32,
-    )
-    model = chosen.make()
-    assert execution.bytes_state == sum(
-        buffer.numel() * buffer.element_size() for buffer in model.buffers()
-    )
+    value = torch.randn(2, 3, 16, 32, requires_grad=True)
+    module = chosen.make()
+    assert cost(chosen, value).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, value, _all_outputs)
 
 
 def test_whole_fresh_constructor_and_rng() -> None:
@@ -952,7 +847,7 @@ def test_child_architecture_is_the_single_model_owner() -> None:
 
 
 @pytest.mark.parametrize("stride", [1, 2])
-def test_supplied_decoder_inherits_boundaries_and_costs_its_output(stride: int) -> None:
+def test_supplied_decoder_inherits_boundaries_and_traces(stride: int) -> None:
     config = PosteriorUNet.Config(channels_in=3, channels_out=4)
     config.channels_hidden = (4, 5)
     config.backbone.network.blocks_per_stage = (1, 1)
@@ -965,17 +860,14 @@ def test_supplied_decoder_inherits_boundaries_and_costs_its_output(stride: int) 
     assert resolved.up_blocks[0].channels_skip == 4
     assert resolved.up_blocks[0].channels_out == 4
     assert resolved.up_blocks[0].proj.stride == stride
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 6, 20, requires_grad=True),
-        input_grid=(6, 20),
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    value = torch.randn(2, 3, 6, 20, requires_grad=True)
+    module = config.make()
+    assert cost(config, value).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, value)
 
 
 @pytest.mark.parametrize("stride", [1, 2])
-def test_unet_cost_starts_at_executed_stem_grid(stride: int) -> None:
+def test_unet_traces_from_the_executed_stem_grid(stride: int) -> None:
     config = PosteriorUNet.Config(channels_in=3, channels_out=4)
     config.channels_hidden = (4, 5)
     config.up_blocks = [ConcatUp.Config()]
@@ -983,18 +875,15 @@ def test_unet_cost_starts_at_executed_stem_grid(stride: int) -> None:
     config.stem.conv1.conv.stride = stride
     config.stem.conv1.conv.padding = 1
     config.stem.skip = Conv2d.Config(kernel_size=1, stride=stride, padding=0)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 12, 40, requires_grad=True),
-        input_grid=(12, 40),
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    value = torch.randn(2, 3, 12, 40, requires_grad=True)
+    module = config.make()
+    assert cost(config, value).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, value)
 
 
 @pytest.mark.parametrize("stem_stride", [1, 2])
 @pytest.mark.parametrize("alignment_stride", [1, 2])
-def test_model_cost_keeps_alignment_and_auxiliary_grids_independent(
+def test_model_traces_with_independent_alignment_and_auxiliary_grids(
     stem_stride: int,
     alignment_stride: int,
 ) -> None:
@@ -1008,18 +897,14 @@ def test_model_cost_keeps_alignment_and_auxiliary_grids_independent(
     config.proj_out.stride = alignment_stride
     config.proj_out.padding = 0
     config.reference_columns = 32 // stem_stride // alignment_stride
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 16, 32, requires_grad=True),
-        run=_all_cost_outputs,
-        input_grid=(16, 32),
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    value = torch.randn(2, 3, 16, 32, requires_grad=True)
+    module = config.make()
+    assert cost(config, value).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, value, _all_outputs)
 
 
 @pytest.mark.parametrize("nested", [False, True])
-def test_auxiliary_head_cost_retains_nested_running_state(nested: bool) -> None:
+def test_auxiliary_head_traces_nested_running_state(nested: bool) -> None:
     config = tiny_model_config(dropout=0)
     config.unet.channels_hidden = (5,)
     config.unet.backbone.network.blocks_per_stage = (1,)
@@ -1035,20 +920,13 @@ def test_auxiliary_head_cost_retains_nested_running_state(nested: bool) -> None:
         config.unet_gr_rmse_head.elements = [
             Sequential.Config(elements=config.unet_gr_rmse_head.elements),
         ]
-    execution = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 4, 6, requires_grad=True),
-        run=_all_cost_outputs,
-        input_grid=(4, 6),
-        batch_size=2,
-        dtype=torch.float32,
-    )
-    assert execution.bytes_state == sum(
-        value.numel() * value.element_size() for value in config.make().buffers()
-    )
+    value = torch.randn(2, 3, 4, 6, requires_grad=True)
+    module = config.make()
+    assert cost(config, value).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, value, _all_outputs)
 
 
-def _all_cost_outputs(module: torch.nn.Module, value: torch.Tensor) -> torch.Tensor:
+def _all_outputs(module: torch.nn.Module, value: torch.Tensor) -> torch.Tensor:
     if isinstance(module, PosteriorUNet):
         return module(value)
     assert isinstance(module, SequenceModel)
@@ -1106,11 +984,23 @@ def test_model_level_decoder_values_reach_every_site_only_when_declared() -> Non
     assert head[3].p == 0.25
 
 
+def test_zero_dropout_reaches_decoder_sites_and_a_zero_kernel_keeps_theirs() -> None:
+    config = tiny_model_config(dropout=0.0)
+    config.kernel_size = 0
+    config.unet.stem.drop.p = config.unet.stem.conv1.drop.p = 0.3
+    stem = config.finalized().unet.stem
+    assert stem.drop.p == stem.conv1.drop.p == 0.0
+    assert stem.conv1.conv.kernel_size == stem.conv2.kernel_size == 3
+
+
 def test_unet_requires_one_decoder_block_per_skip_resolution() -> None:
     config = PosteriorUNet.Config(channels_in=3, channels_out=4)
     config.channels_hidden = (4, 5)
     config.backbone.network.blocks_per_stage = (1, 1)
-    with pytest.raises(ValueError, match="one decoder block per skip"):
+    with pytest.raises(
+        ValueError,
+        match=r"^The U-Net requires one decoder block per skip resolution\.$",
+    ):
         config.finalized().make()
 
 

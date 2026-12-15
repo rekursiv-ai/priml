@@ -30,7 +30,6 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost, reduction_cost, traffic
 from priml.model.custom_types import ChannelsIn, ChannelsOut, HasResetParameters
 from priml.model.embedding import Embedding
 from priml.model.init import (
@@ -96,7 +95,7 @@ class FactoredPositions(nn.Module):
         """``(rows, cols)`` of one constraint box tiling the grid."""
 
         channels_out: int = -1
-        """Cost width; -1 inherits the model's hidden size."""
+        """Table width; -1 inherits the model's hidden size."""
 
         init_std: float = 1.0
         """Realized standard deviation of the table entries."""
@@ -107,82 +106,6 @@ class FactoredPositions(nn.Module):
         The embedding-rescale trick initializes tables at ``1/sqrt(C)`` and
         multiplies by ``sqrt(C)`` at runtime, so this must match whatever the
         token embedding uses or the channels enter at different magnitudes."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost three table gathers, two adds, and a scale for the batch.
-
-            Each table is a gather and a scatter-add back, as
-            :class:`~priml.model.embedding.Embedding` costs one; the adds
-            pass gradient through, so only the scale pulls one back. The
-            ``[grid_len, C]`` sum runs once and broadcasts over the batch; its
-            adjoint reduces the broadcast gradient across puzzles.
-
-            The positions are computed once per batch, with grid geometry fixed
-            by ``grid_shape``; ``seq_len`` identifies that grid geometry.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-batch cost of this module.
-
-            """
-            puzzles = batch_size
-            dt = dtype
-            grid_rows, grid_cols = self.grid_shape
-            box_rows, box_cols = self.box_shape
-            width = self.channels_out
-            tables = (
-                grid_rows,
-                grid_cols,
-                (grid_rows // box_rows) * (grid_cols // box_cols),
-            )
-            del seq_len
-            cells = grid_rows * grid_cols
-            gathers = sum(
-                (
-                    cost(
-                        Embedding.Config(channels_in=n, channels_out=width),
-                        seq_len=cells,
-                        batch_size=1,
-                        dtype=dt,
-                        **kwargs,
-                    )
-                    for n in tables
-                ),
-                Cost(),
-            )
-            shared = gathers + elementwise_cost(
-                primal=3 * width * cells,
-                adjoint=width * cells,
-                channels=width,
-                inputs=5,
-                outputs=3,
-                adjoint_inputs=1,
-                rows=cells,
-                dtype=dt,
-            )
-            broadcast = (
-                reduction_cost(
-                    input_elements=puzzles * cells * width,
-                    output_groups=cells * width,
-                    dtype=dt,
-                    phase="adjoint",
-                )
-                if puzzles > 1
-                else Cost()
-            )
-            return shared + broadcast
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -268,7 +191,7 @@ class PredictionFeedback(nn.Module):
         """Token vocabulary; -1 inherits the model's."""
 
         channels_out: int = -1
-        """Cost width; -1 inherits the model's hidden size."""
+        """Table width; -1 inherits the model's hidden size."""
 
         _: KW_ONLY
 
@@ -278,46 +201,6 @@ class PredictionFeedback(nn.Module):
         embed_scale: float = -1.0
         """Runtime multiplier; -1 inherits the model's (see
         :class:`FactoredPositions.Config.embed_scale`)."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one table gather and a scale for the complete batch.
-
-            Costed with a grid stashed, as every step under adaptive
-            computation time is; a forward without one contributes nothing.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-batch cost of this module.
-
-            """
-            width = self.channels_out
-            table = Embedding.Config(channels_in=self.channels_in, channels_out=width)
-            return cost(
-                table,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ) + elementwise_cost(
-                primal=width * seq_len * batch_size,
-                adjoint=width * seq_len * batch_size,
-                channels=width,
-                adjoint_inputs=1,
-                rows=seq_len * batch_size,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -437,66 +320,6 @@ class GridEmbedding(nn.Module):
                     channel.channels_in = self.channels_in
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the token table, its scale, and every channel plus one add each.
-
-            The stream before an add feeds a channel only for its dtype, so
-            the add's adjoint is a pass-through with no accumulation and only
-            its primal is counted.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-batch cost of this module.
-
-            """
-            width = self.channels_out
-            table = self.token_table or _token_table(self)
-            total = cost(
-                table,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ) + elementwise_cost(
-                primal=width * seq_len * batch_size,
-                adjoint=width * seq_len * batch_size,
-                channels=width,
-                adjoint_inputs=1,
-                rows=seq_len * batch_size,
-                dtype=dtype,
-            )
-            add = traffic(
-                "primal",
-                "elementwise",
-                elements=3 * width * seq_len * batch_size,
-                flops=width * seq_len * batch_size,
-                dtype=dtype,
-            )
-            for channel in self.channels:
-                total += (
-                    cost(
-                        channel,
-                        seq_len=seq_len,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                    + add
-                )
-            return total
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         if config.channels_in <= 0:
@@ -584,7 +407,6 @@ def _initialize_table_(table: Tensor, *, init_std: float, channels_out: int) -> 
             truncated_normal(
                 initial,
                 std=init_std / cast(float, channels_out**0.5),
-                depth_index=(),
                 variance_correction=True,
             )
         else:

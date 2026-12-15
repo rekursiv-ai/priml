@@ -13,14 +13,16 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from priml.baselines.speedrundit.model import ModelOutput, SpeedrunDiT, _linear_cost
+from priml.baselines.speedrundit.model import ModelOutput, SpeedrunDiT
 from priml.baselines.speedrundit.objective import SpeedrunObjective
 from priml.baselines.speedrundit.optimizers import speedrundit_optimizer
 from priml.baselines.speedrundit.sampling import sample_latents
+from priml.cost import cost
 from priml.math.diffusion.time_shift import time_shift
-from priml.math.position_embedding import image_token_positions
+from priml.math.position_embedding import image_token_positions, sincos_position_table
 from priml.model.attention.rope import RoPE
 from priml.optimizers.muon import Muon
+from priml.testing.devices import assert_forward_placed
 from priml.train.parallelism import materialize_meta
 
 
@@ -44,18 +46,54 @@ def tiny_model() -> SpeedrunDiT:
     return config.make()
 
 
-def test_linear_cost_preserves_rows_dtype_and_bias() -> None:
-    estimate = _linear_cost(3, channels_out=5, rows=2, dtype=torch.float64)
-    assert estimate.params == 20
-    assert estimate.params_active == 20
-    assert estimate["flops", "primal", "matmul", torch.float64] == 60
-    assert estimate["flops", "primal", "elementwise", torch.float64] == 10
-    assert estimate["bytes", "primal", "matmul", torch.float64] == 248
+@pytest.mark.parametrize("reference_rope", [True, False])
+def test_speedrundit_traces_and_stays_on_its_input_device(reference_rope: bool) -> None:
+    """Stored rotary buffers, or factors computed from the positions each forward."""
+    config = tiny_model().config.copy_tree()
+    config.reference_rope = reference_rope
+    config.input_size = 4
+    config.patch_size = 2
+    config.in_channels = 2
+    config.hidden_size = 8
+    config.depth = 2
+    config.num_heads = 2
+    config.cls_channels = 4
+    config.projector_hidden = 4
+    config.projection_depths = (1, 2)
+    config.encoder_blocks = config.decoder_blocks = 1
+    config.drop_ratio = 0.4
+    inputs = (
+        # ``SpeedrunDiT.forward`` takes a square latent of ``input_size``.
+        torch.randn(3, 2, 4, 4, requires_grad=True),
+        torch.rand(3, requires_grad=True),
+        torch.tensor([0, 1, 2]),
+        torch.randn(3, 4, requires_grad=True),
+    )
+    module = config.make().train()
+    assert cost(config, *inputs).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, inputs)
 
 
-def test_cost_counts_shared_projector_once() -> None:
-    model = tiny_model()
-    estimate = model.config.cost(batch_size=2, dtype=torch.float32)
+@pytest.mark.parametrize(
+    ("class_dropout_prob", "qk_norm"),
+    [(0.1, True), (0.0, True), (0.1, False)],
+)
+def test_traced_cost_counts_shared_projector_once(
+    class_dropout_prob: float,
+    qk_norm: bool,
+) -> None:
+    config = tiny_model().config.copy_tree()
+    config.class_dropout_prob = class_dropout_prob
+    config.qk_norm = qk_norm
+    model = config.make()
+    # ``SpeedrunDiT.forward`` takes a square ``input_size`` grid.
+    estimate = cost(
+        config,
+        torch.randn(2, 2, 4, 4),
+        torch.rand(2),
+        torch.tensor([0, 1]),
+        torch.randn(2, 8),
+    )
     assert estimate.params == sum(parameter.numel() for parameter in model.parameters())
     assert estimate["flops", "primal", "matmul", torch.float32] > 0
 
@@ -92,14 +130,6 @@ def test_every_trainable_parameter_receives_a_gradient(
         if parameter.requires_grad and parameter.grad is None
     ]
     assert not unused
-
-
-def test_cost_counts_the_projector_even_when_no_depth_projects() -> None:
-    config = tiny_model().config.copy_tree()
-    config.projection_depths = ()
-    model = config.make()
-    estimate = config.cost(batch_size=2, dtype=torch.float32)
-    assert estimate.params == sum(parameter.numel() for parameter in model.parameters())
 
 
 @pytest.mark.parametrize("reference_rope", [True, False])
@@ -263,20 +293,167 @@ def test_shift_and_sampler_return_expected_latent_shapes() -> None:
     assert torch.isfinite(guided).all()
 
 
+@pytest.mark.parametrize(("qk_norm", "reference_rope"), [(True, True), (False, False)])
+def test_the_layers_are_built_as_the_reference_builds_them(
+    qk_norm: bool,
+    reference_rope: bool,
+) -> None:
+    config = tiny_model().config.copy_tree()
+    config.qk_norm = qk_norm
+    config.reference_rope = reference_rope
+    model = config.make()
+    final = model.final_layer
+    norms = [n for block in model.blocks for n in (block.norm1, block.norm2)]
+    for norm in [*norms, final.norm_final]:
+        assert (norm.eps, norm.elementwise_affine, norm.weight) == (1e-6, False, None)
+    assert model.wg_norm.eps == 1e-6
+    assert model.wg_norm.weight is not None
+    for block in model.blocks:
+        assert [type(m) for m in block.adaLN_modulation] == [nn.SiLU, nn.Linear]
+        assert [type(m) for m in block.mlp] == [nn.Linear, nn.GELU, nn.Linear]
+        gelu = block.mlp[1]
+        assert isinstance(gelu, nn.GELU)
+        assert gelu.approximate == "tanh"
+        assert block.attn.reference_rope is reference_rope
+        assert isinstance(block.attn.q_norm, nn.RMSNorm) is qk_norm
+    assert [type(m) for m in final.adaLN_modulation] == [nn.SiLU, nn.Linear]
+    assert [type(m) for m in model.projector] == [nn.Linear, nn.SiLU] * 2 + [nn.Linear]
+    assert model.rope.channels_head == (4, 4)
+
+
+def test_the_embedders_take_the_configured_widths_and_dropout() -> None:
+    config = tiny_model().config.copy_tree()
+    config.timestep_frequencies = 6
+    config.num_classes = 5
+    config.class_dropout_prob = 0.0
+    without = config.make()
+    first = without.t_embedder.mlp[0]
+    assert isinstance(first, nn.Linear)
+    assert first.in_features == 6
+    assert without.y_embedder.embedding_table.num_embeddings == 5
+    config.class_dropout_prob = 0.25
+    assert config.make().y_embedder.embedding_table.num_embeddings == 5 + 1
+
+
+@pytest.mark.parametrize("compute_dtype", [torch.float64, torch.float32])
+def test_the_position_table_is_saved_and_built_at_its_dtype(
+    compute_dtype: torch.dtype,
+) -> None:
+    config = tiny_model().config.copy_tree()
+    config.position_compute_dtype = compute_dtype
+    model = config.make()
+    table = sincos_position_table(32, grid=4, compute_dtype=compute_dtype)
+    other = torch.float32 if compute_dtype == torch.float64 else torch.float64
+    assert not torch.equal(
+        table,
+        sincos_position_table(32, grid=4, compute_dtype=other),
+    )
+    assert torch.equal(model.pos_embed, table[None])
+    state = model.state_dict()
+    assert torch.equal(state["pos_embed"], table[None])
+    assert "reference_rope_cos" not in state
+    assert "reference_rope_sin" not in state
+
+
+@pytest.mark.parametrize(
+    ("input_size", "drop_ratio", "path_drop_prob", "trainable"),
+    [
+        (4, 0.0, 0.0, False),
+        (4, 0.0, 0.25, True),
+        # Positive drops so small that ``1 - drop`` rounds to 1.0: every token stays.
+        (4, 1e-18, 0.0, False),
+        (4, 2.0**-54, 0.0, False),
+        (4, 1.2e-16, 0.0, True),
+        (4, 0.1, 0.0, True),
+        (2, 0.5, 0.0, True),
+    ],
+)
+def test_the_mask_token_trains_only_when_a_token_or_the_path_can_drop(
+    input_size: int,
+    drop_ratio: float,
+    path_drop_prob: float,
+    trainable: bool,
+) -> None:
+    """A 4-cell grid plus CLS is 5 tokens; ``int(5 * (1 - 1.2e-16))`` drops one.
+
+    A one-cell grid is CLS and one patch, half of which drop at 0.5.
+    """
+    config = tiny_model().config.copy_tree()
+    config.input_size = input_size
+    config.patch_size = 2
+    config.drop_ratio = drop_ratio
+    config.path_drop_prob = path_drop_prob
+    assert config.make().fusion.mask_token.requires_grad is trainable
+
+
+def test_reset_parameters_draws_the_reference_initialization() -> None:
+    """Xavier bounds a 2-by-2, 2-channel patch into 32 by ``(6 / (8 + 32))**0.5``.
+
+    Normal draws at std 0.02 stay inside six standard deviations, and every
+    block after the first blends the first block's values half and half.
+    """
+    torch.manual_seed(0)
+    config = tiny_model().config.copy_tree()
+    config.patch_size = 2
+    model = config.make()
+    largest = float(model.x_embedder.weight.detach().abs().max())
+    bound = cast(float, (6 / (2 * 2 * 2 + 32)) ** 0.5)
+    assert 0.9 * bound < largest <= bound
+    assert model.x_embedder.bias is not None
+    assert not model.x_embedder.bias.any()
+    first, second = model.t_embedder.mlp[0], model.t_embedder.mlp[2]
+    assert isinstance(first, nn.Linear)
+    assert isinstance(second, nn.Linear)
+    for table in (model.y_embedder.embedding_table.weight, first.weight, second.weight):
+        assert 0 < float(table.detach().abs().max()) < 0.02 * 6
+    blends: list[Tensor] = []
+    for block in model.blocks:
+        modulation = block.adaLN_modulation[-1]
+        assert isinstance(modulation, nn.Linear)
+        assert not modulation.weight.any()
+        assert modulation.bias is not None
+        assert not modulation.bias.any()
+        if block.attn.v1_lambda is not None:
+            blends.append(block.attn.v1_lambda.detach())
+    assert len(blends) == len(model.blocks) - 1
+    assert all(torch.equal(blend, torch.full_like(blend, 0.5)) for blend in blends)
+
+
 @pytest.mark.parametrize(
     ("overrides", "match"),
     [
-        ({"encoder_blocks": 4, "decoder_blocks": 3}, "shorter than SPRINT"),
-        ({"projection_depths": (3, 2)}, "strictly increasing"),
-        ({"projection_depths": (2, 7)}, "outside the model"),
-        ({"patch_size": 3}, "divisible by patch_size"),
-        ({"encoder_blocks": 0}, "encoder_blocks"),
-        ({"drop_ratio": -0.1}, "drop_ratio"),
-        ({"drop_ratio": 1.0}, "drop_ratio"),
-        ({"drop_ratio": math.nan}, "drop_ratio"),
-        ({"path_drop_prob": -0.2}, "path_drop_prob"),
-        ({"path_drop_prob": 1.5}, "path_drop_prob"),
-        ({"path_drop_prob": math.nan}, "path_drop_prob"),
+        (
+            {"encoder_blocks": 4, "decoder_blocks": 3},
+            r"^depth shorter than SPRINT dense prefix and suffix$",
+        ),
+        (
+            {"projection_depths": (3, 2)},
+            r"^projection_depths must be strictly increasing$",
+        ),
+        ({"projection_depths": (2, 7)}, r"^projection depth outside the model$"),
+        ({"patch_size": 3}, r"^input_size must be divisible by patch_size$"),
+        (
+            {"encoder_blocks": 0},
+            (
+                r"^encoder_blocks must be at least 1: every later block's v1_lambda "
+                r"blends in the first dense block's values\.$"
+            ),
+        ),
+        ({"drop_ratio": -0.1}, r"^drop_ratio must lie in \[0, 1\); got -0\.1\.$"),
+        ({"drop_ratio": 1.0}, r"^drop_ratio must lie in \[0, 1\); got 1\.0\.$"),
+        ({"drop_ratio": math.nan}, r"^drop_ratio must lie in \[0, 1\); got nan\.$"),
+        (
+            {"path_drop_prob": -0.2},
+            r"^path_drop_prob must be a probability; got -0\.2\.$",
+        ),
+        (
+            {"path_drop_prob": 1.5},
+            r"^path_drop_prob must be a probability; got 1\.5\.$",
+        ),
+        (
+            {"path_drop_prob": math.nan},
+            r"^path_drop_prob must be a probability; got nan\.$",
+        ),
     ],
 )
 def test_inconsistent_geometry_is_rejected(
@@ -496,9 +673,9 @@ class _ConstantVelocityModel(nn.Module):
 @pytest.mark.parametrize(
     ("path", "match"),
     [
-        ("x_embedder", "x_embedder must include a bias"),
-        ("blocks.0.adaLN_modulation.1", "adaLN modulation"),
-        ("final_layer.linear", "final projections"),
+        ("x_embedder", r"^x_embedder must include a bias$"),
+        ("blocks.0.adaLN_modulation.1", r"^adaLN modulation must include a bias$"),
+        ("final_layer.linear", r"^final projections must include a bias$"),
     ],
 )
 def test_reset_parameters_refuses_a_projection_without_bias(

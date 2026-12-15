@@ -50,14 +50,15 @@ from priml.baselines.craftax.testing import (
     tiny_board_policy,
     tiny_policy,
 )
-from priml.model.embedding import MultiHotEmbedding
+from priml.cost import cost
+from priml.model.embedding import MultiHotEmbedding, multi_hot_forward_torch
 from priml.model.linear import Linear
 from priml.testing.bfb import (
     assert_bfb_against_golden,
     host_agnostic_numerics,
     portable_half_precision,
 )
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -327,7 +328,12 @@ def _plain_autograd_decoded(
     else:
         embedding = model.embedding
         embedded = (
-            embedding.forward_torch(observations)
+            multi_hot_forward_torch(
+                observations,
+                embedding.weight,
+                embedding.offsets,
+                embedding.num_cells,
+            )
             if isinstance(embedding, MultiHotEmbedding)
             else observations
         )
@@ -630,6 +636,7 @@ def test_the_feasibility_target_is_a_change_in_the_compared_fields() -> None:
     starts = torch.zeros(2, 5)
     starts[0, 3] = starts[1, 0] = 1
     changed, valid = loss.targets(observations, starts)
+    assert changed.dtype == valid.dtype == torch.bool
     assert changed.tolist() == [
         [True, True, False, True, False],
         [False, True, False, False, False],
@@ -707,6 +714,38 @@ def _record_call(
     """Count one forward of a module, as a forward hook."""
     del module, args, output
     calls.append(1)
+
+
+def test_the_feasibility_loss_is_placed() -> None:
+    config = FeasibilityLoss.Config()
+    config.channels_in = 5
+    config.channels_out = 7
+    config.observation_size = 4
+    inputs = (
+        torch.randn(2, 3, 5, requires_grad=True),
+        torch.randint(3, (2, 3, 4)).float(),
+        torch.zeros(2, 3),
+        torch.randint(7, (2, 3)).float(),
+    )
+    assert_forward_placed(config.make(), inputs)
+
+
+@pytest.mark.parametrize(
+    "stage_class",
+    [DenseObservation.Config, NoEncoder.Config],
+    ids=["dense", "none"],
+)
+def test_a_weightless_first_stage_is_placed_and_traces(
+    stage_class: type[DenseObservation.Config | NoEncoder.Config],
+) -> None:
+    """Both forwards are views of the observations: no parameter."""
+    stage = stage_class()
+    stage.observation_size = 3
+    inputs = torch.randn(2, 3, requires_grad=True)
+    assert cost(stage, inputs).params == 0
+    module = stage.make()
+    assert not list(module.parameters())
+    assert_forward_placed(module, inputs)
 
 
 def _feasibility_loss() -> FeasibilityLoss:
@@ -969,7 +1008,10 @@ def test_a_feature_policys_window_is_its_step_applied_repeatedly() -> None:
 def test_a_policy_refuses_a_feature_it_cannot_read_and_the_lack_of_one() -> None:
     observations = packed_observations(tiny_board_policy(), batch=3, seed=13)
     control = tiny_board_policy().make()
-    with pytest.raises(ValueError, match="no proj_feature"):
+    with pytest.raises(
+        ValueError,
+        match=r"^this policy has no proj_feature to read a feature$",
+    ):
         control.forward_fused(
             observations,
             control.initial_state(3),
@@ -977,8 +1019,62 @@ def test_a_policy_refuses_a_feature_it_cannot_read_and_the_lack_of_one() -> None
             features=torch.zeros(3, FEATURE_WIDTH),
         )
     treated = _feature_policy().make()
-    with pytest.raises(ValueError, match="none came"):
+    with pytest.raises(
+        ValueError,
+        match=r"^this policy's proj_feature reads a feature; none came$",
+    ):
         treated.forward_fused(observations, treated.initial_state(3), None)
+
+
+def test_a_dense_bf16_policy_rounds_fp32_observations_and_advances_a_given_carry() -> (
+    None
+):
+    """The env writes fp32; both forwards round it to the weights' dtype first."""
+    config = tiny_policy()
+    dense = config.embedding = DenseObservation.Config()
+    dense.observation_size = 5
+    model = config.make()
+    assert model.num_actions == 43
+    observations = torch.rand(3, 4, 5)
+    state = model.initial_state(3)
+    window, _, _ = model.forward_sequence(observations, state, torch.zeros(3, 4))
+    assert window.dtype == torch.bfloat16
+    expected, advanced = model.forward_fused(observations[:, 0], state.clone(), None)
+    decoded, carry = model.forward_fused(observations[:, 0], state, None, carry=state)
+    assert carry is state
+    assert torch.equal(carry, advanced)
+    assert torch.equal(decoded, expected)
+
+
+def test_a_first_stage_of_one_feature_is_projected() -> None:
+    config = tiny_policy()
+    dense = config.embedding = DenseObservation.Config()
+    # One float: the narrowest first stage ``MinGRUPolicy.__init__`` projects.
+    dense.observation_size = 1
+    model = config.make()
+    assert model.proj_in is not None
+    assert tuple(model.proj_in.weight.shape) == (8, 1)
+
+
+def test_a_narrower_decoder_output_adds_its_bias_in_the_output_dtype() -> None:
+    """fp32 weights, a bf16 output: the product is rounded, then the bias added."""
+    config = tiny_policy(dtype=torch.float32)
+    config.output_dtype = torch.bfloat16
+    config.proj_out.bias = True
+    model = config.make()
+    bias = model.proj_out.bias
+    assert bias is not None
+    with torch.no_grad():
+        model.proj_out.weight.zero_()
+        # Eighths: exact in bf16.
+        bias.copy_(torch.arange(44.0) / 8)
+    decoded, _ = model.forward_fused(
+        packed_observations(config, batch=3),
+        model.initial_state(3),
+        None,
+    )
+    assert decoded.dtype == torch.bfloat16
+    assert torch.equal(decoded, bias.detach().bfloat16().expand(3, 44))
 
 
 def test_no_encoder_states_the_observations_width_and_encodes_none() -> None:
@@ -1102,7 +1198,13 @@ def test_a_policy_without_an_encoder_steps_as_its_window_reads() -> None:
 def test_a_policy_without_an_encoder_needs_its_feature() -> None:
     config = sole_feature_policy(feature_width=FEATURE_WIDTH)
     config.proj_feature = None
-    with pytest.raises(ValueError, match="only proj_feature to read"):
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"^a first stage of no features leaves the trunk only proj_feature "
+            r"to read, and it is None$"
+        ),
+    ):
         config.make()
     model = sole_feature_policy(feature_width=FEATURE_WIDTH).make()
     observations = packed_observations(tiny_board_policy(), batch=3, seed=22)
@@ -1162,24 +1264,22 @@ def test_the_tiny_sole_feature_policy_matches_its_bfb_golden() -> None:
     "variant",
     ["packed", "dense", "board", "feature", "sole_feature"],
 )
-def test_a_policys_cost_prices_the_learners_window_as_torch_runs_it(
-    variant: str,
-) -> None:
-    """Each first stage and each optional slot: every product torch dispatches.
-
-    fp32 throughout: the decoder's wide fp32 output over bf16 weights runs
-    another product on the CPU than on CUDA.
-    """
+def test_a_policys_window_is_placed_and_its_step_traces(variant: str) -> None:
+    """Each first stage and each optional slot, in fp32 throughout."""
     config = _policy_variant(variant)
     config.dtype = config.state_dtype = config.output_dtype = torch.float32
-    assert_cost_matches_torch(
+    observations, actions, *feature = _window_inputs(config)
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    traced = cost(
         config,
-        build_input=partial(_window_inputs, config),
-        run=_scored_window_sum,
-        seq_len=4,
-        batch_size=3,
-        dtype=None,
+        observations[:, 0],
+        module.initial_state(3),
+        torch.zeros(3),
+        keywords={"features": feature[0][:, 0] if feature else None},
     )
+    assert traced.params == params
+    assert_forward_placed(module, (observations, actions, *feature), _scored_window_sum)
 
 
 def _policy_variant(variant: str) -> MinGRUPolicy.Config:
@@ -1221,8 +1321,8 @@ def _scored_window_sum(model: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
     rows, steps = actions.shape
     decoded, _, loss = model.forward_sequence(
         observations,
-        model.initial_state(rows),
-        torch.zeros(rows, steps),
+        model.initial_state(rows, device=actions.device),
+        torch.zeros(rows, steps, device=actions.device),
         actions=actions,
         features=feature[0] if feature else None,
     )

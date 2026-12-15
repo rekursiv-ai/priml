@@ -35,10 +35,9 @@ MqarLoop.Config(
         │       weight_decay=0.1
         │   ),
         │   loss=SimpleLoss.Config(
-        │       loss_fn=priml.loss.simple_loss.bce_with_logits,
+        │       loss_fn=priml.loss.simple_loss.cross_entropy,
         │       target_key='label',
-        │       kwargs={'reduction': 'none'},
-        │       channels_out=-1
+        │       kwargs={'reduction': 'mean'}
         │   ),
         │   accumulate_grad_batches=1,
         │   drop_partial_accumulation_on_epoch_end=True,

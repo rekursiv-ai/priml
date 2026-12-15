@@ -8,9 +8,6 @@ from typing import Self, override
 from configgle import Fig, Makeable
 from torch import Tensor, nn
 
-import torch
-
-from priml.cost import Cost, cost, elementwise_cost
 from priml.model.custom_types import (
     ChannelsIn,
     ChannelsOut,
@@ -101,74 +98,6 @@ class MLPMixerBlock(nn.Module):
                     protocol=HasDepthIndex,
                 )
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Sum the four children and two residual additions.
-
-            The token children receive one row for each channel, while the
-            channel children receive one row for each token. Transposes are
-            views and add no cost.
-
-            Args:
-              seq_len: Tokens per sequence; must equal this block's ``seq_len``,
-                the width its token mixer was built for.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            Raises:
-              ValueError: ``seq_len`` differs from the block's own.
-
-            """
-            if seq_len != self.seq_len:
-                raise ValueError(
-                    f"MLPMixerBlock mixes {self.seq_len} tokens; costed at {seq_len}.",
-                )
-            over_tokens = sum(
-                (
-                    cost(
-                        child,
-                        seq_len=self.channels_in,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                    for child in (self.token_mixer, self.norm_token)
-                ),
-                Cost(),
-            )
-            over_channels = sum(
-                (
-                    cost(
-                        child,
-                        seq_len=self.seq_len,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                    for child in (self.channel_mixer, self.norm_channel)
-                ),
-                Cost(),
-            )
-            residual_adds = elementwise_cost(
-                primal=2 * self.channels_in * self.seq_len * batch_size,
-                adjoint=2 * self.channels_in * self.seq_len * batch_size,
-                channels=2 * self.channels_in,
-                rows=self.seq_len * batch_size,
-                inputs=2,
-                dtype=dtype,
-            )
-            return over_tokens + over_channels + residual_adds
 
     def __init__(self, config: Config) -> None:
         super().__init__()

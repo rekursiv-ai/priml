@@ -33,6 +33,9 @@ Initialization is not compared by bits: ``model_test`` checks its recipe.
 Their shuffles are the identity and their ``set`` keeps insertion order; see
 ``lra_reference``.
 
+A saved reference is valid only on the host that wrote it: their float32
+kernels round by CPU. Re-dump on a new host (no ``--reuse``) before comparing.
+
 Examples:
   lra_parity.py
   lra_parity.py --reuse

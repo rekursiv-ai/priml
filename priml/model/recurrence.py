@@ -9,7 +9,6 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost
 from priml.model.custom_types import CoreFn, ForwardOutput, MixFn
 
 
@@ -74,37 +73,13 @@ class Recurrence(Protocol):
 
 
 class RecurrenceConfig(Makeable[Recurrence], Protocol):
-    """A config that builds a :class:`Recurrence` and declares its cycle counts.
-
-    The model costs and runs the core by these numbers, so a recurrence that
-    cannot say how often it runs the core cannot fill the slot.
-    """
+    """A config that builds a :class:`Recurrence` and declares its cycle counts."""
 
     slow_cycles: int
-    """Core applications per forward; the model costs every one."""
+    """Core applications per forward."""
 
     fast_cycles: int
     """Inner block-stack passes per core application."""
-
-    @property
-    def forward_passes(self) -> int:
-        """Actual block-stack applications per core invocation."""
-        ...
-
-    @property
-    def grad_passes(self) -> int:
-        """Block-stack applications retaining gradients in the final cycle."""
-        ...
-
-    @property
-    def forward_additions(self) -> int:
-        """Input additions performed by one complete core invocation."""
-        ...
-
-    @property
-    def grad_additions(self) -> int:
-        """Input additions retained in the final core invocation's graph."""
-        ...
 
 
 class DeepRecurrence(nn.Module):
@@ -131,41 +106,6 @@ class DeepRecurrence(nn.Module):
 
         fast_cycles: int = 9
         """Inner iterations refining the fast latent per slow cycle."""
-
-        @property
-        def forward_passes(self) -> int:
-            """Block-stack applications per core invocation."""
-            return self.fast_cycles + 1
-
-        @property
-        def grad_passes(self) -> int:
-            """Differentiable block-stack applications in the final cycle."""
-            return self.fast_cycles + 1
-
-        @property
-        def forward_additions(self) -> int:
-            """One slow-input add, each fast update add, and one slow update add."""
-            return self.fast_cycles + 2
-
-        @property
-        def grad_additions(self) -> int:
-            """Additions in the final two-latent core invocation."""
-            return self.fast_cycles + 2
-
-        def cost(self, **kwargs: object) -> Cost:
-            """Cost nothing: the schedule owns no weights and does no arithmetic.
-
-            The core it repeats is the model's, which costs every cycle.
-
-            Args:
-              **kwargs: The open bus, unread.
-
-            Returns:
-              cost: Zero.
-
-            """
-            del kwargs
-            return Cost()
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -283,37 +223,6 @@ class SingleLatentRecurrence(DeepRecurrence):
 
         inner_grad_loops: int = 0
         """Differentiable passes within a core application; zero keeps all."""
-
-        @property
-        @override
-        def forward_passes(self) -> int:
-            """Core applications per cycle, including no-gradient applications."""
-            if self.inner_grad_loops > 0:
-                return max(self.fast_cycles, self.inner_grad_loops)
-            return self.fast_cycles
-
-        @property
-        @override
-        def grad_passes(self) -> int:
-            """Applications in the final core cycle that retain gradients."""
-            return self.inner_grad_loops or self.fast_cycles
-
-        @property
-        @override
-        def forward_additions(self) -> int:
-            """One input addition before every forward stack application."""
-            return self.forward_passes
-
-        @property
-        @override
-        def grad_additions(self) -> int:
-            """One input addition before every gradient-bearing stack application."""
-            return self.grad_passes
-
-        @property
-        def outer_grad_cycles(self) -> int:
-            """Outer cycles retaining gradients; the final cycle only."""
-            return 1
 
     @override
     def __init__(self, config: DeepRecurrence.Config) -> None:

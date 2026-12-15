@@ -23,12 +23,12 @@ from priml.baselines.nanochat.attention import (
     fused_qk_norm_rope,
 )
 from priml.baselines.nanochat.ngram import HashedNgramTables, NgramSource
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
 from priml.model.special import Identity
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 def test_memory_gates_start_at_zero_without_bias() -> None:
@@ -248,8 +248,36 @@ def test_qk_backward_preserves_reference_bits_and_declared_layout(
     declared = _qk_backward_fake(gradient, gradient, q, k, [cos, sin])
     for result, fake, value in zip(actual, declared, (q, k), strict=True):
         assert torch.equal(result, _qk_backward_reference(gradient, value, cos, sin))
+        assert result.dtype == value.dtype
         assert result.is_contiguous()
         assert result.stride() == fake.stride()
+
+
+def test_qk_backward_reference_adds_epsilon_so_zero_inputs_stay_finite() -> None:
+    x = torch.zeros(2, 3, 4, 8)
+    cos, sin = torch.ones(3, 4), torch.zeros(3, 4)
+    gradient = torch.ones_like(x)
+    result = _qk_backward_reference(gradient, x, cos, sin)
+    scale = torch.rsqrt(torch.tensor(torch.finfo(torch.float32).eps))
+    torch.testing.assert_close(result, gradient * scale)
+
+
+def test_registering_the_qk_autograd_returns_it_and_wires_the_backward() -> None:
+    backward = attention._qk_autograd
+    assert attention._register_qk_autograd(backward) is backward
+    q = torch.randn(2, 3, 4, 8, requires_grad=True)
+    k = torch.randn_like(q, requires_grad=True)
+    # fused_qk_norm_rope broadcasts phase across the head axis.
+    phase = torch.randn(3, 1, 4)
+    cos, sin = phase.cos(), phase.sin()
+    upstream = torch.randn_like(q)
+    outputs = fused_qk_norm_rope(q, k, cos, sin)
+    gradients = torch.autograd.grad(outputs, (q, k), [upstream, upstream])
+    for gradient, value in zip(gradients, (q, k), strict=True):
+        torch.testing.assert_close(
+            gradient,
+            _qk_backward_reference(upstream, value.detach(), cos, sin),
+        )
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -366,128 +394,40 @@ def test_cuda_qk_forward_and_backward_match_fp32_math() -> None:
         torch.testing.assert_close(actual, expected)
 
 
-@pytest.mark.parametrize("feature", ["bigram", "trigram", "head_gate", "norm_out"])
-def test_cost_prices_each_causal_attention_extension(feature: str) -> None:
-    config = CausalAttention.Config()
-    config.channels_in = 12
-    config.channels_head = 4
-    config.gate_channels = 4
-    config.gated = False
-    baseline = cost(
-        config.copy_tree().finalize(),
-        seq_len=8,
-        batch_size=1,
-        dtype=torch.bfloat16,
-    )
-    if feature == "head_gate":
-        config.head_gate = Linear.Config()
-    elif feature == "norm_out":
-        config.norm_out = RMSNorm.Config(elementwise_affine=True)
-    else:
-        setattr(config, feature, True)
-    config = config.finalize()
-    counted = cost(config, seq_len=8, batch_size=1, dtype=torch.bfloat16)
-    assert counted.params == sum(p.numel() for p in config.make().parameters())
-    if feature == "norm_out":
-        extra = cost(
-            config.norm_out,
-            seq_len=8,
-            batch_size=config.num_heads,
-            dtype=torch.bfloat16,
-        )
-        assert counted == baseline + extra
-    else:
-        rows = 8
-        heads = config.num_heads
-        inner = heads * config.channels_head
-        itemsize = torch.bfloat16.itemsize
-        assert counted.params - baseline.params == 12
-        assert (
-            counted["flops", "primal", "matmul"].sum()
-            - baseline["flops", "primal", "matmul"].sum()
-            == 2 * rows * config.gate_channels * heads
-        )
-        assert (
-            counted["flops", "adjoint", "matmul"].sum()
-            - baseline["flops", "adjoint", "matmul"].sum()
-            == 4 * rows * config.gate_channels * heads
-        )
-        assert counted["bytes", "primal", "matmul"].sum() - baseline[
-            "bytes",
-            "primal",
-            "matmul",
-        ].sum() == itemsize * (rows * config.gate_channels + rows * heads + 12)
-        assert counted["flops", "adjoint", "reduction"].sum() - baseline[
-            "flops",
-            "adjoint",
-            "reduction",
-        ].sum() == rows * (inner - heads)
-        assert counted["bytes", "adjoint", "reduction"].sum() - baseline[
-            "bytes",
-            "adjoint",
-            "reduction",
-        ].sum() == itemsize * (rows * inner + rows * heads)
-        assert counted["flops", "primal", "elementwise"].sum() - baseline[
-            "flops",
-            "primal",
-            "elementwise",
-        ].sum() == rows * (5 * heads + (12 if feature == "head_gate" else 24))
-
-
 @pytest.mark.parametrize(
-    ("add", "primal_elements", "primal_flops"),
-    [(False, 165, 105), (True, 225, 135)],
+    ("channels_in", "channels_out", "gate_channels", "num_heads", "gate_shape"),
+    [
+        (12, -1, -1, -1, (12, 3)),
+        (1, -1, -1, 2, (1, 2)),
+        (12, -1, 0, -1, (0, 3)),
+        (12, -1, -1, 2, (12, 2)),
+        (12, -1, -1, 1, (12, 1)),
+    ],
 )
-def test_value_mix_cost_matches_each_elementwise_and_reduction_cell(
-    add: bool,
-    primal_elements: int,
-    primal_flops: int,
+def test_finalize_sizes_the_head_gate_from_the_declared_widths(
+    channels_in: int,
+    channels_out: int,
+    gate_channels: int,
+    num_heads: int,
+    gate_shape: tuple[int, int],
 ) -> None:
-    dtype = torch.float16
-    rows, heads, channels_head, channels_in = 5, 3, 2, 11
-    result = attention._value_mix_cost(
-        heads=heads,
-        channels_head=channels_head,
-        channels_in=channels_in,
-        rows=rows,
-        dtype=dtype,
-        add=add,
-    )
-    expected = Cost(
-        cells={
-            ("bytes", "primal", "elementwise", dtype): 2 * primal_elements,
-            ("flops", "primal", "elementwise", dtype): primal_flops,
-            ("bytes", "adjoint", "elementwise", dtype): 810,
-            ("flops", "adjoint", "elementwise", dtype): 190,
-            ("bytes", "adjoint", "reduction", dtype): 90,
-            ("flops", "adjoint", "reduction", dtype): 15,
-        },
-    )
+    """The gate reads the whole stream and writes one logit a head, by default.
 
-    assert result == expected
-
-
-def test_cost_extension_dtype_and_fusion_preserve_the_analytical_algorithm() -> None:
+    A declared input width is the stream's, a gate width of zero is a declared
+    width, and a declared head count wins over the one the widths imply.
+    """
     config = CausalAttention.Config()
-    config.channels_in = 12
+    config.channels_in = channels_in
+    config.channels_out = channels_out
     config.channels_head = 4
-    config.gate_channels = 4
-    config.bigram = config.trigram = True
+    config.gate_channels = gate_channels
+    config.num_heads = num_heads
     config.head_gate = Linear.Config()
-    config.norm_out = RMSNorm.Config(elementwise_affine=True)
-    config = config.finalize()
-    narrow = cost(config, seq_len=8, batch_size=1, dtype=torch.bfloat16)
-    wide = cost(config, seq_len=8, batch_size=1, dtype=None)
-    assert (
-        wide["bytes", torch.float32].sum() == 2 * narrow["bytes", torch.bfloat16].sum()
-    )
-    assert wide["bytes", torch.int64] == narrow["bytes", torch.int64]
-    assert wide["flops"].sum() == narrow["flops"].sum()
-    config.fused_qk_rope = True
-    assert cost(config, seq_len=8, batch_size=1, dtype=torch.bfloat16) == narrow
+    config.finalize()
+    assert (config.head_gate.channels_in, config.head_gate.channels_out) == gate_shape
 
 
-def test_cost_extension_matmuls_match_executed_forward_and_backward() -> None:
+def test_every_attention_gate_places_its_tensors_and_traces() -> None:
     config = CausalAttention.Config()
     config.kernel = SdpaNaive.Config()
     config.channels_in = 12
@@ -496,21 +436,35 @@ def test_cost_extension_matmuls_match_executed_forward_and_backward() -> None:
     config.bigram = config.trigram = True
     config.head_gate = Linear.Config()
     config.norm_out = RMSNorm.Config(elementwise_affine=True)
-    assert_cost_matches_torch(
+    config = config.finalize()
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    x = torch.randn(3, 4, 12, requires_grad=True)
+    assert_forward_placed(module, x, _run_all_attention_gates)
+    memory = torch.ones(3, 4, 12)
+    traced = cost(
         config,
-        build_input=lambda: torch.randn(3, 4, 12, requires_grad=True),
-        seq_len=4,
-        batch_size=3,
-        dtype=None,
-        run=_run_all_attention_gates,
+        x,
+        keywords={
+            # CausalAttention broadcasts rotary values across the head axis.
+            "cos_sin": (torch.ones(4, 1, 2), torch.zeros(4, 1, 2)),
+            "value_embedding": memory,
+            "bigram_value": memory,
+            "trigram_value": memory,
+        },
     )
+    assert traced.params == params
 
 
 def _run_all_attention_gates(module: nn.Module, x: Tensor) -> Tensor:
-    return cast(CausalAttention, module)(
+    assert isinstance(module, CausalAttention)
+    return module(
         x,
         # CausalAttention broadcasts rotary values across the head axis.
-        cos_sin=(torch.ones(4, 1, 2), torch.zeros(4, 1, 2)),
+        cos_sin=(
+            torch.ones(4, 1, 2, device=x.device),
+            torch.zeros(4, 1, 2, device=x.device),
+        ),
         value_embedding=torch.ones_like(x),
         bigram_value=torch.ones_like(x),
         trigram_value=torch.ones_like(x),
@@ -547,16 +501,28 @@ def test_causal_attention_rejects_non_tensor_memories_and_supports_fused_rope(
     x = torch.randn(2, 3, 8)
     # Rotary factors use a singleton head axis for production broadcasting.
     cos_sin = (torch.ones(3, 1, 2), torch.zeros(3, 1, 2))
-    with pytest.raises(TypeError, match=r"^bigram_value must be Tensor or None"):
+    with pytest.raises(
+        TypeError,
+        match=r"^bigram_value must be Tensor or None; got int\.$",
+    ):
         causal(x, cos_sin=cos_sin, bigram_value=3)
-    with pytest.raises(TypeError, match=r"^trigram_value must be Tensor or None"):
+    with pytest.raises(
+        TypeError,
+        match=r"^trigram_value must be Tensor or None; got int\.$",
+    ):
         causal(x, cos_sin=cos_sin, trigram_value=3)
-    with pytest.raises(TypeError, match=r"^fused_tables must be list or None"):
+    with pytest.raises(
+        TypeError,
+        match=r"^fused_tables must be list or None; got tuple\.$",
+    ):
         causal(x, cos_sin=cos_sin, fused_tables=(1,))
     output = causal(x, cos_sin=cos_sin)
     assert output.shape == x.shape
     assert fused_calls == 1
-    with pytest.raises(TypeError, match=r"^fused_tables must hold NgramSource"):
+    with pytest.raises(
+        TypeError,
+        match=r"^fused_tables must hold NgramSource; got int\.$",
+    ):
         causal(x, cos_sin=cos_sin, fused_tables=[3])
 
     gated = CausalAttention.Config()

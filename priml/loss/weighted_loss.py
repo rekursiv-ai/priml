@@ -11,7 +11,6 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, cost, traffic
 from priml.loss.custom_types import LossOutput
 
 
@@ -32,65 +31,6 @@ class WeightedSum(nn.Module):
 
         weights: Sequence[float] = field(default_factory=list[float])
         """Weight for each loss function."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Sum exact child costs and this combiner's whole-tensor work.
-
-            Each child receives the caller's concrete geometry. The stack,
-            weighting, reduction, and adjoint broadcast run for every output
-            element in the complete batch.
-
-            Args:
-              seq_len: Output elements per sample.
-              batch_size: Samples per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete batch.
-
-            """
-            children = sum(
-                (
-                    cost(
-                        fn,
-                        seq_len=seq_len,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                    for fn in self.fns
-                ),
-                Cost(),
-            )
-            count = len(self.fns)
-            rows = seq_len * batch_size
-            dt = dtype
-            return children + (
-                traffic(
-                    "primal",
-                    "elementwise",
-                    elements=4 * count,
-                    flops=2 * count,
-                    dtype=dt,
-                )
-                + traffic("primal", "reduction", elements=count + 1, dtype=dt)
-                + traffic(
-                    "adjoint",
-                    "elementwise",
-                    elements=2 * count,
-                    flops=2 * count,
-                    dtype=dt,
-                )
-                + traffic("adjoint", "reduction", elements=count + 1, dtype=dt)
-            ).tile(rows)
 
     def __init__(self, config: Config):
         super().__init__()

@@ -10,18 +10,14 @@ import torch
 from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.game.state import ATN_DIM, DEFAULT_MAX_TIMESTEPS, OBS_SIZE
 from priml.baselines.craftax.world_model import testing
-from priml.baselines.craftax.world_model.attention import VarlenAttention
 from priml.baselines.craftax.world_model.batch import pack_windows
 from priml.baselines.craftax.world_model.engine import Engine
-from priml.baselines.craftax.world_model.model import DecoderBlock
 from priml.baselines.craftax.world_model.schema import done_id
 from priml.baselines.craftax.world_model.testing import (
-    NaiveVarlen,
     _seeded_tiny_model,
     context_features,
     context_reference,
     final_hidden,
-    naive_attention,
     played_frames,
     random_contexts,
     random_segment,
@@ -31,9 +27,6 @@ from priml.baselines.craftax.world_model.testing import (
     tiny_model,
     window_segment,
 )
-from priml.model.attention.attention import Attention
-from priml.model.attention.kernel import SdpaNaive, SdpaVarlen
-from priml.model.transformer.block import TransformerBlock
 
 
 def test_small_schema_cuts_cells_and_scalars() -> None:
@@ -223,43 +216,6 @@ def test_context_reference_equals_each_windows_own_features() -> None:
     # One window packed alone versus two packed together: the padded batch
     # reduces in another order, as context_test.py's replay comparisons allow.
     torch.testing.assert_close(got[0, 1], want[0], rtol=0, atol=2e-6)
-
-
-def test_naive_varlen_matches_sdpa_varlen() -> None:
-    generator = torch.Generator().manual_seed(0)
-    # Two segments of 2 and 3 tokens, 4 heads over 2 key heads, width 5.
-    q = torch.randn(5, 4, 6, generator=generator)
-    k = torch.randn(5, 2, 6, generator=generator)
-    v = torch.randn(5, 2, 6, generator=generator)
-    cu = torch.tensor([0, 2, 5], dtype=torch.int32)
-    naive = NaiveVarlen(NaiveVarlen.Config())
-    fused = SdpaVarlen(SdpaVarlen.Config())
-    torch.testing.assert_close(
-        naive(q, k, v, cu_seqlens=cu),
-        fused(q, k, v, cu_seqlens=cu),
-        rtol=1e-5,
-        atol=1e-6,
-    )
-
-
-def test_naive_attention_swaps_every_kernel_of_a_block() -> None:
-    plain = TransformerBlock.Config()
-    plain.attn = Attention.Config()
-    naive_attention(plain)
-    assert isinstance(plain.attn, Attention.Config)
-    assert isinstance(plain.attn.attn_kernel, SdpaNaive.Config)
-    varlen = TransformerBlock.Config()
-    varlen.attn = VarlenAttention.Config()
-    naive_attention(varlen)
-    assert isinstance(varlen.attn, VarlenAttention.Config)
-    assert isinstance(varlen.attn.attn_kernel, NaiveVarlen.Config)
-    decoder = DecoderBlock.Config()
-    decoder.attn = VarlenAttention.Config()
-    naive_attention(decoder)
-    assert isinstance(decoder.attn, VarlenAttention.Config)
-    assert isinstance(decoder.attn.attn_kernel, NaiveVarlen.Config)
-    assert isinstance(decoder.cross_attn, Attention.Config)
-    assert isinstance(decoder.cross_attn.attn_kernel, SdpaNaive.Config)
 
 
 if __name__ == "__main__":

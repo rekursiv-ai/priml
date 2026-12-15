@@ -11,16 +11,73 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from configgle import Fig
 from torch import Tensor, nn
 
 import torch
 
-from priml.baselines.clrs.model import Probe, one_hot
+from priml.baselines.clrs.model import one_hot
 from priml.baselines.clrs.specs import MASKED, POSITIVE, Type
 
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from priml.baselines.clrs.model import Probe
+    from priml.loss.custom_types import LossOutput
+
+
+class ClrsLoss:
+    """A batch's loss: each output's, then each hint's, summed from 0 (``_loss``)."""
+
+    class Config(Fig["ClrsLoss"]):
+        """The hint losses' floor."""
+
+        eps: float = 1e-12
+        """Floor of each hint loss's mask total (the reference's ``EPS``)."""
+
+    def __init__(self, config: Config) -> None:
+        self.eps = config.eps
+
+    def __call__(
+        self,
+        output: tuple[dict[str, Tensor], list[dict[str, Tensor]]],
+        *,
+        hints: tuple[Probe, ...],
+        lengths: Tensor,
+        outputs: tuple[Probe, ...],
+        nb_nodes: int,
+    ) -> LossOutput:
+        """Return the summed loss of the network's ``output`` on one batch.
+
+        Args:
+          output: The output logits by name, and each step's hint logits.
+          hints: The batch's hints, ``[T, B, ...]``.
+          lengths: Each trajectory's hint count, ``[B]``.
+          outputs: Its outputs.
+          nb_nodes: Nodes per graph, the pointer one-hot's width.
+
+        Returns:
+          loss: The float32 total, under ``loss``.
+
+        """
+        predicted, hint_preds = output
+        losses = [
+            output_loss(truth, predicted[truth.name], nb_nodes) for truth in outputs
+        ] + [
+            hint_loss(
+                truth,
+                [step[truth.name] for step in hint_preds],
+                lengths,
+                nb_nodes,
+                eps=self.eps,
+            )
+            for truth in hints
+        ]
+        total = torch.zeros_like(losses[0])
+        for loss in losses:
+            total = total + loss
+        return {"loss": total}
 
 
 def output_loss(truth: Probe, pred: Tensor, nb_nodes: int) -> Tensor:
@@ -56,7 +113,7 @@ def hint_loss(
     lengths: Tensor,
     nb_nodes: int,
     *,
-    eps: float = 1e-12,
+    eps: float,
 ) -> Tensor:
     """Return one hint's loss over every step a trajectory has not ended (``hint_loss``).
 
@@ -65,7 +122,7 @@ def hint_loss(
       preds: The model's logits at steps ``1..T-1``.
       lengths: Each trajectory's hint count, ``[B]``.
       nb_nodes: Nodes per graph.
-      eps: Floor of the mask total (the reference's ``EPS``).
+      eps: Floor of the mask total; :class:`ClrsLoss` holds the reference's ``EPS``.
 
     Returns:
       loss: A scalar.
@@ -90,7 +147,7 @@ def hint_loss(
         loss = -(one_hot(data, nb_nodes) * torch.log_softmax(pred, dim=-1)).sum(-1)
     if mask is None:
         mask = torch.ones_like(loss)
-    is_not_done = lengths > torch.arange(steps)[:, None] + 1
+    is_not_done = lengths > torch.arange(steps, device=lengths.device)[:, None] + 1
     mask = mask * is_not_done.reshape(is_not_done.shape + (1,) * (loss.dim() - 2))
     return (loss * mask).sum() / torch.clamp_min(mask.sum(), eps)
 

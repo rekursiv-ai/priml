@@ -45,8 +45,8 @@ References:
 
 from __future__ import annotations
 
-from dataclasses import field, replace
-from typing import TYPE_CHECKING
+from dataclasses import field
+from typing import TYPE_CHECKING, override
 
 import math
 import sys
@@ -57,17 +57,8 @@ from torch import Tensor, nn
 import torch
 
 from priml.baselines.craftax.rollout import PhiloxSampler, Sampled, Sampler
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    matmul_cost,
-    nbytes,
-    reduction_cost,
-    traffic,
-)
 from priml.loss.policy_gradient import TorchPPO
-from priml.model.norm import BatchRenorm, LayerNorm
+from priml.model.norm import BatchRenorm
 
 
 if TYPE_CHECKING:
@@ -95,153 +86,6 @@ class RecurrentQNetwork(nn.Module):
         channels_hidden: int = 512
         """Width of the encoder and of the recurrent state."""
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one recurrent step of one worker.
-
-            A token is one environment step: the observation and the previous
-            action in, both carried tensors updated, a value per action and
-            their maximum out. The step runs the whole cell once whatever the
-            history, so ``bytes_state`` is the hidden and cell vectors carried
-            to the next step, and both are differentiable (every step but a
-            window's first), so the state gates' adjoint is counted in full.
-
-            The renormalization and the layer norm cost themselves. The one-hot
-            previous action is written, not computed: one element moved per
-            action, no gradient. The cell is a biased ``[width + actions] -> [4
-            width]`` matmul and a biased ``[width] -> [4 width]`` matmul, then
-            per unit: four gates (an add and a sigmoid or tanh each), the cell
-            update (two products, an add), and the output (a tanh, a product):
-            thirteen operations. The adjoint reuses the saved gates:
-            twenty-two. Scalar-region I/O reads eight projected gates and the
-            cell, writing two states; backward reads four gates, two cell
-            values, and two gradients, writing eight projected-gate gradients
-            and the old-cell gradient. The episode reset selects each carried
-            unit each way. The greedy value is a max over the actions, and the
-            fused row a concatenation.
-
-            This is the model root: every parameter is shared by the concrete
-            ``batch_size * seq_len`` rows in this invocation.
-
-            Args:
-              seq_len: Rows per sequence.
-              batch_size: Sequences in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            batch = kwargs
-            rows = seq_len * batch_size
-            dt = dtype
-            width, actions = self.channels_hidden, self.num_actions
-            normalize = cost(
-                _renorm_config(self.observation_size),
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **batch,
-            )
-            encoder = matmul_cost(
-                channels_in=self.observation_size,
-                channels_out=width,
-                bias=True,
-                rows=rows,
-                dtype=dt,
-            )
-            encoder_norm = cost(
-                LayerNorm.Config(width, elementwise_affine=True),
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **batch,
-            ) + elementwise_cost(
-                primal=rows * width,
-                adjoint=rows * width,
-                channels=width,
-                rows=rows,
-                dtype=dt,
-            )
-            one_hot = traffic("primal", "selection", elements=rows * actions, dtype=dt)
-            concatenate = traffic(
-                "primal",
-                "elementwise",
-                elements=2 * rows * (width + actions),
-                dtype=dt,
-            )
-            reset = elementwise_cost(
-                primal=2 * rows * width,
-                adjoint=2 * rows * width,
-                channels=2 * width,
-                inputs=2,
-                rows=rows,
-                dtype=dt,
-            )
-            gates = matmul_cost(
-                channels_in=width + actions,
-                channels_out=4 * width,
-                bias=True,
-                rows=rows,
-                dtype=dt,
-            ) + matmul_cost(
-                channels_in=width,
-                channels_out=4 * width,
-                bias=True,
-                rows=rows,
-                dtype=dt,
-            )
-            cell = elementwise_cost(
-                primal=13 * rows * width,
-                adjoint=22 * rows * width,
-                channels=width,
-                inputs=9,
-                outputs=2,
-                adjoint_inputs=8,
-                adjoint_outputs=9,
-                rows=rows,
-                dtype=dt,
-            )
-            head = matmul_cost(
-                channels_in=width,
-                channels_out=actions,
-                bias=True,
-                rows=rows,
-                dtype=dt,
-            )
-            greedy = reduction_cost(
-                input_elements=rows * actions,
-                output_groups=rows,
-                dtype=dt,
-            )
-            fused = traffic(
-                "primal",
-                "elementwise",
-                elements=2 * rows * (actions + 1),
-                dtype=dt,
-            )
-            return replace(
-                normalize
-                + encoder
-                + encoder_norm
-                + one_hot
-                + concatenate
-                + reset
-                + gates
-                + cell
-                + head
-                + greedy
-                + fused,
-                bytes_state=nbytes(batch_size * 2 * width, dtype),
-            )
-
     def __init__(self, config: Config) -> None:
         """Build the encoder, the recurrent cell, and the value head.
 
@@ -262,7 +106,7 @@ class RecurrentQNetwork(nn.Module):
         self.channels_hidden = config.channels_hidden
         self.num_actions = config.num_actions
 
-        self.normalize = _renorm_config(config.observation_size).make()
+        self.normalize = BatchRenorm.Config(channels_in=config.observation_size).make()
 
         self.encoder = nn.Linear(config.observation_size, config.channels_hidden)
         self.encoder_norm = nn.LayerNorm(config.channels_hidden)
@@ -297,6 +141,16 @@ class RecurrentQNetwork(nn.Module):
 
         """
         return torch.zeros(2, num_envs, self.channels_hidden, device=device)
+
+    @override
+    def forward(
+        self,
+        observations: Tensor,
+        state: Tensor,
+        features: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """Score one step from a carry already reset, as :meth:`forward_fused` does."""
+        return self.forward_fused(observations, state, None, features=features)
 
     def forward_fused(
         self,
@@ -820,10 +674,3 @@ def _previous_action(features: Tensor | None) -> Tensor:
 def _reset(state: Tensor, episode_start: Tensor) -> Tensor:
     """Zero the carry of every environment whose episode starts here."""
     return torch.where(episode_start[None, :, None] != 0, 0.0, state)
-
-
-def _renorm_config(observation_size: int) -> BatchRenorm.Config:
-    """Configure the observation renormalization; one source for build and cost."""
-    normalize = BatchRenorm.Config()
-    normalize.channels_in = observation_size
-    return normalize

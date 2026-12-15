@@ -17,11 +17,11 @@ from torch import Tensor, nn
 import pytest
 import torch
 
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.model.embedding import Embedding
 from priml.model.narrow_embedding import NarrowEmbedding
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -105,45 +105,15 @@ def test_narrow_embedding_bfb() -> None:
     )
 
 
-def test_narrow_embedding_cost_is_the_inner_gather() -> None:
-    """Narrowing moves the table; it adds no parameters and no arithmetic."""
-    config = NarrowEmbedding.Config(channels_in=2, channels_out=4, dtype=torch.bfloat16)
-    seq_len, batch_size = 3, 2
-    model_cost = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randint(0, config.channels_in, (batch_size, seq_len)),
-        seq_len=seq_len,
-        batch_size=batch_size,
-        dtype=None,
-        run=_embed_float,
-    )
-    assert model_cost == cost(
-        config.copy_tree().finalize().inner,
-        seq_len=seq_len,
-        batch_size=batch_size,
-        dtype=torch.bfloat16,
-    )
-    bf16, i64 = torch.bfloat16, torch.int64
-    assert model_cost == Cost(
-        cells={
-            ("flops", "adjoint", "selection", bf16): batch_size
-            * seq_len
-            * config.channels_out,
-            ("bytes", "primal", "selection", i64): batch_size * seq_len * 8,
-            ("bytes", "primal", "selection", bf16): batch_size
-            * seq_len
-            * config.channels_out
-            * 4,
-            ("bytes", "adjoint", "selection", i64): batch_size * seq_len * 8,
-            ("bytes", "adjoint", "selection", bf16): bf16.itemsize
-            * (
-                3 * batch_size * seq_len * config.channels_out
-                + config.channels_in * config.channels_out
-            ),
-        },
-        params=8,
-        params_active=4,
-    )
+def test_narrow_embedding_traces_and_follows_its_input_device() -> None:
+    config = NarrowEmbedding.Config()
+    config.channels_in = 2
+    config.channels_out = 4
+    config.dtype = torch.bfloat16
+    module = config.copy_tree().finalize().make()
+    tokens = torch.randint(0, config.channels_in, (2, 3))
+    assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, tokens, _embed_float)
 
 
 if __name__ == "__main__":

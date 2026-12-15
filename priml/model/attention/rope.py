@@ -6,7 +6,7 @@ Ported from ~/projects/sic/code/model.py (RoPE, RoPEMixed).
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import KW_ONLY, field, replace
+from dataclasses import KW_ONLY, field
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -25,23 +25,12 @@ from treekle import from_plain
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    nbytes,
-    reduction_cost,
-    resolve_dtype,
-    traffic,
-)
 from priml.math.basic import broadcast_sequences
 from priml.model.init import fill_truncated_normal
 
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-
-    from priml.model.custom_types import RotaryConfig
 
 
 @runtime_checkable
@@ -112,29 +101,6 @@ class GeometricFrequencies:
         base: float = 10_000.0
         """Controls the longest wavelength: period ``2*pi*base^((c-2)/c)``."""
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost nothing: a table of constants, no products and no parameters.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            """
-            del seq_len, batch_size, dtype, kwargs
-            return Cost()
-
     def __init__(self, config: Config) -> None:
         self.base = _validated_base(config.base)
 
@@ -165,29 +131,6 @@ class HuggingFaceFrequencies:
     class Config(Fig["HuggingFaceFrequencies"]):
         base: float = 10_000.0
         """Controls the longest wavelength; HF spells this ``rope_theta``."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost nothing: a table of constants, no products and no parameters.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            """
-            del seq_len, batch_size, dtype, kwargs
-            return Cost()
 
     def __init__(self, config: Config) -> None:
         self.base = _validated_base(config.base)
@@ -319,34 +262,6 @@ class YarnScaling:
             yarn.mscale = from_plain(scaling.get("mscale", 1.0), float)
             yarn.mscale_all_dim = from_plain(scaling.get("mscale_all_dim", 0.0), float)
             return yarn
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the table this rescales; the rescaling itself is constants.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            """
-            return cost(
-                self.inner,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
 
     def __init__(self, config: Config) -> None:
         # NaN is checked separately because it fails EVERY comparison, so
@@ -493,137 +408,6 @@ class RoPE(nn.Module):
         to float32 for products and rounds the result back to the input dtype.
         Matching a reference therefore requires matching its factor precision.
         """
-
-        def rotated_channels(self, channels_head: int) -> int:
-            """Return how many of a head's ``channels_head`` this rotary rotates.
-
-            A scalar width rotates that many; per-axis widths rotate their sum
-            in ``cat`` mode (``[128, 0]`` leaves the second half untouched) and
-            their widest axis in ``sum`` mode, where every table spans the same
-            channels.
-
-            Args:
-              channels_head: Width of the head being rotated; unused, since
-                the config names its own width, but every rotary is asked the
-                same way.
-
-            Returns:
-              channels: Rotated channels per head row.
-
-            """
-            del channels_head
-            axes = self.channels_head
-            if isinstance(axes, int):
-                return axes
-            return max(axes) if self.reduction_mode == "sum" else sum(axes)
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the factors this emits, plus whatever the tables own.
-
-            The attention owner counts applying factors to each query/key head;
-            this config only emits them. Positions and fixed frequencies receive
-            no gradients. A table is costed by its own config -- one per axis,
-            as ``__init__`` builds them -- so a learned table's parameters land
-            here rather than reporting as free.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            """
-            return self._factor_cost(
-                rows=seq_len * batch_size,
-                dtype=resolve_dtype(dtype),
-            ) + self._table_cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-
-        # The position is one ``int64`` read per axis; the frequencies and the factors
-        # are at the batch's dtype.
-        def _factor_cost(self, *, rows: int, dtype: torch.dtype) -> Cost:
-            """Count position products, trigonometric factors, and their scaling."""
-            dt = dtype
-            axes = _axis_channels(
-                self.channels_head,
-                tables=self.frequencies,
-                reduction_mode=self.reduction_mode,
-            )
-            frequencies = sum(axis // 2 for axis in axes)
-            outputs = frequencies if self.reduction_mode == "cat" else max(axes) // 2
-            # ``sum`` mode adds the axes' angles into one row before cos/sin.
-            reduction = (
-                Cost()
-                if self.reduction_mode == "cat"
-                else reduction_cost(
-                    input_elements=frequencies,
-                    output_groups=outputs,
-                    dtype=dt,
-                )
-            ).tile(rows)
-            # Frequencies are shared once; every position performs its own products,
-            # trigonometric maps, and factor scaling.
-            return (
-                traffic(
-                    "primal",
-                    "elementwise",
-                    elements=rows * sum(axis > 0 for axis in axes),
-                    dtype=torch.int64,
-                )
-                + traffic(
-                    "primal",
-                    "elementwise",
-                    elements=frequencies + rows * (frequencies + 8 * outputs),
-                    flops=rows * (frequencies + 4 * outputs),
-                    dtype=dt,
-                )
-                + reduction
-            )
-
-        def _table_cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Sum the frequency tables: one per axis from a template, else each."""
-            tables = self.frequencies
-            if not isinstance(tables, list):
-                axes = _axis_channels(
-                    self.channels_head,
-                    tables=tables,
-                    reduction_mode=self.reduction_mode,
-                )
-                tables = [tables] * len(axes)
-            return sum(
-                (
-                    cost(
-                        table,
-                        seq_len=seq_len,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                    for table in tables
-                ),
-                Cost(),
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -934,48 +718,6 @@ class RoPE(nn.Module):
             raise ValueError(f"Dim {c} must be even.")
 
 
-def rotation_cost(
-    rope: RotaryConfig,
-    *,
-    rows: int,
-    dtype: torch.dtype | None,
-    channels_head: int,
-    heads: int,
-) -> Cost:
-    """Cost applying rotary factors to ``heads`` rows of ``channels_head``.
-
-    The owner of the queries and keys pays this, not the rotary module: the
-    module emits ``(cos, sin)`` once per position, and every head row is then
-    rotated by them. Each rotated channel is two products and one add, both
-    ways. How many channels that is, the rotary config declares through
-    ``rotated_channels(channels_head)``; one that does not cannot be costed.
-
-    Args:
-      rope: The rotary slot's config, with ``rotated_channels``.
-      rows: Rows sharing the factors' reads.
-      dtype: Activation dtype; ``None`` is torch's default.
-      channels_head: Width of each rotated row.
-      heads: Rows rotated per token: query heads plus key heads.
-
-    Returns:
-      cost: Scalar work only; the factors are the rotary module's.
-
-    """
-    channels = rope.rotated_channels(channels_head)
-    rotations = 3 * channels * heads
-    return elementwise_cost(
-        primal=rotations * rows,
-        adjoint=rotations * rows,
-        channels=channels * heads,
-        inputs=6,
-        outputs=3,
-        adjoint_inputs=6,
-        adjoint_outputs=3,
-        rows=rows,
-        dtype=dtype,
-    )
-
-
 def _axis_channels(
     channels_head: int | Sequence[int],
     *,
@@ -1107,75 +849,6 @@ class RoPEMixed(RoPE):
 
         learnable: bool = False
         """Whether per-head frequencies are learnable parameters."""
-
-        @override
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count per-head factors and, when learned, their frequency gradients.
-
-            The adjoint uses saved sine/cosine: two scale products, two
-            derivative products, one merge, then a position product per
-            frequency; the reduction over rows is the primitive's. Attention
-            separately counts gradients into the factors. The tables seed the
-            per-head frequencies once, so they are costed once rather than per
-            head.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            """
-            rows = seq_len * batch_size
-            axes = _axis_channels(
-                self.channels_head,
-                tables=self.frequencies,
-                reduction_mode=self.reduction_mode,
-            )
-            params = self.num_heads * sum(axis // 2 for axis in axes)
-            outputs = (
-                params
-                if self.reduction_mode == "cat"
-                else (self.num_heads * max(axes) // 2)
-            )
-            frequencies = (
-                _learned_frequency_cost(
-                    rows=rows,
-                    outputs=outputs,
-                    params=params,
-                    dtype=dtype,
-                )
-                if self.learnable
-                else Cost(params=params, params_active=params)
-            )
-            # The frequencies' primal work is the factors', counted per head
-            # above; only the parameters and, when learned, the adjoint remain.
-            return (
-                self._factor_cost(rows=rows, dtype=resolve_dtype(dtype)).tile(
-                    self.num_heads,
-                    copies=self.num_heads,
-                )
-                + self._table_cost(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + replace(
-                    frequencies,
-                    cells=frequencies.only("adjoint").cells if self.learnable else {},
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__(config)
@@ -1342,30 +1015,6 @@ def _yarn_apply(
     else:
         m = _yarn_mscale(yarn.factor, yarn.mscale)
     return inv_freq_yarn, m
-
-
-def _learned_frequency_cost(
-    *,
-    rows: int,
-    outputs: int,
-    params: int,
-    dtype: torch.dtype | None,
-) -> Cost:
-    """Count learned frequency gradients over every position without averaging."""
-    dt = resolve_dtype(dtype)
-    return Cost(
-        cells={
-            ("flops", "adjoint", "elementwise", dt): rows * (5 * outputs + params),
-            ("flops", "adjoint", "reduction", dt): params * (rows - 1),
-            ("bytes", "adjoint", "elementwise", dt): nbytes(
-                10 * outputs * rows + params * rows + params,
-                dt,
-            ),
-            ("bytes", "adjoint", "reduction", dt): nbytes(params * rows + params, dt),
-        },
-        params=params,
-        params_active=params,
-    )
 
 
 # Head-major layout preserves the upstream q/k norm weight-gradient reduction order.

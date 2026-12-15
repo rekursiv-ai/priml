@@ -5,10 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from inspect import Parameter, signature
 from pathlib import Path
-from typing import Final, cast, override
+from typing import TYPE_CHECKING, Final, cast, override
 
-import functools
-
+from configgle import Fig
 from torch import Tensor, nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor.parallel import (
@@ -21,37 +20,43 @@ from treekle import from_plain, to_plain
 import pytest
 import torch
 
-from priml.cost import cost, map_cost, set_cost
+from priml.cost import cost
 from priml.math.linear import cast_parameters_to_input
 from priml.math.probability import weyl_randn
 from priml.model.conv import Conv1d, SequenceConv1d
 from priml.model.init import kaiming_uniform, unit_fan_in_uniform
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
+from priml.model.special import Activation
 from priml.model.swiglu import (
     SwiGLU,
     SwiGLUReluSquared,
     elu,
     gelu,
+    gelu_tanh,
     relu,
     relu_squared,
     shifted_relu_squared,
     sigmoid,
     silu,
+    softplus,
+    tanh,
 )
 from priml.testing import golden
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
+
+
+if TYPE_CHECKING:
+    from priml.math.custom_types import TensorFn
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_exact_gelu_keeps_native_values_gradients_and_attached_cost(
-    dtype: torch.dtype,
-) -> None:
+def test_exact_gelu_keeps_native_values_and_gradients(dtype: torch.dtype) -> None:
     value = torch.tensor([-12.0, -3.0, -0.125, -0.0, 0.125, 2.0, 11.0], dtype=dtype)
     left, right = value.clone().requires_grad_(), value.clone().requires_grad_()
     got, want = gelu(left), nn.functional.gelu(right)
@@ -61,21 +66,74 @@ def test_exact_gelu_keeps_native_values_gradients_and_attached_cost(
         torch.autograd.grad(got.sum(), left)[0],
         torch.autograd.grad(want.sum(), right)[0],
     )
-    execution = cost(gelu, channels=value.numel(), dtype=dtype)
-    assert execution["flops", "primal"].sum() == 5 * value.numel()
-    assert execution["flops", "adjoint"].sum() == 11 * value.numel()
     assert from_plain(to_plain(gelu), object, allow_imports=True) is gelu
 
 
-def test_elu_keeps_native_values_and_attached_cost() -> None:
+def test_tanh_gelu_matches_its_formula_and_gradient() -> None:
+    value = torch.tensor([-3.0, -0.125, 0.0, 0.125, 2.0], dtype=torch.float64)
+    left = value.clone().requires_grad_()
+    scale = torch.tensor(2 / torch.pi, dtype=torch.float64).sqrt()
+    squashed = torch.tanh(scale * (value + 0.044715 * value**3))
+    got = gelu_tanh(left)
+    torch.testing.assert_close(got, 0.5 * value * (1 + squashed))
+    assert not torch.equal(got, gelu(value))
+    slope = scale * (1 + 3 * 0.044715 * value**2)
+    torch.testing.assert_close(
+        torch.autograd.grad(got.sum(), left)[0],
+        0.5 * ((1 + squashed) + value * (1 - squashed * squashed) * slope),
+    )
+    assert from_plain(to_plain(gelu_tanh), object, allow_imports=True) is gelu_tanh
+
+
+def test_tanh_keeps_native_values_and_gradient() -> None:
+    value = torch.tensor([-3.0, -0.125, 0.0, 2.0], dtype=torch.float64)
+    left = value.clone().requires_grad_()
+    got = tanh(left)
+    assert torch.equal(got, torch.tanh(value))
+    torch.testing.assert_close(
+        torch.autograd.grad(got.sum(), left)[0],
+        1 - torch.tanh(value) * torch.tanh(value),
+    )
+
+
+def test_softplus_keeps_native_values_and_gradient() -> None:
+    """Above the threshold of twenty the map is the identity."""
+    value = torch.tensor([-3.0, -0.125, 0.0, 2.0, 20.0, 25.0], dtype=torch.float64)
+    left = value.clone().requires_grad_()
+    got = softplus(left)
+    exponential = torch.exp(value)
+    linear = value > 20
+    torch.testing.assert_close(
+        got,
+        torch.where(linear, value, torch.log1p(exponential)),
+    )
+    torch.testing.assert_close(
+        torch.autograd.grad(got.sum(), left)[0],
+        torch.where(linear, torch.ones_like(value), exponential / (exponential + 1)),
+    )
+    assert got[-1] == value[-1]
+    assert got[-2] != value[-2]
+    assert from_plain(to_plain(softplus), object, allow_imports=True) is softplus
+
+
+@pytest.mark.parametrize("function", [gelu, gelu_tanh, tanh, silu, softplus])
+def test_an_activation_module_traces_and_follows_its_input_device(
+    function: TensorFn,
+) -> None:
+    config = Activation.Config()
+    config.channels_in = 4
+    config.act = function
+    value = torch.randn(2, 3, 4, requires_grad=True)
+    assert cost(config, value).params == 0
+    assert_forward_placed(config.copy_tree().finalize().make(), value)
+
+
+def test_elu_keeps_native_values() -> None:
     value = torch.tensor([-3.0, -0.125, 0.0, 2.0])
     assert torch.equal(elu(value), nn.functional.elu(value))
-    execution = cost(elu, channels=value.numel(), dtype=torch.float32)
-    assert execution["flops", "primal"].sum() == 3 * value.numel()
-    assert execution["flops", "adjoint"].sum() == 3 * value.numel()
 
 
-def test_costed_activation_round_trips_as_an_imported_function() -> None:
+def test_activation_round_trips_as_an_imported_function() -> None:
     encoded = to_plain(silu)
     decoded = from_plain(encoded, object, allow_imports=True)
 
@@ -94,7 +152,13 @@ def test_projection_slots_infer_each_boundary_and_middle_width() -> None:
     assert (resolved.up_proj.channels_in, resolved.up_proj.channels_out) == (3, 10)
     assert (resolved.down_proj.channels_in, resolved.down_proj.channels_out) == (5, 4)
     assert resolved.middle.channels_in == resolved.middle.channels_out == 5
-    with pytest.raises(NotImplementedError, match="injected middle"):
+    with pytest.raises(
+        NotImplementedError,
+        match=(
+            r"^SwiGLU tensor parallelism does not support an injected middle "
+            r"module \(its sequence/channel layout is not sharded\)\.$"
+        ),
+    ):
         config.make().tensor_parallel_style()
 
 
@@ -300,6 +364,8 @@ def test_ffn_depth_scales_up_proj_init() -> None:
         init_weight_out=kaiming_uniform,
     ).make()
     assert deep.up_proj.depth_index == ((3, 4),)
+    assert deep.down_proj.depth_index == ((3, 4),)
+    assert deep.depth_index == ((3, 4),)
     # depth_index=((3, 4),) scales kaiming by 1/sqrt(4)=0.5 vs unscaled depth_index=().
     ratio = deep.up_proj.weight.std().item() / shallow.up_proj.weight.std().item()
     assert abs(ratio - 0.5) < 0.05, f"ratio={ratio:.3f}"
@@ -485,6 +551,47 @@ def test_relu_squared_norm_forward_and_gradients(gate: bool, split: bool) -> Non
     assert torch.equal(ffn.norm.weight, torch.ones(4))
 
 
+def test_swiglu_keeps_its_configured_shard_style() -> None:
+    config = SwiGLU.Config()
+    config.channels_in = 3
+    config.channels_hidden = 4
+    config.shard = "colwise"
+    assert config.make().shard == "colwise"
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.bfloat16])
+def test_split_gate_projection_casts_its_parameters_to_the_input(
+    dtype: torch.dtype,
+) -> None:
+    """Split mode reads the fused weight and bias at the input's dtype.
+
+    A wider input needs the weight cast up; a narrower one needs the bias
+    cast down, or the sum promotes back to the bias's dtype.
+    """
+    config = SwiGLU.Config()
+    config.channels_in = 4
+    config.channels_hidden = 3
+    config.channels_out = 5
+    config.bias = True
+    config.split_gate_projection = True
+    config.down_proj = Linear.Config()
+    config.down_proj.bias = True
+    config.down_proj.linear_fn = cast_parameters_to_input
+    ffn = config.make()
+    x = torch.randn(2, 6, 4, dtype=dtype)
+    weight = ffn.up_proj.weight.to(dtype)
+    bias = ffn.up_proj.bias
+    assert bias is not None
+    with torch.no_grad():
+        bias.copy_(torch.arange(1, 7) / 8)
+    gate = torch.matmul(x, weight[:3].T) + bias[:3].to(dtype)
+    hidden = torch.matmul(x, weight[3:].T) + bias[3:].to(dtype)
+    expected = ffn.down_proj(ffn.act(gate) * hidden)
+    actual = ffn(x)
+    assert actual.dtype == dtype
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_split_gate_projection_matches_its_separate_biased_matmuls() -> None:
     """Split mode must reuse each half of the fused weight and bias exactly."""
     ffn = SwiGLU.Config(
@@ -498,6 +605,8 @@ def test_split_gate_projection_matches_its_separate_biased_matmuls() -> None:
     weight = ffn.up_proj.weight
     bias = ffn.up_proj.bias
     assert bias is not None
+    with torch.no_grad():
+        bias.copy_(torch.arange(1, 7) / 8)
     gate = torch.matmul(x, weight[:3].T) + bias[:3]
     hidden = torch.matmul(x, weight[3:].T) + bias[3:]
     expected = ffn.down_proj(ffn.act(gate) * hidden)
@@ -700,153 +809,94 @@ def test_the_gradient_is_a_rectifier() -> None:
     torch.testing.assert_close(x.grad, 2 * torch.relu(x.detach()), rtol=0, atol=0)
 
 
-def test_a_bare_function_activation_is_refused_by_cost() -> None:
-    config = SwiGLU.Config(channels_in=4, channels_hidden=3)
-    config.act = torch.nn.functional.gelu
-    with pytest.raises(TypeError, match="gelu has no cost"):
-        config.finalize().cost(seq_len=1, batch_size=1, dtype=None)
-
-
-def test_a_partial_of_a_priced_activation_prices_like_its_base() -> None:
-    config = SwiGLUReluSquared.Config(channels_in=4, channels_hidden=3)
-    plain = config.copy_tree().finalize().cost(seq_len=2, batch_size=1, dtype=None)
-    config.act = functools.partial(shifted_relu_squared, threshold=0.75)
-    shifted = config.finalize().cost(seq_len=2, batch_size=1, dtype=None)
-    # One subtract per hidden element forward; the shift is constant backward.
-    assert (
-        shifted["flops", "primal", "elementwise"].sum()
-        - plain["flops", "primal", "elementwise"].sum()
-        == 3 * 2
-    )
-    assert shifted["flops", "adjoint"] == plain["flops", "adjoint"]
-
-
 def test_a_gate_norm_needs_an_activation_that_factors() -> None:
     config = SwiGLU.Config(channels_in=4, channels_hidden=3)
     config.norm = RMSNorm.Config()
-    config.act = _costed_identity
-    with pytest.raises(KeyError, match="_costed_identity"):
+    config.act = gelu
+    with pytest.raises(KeyError, match="gelu"):
         config.finalize().make()
 
 
-def test_swiglu_cost_is_both_projections() -> None:
-    """Gated: up_proj is twice the hidden width; the gate itself is elementwise."""
-    cost = assert_cost_matches_torch(
-        SwiGLU.Config(16, channels_hidden=32, round_to=1),
-        build_input=lambda: torch.randn(3, 16, requires_grad=True),
-        seq_len=3,
-        batch_size=1,
-        dtype=None,
-    )
-    up, down = 16 * 64, 32 * 16
-    assert cost["flops", "primal", "matmul"].sum() == 2 * 3 * (up + down)
-    assert cost["flops", "adjoint", "matmul"].sum() == 4 * 3 * (up + down)
-    assert cost.params == up + down
-    # SiLU (5), one gating product (1) per hidden channel; twice the products
-    # and the sigmoid's derivative (5) in the adjoint.
-    assert cost["flops", "primal", "elementwise"].sum() == 3 * 6 * 32
-    assert cost["flops", "adjoint", "elementwise"].sum() == 3 * 7 * 32
-    assert cost["bytes", "primal", "elementwise"].sum() == 3 * 4 * (2 + 3) * 32
-    assert cost["bytes", "adjoint", "elementwise"].sum() == 3 * 4 * (3 + 6) * 32
-
-
-def test_swiglu_cost_includes_injected_projections_and_middle() -> None:
-    config = SwiGLU.Config(channels_in=4, channels_hidden=3, channels_out=5)
-    config.up_proj = Linear.Config(channels_in=4, channels_out=6, bias=True)
-    config.middle = SequenceConv1d.Config(
-        conv=Conv1d.Config(
-            channels_in=3,
-            channels_out=3,
-            kernel_size=2,
-            padding=1,
-            bias=True,
+@pytest.mark.parametrize(
+    ("config", "shape"),
+    [
+        (SwiGLU.Config(16, channels_hidden=32, round_to=1), (3, 16)),
+        (SwiGLUReluSquared.Config(16, channels_hidden=32, round_to=1), (3, 16)),
+        (
+            SwiGLU.Config(
+                3,
+                channels_hidden=4,
+                channels_out=6,
+                bias=True,
+                split_gate_projection=True,
+            ),
+            (2, 5, 3),
         ),
-    )
-    config.down_proj = Linear.Config(channels_in=3, channels_out=5, bias=True)
-
-    model_cost = config.finalize().cost(seq_len=4, batch_size=2, dtype=None)
-
-    expected_parameters = 6 * 4 + 6 + 3 * 3 * 2 + 3 + 5 * 3 + 5
-    assert model_cost.params == expected_parameters
-    assert model_cost["flops", "primal", "matmul"].sum() == (
-        2 * 8 * 4 * 6 + 2 * 2 * 3 * 3 * 2 * 5 + 2 * 8 * 3 * 5
-    )
-
-
-@set_cost(
-    map_cost(
-        primal=1,
-        adjoint=2,
-        inputs=1,
-        outputs=1,
-        adjoint_inputs=2,
-        adjoint_outputs=1,
-    ),
+        (
+            SwiGLU.Config(
+                16,
+                channels_hidden=32,
+                round_to=1,
+                norm=RMSNorm.Config(elementwise_affine=True),
+            ),
+            (3, 16),
+        ),
+        (
+            SwiGLU.Config(
+                4,
+                channels_hidden=3,
+                channels_out=5,
+                up_proj=Linear.Config(4, 6, bias=True),
+                middle=SequenceConv1d.Config(
+                    conv=Conv1d.Config(3, 3, kernel_size=2, padding=1, bias=True),
+                ),
+                down_proj=Linear.Config(3, 5, bias=True),
+            ),
+            (2, 3, 4),
+        ),
+    ],
+    ids=["gated", "ungated", "split_gate", "gate_norm", "injected"],
 )
-def _costed_identity(value: Tensor) -> Tensor:
-    return value
+def test_swiglu_traces_and_follows_its_input_device(
+    config: SwiGLU.Config,
+    shape: tuple[int, ...],
+) -> None:
+    module = config.copy_tree().finalize().make()
+    tokens = torch.randn(*shape, requires_grad=True)
+    assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, tokens)
 
 
-def test_custom_activation_cost_keeps_the_gate_product() -> None:
+def test_finalize_sizes_a_middle_that_derives_no_width_of_its_own() -> None:
+    class FixedWidth(nn.Module):
+        """A mixer whose config takes both widths as given and derives neither."""
+
+        class Config(Fig["FixedWidth"]):
+            channels_in: int = -1
+            """Width entering the mixer."""
+
+            channels_out: int = -1
+            """Width leaving the mixer."""
+
+        def __init__(self, config: Config) -> None:
+            del config
+            super().__init__()
+
+        def reset_parameters(self) -> None:
+            """Nothing to reset."""
+
+        @override
+        def forward(self, x: Tensor, **kwargs: object) -> Tensor:
+            del kwargs
+            return x
+
     config = SwiGLU.Config()
-    config.channels_in = 4
-    config.channels_hidden = 3
-    config.act = _costed_identity
-    result = config.finalize().cost(seq_len=1, batch_size=1, dtype=torch.bfloat16)
-    assert result["flops", "primal", "elementwise"].sum() == (1 + 1) * 3
-    assert result["flops", "adjoint", "elementwise"].sum() == (2 + 2) * 3
-    # The activation reads and writes its row; the gate product reads two, writes one.
-    assert result["bytes", "primal", "elementwise"].sum() == 2 * (2 + 3) * 3
-    assert result["bytes", "adjoint", "elementwise"].sum() == 2 * (3 + 6) * 3
-
-
-def test_split_gate_cost_reads_input_for_each_projection() -> None:
-    config = SwiGLU.Config()
-    config.channels_in = 4
-    config.channels_hidden = 3
-    fused = (
-        config.copy_tree()
-        .finalize()
-        .cost(seq_len=2, batch_size=1, dtype=torch.bfloat16)
-    )
-    config.split_gate_projection = True
-    split = config.finalize().cost(seq_len=2, batch_size=1, dtype=torch.bfloat16)
-    assert split["flops", "primal"].sum() == fused["flops", "primal"].sum()
-    assert split["flops", "adjoint"].sum() == fused["flops", "adjoint"].sum()
-    assert (
-        split["bytes", "primal", "matmul"].sum()
-        == fused["bytes", "primal", "matmul"].sum() + 2 * 2 * 4
-    )
-    assert (
-        split["bytes", "adjoint", "matmul"].sum()
-        == fused["bytes", "adjoint", "matmul"].sum() + 2 * 2 * 2 * 4
-    )
-
-
-def test_ungated_cost_has_a_single_width_up_proj() -> None:
-    cost = assert_cost_matches_torch(
-        SwiGLUReluSquared.Config(16, channels_hidden=32, round_to=1),
-        build_input=lambda: torch.randn(3, 16, requires_grad=True),
-        seq_len=3,
-        batch_size=1,
-        dtype=None,
-    )
-    assert cost.params == 16 * 32 + 32 * 16
-    assert cost["bytes", "primal", "elementwise"].sum() == 3 * 4 * 4 * 32
-    assert cost["bytes", "adjoint", "elementwise"].sum() == 3 * 4 * 6 * 32
-
-
-def test_swiglu_cost_includes_a_gate_norm() -> None:
-    config = SwiGLU.Config(16, channels_hidden=32, round_to=1)
-    config.norm = RMSNorm.Config(elementwise_affine=True)
-    cost = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(3, 16, requires_grad=True),
-        seq_len=3,
-        batch_size=1,
-        dtype=None,
-    )
-    assert cost.params == 16 * 64 + 32 * 16 + 32
+    config.channels_in = 3
+    config.channels_hidden = 4
+    config.middle = FixedWidth.Config()
+    finalized = config.copy_tree().finalize()
+    assert isinstance(finalized.middle, FixedWidth.Config)
+    assert (finalized.middle.channels_in, finalized.middle.channels_out) == (4, 4)
 
 
 class _EmptyResettableNorm(nn.Sequential):

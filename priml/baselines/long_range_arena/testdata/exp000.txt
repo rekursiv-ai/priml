@@ -25,12 +25,7 @@ ListOpsLoop.Config(
                 eps=1e-09,
                 weight_decay=0.1
             ),
-            loss=SimpleLoss.Config(
-                loss_fn=priml.loss.simple_loss.bce_with_logits,
-                target_key='label',
-                kwargs={'reduction': 'none'},
-                channels_out=-1
-            ),
+            loss=WeightedCrossEntropy.Config(),
             accumulate_grad_batches=1,
             drop_partial_accumulation_on_epoch_end=True,
             train_budget_steps=5_000,

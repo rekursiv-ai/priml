@@ -27,7 +27,6 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost
 from priml.math.basic import ceil_multiple
 from priml.model.attention.attention import Attention
 from priml.model.attention.rope import RoPE
@@ -37,7 +36,7 @@ from priml.model.init import InitFn, corrected_fan_in_normal, kaiming_uniform
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
 from priml.model.prefix import SparsePuzzleEmbedding
-from priml.model.swiglu import SwiGLU, silu
+from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 
 
@@ -284,91 +283,6 @@ class ConvSwiGLU(nn.Module):
             if isinstance(self.norm, ChannelsIn) and self.norm.channels_in == -1:
                 self.norm.channels_in = self.channels_hidden  # pyrefly: ignore[attribute-assign-on-never] -- pyrefly narrows isinstance(Optional, Protocol) to Never.
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the gated projections, the short window, and its SiLU.
-
-            The gate and projections are :class:`SwiGLU`'s with the same widths.
-            :func:`depthwise_shift` runs the window as ``kernel_size`` shifted
-            taps, so it is elementwise work; :func:`depthwise_conv` runs one
-            depthwise convolution over the padded sequence.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, unread.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del kwargs
-            gated = SwiGLU.Config(
-                channels_in=self.channels_in,
-                channels_out=self.channels_out,
-                channels_hidden=self.channels_hidden,
-                bias=self.bias,
-                norm=self.norm,
-            )
-            hidden = self.channels_hidden
-            rows = seq_len * batch_size
-            if self.short_conv is depthwise_shift:
-                tap = elementwise_cost(
-                    primal=hidden * rows,
-                    adjoint=2 * hidden * rows,
-                    channels=hidden,
-                    params=hidden,
-                    rows=rows,
-                    dtype=dtype,
-                )
-                combine = elementwise_cost(
-                    primal=(self.kernel_size - 1) * hidden * rows,
-                    adjoint=(self.kernel_size - 1) * hidden * rows,
-                    channels=(self.kernel_size - 1) * hidden,
-                    inputs=2,
-                    rows=rows,
-                    dtype=dtype,
-                )
-                conv_bias = elementwise_cost(
-                    primal=hidden * rows,
-                    adjoint=hidden * rows,
-                    channels=hidden,
-                    params=hidden,
-                    rows=rows,
-                    dtype=dtype,
-                )
-                window = tap.tile(self.kernel_size, copies=self.kernel_size)
-                window += combine + conv_bias
-            else:
-                pad = (
-                    self.kernel_size - 1 if self.causal else 2 * (self.kernel_size // 2)
-                )
-                window = cost(
-                    Conv1d.Config(
-                        channels_in=hidden,
-                        channels_out=hidden,
-                        kernel_size=self.kernel_size,
-                        padding=0,
-                        groups=hidden,
-                        bias=True,
-                    ),
-                    input_grid=seq_len + pad,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            return (
-                cost(gated, seq_len=seq_len, batch_size=batch_size, dtype=dtype)
-                + window
-                + cost(silu, channels=hidden * rows, dtype=dtype)
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

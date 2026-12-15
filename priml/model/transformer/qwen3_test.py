@@ -19,6 +19,7 @@ import pytest
 import torch
 
 from priml import hub
+from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.rope import (
@@ -36,7 +37,7 @@ from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3 import Qwen3, remap_hf_state_dict
 from priml.model.transformer.transformer import Transformer, head_is_tied
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -98,13 +99,9 @@ def test_qwen3_bfb() -> None:
 
 
 @pytest.mark.parametrize("tie_embeddings", [False, True])
-def test_qwen3_cost_matches_torch(tie_embeddings: bool) -> None:
-    """Every projection, the GQA products, and the head are torch's whole count.
-
-    The fused CPU SDPA op is not in ``FlopCounterMode``'s registry, so the
-    naive kernel makes the same two products countable. A tied head borrows
-    the table, so it adds a matmul and no parameters.
-    """
+def test_qwen3_traces_on_meta_and_places_on_the_accelerator(
+    tie_embeddings: bool,
+) -> None:
     config = Qwen3.Config.from_hf(
         hf_config(
             vocab_size=32,
@@ -119,14 +116,10 @@ def test_qwen3_cost_matches_torch(tie_embeddings: bool) -> None:
     )
     config.channels_out = 32
     attn(config).attn_kernel = SdpaNaive.Config()
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randint(0, 32, (3, 5)),
-        seq_len=5,
-        batch_size=3,
-        dtype=None,
-    )
-    assert analytical.bytes_state == 4 * 2 * 2 * 8  # Two KV heads cached per layer.
+    module = config.make()
+    tokens = torch.randint(0, 32, (3, 5))
+    assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, tokens)
 
 
 def synth_hf_state_dict(cfg: Qwen3.Config) -> dict[str, Tensor]:
@@ -453,6 +446,11 @@ class TestSlots:
         block = RMSNorm.Config()
         cfg._size_block(block)
         assert block.channels_in == cfg.channels_in
+
+    def test_sizing_writes_the_model_width_into_the_attention_and_the_ffn(self):
+        cfg = Qwen3.Config.from_hf(hf_config())
+        cfg._size_block(_block(cfg))
+        assert (attn(cfg).channels_in, ffn(cfg).channels_in) == (64, 64)
 
 
 class TestLoad:

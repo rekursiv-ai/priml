@@ -13,7 +13,8 @@ from priml.baselines.mlsbench.dl.pooling.pools import (
     GlobalMaxPool,
 )
 from priml.baselines.mlsbench.dl.vision.model import GlobalAvgPool, ResNet
-from priml.testing.cost import assert_cost_matches_torch
+from priml.cost import cost
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -87,28 +88,23 @@ def test_parameter_free_pools_hold_no_parameters(
     ],
     ids=["max", "gem", "avg_max", "avg"],
 )
-def test_every_pool_costs_what_it_owns_and_issues_no_matmul(
+def test_every_pool_traces_and_makes_its_tensors_on_the_inputs_device(
     config: Makeable[torch.nn.Module],
     params: int,
 ) -> None:
-    channels, height, width = SHAPE[1:]
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.rand(SHAPE, requires_grad=True),
-        channels=channels,
-        seq_len=height * width,
-        batch_size=SHAPE[0],
-        dtype=None,
-    )
-    assert analytical.params == params
-    assert analytical["flops", "primal", "matmul"].sum() == 0
+    x = torch.rand(SHAPE, requires_grad=True)
+    pool = config.make()
+    assert cost(config, x).params == sum(p.numel() for p in pool.parameters())
+    assert cost(config, x).params == params
+    assert_forward_placed(pool, x)
 
 
-def test_resnet_cost_follows_its_pool_slot() -> None:
-    model = ResNet.Config(channels_in=3, channels_out=5, blocks_per_stage=(1, 1, 1))
-    baseline = model.cost(batch_size=2, dtype=None)
-    model.pool = GeneralizedMeanPool.Config()
-    assert model.cost(batch_size=2, dtype=None).params == baseline.params + 1
+def test_resnet_traces_with_a_parameterized_pool_in_its_slot() -> None:
+    config = ResNet.Config(channels_in=3, channels_out=5, blocks_per_stage=(1, 1, 1))
+    config.channels_hidden = (4, 6, 8)
+    config.pool = GeneralizedMeanPool.Config()
+    model = config.make()
+    assert cost(config, features()).params == sum(p.numel() for p in model.parameters())
 
 
 if __name__ == "__main__":

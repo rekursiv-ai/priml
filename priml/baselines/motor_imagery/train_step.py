@@ -9,7 +9,6 @@ from torch import Tensor
 
 import torch
 
-from priml.cost import Cost, set_cost, traffic
 from priml.train.train_step import TrainStep
 
 
@@ -17,50 +16,6 @@ if TYPE_CHECKING:
     from priml.train.custom_types import TrainStepOutput
 
 
-def _off_target_cost(
-    *,
-    dtype: torch.dtype | None,
-    channels_out: int,
-    weighted: bool,
-    rescale: int,
-) -> Cost:
-    """Cost log-softmax and the dense detached target distribution of one row."""
-    del weighted
-    if channels_out == -1:
-        raise ValueError(
-            "cross_entropy_off_target is costed per row of channels_out classes; "
-            "set channels_out on the loss config.",
-        )
-    c = channels_out
-    return (
-        traffic(
-            "primal",
-            "elementwise",
-            elements=13 * c + 4,
-            flops=5 * c + 1,
-            dtype=dtype,
-        )
-        + traffic(
-            "primal",
-            "reduction",
-            elements=3 * (c + 1),
-            flops=3 * (c - 1),
-            dtype=dtype,
-        )
-        + traffic("primal", "selection", elements=1, dtype=torch.int64)
-        + traffic("primal", "selection", elements=1, dtype=dtype)
-        + traffic(
-            "adjoint",
-            "elementwise",
-            elements=8 * c + 1 + 2 * rescale,
-            flops=4 * c + rescale,
-            dtype=dtype,
-        )
-        + traffic("adjoint", "reduction", elements=c + 1, flops=c - 1, dtype=dtype)
-    )
-
-
-@set_cost(_off_target_cost)
 def cross_entropy_off_target(
     input: Tensor,
     target: Tensor,

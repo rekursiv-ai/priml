@@ -29,15 +29,6 @@ from treekle import from_plain
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    matmul_cost,
-    reduction_cost,
-    resolve_dtype,
-    traffic,
-)
 from priml.math.basic import ceil_multiple
 from priml.math.pixel import rgb2float
 from priml.model.ae.checkpoint import (
@@ -50,8 +41,7 @@ from priml.model.ae.checkpoint import (
 )
 from priml.model.ae.distribution import PointMass
 from priml.model.ae.latent_norm import ChannelLatentStats, LatentNormalizer
-from priml.model.attention.kernel import attention_kernel_cost
-from priml.model.conv import Conv2d, conv_cost
+from priml.model.conv import Conv2d
 from priml.model.linear import Linear
 from priml.model.norm import LayerNorm, RMSNorm
 from priml.model.swiglu import SwiGLU
@@ -167,96 +157,6 @@ class Encoder(nn.Module):
         )
         """Published safetensors; only ``trunk.*`` is read. ``None`` keeps the random init."""
 
-        def cost(
-            self,
-            *,
-            input_grid: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            dtype_autocast: torch.dtype | None = None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one forward and backward on ``[batch_size, 3, S, S]``.
-
-            Under autocast the products, attention, and MLP run in
-            ``dtype_autocast``; the CLS token, residual stream, and norms stay
-            in ``dtype``.
-
-            Args:
-              input_grid: Image side ``S``.
-              batch_size: Images per invocation.
-              dtype: The weights' dtype; ``None`` is torch's default.
-              dtype_autocast: The autocast dtype; ``None`` runs all in ``dtype``.
-              **kwargs: The open bus, unread.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            Raises:
-              ValueError: ``input_grid`` is not a multiple of ``patch_size``.
-
-            """
-            del kwargs
-            if input_grid % self.patch_size:
-                raise ValueError(
-                    f"input_grid {input_grid} must be divisible by "
-                    f"patch_size {self.patch_size}.",
-                )
-            side = input_grid // self.patch_size
-            width = self.channels_hidden
-            compute = dtype if dtype_autocast is None else dtype_autocast
-            patch_embed = conv_cost(
-                channels_in=3,
-                channels_out=width,
-                kernel_size=self.patch_size,
-                ndim=2,
-                groups=1,
-                bias=True,
-                input_grid=(input_grid, input_grid),
-                batch_size=batch_size,
-                stride=self.patch_size,
-                padding=0,
-                dtype=compute,
-            )
-            # ``cls_token + 0 * mask_token``: two maps over one row owning both
-            # tokens. Back, the mask token's gradient is the zero product and the
-            # class token's is the expanded batch summed.
-            class_token = elementwise_cost(
-                primal=2 * width,
-                adjoint=width,
-                channels=width,
-                params=2 * width,
-                inputs=1,
-                outputs=2,
-                adjoint_inputs=1,
-                adjoint_outputs=1,
-                dtype=dtype,
-            ) + reduction_cost(
-                input_elements=batch_size * width,
-                output_groups=width,
-                dtype=dtype,
-                phase="adjoint",
-            )
-            blocks = _transformer_cost(
-                norm_config=RMSNorm.Config(width, eps=1e-5, elementwise_affine=True),
-                channels=width,
-                heads=self.heads,
-                expansion=self.expansion,
-                num_layers=self.num_layers,
-                side=side,
-                prefix=1,
-                batch_size=batch_size,
-                dtype=compute,
-                dtype_stream=dtype,
-            )
-            bottleneck = matmul_cost(
-                channels_in=width,
-                channels_out=self.channels_out,
-                rows=batch_size * side * side,
-                dtype=compute,
-            )
-            return patch_embed + class_token + blocks + bottleneck
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         if config.channels_out == config.channels_hidden:
@@ -347,67 +247,6 @@ class Decoder(nn.Module):
             default_factory=lambda: published_weights("large"),
         )
         """Published safetensors; only ``pixel_decoder.*`` is read. ``None`` keeps the random init."""
-
-        def cost(
-            self,
-            *,
-            input_grid: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one forward and backward on ``[batch_size, channels_in, s, s]``.
-
-            Args:
-              input_grid: Latent side ``s``.
-              batch_size: Latents per invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, unread.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del kwargs
-            width = self.channels_hidden
-            grid = (input_grid, input_grid)
-            proj_in = conv_cost(
-                channels_in=self.channels_in,
-                channels_out=width,
-                kernel_size=1,
-                ndim=2,
-                groups=1,
-                bias=True,
-                input_grid=grid,
-                batch_size=batch_size,
-                padding=0,
-                dtype=dtype,
-            )
-            blocks = _transformer_cost(
-                norm_config=LayerNorm.Config(width, eps=1e-6, elementwise_affine=True),
-                channels=width,
-                heads=self.heads,
-                expansion=self.expansion,
-                num_layers=self.num_layers,
-                side=input_grid,
-                prefix=0,
-                batch_size=batch_size,
-                dtype=dtype,
-                dtype_stream=dtype,
-            )
-            proj_out = conv_cost(
-                channels_in=width,
-                channels_out=3 * self.upscale_factor**2,
-                kernel_size=1,
-                ndim=2,
-                groups=1,
-                bias=True,
-                input_grid=grid,
-                batch_size=batch_size,
-                padding=0,
-                dtype=dtype,
-            )
-            return proj_in + blocks + proj_out
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -572,93 +411,6 @@ class VTP(nn.Module):
                 raise ValueError("VTP.Config needs an encoder or a decoder.")
             side = self.image_size // self.decoder.upscale_factor
             return self.decoder.channels_in, side, side
-
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one ``decode(encode(image).mode())`` round trip at ``image_size``.
-
-            Forward only; the parameters are still owned.
-
-            Args:
-              batch_size: Images per invocation.
-              dtype: The weights' dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to both halves.
-
-            Returns:
-              cost: Primal integer FLOPs and logical bytes.
-
-            """
-            if self.encoder is None or self.decoder is None:
-                raise ValueError("VTP.Config.cost prices both halves; one is None.")
-            channels, side, _ = self.latent_shape()
-            full = cost(
-                self.encoder,
-                **{
-                    **kwargs,
-                    "input_grid": self.image_size,
-                    "batch_size": batch_size,
-                    "dtype": dtype,
-                    "dtype_autocast": self.dtype_autocast,
-                },
-            ) + cost(
-                self.decoder,
-                **{
-                    **kwargs,
-                    "input_grid": side,
-                    "batch_size": batch_size,
-                    "dtype": dtype,
-                },
-            )
-            autocast = self.dtype_autocast
-            if autocast is not None and autocast != resolve_dtype(dtype):
-                latents = batch_size * channels * side * side
-                full += traffic(
-                    "primal",
-                    kernel="elementwise",
-                    elements=latents,
-                    dtype=autocast,
-                ) + traffic(
-                    "primal",
-                    kernel="elementwise",
-                    elements=latents,
-                    dtype=dtype,
-                )
-            pixels = batch_size * 3 * self.image_size**2
-            stats = len(self.pixel_mean)
-            # Each map reads the image and writes it once; the subtracted or divided
-            # maps also read one statistic per channel.
-            pixel_maps = (
-                traffic(
-                    "primal",
-                    kernel="elementwise",
-                    elements=pixels,
-                    dtype=torch.uint8,
-                )
-                + traffic(
-                    "primal",
-                    kernel="elementwise",
-                    elements=7 * pixels + 2 * stats,
-                    flops=3 * pixels,
-                    dtype=torch.float32,
-                )
-                + traffic(
-                    "primal",
-                    kernel="elementwise",
-                    elements=6 * pixels + 2 * stats,
-                    flops=4 * pixels,
-                    dtype=torch.float32,
-                )
-            )
-            return Cost(
-                cells=(full.only("primal") + pixel_maps).cells,
-                params=full.params,
-                params_active=full.params_active,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -963,11 +715,6 @@ def _reject_unsupported(config: Mapping[str, object]) -> None:
             raise ValueError(f"{name} (LayerScale) is unsupported.")
 
 
-def _swiglu_channels_hidden(channels_nominal: int) -> int:
-    """Return SwiGLU's hidden width: 2/3 of nominal, rounded up to a multiple of 8."""
-    return ceil_multiple(int(channels_nominal * 2 / 3), multiple=8)
-
-
 class _Rotary(nn.Module):
     """Axial 2D rotary angles over coordinates normalized per side to ``[-1, 1]``.
 
@@ -1059,7 +806,10 @@ class _Block(nn.Module):
         self.norm2 = norm()
         self.mlp = SwiGLU.Config(
             width,
-            channels_hidden=_swiglu_channels_hidden(int(width * expansion)),
+            channels_hidden=ceil_multiple(
+                int(int(width * expansion) * 2 / 3),
+                multiple=8,
+            ),
             bias=True,
         ).make()
 
@@ -1067,143 +817,3 @@ class _Block(nn.Module):
     def forward(self, x: Tensor, rope: tuple[Tensor, Tensor]) -> Tensor:
         x = x + self.attn(self.norm1(x), rope=rope)
         return x + self.mlp(self.norm2(x))
-
-
-# The sequence is ``prefix`` unrotated tokens then the ``side ** 2`` grid. Each block is
-# two norms, the biased ``qkv`` and ``proj`` projections, the rotation, the two
-# attention products, the biased SwiGLU, and two residual adds; the rotary table is
-# built once and shared by every block. The norms and residual adds run in
-# ``dtype_stream``, the rest in ``dtype``.
-def _transformer_cost(
-    *,
-    norm_config: RMSNorm.Config | LayerNorm.Config,
-    channels: int,
-    heads: int,
-    expansion: float,
-    num_layers: int,
-    side: int,
-    prefix: int,
-    batch_size: int,
-    dtype: torch.dtype | None,
-    dtype_stream: torch.dtype | None,
-) -> Cost:
-    """Cost the rotary table, ``num_layers`` blocks, and the final norm."""
-    patches = side * side
-    tokens = patches + prefix
-    rows = batch_size * tokens
-    channels_head = channels // heads
-    ffn = SwiGLU.Config(
-        channels,
-        channels_out=channels,
-        channels_hidden=_swiglu_channels_hidden(int(channels * expansion)),
-        bias=True,
-    )
-    block = (
-        norm_config.cost(
-            seq_len=tokens,
-            batch_size=batch_size,
-            dtype=dtype_stream,
-        ).tile(2, copies=2)
-        + matmul_cost(
-            channels_in=channels,
-            channels_out=3 * channels,
-            bias=True,
-            rows=rows,
-            dtype=dtype,
-        )
-        + _rotation_cost(
-            rotated_rows=batch_size * patches,
-            rows=rows,
-            channels=channels,
-            dtype=dtype,
-        )
-        + attention_kernel_cost(
-            seq_len=tokens,
-            batch_size=batch_size,
-            dtype=dtype,
-            num_heads=heads,
-            channels_head=channels_head,
-        )
-        + matmul_cost(
-            channels_in=channels,
-            channels_out=channels,
-            bias=True,
-            rows=rows,
-            dtype=dtype,
-        )
-        + ffn.cost(seq_len=tokens, batch_size=batch_size, dtype=dtype)
-        + elementwise_cost(
-            primal=rows * 2 * channels,
-            adjoint=rows * 2 * channels,
-            channels=2 * channels,
-            rows=rows,
-            inputs=2,
-            dtype=dtype_stream,
-        )
-    )
-    return (
-        _rope_table_cost(side=side, channels_head=channels_head)
-        + block.tile(num_layers, copies=num_layers)
-        + norm_config.cost(seq_len=tokens, batch_size=batch_size, dtype=dtype_stream)
-    )
-
-
-# ``x * cos + rotate_half(x) * sin`` is two products and an add per channel, and
-# ``rotate_half`` negates half the channels: 7/2 operations each way. The rotation
-# runs in bfloat16, so queries and keys of every token are cast there and back
-# unless already bfloat16.
-def _rotation_cost(
-    *,
-    rotated_rows: int,
-    rows: int,
-    channels: int,
-    dtype: torch.dtype | None,
-) -> Cost:
-    """Cost rotating the queries and keys of ``rotated_rows`` tokens, plus the casts."""
-    width = 2 * channels
-    rotations = 7 * width // 2
-    rotation = elementwise_cost(
-        primal=rotated_rows * rotations,
-        adjoint=rotated_rows * rotations,
-        channels=width,
-        inputs=6,
-        outputs=3,
-        adjoint_inputs=6,
-        adjoint_outputs=3,
-        rows=rotated_rows,
-        dtype=torch.bfloat16,
-    )
-    dt = resolve_dtype(dtype)
-    if dt == torch.bfloat16:
-        return rotation
-    return sum(
-        (
-            traffic(
-                phase,
-                kernel="elementwise",
-                elements=2 * rows * width,
-                dtype=cast_dtype,
-            )
-            for phase in ("primal", "adjoint")
-            for cast_dtype in (dt, torch.bfloat16)
-        ),
-        rotation,
-    )
-
-
-# Over an ``s x s`` grid of ``N`` positions and head width ``c``: the per-side
-# coordinate divides (2s), the ``2x - 1`` and ``2 pi x`` maps over both axes (6N),
-# the divide by the ``c / 4`` periods (Nc / 2), and cos and sin of the tiled angles
-# (2Nc). The meshgrid stack and the tile are layout. No gradient reaches the table.
-def _rope_table_cost(*, side: int, channels_head: int) -> Cost:
-    """Cost one bfloat16 rotary ``(sin, cos)`` table over a ``side x side`` grid."""
-    positions = side * side
-    angles = positions * channels_head
-    coordinates = 6 * side + 14 * positions + channels_head // 4
-    return traffic(
-        "primal",
-        kernel="elementwise",
-        elements=coordinates + angles // 2 + 4 * angles,
-        flops=2 * side + 6 * positions + angles // 2 + 2 * angles,
-        dtype=torch.bfloat16,
-    )

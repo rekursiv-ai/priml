@@ -29,14 +29,13 @@ from typing import Protocol, override, runtime_checkable
 
 import functools
 import importlib
+import math
 
 from configgle import Fig
 from torch import Tensor, nn
+from torch.utils.flop_counter import register_flop_formula
 
 import torch
-
-from priml.cost import Cost
-from priml.model.attention.kernel import attention_kernel_cost
 
 
 class Flash4UnavailableError(RuntimeError):
@@ -57,54 +56,6 @@ class Flash4Attention(nn.Module):
 
     class Config(Fig["Flash4Attention"]):
         """Nothing to set: FA4 reads every shape from its inputs."""
-
-        @classmethod
-        def cost(
-            cls,
-            *,
-            seq_len: int,
-            batch_size: int = 1,
-            dtype: torch.dtype | None,
-            num_heads: int,
-            channels_head: int,
-            channels_v_head: int = -1,
-            window: int = -1,
-            dropout_p: float = 0.0,
-            rows: int = -1,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the kernel from the shapes its owner hands it.
-
-            See :func:`attention_kernel_cost` for every argument.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              num_heads: Query heads.
-              channels_head: Width of each query/key head.
-              channels_v_head: Value width; -1 uses the query/key width.
-              window: Previous keys each query reaches, plus itself; negative is unbounded.
-              dropout_p: Attention dropout rate.
-              rows: Query rows sharing K/V; negative uses the modeled key count.
-              **kwargs: The rest of the owner's bus, unread.
-
-            Returns:
-              cost: Whole-invocation cost of the kernel.
-
-            """
-            del kwargs
-            return attention_kernel_cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                num_heads=num_heads,
-                channels_head=channels_head,
-                channels_v_head=channels_v_head,
-                window=window,
-                dropout_p=dropout_p,
-                rows=rows,
-            )
 
     def __init__(self, config: Config) -> None:
         del config
@@ -183,54 +134,6 @@ class Flash4Varlen(nn.Module):
 
     class Config(Fig["Flash4Varlen"]):
         """Nothing to set: the segments come from ``cu_seqlens`` at call time."""
-
-        @classmethod
-        def cost(
-            cls,
-            *,
-            seq_len: int,
-            batch_size: int = 1,
-            dtype: torch.dtype | None,
-            num_heads: int,
-            channels_head: int,
-            channels_v_head: int = -1,
-            window: int = -1,
-            dropout_p: float = 0.0,
-            rows: int = -1,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the kernel as if each row were one segment, an upper bound.
-
-            See :func:`attention_kernel_cost` for every argument.
-
-            Args:
-              seq_len: Tokens per row.
-              batch_size: Rows in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              num_heads: Query heads.
-              channels_head: Width of each query/key head.
-              channels_v_head: Value width; -1 uses the query/key width.
-              window: Previous keys each query reaches, plus itself; negative is unbounded.
-              dropout_p: Attention dropout rate.
-              rows: Query rows sharing K/V; negative uses the modeled key count.
-              **kwargs: The rest of the owner's bus, unread.
-
-            Returns:
-              cost: Whole-invocation cost of the kernel.
-
-            """
-            del kwargs
-            return attention_kernel_cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                num_heads=num_heads,
-                channels_head=channels_head,
-                channels_v_head=channels_v_head,
-                window=window,
-                dropout_p=dropout_p,
-                rows=rows,
-            )
 
     def __init__(self, config: Config) -> None:
         del config
@@ -357,6 +260,27 @@ def _flash4_forward_fake(  # noqa: PLR0917 -- A custom op's schema is positional
     return out, q.new_empty(shape, dtype=torch.float32)
 
 
+# FA4 is opaque to fake tensors, so a traced cost reads its products from here.
+# Segments are bounded as if each were ``max_seqlen`` long.
+@register_flop_formula(torch.ops.priml.flash4_forward)
+def _flash4_forward_flops(
+    q_shape: torch.Size,
+    k_shape: torch.Size,
+    v_shape: torch.Size,
+    cu_seqlens_shape: torch.Size | None,
+    max_seqlen: int,
+    *args: object,
+    **kwargs: object,
+) -> int:
+    """Count ``QK^T`` and ``PV`` over the keys each query reaches, causal or not."""
+    del k_shape, kwargs
+    window = args[0]
+    assert isinstance(window, int)
+    length = q_shape[-3] if cu_seqlens_shape is None else max_seqlen
+    keys = length if window < 0 else min(window + 1, length)
+    return 2 * math.prod(q_shape[:-1]) * keys * (q_shape[-1] + v_shape[-1])
+
+
 @torch.library.custom_op("priml::flash4_backward", mutates_args=())
 def _flash4_backward(
     saved: list[Tensor],
@@ -404,6 +328,28 @@ def _flash4_backward_fake(
         torch.empty_like(q, memory_format=torch.contiguous_format),
         torch.empty_like(k, memory_format=torch.contiguous_format),
         torch.empty_like(v, memory_format=torch.contiguous_format),
+    )
+
+
+@register_flop_formula(torch.ops.priml.flash4_backward)
+def _flash4_backward_flops(
+    saved_shapes: list[torch.Size],
+    grad_out_shape: torch.Size,
+    max_seqlen: int,
+    window: int,
+    *args: object,
+    **kwargs: object,
+) -> int:
+    """Count ``dV``, ``dP``, ``dQ`` and ``dK``: twice the forward's products."""
+    del grad_out_shape, args, kwargs
+    q_shape, k_shape, v_shape, _, _, *segments = saved_shapes
+    return 2 * _flash4_forward_flops(
+        q_shape,
+        k_shape,
+        v_shape,
+        segments[0] if segments else None,
+        max_seqlen,
+        window,
     )
 
 

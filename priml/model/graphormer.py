@@ -13,7 +13,7 @@ References:
 
 from __future__ import annotations
 
-from dataclasses import KW_ONLY, field, replace
+from dataclasses import KW_ONLY, field
 from typing import TYPE_CHECKING, Self, cast, override
 
 from configgle import Fig, Makeable, Makes
@@ -21,14 +21,6 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    matmul_cost,
-    reduction_cost,
-    traffic,
-)
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaFused
 from priml.model.custom_types import TensorModule, infer_same_width
@@ -137,43 +129,6 @@ class GraphAttention(nn.Module):
             self = super().finalize()
             self.channels_in = self.channels_out = self.attention.channels_in
             return self
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count shared attention and residual dropout without a decoding cache.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per invocation.
-              dtype: Activation dtype; None uses the torch default.
-              **kwargs: Shape and policy messages forwarded to both children.
-
-            Returns:
-              execution: Complete attention and residual-dropout cost.
-
-            """
-            return replace(
-                cost(
-                    self.attention,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                ),
-                bytes_state=0,
-            ) + cost(
-                self.dropout,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -324,155 +279,6 @@ class Graphormer(nn.Module):
 
         dropout: Dropout.Config = field(default_factory=lambda: Dropout.Config(p=0.1))
         """Drop the initialized graph-token and node activations."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            hops: int,
-            **kwargs: object,
-        ) -> Cost:
-            """Compose node/path projections, shared graph bias and all blocks.
-
-            Args:
-              seq_len: Padded nodes, excluding the graph token.
-              batch_size: Graphs in the invocation.
-              dtype: Floating operand dtype.
-              hops: Available path positions before max_hops truncation.
-              **kwargs: Additional block cost arguments.
-
-            Returns:
-              execution: Complete graph encoder, including learned hop products.
-
-            """
-            length = seq_len + 1
-            retained = min(hops, self.max_hops)
-            pairs = batch_size * seq_len * seq_len
-            bias_elements = batch_size * self.heads * length * length
-            path_elements = pairs * retained * self.heads
-            direct = (
-                self.token.channels_in * self.token.channels_out
-                + self.virtual.channels_in * self.virtual.channels_out
-                + self.distance.channels_in * self.distance.channels_out
-            )
-            total = (
-                cost(self.node, seq_len=seq_len, batch_size=batch_size, dtype=dtype)
-                + cost(self.degree, seq_len=seq_len, batch_size=batch_size, dtype=dtype)
-                + cost(
-                    self.edge,
-                    seq_len=seq_len * seq_len * retained,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(
-                    self.spatial,
-                    seq_len=seq_len * seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(
-                    self.dropout,
-                    seq_len=length,
-                    batch_size=batch_size,
-                    channels=self.channels_hidden,
-                    dtype=dtype,
-                )
-                + cost(
-                    self.block,
-                    seq_len=length,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                ).tile(self.num_layers, copies=self.num_layers)
-                + matmul_cost(
-                    channels_in=self.heads,
-                    channels_out=self.heads,
-                    rows=pairs,
-                    weight=False,
-                    dtype=dtype,
-                ).tile(retained)
-                + Cost(
-                    params=direct,
-                    params_active=self.channels_hidden
-                    + self.heads
-                    + retained * self.heads * self.heads,
-                )
-            )
-            return (
-                total
-                + elementwise_cost(
-                    primal=batch_size * seq_len * self.channels_hidden,
-                    adjoint=batch_size * seq_len * self.channels_hidden,
-                    channels=self.channels_hidden,
-                    rows=batch_size * seq_len,
-                    inputs=2,
-                    dtype=dtype,
-                )
-                + elementwise_cost(
-                    primal=2 * bias_elements
-                    + pairs * self.heads
-                    + batch_size * self.heads * (2 * seq_len + 1),
-                    adjoint=3 * bias_elements + 2 * pairs * self.heads,
-                    channels=self.heads * length,
-                    rows=batch_size * length,
-                    inputs=3,
-                    dtype=dtype,
-                )
-                + elementwise_cost(
-                    primal=3 * pairs,
-                    adjoint=0,
-                    channels=seq_len,
-                    rows=batch_size * seq_len,
-                    dtype=torch.int64,
-                )
-                + reduction_cost(
-                    input_elements=path_elements,
-                    output_groups=pairs * self.heads,
-                    dtype=dtype,
-                )
-                + traffic(
-                    "adjoint",
-                    kernel="reduction",
-                    elements=path_elements + pairs * self.heads,
-                    dtype=dtype,
-                )
-                + reduction_cost(
-                    input_elements=batch_size * self.channels_hidden,
-                    output_groups=self.channels_hidden,
-                    phase="adjoint",
-                    dtype=dtype,
-                )
-                + reduction_cost(
-                    input_elements=batch_size * self.heads * (2 * seq_len + 1),
-                    output_groups=self.heads,
-                    phase="adjoint",
-                    dtype=dtype,
-                )
-                + traffic(
-                    "primal",
-                    kernel="selection",
-                    elements=2
-                    * (
-                        bias_elements
-                        + path_elements
-                        + batch_size * length * self.channels_hidden
-                    ),
-                    dtype=dtype,
-                )
-                + traffic(
-                    "adjoint",
-                    kernel="selection",
-                    elements=2
-                    * (
-                        bias_elements
-                        + path_elements
-                        + batch_size * length * self.channels_hidden
-                    ),
-                    dtype=dtype,
-                )
-            )
 
         @override
         def finalize(self) -> Self:

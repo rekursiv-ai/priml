@@ -13,8 +13,7 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost
-from priml.model.conv import Conv2d, conv_cost
+from priml.model.conv import Conv2d
 from priml.model.custom_types import (
     ChannelsIn,
     ChannelsOut,
@@ -25,7 +24,6 @@ from priml.model.custom_types import (
 )
 from priml.model.init import kaiming_uniform
 from priml.model.norm import LayerNorm, LayerNorm2d
-from priml.model.pool import avg_pool_cost
 from priml.model.sequential import Sequential
 from priml.model.special import Identity
 from priml.model.state_dict import remap_state_dict, validate_state_dict
@@ -100,50 +98,6 @@ class ConvNeXtStem(nn.Module):
 
             """
             return self.conv.output_grid(input_grid)
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            input_grad: bool = True,
-            **kwargs: object,
-        ) -> Cost:
-            """Count patch projection and normalization at its actual output grid.
-
-            Args:
-                input_grid: Spatial extents before patch projection.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                input_grad: Include a gradient for the source image.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs
-            return conv_cost(
-                channels_in=self.conv.channels_in,
-                channels_out=self.conv.channels_out,
-                kernel_size=self.conv.kernel_size,
-                ndim=2,
-                groups=self.conv.groups,
-                bias=self.conv.bias,
-                input_grid=input_grid,
-                batch_size=batch_size,
-                stride=self.conv.stride,
-                padding=self.conv.padding,
-                dilation=self.conv.dilation,
-                dtype=self.conv.dtype if self.conv.dtype is not None else dtype,
-                input_grad=input_grad,
-            ) + cost(
-                self.norm,
-                seq_len=math.prod(self.output_grid(input_grid)),
-                batch_size=batch_size,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -223,74 +177,6 @@ class ConvNeXtBlock(nn.Module):
                     protocol=ChannelsOut,
                 )
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count both residual paths, including scale and stochastic depth.
-
-            Args:
-                input_grid: Spatial extents of the residual feature map.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs
-            if self.conv_dw.output_grid(input_grid) != input_grid:
-                raise ValueError(
-                    "ConvNeXt residual convolution must preserve its grid.",
-                )
-            positions = math.prod(input_grid)
-            rows = positions * batch_size
-            width = self.channels_in
-            total = cost(
-                self.conv_dw,
-                input_grid=input_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            for child in (self.norm, self.mlp):
-                total += cost(
-                    child,
-                    seq_len=positions,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            if self.layer_scale is not None:
-                total += elementwise_cost(
-                    primal=rows * width,
-                    adjoint=2 * rows * width,
-                    channels=width,
-                    params=width,
-                    rows=rows,
-                    dtype=dtype,
-                )
-            if self.drop_path:
-                total += elementwise_cost(
-                    primal=rows * width + batch_size,
-                    adjoint=rows * width,
-                    channels=width,
-                    inputs=2,
-                    rows=rows,
-                    dtype=dtype,
-                )
-            return total + elementwise_cost(
-                primal=rows * width,
-                adjoint=rows * width,
-                channels=width,
-                inputs=2,
-                rows=rows,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         validate_same_width(config)
@@ -414,44 +300,6 @@ class ConvNeXtStage(nn.Module):
                 raise ValueError("ConvNeXt downsamplers must retain two spatial axes.")
             return grid
 
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the configured downsampler and every independently owned block.
-
-            Args:
-                input_grid: Spatial extents entering the stage.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs
-            assert isinstance(self.block, list)
-            total = cost(
-                self.downsample,
-                input_grid=input_grid,
-                seq_len=math.prod(input_grid),
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            grid = self.output_grid(input_grid)
-            return total + sum(
-                (
-                    cost(block, input_grid=grid, batch_size=batch_size, dtype=dtype)
-                    for block in self.block
-                ),
-                Cost(),
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         assert isinstance(config.block, list)
@@ -510,40 +358,6 @@ class ConvNeXtHead(nn.Module):
             """
             del input_grid
             return ()
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count spatial average pooling, pooled normalization and projection.
-
-            Args:
-                input_grid: Spatial extents before global pooling.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs
-            return avg_pool_cost(
-                channels=self.channels_in,
-                positions=math.prod(input_grid),
-                batch_size=batch_size,
-                dtype=dtype,
-            ) + sum(
-                (
-                    cost(child, seq_len=1, batch_size=batch_size, dtype=dtype)
-                    for child in (self.norm, self.proj_out)
-                ),
-                Cost(),
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -669,54 +483,6 @@ class ConvNeXt(nn.Module):
             )
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            input_grad: bool = True,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the complete finalized encoder and its injected pooled head.
-
-            Args:
-                input_grid: Spatial extents of the input images.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                input_grad: Include a gradient for the source image.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs
-            assert isinstance(self.stage, list)
-            total = cost(
-                self.stem,
-                input_grid=input_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-                input_grad=input_grad,
-            )
-            grid = self.stem.output_grid(input_grid)
-            for stage in self.stage:
-                total += cost(
-                    stage,
-                    input_grid=grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                grid = stage.output_grid(grid)
-            return total + cost(
-                self.head,
-                input_grid=grid,
-                seq_len=math.prod(grid),
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-
         def feature_grid(self, input_grid: tuple[int, ...]) -> tuple[int, ...]:
             """Derive the raw feature-map grid from finalized spatial projections.
 
@@ -799,7 +565,7 @@ class ConvNeXt(nn.Module):
             ),
         )
         validate_state_dict(mapped, expected=self.state_dict())
-        self.load_state_dict(mapped, strict=True)
+        self.load_state_dict(mapped)
 
     @override
     def forward(self, x: Tensor, **kwargs: object) -> Tensor:

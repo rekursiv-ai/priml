@@ -12,100 +12,7 @@ from torch.nn import functional
 
 import torch
 
-from priml.cost import Cost, elementwise_cost, matmul_cost, reduction_cost, traffic
 from priml.model.attention.window import causal_chunk_mask, combined_mask, segment_mask
-
-
-def attention_kernel_cost(
-    *,
-    seq_len: int,
-    batch_size: int = 1,
-    dtype: torch.dtype | None,
-    num_heads: int,
-    channels_head: int,
-    channels_v_head: int = -1,
-    window: int = -1,
-    dropout_p: float = 0.0,
-    rows: int = -1,
-    **kwargs: object,
-) -> Cost:
-    """Cost the complete batched ``softmax(QK^T)V`` invocation.
-
-    A kernel config holds no shapes, so its ``cost`` takes them from the OWNER
-    of the projections -- how many heads and how wide -- the way ``forward``
-    takes ``q``/``k``/``v``. Every kernel whose products are the standard two
-    binds this as its ``cost``. Counted over the full window with no causal
-    discount, per the module policy.
-
-    Args:
-      seq_len: Tokens per sequence: the keys a query reaches before any window.
-      batch_size: Sequences in this invocation.
-      dtype: Activation dtype; ``None`` is torch's default.
-      num_heads: Query heads.
-      channels_head: Width of each query/key head.
-      channels_v_head: Value width; -1 uses the query/key width.
-      window: Previous keys each query reaches, plus itself; negative is unbounded.
-      dropout_p: Attention dropout rate; nonzero adds a mask and a rescale.
-      rows: Query rows sharing K/V, or ``-1`` to use the key count.
-      **kwargs: The rest of the owner's bus, unread.
-
-    Returns:
-      cost: Unfused logical tensor I/O and FLOPs, not measured HBM traffic.
-        Fused and naive kernels share this algorithmic accounting convention.
-
-    """
-    del kwargs
-    dt = dtype
-    keys = seq_len if window < 0 else min(window + 1, seq_len)
-    query_rows = (seq_len if rows < 0 else rows) * batch_size
-    value_width = channels_head if channels_v_head < 0 else channels_v_head
-    # Each batch carries its own K/V tensors; tile whole per-sequence products.
-    sequence_rows = seq_len if rows < 0 else rows
-    scores = matmul_cost(
-        channels_in=channels_head,
-        channels_out=keys,
-        weight=False,
-        rows=sequence_rows,
-        dtype=dt,
-    ).tile(batch_size)
-    values = matmul_cost(
-        channels_in=keys,
-        channels_out=value_width,
-        weight=False,
-        rows=sequence_rows,
-        dtype=dt,
-    ).tile(batch_size)
-    # Logical unfused I/O, including scores, even when execution uses fused SDPA.
-    # Scale/subtract/exp/divide read two row scalars; VJP reads one row sum.
-    softmax = (
-        traffic(
-            "primal",
-            "elementwise",
-            elements=8 * keys + 2,
-            flops=4 * keys,
-            dtype=dt,
-        )
-        + reduction_cost(input_elements=keys, dtype=dt).tile(2, copies=2)
-        + traffic(
-            "adjoint",
-            "elementwise",
-            elements=10 * keys + 1,
-            flops=4 * keys,
-            dtype=dt,
-        )
-        + reduction_cost(input_elements=keys, dtype=dt, phase="adjoint")
-    ).tile(query_rows)
-    dropout = elementwise_cost(
-        primal=2 * keys * query_rows if dropout_p > 0 else 0,
-        adjoint=2 * keys * query_rows if dropout_p > 0 else 0,
-        channels=keys if dropout_p > 0 else 0,
-        inputs=3,
-        outputs=2,
-        adjoint_inputs=2,
-        rows=query_rows,
-        dtype=dt,
-    )
-    return (scores + values + softmax + dropout).tile(num_heads, copies=num_heads)
 
 
 class SdpaFused(nn.Module):
@@ -119,54 +26,7 @@ class SdpaFused(nn.Module):
     """
 
     class Config(Fig["SdpaFused"]):
-        @classmethod
-        def cost(
-            cls,
-            *,
-            seq_len: int,
-            batch_size: int = 1,
-            dtype: torch.dtype | None,
-            num_heads: int,
-            channels_head: int,
-            channels_v_head: int = -1,
-            window: int = -1,
-            dropout_p: float = 0.0,
-            rows: int = -1,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the kernel from the shapes its owner hands it.
-
-            See :func:`attention_kernel_cost` for every argument.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              num_heads: Query heads.
-              channels_head: Width of each query/key head.
-              channels_v_head: Value width; -1 uses the query/key width.
-              window: Previous keys each query reaches, plus itself; negative is unbounded.
-              dropout_p: Attention dropout rate.
-              rows: Query rows sharing K/V, or ``-1`` to use the key count.
-              **kwargs: The rest of the owner's bus, unread.
-
-            Returns:
-              cost: Whole-invocation FLOPs and logical tensor bytes.
-
-            """
-            # A dense mask does not remove rows or columns from either product.
-            del kwargs, window
-            return attention_kernel_cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                num_heads=num_heads,
-                channels_head=channels_head,
-                channels_v_head=channels_v_head,
-                window=-1,
-                dropout_p=dropout_p,
-                rows=rows,
-            )
+        """No options: every shape comes from ``q``, ``k`` and ``v``."""
 
     def __init__(self, config: Config | None = None) -> None:
         del config
@@ -218,54 +78,7 @@ class SdpaNaive(nn.Module):
     """Manual matmul+softmax attention (matches HF eager_attention_forward)."""
 
     class Config(Fig["SdpaNaive"]):
-        @classmethod
-        def cost(
-            cls,
-            *,
-            seq_len: int,
-            batch_size: int = 1,
-            dtype: torch.dtype | None,
-            num_heads: int,
-            channels_head: int,
-            channels_v_head: int = -1,
-            window: int = -1,
-            dropout_p: float = 0.0,
-            rows: int = -1,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the kernel from the shapes its owner hands it.
-
-            See :func:`attention_kernel_cost` for every argument.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              num_heads: Query heads.
-              channels_head: Width of each query/key head.
-              channels_v_head: Value width; -1 uses the query/key width.
-              window: Previous keys each query reaches, plus itself; negative is unbounded.
-              dropout_p: Attention dropout rate.
-              rows: Query rows sharing K/V, or ``-1`` to use the key count.
-              **kwargs: The rest of the owner's bus, unread.
-
-            Returns:
-              cost: Whole-invocation FLOPs and logical tensor bytes.
-
-            """
-            # A dense mask does not remove rows or columns from either product.
-            del kwargs, window
-            return attention_kernel_cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                num_heads=num_heads,
-                channels_head=channels_head,
-                channels_v_head=channels_v_head,
-                window=-1,
-                dropout_p=dropout_p,
-                rows=rows,
-            )
+        """No options: every shape comes from ``q``, ``k`` and ``v``."""
 
     def __init__(self, config: Config | None = None) -> None:
         del config
@@ -332,55 +145,6 @@ class SdpaVarlen(nn.Module):
 
     class Config(Fig["SdpaVarlen"]):
         """No options: the segments come from ``cu_seqlens`` at call time."""
-
-        @classmethod
-        def cost(
-            cls,
-            *,
-            seq_len: int,
-            batch_size: int = 1,
-            dtype: torch.dtype | None,
-            num_heads: int,
-            channels_head: int,
-            channels_v_head: int = -1,
-            window: int = -1,
-            dropout_p: float = 0.0,
-            rows: int = -1,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the kernel from the shapes its owner hands it.
-
-            See :func:`attention_kernel_cost` for every argument.
-
-            Args:
-              seq_len: Tokens per row.
-              batch_size: Rows in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              num_heads: Query heads.
-              channels_head: Width of each query/key head.
-              channels_v_head: Value width; -1 uses the query/key width.
-              window: Previous keys each query reaches, plus itself; negative is unbounded.
-              dropout_p: Attention dropout rate.
-              rows: Query rows sharing K/V, or ``-1`` to use the key count.
-              **kwargs: The rest of the owner's bus, unread.
-
-            Returns:
-              cost: Whole-invocation FLOPs and logical tensor bytes.
-
-            """
-            # A dense mask, segments or window, removes no rows or columns.
-            del kwargs, window
-            return attention_kernel_cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                num_heads=num_heads,
-                channels_head=channels_head,
-                channels_v_head=channels_v_head,
-                window=-1,
-                dropout_p=dropout_p,
-                rows=rows,
-            )
 
     def __init__(self, config: Config) -> None:
         del config

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import override
+
 from torch import Tensor, nn
 
 import pytest
@@ -11,17 +13,20 @@ from priml.baselines.arcagi.model import (
     ConvSwiGLU,
     PuzzleEmbedding,
     RotaryBlock,
+    ShortConvFn,
     depthwise_conv,
     depthwise_shift,
 )
 from priml.cost import cost
 from priml.model.attention.attention import Attention
+from priml.model.attention.kernel import SdpaNaive
+from priml.model.attention.rope import RoPE
 from priml.model.grid_embedding import GridEmbedding
 from priml.model.grid_solver import GridSolver
 from priml.model.norm import RMSNorm
 from priml.model.recurrence import SingleLatentRecurrence
 from priml.model.swiglu import SwiGLU
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 def test_conv_swiglu_reset_initializes_its_convolution() -> None:
@@ -36,31 +41,44 @@ def test_conv_swiglu_reset_initializes_its_convolution() -> None:
     assert torch.isfinite(ffn.conv.bias).all()
 
 
+@pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("kernel_size", [2, 3])
 @pytest.mark.parametrize("short_conv", [depthwise_conv, depthwise_shift])
-def test_conv_swiglu_cost_matches_torch(short_conv: object, kernel_size: int) -> None:
-    """Shifted taps cost elementwise work; the convolution adds matmul work."""
-    config = ConvSwiGLU.Config(
-        channels_in=4,
-        channels_hidden=4,
-        kernel_size=kernel_size,
-        short_conv=depthwise_shift if short_conv is depthwise_shift else depthwise_conv,
-    )
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 4, requires_grad=True),
-        seq_len=3,
-        batch_size=2,
-        dtype=None,
-    )
-    base = cost(
-        SwiGLU.Config(channels_in=4, channels_hidden=4).finalize(),
-        seq_len=3,
-        batch_size=2,
-        dtype=None,
-    )
-    extra = analytical["flops", "matmul"].sum() - base["flops", "matmul"].sum()
-    assert (extra == 0) is (short_conv is depthwise_shift)
+def test_conv_swiglu_traces_and_places(
+    short_conv: ShortConvFn,
+    kernel_size: int,
+    causal: bool,
+) -> None:
+    config = ConvSwiGLU.Config()
+    config.channels_in = 4
+    config.channels_hidden = 5
+    config.channels_out = 6
+    config.kernel_size = kernel_size
+    config.causal = causal
+    config.bias = True
+    config.short_conv = short_conv
+    x = torch.randn(2, 3, 4, requires_grad=True)
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, x)
+    assert cost(config, x).params == params
+
+
+def test_conv_swiglu_initializes_both_projections_with_its_initializer() -> None:
+    config = ConvSwiGLU.Config()
+    config.channels_in = 4
+    config.channels_hidden = 5
+    config.channels_out = 6
+    config.init_weight = nn.init.zeros_
+    ffn = config.make()
+    assert not ffn.up_proj.weight.any()
+    assert not ffn.down_proj.weight.any()
+
+
+def test_conv_swiglu_output_width_defaults_to_its_input_width() -> None:
+    config = ConvSwiGLU.Config()
+    config.channels_in = 4
+    assert config.finalize().channels_out == 4
 
 
 @pytest.mark.parametrize("causal", [False, True])
@@ -105,6 +123,50 @@ def test_depthwise_conv_casts_bfloat_weights_and_restores_input_dtype(
     assert actual.dtype is torch.float32
     assert actual.shape == x.shape
     assert torch.equal(actual, expected)
+
+
+def test_shifted_taps_compute_at_weight_precision_and_return_the_input_dtype() -> None:
+    """``y[t] = silu(w0 * x[t - 1] + w1 * x[t] + b)``, formed in bfloat16."""
+    conv = nn.Conv1d(4, out_channels=4, kernel_size=2, groups=4, bias=True).to(
+        torch.bfloat16,
+    )
+    assert conv.bias is not None
+    x = torch.arange(2 * 5 * 4, dtype=torch.float32).reshape(2, 5, 4) / 7
+    h = x.to(torch.bfloat16)
+    previous = torch.cat((torch.zeros_like(h[:, :1]), h[:, :-1]), dim=1)
+    out = h * conv.weight[:, 0, 1] + previous * conv.weight[:, 0, 0] + conv.bias
+    actual = depthwise_shift(conv, x, causal=False)
+    assert actual.dtype is torch.float32
+    assert torch.equal(actual, nn.functional.silu(out.float()))
+    assert not torch.equal(actual, depthwise_shift(conv.float(), x, causal=False))
+
+
+def test_rotary_block_builds_its_factors_on_the_requested_device() -> None:
+    """Heads 2 of width 4: RoPE rotates pairs, so the head width is even."""
+
+    class PositionEcho(RoPE):
+        """A rotary whose factors are the positions it was handed."""
+
+        @override
+        def forward(self, positions: Tensor, **kwargs: object) -> tuple[Tensor, Tensor]:
+            del kwargs
+            return positions, positions
+
+    config = RotaryBlock.Config()
+    config.channels_in = 8
+    assert isinstance(config.attn, Attention.Config)
+    config.attn.num_heads = 2
+    config.attn.channels_head = 4
+    assert isinstance(config.ffn, SwiGLU.Config)
+    config.ffn.channels_hidden = 5
+    assert config.rope is not None
+    config.rope.channels_head = 4
+    block = config.make()
+    block.rope = PositionEcho(config.rope)
+    factors = block.factors(3, device=torch.device("meta"))
+    assert factors is not None
+    assert [factor.device.type for factor in factors] == ["meta", "meta"]
+    assert factors[0].shape == (3,)
 
 
 def test_the_gate_norm_changes_the_output() -> None:
@@ -178,6 +240,43 @@ def test_rotary_block_without_rope_uses_the_callers_cos_sin() -> None:
     with pytest.raises(ValueError, match="needs cos_sin"):
         bare(x)
     assert torch.equal(bare(x, cos_sin=cos_sin), owned(x))
+
+
+def test_rotary_block_traces_and_places_through_a_naive_kernel() -> None:
+    """Heads 2 of width 4: RoPE rotates pairs, so the head width is even."""
+    config = RotaryBlock.Config()
+    config.channels_in = 8
+    assert isinstance(config.attn, Attention.Config)
+    config.attn.num_heads = 2
+    config.attn.channels_head = 4
+    config.attn.attn_kernel = SdpaNaive.Config()
+    assert isinstance(config.ffn, SwiGLU.Config)
+    config.ffn.channels_hidden = 5
+    assert config.rope is not None
+    config.rope.channels_head = 4
+    x = torch.randn(6, 3, 8, requires_grad=True)
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, x)
+    assert cost(config, x).params == params
+
+
+def test_puzzle_embedding_traces_and_places() -> None:
+    def lookup(module: nn.Module, identifiers: Tensor) -> Tensor:
+        assert isinstance(module, PuzzleEmbedding)
+        return module(5, puzzle_identifiers=identifiers)
+
+    config = PuzzleEmbedding.Config()
+    config.num_puzzles = 7
+    config.num_tokens = 2
+    config.batch_size = 5
+    config.channels_out = 4
+    identifiers = torch.tensor([6, 1, 6, 0, 3], dtype=torch.int32)
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, identifiers, lookup)
+    traced = cost(config, keywords={"batch_size": 5, "puzzle_identifiers": identifiers})
+    assert traced.params == params
 
 
 def test_conv_swiglu_infers_channels_in_from_channels_out() -> None:

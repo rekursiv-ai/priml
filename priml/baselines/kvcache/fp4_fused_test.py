@@ -10,6 +10,7 @@ import math
 import pytest
 import torch
 
+from priml.baselines.kvcache import fp4_fused
 from priml.baselines.kvcache.decode import _cache_bytes
 from priml.baselines.kvcache.decode_test import _tiny
 from priml.baselines.kvcache.experiments import exp003
@@ -24,13 +25,17 @@ from priml.baselines.kvcache.fp4 import (
 from priml.baselines.kvcache.fp4_fused import (
     FP4PackedKVCache,
     Fp4TritonAttention,
+    _code_table,
     _compiled_fp4_attention,
+    _fp4_attention,
     _fp4_attention_forward_triton,
+    _fp4_attention_launch,
     fp4_fused_layer_cache,
 )
+from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.gated_attention import GatedAttention
-from priml.model.attention.kernel import attention_kernel_cost
+from priml.model.attention.kvcache import KVCache
 from priml.model.attention.mla import MultiHeadLatentAttention
 from priml.model.attention.multi_stream import MultiStreamAttention
 from priml.model.attention.qwen3_5_delta import Qwen35GatedDeltaNet
@@ -91,6 +96,47 @@ def test_fused_allocator_counts_the_same_bytes_as_the_fp4_allocator() -> None:
     assert _cache_bytes(fused) == _cache_bytes(reference)
 
 
+def test_fused_allocator_places_each_cache_on_the_requested_device() -> None:
+    model = _tiny().make().model
+    states = fp4_fused_layer_cache(model, batch=2, max_seq=7, device="meta").values()
+    assert states
+    for state in states:
+        assert isinstance(state, FP4PackedKVCache)
+        assert state.k.device.type == state.v.device.type == "meta"
+        assert state.k.shape[-2] == 7
+
+
+def test_fused_allocator_mirrors_each_layer_s_widths_without_a_dense_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A layer whose values are wider than its keys keeps both widths packed.
+
+    The dense allocation only reveals each layer's geometry, so it must hold no
+    rows: the fused allocator asks for zero.
+    """
+    asked: list[int] = []
+
+    def dense(model: object, *, max_seq: int, **kwargs: object) -> dict[object, object]:
+        del model, kwargs
+        asked.append(max_seq)
+        state = KVCache.alloc(
+            batch=(2,),
+            num_heads=3,
+            max_seq=max_seq,
+            channels_head=4,
+            channels_v_head=6,
+        )
+        return {((0, 1),): state}
+
+    monkeypatch.setattr(fp4_fused, "alloc_layer_cache", dense)
+    [state] = fp4_fused_layer_cache(torch.nn.Linear(2, 3), batch=2, max_seq=5).values()
+    assert asked == [0]
+    assert isinstance(state, FP4PackedKVCache)
+    assert (state.channels_head, state.channels_v_head) == (4, 6)
+    assert state.k.shape == (2, 3, 5, _packed(4) + SCALE_COLUMNS)
+    assert state.v.shape == (2, 3, 5, _packed(6) + SCALE_COLUMNS)
+
+
 def test_forward_refuses_features_the_decode_ladder_never_asks_for() -> None:
     attention = Fp4TritonAttention.Config().make()
     q = torch.zeros(2, 5, 3, 16, dtype=torch.bfloat16)
@@ -101,22 +147,16 @@ def test_forward_refuses_features_the_decode_ladder_never_asks_for() -> None:
         attention(q.float(), packed, packed)
 
 
-def test_cost_matches_the_logical_attention_it_computes() -> None:
-    actual = Fp4TritonAttention.Config.cost(
-        seq_len=7,
-        batch_size=2,
-        num_heads=3,
-        channels_head=16,
-        dtype=torch.bfloat16,
-    )
-    expected = attention_kernel_cost(
-        seq_len=7,
-        batch_size=2,
-        num_heads=3,
-        channels_head=16,
-        dtype=torch.bfloat16,
-    )
-    assert actual == expected
+def test_traced_cost_counts_both_products_over_every_packed_key() -> None:
+    """5 queries of 3 heads, 16 wide, against 7 keys, in 2 sequences.
+
+    ``QK^T`` and ``PV`` each take ``2 * 16`` FLOPs per query, head and key.
+    """
+    q = torch.zeros(2, 5, 3, 16, dtype=torch.bfloat16)
+    packed = torch.zeros(2, 7, 3, 16 // 2 + SCALE_COLUMNS, dtype=torch.uint8)
+    traced = cost(Fp4TritonAttention.Config(), q, packed, packed)
+    assert traced["flops", "primal", "matmul"].sum() == 2 * (2 * 5 * 3) * 7 * 2 * 16
+    assert traced.params == 0
 
 
 @pytest.mark.parametrize("shape", [(2, 7, 3, 11), (2, 7, 4, 12), (2, 0, 3, 12)])
@@ -163,6 +203,53 @@ def test_interpreted_kernel_reads_query_strides_and_real_packed_rows() -> None:
         {"q": q, "k": k, "v": v, "out": strided},
     )
     assert torch.isfinite(strided).all()
+
+
+def test_the_custom_op_on_real_tensors_runs_the_direct_launch() -> None:
+    """A tracer that falls back to a real run calls the op; it must launch alike."""
+    pytest.importorskip("triton")
+    q, k, v = _cuda_case(device="cpu", batch=2, seq=3, heads=4, channels=16, length=5)
+    with triton_interpreter(_compiled_fp4_attention):
+        through_op = _fp4_attention(q, k, v, block_l=16, causal=True, scale=None)
+        direct = _fp4_attention_launch(q, k, v, block_l=16, causal=True, scale=None)
+    assert torch.equal(through_op, direct)
+
+
+@pytest.mark.parametrize(
+    ("causal", "scale"),
+    [(False, None), (True, None), (True, 1.0)],
+    ids=["full", "causal", "causal-scaled"],
+)
+def test_interpreted_launch_matches_sdpa_over_dequantized_rows(
+    *,
+    causal: bool,
+    scale: float | None,
+) -> None:
+    """17 queries fill a 32-row tile against 19 keys in each of 3 heads.
+
+    Every input is every other column of wider storage, so the launch must
+    read ``q`` by its strides and copy ``k`` and ``v`` to unit stride. It runs
+    under a ``meta`` default device and a float64 default dtype, so each tensor
+    it makes must name its own device and dtype. The code table is cached per
+    device, so the cache is cleared for this call to build its own.
+    """
+    pytest.importorskip("triton")
+    q, k, v = _cuda_case(device="cpu", seq=17, length=19)
+    expected = _reference(q, k, v, causal=causal, scale=scale)
+    q, k, v = (_every_other_column(x) for x in (q, k, v))
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        with (
+            triton_interpreter(_compiled_fp4_attention, _code_table),
+            torch.device("meta"),
+        ):
+            out = _fp4_attention_launch(q, k, v, block_l=16, causal=causal, scale=scale)
+    finally:
+        torch.set_default_dtype(default)
+    # The kernel rounds its weights to bfloat16 before the second product and
+    # SDPA does not; outputs near 4 then differ by a few bfloat16 steps (2**-7).
+    torch.testing.assert_close(out, expected, rtol=2**-5, atol=2**-6)
 
 
 @pytest.mark.parametrize("channels", [3, 6, 8, 24])
@@ -224,8 +311,13 @@ def test_fused_allocator_rejects_unsupported_attention_before_allocation(
     cfg.channels_in = 8
     cfg.depth_index = ((0, 1),)
 
-    with pytest.raises(TypeError, match=r"supported.*Attention"):
-        fp4_fused_layer_cache(cfg.make(), batch=2, max_seq=7)
+    model = cfg.make()
+    with pytest.raises(
+        TypeError,
+        match=rf"^Cached attention {type(model).__name__} is not supported by "
+        r"fp4_fused_layer_cache; supported family is Attention \(including GQA\)\.$",
+    ):
+        fp4_fused_layer_cache(model, batch=2, max_seq=7)
 
 
 @pytest.mark.gpu_triton
@@ -436,6 +528,7 @@ def _reference(
     v: torch.Tensor,
     *,
     causal: bool,
+    scale: float | None = None,
 ) -> torch.Tensor:
     """Attend with SDPA over the same rows dequantized out of band."""
     _, length, _, width = k.shape
@@ -457,8 +550,16 @@ def _reference(
         key,
         value,
         attn_mask=attn_mask,
+        scale=scale,
     )
     return out.movedim(-3, -2)
+
+
+def _every_other_column(x: torch.Tensor) -> torch.Tensor:
+    """Return ``x`` as every other column of storage twice as wide."""
+    storage = torch.zeros((*x.shape[:-1], 2 * x.shape[-1]), dtype=x.dtype)
+    storage[..., ::2] = x
+    return storage[..., ::2]
 
 
 if __name__ == "__main__":

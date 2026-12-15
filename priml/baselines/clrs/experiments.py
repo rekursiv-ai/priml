@@ -103,7 +103,9 @@ class ClrsLoop(TrainLoop):
           metrics: Each output's score and their mean, ``score``.
 
         """
-        return dict(score_pass(self, self.dataset_split("val")))
+        step = self.step
+        assert isinstance(step, ClrsTrainStep)
+        return dict(score_pass(step, self.dataset_split("val")))
 
     def dataset_split(self, split: str) -> Iterable[Feedback]:
         """Return one evaluation pass over ``split``."""
@@ -117,9 +119,13 @@ class ClrsLoop(TrainLoop):
         if is_final:
             # ``main`` validates inside its last step, then tests.
             self._maybe_eval()
+            train_step = self.step
+            assert isinstance(train_step, ClrsTrainStep)
             if self.best_state is not None:
-                cast(ClrsTrainStep, self.step).model.load_state_dict(self.best_state)
-            tested: dict[str, object] = {**score_pass(self, self.dataset_split("test"))}
+                train_step.model.load_state_dict(self.best_state)
+            tested: dict[str, object] = {
+                **score_pass(train_step, self.dataset_split("test")),
+            }
             self._publish_eval_metrics(tested, eval_time=0.0, step=step, is_final=True)
             logger.info("RESULT: test after %d updates: %s", step, tested)
             return
@@ -141,25 +147,25 @@ class ClrsLoop(TrainLoop):
 
         """
         if score > self.best_score or step == 1:
+            train_step = self.step
+            assert isinstance(train_step, ClrsTrainStep)
             self.best_score = score
             self.best_state = {
-                k: v.detach().clone()
-                for k, v in cast(ClrsTrainStep, self.step).model.state_dict().items()
+                k: v.detach().clone() for k, v in train_step.model.state_dict().items()
             }
 
 
-def score_pass(loop: TrainLoop, batches: Iterable[Feedback]) -> dict[str, float]:
+def score_pass(step: ClrsTrainStep, batches: Iterable[Feedback]) -> dict[str, float]:
     """Predict every batch, join outputs and predictions, and ``evaluate`` them.
 
     Args:
-      loop: Holds the step that predicts.
+      step: Predicts.
       batches: One evaluation pass.
 
     Returns:
       scores: Each output's score, and ``score``, their mean.
 
     """
-    step = cast(ClrsTrainStep, loop.step)
     outputs: list[tuple[DataPoint, ...]] = []
     preds: list[dict[str, DataPoint]] = []
     for feedback in batches:

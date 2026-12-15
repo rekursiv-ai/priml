@@ -58,7 +58,6 @@ __all__ = [
     "NonspatialGrid",
     "NumHeads",
     "PreservesGrid",
-    "RotaryConfig",
     "RotaryFactors",
     "RotaryRotation",
     "ShardStyle",
@@ -312,19 +311,6 @@ class DenseLinearProjection(LinearProjection, Protocol):
 
     in_features: int
     out_features: int
-
-
-class RotaryConfig(Makeable["RotaryFactors"], Protocol):
-    """A config that builds :class:`RotaryFactors` and says how much it rotates.
-
-    The owner of the queries and keys applies the factors to each head row and
-    pays for it; it asks the config how many channels that touches rather than
-    guessing from the config's type.
-    """
-
-    def rotated_channels(self, channels_head: int) -> int:
-        """Return the rotated channels per head row of width ``channels_head``."""
-        ...
 
 
 @runtime_checkable

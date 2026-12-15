@@ -8,7 +8,7 @@ from typing import Final, cast
 import math
 
 from configgle import PartialConfig
-from torch import Tensor
+from torch import Tensor, nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 import pytest
@@ -16,7 +16,7 @@ import torch
 
 from priml.cost import cost
 from priml.math.probability import weyl_randn
-from priml.model.attention.kernel import SdpaNaive, attention_kernel_cost
+from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.rope import RoPE
 from priml.model.attention.value_gated_attention import (
     DropoutSdpaCausal,
@@ -26,7 +26,7 @@ from priml.model.attention.value_gated_attention import (
 )
 from priml.model.norm import RMSNorm
 from priml.testing.bfb import assert_bfb_against_golden, bfb_devices
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -45,6 +45,43 @@ def test_value_gated_attention_config_pprint() -> None:
         test_file=__file__,
         name="value_gated_attention",
         config=config,
+    )
+
+
+def test_value_gated_attention_builds_each_projection_at_its_own_width() -> None:
+    """The inner width differs from the stream's, so no width can be inferred."""
+    config = ValueGatedAttention.Config()
+    config.channels_in = 6
+    config.num_heads = 2
+    config.channels_head = 4
+    config.gate_channels = 3
+    config.init_weight = torch.nn.init.ones_
+
+    attention = config.make()
+
+    for projection in (attention.proj_q, attention.proj_k, attention.proj_v):
+        assert projection.weight.shape == (2 * 4, 6)
+        assert projection.bias is None
+        assert torch.equal(projection.weight, torch.ones(2 * 4, 6))
+    assert attention.proj_out.bias is None
+    assert torch.equal(attention.proj_out.weight, torch.zeros(6, 2 * 4))
+    assert attention.value_gate is not None
+    assert attention.value_gate.bias is None
+    assert torch.equal(attention.value_gate.weight, torch.zeros(2, 3))
+
+
+def test_value_gated_attention_names_a_gate_wider_than_its_input() -> None:
+    config = ValueGatedAttention.Config()
+    config.channels_in = 8
+    config.num_heads = 2
+    config.channels_head = 4
+    config.gate_channels = 9
+
+    with pytest.raises(ValueError, match="gate_channels") as error:
+        config.make()
+    assert str(error.value) == (
+        "gate_channels=9 must be at most channels_in=8; the gate reads "
+        "that many leading channels of the layer input."
     )
 
 
@@ -140,19 +177,6 @@ def test_value_gated_attention_zero_window_output_is_its_own_value() -> None:
     assert torch.equal(actual, expected)
 
 
-def test_value_gated_attention_self_only_mask_still_costs_dense_products() -> None:
-    config = ValueGatedAttention.Config()
-    config.channels_in = 16
-    config.channels_head = 8
-    config.gate_channels = 4
-    config.window = 0
-    actual = config.finalize().cost(seq_len=8, batch_size=1, dtype=None)
-    projection_weights = 4 * 16 * 16 + 4 * 2
-    assert actual["flops", "matmul"].sum() == (
-        6 * 8 * projection_weights + 12 * 2 * 8 * 8 * 8
-    )
-
-
 def test_value_gated_attention_uses_the_value_embedding() -> None:
     attention = ValueGatedAttention.Config(
         channels_in=16,
@@ -214,6 +238,53 @@ def test_value_gated_attention_window_follows_the_layer_pattern(
     ).finalize()
 
     assert (config.channels_in, config.num_heads, config.window) == (16, 2, window)
+
+
+def test_value_gated_attention_derives_a_window_only_when_it_can() -> None:
+    """A set window stays; an unset one needs a context and a stack position.
+
+    A one-token context is the shortest ``finalize`` derives from; an L layer
+    takes all of it.
+    """
+    config = ValueGatedAttention.Config()
+    config.channels_in = 16
+    config.channels_head = 8
+    config.gate_channels = 4
+    config.depth_index = ((3, 4),)
+    config.max_seq_len = 0
+    assert config.copy_tree().finalize().window == -1
+    config.max_seq_len = 1
+    assert config.copy_tree().finalize().window == 1
+    config.max_seq_len = 8
+    config.window = 3
+    assert config.copy_tree().finalize().window == 3
+    config.window = -1
+    config.depth_index = ()
+    assert config.copy_tree().finalize().window == -1
+
+
+def test_value_gated_attention_derives_heads_from_a_positive_head_width() -> None:
+    """One channel is the narrowest head ``finalize`` derives a count from."""
+    config = ValueGatedAttention.Config()
+    config.channels_in = 6
+    config.gate_channels = 4
+    config.channels_head = 0
+    assert config.copy_tree().finalize().num_heads == -1
+    config.channels_head = 1
+    assert config.copy_tree().finalize().num_heads == 6
+
+
+def test_value_gated_attention_reads_only_minus_one_as_the_whole_stream() -> None:
+    """A one-channel gate is a width, not the sentinel ``finalize`` replaces."""
+    config = ValueGatedAttention.Config()
+    config.channels_in = 6
+    config.channels_head = 3
+    config.gate_channels = -1
+    assert config.copy_tree().finalize().gate_channels == 6
+    config.gate_channels = 1
+    assert config.copy_tree().finalize().gate_channels == 1
+    config.gate_channels = -2
+    assert config.copy_tree().finalize().gate_channels == -2
 
 
 def test_value_gated_attention_with_no_width_stays_unset() -> None:
@@ -297,68 +368,31 @@ def test_value_gated_attention_bfb(device: str) -> None:
     )
 
 
-def test_value_gated_attention_cost_is_projections_gate_and_the_kernel() -> None:
-    """Four projections plus the gate follow the matrix rule; the kernel costs itself."""
+def _run_gated(module: nn.Module, x: Tensor) -> Tensor:
+    return cast(ValueGatedAttention, module)(
+        x,
+        cos_sin=RoPE.Config(8).make().to(x.device)(torch.arange(x.shape[-2])),
+        value_embedding=x,
+    )
+
+
+def test_value_gated_attention_traces_and_places() -> None:
     config = ValueGatedAttention.Config(
         channels_in=16,
         num_heads=2,
         channels_head=8,
         gate_channels=4,
         window=4,
-    )
-    finalized = config.copy_tree().finalize()
-    model_cost = finalized.cost(seq_len=32, batch_size=1, dtype=None)
-    kernel = attention_kernel_cost(seq_len=32, dtype=None, num_heads=2, channels_head=8)
-    projections = 3 * 16 * 16 + 16 * 16
-    gate = 4 * 2
-    assert kernel["flops", "primal", "matmul"].sum() == 4 * 2 * 32 * 8 * 32
-    assert model_cost.params == projections + gate
-    assert model_cost.params == sum(p.numel() for p in config.make().parameters())
-    assert model_cost["flops", "primal", "matmul"].sum() == (
-        2 * 32 * (projections + gate) + kernel["flops", "primal", "matmul"].sum()
-    )
-    assert model_cost["flops", "adjoint", "matmul"].sum() == (
-        4 * 32 * (projections + gate) + kernel["flops", "adjoint", "matmul"].sum()
-    )
-    assert model_cost.bytes_state == 4 * 2 * 2 * 8
-    # The gate's gradient reduces over each head's channels; the norm runs on
-    # every q and k head row.
-    norm = cost(finalized.norm_qk, seq_len=32, batch_size=1, dtype=None).tile(
-        2 * 2,
-        copies=2,
-    )
-    assert model_cost["flops", "adjoint", "reduction"].sum() == (
-        kernel["flops", "adjoint", "reduction"].sum()
-        + norm["flops", "adjoint", "reduction"].sum()
-        + 32 * (2 * 8 - 2)
-    )
-
-
-def test_value_gated_attention_cost_matches_torch_through_a_naive_kernel() -> None:
-    """Projections, the gate, and the kernel's two bmms are torch's whole count.
-
-    ``SdpaCausal`` dispatches to the CPU SDPA op, which ``FlopCounterMode``
-    does not register; the naive kernel makes the same products countable.
-    """
-    config = ValueGatedAttention.Config(
-        channels_in=16,
-        num_heads=2,
-        channels_head=8,
-        gate_channels=4,
         kernel=SdpaNaive.Config(),
     )
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 8, 16, requires_grad=True),
-        seq_len=8,
-        batch_size=2,
-        dtype=None,
-        run=lambda module, x: cast(ValueGatedAttention, module)(
-            x,
-            cos_sin=RoPE.Config(8).make()(torch.arange(8)),
-            value_embedding=x,
-        ),
-    )
+    module = config.make()
+    x = torch.randn(2, 8, 16)
+    keywords = {"cos_sin": RoPE.Config(8).make()(torch.arange(8)), "value_embedding": x}
+
+    traced = cost(config, x, keywords=keywords)
+
+    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, x, _run_gated)
 
 
 @pytest.mark.parametrize("window", [-1, 1])
@@ -394,109 +428,14 @@ def test_dropout_kernel_drops_attention_weights_only_in_training(window: int) ->
     assert not torch.allclose(dropped, plain)
 
 
-def test_dropout_kernel_costs_as_sdpa_causal_with_its_dropout() -> None:
-    expected = SdpaCausal.Config.cost(
-        seq_len=5,
-        dtype=None,
-        num_heads=3,
-        channels_head=4,
-        dropout_p=0.5,
-    )
-    actual = DropoutSdpaCausal.Config(dropout=0.5).cost(
-        seq_len=5,
-        dtype=None,
-        num_heads=3,
-        channels_head=4,
-    )
-    assert actual == expected
-    assert expected != SdpaCausal.Config.cost(
-        seq_len=5,
-        dtype=None,
-        num_heads=3,
-        channels_head=4,
-    )
-
-
-def test_sdpa_causal_cost_preserves_explicit_query_rows() -> None:
-    config = SdpaCausal.Config()
-    small = cost(config, seq_len=8, dtype=None, num_heads=2, channels_head=4, rows=2)
-    large = cost(config, seq_len=8, dtype=None, num_heads=2, channels_head=4, rows=8)
-    assert large["flops", "matmul"].sum() == 4 * small["flops", "matmul"].sum()
-    assert small["bytes", "matmul"].sum() < large["bytes", "matmul"].sum()
-    assert small == attention_kernel_cost(
-        seq_len=8,
-        dtype=None,
-        num_heads=2,
-        channels_head=4,
-        rows=2,
-    )
-
-
 @pytest.mark.parametrize("window", [-1, 0, 1, 4])
-def test_sdpa_causal_cost_matches_torch_through_its_owner(window: int) -> None:
+def test_sdpa_causal_is_placed_through_its_owner(window: int) -> None:
     config = ValueGatedAttention.Config()
     config.channels_in = 16
     config.channels_head = 8
     config.gate_channels = 4
     config.window = window
-    # Math SDPA exposes both products without replacing the configured kernel.
-    with sdpa_kernel(SDPBackend.MATH):
-        assert_cost_matches_torch(
-            config,
-            build_input=lambda: torch.randn(2, 4, 16, requires_grad=True),
-            seq_len=4,
-            batch_size=2,
-            dtype=None,
-            run=lambda module, x: cast(ValueGatedAttention, module)(
-                x,
-                cos_sin=RoPE.Config(8).make()(torch.arange(4)),
-                value_embedding=x,
-            ),
-        )
-
-
-def test_value_gated_attention_cost_without_a_gate_or_window() -> None:
-    config = ValueGatedAttention.Config(
-        channels_in=16,
-        num_heads=2,
-        channels_head=8,
-        gate_channels=-1,
-        gated=False,
-        norm_qk=RMSNorm.Config(elementwise_affine=True),
-    )
-    finalized = config.copy_tree().finalize()
-    model_cost = finalized.cost(seq_len=32, batch_size=1, dtype=None)
-    kernel = attention_kernel_cost(seq_len=32, dtype=None, num_heads=2, channels_head=8)
-    norm = cost(finalized.norm_qk, seq_len=32, batch_size=1, dtype=None)
-    assert model_cost.params == 4 * 16 * 16 + 2 * norm.params  # norm_q and norm_k.
-    assert model_cost.params == sum(p.numel() for p in config.make().parameters())
-    assert model_cost["flops", "primal", "matmul"].sum() == (
-        2 * 32 * 4 * 16 * 16 + kernel["flops", "primal", "matmul"].sum()
-    )
-
-
-def test_value_attention_counts_weights_once_and_preserves_window() -> None:
-    config = ValueGatedAttention.Config()
-    config.channels_in = 8
-    config.num_heads = 2
-    config.channels_head = 4
-    config.gate_channels = 4
-    config.window = 4
-    config = config.copy_tree().finalize()
-    one = config.cost(seq_len=8, batch_size=1, dtype=torch.bfloat16)
-    batch = config.cost(seq_len=8, batch_size=4, dtype=torch.bfloat16)
-    assert (
-        4 * one["bytes", "primal", "matmul"].sum()
-        - batch["bytes", "primal", "matmul"].sum()
-        == 3 * torch.bfloat16.itemsize * one.params
-    )
-    wide = config.cost(seq_len=8, batch_size=4, dtype=None)
-    assert (
-        wide["bytes", torch.float32].sum() == batch["bytes", torch.bfloat16].sum() * 2
-    )
-    longer = config.cost(seq_len=32, batch_size=1, dtype=torch.bfloat16)
-    assert longer["flops", "matmul"].sum() > one["flops", "matmul"].sum()
-    assert batch.bytes_state == 2 * 2 * 8
+    assert_forward_placed(config.make(), torch.randn(2, 4, 16), _run_gated)
 
 
 if __name__ == "__main__":

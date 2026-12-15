@@ -10,13 +10,17 @@ Run regeneration through pytest so Priml's deterministic math setup applies.
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
-from typing import Final, override
+from typing import TYPE_CHECKING, Final, TypedDict, Unpack, override
 
 import math
+import sys
 
 from configgle import Makes
 from torch import Tensor
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.utils.flop_counter import FlopCounterMode
 
 import pytest
 import torch
@@ -24,16 +28,27 @@ import torch
 from priml.cost import cost
 from priml.math import gated_delta_rule
 from priml.math.probability import weyl_randn
-from priml.model.attention.gated_delta_net import GatedDeltaNet
-from priml.model.special import Identity
+from priml.model.attention.gated_delta_net import GatedDeltaNet, _fla_chunk
+from priml.model.linear import Linear
 from priml.testing.bfb import (
     assert_bfb_against_golden,
     bfb_devices,
     first_tensor,
     move_to_device,
 )
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
+
+
+if TYPE_CHECKING:
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+else:
+    from wrapt import lazy_import
+
+    chunk_gated_delta_rule = lazy_import(
+        "fla.ops.gated_delta_rule",
+        "chunk_gated_delta_rule",
+    )
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -55,6 +70,102 @@ def test_gated_delta_net_rejects_non_multiple_v_heads():
         ).make()
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "num_heads_k",
+        "num_heads_v",
+        "channels_in",
+        "channels_k_head",
+        "channels_v_head",
+        "conv_kernel_size",
+    ],
+)
+def test_gated_delta_net_names_the_count_that_is_not_positive(name: str) -> None:
+    config = GatedDeltaNet.Config()
+    config.channels_in = 7
+    config.num_heads_k = 2
+    config.num_heads_v = 4
+    config.channels_k_head = 6
+    config.channels_v_head = 5
+    config.conv_kernel_size = 3
+    match name:
+        case "num_heads_k":
+            config.num_heads_k = 0
+        case "num_heads_v":
+            config.num_heads_v = 0
+        case "channels_in":
+            config.channels_in = config.channels_out = 0
+        case "channels_k_head":
+            config.channels_k_head = 0
+        case "channels_v_head":
+            config.channels_v_head = 0
+        case _:
+            config.conv_kernel_size = 0
+
+    with pytest.raises(ValueError, match="must be positive") as error:
+        config.make()
+    assert str(error.value) == f"{name} must be positive; got 0."
+
+
+def test_gated_delta_net_builds_each_projection_from_its_config() -> None:
+    config = GatedDeltaNet.Config()
+    config.channels_in = 7
+    config.num_heads_k = 2
+    config.num_heads_v = 4
+    config.channels_k_head = 6
+    config.channels_v_head = 5
+    config.conv_kernel_size = 3
+    config.init_weight = torch.nn.init.ones_
+    config.depth_index = ((1, 3),)
+
+    model = config.make()
+
+    assert model.proj_z is not None
+    projections = (
+        model.proj_qkv,
+        model.proj_z,
+        model.proj_b,
+        model.proj_a,
+        model.proj_out,
+    )
+    for projection in projections:
+        assert projection.bias is None
+        assert torch.equal(projection.weight, torch.ones_like(projection.weight))
+    assert model.proj_out.depth_index == ((1, 3),)
+
+
+def test_gated_delta_net_loads_a_state_dict_with_the_old_projection_names() -> None:
+    config = GatedDeltaNet.Config()
+    config.channels_in = 7
+    config.num_heads_k = 2
+    config.num_heads_v = 4
+    config.channels_k_head = 6
+    config.channels_v_head = 5
+    config.conv_kernel_size = 3
+    source = config.make()
+    renames = {
+        "proj_qkv": "in_proj_qkv",
+        "proj_z": "in_proj_z",
+        "proj_b": "in_proj_b",
+        "proj_a": "in_proj_a",
+        "proj_out": "out_proj",
+    }
+    legacy = {
+        ".".join((renames.get(head, head), *rest)): value
+        for (head, *rest), value in (
+            (name.split("."), value) for name, value in source.state_dict().items()
+        )
+    }
+    assert "in_proj_qkv.weight" in legacy
+
+    target = config.make()
+    target.load_state_dict(legacy)
+
+    for name, value in source.state_dict().items():
+        assert torch.equal(target.state_dict()[name], value), name
+
+
 def test_gated_delta_net_config_pprint() -> None:
     config = GatedDeltaNet.Config(
         channels_in=16,
@@ -73,6 +184,26 @@ def test_gated_delta_net_mismatched_widths_reject_at_make() -> None:
 
     with pytest.raises(ValueError, match="channels_in=8 must equal channels_out=16"):
         config.make()
+
+
+def test_finalize_sizes_an_unsized_norm_and_keeps_a_stated_width() -> None:
+    unsized = GatedDeltaNet.Config()
+    unsized.channels_in = 6
+    unsized.channels_v_head = 5
+    unsized.norm = Linear.Config()
+    finalized = unsized.finalize()
+    assert isinstance(finalized.norm, Linear.Config)
+    assert finalized.norm.channels_in == 5
+
+    stated = GatedDeltaNet.Config()
+    stated.channels_in = 6
+    stated.channels_v_head = 5
+    stated.norm = Linear.Config()
+    stated.norm.channels_in = 3
+    stated.norm.channels_out = 5
+    finalized = stated.finalize()
+    assert isinstance(finalized.norm, Linear.Config)
+    assert finalized.norm.channels_in == 3
 
 
 def test_gated_delta_net_forward():
@@ -112,42 +243,6 @@ def test_gated_delta_net_arbitrary_leading_dims():
     x = torch.randn(2, 3, 8, 64)
     out = m(x)
     assert out.shape == (2, 3, 8, 64)
-
-
-def test_gated_delta_net_rejects_every_degenerate_dimension():
-    """Each count is checked, not just ``num_heads_k``.
-
-    A zero elsewhere reached torch and failed as a tensor-shape error naming
-    no config field: ``num_heads_v=0`` built a zero-width projection,
-    ``conv_kernel_size=0`` produced negative padding.
-    """
-    with pytest.raises(ValueError, match="num_heads_k"):
-        _ = GatedDeltaNet.Config(channels_in=64, num_heads_k=0, num_heads_v=2).make()
-    with pytest.raises(ValueError, match="num_heads_v"):
-        _ = GatedDeltaNet.Config(channels_in=64, num_heads_k=2, num_heads_v=0).make()
-    with pytest.raises(ValueError, match="channels_in"):
-        _ = GatedDeltaNet.Config(channels_in=0, num_heads_k=2, num_heads_v=2).make()
-    with pytest.raises(ValueError, match="channels_k_head"):
-        _ = GatedDeltaNet.Config(
-            channels_in=64,
-            num_heads_k=2,
-            num_heads_v=2,
-            channels_k_head=0,
-        ).make()
-    with pytest.raises(ValueError, match="channels_v_head"):
-        _ = GatedDeltaNet.Config(
-            channels_in=64,
-            num_heads_k=2,
-            num_heads_v=2,
-            channels_v_head=0,
-        ).make()
-    with pytest.raises(ValueError, match="conv_kernel_size"):
-        _ = GatedDeltaNet.Config(
-            channels_in=64,
-            num_heads_k=2,
-            num_heads_v=2,
-            conv_kernel_size=0,
-        ).make()
 
 
 def test_gated_delta_net_never_initializes_a_closed_gate():
@@ -266,7 +361,8 @@ def test_gated_delta_net_routes_cuda_input_through_the_fla_kernel(
         )
 
     monkeypatch.setattr(
-        "priml.model.attention.gated_delta_net.chunk_gated_delta_rule",
+        sys.modules[GatedDeltaNet.__module__],
+        "chunk_gated_delta_rule",
         fla_kernel,
     )
 
@@ -306,155 +402,228 @@ def test_gated_delta_net_bfb(device: str) -> None:
     )
 
 
-def test_gated_delta_net_cost_is_projections_conv_and_state_update() -> None:
-    """The padded chunk executes its full products even for a one-token input."""
+def test_gated_delta_net_traces_and_places() -> None:
+    """A fake accelerator input reaches fla only through its fake-backed op."""
     config = GatedDeltaNet.Config(
         channels_in=16,
         num_heads_k=2,
         num_heads_v=4,
-        channels_k_head=8,
-        channels_v_head=4,
+        channels_k_head=4,
+        channels_v_head=3,
         conv_kernel_size=3,
     )
-    finalized = config.copy_tree().finalize()
-    model_cost = finalized.cost(seq_len=1, batch_size=1, dtype=None)
-    k_dim, v_dim = 2 * 8, 4 * 4
-    conv_dim = 2 * k_dim + v_dim
-    projections = 16 * conv_dim + 16 * v_dim + 2 * 16 * 4 + v_dim * 16
-    conv = conv_dim * 3
-    gates = 2 * 4  # dt_bias and A_log, one per value head.
-    norm = cost(finalized.norm, seq_len=1, batch_size=1, dtype=None).params
-    assert norm == 4
-    assert model_cost.params == projections + conv + gates + norm
-    assert model_cost.params == sum(p.numel() for p in config.make().parameters())
-    chunk_products = 64 * 64 * (3 * 8 + 2 * 4)
-    chunk_adjoint_products = 64 * 64 * (2 * 8 + 4)
-    state_products = 64 * 8 * 4
-    assert model_cost["flops", "primal", "matmul"].sum() == 2 * (
-        projections + 3 * conv
-    ) + 2 * 4 * (chunk_products + 3 * state_products)
-    assert model_cost["flops", "adjoint", "matmul"].sum() == 4 * (
-        projections + 3 * conv
-    ) + 2 * 4 * (2 * chunk_adjoint_products + 2 * state_products)
-    assert model_cost.bytes_state == 0
-    # The q/k L2 norms sum each key row once each way, per value head.
-    assert model_cost["flops", "primal", "reduction"].sum() == 2 * 4 * (
-        8 - 1
-    ) + norm_reduction(finalized)
-    norm_cost = cost(
-        finalized.norm,
-        seq_len=1,
-        batch_size=finalized.num_heads_v,
-        dtype=None,
-    )
-    assert (
-        model_cost["flops", "adjoint", "reduction"].sum()
-        == 2 * 4 * (8 - 1) + norm_cost["flops", "adjoint", "reduction"].sum()
-    )
-    assert (
-        model_cost["bytes", "primal", "reduction"].sum()
-        == 2 * 4 * 4 * (8 + 1) + norm_cost["bytes", "primal", "reduction"].sum()
-    )
+    module = config.make()
+
+    x = torch.randn(2, 5, 16)
+
+    traced = cost(config, x)
+
+    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, x)
 
 
-def norm_reduction(finalized: GatedDeltaNet.Config) -> int:
-    """Reduction FLOPs for one norm invocation over all value-head rows."""
-    return cost(
-        finalized.norm,
-        seq_len=1,
-        batch_size=finalized.num_heads_v,
-        dtype=None,
-    )["flops", "primal", "reduction"].sum()
+class _FlaFakes:
+    """CPU stand-ins for fla's kernels that record what each receives."""
+
+    def __init__(self) -> None:
+        self.scales: list[float] = []
+        self.devices: list[int | None] = []
+        self.normed: list[Tensor] = []
+
+    def device_ctx(self, index: int | None) -> AbstractContextManager[object]:
+        self.devices.append(index)
+        return nullcontext()
+
+    def l2norm_fwd(self, x: Tensor) -> tuple[Tensor, Tensor]:
+        assert x.is_contiguous()
+        return 2 * x, x.new_full(x.shape[:-1], 3.0)
+
+    def l2norm_bwd(self, y: Tensor, rstd: Tensor, dy: Tensor) -> Tensor:
+        self.normed.append(y)
+        return dy * rstd[..., None]
+
+    def chunk_fwd(
+        self,
+        *,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        g: Tensor,
+        beta: Tensor,
+        scale: float,
+        initial_state: Tensor | None,
+        output_final_state: bool,
+    ) -> tuple[Tensor, ...]:
+        assert initial_state is None
+        assert not output_final_state
+        self.scales.append(scale)
+        out = (v + q.sum(-1, keepdim=True) * beta[..., None]).double()
+        a = k.new_full((*v.shape[:-1], 64), 5.0)
+        return (g + 1, out, a, *([k] * 6))
+
+    def chunk_bwd(self, **kwargs: Unpack[_ChunkBwdKwargs]) -> tuple[Tensor, ...]:
+        assert kwargs["initial_state"] is None
+        assert kwargs["dht"] is None
+        a = kwargs["A"]
+        assert torch.equal(a, torch.full_like(a, 5.0))
+        self.scales.append(kwargs["scale"])
+        k = kwargs["k"]
+        return (
+            kwargs["q"].double() + 1,
+            k.double() + 2,
+            kwargs["v"].double() + kwargs["do"],
+            kwargs["beta"].double() + 3,
+            kwargs["g"].double() + 4,
+            k,
+            k,
+            k,
+        )
 
 
-@pytest.mark.parametrize("seq_len", [1, 4, 64, 65, 129])
-@pytest.mark.parametrize("geometry", [(1, 2, 8, 8), (2, 4, 4, 3)])
-def test_gated_delta_net_chunk_cost_matches_torch(
-    seq_len: int,
-    geometry: tuple[int, int, int, int],
+class _ChunkBwdKwargs(TypedDict):
+    """The keywords ``chunk_gated_delta_rule_bwd`` receives from the op."""
+
+    q: Tensor
+    k: Tensor
+    v: Tensor
+    g: Tensor
+    beta: Tensor
+    A: Tensor
+    scale: float
+    initial_state: Tensor | None
+    do: Tensor
+    dht: Tensor | None
+
+
+def test_fla_chunk_wires_fla_forward_and_backward(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Count padded chunks, initial constant state, and the unused final update."""
-    batch_size, value_heads, key_width, value_width = geometry
-    assert_cost_matches_torch(
-        GatedDeltaNet.Config(
-            channels_in=16,
-            num_heads_k=2,
-            num_heads_v=value_heads,
-            channels_k_head=key_width,
-            channels_v_head=value_width,
-            conv_kernel_size=3,
-        ),
-        build_input=lambda: torch.randn(batch_size, seq_len, 16, requires_grad=True),
-        seq_len=seq_len,
-        batch_size=batch_size,
-        dtype=None,
-    )
+    """The op normalizes q and k, saves fla's internals, and casts each gradient back."""
+    fakes = _FlaFakes()
+    module = sys.modules[GatedDeltaNet.__module__]
+    for name, fake in (
+        ("custom_device_ctx", fakes.device_ctx),
+        ("l2norm_fwd", fakes.l2norm_fwd),
+        ("l2norm_bwd", fakes.l2norm_bwd),
+        ("chunk_gated_delta_rule_fwd", fakes.chunk_fwd),
+        ("chunk_gated_delta_rule_bwd", fakes.chunk_bwd),
+    ):
+        monkeypatch.setattr(module, name, fake)
+    q, k = (torch.randn(2, 3, 4, 5).transpose(1, 2) for _ in range(2))
+    v = torch.randn(2, 4, 3, 6)
+    g, beta = torch.randn(2, 4, 3), torch.rand(2, 4, 3)
+    grad_out = torch.randn(2, 4, 3, 6)
+    leaves = q_, k_, v_, g_, beta_ = [
+        t.clone().requires_grad_() for t in (q, k, v, g, beta)
+    ]
+
+    out = _fla_chunk(q_, k_, v_, g_, beta_)[0]
+    dq, dk, dv, dg, dbeta = torch.autograd.grad(out, leaves, grad_out)
+
+    assert fakes.scales == [5**-0.5, 5**-0.5]
+    assert fakes.devices == [None, None]
+    assert out.dtype == torch.float32
+    torch.testing.assert_close(out, v + 2 * q.sum(-1, keepdim=True) * beta[..., None])
+    torch.testing.assert_close(fakes.normed[0], 2 * q)
+    torch.testing.assert_close(fakes.normed[1], 2 * k)
+    torch.testing.assert_close(dq, 3 * (2 * q + 1))
+    torch.testing.assert_close(dk, 3 * (2 * k + 2))
+    torch.testing.assert_close(dv, v + grad_out)
+    torch.testing.assert_close(dg, g + 5)
+    torch.testing.assert_close(dbeta, beta + 3)
+    assert {t.dtype for t in (dq, dk, dv, dg, dbeta)} == {torch.float32}
 
 
-def test_gated_delta_net_flops_scale_with_batch_size() -> None:
-    config = GatedDeltaNet.Config(channels_in=8, num_heads_k=1, num_heads_v=1)
-    finalized = config.copy_tree().finalize()
-    one = finalized.cost(seq_len=8, batch_size=1, dtype=None)
-    batch = finalized.cost(seq_len=8, batch_size=4, dtype=None)
-    assert batch["flops", "matmul"].sum() == 4 * one["flops", "matmul"].sum()
-    assert batch["bytes", "matmul"].sum() > one["bytes", "matmul"].sum()
-    assert one.params == batch.params
-
-
-def test_delta_traffic_counts_shared_weights_once_per_invocation() -> None:
-    config = GatedDeltaNet.Config()
-    config.channels_in = 8
-    config.num_heads_k = 1
-    config.num_heads_v = 2
-    config.channels_k_head = 4
-    config.channels_v_head = 3
-    config = config.copy_tree().finalize()
-    one = config.cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    batch = config.cost(seq_len=4, batch_size=4, dtype=torch.bfloat16)
-    weights = 8 * 14 + 8 * 6 + 2 * 8 * 2 + 6 * 8 + 14 * 4
-    assert (
-        4 * one["bytes", "primal", "matmul"].sum()
-        - batch["bytes", "primal", "matmul"].sum()
-        == 3 * torch.bfloat16.itemsize * weights
-    )
-    assert batch["matmul", torch.float32] == one["matmul", torch.float32].tile(4)
-    wide = config.cost(seq_len=4, batch_size=4, dtype=torch.float32)
-    assert (
-        wide["bytes", "matmul", torch.float32].sum()
-        == batch["bytes", "matmul", torch.bfloat16].sum() * 2
-        + batch["bytes", "matmul", torch.float32].sum()
-    )
-    assert batch["bytes", "primal", "reduction"].sum() > 0
-    full = config.cost(seq_len=64, batch_size=1, dtype=torch.bfloat16)
-    padded = config.cost(seq_len=65, batch_size=1, dtype=torch.bfloat16)
-    assert full["flops", "matmul"].sum() > one["flops", "matmul"].sum()
-    assert padded["flops", "matmul"].sum() > full["flops", "matmul"].sum()
-    assert (
-        padded["bytes", "primal", "matmul"].sum()
-        > full["bytes", "primal", "matmul"].sum()
-    )
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_delta_normalizes_query_and_key_with_separate_reductions(
-    dtype: torch.dtype,
+@pytest.mark.parametrize(("length", "chunks"), [(64, 1), (65, 2)])
+def test_fla_chunk_counts_eight_products_per_padded_chunk(
+    length: int,
+    chunks: int,
 ) -> None:
-    config = GatedDeltaNet.Config()
-    config.channels_in = 8
-    config.num_heads_k = 1
-    config.num_heads_v = 2
-    config.channels_k_head = 4
-    config.channels_v_head = 3
-    config.norm = Identity.Config()
-    actual = config.copy_tree().finalize().cost(seq_len=1, batch_size=1, dtype=dtype)
-    itemsize = dtype.itemsize
-    assert actual["flops", "primal", "reduction"].sum() == 2 * 2 * (4 - 1)
-    assert actual["flops", "adjoint", "reduction"].sum() == 2 * 2 * (4 - 1)
-    assert actual["bytes", "primal", "reduction"].sum() == itemsize * 2 * 2 * (4 + 1)
-    # The two learned decay vectors additionally reduce their row gradients.
-    assert actual["bytes", "adjoint", "reduction"].sum() == itemsize * (
-        2 * 2 * (4 + 1) + 2 * 2 * 2
+    """Fake inputs reach the formula; a 65th token pays a whole second chunk.
+
+    Per 64-row chunk and value head, with key width 4 and value width 5:
+    ``K K^T``, ``W = A (beta K)`` and ``Q K^T`` multiply 64 x 4 x 64; ``U = A V``
+    and ``P V'`` multiply 64 x 64 x 5; ``Q S``, ``W S`` and ``K^T V'`` multiply
+    64 x 4 x 5. The backward counts each product's two input gradients.
+    """
+    batch, heads, width_k, width_v = 2, 3, 4, 5
+    products = (
+        3 * 64 * 64 * width_k + 2 * 64 * 64 * width_v + 3 * 64 * width_k * width_v
     )
+    with FakeTensorMode():
+        q = torch.empty(batch, length, heads, width_k, requires_grad=True)
+        k = torch.empty(batch, length, heads, width_k, requires_grad=True)
+        v = torch.empty(batch, length, heads, width_v, requires_grad=True)
+        g = torch.empty(batch, length, heads, requires_grad=True)
+        beta = torch.empty(batch, length, heads, requires_grad=True)
+        with FlopCounterMode(display=False) as forward:
+            out = _fla_chunk(q, k, v, g, beta)[0]
+        with FlopCounterMode(display=False) as backward:
+            grads = torch.autograd.grad(out, (q, k, v, g, beta), torch.ones_like(out))
+
+    assert out.shape == v.shape
+    assert [grad.shape for grad in grads] == [t.shape for t in (q, k, v, g, beta)]
+    assert forward.get_total_flops() == 2 * batch * heads * chunks * products
+    assert backward.get_total_flops() == 2 * forward.get_total_flops()
+
+
+@pytest.mark.gpu_triton
+# fla's NSA module warns and falls back to its own kernels when flash_attn is absent.
+@pytest.mark.filterwarnings("ignore:Flash Attention is not installed:ImportWarning")
+def test_gated_delta_net_traces_on_cuda() -> None:
+    """Fake CUDA tensors reach fla only through its op, never its Triton launch."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA device")
+    config = GatedDeltaNet.Config(
+        channels_in=16,
+        num_heads_k=2,
+        num_heads_v=4,
+        channels_k_head=16,
+        channels_v_head=8,
+        conv_kernel_size=3,
+    )
+
+    traced = cost(config, torch.randn(2, 5, 16, device="cuda"))
+
+    assert traced.params == sum(p.numel() for p in config.make().parameters())
+    assert traced["flops", "primal", "matmul"].sum() > 0
+
+
+@pytest.mark.gpu_triton
+@pytest.mark.filterwarnings("ignore:Flash Attention is not installed:ImportWarning")
+def test_fla_chunk_op_matches_the_direct_fla_call_bit_for_bit() -> None:
+    """The op's forward and its saved-internals backward equal fla's own autograd."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA device")
+    torch.manual_seed(0)
+    q = torch.randn(2, 70, 3, 16, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(2, 70, 3, 16, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(2, 70, 3, 8, device="cuda", dtype=torch.bfloat16)
+    g = -torch.rand(2, 70, 3, device="cuda")
+    beta = torch.rand(2, 70, 3, device="cuda", dtype=torch.bfloat16)
+    grad_out = torch.randn(2, 70, 3, 8, device="cuda", dtype=torch.bfloat16)
+    results: list[tuple[Tensor, ...]] = []
+    for wrapped in (False, True):
+        leaves = q_, k_, v_, g_, beta_ = [
+            t.clone().requires_grad_() for t in (q, k, v, g, beta)
+        ]
+        out = (
+            _fla_chunk(q_, k_, v_, g_, beta_)[0]
+            if wrapped
+            else chunk_gated_delta_rule(
+                q_,
+                k_,
+                v_,
+                g=g_,
+                beta=beta_,
+                use_qk_l2norm_in_kernel=True,
+            )[0]
+        )
+        results.append((out, *torch.autograd.grad(out, leaves, grad_out)))
+
+    direct, through_op = results
+    for expected, actual in zip(direct, through_op, strict=True):
+        assert torch.equal(expected, actual)
 
 
 if __name__ == "__main__":

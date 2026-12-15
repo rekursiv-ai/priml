@@ -41,10 +41,7 @@ from priml.baselines.mlsbench.dl.vision.experiments_test import (
     shrink,
     write_dataset,
 )
-from priml.baselines.mlsbench.dl.vision.mobilenet import MobileNetV2
 from priml.baselines.mlsbench.dl.vision.model import ResNet
-from priml.baselines.mlsbench.dl.vision.vgg import VGG16BN
-from priml.cost import cost
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -148,14 +145,6 @@ def test_a_fork_changes_only_the_activation(
         "experiment_name",
         "step.model.activation",
     }
-
-
-def test_every_activation_costs_through_the_network() -> None:
-    for factory in ALL_EXPERIMENTS:
-        model = factory().step.model
-        assert isinstance(model, ResNet.Config | VGG16BN.Config | MobileNetV2.Config)
-        total = cost(model.copy_tree().finalize(), batch_size=2, dtype=None)
-        assert sum(total["flops"].cells.values()) > 0
 
 
 def test_one_activation_per_stem_and_per_block_as_the_script_builds_them() -> None:

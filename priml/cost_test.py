@@ -2,22 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import fields
-from typing import TYPE_CHECKING, Final, assert_type, cast
+from dataclasses import dataclass, fields
+from typing import Final, assert_type, cast, override
 
-import functools
-import importlib
-import inspect
 import math
-import pathlib
-import weakref
 
 from configgle import Fig
+from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
+from torch.utils.flop_counter import register_flop_formula
 
 import pytest
 import torch
 
-from priml.baselines.sudoku.experiments import exp000
 from priml.cost import (
     MEASURES,
     Cost,
@@ -29,28 +26,14 @@ from priml.cost import (
     _kind,
     _si,
     cost,
-    elementwise_cost,
     intensity,
-    map_cost,
-    matmul_cost,
     nbytes,
     peak,
-    reduction_cost,
     resolve_dtype,
-    set_cost,
-    traffic,
     utilization,
 )
-from priml.custom_types import HasCost
 from priml.model.linear import Linear
-from priml.model.norm import RMSNorm
-from priml.model.softcap import SoftCap
-from priml.model.special import Skip
-from priml.model.swiglu import SwiGLU
-
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
+from priml.testing.bfb import host_agnostic_numerics
 
 
 # -- Cost ------------------------------------------------------------------
@@ -172,8 +155,14 @@ def test_a_sub_table_is_read_by_its_sum_not_by_naming_every_axis() -> None:
     t = _t()
     assert t["bytes", "adjoint", "selection", I64] == 2
     for table in (t[I64], t[torch.float16]):
-        with pytest.raises(KeyError, match=r"\.sum\(\)"):
+        with pytest.raises(KeyError, match=r"\.sum\(\)") as exc_info:
             _ = table["bytes", "adjoint", "selection"]
+        assert exc_info.value.args == (
+            (
+                "('bytes', 'adjoint', 'selection') names every axis of a sub-table; "
+                "read its count with .sum()."
+            ),
+        )
     assert t[I64]["bytes", "adjoint"].sum() == 2
     h100 = peak()["h100"]
     assert h100[BF, "intensity", "matmul"] == 989 / 3.35
@@ -333,6 +322,10 @@ def test_cost_add_sums_cells_and_ownership() -> None:
     )
 
 
+def test_cost_add_sums_carried_state_from_both_sides() -> None:
+    assert (Cost(bytes_state=7) + Cost(bytes_state=3)).bytes_state == 10
+
+
 def test_tile_scales_work_by_rows_and_ownership_by_copies() -> None:
     c = Cost(
         cells={("bytes", "adjoint", "reduction", F32): 2},
@@ -347,41 +340,6 @@ def test_tile_scales_work_by_rows_and_ownership_by_copies() -> None:
     assert stateful.bytes_state == 6
 
 
-def test_matmul_cost_counts_the_whole_invocation_in_integers() -> None:
-    c = matmul_cost(channels_in=2, channels_out=3, bias=True, rows=4, dtype=BF)
-    assert c["flops", "primal", "matmul", BF] == 48
-    assert c["flops", "adjoint", "matmul", BF] == 96
-    assert c["flops", "primal", "elementwise", BF] == 12
-    assert c["flops", "adjoint", "reduction", BF] == 9
-    assert c["bytes", "primal", "matmul", BF] == 2 * (4 * 2 + 4 * 3 + 6)
-    assert c["bytes", "adjoint", "matmul", BF] == 2 * 2 * (4 * 2 + 4 * 3 + 6)
-    assert c["bytes", "primal", "elementwise", BF] == 2 * (2 * 4 * 3 + 3)
-    assert c["bytes", "adjoint", "reduction", BF] == 2 * (4 * 3 + 3)
-    assert all(isinstance(value, int) for value in c.cells.values())
-    assert c["bytes", F32] == Cost()
-    assert c.params == c.params_active == 9
-
-
-def test_matmul_cost_prices_a_packed_weight_at_its_stored_bytes() -> None:
-    # 12 weights at 2.5 bits plus two fp16 group scales: 30 bits + 4 bytes.
-    packed = 4 + 4
-    c = matmul_cost(
-        channels_in=4,
-        channels_out=3,
-        rows=2,
-        dtype=BF,
-        weight_bytes=packed,
-        dequant_flops=3,
-    )
-    moved = 2 * (2 * 4 + 2 * 3) + packed
-    assert c["bytes", "primal", "matmul", BF] == moved
-    assert c["bytes", "adjoint", "matmul", BF] == 2 * moved
-    assert c["flops", "primal", "matmul", BF] == 2 * 2 * 12
-    assert c["flops", "primal", "elementwise", BF] == 3 * 12
-    assert c["bytes", "primal", "elementwise"] == Cost()
-    assert c.params == c.params_active == 12
-
-
 def test_nbytes_matches_torch_storage_for_packed_fp4() -> None:
     fp4 = torch.float4_e2m1fn_x2
     # Each fp4 element holds two values in one byte.
@@ -391,201 +349,10 @@ def test_nbytes_matches_torch_storage_for_packed_fp4() -> None:
     assert nbytes(3, BF) == 6
 
 
-def test_matmul_cost_moves_half_the_int8_bytes_at_fp4() -> None:
-    fp4, int8 = torch.float4_e2m1fn_x2, torch.int8
-    packed, plain = (
-        matmul_cost(channels_in=2, channels_out=4, rows=3, dtype=dt)
-        for dt in (fp4, int8)
-    )
-    for phase in ("primal", "adjoint"):
-        assert (
-            2 * packed["bytes", phase, "matmul", fp4]
-            == (plain["bytes", phase, "matmul", int8])
-        )
-
-
-def test_matmul_cost_dequantizes_once_per_invocation_not_per_row() -> None:
-    one = matmul_cost(channels_in=8, channels_out=8, rows=1, weight_bytes=40)
-    many = matmul_cost(channels_in=8, channels_out=8, rows=64, weight_bytes=40)
-    assert one["bytes", "primal", "matmul"].sum() - 4 * 16 == 40
-    assert many["bytes", "primal", "matmul"].sum() - 4 * 64 * 16 == 40
-    dq = matmul_cost(
-        channels_in=8,
-        channels_out=8,
-        rows=3,
-        weight_bytes=40,
-        dequant_flops=5,
-    )
-    assert dq["flops", "primal", "elementwise"].sum() == 5 * 8 * 8
-
-
-def test_matmul_cost_rejects_dequant_without_a_packed_weight() -> None:
-    with pytest.raises(ValueError, match="dequant_flops") as exc_info:
-        matmul_cost(channels_in=2, channels_out=3, dequant_flops=1)
-    assert str(exc_info.value) == (
-        "dequant_flops needs a packed matrix; set weight_bytes."
-    )
-
-
-def test_packed_weight_moves_decode_toward_the_memory_roofline() -> None:
-    dense = matmul_cost(channels_in=4096, channels_out=4096, dtype=BF)
-    packed = matmul_cost(
-        channels_in=4096,
-        channels_out=4096,
-        dtype=BF,
-        weight_bytes=4096 * 4096 * 5 // 16,
-    )
-    dense_bytes = dense["bytes", "primal"].sum()
-    packed_bytes = packed["bytes", "primal"].sum()
-    assert packed_bytes * 6 < dense_bytes
-
-
-@pytest.mark.parametrize("rows", [1.5])
-def test_matmul_cost_rejects_fractional_execution_rows(rows: object) -> None:
-    with pytest.raises(TypeError, match="integer"):
-        matmul_cost(channels_in=2, channels_out=3, rows=cast(int, rows))
-
-
-def test_dtype_defaults_to_the_torch_default() -> None:
-    c = matmul_cost(channels_in=2, channels_out=3)
-    assert c["bytes", "primal", "matmul", torch.get_default_dtype()] == 4 * (2 + 3 + 6)
-    assert c["bytes", "primal", "matmul", BF] == 0
-
-
-def test_elementwise_and_reduction_costs_carry_the_dtype() -> None:
-    ew = elementwise_cost(primal=28, adjoint=44, channels=5, params=3, rows=4, dtype=BF)
-    assert ew["flops", "primal", "elementwise", BF] == 28
-    assert ew["flops", "adjoint", "elementwise", BF] == 44
-    assert ew["flops", "adjoint", "reduction", BF] == 9
-    assert ew["bytes", "primal", "elementwise", BF] == 2 * (4 * 10 + 3)
-    assert ew["bytes", "adjoint", "elementwise", BF] == 2 * (4 * 15 + 4 * 3 + 3)
-    assert ew["bytes", "adjoint", "reduction", BF] == 2 * (4 * 3 + 3)
-    assert ew.params == ew.params_active == 3
-    red = reduction_cost(input_elements=12, output_groups=3, dtype=I64)
-    assert red["flops", "primal", "reduction", I64] == 9
-    assert red["bytes", "primal", "reduction", I64] == 8 * 15
-    assert red["flops", "adjoint"] == Cost()
-
-
-def test_intensity_reads_as_a_ratio_of_slices() -> None:
-    c = matmul_cost(channels_in=2, channels_out=3, rows=4, dtype=BF)
-    report = intensity(c)
-    assert report["primal", "matmul", BF] == 48 / 52
-    assert report["adjoint", "matmul", BF] == 96 / 104
-
-
-# -- primitives --------------------------------------------------------------
-
-
-def test_matmul_cost_without_a_weight_owns_nothing_but_reads_both_operands() -> None:
-    c = matmul_cost(channels_in=2, channels_out=3, weight=False, rows=4)
-    assert c.params == c.params_active == 0
-    assert c["flops", "primal", "matmul"].sum() == 48
-    assert c["bytes", "primal", "matmul"].sum() == 4 * (4 * 2 + 4 * 3 + 6)
-
-
-def test_matmul_cost_without_input_gradient_halves_the_adjoint_matmul() -> None:
-    full = matmul_cost(channels_in=5, channels_out=7, rows=3)
-    weight_only = matmul_cost(channels_in=5, channels_out=7, rows=3, input_grad=False)
-    for kind in ("flops", "bytes"):
-        assert (
-            weight_only[kind, "adjoint", "matmul"].sum()
-            == full[kind, "adjoint", "matmul"].sum() // 2
-        )
-        assert weight_only[kind, "primal"] == full[kind, "primal"]
-
-
-def test_matmul_cost_adjoint_is_twice_primal_in_the_matmul_cells() -> None:
-    c = matmul_cost(channels_in=5, channels_out=7, rows=3)
-    assert (
-        c["flops", "adjoint", "matmul"].sum()
-        == 2 * c["flops", "primal", "matmul"].sum()
-    )
-    assert (
-        c["bytes", "adjoint", "matmul"].sum()
-        == 2 * c["bytes", "primal", "matmul"].sum()
-    )
-
-
-def test_elementwise_default_channel_count_is_zero() -> None:
-    cost = elementwise_cost(primal=1, adjoint=2, dtype=BF)
-    assert cost["bytes", "primal", "elementwise", BF] == 0
-    assert cost["bytes", "adjoint", "elementwise", BF] == 0
-
-
-def test_elementwise_rejects_zero_rows() -> None:
-    with pytest.raises(ValueError, match="rows must be at least one\\.") as exc_info:
-        elementwise_cost(primal=0, adjoint=0, rows=0)
-
-    assert exc_info.value.args == ("rows must be at least one.",)
-
-
-def test_elementwise_explicit_operand_geometry_is_independent_of_flops() -> None:
-    c = elementwise_cost(
-        primal=1,
-        adjoint=1,
-        channels=3,
-        inputs=2,
-        outputs=1,
-        adjoint_inputs=3,
-        adjoint_outputs=2,
-        dtype=BF,
-    )
-    assert c["bytes", "primal", "elementwise", BF] == 2 * 3 * 3
-    assert c["bytes", "adjoint", "elementwise", BF] == 2 * 3 * 5
-    assert c["flops", "primal", "elementwise", BF] == 1
-
-
-def test_traffic_keeps_the_requested_dtype_and_prices_its_itemsize() -> None:
-    result = traffic("primal", "selection", elements=5, dtype=BF, flops=2)
-    assert result["flops", "primal", "selection", BF] == 2
-    assert result["bytes", "primal", "selection", BF] == 10
-    assert result["bytes", "primal", "selection", F32] == 0
-
-
-def test_reduction_empty_group_writes_identity_without_arithmetic() -> None:
-    c = reduction_cost(input_elements=0)
-    assert c["flops", "primal", "reduction", F32] == 0
-    assert c["bytes", "primal", "reduction", F32] == 4
-
-
-def test_reduction_in_the_adjoint_phase() -> None:
-    c = reduction_cost(input_elements=6, output_groups=2, phase="adjoint")
-    assert c["flops", "adjoint", "reduction", F32] == 4
-    assert c["flops", "primal", "reduction", F32] == 0
-
-
-GEOMETRY_PRIMITIVES: Final[list[Callable[[int], Cost]]] = [
-    lambda n: matmul_cost(channels_in=2, channels_out=3, rows=n),
-    lambda n: elementwise_cost(primal=n, adjoint=1),
-    lambda n: reduction_cost(input_elements=n),
-    lambda n: traffic("primal", "elementwise", elements=n),
-    lambda n: Cost().tile(repetitions=n),
-    lambda n: Cost().tile(1, copies=n),
-]
-
-
-@pytest.mark.parametrize("primitive", GEOMETRY_PRIMITIVES)
-def test_primitives_reject_fractional_geometry(
-    primitive: Callable[[int], Cost],
-) -> None:
-    with pytest.raises(TypeError, match="integer"):
-        primitive(cast(int, cast(object, 1.5)))
-
-
-@pytest.mark.parametrize(
-    ("rows", "expected"),
-    [
-        (0, "rows must be at least one."),
-        (-1, "rows must be at least one."),
-        (math.nan, "rows must be an integer; got nan."),
-        (math.inf, "rows must be an integer; got inf."),
-    ],
-)
-def test_matmul_rejects_invalid_row_count(rows: object, expected: str) -> None:
-    with pytest.raises((TypeError, ValueError)) as exc_info:
-        matmul_cost(channels_in=2, channels_out=3, rows=cast(int, rows))
-    assert str(exc_info.value) == expected
+def test_reports_of_an_empty_slice_keep_the_slice_s_axes() -> None:
+    sliced = Cost()[BF]
+    assert intensity(sliced).axes == ("phase", "kernel")
+    assert utilization(sliced, device="h100").axes == ("phase", "kernel")
 
 
 def test_tile_rejects_each_negative_count_independently() -> None:
@@ -688,14 +455,6 @@ def test_repr_intensity_total_divides_totals_instead_of_adding_ratios() -> None:
     assert repr(c["primal"]).splitlines()[-1].split() == ["matmul", "60", "4", "15"]
 
 
-def test_sudoku_cost_repr_includes_derived_intensity() -> None:
-    c = exp000().finalize().step.model.cost(batch_size=1, dtype=BF)
-    text = repr(c)
-    assert "intensity" in text.splitlines()[1]
-    assert text.splitlines()[-1].startswith("total")
-    assert all(type(value) is int for value in c.cells.values())
-
-
 def test_report_repr_renders_float_reporting_cells() -> None:
     text = repr(Report(cells={("h100", BF, "intensity", "matmul"): 989 / 3.35}))
     assert "intensity" in text
@@ -710,44 +469,6 @@ def test_si_formatting_uses_inclusive_decimal_boundaries_and_signs() -> None:
         "1T",
     ]
     assert _si(-1_000) == "-1K"
-
-
-def test_cost_error_names_for_every_geometry_and_owned_value() -> None:
-    cases = (
-        (lambda: elementwise_cost(primal=-1, adjoint=0), "primal"),
-        (lambda: elementwise_cost(primal=0, adjoint=-1), "adjoint"),
-        (lambda: elementwise_cost(primal=0, adjoint=0, channels=-1), "channels"),
-        (lambda: elementwise_cost(primal=0, adjoint=0, params=-1), "params"),
-        (lambda: elementwise_cost(primal=0, adjoint=0, rows=-1), "rows"),
-        (lambda: elementwise_cost(primal=0, adjoint=0, inputs=-1), "inputs"),
-        (lambda: elementwise_cost(primal=0, adjoint=0, outputs=-1), "outputs"),
-        (
-            lambda: elementwise_cost(primal=0, adjoint=0, adjoint_inputs=-1),
-            "adjoint_inputs",
-        ),
-        (
-            lambda: elementwise_cost(primal=0, adjoint=0, adjoint_outputs=-1),
-            "adjoint_outputs",
-        ),
-        (lambda: matmul_cost(channels_in=-1, channels_out=2), "channels_in"),
-        (lambda: matmul_cost(channels_in=2, channels_out=-1), "channels_out"),
-        (
-            lambda: matmul_cost(channels_in=2, channels_out=2, weight_bytes=-1),
-            "weight_bytes",
-        ),
-        (
-            lambda: matmul_cost(channels_in=2, channels_out=2, dequant_flops=-1),
-            "dequant_flops",
-        ),
-        (lambda: reduction_cost(input_elements=-1), "input_elements"),
-        (lambda: reduction_cost(input_elements=1, output_groups=-1), "output_groups"),
-        (lambda: traffic("primal", "sort", elements=1, flops=-1), "flops"),
-        (lambda: traffic("primal", "sort", elements=-1), "elements"),
-    )
-    for call, name in cases:
-        with pytest.raises(ValueError, match="nonnegative") as exc_info:
-            call()
-        assert str(exc_info.value) == f"{name} must be nonnegative; got -1."
 
 
 def test_tile_zero_repetitions_and_copies_are_independent() -> None:
@@ -807,6 +528,15 @@ def test_axis_kinds_and_column_orders_are_exact() -> None:
 def test_grid_formats_unmeasured_and_rows_only_tables_exactly() -> None:
     assert _grid({("left", "right"): 1}) == "     right\nleft     1"
     assert _grid({("flops", "primal"): 12}) == "       flops\nprimal    12"
+
+
+def test_grid_left_aligns_row_labels_and_right_aligns_values() -> None:
+    assert _grid({("a", "value"): 22, ("bbb", "value"): 1}).splitlines() == [
+        "      value",
+        "a        22",
+        "bbb       1",
+        "total    23",
+    ]
 
 
 def test_grid_formats_a_zero_axis_table() -> None:
@@ -938,7 +668,7 @@ def test_utilization_with_a_duration_is_achieved_over_the_roofline_ceiling(
 def test_utilization_rejects_a_duration_that_is_not_positive(
     duration_sec: float,
 ) -> None:
-    cost = matmul_cost(channels_in=4, channels_out=3, rows=2, dtype=BF)
+    cost = Cost(cells={("flops", "primal", "matmul", BF): 1})
     with pytest.raises(ValueError, match="duration_sec"):
         utilization(cost, device="h100", duration_sec=duration_sec)
 
@@ -1037,312 +767,336 @@ def test_peak_ridge_moves_with_the_form_factor() -> None:
     assert a100_pcie / a100_sxm == pytest.approx(2.039 / 1.935)
 
 
-# -- dispatch ----------------------------------------------------------------
-
-
-class _Costed:
-    class Config(Fig["_Costed"]):
-        width: int = 4
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            del seq_len, batch_size, dtype, kwargs
-            return Cost(params=self.width)
-
-    def __init__(self, config: Config) -> None:
-        del config
-
-
-class _Uncosted:
-    class Config(Fig["_Uncosted"]):
-        pass
-
-    def __init__(self, config: Config) -> None:
-        del config
-
-
-def test_cost_calls_the_protocol() -> None:
-    assert isinstance(_Costed.Config(), HasCost)
-    assert cost(_Costed.Config(), seq_len=8, batch_size=1, dtype=None) == Cost(params=4)
-
-
-class _Rows:
-    """A costed config that reports the sharing rows it was handed."""
-
-    class Config(Fig["_Rows"]):
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            del kwargs
-            del dtype
-            return Cost(params=seq_len * batch_size)
-
-    def __init__(self, config: Config) -> None:
-        del config
-
-
 def test_resolve_dtype_falls_back_to_the_torch_default() -> None:
     assert resolve_dtype(None) == torch.get_default_dtype()
     assert resolve_dtype(BF) == BF
 
 
-def test_cost_hands_the_bus_through() -> None:
-    assert cost(_Rows.Config(), seq_len=1, batch_size=1, dtype=None) == Cost(params=1)
-    assert cost(_Rows.Config(), seq_len=8, batch_size=4, dtype=None) == Cost(params=32)
-
-
-def test_a_linear_reads_its_rows_from_the_geometry() -> None:
-    linear = Linear.Config(2, 3)
-    linear.bias = True
-    assert cost(linear, seq_len=2, batch_size=2, dtype=None) == cost(
-        linear,
-        seq_len=4,
-        batch_size=1,
-        dtype=None,
-    )
-    assert (
-        cost(linear, seq_len=4, batch_size=1, dtype=None)[
-            "flops",
-            "adjoint",
-            "reduction",
-        ].sum()
-        == 9
-    )
-
-
-def test_a_costed_function_is_a_cost_leaf() -> None:
-    """A plain callable carries its per-element cost the way a Config does."""
-
-    @set_cost(map_cost(primal=5, adjoint=5, adjoint_inputs=2))
-    def act(x: torch.Tensor) -> torch.Tensor:
-        return x * torch.sigmoid(x)
-
-    assert act(torch.zeros(2)).shape == (2,)
-    c = cost(act, channels=3, dtype=BF)
-    assert c["flops", "primal", "elementwise", BF] == 15
-    assert c["flops", "adjoint", "elementwise", BF] == 15
-    assert c["bytes", "primal", "elementwise", BF] == 2 * (3 + 3)
-    assert c["bytes", "adjoint", "elementwise", BF] == 2 * (2 * 3 + 3)
-    assert c.params == 0
-
-
-def test_set_cost_keeps_no_reference_to_the_function() -> None:
-    """The cost travels on the function; no registry outlives it."""
-
-    @set_cost(map_cost(primal=1, adjoint=1))
-    def act(x: torch.Tensor) -> torch.Tensor:
-        return x
-
-    alive = weakref.ref(act)
-    del act
-
-    assert alive() is None
-
-
-def test_map_cost_forwards_every_operand_count() -> None:
-    mapped = map_cost(
-        primal=2,
-        adjoint=3,
-        inputs=2,
-        outputs=4,
-        adjoint_inputs=5,
-        adjoint_outputs=3,
-    )
-    result = mapped(channels=3, dtype=BF)
-    assert result["flops", "primal", "elementwise", BF] == 6
-    assert result["flops", "adjoint", "elementwise", BF] == 9
-    assert result["bytes", "primal", "elementwise", BF] == 2 * 3 * (2 + 4)
-    assert result["bytes", "adjoint", "elementwise", BF] == 2 * 3 * (5 + 3)
-
-    unary = map_cost(primal=2, adjoint=3)(channels=3, dtype=BF)
-    assert unary["bytes", "adjoint", "elementwise", BF] == 2 * 3 * 3
-
-
-def test_a_partial_of_a_costed_function_keeps_its_cost() -> None:
-    @set_cost(map_cost(primal=3, adjoint=2))
-    def shifted(x: torch.Tensor, *, threshold: float) -> torch.Tensor:
-        return torch.relu(x - threshold).square()
-
-    bound = functools.partial(shifted, threshold=0.75)
-    assert cost(bound, channels=4, dtype=F32) == cost(shifted, channels=4, dtype=F32)
-
-
-def test_cost_prefers_a_cost_method_on_a_partial_over_the_function_registry() -> None:
-    @set_cost(map_cost(primal=1, adjoint=1))
-    def activation(x: torch.Tensor) -> torch.Tensor:
-        return x
-
-    class CostedPartial(functools.partial[torch.Tensor]):
-        def cost(self, **kwargs: object) -> Cost:
-            del kwargs
-            return Cost(params=7)
-
-    bound = CostedPartial(activation)
-    assert cost(bound, channels=3, dtype=BF) == Cost(params=7)
-
-
-def test_an_uncosted_function_is_rejected_by_name() -> None:
-    def gelu(x: torch.Tensor) -> torch.Tensor:
-        return torch.nn.functional.gelu(x)
-
-    with pytest.raises(TypeError) as exc_info:
-        cost(gelu, channels=4, dtype=None)
-
-    assert str(exc_info.value) == (
-        f"{gelu.__qualname__} has no cost(); every slot under a costed container "
-        "must implement HasCost, or be a function decorated with @set_cost."
-    )
-
-
-def test_cost_rejects_a_partial_without_a_cost() -> None:
-    with pytest.raises(TypeError):
-        cost(functools.partial(abs))
-
-
-def test_cost_rejects_a_config_without_a_cost() -> None:
-    """A silent zero is the CPU-SDPA bug; a missing arm must raise, naming itself."""
-    assert not isinstance(_Uncosted.Config(), HasCost)
-    with pytest.raises(TypeError, match=r"_Uncosted\.Config"):
-        cost(_Uncosted.Config(), seq_len=8, batch_size=1, dtype=None)
-
-
-def test_every_model_config_is_priced() -> None:
-    """A module Config that cannot cost itself fails here, not at a run's MFU line.
-
-    Walks every ``nn.Module`` with a ``Fig`` Config under ``priml.model``,
-    ``priml.baselines``, and ``priml.loss`` -- everything a
-    ``TrainStep.Config`` model or loss slot can hold -- and asserts the
-    ``HasCost`` protocol. torchtitan makes its FLOP method abstract on the
-    model Config; this is the same gate without an ABC. ``private`` and
-    ``scripts`` trees are one-off tooling, not modules a run costs.
-
-    Attention kernels are the one exemption: a kernel config holds no shapes,
-    so the owner of the projections costs it with
-    :func:`attention_kernel_cost`; a kernel that costed itself would need
-    the bus of shape arguments this design removed.
-    """
-    root = pathlib.Path(__file__).parent
-    # The package prefix is read off this module's own name rather than
-    # spelled out, so the walk resolves under either import root.
-    package = __name__.rsplit(".", 1)[0]
-    uncosted: list[str] = []
-    for path in sorted(
-        [
-            *root.glob("model/**/*.py"),
-            *root.glob("baselines/**/*.py"),
-            *root.glob("loss/**/*.py"),
-        ],
-    ):
-        parts = path.relative_to(root).with_suffix("").parts
-        if path.name.endswith("_test.py") or {"private", "scripts"} & set(parts):
-            continue
-        module_name = ".".join((package, *parts)).removesuffix(".__init__")
-        module = importlib.import_module(module_name)
-        # ``vars`` rather than ``inspect.getmembers``: the latter reads every
-        # attribute, which resolves a ``wrapt.lazy_import`` proxy and imports
-        # an optional accelerator dependency the CPU path never needs.
-        for name, owner in cast(dict[str, object], vars(module)).items():
-            if type(owner) is not type or owner.__module__ != module_name:
-                continue
-            if not issubclass(owner, torch.nn.Module) or [
-                *inspect.signature(
-                    cast("Callable[..., object]", owner.forward),
-                ).parameters,
-            ][1:4] == ["q", "k", "v"]:
-                continue
-            config = getattr(owner, "Config", None)
-            if not (inspect.isclass(config) and issubclass(config, Fig)):
-                continue
-            if not hasattr(config, "cost"):
-                uncosted.append(f"{module_name}.{name}")
-    assert uncosted == []
-
-
-# -- leaves that exercise the silos ------------------------------------------
-
-
-def test_unsupported_activation_fails_at_cost_not_at_forward() -> None:
-    """An injected activation without a cost is a TypeError when costed."""
-    ffn = SwiGLU.Config(4, 4)
-    ffn.channels_hidden = 8
-    ffn.act = torch.sin
-    model = ffn.copy_tree().finalize().make()
-    assert model(torch.randn(2, 4)).shape == (2, 4)
-    with pytest.raises(TypeError, match="sin has no cost"):
-        cost(ffn.copy_tree().finalize(), seq_len=1, batch_size=1, dtype=None)
-
-
-def test_scalar_leaf_formulas_and_composition() -> None:
-    linear = Linear.Config(2, 3)
-    linear.bias = True
-    counted = cost(linear, seq_len=4, batch_size=1, dtype=None)
-    assert counted["flops", "primal", "elementwise"].sum() == 12
-    assert counted["flops", "adjoint", "reduction"].sum() == 9
-    norm = cost(RMSNorm.Config(4).finalize(), seq_len=1, batch_size=1, dtype=None)
-    assert (
-        norm["flops", "primal", "elementwise"].sum()
-        + norm["flops", "primal", "reduction"].sum()
-        == 14
-    )
-    capped = cost(SoftCap.Config(2, 3).finalize(), seq_len=1, batch_size=1, dtype=None)
-    assert capped["flops", "primal", "elementwise"].sum() == 9
-    assert capped["flops", "adjoint", "elementwise"].sum() == 15
-    skip = Skip.Config()
-    skip.inner = Linear.Config(4, 4)
-    assert (
-        cost(skip, seq_len=1, batch_size=1, dtype=None)[
-            "flops",
-            "primal",
-            "elementwise",
-        ].sum()
-        == 4
-    )
-    assert (
-        cost(skip, seq_len=1, batch_size=1, dtype=None)[
-            "flops",
-            "adjoint",
-            "elementwise",
-        ].sum()
-        == 4
-    )
-    ffn = SwiGLU.Config(4, 4)
-    ffn.channels_hidden = 8
-    ffn = ffn.finalize()
-    assert (
-        cost(ffn, seq_len=1, batch_size=1, dtype=None)[
-            "flops",
-            "primal",
-            "elementwise",
-        ].sum()
-        == 6 * 8
-    )
-    assert (
-        cost(ffn, seq_len=1, batch_size=1, dtype=None)[
-            "flops",
-            "adjoint",
-            "elementwise",
-        ].sum()
-        == 7 * 8
-    )
-
-
 def test_an_empty_index_returns_the_whole_table() -> None:
-    table = matmul_cost(channels_in=2, channels_out=3, rows=4)
+    table = _t()
     report = intensity(table)
     empty = cast(Index, ())
     assert table[empty] is table
     assert report[empty] is report
+
+
+# -- traced cost -------------------------------------------------------------
+
+
+ROWS: Final = 2
+WIDTH_IN: Final = 3
+WIDTH_OUT: Final = 4
+
+
+def test_traced_cost_counts_what_torch_dispatches_for_a_linear() -> None:
+    table = cost(Linear.Config(WIDTH_IN, WIDTH_OUT), torch.randn(ROWS, WIDTH_IN))
+    products = 2 * ROWS * WIDTH_IN * WIDTH_OUT
+    assert table["flops", "primal", "matmul", F32] == products
+    # The input needs no gradient, so the adjoint is the weight gradient alone.
+    assert table["flops", "adjoint", "matmul", F32] == products
+    operands = ROWS * WIDTH_IN + WIDTH_IN * WIDTH_OUT + ROWS * WIDTH_OUT
+    assert table["bytes", "primal", "matmul", F32] == 4 * operands
+    assert table["bytes", "adjoint", "matmul", F32] == 4 * operands
+    assert table.params == table.params_active == WIDTH_IN * WIDTH_OUT
+
+
+def test_traced_cost_prices_each_operand_at_its_autocast_dtype() -> None:
+    table = cost(
+        Linear.Config(WIDTH_IN, WIDTH_OUT),
+        torch.randn(ROWS, WIDTH_IN),
+        dtype=BF,
+    )
+    assert table["flops", "primal", "matmul", BF] == 2 * ROWS * WIDTH_IN * WIDTH_OUT
+    assert table["flops", "primal", "matmul", F32] == 0
+    # The weight is read once in float32 to cast it, then the cast is read in bf16.
+    assert table["bytes", "primal", "copy", F32] >= 4 * WIDTH_IN * WIDTH_OUT
+    assert table["flops", "primal", "copy"].sum() == 0
+
+
+class _Doubler(nn.Module):
+    """Doubles its input, asking for the device first, and twice more past a size."""
+
+    class Config(Fig["_Doubler"]):
+        threshold: int = 3
+        """Rows above which the input is doubled again."""
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        self.threshold = config.threshold
+        self.scale = nn.Parameter(torch.ones(WIDTH_IN))
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        y = torch.ones(x.shape, device=x.device) * x * self.scale
+        return y * 2 if x.shape[0] > self.threshold else y
+
+
+def test_traced_cost_does_not_count_device_queries_as_traffic() -> None:
+    table = cost(_Doubler.Config(), torch.randn(ROWS, WIDTH_IN))
+    elements = ROWS * WIDTH_IN
+    # ``ones`` writes; each multiply reads two operands (``scale`` broadcasts
+    # from its own size) and writes one.
+    assert table["bytes", "primal"].sum() == 4 * (
+        elements + 3 * elements + (2 * elements + WIDTH_IN)
+    )
+
+
+def test_a_formula_equals_a_fresh_trace_on_both_sides_of_a_guard() -> None:
+    config = _Doubler.Config()
+    formula = cost(config, torch.randn(ROWS, WIDTH_IN), dynamic={"rows": (0, 0)})
+    for rows in (2, 3, 5, 7):
+        assert formula(rows=rows) == cost(config, torch.randn(rows, WIDTH_IN))
+    assert len(formula.pieces) == 2
+
+
+class _Convolutions(nn.Module):
+    """A grouped convolution feeding a grouped transposed one.
+
+    The first sees an input that needs no gradient, so its backward computes
+    only the weight gradient; the second computes both.
+    """
+
+    class Config(Fig["_Convolutions"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+        self.conv = nn.Conv2d(4, 6, 3, groups=2, bias=False)
+        self.deconv = nn.ConvTranspose2d(6, 4, 2, groups=2, bias=False)
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        return self.deconv(self.conv(x))
+
+
+def test_convolution_backward_counts_each_requested_gradient_with_groups() -> None:
+    batch, height, width = 2, 5, 7
+    # Grouped: each output channel reads ``4 / 2`` input channels.
+    conv = batch * (height - 2) * (width - 2) * 6 * 2 * 3 * 3
+    # Transposed: one product per input position and weight element.
+    deconv = batch * (height - 2) * (width - 2) * 6 * 2 * 2 * 2
+    table = cost(_Convolutions.Config(), torch.randn(batch, 4, height, width))
+    assert table["flops", "primal", "matmul"].sum() == 2 * (conv + deconv)
+    assert table["flops", "adjoint", "matmul"].sum() == 2 * conv + 2 * 2 * deconv
+
+
+@dataclass(kw_only=True, slots=True)
+class _Losses:
+    total: Tensor
+    parts: list[Tensor]
+
+
+class _ReturnsADataclass(nn.Module):
+    """A linear whose loss comes back inside a dataclass, as a world model's does."""
+
+    class Config(Fig["_ReturnsADataclass"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+        self.linear = nn.Linear(WIDTH_IN, WIDTH_OUT, bias=False)
+
+    @override
+    def forward(self, x: Tensor) -> _Losses:
+        y = self.linear(x)
+        return _Losses(total=y.sum(), parts=[y])
+
+
+def test_an_output_inside_a_dataclass_is_backpropagated() -> None:
+    table = cost(_ReturnsADataclass.Config(), torch.randn(ROWS, WIDTH_IN))
+    # The weight's gradient: one product per forward one.
+    assert table["flops", "adjoint", "matmul"].sum() == 2 * ROWS * WIDTH_IN * WIDTH_OUT
+
+
+class _Checkpointed(nn.Module):
+    """Two linears whose hidden activation is recomputed in the backward."""
+
+    class Config(Fig["_Checkpointed"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+        self.stack = nn.Sequential(
+            nn.Linear(WIDTH_IN, WIDTH_OUT, bias=False),
+            nn.Linear(WIDTH_OUT, WIDTH_IN, bias=False),
+        )
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        return checkpoint(self.stack, x, use_reentrant=False)
+
+
+def test_a_checkpointed_forward_is_recounted_in_the_backward() -> None:
+    table = cost(_Checkpointed.Config(), torch.randn(ROWS, WIDTH_IN))
+    layer = 2 * ROWS * WIDTH_IN * WIDTH_OUT
+    assert table["flops", "primal", "matmul"].sum() == 2 * layer
+    # The second weight's gradient needs the dropped hidden activation, so the
+    # backward reruns the first layer, then takes both weights' gradients and
+    # the hidden one (the input needs none): four layers' worth, as torch runs.
+    assert table["flops", "adjoint", "matmul"].sum() == 4 * layer
+    assert table.params == table.params_active == 2 * WIDTH_IN * WIDTH_OUT
+
+
+def test_an_enclosing_dispatch_mode_does_not_change_the_count() -> None:
+    config = Linear.Config(WIDTH_IN, WIDTH_OUT)
+    x = torch.randn(ROWS, WIDTH_IN)
+    with host_agnostic_numerics():
+        inside = cost(config, x)
+    assert inside == cost(config, x)
+
+
+def test_a_formula_rejects_sizes_it_was_not_asked_for() -> None:
+    formula = cost(
+        _Doubler.Config(),
+        torch.randn(ROWS, WIDTH_IN),
+        dynamic={"rows": (0, 0)},
+    )
+    with pytest.raises(TypeError, match="rows"):
+        formula(columns=2)
+
+
+@torch.library.custom_op("priml_cost_test::scaled_copy", mutates_args=())
+def _scaled_copy(x: Tensor) -> Tensor:
+    return x * 3
+
+
+@_scaled_copy.register_fake
+def _(x: Tensor) -> Tensor:
+    return torch.empty_like(x)
+
+
+@register_flop_formula(torch.ops.priml_cost_test.scaled_copy)
+def _(x_shape: torch.Size, *args: object, **kwargs: object) -> int:
+    del args, kwargs
+    return 5 * math.prod(x_shape)
+
+
+class _Opaque(nn.Module):
+    class Config(Fig["_Opaque"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        return _scaled_copy(x)
+
+
+class _Positives(nn.Module):
+    """Scales the positive entries: how many is known only from the values."""
+
+    class Config(Fig["_Positives"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(()))
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        return x[x > 0] * self.scale
+
+
+def test_a_value_dependent_model_is_counted_on_its_real_run() -> None:
+    x = torch.tensor([[1.0, -1.0, 2.0], [-3.0, 4.0, 5.0]])
+    table = cost(_Positives.Config(), x)
+    # ``x > 0`` compares all six entries; the scale multiplies the four kept.
+    assert table["flops", "primal", "elementwise"].sum() == 6 + 4
+    formula = cost(_Positives.Config(), x, dynamic={"rows": (0, 0)})
+    assert formula(rows=2) == table
+    with pytest.raises(ValueError, match="depends on the inputs' values"):
+        formula(rows=3)
+
+
+class _Unused(nn.Module):
+    """Owns two tables and reads one."""
+
+    class Config(Fig["_Unused"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+        self.used = nn.Parameter(torch.ones(WIDTH_IN))
+        self.unused = nn.Parameter(torch.ones(WIDTH_OUT))
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        return x * self.used.t()
+
+
+class _PositivesPastThree(nn.Module):
+    """Scales every entry, and from four rows on only the positive ones."""
+
+    class Config(Fig["_PositivesPastThree"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(()))
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        return (x[x > 0] if x.shape[0] > 3 else x) * self.scale
+
+
+def test_a_formula_refuses_a_retrace_that_turns_value_dependent() -> None:
+    formula = cost(
+        _PositivesPastThree.Config(),
+        torch.randn(ROWS, WIDTH_IN),
+        dynamic={"rows": (0, 0)},
+    )
+    assert formula(rows=3) == cost(
+        _PositivesPastThree.Config(),
+        torch.randn(3, WIDTH_IN),
+    )
+    with pytest.raises(ValueError, match="depends on the inputs' values"):
+        formula(rows=5)
+
+
+class _Ranks(nn.Module):
+    """Scales by an integer rank computed from the input's signs."""
+
+    class Config(Fig["_Ranks"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(()))
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        return x * ((x > 0).long() + 1) * self.scale
+
+
+def test_integer_only_ops_move_bytes_but_count_no_flops() -> None:
+    table = cost(_Ranks.Config(), torch.randn(ROWS, WIDTH_IN))
+    elements = ROWS * WIDTH_IN
+    # ``long()`` is a copy that writes the ranks; ``+ 1`` reads and writes
+    # them, and the multiply by ``x`` reads them once more.
+    assert table["bytes", "primal", "copy", I64] == 8 * elements
+    assert table["bytes", "primal", "elementwise", I64] == 8 * (2 * elements + elements)
+    assert table["flops", "primal", "elementwise", I64] == 0
+
+
+def test_params_active_counts_only_the_parameters_the_forward_reads() -> None:
+    table = cost(_Unused.Config(), torch.randn(ROWS, WIDTH_IN))
+    assert table.params == WIDTH_IN + WIDTH_OUT
+    assert table.params_active == WIDTH_IN
+
+
+def test_a_custom_op_with_a_registered_flop_formula_counts_as_matmul() -> None:
+    table = cost(_Opaque.Config(), torch.randn(ROWS, WIDTH_IN))
+    assert table["flops", "primal", "matmul"].sum() == 5 * ROWS * WIDTH_IN
+    assert table["bytes", "primal", "matmul"].sum() == 4 * 2 * ROWS * WIDTH_IN
 
 
 if __name__ == "__main__":

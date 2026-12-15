@@ -28,6 +28,10 @@ without AVX-512, and the port reproduces the portable one (see ``introsort``).
 
 Every mismatch is printed: proof, file, setting, field, count, first example.
 
+A saved reference proves parity only on the host that made it: BM25 scores
+are compared by their bits, which the CPU's float kernels can change. On a new
+host, rerun the reference without ``--reuse``.
+
 Examples:
   longmemeval_parity.py --stages retrieval --files original_oracle
   longmemeval_parity.py --reuse

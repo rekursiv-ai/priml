@@ -8,7 +8,7 @@ References:
 
 from __future__ import annotations
 
-from dataclasses import KW_ONLY, dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field
 from typing import Self, override
 
 from configgle import Fig
@@ -16,7 +16,6 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost, matmul_cost, traffic
 from priml.model.init import InitFn, call_init
 from priml.model.linear import Linear
 
@@ -62,73 +61,6 @@ class RecurrentCell(nn.GRUCell):
         bias: bool = True
         """Include both input and recurrent gate offsets."""
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            input_requires_grad: bool = True,
-            state_requires_grad: bool = True,
-            **kwargs: object,
-        ) -> Cost:
-            """Count both three-gate affines and Torch's reset-after-affine GRU.
-
-            Args:
-              seq_len: Packed node positions per example.
-              batch_size: Examples represented by the packed rows.
-              dtype: Floating operand dtype; None uses Torch's default.
-              input_requires_grad: Differentiate the aggregated messages.
-              state_requires_grad: Differentiate the supplied previous state.
-              **kwargs: Unread outer cost metadata.
-
-            Returns:
-              execution: Complete affine and gate primal/adjoint cost.
-
-            """
-            del kwargs
-            rows = seq_len * batch_size
-            width = self.channels_out
-            total = Cost()
-            for channels, differentiable in (
-                (self.channels_in, input_requires_grad),
-                (width, state_requires_grad),
-            ):
-                affine = matmul_cost(
-                    channels_in=channels,
-                    channels_out=3 * width,
-                    bias=self.bias,
-                    rows=rows,
-                    dtype=dtype,
-                )
-                if not differentiable:
-                    # Constant messages still train the input gate weights. Only
-                    # their input-gradient product disappears, not the weight VJP.
-                    affine = replace(
-                        affine,
-                        cells={
-                            key: value // 2
-                            if key[1:3] == ("adjoint", "matmul")
-                            else value
-                            for key, value in affine.cells.items()
-                        },
-                    )
-                total += affine
-            # Two sigmoid gates cost ten scalar ops, the candidate costs three,
-            # and interpolation costs four. Its VJP uses saved primal values:
-            # sigmoid 6, tanh 3, reset products 2, interpolation 4, state sum 1.
-            return total + elementwise_cost(
-                primal=17 * rows * width,
-                adjoint=(14 + 2 * int(state_requires_grad)) * rows * width,
-                channels=width,
-                rows=rows,
-                inputs=18,
-                outputs=11,
-                adjoint_inputs=15 + 4 * int(state_requires_grad),
-                adjoint_outputs=8 + 2 * int(state_requires_grad),
-                dtype=dtype,
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__(config.channels_in, config.channels_out, bias=config.bias)
 
@@ -164,142 +96,6 @@ class GGNN(nn.Module):
             self.edge.channels_in = self.edge.channels_out = self.channels_hidden
             self.cell.channels_in = self.cell.channels_out = self.channels_hidden
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            edge_counts: tuple[int, ...],
-            channels: int = -1,
-            **kwargs: object,
-        ) -> Cost:
-            """Compose the actual typed-edge rows and parameter-shared GRU steps.
-
-            Args:
-              seq_len: Packed real nodes per example, not padded node slots.
-              batch_size: Examples represented by the packed node rows.
-              dtype: Floating message/state dtype; None uses Torch's default.
-              edge_counts: Actual directed edges of each declared type across
-                this whole invocation, including zero entries for unused maps.
-              channels: Input width before zero padding; -1 uses the state width.
-              **kwargs: Cost metadata forwarded to affine and recurrent children.
-
-            Returns:
-              execution: Every owned map, shared gate, gather and ordered scatter.
-
-            Raises:
-              ValueError: Edge counts omit a type or include a negative count.
-
-            """
-            if len(edge_counts) != self.num_edge_types or any(
-                count < 0 for count in edge_counts
-            ):
-                raise ValueError(
-                    "edge_counts must contain one nonnegative count per edge type.",
-                )
-            rows = seq_len * batch_size
-            width = self.channels_hidden
-            input_width = width if channels == -1 else channels
-            edges = sum(edge_counts)
-            steps = max(0, self.num_layers)
-            edge_params = self.edge.channels_in * self.edge.channels_out + (
-                self.edge.channels_out if self.edge.bias else 0
-            )
-            step = cost(
-                self.cell,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **(kwargs | {"input_requires_grad": edges > 0}),
-            )
-            active_maps = 0
-            for count in edge_counts:
-                if count > 0:
-                    active_maps += 1
-                    step += replace(
-                        cost(
-                            self.edge,
-                            seq_len=count,
-                            batch_size=1,
-                            dtype=dtype,
-                            **kwargs,
-                        ),
-                        params=0,
-                    )
-            step += (
-                traffic(
-                    "primal",
-                    "elementwise",
-                    elements=(edges + rows) * width,
-                    dtype=dtype,
-                )
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=7 * edges * width,
-                    flops=edges * width,
-                    dtype=dtype,
-                )
-                + traffic(
-                    "adjoint",
-                    "selection",
-                    elements=7 * edges * width + (rows * width if edges else 0),
-                    flops=edges * width,
-                    dtype=dtype,
-                )
-                + traffic(
-                    "adjoint",
-                    "elementwise",
-                    elements=3 * rows * width if edges else 0,
-                    flops=rows * width if edges else 0,
-                    dtype=dtype,
-                )
-                + traffic("primal", "selection", elements=6 * edges, dtype=torch.int64)
-                + traffic("adjoint", "selection", elements=3 * edges, dtype=torch.int64)
-            )
-            repeated = step.tile(steps)
-            if steps == 0:
-                repeated = replace(repeated, params_active=0)
-            shared_gradients = max(0, steps - 1)
-            cell_params = step.params
-            return (
-                Cost(params=self.num_edge_types * edge_params)
-                + repeated
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=2 * rows * width + rows * (width - input_width),
-                    dtype=dtype,
-                )
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=(self.num_edge_types + 1) * edges,
-                    dtype=torch.int64,
-                )
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=2 * self.num_edge_types * edges,
-                    dtype=torch.bool,
-                )
-                + traffic(
-                    "adjoint",
-                    "elementwise",
-                    elements=3 * shared_gradients * cell_params,
-                    flops=shared_gradients * cell_params,
-                    dtype=dtype,
-                )
-                + traffic(
-                    "adjoint",
-                    "elementwise",
-                    elements=3 * shared_gradients * active_maps * edge_params,
-                    flops=shared_gradients * active_maps * edge_params,
-                    dtype=self.edge.dtype if self.edge.dtype is not None else dtype,
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

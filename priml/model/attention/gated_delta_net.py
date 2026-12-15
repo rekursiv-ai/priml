@@ -8,27 +8,19 @@ CPU fallback. Plugs into ``TransformerBlock.Config(attn=...)`` as a
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import KW_ONLY, field
-from typing import TYPE_CHECKING, Self, override
+from typing import TYPE_CHECKING, Protocol, Self, cast, override
 
 from configgle import Fig, Makeable
 from torch import Tensor, nn
+from torch._subclasses.fake_tensor import FakeTensor
 from torch.nn import functional
+from torch.utils.flop_counter import register_flop_formula
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    matmul_cost,
-    nbytes,
-    reduction_cost,
-    resolve_dtype,
-)
 from priml.math import gated_delta_rule
-from priml.math.basic import ceil_multiple
-from priml.model.conv import conv_cost
 from priml.model.custom_types import (
     ChannelsIn,
     DepthIndex,
@@ -42,13 +34,28 @@ from priml.model.norm import CenteredRMSNorm
 
 
 if TYPE_CHECKING:
+    from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+    from fla.ops.gated_delta_rule.chunk_bwd import chunk_gated_delta_rule_bwd
+    from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd
+    from fla.utils import custom_device_ctx
 else:
     from wrapt import lazy_import
 
+    custom_device_ctx = lazy_import("fla.utils", "custom_device_ctx")
     chunk_gated_delta_rule = lazy_import(
         "fla.ops.gated_delta_rule",
         "chunk_gated_delta_rule",
+    )
+    l2norm_fwd = lazy_import("fla.modules.norm.l2norm", "l2norm_fwd")
+    l2norm_bwd = lazy_import("fla.modules.norm.l2norm", "l2norm_bwd")
+    chunk_gated_delta_rule_fwd = lazy_import(
+        "fla.ops.gated_delta_rule.chunk_fwd",
+        "chunk_gated_delta_rule_fwd",
+    )
+    chunk_gated_delta_rule_bwd = lazy_import(
+        "fla.ops.gated_delta_rule.chunk_bwd",
+        "chunk_gated_delta_rule_bwd",
     )
 
 
@@ -112,169 +119,6 @@ class GatedDeltaNet(nn.Module):
             """Return whether this attention projects a post-delta gate."""
             return True
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the projections, the depthwise conv, and the recurrent scan.
-
-            Matrix counts follow the 64-token PyTorch chunk implementation,
-            including padding, constant initial state, and the final state update
-            whose output is discarded. They do not qualify the fused CUDA kernel.
-            Scalar scan counts estimate a decay, delta and weighted state update
-            with its analytical derivative.
-            Nonlinearities and q/k normalization are included separately.
-            Scalar scan I/O uses two binary-map passes over the state, values
-            and two key rows, with a three-output VJP over that working set.
-            This is the same recurrent proxy, not executed chunk-kernel traffic.
-            ``bytes_state`` is zero: no cache grows with token count.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            """
-            rows = seq_len * batch_size
-            dt = dtype
-            h = self.channels_in
-            k_dim = self.num_heads_k * self.channels_k_head
-            v_dim = self.num_heads_v * self.channels_v_head
-            conv_dim = 2 * k_dim + v_dim
-            projection_shapes = [
-                (h, conv_dim),
-                (h, self.num_heads_v),
-                (h, self.num_heads_v),
-                (v_dim, h),
-            ]
-            if self.uses_output_gate():
-                projection_shapes.append((h, v_dim))
-            projections = sum(
-                (
-                    matmul_cost(
-                        channels_in=c_in,
-                        channels_out=c_out,
-                        rows=rows,
-                        dtype=dt,
-                    )
-                    for c_in, c_out in projection_shapes
-                ),
-                Cost(),
-            )
-            conv = conv_cost(
-                channels_in=conv_dim,
-                channels_out=conv_dim,
-                kernel_size=self.conv_kernel_size,
-                ndim=1,
-                groups=conv_dim,
-                bias=False,
-                input_grid=(seq_len,),
-                batch_size=batch_size,
-                stride=1,
-                padding=self.conv_kernel_size - 1,
-                dtype=dt,
-            ) + elementwise_cost(
-                primal=5 * conv_dim * rows,
-                adjoint=5 * conv_dim * rows,
-                channels=conv_dim,
-                rows=rows,
-                dtype=dt,
-            )
-            # Decay, delta, and weighted update over the state; the q/k L2 norms
-            # each reduce their own row once in both primal and adjoint.
-            state = self.num_heads_v * self.channels_k_head * self.channels_v_head
-            norms = (
-                (
-                    reduction_cost(
-                        input_elements=self.num_heads_v * self.channels_k_head,
-                        output_groups=self.num_heads_v,
-                        dtype=dt,
-                    )
-                    + reduction_cost(
-                        input_elements=self.num_heads_v * self.channels_k_head,
-                        output_groups=self.num_heads_v,
-                        dtype=dt,
-                        phase="adjoint",
-                    )
-                )
-                .tile(2, copies=2)
-                .tile(rows)
-            )
-            scan = (
-                _chunk_matmul_cost(
-                    seq_len=seq_len,
-                    heads=self.num_heads_v,
-                    key_width=self.channels_k_head,
-                    value_width=self.channels_v_head,
-                ).tile(batch_size)
-                + elementwise_cost(
-                    primal=rows
-                    * (
-                        2 * state
-                        + 2 * v_dim
-                        + self.num_heads_v * (6 * self.channels_k_head + 4)
-                    ),
-                    adjoint=rows
-                    * (
-                        4 * state
-                        + 4 * v_dim
-                        + self.num_heads_v * (10 * self.channels_k_head + 7)
-                    ),
-                    channels=state
-                    + v_dim
-                    + 2 * self.num_heads_v * self.channels_k_head,
-                    inputs=4,
-                    outputs=2,
-                    adjoint_inputs=7,
-                    adjoint_outputs=3,
-                    rows=rows,
-                    dtype=dt,
-                )
-                + norms
-            )
-            # ``dt_bias`` and ``A_log``: one gate parameter per value head each.
-            # ``A_log`` is exponentiated once per invocation, so that work is shared.
-            gates = _delta_gate_cost(rows=rows, heads=self.num_heads_v, dtype=dt)
-            # The norm runs once per value-head row; its parameters exist once.
-            norm = cost(
-                self.norm,
-                seq_len=seq_len,
-                batch_size=batch_size * self.num_heads_v,
-                dtype=dtype,
-                **kwargs,
-            )
-            return (
-                projections
-                + conv
-                + scan
-                + gates
-                + norm
-                + self._output_gate_cost(rows=rows, dtype=dt)
-            )
-
-        def _output_gate_cost(self, *, rows: int, dtype: torch.dtype | None) -> Cost:
-            """Cost the separate post-norm SiLU and product."""
-            width = self.num_heads_v * self.channels_v_head
-            return elementwise_cost(
-                primal=6 * width * rows,
-                adjoint=7 * width * rows,
-                channels=width,
-                inputs=3,
-                outputs=2,
-                adjoint_inputs=6,
-                adjoint_outputs=3,
-                rows=rows,
-                dtype=dtype,
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         # Every count, not just num_heads_k: a zero elsewhere builds a zero-width
@@ -310,7 +154,6 @@ class GatedDeltaNet(nn.Module):
         self.proj_qkv = Linear.Config(
             channels_in=h,
             channels_out=conv_dim,
-            bias=False,
             init_weight=config.init_weight,
         ).make()
         self.proj_z: Linear | None = None
@@ -318,19 +161,16 @@ class GatedDeltaNet(nn.Module):
             self.proj_z = Linear.Config(
                 channels_in=h,
                 channels_out=v_dim,
-                bias=False,
                 init_weight=config.init_weight,
             ).make()
         self.proj_b = Linear.Config(
             channels_in=h,
             channels_out=config.num_heads_v,
-            bias=False,
             init_weight=config.init_weight,
         ).make()
         self.proj_a = Linear.Config(
             channels_in=h,
             channels_out=config.num_heads_v,
-            bias=False,
             init_weight=config.init_weight,
         ).make()
 
@@ -353,7 +193,6 @@ class GatedDeltaNet(nn.Module):
         self.proj_out = Linear.Config(
             channels_in=v_dim,
             channels_out=h,
-            bias=False,
             depth_index=config.depth_index,
             init_weight=config.init_weight,
         ).make()
@@ -419,7 +258,10 @@ class GatedDeltaNet(nn.Module):
             k = k.repeat_interleave(r, dim=-2)
 
         out: Tensor
-        if x.is_cuda:
+        if x.is_cuda and isinstance(q, FakeTensor):
+            out = _fla_chunk(q, k, v, g, beta)[0]
+        elif x.is_cuda:
+            # The op costs ~40 us of Python dispatch per step; only a trace needs it.
             out, _ = chunk_gated_delta_rule(
                 q,
                 k,
@@ -448,64 +290,174 @@ class GatedDeltaNet(nn.Module):
         return self.proj_out(out.reshape(-1, S, v_dim)).reshape(*shape[:-1], -1)
 
 
-def _chunk_matmul_cost(
-    *,
-    seq_len: int,
-    heads: int,
-    key_width: int,
-    value_width: int,
-) -> Cost:
-    chunk = 64
-    chunks = int(ceil_multiple(seq_len, chunk)) // chunk  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
-    # solve_triangular contributes primal products but dispatches no backward matmuls.
-    shapes = [
-        (chunk, key_width, chunk, 2),
-        (chunk, chunk, value_width, 0),
-        (chunk, chunk, key_width, 0),
-    ] * chunks
-    for index in range(chunks):
-        state_gradients = 1 if index == 0 else 2
-        shapes.extend(
-            [
-                (chunk, key_width, chunk, 2),
-                (chunk, key_width, value_width, state_gradients),
-                (chunk, key_width, value_width, state_gradients),
-                (chunk, chunk, value_width, 2),
-                (key_width, chunk, value_width, 0 if index == chunks - 1 else 2),
-            ],
+# fla's Triton kernels cannot read fake tensors, so its call is an opaque op:
+# a traced cost takes its shapes from the fakes and its products from here.
+# Mirrors ``fla``'s ``ChunkGatedDeltaRuleFunction.forward`` for these arguments, and
+# returns what that function saves for its backward.
+@torch.library.custom_op("priml::fla_gated_delta_chunk", mutates_args=())
+def _fla_chunk(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    g: Tensor,
+    beta: Tensor,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Run fla's chunked gated delta rule from a zero state, q/k L2-normalized."""
+    q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))
+    with custom_device_ctx(q.device.index):
+        q, q_rstd = l2norm_fwd(q)
+        k, k_rstd = l2norm_fwd(k)
+        g, out, a, *_ = chunk_gated_delta_rule_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=cast(float, k.shape[-1] ** -0.5),
+            initial_state=None,
+            output_final_state=False,
         )
-    total = Cost()
-    for rows, inner, columns, adjoints in shapes:
-        primal = matmul_cost(
-            channels_in=inner,
-            channels_out=columns,
-            weight=False,
-            rows=rows,
-            dtype=torch.float32,
-        ).only("primal")
-        total += primal + primal.relabel("adjoint").tile(adjoints)
-    return total.tile(heads)
+    return out.to(q.dtype), q, q_rstd, k, k_rstd, g, a
 
 
-def _delta_gate_cost(*, rows: int, heads: int, dtype: torch.dtype | None) -> Cost:
-    """Count the gate map and its two parameter-gradient reductions exactly."""
-    dt = resolve_dtype(dtype)
-    params = 2 * heads
-    return Cost(
-        cells={
-            ("flops", "primal", "elementwise", dt): (9 * rows + 2) * heads,
-            ("flops", "adjoint", "elementwise", dt): 9 * rows * heads,
-            ("flops", "adjoint", "reduction", dt): params * (rows - 1),
-            ("bytes", "primal", "elementwise", dt): nbytes(
-                6 * rows * heads + params,
-                dt,
-            ),
-            ("bytes", "adjoint", "elementwise", dt): nbytes(
-                9 * rows * heads + params * rows + params,
-                dt,
-            ),
-            ("bytes", "adjoint", "reduction", dt): nbytes(params * rows + params, dt),
-        },
-        params=params,
-        params_active=params,
+@_fla_chunk.register_fake
+def _fla_chunk_fake(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    g: Tensor,
+    beta: Tensor,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    del beta
+    f32 = torch.float32
+    return (
+        v.new_empty(v.shape, dtype=q.dtype),
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        q.new_empty(q.shape[:-1], dtype=f32),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        k.new_empty(k.shape[:-1], dtype=f32),
+        g.new_empty(g.shape, dtype=f32),
+        k.new_empty((*v.shape[:-1], 64)),
     )
+
+
+# Per chunk of ``C`` rows and each value head: ``K K^T``, the WY products with keys and
+# values, ``Q K^T``, ``Q S``, ``W S``, the intra-chunk ``P V`` and the state update
+# ``K^T V``.
+@register_flop_formula(torch.ops.priml.fla_gated_delta_chunk)
+def _fla_chunk_flops(
+    q_shape: torch.Size,
+    k_shape: torch.Size,
+    v_shape: torch.Size,
+    g_shape: torch.Size,
+    beta_shape: torch.Size,
+    **kwargs: object,
+) -> int:
+    """Count the eight products of each 64-token chunk, padding included."""
+    del k_shape, g_shape, beta_shape, kwargs
+    chunk = 64
+    batch, length, heads, width_v = v_shape
+    width_k = q_shape[-1]
+    chunks = -(-length // chunk)
+    per_chunk = (
+        3 * chunk * chunk * width_k
+        + 2 * chunk * chunk * width_v
+        + 3 * chunk * width_k * width_v
+    )
+    return 2 * batch * heads * chunks * per_chunk
+
+
+# ``saved`` is ``v``, ``beta`` and the forward's internals after ``out``.
+@torch.library.custom_op("priml::fla_gated_delta_chunk_backward", mutates_args=())
+def _fla_chunk_backward(
+    saved: list[Tensor],
+    grad_out: Tensor,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Run fla's chunk backward on what the forward saved, then the q/k norms'."""
+    v, beta, q, q_rstd, k, k_rstd, g, a = saved
+    grad_out = grad_out.contiguous()
+    with custom_device_ctx(q.device.index):
+        dq, dk, dv, dbeta, dg, *_ = chunk_gated_delta_rule_bwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            A=a,
+            scale=cast(float, k.shape[-1] ** -0.5),
+            initial_state=None,
+            do=grad_out,
+            dht=None,
+        )
+        dq = l2norm_bwd(q, q_rstd, dq)
+        dk = l2norm_bwd(k, k_rstd, dk)
+    return dq.to(q), dk.to(k), dv.to(v), dg.to(g), dbeta.to(beta)
+
+
+@_fla_chunk_backward.register_fake
+def _fla_chunk_backward_fake(
+    saved: list[Tensor],
+    grad_out: Tensor,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    del grad_out
+    v, beta, q, _, k, _, g, _ = saved
+    return (
+        torch.empty_like(q),
+        torch.empty_like(k),
+        torch.empty_like(v),
+        torch.empty_like(g),
+        torch.empty_like(beta),
+    )
+
+
+@register_flop_formula(torch.ops.priml.fla_gated_delta_chunk_backward)
+def _fla_chunk_backward_flops(
+    saved_shapes: list[torch.Size],
+    grad_out_shape: torch.Size,
+    **kwargs: object,
+) -> int:
+    """Count twice the forward's products: each product has two input gradients."""
+    del grad_out_shape, kwargs
+    v_shape, beta_shape, q_shape, _, k_shape, _, g_shape, _ = saved_shapes
+    return 2 * _fla_chunk_flops(q_shape, k_shape, v_shape, g_shape, beta_shape)
+
+
+def _fla_chunk_setup(
+    ctx: _FlaChunkContext,
+    inputs: tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
+    output: tuple[Tensor, ...],
+) -> None:
+    _, _, v, _, beta = inputs
+    internals = output[1:]
+    ctx.save_for_backward(v, beta, *internals)
+    # Zero gradients for the six internals would cost six fills a step.
+    ctx.mark_non_differentiable(*internals)
+    ctx.set_materialize_grads(False)
+
+
+def _register_fla_chunk_autograd[FunctionT: Callable[..., object]](
+    function: FunctionT,
+) -> FunctionT:
+    _fla_chunk.register_autograd(function, setup_context=_fla_chunk_setup)
+    return function
+
+
+@_register_fla_chunk_autograd
+def _fla_chunk_grad(
+    ctx: _FlaChunkContext,
+    grad_out: Tensor,
+    *grad_internals: Tensor | None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    # The internals leave only toward this backward, so they carry no gradient.
+    del grad_internals
+    return _fla_chunk_backward(list(ctx.saved_tensors), grad_out)
+
+
+class _FlaChunkContext(Protocol):
+    saved_tensors: tuple[Tensor, ...]
+
+    def save_for_backward(self, *tensors: Tensor) -> None: ...
+
+    def mark_non_differentiable(self, *tensors: Tensor) -> None: ...
+
+    def set_materialize_grads(self, value: bool) -> None: ...

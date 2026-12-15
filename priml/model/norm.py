@@ -11,14 +11,6 @@ from torch.nn import functional
 
 import torch
 
-from priml.cost import (
-    Cost,
-    elementwise_cost,
-    nbytes,
-    reduction_cost,
-    resolve_dtype,
-    traffic,
-)
 from priml.model.custom_types import PreservesGrid, infer_same_width
 
 
@@ -55,73 +47,6 @@ class RMSNorm(nn.Module):
         def finalize(self) -> Self:
             infer_same_width(self)
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count square/mean/rsqrt/scale and its saved-rsqrt derivative.
-
-            The adjoint forms sum(g*x), scales by r**3 / width, then subtracts
-            the radial component; the affine adds one product each way. The
-            two sums over the row are the reductions.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del kwargs
-            rows = seq_len * batch_size
-            dt = _dtype(self.dtype, dtype)
-            width = self.channels_in
-            params = width if self.elementwise_affine else 0
-            return (
-                elementwise_cost(
-                    primal=rows * (2 * width + 3 + params),
-                    adjoint=rows * (4 * width + 4 + 2 * params),
-                    channels=width,
-                    inputs=2,
-                    outputs=2,
-                    adjoint_inputs=6,
-                    adjoint_outputs=4,
-                    params=params,
-                    rows=rows,
-                    dtype=dt,
-                )
-                + traffic(
-                    "primal",
-                    "elementwise",
-                    elements=rows * (7 + 2 * params),
-                    dtype=dt,
-                )
-                + traffic(
-                    "adjoint",
-                    "elementwise",
-                    elements=rows * (12 + 4 * params),
-                    dtype=dt,
-                )
-                + reduction_cost(
-                    input_elements=rows * width,
-                    output_groups=rows,
-                    dtype=dt,
-                )
-                + reduction_cost(
-                    input_elements=rows * width,
-                    output_groups=rows,
-                    dtype=dt,
-                    phase="adjoint",
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -179,63 +104,6 @@ class CenteredRMSNorm(nn.Module):
             infer_same_width(self)
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count affine RMSNorm plus one ``1 + weight`` fold shared by every row.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del kwargs
-            rows = seq_len * batch_size
-            dt = resolve_dtype(dtype)
-            width = self.channels_in
-            return (
-                elementwise_cost(
-                    primal=rows * (3 * width + 3) + width,
-                    adjoint=rows * (6 * width + 4),
-                    channels=width,
-                    inputs=3,
-                    outputs=3,
-                    adjoint_inputs=8,
-                    adjoint_outputs=6,
-                    params=width,
-                    rows=rows,
-                    dtype=dt,
-                )
-                + traffic(
-                    "primal",
-                    "elementwise",
-                    elements=7 * rows + 2 * width,
-                    dtype=dt,
-                )
-                + traffic("adjoint", "elementwise", elements=12 * rows, dtype=dt)
-                + reduction_cost(
-                    input_elements=rows * width,
-                    output_groups=rows,
-                    dtype=dt,
-                )
-                + reduction_cost(
-                    input_elements=rows * width,
-                    output_groups=rows,
-                    dtype=dt,
-                    phase="adjoint",
-                )
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.eps = config.eps
@@ -281,35 +149,6 @@ class LayerNorm(nn.LayerNorm):
         def finalize(self) -> Self:
             infer_same_width(self)
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count centered statistics, normalization, and affine gradients.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del kwargs
-            return _normalization_cost(
-                channels=self.channels_in,
-                groups=seq_len * batch_size,
-                params=2 * self.channels_in if self.elementwise_affine else 0,
-                rows=seq_len * batch_size,
-                dtype=_dtype(self.dtype, dtype),
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__(
@@ -372,57 +211,6 @@ class BatchNorm(nn.BatchNorm1d):
         def finalize(self) -> Self:
             infer_same_width(self)
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Estimate training statistics and running updates per position.
-
-            The sharing rows are batch times spatial/sequence positions. The
-            analytical population-variance algorithm includes six operations
-            per channel for the two running averages and two for the unbiased
-            variance correction. One-row defaults are shape estimates only;
-            a training batch norm requires more than one sample per channel.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del kwargs
-            rows = seq_len * batch_size
-            dt = _dtype(self.dtype, dtype)
-            return (
-                Cost(bytes_state=nbytes(2 * self.channels_in, self.dtype) + 8)
-                + _normalization_cost(
-                    channels=self.channels_in,
-                    groups=self.channels_in,
-                    params=2 * self.channels_in if self.elementwise_affine else 0,
-                    rows=rows,
-                    dtype=dt,
-                )
-                + elementwise_cost(
-                    primal=8 * self.channels_in,
-                    adjoint=0,
-                    channels=self.channels_in,
-                    rows=1,
-                    inputs=10,
-                    outputs=8,
-                    adjoint_inputs=0,
-                    adjoint_outputs=0,
-                    dtype=dt,
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__(
@@ -505,53 +293,6 @@ class BatchRenorm(nn.Module):
 
         max_drift: float = 5.0
         """Bound on the mean correction, in running standard deviations."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Estimate warm training, including detached corrections and updates.
-
-            Warmup skips five scalar operations per channel; this costs the
-            post-warmup path. Detached correction coefficients do not receive
-            gradients. The backward estimate includes differentiating the
-            corrected mean and variance in addition to ordinary normalization.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del kwargs
-            rows = seq_len * batch_size
-            dt = resolve_dtype(dtype)
-            width = self.channels_in
-            return _normalization_cost(
-                channels=width,
-                groups=width,
-                params=2 * width,
-                rows=rows,
-                dtype=dt,
-            ) + elementwise_cost(
-                primal=18 * width,
-                adjoint=5 * width,
-                channels=width,
-                rows=1,
-                inputs=26,
-                outputs=20,
-                adjoint_inputs=8,
-                adjoint_outputs=5,
-                dtype=dt,
-            )
 
     def __init__(self, config: Config) -> None:
         """Build the learned affine and the running statistics.
@@ -648,10 +389,13 @@ class BatchRenorm(nn.Module):
             .clamp(-config.max_drift, config.max_drift)
         )
 
-        warm = bool(self.steps >= config.warmup_steps)
-        if not warm:
-            return batch_mean, batch_var
-        return batch_mean - drift * deviation / ratio, batch_var / ratio**2
+        # A tensor select, not a Python branch: reading the step count would
+        # synchronize the device every training step.
+        warm = self.steps >= config.warmup_steps
+        return (
+            torch.where(warm, batch_mean - drift * deviation / ratio, batch_mean),
+            torch.where(warm, batch_var / ratio**2, batch_var),
+        )
 
     @torch.no_grad()
     def _accumulate(self, batch_mean: Tensor, batch_var: Tensor) -> None:
@@ -699,57 +443,6 @@ class BatchNorm2d(nn.BatchNorm2d):
 
         dtype: torch.dtype | None = None
         """Data type for parameters."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Estimate training statistics and running updates per position.
-
-            The sharing rows are batch times spatial/sequence positions. The
-            analytical population-variance algorithm includes six operations
-            per channel for the two running averages and two for the unbiased
-            variance correction. One-row defaults are shape estimates only;
-            a training batch norm requires more than one sample per channel.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del kwargs
-            rows = seq_len * batch_size
-            dt = _dtype(self.dtype, dtype)
-            return (
-                Cost(bytes_state=nbytes(2 * self.channels_in, self.dtype) + 8)
-                + _normalization_cost(
-                    channels=self.channels_in,
-                    groups=self.channels_in,
-                    params=2 * self.channels_in if self.elementwise_affine else 0,
-                    rows=rows,
-                    dtype=dt,
-                )
-                + elementwise_cost(
-                    primal=8 * self.channels_in,
-                    adjoint=0,
-                    channels=self.channels_in,
-                    rows=1,
-                    inputs=10,
-                    outputs=8,
-                    adjoint_inputs=0,
-                    adjoint_outputs=0,
-                    dtype=dt,
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__(
@@ -806,38 +499,6 @@ class GroupNorm2d(nn.GroupNorm):
         dtype: torch.dtype | None = None
         """Data type for parameters."""
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count groups spanning ``seq_len`` positions within each sample.
-
-            For images, ``seq_len`` is the product of spatial extents; the
-            sharing rows are batch times that extent for affine gradients.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del kwargs
-            return _normalization_cost(
-                channels=self.channels_in,
-                groups=self.num_groups * batch_size,
-                params=2 * self.channels_in if self.elementwise_affine else 0,
-                rows=seq_len * batch_size,
-                dtype=_dtype(self.dtype, dtype),
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__(
             config.num_groups,
@@ -887,38 +548,6 @@ class GroupNorm(nn.GroupNorm):
         dtype: torch.dtype | None = None
         """Data type for parameters."""
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count groups spanning ``seq_len`` positions within each sample.
-
-            For images, ``seq_len`` is the product of spatial extents; the
-            sharing rows are batch times that extent for affine gradients.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            del kwargs
-            return _normalization_cost(
-                channels=self.channels_in,
-                groups=self.num_groups * batch_size,
-                params=2 * self.channels_in if self.elementwise_affine else 0,
-                rows=seq_len * batch_size,
-                dtype=_dtype(self.dtype, dtype),
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__(
             config.num_groups,
@@ -935,65 +564,3 @@ class GroupNorm(nn.GroupNorm):
         shape = input.shape
         x = input.reshape(-1, *shape[-2:]).movedim(-2, -1)
         return super().forward(x).movedim(-2, -1).reshape(shape)
-
-
-# A group of R elements uses 5R+2 primal operations: mean, centering, square/mean
-# variance, epsilon/rsqrt, and scaling. The adjoint uses 7R: sum(g), sum(g*y), two
-# means, y scaling, two subtractions and rsqrt scaling. Each pass holds two sums over
-# the group, R-1 apiece, in the reduction silo. Affine adds a scale/shift and one
-# gradient product per parameter; the reduction over rows is the primitive's.
-def _normalization_cost(
-    *,
-    channels: int,
-    groups: int,
-    params: int,
-    rows: int,
-    dtype: torch.dtype,
-) -> Cost:
-    """Count centered statistics, scalar broadcasts, and affine maps."""
-    elements = channels * rows
-    sums = 2 * (elements - groups)
-    if params % 2:
-        raise ValueError("Normalization parameter count must be even.")
-    return (
-        elementwise_cost(
-            primal=5 * elements + 2 * groups + params * rows - sums,
-            adjoint=7 * elements + params * rows - sums,
-            channels=channels,
-            inputs=3,
-            outputs=3,
-            adjoint_inputs=7,
-            adjoint_outputs=5,
-            params=params,
-            rows=rows,
-            dtype=dtype,
-        )
-        + traffic(
-            "primal",
-            "elementwise",
-            elements=10 * groups + 2 * params * rows,
-            dtype=dtype,
-        )
-        + traffic(
-            "adjoint",
-            "elementwise",
-            elements=7 * groups + (3 * params * rows - params) // 2,
-            dtype=dtype,
-        )
-        + reduction_cost(
-            input_elements=elements,
-            output_groups=groups,
-            dtype=dtype,
-        ).tile(2)
-        + reduction_cost(
-            input_elements=elements,
-            output_groups=groups,
-            dtype=dtype,
-            phase="adjoint",
-        ).tile(2)
-    )
-
-
-def _dtype(own: torch.dtype | None, dtype: torch.dtype | None) -> torch.dtype:
-    """Return the norm's storage dtype when set, else the batch's."""
-    return own if own is not None else resolve_dtype(dtype)

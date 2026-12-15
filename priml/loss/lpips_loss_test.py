@@ -11,13 +11,8 @@ from torch import Tensor, nn
 import pytest
 import torch
 
-from priml.loss.lpips_loss import (
-    LPIPSLoss,
-    _lpips,
-    _normalize_cost,
-    _spatial_average_cost,
-)
-from priml.testing.cost import assert_cost_matches_torch
+from priml.loss.lpips_loss import LPIPSLoss, _lpips
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -69,6 +64,19 @@ def test_lpips_factory_passes_exact_options(pretrained: bool) -> None:
         pnet_rand=not pretrained,
         verbose=False,
     )
+
+
+def test_lpips_loss_builds_the_configured_pretrained_network() -> None:
+    criterion = MagicMock()
+    config = LPIPSLoss.Config()
+    config.net = "alex"
+    config.max_num_random_frames = 3
+    with patch("priml.loss.lpips_loss._lpips", return_value=criterion) as build:
+        loss = config.make()
+
+    build.assert_called_once_with("alex", pretrained=True)
+    assert loss.lpips_criterion is criterion
+    assert loss.max_num_random_frames == 3
 
 
 def test_lpips_loss_basic(lpips_loss: LPIPSLoss) -> None:
@@ -151,99 +159,30 @@ def test_lpips_loss_fewer_frames(lpips_loss: LPIPSLoss) -> None:
 
 
 @pytest.mark.parametrize("shape", [(5, 2, 4, 6), (2, 4, 5, 7), (2, 6, 8, 5)])
-def test_lpips_cost_matches_torch_for_tiny_trunk(
+def test_lpips_loss_makes_its_tensors_where_its_inputs_live(
     shape: tuple[int, int, int, int],
 ) -> None:
-    """Count both frozen-trunk input gradients and the trainable head's gradients."""
-
     def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
         assert isinstance(module, LPIPSLoss)
         return module(inputs[0], x=inputs[0], xhat=inputs[1])["loss"]
 
     b, t, h, w = shape
-    config = LPIPSLoss.Config(image_size=(h, w), max_num_random_frames=4)
-    scored = min(t, config.max_num_random_frames)
-    with (
-        patch("torch.hub.get_dir", side_effect=AssertionError("Weight cache accessed")),
-        patch("priml.loss.lpips_loss._lpips", side_effect=_tiny_lpips),
-    ):
-        analytical = assert_cost_matches_torch(
-            config,
-            build_input=lambda: (
-                torch.randn(b, 3, t, h, w, requires_grad=True),
-                torch.randn(b, 3, t, h, w, requires_grad=True),
-            ),
-            seq_len=scored,
-            batch_size=b,
-            dtype=None,
-            run=run,
-        )
-    assert analytical.params == 58
-
-
-def test_lpips_cost_prices_the_frozen_trunk_twice_and_the_head_once() -> None:
-    """Cost a frozen 3x3 convolution, 2x2 max pool, and trainable 1x1 head."""
     with patch("priml.loss.lpips_loss._lpips", side_effect=_tiny_lpips):
-        analytical = LPIPSLoss.Config(image_size=(4, 6)).cost(
-            seq_len=2,
-            batch_size=3,
-            dtype=None,
-        )
-    frames = 3 * 2
-    pooled = 2 * 3
-    trunk_products = frames * 3 * 9 * 2 * 4 * 6
-    head_products = frames * 2 * 1 * 1 * pooled
-    assert analytical["flops", "primal", "matmul"].sum() == (
-        2 * 2 * trunk_products + 2 * head_products
+        module = LPIPSLoss.Config(max_num_random_frames=4).make()
+    assert_forward_placed(
+        module,
+        (
+            torch.randn(b, 3, t, h, w, requires_grad=True),
+            torch.randn(b, 3, t, h, w, requires_grad=True),
+        ),
+        run,
     )
-    assert analytical["flops", "adjoint", "matmul"].sum() == (
-        2 * 2 * trunk_products + 4 * head_products
-    )
-    assert analytical["flops", "adjoint", "selection"].sum() == 2 * 2 * frames * pooled
-    assert analytical.bytes_state == 0
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float64])
-def test_lpips_operand_traffic(dtype: torch.dtype) -> None:
-    itemsize = dtype.itemsize
-    normalized = _normalize_cost(3, dtype=dtype)
-    assert normalized["bytes", "primal", "elementwise"].sum() == itemsize * (4 * 3 + 5)
-    assert normalized["bytes", "primal", "reduction"].sum() == itemsize * (3 + 1)
-    assert normalized["bytes", "adjoint", "elementwise"].sum() == itemsize * (
-        10 * 3 + 9
-    )
-    assert normalized["bytes", "adjoint", "reduction"].sum() == itemsize * (3 + 1)
-    averaged = _spatial_average_cost(6, dtype=dtype)
-    assert averaged["bytes", "primal", "reduction"].sum() == itemsize * 7
-    assert averaged["bytes", "primal", "elementwise"].sum() == itemsize * 2
-    assert averaged["bytes", "adjoint", "elementwise"].sum() == itemsize * 7
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float64])
-def test_lpips_frame_selection_traffic(dtype: torch.dtype) -> None:
-    with patch("priml.loss.lpips_loss._lpips", side_effect=_tiny_lpips):
-        costed = LPIPSLoss.Config(image_size=(4, 6)).cost(
-            seq_len=2,
-            batch_size=3,
-            dtype=dtype,
-        )
-    itemsize = dtype.itemsize
-    frames = 3 * 2
-    positions = frames * 4 * 6
-    # Two frame gathers of the RGB pixels at ``dtype``; the shared frame index
-    # is one int64 read per branch.
-    assert costed["bytes", "primal", "selection", dtype] == (
-        itemsize * 2 * 3 * 2 * positions
-    )
-    assert costed["bytes", "primal", "selection", torch.int64] == 8 * 2
-    # Back: the pool's dense routing (values at dtype, argmax int64) and the
-    # two branches' pixel scatters.
-    pool_index = 2 * 2 * frames * 2 * 3
-    pool_values = pool_index * (4 + 1)
-    assert costed["bytes", "adjoint", "selection", dtype] == itemsize * (
-        pool_values + 2 * 3 * 3 * positions
-    )
-    assert costed["bytes", "adjoint", "selection", torch.int64] == 8 * (pool_index + 2)
+def test_lpips_loss_refuses_a_batch_that_is_not_video(lpips_loss: LPIPSLoss) -> None:
+    image = torch.zeros(2, 3, 4, 5)
+    with pytest.raises(ValueError, match="5D"):
+        _ = lpips_loss(image, x=image, xhat=image)
 
 
 class _TinyTrunk(nn.Module):
@@ -264,12 +203,11 @@ class _TinyTrunk(nn.Module):
 
 
 class _TinyLPIPS(nn.Module):
-    """Minimal two-branch perceptual network for cost accounting."""
+    """Minimal two-branch perceptual network."""
 
     def __init__(self) -> None:
         super().__init__()
         self.net = _TinyTrunk()
-        self.L = 1
         self.lins = nn.ModuleList(  # codespell:ignore lins
             [nn.Conv2d(2, 1, 1, bias=False)],
         )
@@ -284,20 +222,9 @@ class _TinyLPIPS(nn.Module):
 
 
 def _tiny_lpips(net: str, *, pretrained: bool) -> _TinyLPIPS:
-    """Replace heavyweight LPIPS construction on both CPU and meta devices."""
+    """Replace heavyweight LPIPS construction."""
     del net, pretrained
     return _TinyLPIPS()
-
-
-def test_lpips_cost_needs_an_image_size() -> None:
-    with pytest.raises(ValueError, match="needs image_size"):
-        _ = LPIPSLoss.Config().cost(seq_len=1, batch_size=1, dtype=None)
-
-
-def test_lpips_loss_refuses_a_batch_that_is_not_video(lpips_loss: LPIPSLoss) -> None:
-    image = torch.zeros(2, 3, 4, 5)
-    with pytest.raises(ValueError, match="5D"):
-        _ = lpips_loss(image, x=image, xhat=image)
 
 
 if __name__ == "__main__":

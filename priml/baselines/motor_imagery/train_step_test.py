@@ -31,7 +31,6 @@ from priml.baselines.motor_imagery.train_step import (
     MotorImageryStep,
     cross_entropy_off_target,
 )
-from priml.cost import cost
 from priml.loss.simple_loss import SimpleLoss, cross_entropy
 from priml.math.schedules import linear
 from priml.optimizers.composite import CompositeOptimizer
@@ -213,8 +212,17 @@ def test_step_honors_autocast_in_training_and_evaluation() -> None:
 def test_step_rejects_unsupported_gradient_accumulation() -> None:
     cfg = MotorImageryStep.Config()
     cfg.accumulate_grad_batches = 2
-    with pytest.raises(ValueError, match="accumulate_grad_batches"):
+    with pytest.raises(
+        ValueError,
+        match=r"^The reference requires accumulate_grad_batches=1\.$",
+    ):
         cfg.make()
+
+
+def test_step_trains_the_model_it_is_handed() -> None:
+    model = torch.nn.Linear(3, 2)
+    step = MotorImageryStep(linear_step_config().finalize(), model=model)
+    assert step.model is model
 
 
 def test_step_honors_an_injected_schedule_slot() -> None:
@@ -515,36 +523,6 @@ def test_eval_loss_has_no_dropout_or_gradients() -> None:
     assert not first["loss"].requires_grad
 
 
-def test_smoothed_objective_cost_counts_dense_targets_and_log_softmax() -> None:
-    cfg = SimpleLoss.Config()
-    cfg.loss_fn = partial(cross_entropy_off_target, smoothing=0.05)
-    cfg.channels_out = 4
-    logits = torch.arange(24).reshape(6, 4).float().requires_grad_()
-    actual = cfg.make()(logits, label=torch.tensor([0, 1, 2, 3, 0, 2]))["loss"]
-    assert actual.shape == (6,)
-    actual.sum().backward()
-    assert logits.grad is not None
-    assert logits.grad.shape == logits.shape
-    counted = cost(cfg, seq_len=2, batch_size=3, dtype=torch.float32)
-    assert counted["flops", "matmul"].sum() == 0
-    assert counted.params == counted.params_active == 0
-    assert counted["flops", "primal", "elementwise"].sum() == 126
-    assert counted["flops", "primal", "reduction"].sum() == 54
-    assert counted["flops", "adjoint", "elementwise"].sum() == 96
-    assert counted["flops", "adjoint", "reduction"].sum() == 18
-    assert counted["bytes", "primal", "elementwise"].sum() == 1_344
-    assert counted["bytes", "adjoint", "elementwise"].sum() == 792
-    assert counted["bytes", "primal", "selection", torch.int64] == 48
-    assert counted == cost(cfg, seq_len=3, batch_size=2, dtype=torch.float32)
-
-
-def test_smoothed_objective_cost_requires_the_class_count() -> None:
-    cfg = SimpleLoss.Config()
-    cfg.loss_fn = cross_entropy_off_target
-    with pytest.raises(ValueError, match="channels_out"):
-        cost(cfg, seq_len=2, batch_size=3, dtype=torch.float32)
-
-
 @pytest.mark.parametrize("composed", [False, True])
 def test_unsupported_closure_optimizer_is_rejected_before_training(
     composed: bool,
@@ -555,7 +533,10 @@ def test_unsupported_closure_optimizer_is_rejected_before_training(
         if composed
         else Newton.Config()
     )
-    with pytest.raises(ValueError, match="closure"):
+    with pytest.raises(
+        ValueError,
+        match=r"^The reference does not support a closure optimizer\.$",
+    ):
         config.make()
 
 

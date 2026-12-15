@@ -15,7 +15,7 @@ References:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import field
 from typing import TYPE_CHECKING, Final, Self, cast, override
 
 import re
@@ -27,7 +27,6 @@ from treekle import from_plain
 
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost, traffic
 from priml.model.ae.checkpoint import (
     CheckpointFile,
     HubFile,
@@ -37,10 +36,8 @@ from priml.model.ae.checkpoint import (
 )
 from priml.model.ae.distribution import DiagonalGaussian
 from priml.model.ae.latent_norm import LatentNormalizer, ScaleLatents
-from priml.model.attention.kernel import attention_kernel_cost
-from priml.model.conv import Conv2d, conv_cost
+from priml.model.conv import Conv2d
 from priml.model.norm import GroupNorm2d
-from priml.model.swiglu import sigmoid
 
 
 if TYPE_CHECKING:
@@ -105,58 +102,10 @@ class Encoder(nn.Module):
         ``None`` keeps the random initialization.
         """
 
-        def cost(
-            self,
-            *,
-            input_grid: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one forward on a square ``input_grid`` image, ``quant_conv`` included.
-
-            Args:
-              input_grid: Image side.
-              batch_size: Images in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus; nothing here reads it.
-
-            Returns:
-              cost: Forward FLOPs, logical bytes, and parameter ownership.
-
-            """
-            del kwargs
-            layers = _Layers(
-                batch_size=batch_size,
-                num_groups=self.num_groups,
-                dtype=dtype,
-            )
-            widths, side = self.channels_hidden, input_grid
-            total = layers.conv(self.channels_in, widths[0], side=side, kernel_size=3)
-            width_in = widths[0]
-            for stage, (width, attends) in enumerate(
-                zip(widths, self.attention, strict=True),
-            ):
-                for _ in range(self.blocks_per_stage):
-                    total += layers.resnet(width_in, width, side=side)
-                    width_in = width
-                    if attends:
-                        total += layers.attention(width, side=side)
-                if stage != len(widths) - 1:
-                    total += layers.downsample(width, side=side)
-                    side //= 2
-            moments = 2 * self.channels_latent
-            return (
-                total
-                + layers.middle(width_in, side=side)
-                + layers.head(width_in, channels_out=moments, side=side)
-                + layers.conv(moments, moments, side=side, kernel_size=1)
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         widths, groups, eps = config.channels_hidden, config.num_groups, config.eps
-        self.conv_in = _conv(config.channels_in, widths[0], kernel_size=3)
+        self.conv_in = Conv2d.Config(config.channels_in, widths[0], bias=True).make()
         self.down_blocks: nn.ModuleList[_Stage] = nn.ModuleList()
         width_in = widths[0]
         for stage, (width, attends) in enumerate(
@@ -176,10 +125,15 @@ class Encoder(nn.Module):
                 level.downsamplers.append(_Downsample(width))
             self.down_blocks.append(level)
         self.mid_block = _Middle(width_in, num_groups=groups, eps=eps)
-        self.conv_norm_out = _norm(width_in, num_groups=groups, eps=eps)
+        self.conv_norm_out = GroupNorm2d.Config(
+            width_in,
+            num_groups=groups,
+            eps=eps,
+            elementwise_affine=True,
+        ).make()
         moments = 2 * config.channels_latent
-        self.conv_out = _conv(width_in, moments, kernel_size=3)
-        self.quant_conv = _conv(moments, moments, kernel_size=1)
+        self.conv_out = Conv2d.Config(width_in, moments, bias=True).make()
+        self.quant_conv = Conv2d.Config(moments, kernel_size=1, bias=True).make()
         if config.checkpoint is not None:
             path = config.checkpoint.make().path()
             state = read_state(path, prefixes=("encoder.", "quant_conv."))
@@ -192,7 +146,7 @@ class Encoder(nn.Module):
         for level in self.down_blocks:
             h = level(h)
         h = self.mid_block(h)
-        h = self.conv_out(_swish(self.conv_norm_out(h)))
+        h = self.conv_out(functional.silu(self.conv_norm_out(h)))
         return self.quant_conv(h)
 
 
@@ -231,62 +185,13 @@ class Decoder(nn.Module):
         ``None`` keeps the random initialization.
         """
 
-        def cost(
-            self,
-            *,
-            input_grid: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one forward on a square ``input_grid`` latent, ``post_quant_conv`` included.
-
-            Args:
-              input_grid: Latent side.
-              batch_size: Latents in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus; nothing here reads it.
-
-            Returns:
-              cost: Forward FLOPs, logical bytes, and parameter ownership.
-
-            """
-            del kwargs
-            layers = _Layers(
-                batch_size=batch_size,
-                num_groups=self.num_groups,
-                dtype=dtype,
-            )
-            z, side = self.channels_latent, input_grid
-            width_in = self.channels_hidden[-1]
-            total = (
-                layers.conv(z, z, side=side, kernel_size=1)
-                + layers.conv(z, width_in, side=side, kernel_size=3)
-                + layers.middle(width_in, side=side)
-            )
-            stages = list(zip(self.channels_hidden, self.attention, strict=True))
-            for stage, (width, attends) in reversed(list(enumerate(stages))):
-                for _ in range(self.blocks_per_stage):
-                    total += layers.resnet(width_in, width, side=side)
-                    width_in = width
-                    if attends:
-                        total += layers.attention(width, side=side)
-                if stage != 0:
-                    total += layers.upsample(width, side=side)
-                    side *= 2
-            return total + layers.head(
-                width_in,
-                channels_out=self.channels_out,
-                side=side,
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         widths, groups, eps = config.channels_hidden, config.num_groups, config.eps
         z = config.channels_latent
-        self.post_quant_conv = _conv(z, z, kernel_size=1)
+        self.post_quant_conv = Conv2d.Config(z, kernel_size=1, bias=True).make()
         width_in = widths[-1]
-        self.conv_in = _conv(z, width_in, kernel_size=3)
+        self.conv_in = Conv2d.Config(z, width_in, bias=True).make()
         self.mid_block = _Middle(width_in, num_groups=groups, eps=eps)
         self.up_blocks: nn.ModuleList[_Stage] = nn.ModuleList()
         stages = list(zip(widths, config.attention, strict=True))
@@ -304,8 +209,13 @@ class Decoder(nn.Module):
             if stage != 0:
                 level.upsamplers.append(_Upsample(width))
             self.up_blocks.append(level)
-        self.conv_norm_out = _norm(width_in, num_groups=groups, eps=eps)
-        self.conv_out = _conv(width_in, config.channels_out, kernel_size=3)
+        self.conv_norm_out = GroupNorm2d.Config(
+            width_in,
+            num_groups=groups,
+            eps=eps,
+            elementwise_affine=True,
+        ).make()
+        self.conv_out = Conv2d.Config(width_in, config.channels_out, bias=True).make()
         if config.checkpoint is not None:
             path = config.checkpoint.make().path()
             state = read_state(path, prefixes=("decoder.", "post_quant_conv."))
@@ -317,7 +227,7 @@ class Decoder(nn.Module):
         h = self.mid_block(self.conv_in(self.post_quant_conv(z)))
         for level in self.up_blocks:
             h = level(h)
-        return self.conv_out(_swish(self.conv_norm_out(h)))
+        return self.conv_out(functional.silu(self.conv_norm_out(h)))
 
 
 class INVAE(nn.Module):
@@ -401,78 +311,6 @@ class INVAE(nn.Module):
                 raise ValueError("INVAE.Config needs an encoder or a decoder.")
             side = self.image_size >> (len(half.channels_hidden) - 1)
             return half.channels_latent, side, side
-
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one ``decode(encode(image).sample())`` round trip at ``image_size``.
-
-            Forward only; the parameters are still owned.
-
-            Args:
-              batch_size: Images in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to both halves.
-
-            Returns:
-              cost: Forward FLOPs, logical bytes, and parameter ownership.
-
-            """
-            if self.encoder is None or self.decoder is None:
-                raise ValueError("INVAE.Config.cost prices both halves; one is None.")
-            channels, side, _ = self.latent_shape()
-            area = batch_size * self.image_size**2
-            pixels_in = area * self.encoder.channels_in
-            pixels_out = area * self.decoder.channels_out
-            latents = batch_size * channels * side * side
-            f32 = torch.float32
-            full = (
-                cost(
-                    self.encoder,
-                    **{
-                        **kwargs,
-                        "input_grid": self.image_size,
-                        "batch_size": batch_size,
-                        "dtype": dtype,
-                    },
-                )
-                + cost(
-                    self.decoder,
-                    **{
-                        **kwargs,
-                        "input_grid": side,
-                        "batch_size": batch_size,
-                        "dtype": dtype,
-                    },
-                )
-                # ``image.float() / 127.5 - 1`` in.
-                + traffic(
-                    "primal",
-                    kernel="elementwise",
-                    elements=pixels_in,
-                    dtype=torch.uint8,
-                )
-                + traffic("primal", kernel="elementwise", elements=pixels_in, dtype=f32)
-                + _pointwise(pixels_in, flops=1, dtype=f32).tile(2)
-                # Clamp the log-variance; ``exp(0.5 * logvar)``.
-                + _pointwise(latents, flops=2, dtype=dtype)
-                + _pointwise(latents, flops=1, dtype=dtype).tile(2)
-                # ``mean + std * noise``: the noise written, a product, a sum.
-                + traffic("primal", kernel="elementwise", elements=latents, dtype=dtype)
-                + _pointwise(latents, flops=1, inputs=2, dtype=dtype).tile(2)
-                # ``(x + 1) / 2`` and a two-sided clamp out.
-                + _pointwise(pixels_out, flops=1, dtype=dtype).tile(2)
-                + _pointwise(pixels_out, flops=2, dtype=dtype)
-            )
-            return Cost(
-                cells=full.only("primal").cells,
-                params=full.params,
-                params_active=full.params_active,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -625,41 +463,6 @@ def _reject_unsupported(config: Mapping[str, object]) -> None:
             raise ValueError(f"Unsupported {name}: {sorted(kinds - supported)}.")
 
 
-def _swish(x: Tensor) -> Tensor:
-    """Return ``x * sigmoid(x)``."""
-    # Not ``functional.silu``: its fused kernel rounds differently from the
-    # weights' reference, which moves latents off the existing corpora.
-    return x * torch.sigmoid(x)
-
-
-def _conv(
-    channels_in: int,
-    channels_out: int,
-    *,
-    kernel_size: int,
-    stride: int = 1,
-) -> Conv2d:
-    """Return a biased convolution, same-padded unless strided."""
-    return Conv2d.Config(
-        channels_in,
-        channels_out,
-        kernel_size=kernel_size,
-        stride=stride,
-        padding=0 if stride > 1 else kernel_size // 2,
-        bias=True,
-    ).make()
-
-
-def _norm(channels: int, *, num_groups: int, eps: float) -> GroupNorm2d:
-    """Return the reference's affine GroupNorm."""
-    return GroupNorm2d.Config(
-        channels,
-        num_groups=num_groups,
-        eps=eps,
-        elementwise_affine=True,
-    ).make()
-
-
 class _Resnet(nn.Module):
     """Two GroupNorm, swish, 3x3 conv layers, added to the (projected) input."""
 
@@ -672,20 +475,30 @@ class _Resnet(nn.Module):
         eps: float,
     ) -> None:
         super().__init__()
-        self.norm1 = _norm(channels_in, num_groups=num_groups, eps=eps)
-        self.conv1 = _conv(channels_in, channels_out, kernel_size=3)
-        self.norm2 = _norm(channels_out, num_groups=num_groups, eps=eps)
-        self.conv2 = _conv(channels_out, channels_out, kernel_size=3)
+        self.norm1 = GroupNorm2d.Config(
+            channels_in,
+            num_groups=num_groups,
+            eps=eps,
+            elementwise_affine=True,
+        ).make()
+        self.conv1 = Conv2d.Config(channels_in, channels_out, bias=True).make()
+        self.norm2 = GroupNorm2d.Config(
+            channels_out,
+            num_groups=num_groups,
+            eps=eps,
+            elementwise_affine=True,
+        ).make()
+        self.conv2 = Conv2d.Config(channels_out, bias=True).make()
         self.conv_shortcut = (
-            _conv(channels_in, channels_out, kernel_size=1)
+            Conv2d.Config(channels_in, channels_out, kernel_size=1, bias=True).make()
             if channels_in != channels_out
             else None
         )
 
     @override
     def forward(self, x: Tensor) -> Tensor:
-        h = self.conv1(_swish(self.norm1(x)))
-        h = self.conv2(_swish(self.norm2(h)))
+        h = self.conv1(functional.silu(self.norm1(x)))
+        h = self.conv2(functional.silu(self.norm2(h)))
         if self.conv_shortcut is not None:
             x = self.conv_shortcut(x)
         return x + h
@@ -696,11 +509,17 @@ class _Attention(nn.Module):
 
     def __init__(self, channels: int, *, num_groups: int, eps: float) -> None:
         super().__init__()
-        self.group_norm = _norm(channels, num_groups=num_groups, eps=eps)
-        self.to_q = _conv(channels, channels, kernel_size=1)
-        self.to_k = _conv(channels, channels, kernel_size=1)
-        self.to_v = _conv(channels, channels, kernel_size=1)
-        self.to_out = _conv(channels, channels, kernel_size=1)
+        self.group_norm = GroupNorm2d.Config(
+            channels,
+            num_groups=num_groups,
+            eps=eps,
+            elementwise_affine=True,
+        ).make()
+        projection = Conv2d.Config(channels, kernel_size=1, bias=True)
+        self.to_q = projection.make()
+        self.to_k = projection.make()
+        self.to_v = projection.make()
+        self.to_out = projection.make()
 
     @override
     def forward(self, x: Tensor) -> Tensor:
@@ -720,7 +539,7 @@ class _Downsample(nn.Module):
 
     def __init__(self, channels: int) -> None:
         super().__init__()
-        self.conv = _conv(channels, channels, kernel_size=3, stride=2)
+        self.conv = Conv2d.Config(channels, stride=2, padding=0, bias=True).make()
 
     @override
     def forward(self, x: Tensor) -> Tensor:
@@ -734,7 +553,7 @@ class _Upsample(nn.Module):
 
     def __init__(self, channels: int) -> None:
         super().__init__()
-        self.conv = _conv(channels, channels, kernel_size=3)
+        self.conv = Conv2d.Config(channels, bias=True).make()
 
     @override
     def forward(self, x: Tensor) -> Tensor:
@@ -780,218 +599,3 @@ class _Middle(nn.Module):
     @override
     def forward(self, h: Tensor) -> Tensor:
         return self.resnets[1](self.attentions[0](self.resnets[0](h)))
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class _Layers:
-    """Price the reference's layers at one batch size, group count, and dtype."""
-
-    batch_size: int
-    num_groups: int
-    dtype: torch.dtype | None
-
-    def conv(
-        self,
-        channels_in: int,
-        channels_out: int,
-        *,
-        side: int,
-        kernel_size: int,
-        stride: int = 1,
-        padding: int | None = None,
-    ) -> Cost:
-        """Cost a biased convolution on a square grid.
-
-        Args:
-          channels_in: Input channels.
-          channels_out: Output channels.
-          side: Input grid side.
-          kernel_size: Kernel side.
-          stride: Stride.
-          padding: Padding; ``None`` pads same.
-
-        Returns:
-          cost: Forward and adjoint.
-
-        """
-        return conv_cost(
-            channels_in=channels_in,
-            channels_out=channels_out,
-            kernel_size=kernel_size,
-            ndim=2,
-            groups=1,
-            bias=True,
-            input_grid=(side, side),
-            batch_size=self.batch_size,
-            stride=stride,
-            padding=kernel_size // 2 if padding is None else padding,
-            dtype=self.dtype,
-        )
-
-    def norm(self, channels: int, *, side: int) -> Cost:
-        """Cost the affine GroupNorm.
-
-        Args:
-          channels: Channels normalized.
-          side: Grid side.
-
-        Returns:
-          cost: Forward and adjoint.
-
-        """
-        return cost(
-            GroupNorm2d.Config(
-                channels,
-                num_groups=self.num_groups,
-                elementwise_affine=True,
-            ),
-            seq_len=side * side,
-            batch_size=self.batch_size,
-            dtype=self.dtype,
-        )
-
-    def resnet(self, channels_in: int, channels_out: int, *, side: int) -> Cost:
-        """Cost ``_Resnet``, its shortcut projection included.
-
-        Args:
-          channels_in: Input channels.
-          channels_out: Output channels.
-          side: Grid side.
-
-        Returns:
-          cost: Forward and adjoint.
-
-        """
-        elements_in = self.batch_size * channels_in * side * side
-        elements_out = self.batch_size * channels_out * side * side
-        block = (
-            self.norm(channels_in, side=side)
-            + _swish_cost(elements_in, dtype=self.dtype)
-            + self.conv(channels_in, channels_out, side=side, kernel_size=3)
-            + self.norm(channels_out, side=side)
-            + _swish_cost(elements_out, dtype=self.dtype)
-            + self.conv(channels_out, channels_out, side=side, kernel_size=3)
-            + _pointwise(elements_out, flops=1, inputs=2, dtype=self.dtype)
-        )
-        if channels_in != channels_out:
-            block += self.conv(channels_in, channels_out, side=side, kernel_size=1)
-        return block
-
-    def attention(self, channels: int, *, side: int) -> Cost:
-        """Cost ``_Attention``: single-head attention over the grid.
-
-        Args:
-          channels: Channels.
-          side: Grid side.
-
-        Returns:
-          cost: Forward and adjoint.
-
-        """
-        return (
-            self.norm(channels, side=side)
-            + self.conv(channels, channels, side=side, kernel_size=1).tile(4, copies=4)
-            + attention_kernel_cost(
-                seq_len=side * side,
-                batch_size=self.batch_size,
-                dtype=self.dtype,
-                num_heads=1,
-                channels_head=channels,
-            )
-            + _pointwise(
-                self.batch_size * channels * side * side,
-                flops=1,
-                inputs=2,
-                dtype=self.dtype,
-            )
-        )
-
-    def middle(self, channels: int, *, side: int) -> Cost:
-        """Cost ``_Middle``: block, attention, block."""
-        return self.resnet(channels, channels, side=side).tile(
-            2,
-            copies=2,
-        ) + self.attention(channels, side=side)
-
-    def head(self, channels_in: int, *, channels_out: int, side: int) -> Cost:
-        """Cost ``conv_norm_out``, swish, and ``conv_out``."""
-        return (
-            self.norm(channels_in, side=side)
-            + _swish_cost(self.batch_size * channels_in * side * side, dtype=self.dtype)
-            + self.conv(channels_in, channels_out, side=side, kernel_size=3)
-        )
-
-    def downsample(self, channels: int, *, side: int) -> Cost:
-        """Cost ``_Downsample``: the one-sided pad's traffic, then the strided conv.
-
-        Args:
-          channels: Channels.
-          side: Input grid side.
-
-        Returns:
-          cost: Forward and adjoint.
-
-        """
-        elements = self.batch_size * channels * side * side
-        padded = self.batch_size * channels * (side + 1) ** 2
-        return traffic(
-            "primal",
-            kernel="elementwise",
-            elements=elements + padded,
-            dtype=self.dtype,
-        ) + self.conv(
-            channels,
-            channels,
-            side=side + 1,
-            kernel_size=3,
-            stride=2,
-            padding=0,
-        )
-
-    def upsample(self, channels: int, *, side: int) -> Cost:
-        """Cost ``_Upsample``: the interpolation's traffic, then the conv.
-
-        Args:
-          channels: Channels.
-          side: Input grid side.
-
-        Returns:
-          cost: Forward and adjoint.
-
-        """
-        elements = self.batch_size * channels * side * side
-        return traffic(
-            "primal",
-            kernel="elementwise",
-            elements=5 * elements,
-            dtype=self.dtype,
-        ) + self.conv(channels, channels, side=2 * side, kernel_size=3)
-
-
-def _swish_cost(elements: int, *, dtype: torch.dtype | None) -> Cost:
-    """Cost ``_swish``: a sigmoid, then its product with the input."""
-    return cost(sigmoid, channels=elements, dtype=dtype) + _pointwise(
-        elements,
-        flops=1,
-        inputs=2,
-        dtype=dtype,
-    )
-
-
-def _pointwise(
-    elements: int,
-    *,
-    flops: int,
-    inputs: int = 1,
-    dtype: torch.dtype | None,
-) -> Cost:
-    """Cost one forward tensor op doing ``flops`` per element of its output."""
-    return elementwise_cost(
-        primal=flops * elements,
-        adjoint=0,
-        channels=elements,
-        inputs=inputs,
-        adjoint_inputs=0,
-        adjoint_outputs=0,
-        dtype=dtype,
-    )

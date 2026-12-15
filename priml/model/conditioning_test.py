@@ -9,6 +9,7 @@ from configgle import InlineConfig
 import pytest
 import torch
 
+from priml.cost import cost
 from priml.math.diffusion.conditioning import timestep_embedding
 from priml.model.conditioning import (
     CategorySlotFiLM,
@@ -16,10 +17,11 @@ from priml.model.conditioning import (
     SigmoidResidualGate,
     TimestepEmbedder,
 )
-from priml.testing.cost import assert_cost_matches_torch
+from priml.model.linear import Linear
+from priml.testing.devices import assert_forward_placed
 
 
-def test_timestep_embedder_features_forward_and_cost() -> None:
+def test_timestep_embedder_features_and_forward() -> None:
     config = TimestepEmbedder.Config(4, channels_frequency=6, max_period=100.0)
     embedder = config.make()
     times = torch.tensor([0.25, 0.75])
@@ -27,7 +29,17 @@ def test_timestep_embedder_features_forward_and_cost() -> None:
     assert features.shape == (2, 6)
     torch.testing.assert_close(features, timestep_embedding(times, 6, 100.0))
     assert embedder(times, ignored=True).shape == (2, 4)
-    assert config.cost(batch_size=2, dtype=torch.float32).params > 0
+
+
+def test_timestep_embedder_traces_and_places_its_forward() -> None:
+    config = TimestepEmbedder.Config()
+    config.channels_out = 4
+    config.channels_frequency = 6
+    config.max_period = 100.0
+    times = torch.tensor([0.2, 0.4, 0.6], requires_grad=True)
+    module = config.make()
+    assert cost(config, times).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, times)
 
 
 def test_timestep_embedder_accepts_custom_activation() -> None:
@@ -88,8 +100,6 @@ def test_label_embedder_forced_and_training_drop_paths() -> None:
     assert torch.all((dropped == labels) | (dropped == 5))
     torch.manual_seed(0)
     assert torch.equal(embedder(labels), embedder.embedding_table(dropped))
-    estimate = config.cost(batch_size=3, dtype=torch.float32)
-    assert estimate.params == 24
 
 
 def test_label_embedder_without_dropout_has_no_null_row() -> None:
@@ -97,6 +107,18 @@ def test_label_embedder_without_dropout_has_no_null_row() -> None:
     embedder = config.make()
     assert config.num_rows == 5
     assert embedder(torch.tensor([1, 3])).shape == (2, 4)
+
+
+@pytest.mark.parametrize("dropout", [0.0, 0.5])
+def test_label_embedder_traces_and_places_its_forward(dropout: float) -> None:
+    config = LabelEmbedder.Config()
+    config.channels_in = 5
+    config.channels_out = 4
+    config.dropout = dropout
+    labels = torch.tensor([1, 3, 4])
+    module = config.make()
+    assert cost(config, labels).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, labels)
 
 
 @pytest.mark.parametrize(
@@ -146,6 +168,91 @@ def test_category_slot_film_constructor_checks_raw_geometry(
         CategorySlotFiLM(config)
 
 
+@pytest.mark.parametrize(
+    ("augmentations", "slots", "width", "message"),
+    [
+        (0, 1, 4, r"^Category, augmentation, and slot counts must be positive\.$"),
+        (3, 1, 0, r"^CategorySlotFiLM requires positive channels_out\.$"),
+        (
+            3,
+            1,
+            # CategorySlotFiLM.__init__ needs a channel per slot and the base.
+            1,
+            (
+                r"^CategorySlotFiLM channels_out must provide a channel for each "
+                r"slot and the base\.$"
+            ),
+        ),
+    ],
+)
+def test_category_slot_film_names_the_geometry_it_rejects(
+    augmentations: int,
+    slots: int,
+    width: int,
+    message: str,
+) -> None:
+    config = CategorySlotFiLM.Config()
+    config.num_categories = 2
+    config.num_augmentations = augmentations
+    config.num_slots = slots
+    config.channels_out = width
+    with pytest.raises(ValueError, match=message):
+        CategorySlotFiLM(config)
+
+
+def test_category_slot_film_splits_its_width_into_a_base_and_equal_slots() -> None:
+    config = CategorySlotFiLM.Config()
+    config.num_categories = 2
+    config.num_augmentations = 3
+    config.num_slots = 2
+    config.channels_out = 9
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(7)
+        module = config.make()
+        after = torch.get_rng_state()
+        torch.manual_seed(7)
+        torch.empty(2, 9).normal_()
+        torch.empty(3, 9).normal_()
+        for _ in range(2):
+            projection = Linear.Config()
+            projection.channels_in = 2 * 9
+            projection.channels_out = 9
+            projection.bias = True
+            projection.init_bias = None
+            projection.make()
+        assert torch.equal(torch.get_rng_state(), after)
+    assert (module.channels_out, module.num_slots) == (9, 2)
+    assert (module.slot_dim, module.base_dim) == (9 // 3, 9 - 2 * (9 // 3))
+    assert module.slot_base.shape == (1, 3)
+    assert module.slot_embeddings.shape == (1, 2, 3)
+    for film in (module.film_gamma, module.film_beta):
+        assert film.bias is not None
+        assert film.bias.count_nonzero() > 0
+    config.channels_out = 3
+    tight = config.make()
+    assert (tight.slot_dim, tight.base_dim) == (1, 1)
+
+
+def test_sigmoid_residual_gate_starts_open_with_one_square_projection() -> None:
+    config = SigmoidResidualGate.Config()
+    config.channels_out = 4
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(3)
+        module = config.make()
+        after = torch.get_rng_state()
+        torch.manual_seed(3)
+        projection = Linear.Config()
+        projection.channels_in = projection.channels_out = 4
+        projection.bias = True
+        projection.init_bias = None
+        projection.make()
+        assert torch.equal(torch.get_rng_state(), after)
+    assert module.channels_out == 4
+    assert module.linear.weight.shape == (4, 4)
+    output = module(torch.ones(3, 4))
+    assert torch.equal(output, torch.sigmoid(torch.full((3, 4), 2.0)))
+
+
 def test_category_slot_film_composes_slots_and_resets_semantic_tables() -> None:
     config = CategorySlotFiLM.Config(
         num_categories=3,
@@ -178,17 +285,20 @@ def test_category_slot_film_composes_slots_and_resets_semantic_tables() -> None:
     assert torch.equal(module.slot_embeddings, torch.zeros_like(module.slot_embeddings))
 
 
-def test_category_slot_film_cost_caps_active_rows_to_reachable_tables() -> None:
-    """Active parameter ownership counts unique tasks, views, and color slots."""
-    measured = CategorySlotFiLM.Config(
-        num_categories=2,
-        num_augmentations=8,
-        num_slots=9,
-        channels_out=12,
-    ).cost(seq_len=1, batch_size=16, dtype=torch.bfloat16)
-
-    assert measured.params == 732
-    assert measured.params_active == 732
+def test_category_slot_film_traces_and_places_its_forward() -> None:
+    config = CategorySlotFiLM.Config()
+    config.num_categories = 4
+    config.num_augmentations = 2
+    config.num_slots = 2
+    config.channels_out = 10
+    inputs = (
+        torch.tensor([0, 3, 1]),
+        torch.tensor([1, 0, 1]),
+        torch.tensor([[1, 0], [0, 1], [1, 0]]),
+    )
+    module = config.make()
+    assert cost(config, *inputs).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, inputs)
 
 
 def test_sigmoid_residual_gate_resets_with_bias_two_and_open_probability() -> None:
@@ -202,20 +312,13 @@ def test_sigmoid_residual_gate_resets_with_bias_two_and_open_probability() -> No
     assert torch.equal(output, torch.sigmoid(torch.full_like(output, 2.0)))
 
 
-def test_sigmoid_residual_gate_cost_is_one_projection_per_puzzle() -> None:
-    config = SigmoidResidualGate.Config(channels_out=4)
-    measured = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(3, 4, requires_grad=True),
-        seq_len=1,
-        batch_size=3,
-        dtype=None,
-    )
-    assert measured.params == 4 * 4 + 4
-    # The projection's bias add, then the sigmoid, one element each per puzzle.
-    assert measured["flops", "primal", "elementwise"].sum() == 2 * 3 * 4
-    assert measured["flops", "adjoint", "elementwise"].sum() == 2 * 3 * 4
-    assert config.cost(seq_len=5, batch_size=3, dtype=None) == measured
+def test_sigmoid_residual_gate_traces_and_places_its_forward() -> None:
+    config = SigmoidResidualGate.Config()
+    config.channels_out = 4
+    task = torch.randn(3, 4, requires_grad=True)
+    module = config.make()
+    assert cost(config, task).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, task)
 
 
 if __name__ == "__main__":

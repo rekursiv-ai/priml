@@ -1,4 +1,4 @@
-"""Check every RSNA knee network against in-tree goldens and torch costs."""
+"""Check every RSNA knee network against in-tree goldens and traced costs."""
 
 from __future__ import annotations
 
@@ -22,24 +22,22 @@ from priml.baselines.rsna_knee.model import (
     ReleasedVNet,
     TinyConvNeXt,
     _checkpoint_name,
-    _readout_cost,
-    _softmax_cost,
     _vnet_name,
     checkpoint_state,
     tiny_drop_path,
 )
 from priml.baselines.rsna_knee.support_test import kind_blocks
-from priml.cost import cost, elementwise_cost, reduction_cost
+from priml.cost import cost
 from priml.math.custom_types import TensorFn
 from priml.model.coatnet import CoAtNet, CoAtTransformer
 from priml.model.convnext import ConvNeXt, ConvNeXtBlock, ConvNeXtHead, ConvNeXtStage
 from priml.model.linear import Linear
 from priml.model.resnet import ResNet
 from priml.model.sequential import Sequential
-from priml.model.special import Identity
+from priml.model.special import Dropout, Identity
 from priml.model.swiglu import SwiGLU, gelu
 from priml.testing.bfb import fill_parameters, host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import Unchecked, assert_forward_placed
 from priml.testing.golden import (
     assert_tensor_golden,
     mismatches,
@@ -230,25 +228,25 @@ def test_r7_encoder_forward_exposes_the_spatial_compile_boundary() -> None:
 
 
 @pytest.mark.parametrize("series_count", [16, 20])
-def test_complete_r7_cost_counts_padding_and_every_trainable_readout(
-    series_count: int,
-) -> None:
+def test_r7_traces_and_runs_on_its_input_s_device(series_count: int) -> None:
     config = _r7_config()
     config.sp_key.channels_out = 3
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: _cost_batch(series_count),
-        run=_cost_forward,
-        input_grid=(32, 64),
-        seq_len=5,
-        real_windows=7,
-        batch_size=2,
-        dtype=torch.float32,
-        num_series=series_count,
+    final = config.finalize()
+    model = final.make()
+    inputs = _study_batch(series_count)
+    assert cost(final, *inputs).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(
+        model,
+        inputs,
+        _study_forward,
+        unchecked=Unchecked(
+            operation="aten::nonzero",
+            reason="R7 encodes only the windows its boolean mask marks real.",
+        ),
     )
 
 
-def _cost_batch(series_count: int) -> tuple[Tensor, Tensor, Tensor]:
+def _study_batch(series_count: int) -> tuple[Tensor, Tensor, Tensor]:
     image = torch.randint(0, 256, (2, 5, 3, 32, 64), dtype=torch.uint8)
     meta = torch.arange(90, dtype=torch.float32).reshape(2, 5, 9) / 40
     for column in (0, 1, 6, 7):
@@ -261,11 +259,24 @@ def _cost_batch(series_count: int) -> tuple[Tensor, Tensor, Tensor]:
     return image, meta, mask
 
 
-def _cost_forward(module: torch.nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
+def _study_forward(module: torch.nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
     assert isinstance(module, R7)
     assert len(inputs) == 3
     outputs = module(inputs[0], inputs[1], inputs[2])
     return torch.cat([output.flatten() for output in outputs])
+
+
+def test_r7_bfloat16_forward_returns_float32_readouts() -> None:
+    config = _r7_config()
+    config.pad_multiple = 4
+    model = config.make().eval()
+    image, meta, mask = _batch()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        logits, states, binaries = model(image[..., :32, :64], meta, mask)
+    assert model.area is not None
+    assert {logits.dtype, states.dtype, binaries.dtype, model.area.dtype} == {
+        torch.float32,
+    }
 
 
 def _head_model() -> R7:
@@ -295,6 +306,45 @@ def test_r7_starts_without_saved_outputs_and_with_its_declared_buffers() -> None
     assert model.has_bn is False
     assert model.state_valid.sum(1).tolist() == list(R7.Config().state_counts)
     assert model.ext_mask.tolist() == [0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0]
+    # The checkpoint stores these shapes: one prior per finding and state, and
+    # the pixel statistics as a broadcastable NCHW row.
+    assert model.state_prior.shape == (12, 8)
+    assert model.mean.shape == model.std.shape == (1, 3, 1, 1)
+
+
+def test_r7_head_subtracts_the_gated_base_logit_from_every_finding() -> None:
+    model = _head_model()
+    _randomize(model, seed=3)
+    with torch.no_grad():
+        model.syn_beta.zero_()
+    plain = model.head(*_head_inputs())[0]
+    base = torch.arange(12) / 8 + 0.25
+    model.state_base_logit.copy_(base)
+    shifted = model.head(*_head_inputs())[0]
+    torch.testing.assert_close(plain - shifted, (model.state_gate * base).expand(2, -1))
+
+
+def test_attention_scores_pass_through_dropout_at_the_released_index() -> None:
+    config = FindingAttention.Config()
+    config.channels_in, config.channels_out = 4, 5
+    config.channels_hidden = 6
+    model = config.make()
+    assert isinstance(model.att[2], Dropout)
+    assert "att.3.weight" in model.state_dict()
+
+
+def test_tiny_initializer_zeroes_every_convolution_and_linear_bias() -> None:
+    model = _tiny_config().make()
+    biases = [
+        module.bias
+        for module in model.modules()
+        if isinstance(module, (nn.Conv2d, nn.Linear))
+    ]
+    assert len(biases) > 2
+    assert all(
+        bias is not None and torch.equal(bias, torch.zeros_like(bias))
+        for bias in biases
+    )
 
 
 def test_r7_head_adds_each_readout_bias_to_its_logits() -> None:
@@ -471,41 +521,6 @@ def test_r7_spatial_pool_follows_the_input_device_and_dtype() -> None:
     assert model.spatial_pool(features).dtype == torch.bfloat16
 
 
-def test_softmax_cost_counts_both_passes_and_two_forward_reductions() -> None:
-    dtype = torch.bfloat16
-    expected = (
-        elementwise_cost(primal=18, adjoint=18, channels=6, dtype=dtype)
-        + reduction_cost(input_elements=6, output_groups=3, dtype=dtype).tile(2)
-        + reduction_cost(
-            input_elements=6,
-            output_groups=3,
-            phase="adjoint",
-            dtype=dtype,
-        )
-    )
-    assert _softmax_cost(elements=6, groups=3, dtype=dtype) == expected
-
-
-def test_readout_cost_counts_class_weights_and_their_reduction() -> None:
-    dtype = torch.bfloat16
-    classes, hidden, rows = 3, 4, 5
-    elements = rows * classes * hidden
-    expected = elementwise_cost(
-        primal=elements + rows * classes,
-        adjoint=2 * elements,
-        channels=classes * hidden,
-        params=classes * (hidden + 1),
-        rows=rows,
-        dtype=dtype,
-    ) + reduction_cost(
-        input_elements=elements,
-        output_groups=rows * classes,
-        dtype=dtype,
-    )
-    actual = _readout_cost(classes=classes, hidden=hidden, rows=rows, dtype=dtype)
-    assert actual == expected
-
-
 def test_attention_matches_explicit_finding_weighted_sum() -> None:
     config = FindingAttention.Config()
     config.channels_in = 4
@@ -539,29 +554,21 @@ def test_attention_reset_covers_injected_projection_state() -> None:
 
 
 @pytest.mark.parametrize("dropout", [0.0, 0.2])
-def test_attention_cost_matches_complete_torch_invocation(dropout: float) -> None:
+@pytest.mark.parametrize("bias", [False, True])
+def test_attention_traces_and_runs_on_its_input_s_device(
+    *,
+    dropout: float,
+    bias: bool,
+) -> None:
     config = FindingAttention.Config(channels_in=4, channels_out=5)
     config.channels_hidden = 6
     config.dropout.p = dropout
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 4, requires_grad=True),
-        seq_len=3,
-        batch_size=2,
-        dtype=torch.float32,
-    )
-
-
-def test_injected_head_projections_retain_parameter_costs() -> None:
-    config = FindingAttention.Config()
-    config.channels_in, config.channels_out = 4, 5
-    config.channels_hidden = 6
-    for bias in (False, True):
-        config.proj_in.bias = config.proj_out.bias = bias
-        measured = cost(config, seq_len=3, batch_size=2, dtype=torch.float32)
-        assert measured.params == sum(
-            parameter.numel() for parameter in config.make().parameters()
-        )
+    config.proj_in.bias = config.proj_out.bias = bias
+    final = config.finalize()
+    model = final.make()
+    features = torch.randn(2, 3, 4, requires_grad=True)
+    assert cost(final, features).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, features)
 
 
 def _raptor_config() -> Raptor.Config:
@@ -645,9 +652,7 @@ def test_raptor_head_sizes_derive_from_backbone_and_reset_all_modules() -> None:
 
 
 @pytest.mark.parametrize("chunk_size", [math.inf, 4])
-def test_raptor_cost_counts_whole_bag_without_duplicating_parameters(
-    chunk_size: float,
-) -> None:
+def test_raptor_traces_and_runs_on_its_input_s_device(chunk_size: float) -> None:
     config = _raptor_config()
     backbone = _backbone(config)
     backbone.image_size = (32, 64)
@@ -656,14 +661,11 @@ def test_raptor_cost_counts_whole_bag_without_duplicating_parameters(
     backbone.channels_hidden = (2, 3)
     backbone.blocks_per_stage = (1, 1)
     config.chunk_size = chunk_size
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 5, 3, 32, 64, requires_grad=True),
-        seq_len=5,
-        input_grid=(32, 64),
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    final = config.finalize()
+    model = final.make()
+    media = torch.randn(2, 5, 3, 32, 64, requires_grad=True)
+    assert cost(final, media).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, media)
 
 
 def test_raptor_accepts_a_single_window_chunk_and_rejects_less() -> None:
@@ -752,6 +754,10 @@ def test_checkpoint_mapping_is_complete_atomic_and_checks_source_gamma_shape() -
         ("features.7.1.block.3.weight", "stages.3.blocks.1.mlp.up_proj.weight"),
         ("features.1.0.block.5.bias", "stages.0.blocks.0.mlp.down_proj.bias"),
         ("features.6.1.weight", "stages.3.downsample.1.weight"),
+        ("features.2.0.weight", "stages.1.downsample.0.weight"),
+        ("features.4.0.weight", "stages.2.downsample.0.weight"),
+        ("features.3.0.layer_scale", "stages.1.blocks.0.gamma"),
+        ("features.7.1.layer_scale", "stages.3.blocks.1.gamma"),
         ("classifier.0.weight", "head.norm.weight"),
         ("classifier.2.bias", "head.proj_out.bias"),
         ("stages.0.blocks.0.gamma", "stages.0.blocks.0.gamma"),
@@ -834,58 +840,52 @@ def test_single_block_tiny_has_zero_stochastic_depth() -> None:
     assert model(torch.randn(2, 3, 8, 12)).shape == (2, 1_000)
 
 
-def test_tiny_mlp_cost_counts_both_owned_projections() -> None:
-    assert_cost_matches_torch(
-        SwiGLU.Config(channels_in=3, gate=False, round_to=1, act=gelu, bias=True),
-        build_input=lambda: torch.randn(2, 5, 3, requires_grad=True),
-        seq_len=5,
-        batch_size=2,
-        dtype=torch.float32,
-    )
-
-
-def test_tiny_classifier_cost_counts_pooling_normalization_and_projection() -> None:
-    assert_cost_matches_torch(
-        ConvNeXtHead.Config(
-            channels_in=3,
-            proj_out=Linear.Config(channels_out=5, bias=True),
+@pytest.mark.parametrize(
+    ("config", "shape"),
+    [
+        (
+            SwiGLU.Config(channels_in=3, gate=False, round_to=1, act=gelu, bias=True),
+            (2, 5, 3),
         ),
-        build_input=lambda: torch.randn(2, 3, 4, 6, requires_grad=True),
-        input_grid=(4, 6),
-        batch_size=2,
-        dtype=torch.float32,
-    )
+        (
+            ConvNeXtHead.Config(
+                channels_in=3,
+                proj_out=Linear.Config(channels_out=5, bias=True),
+            ),
+            (2, 3, 4, 6),
+        ),
+    ],
+    ids=["mlp", "classifier"],
+)
+def test_tiny_pieces_trace_and_run_on_their_input_s_device(
+    config: Makeable[nn.Module],
+    shape: tuple[int, ...],
+) -> None:
+    final = config.copy_tree().finalize()
+    model = final.make()
+    x = torch.randn(shape, requires_grad=True)
+    assert cost(final, x).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, x)
 
 
-def test_complete_tiny_cost_counts_all_independent_blocks_and_initializer_classes() -> (
-    None
-):
-    config = _tiny_config()
-    config.channels_hidden = (2, 3, 4, 5)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(4, 3, 32, 64, requires_grad=True),
-        input_grid=(32, 64),
-        batch_size=4,
-        dtype=torch.float32,
-    )
+def test_complete_tiny_traces_and_runs_on_its_input_s_device() -> None:
+    final = _tiny_config().finalize()
+    model = final.make()
+    image = torch.randn(4, 3, 32, 64, requires_grad=True)
+    assert cost(final, image).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, image)
 
 
-def test_composed_tiny_cost_advances_past_the_pooled_head() -> None:
+def test_composed_tiny_traces_past_the_pooled_head() -> None:
     backbone = _tiny_config()
-    backbone.channels_hidden = (2, 3, 4, 5)
     assert isinstance(backbone.head, ConvNeXtHead.Config)
     assert isinstance(backbone.head.proj_out, Linear.Config)
     backbone.head.proj_out.channels_out = 7
-    config = Sequential.Config(elements=[backbone, Linear.Config(7, 11)])
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(4, 3, 32, 64, requires_grad=True),
-        input_grid=(32, 64),
-        seq_len=32 * 64,
-        batch_size=4,
-        dtype=torch.float32,
-    )
+    final = Sequential.Config(elements=[backbone, Linear.Config(7, 11)]).finalize()
+    model = final.make()
+    image = torch.randn(4, 3, 32, 64, requires_grad=True)
+    assert cost(final, image).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, image)
 
 
 @pytest.mark.parametrize(
@@ -1106,7 +1106,7 @@ def test_backbone_config_names_its_native_architecture() -> None:
     assert "LazyObjectProxy" not in rendered
 
 
-def test_encoder_and_study_cost_match_complete_torch_architecture() -> None:
+def test_encoder_and_study_trace_and_run_on_their_input_s_device() -> None:
     # One stage retains the encoder and readout paths at distinct minimum axes.
     encoder = _Architecture.Config()
     assert isinstance(encoder.backbone, ConvNeXt.Config)
@@ -1115,81 +1115,27 @@ def test_encoder_and_study_cost_match_complete_torch_architecture() -> None:
     study = Raptor.Config()
     study.backbone = encoder
     study.head.channels_hidden = 2
-    with torch.device("meta"):
-        assert_cost_matches_torch(
-            encoder,
-            build_input=lambda: torch.randn(2, 3, 4, 6, requires_grad=True),
-            input_grid=(4, 6),
-            batch_size=2,
-            dtype=torch.float32,
-        )
-        assert_cost_matches_torch(
-            study,
-            build_input=lambda: torch.randn(2, 5, 3, 4, 6, requires_grad=True),
-            input_grid=(4, 6),
-            seq_len=5,
-            batch_size=2,
-            dtype=torch.float32,
-        )
+    for config, shape in ((encoder, (2, 3, 4, 6)), (study, (2, 5, 3, 4, 6))):
+        final = config.copy_tree().finalize()
+        model = final.make()
+        x = torch.randn(shape, requires_grad=True)
+        assert cost(final, x).params == sum(p.numel() for p in model.parameters())
+        assert_forward_placed(model, x)
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_full_study_cost_owns_encoder_and_head_parameters(dtype: torch.dtype) -> None:
-    config = Raptor.Config(backbone=ImageNetEncoder.Config())
-    measured = cost(config, input_grid=(32, 64), seq_len=3, batch_size=2, dtype=dtype)
-    # Torchvision's 28,589,128 includes a 768-to-1000 classifier, removed here.
-    encoder = 28_589_128 - (768 * 1_000 + 1_000)
-    head = 2 * 768 + 768 * 256 + 256 + 256 * 12 + 12 + 12 * 768 + 12
-    assert measured.params == encoder + head
-    assert {key[-1] for key in measured.cells} == {dtype}
-
-
-def test_encoder_cost_follows_custom_widths_depths_and_geometry() -> None:
+@pytest.mark.parametrize("backbone", [TinyConvNeXt.Config(), ConvNeXt.Config()])
+def test_encoder_traces_custom_widths_depths_and_geometry(
+    backbone: ConvNeXt.Config,
+) -> None:
     config = _Architecture.Config()
-    backbone = TinyConvNeXt.Config()
     backbone.channels_hidden = (4, 5)
     backbone.blocks_per_stage = (1, 2)
     config.backbone = backbone
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 16, 24, requires_grad=True),
-        input_grid=(16, 24),
-        batch_size=2,
-        dtype=torch.float32,
-    )
-    assert backbone.head == TinyConvNeXt.Config().head
-
-
-def test_encoder_cost_accepts_the_shared_backbone_and_declared_feature_head() -> None:
-    config = _Architecture.Config()
-    backbone = ConvNeXt.Config()
-    backbone.channels_hidden = (4, 5)
-    backbone.blocks_per_stage = (1, 2)
-    config.backbone = backbone
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 16, 24, requires_grad=True),
-        input_grid=(16, 24),
-        batch_size=2,
-        dtype=torch.float32,
-    )
-
-
-@pytest.mark.parametrize("injection", ["classifier", "function", "config", "head"])
-def test_encoder_cost_rejects_an_unmodeled_architecture(injection: str) -> None:
-    config = ImageNetEncoder.Config()
-    if injection == "classifier":
-        config.classifier = "features"
-    elif injection == "function":
-        config.backbone = InlineConfig(nn.Identity)
-    elif injection == "head":
-        backbone = TinyConvNeXt.Config()
-        backbone.head = Identity.Config()
-        config.backbone = backbone
-    else:
-        config.backbone = FindingAttention.Config(channels_in=4, channels_out=5)
-    with pytest.raises(ValueError, match="cost model"):
-        cost(config, input_grid=(32, 64), batch_size=2, dtype=torch.float32)
+    final = config.finalize()
+    model = final.make()
+    image = torch.randn(2, 3, 16, 24, requires_grad=True)
+    assert cost(final, image).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, image)
 
 
 class _Architecture(ImageNetEncoder):
@@ -1209,8 +1155,20 @@ class _Architecture(ImageNetEncoder):
 def test_feature_width_requires_a_convnext_backbone() -> None:
     config = ImageNetEncoder.Config()
     config.backbone = cast("Makeable[nn.Module]", Linear.Config())
-    with pytest.raises(TypeError, match="ConvNeXt"):
+    with pytest.raises(
+        TypeError,
+        match=r"^Feature width requires a ConvNeXt architecture\.$",
+    ):
         config.feature_width()
+
+
+def test_encoder_checkpoint_resolves_beneath_its_owner_s_base_dir() -> None:
+    config = ImageNetEncoder.Config()
+    config.base_dir = "/runs/owner"
+    finalized = config.copy_tree().finalize()
+    assert finalized.checkpoint.path == Path(
+        "/runs/owner/datasets/rsna-knee-imagenet/convnext_tiny-983f1562.pth",
+    )
 
 
 def _sequence_encoder(path: Path) -> ImageNetEncoder:
@@ -1310,6 +1268,18 @@ def test_anatomy_forward_matches_its_golden() -> None:
     assert_tensor_golden(_CWD / "testdata" / "anatomy_model.pt", {"output": output})
 
 
+def test_anatomy_traces_and_runs_on_its_input_s_device() -> None:
+    config = _anatomy_config()
+    for stage in (*config.down, *config.up):
+        stage.num_layers = 1
+    final = config.finalize()
+    model = final.make()
+    # The released VNet reads one channel and halves both sides four times.
+    x = torch.randn(2, 1, 16, 32, requires_grad=True)
+    assert cost(final, x).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, x)
+
+
 def test_anatomy_rejects_incomplete_checkpoint_before_mutating_parameters() -> None:
     model = _anatomy_config().make()
     before = {name: value.clone() for name, value in model.state_dict().items()}
@@ -1349,6 +1319,8 @@ def test_anatomy_checkpoint_validates_prefix_shape_dtype_and_collisions() -> Non
         ("up_tr32.bn1.running_mean", "up.3.norm.running_mean"),
         ("up_tr64.ops.0.conv_block.conv.weight", "up.2.blocks.0.conv.weight"),
         ("out_tr.conv2.weight", "output.proj.weight"),
+        ("out_tr.conv_block.conv.weight", "output.conv.conv.weight"),
+        ("model.net.up_tr128.up_conv.weight", "up.1.proj.weight"),
     ],
 )
 def test_released_anatomy_names_map_onto_the_native_vnet(

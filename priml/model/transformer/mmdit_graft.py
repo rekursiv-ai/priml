@@ -8,9 +8,6 @@ from typing import TYPE_CHECKING, Self, cast, override
 from configgle import Fig
 from torch import Tensor, nn
 
-import torch
-
-from priml.cost import Cost, cost
 from priml.model.attention.attention import Attention, AttentionProjections
 from priml.model.attention.multi_stream import (
     MultiStreamAttention,
@@ -86,47 +83,6 @@ class MMDiTGraft(nn.Module):
                 if stream.channels_in == -1 and self.block:
                     stream.channels_in = self.block[0].channels_in
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the host's projections and every joint block.
-
-            A joint block's stream zero IS the host layer, so the host's blocks
-            are costed through ``block`` and never again from ``backbone``.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost of this module.
-
-            """
-            source = self.backbone
-            projections = [
-                p for p in (source.proj_in, source.proj_out) if p is not None
-            ]
-            return sum(
-                (
-                    cost(
-                        c,
-                        seq_len=seq_len,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                    for c in (*projections, *self.block)
-                ),
-                Cost(),
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

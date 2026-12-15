@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import cast
 
 from torch import Tensor, nn
@@ -16,8 +17,10 @@ from priml.baselines.nanochat.ngram import (
     clear_marked_sinks,
     ngram_mix,
 )
+from priml.cost import cost
 from priml.model.embedding import Embedding
-from priml.testing.cost import assert_cost_matches_torch
+from priml.model.narrow_embedding import NarrowEmbedding
+from priml.testing.devices import assert_forward_placed
 
 
 class _FakeKernel:
@@ -92,63 +95,18 @@ def test_hash_indices_preserve_prefix_and_coefficient_order() -> None:
     )
 
 
-def test_hashed_tables_cost_is_one_gather_per_hash_and_matches_torch() -> None:
-    """Two hashes gather two half-width rows; the integer hash is elementwise."""
+def test_hashed_tables_place_their_tensors_and_trace() -> None:
     config = HashedNgramTables.Config()
     config.channels_out = 4
     config.num_embeddings = 17
     config.hash_multipliers = ((3, 5, 7), (11, 13, 17))
-    costed = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randint(0, 17, (2, 5)),
-        seq_len=10,
-        batch_size=1,
-        dtype=None,
-    )
-    assert costed.params == 2 * 17 * 2
-    rows = 10
-    hashes = len(config.hash_multipliers)
-    width_per_hash = config.channels_out // hashes
-    # Each concrete invocation reads every hash index and shifted token ID.
-    assert costed["bytes", "primal", "selection", torch.int64] == 8 * (
-        hashes * rows + 2 * rows * (3 - 1)
-    )
-    assert costed["bytes", "primal", "selection", torch.float32] == 4 * (
-        hashes * 2 * rows * width_per_hash + 2 * rows * config.channels_out
-    )
-    assert costed["flops", "adjoint", "selection"].sum() == (
-        hashes * rows * width_per_hash
-    )
-    # Three multiplies, two XORs, one modulo per hash and row.
-    assert costed["flops", "primal", "elementwise"].sum() == (2 * 3 * hashes * rows)
+    config = config.finalize()
+    tokens = torch.randint(0, 17, (2, 5))
+    assert_forward_placed(config.make(), tokens)
+    assert cost(config, tokens).params == 2 * 17 * 2
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float64])
-def test_hash_traffic_counts_integer_operands(dtype: torch.dtype) -> None:
-    config = HashedNgramTables.Config()
-    config.channels_out = 4
-    config.hash_multipliers = ((3, 5, 7), (11, 13, 17))
-    costed = config.finalize().cost(seq_len=1, batch_size=1, dtype=dtype)
-    # The hash is integer arithmetic on token ids: int64 whatever the batch's dtype.
-    assert costed["bytes", "primal", "elementwise", torch.int64] == 8 * 2 * (
-        2 * 3 + 3 * 2 + 2
-    )
-    assert costed["bytes", "primal", "elementwise", dtype] == 0
-    assert costed["bytes", "adjoint", "elementwise"].sum() == 0
-
-
-def test_hashed_tables_cost_counts_shift_and_output_copies() -> None:
-    config = HashedNgramTables.Config()
-    config.channels_out = 4
-    config.hash_multipliers = ((3, 5, 7), (11, 13, 17))
-    costed = config.finalize().cost(seq_len=1, batch_size=1, dtype=torch.bfloat16)
-    assert costed["bytes", "primal", "selection", torch.int64] == 8 * (2 + 2 * 2)
-    assert costed["bytes", "primal", "selection", torch.bfloat16] == 2 * (
-        2 * 2 * 2 + 2 * 4
-    )
-
-
-def test_ngram_embedding_cost_matches_torch_with_hash_scale_and_context() -> None:
+def test_ngram_embedding_places_its_tensors_and_traces() -> None:
     config = NgramEmbedding.Config()
     config.channels_in = 13
     config.channels_out = 4
@@ -157,53 +115,41 @@ def test_ngram_embedding_cost_matches_torch_with_hash_scale_and_context() -> Non
     context = NgramEmbedding.Config()
     context.channels_in = 7
     config.contexts = {"context": context}
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randint(0, 7, (2, 4)),
-        seq_len=4,
-        batch_size=2,
-        dtype=None,
-    )
+    config = config.finalize()
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    tokens = torch.randint(0, 7, (2, 4))
+    assert_forward_placed(module, tokens)
+    assert cost(config, tokens).params == params
 
 
-def test_ngram_cost_counts_padding_and_masked_prefix_copy() -> None:
+def test_ngram_finalize_gives_each_context_its_width_and_dtype() -> None:
     config = NgramEmbedding.Config()
     config.channels_in = 13
     config.channels_out = 2
-    config.multipliers = (1, 3, 5)
-    costed = config.finalize().cost(seq_len=8, batch_size=1, dtype=torch.bfloat16)
-    rows = 8
-    order = len(config.multipliers)
-    shifted = sum(2 * rows + lag for lag in range(1, order))
-    prefix = min(order - 1, rows)
-    output = 2 * config.channels_out * rows + prefix * config.channels_out
-    # The gathered row moves at the table's dtype (torch's default, fp32); the
-    # padded output is the batch's activation, bf16; the lookup index and the
-    # shifted ids are int64.
-    assert costed["bytes", "primal", "selection", torch.int64] == 8 * (rows + shifted)
-    assert costed["bytes", "primal", "selection", torch.float32] == 4 * (
-        2 * rows * config.channels_out
-    )
-    assert costed["bytes", "primal", "selection", torch.bfloat16] == (2 * output)
-
-
-def test_ngram_cost_includes_context_table_and_scale() -> None:
-    config = NgramEmbedding.Config()
-    config.channels_in = 13
-    config.channels_out = 2
-    config.scale = 0.25
-    context = NgramEmbedding.Config()
+    config.dtype = torch.bfloat16
+    context = NarrowEmbedding.Config()
     context.channels_in = 7
     config.contexts = {"previous": context}
-    costed = config.finalize().cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    rows = 4
-    width = config.channels_out
-    itemsize = torch.bfloat16.itemsize
-    assert costed.params == (13 + 7) * 2
-    assert costed["flops", "primal", "elementwise"].sum() == 2 * width * rows
-    assert costed["bytes", "primal", "elementwise"].sum() == (
-        itemsize * width * rows * (2 + 3)
-    )
+    config.finalize()
+    assert context.channels_out == 2
+    assert context.dtype == torch.bfloat16
+
+
+def test_hashed_tables_finalize_sizes_and_draws_one_table_per_hash() -> None:
+    """The default single hash spans the value width, drawn at variance 1 / width.
+
+    Uniform on ``[-b, b]`` has variance ``b**2 / 3``.
+    """
+    config = HashedNgramTables.Config()
+    config.channels_out = 12
+    config.num_embeddings = 7
+    config.finalize()
+    assert (config.table.channels_in, config.table.channels_out) == (7, 12)
+    draw = config.table.init_weight
+    assert isinstance(draw, partial)
+    assert draw.func is nn.init.uniform_
+    assert draw.keywords == {"a": -0.5, "b": 0.5}
 
 
 def test_table_initialization_transform_preserves_rng_draws() -> None:
@@ -367,14 +313,17 @@ def test_cuda_fused_mix_matches_autograd_and_marks_rows(sources: int) -> None:
 
 
 def test_ngram_configs_validate_hash_geometry() -> None:
-    with pytest.raises(ValueError, match="divide"):
+    with pytest.raises(ValueError, match=r"^Hash count must divide the value width\.$"):
         HashedNgramTables.Config(channels_out=3, hash_multipliers=((1,), (1,))).make()
-    with pytest.raises(ValueError, match="divide"):
+    with pytest.raises(ValueError, match=r"^Hash count must divide the value width\.$"):
         HashedNgramTables.Config(channels_out=4, hash_multipliers=()).make()
     # Rejected at build, so the finalized view still prints its derived width.
     printed = HashedNgramTables.Config(channels_out=3, hash_multipliers=((1,), (1,)))
     assert printed.copy_tree().finalize().table.channels_out == 1
-    with pytest.raises(ValueError, match="same n-gram"):
+    with pytest.raises(
+        ValueError,
+        match=r"^All hashes must have the same n-gram order\.$",
+    ):
         HashedNgramTables.Config(channels_out=4, hash_multipliers=((1,), (1, 2))).make()
 
 
@@ -384,74 +333,48 @@ def test_ngram_mix_rejects_bad_inputs() -> None:
     weight = torch.zeros(5, 12)
     index = torch.zeros(2, 3, dtype=torch.long)
     sink = torch.zeros_like(weight)
-    with pytest.raises(ValueError, match="1 <= len"):
+    pair = [weight, weight]
+    with pytest.raises(ValueError, match=r"^Expected 1 <= len\(gates\) <= 2\.$"):
         ngram_mix(value, [], [], [], [], [])
-    with pytest.raises(ValueError, match="ndim"):
-        ngram_mix(
-            torch.zeros(2, 3, 4),
-            [gate],
-            [weight, weight],
-            [index, index],
-            [sink, sink],
-            [],
-        )
-    with pytest.raises(ValueError, match="dtype"):
-        ngram_mix(
-            value,
-            [gate],
-            [weight, weight],
-            [index, index],
-            [sink.half(), sink],
-            [],
-        )
-    with pytest.raises(ValueError, match="shape"):
+    with pytest.raises(ValueError, match=r"^Expected 1 <= len\(gates\) <= 2\.$"):
+        ngram_mix(value, [gate] * 3, pair * 3, [index] * 6, [sink] * 6, [])
+    with pytest.raises(ValueError, match=r"^Expected v\.ndim == 4\.$"):
+        ngram_mix(torch.zeros(2, 3, 4), [gate], pair, [index, index], [sink, sink], [])
+    with pytest.raises(ValueError, match=r"^Expected s\.dtype == torch\.float32\.$"):
+        ngram_mix(value, [gate], pair, [index, index], [sink.half(), sink], [])
+    with pytest.raises(ValueError, match=r"^Expected w\.shape == s\.shape\.$"):
+        ngram_mix(value, [gate], pair, [index, index], [torch.zeros(4, 2), sink], [])
+    with pytest.raises(ValueError, match=r"^Expected index\.numel\(\) == b \* t\.$"):
         ngram_mix(
             value,
             [gate],
-            [weight, weight],
-            [index, index],
-            [torch.zeros(4, 2), sink],
-            [],
-        )
-    with pytest.raises(ValueError, match=r"index\.numel"):
-        ngram_mix(
-            value,
-            [gate],
-            [weight, weight],
+            pair,
             [torch.zeros(2, 4, dtype=torch.long), index],
             [sink, sink],
             [],
         )
-    with pytest.raises(ValueError, match=r"gate\.shape"):
-        ngram_mix(
-            value,
-            [torch.zeros(2, 3, 5)],
-            [weight, weight],
-            [index, index],
-            [sink, sink],
-            [],
-        )
-    with pytest.raises(ValueError, match="len\\(weights\\)"):
+    with pytest.raises(ValueError, match=r"^Expected gate\.shape\[-1\] == h\.$"):
+        ngram_mix(value, [torch.zeros(2, 3, 5)], pair, [index, index], [sink, sink], [])
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"^Expected len\(weights\) == len\(indices\) == len\(sinks\) "
+            r"== 2 \* len\(gates\)\.$"
+        ),
+    ):
         ngram_mix(value, [gate], [weight], [index], [sink], [])
-    with pytest.raises(ValueError, match="contiguous"):
+    with pytest.raises(ValueError, match=r"^Expected v\.is_contiguous\(\)\.$"):
         ngram_mix(
             value.transpose(-1, -2),
             [gate],
-            [weight, weight],
+            pair,
             [index, index],
             [sink, sink],
             [],
         )
-    with pytest.raises(ValueError, match=r"index\.dtype"):
-        ngram_mix(
-            value,
-            [gate],
-            [weight, weight],
-            [index.to(torch.int32), index],
-            [sink, sink],
-            [],
-        )
-    with pytest.raises(ValueError, match=r"w\.shape"):
+    with pytest.raises(ValueError, match=r"^Expected index\.dtype == torch\.int64\.$"):
+        ngram_mix(value, [gate], pair, [index.to(torch.int32), index], [sink, sink], [])
+    with pytest.raises(ValueError, match=r"^Expected w\.shape == s\.shape\.$"):
         ngram_mix(
             value,
             [gate],
@@ -461,50 +384,127 @@ def test_ngram_mix_rejects_bad_inputs() -> None:
             [],
         )
     noncontiguous_sink = torch.zeros(12, 5).transpose(0, 1)
-    with pytest.raises(ValueError, match=r"s\.is_contiguous"):
-        ngram_mix(
-            value,
-            [gate],
-            [weight, weight],
-            [index, index],
-            [noncontiguous_sink, sink],
-            [],
-        )
-    with pytest.raises(ValueError, match=r"w\.dtype"):
-        ngram_mix(
-            value.half(),
-            [gate],
-            [weight, weight],
-            [index, index],
-            [sink, sink],
-            [],
-        )
-    with pytest.raises(ValueError, match=r"index\.is_contiguous"):
-        ngram_mix(value, [gate], [weight, weight], [index.t(), index], [sink, sink], [])
-    with pytest.raises(ValueError, match=r"gate\.numel"):
-        ngram_mix(
-            value,
-            [torch.zeros(2, 6, 4)],
-            [weight, weight],
-            [index, index],
-            [sink, sink],
-            [],
-        )
+    with pytest.raises(ValueError, match=r"^Expected s\.is_contiguous\(\)\.$"):
+        ngram_mix(value, [gate], pair, [index, index], [noncontiguous_sink, sink], [])
+    with pytest.raises(ValueError, match=r"^Expected w\.dtype == v\.dtype\.$"):
+        ngram_mix(value.half(), [gate], pair, [index, index], [sink, sink], [])
+    with pytest.raises(ValueError, match=r"^Expected index\.is_contiguous\(\)\.$"):
+        ngram_mix(value, [gate], pair, [index.t(), index], [sink, sink], [])
+    with pytest.raises(
+        ValueError,
+        match=r"^Expected gate\.numel\(\) == b \* t \* h\.$",
+    ):
+        ngram_mix(value, [torch.zeros(2, 6, 4)], pair, [index, index], [sink, sink], [])
     narrow = torch.zeros(5, 10)
-    with pytest.raises(ValueError, match=r"weights\[0\]\.shape\[1\] \* 2"):
-        ngram_mix(value, [gate], [narrow, narrow], [index, index], [narrow, narrow], [])
+    with pytest.raises(
+        ValueError,
+        match=r"^Expected weights\[0\]\.shape\[1\] \* 2 == h \* d\.$",
+    ):
+        ngram_mix(value, [gate], [narrow, weight], [index, index], [narrow, sink], [])
     strided = torch.zeros(12, 5).t()
-    with pytest.raises(ValueError, match=r"w\.is_contiguous"):
+    with pytest.raises(ValueError, match=r"^Expected w\.is_contiguous\(\)\.$"):
         ngram_mix(value, [gate], [strided, weight], [index, index], [sink, sink], [])
-    with pytest.raises(ValueError, match=r"gate\.is_contiguous"):
+    with pytest.raises(ValueError, match=r"^Expected gate\.is_contiguous\(\)\.$"):
         ngram_mix(
             value,
             [torch.zeros(2, 4, 3).transpose(-1, -2)],
-            [weight, weight],
+            pair,
             [index, index],
             [sink, sink],
             [],
         )
+
+
+def test_cpu_fused_mix_of_two_sources_matches_autograd_of_the_unfused_sum() -> None:
+    """Each source's tables, indices and sinks are its own pair, not the first's."""
+    backward = ngram._mix_autograd
+    assert ngram._register_mix_autograd(backward) is backward
+    torch.manual_seed(23)
+    values = torch.randn(2, 3, 4, 5, requires_grad=True)
+    gates = [torch.randn(2, 3, 4, requires_grad=True) for _ in range(2)]
+    weights = [torch.randn(7, 10, requires_grad=True) for _ in range(4)]
+    indices = [torch.randint(0, 7, (2, 3)) for _ in weights]
+    sinks = [torch.zeros(7, 10) for _ in weights]
+    upstream = torch.randn_like(values)
+
+    reference = values
+    for source, gate in enumerate(gates):
+        rows = torch.cat(
+            [weights[2 * source + part][indices[2 * source + part]] for part in (0, 1)],
+            dim=-1,
+        ).view_as(values)
+        reference = reference + 2 * gate.sigmoid().unsqueeze(-1) * rows
+    expected = torch.autograd.grad(reference, [values, *gates, *weights], upstream)
+
+    actual = ngram_mix(values, gates, weights, indices, sinks, [])
+    torch.testing.assert_close(actual, reference)
+    actual.backward(upstream)
+    torch.testing.assert_close(values.grad, expected[0])
+    for gate, gradient in zip(gates, expected[1:3], strict=True):
+        torch.testing.assert_close(gate.grad, gradient)
+    for weight, sink, gradient in zip(weights, sinks, expected[3:], strict=True):
+        assert weight.grad is None
+        torch.testing.assert_close(sink, gradient)
+
+
+def test_hash_indices_shift_along_the_last_axis_of_any_rank() -> None:
+    config = HashedNgramTables.Config()
+    config.channels_out = 4
+    config.num_embeddings = 17
+    config.hash_multipliers = ((3, 5), (11, 13))
+    table = config.make()
+    tokens = torch.arange(24).reshape(2, 3, 4)
+    stacked = table.indices(tokens)
+    flat = table.indices(tokens.reshape(6, 4))
+    for nested, rows in zip(stacked, flat, strict=True):
+        assert torch.equal(nested, rows.reshape(2, 3, 4))
+
+
+def test_hash_indices_refuse_a_hash_of_another_order_than_the_first() -> None:
+    """The shifted ids are built for the first hash's order; a longer one is refused."""
+    config = HashedNgramTables.Config()
+    config.channels_out = 4
+    config.hash_multipliers = ((3, 5), (11, 13))
+    table = config.make()
+    table.hash_multipliers = ((3, 5), (11, 13, 17))
+    with pytest.raises(ValueError, match="zip"):
+        table.indices(torch.arange(8).reshape(2, 4))
+
+
+def test_clear_marked_sinks_clears_only_marked_rows_of_matching_buffers() -> None:
+    sinks = [torch.ones(5, 2), torch.ones(5, 2)]
+    bitmaps = [torch.zeros(5, dtype=torch.uint8) for _ in sinks]
+    bitmaps[0][3] = 1
+    clear_marked_sinks(sinks, bitmaps)
+    expected = torch.ones(5, 2)
+    expected[3] = 0
+    assert torch.equal(sinks[0], expected)
+    assert torch.equal(sinks[1], torch.ones(5, 2))
+    assert all(torch.count_nonzero(bitmap) == 0 for bitmap in bitmaps)
+    with pytest.raises(ValueError, match="shorter than argument"):
+        clear_marked_sinks(sinks, bitmaps[:1])
+
+
+def test_clear_marked_sinks_hands_cuda_buffers_to_the_kernel_by_the_first_sink(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CudaLooking(Tensor):
+        """A CPU tensor whose ``is_cuda`` is patched on, to reach the CUDA dispatch."""
+
+    calls: list[tuple[object, ...]] = []
+
+    def clear(*args: object) -> None:
+        calls.append(args)
+
+    monkeypatch.setattr(CudaLooking, "is_cuda", property(_always_cuda))
+    monkeypatch.setattr(ngram, "_clear_marked_sinks_cuda", clear)
+    sinks = [torch.ones(8, 2).as_subclass(CudaLooking), torch.ones(8, 2)]
+    bitmaps = [torch.ones(8, dtype=torch.uint8) for _ in sinks]
+    clear_marked_sinks(sinks, bitmaps)
+    assert len(calls) == 1
+    assert calls[0][0] is sinks
+    assert calls[0][1] is bitmaps
+    assert len(calls[0]) == 2
 
 
 def test_cpu_backward_reference_and_empty_sink_clear() -> None:
@@ -515,6 +515,15 @@ def test_cpu_backward_reference_and_empty_sink_clear() -> None:
     sinks = [torch.zeros_like(weight) for weight in weights]
     gradients = ngram._mix_backward_reference(values, [gate], weights, indices, sinks)
     assert gradients[0].shape == gate.shape
+    assert gradients[0].dtype == gate.dtype
+    narrow = ngram._mix_backward_reference(
+        values,
+        [gate.bfloat16()],
+        weights,
+        indices,
+        sinks,
+    )
+    assert narrow[0].dtype == torch.bfloat16
     assert all(torch.count_nonzero(sink) > 0 for sink in sinks)
     clear_marked_sinks([], [])
 

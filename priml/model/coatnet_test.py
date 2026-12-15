@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import cast, override
 
 import math
+import re
 
 from configgle import Fig
 from torch import nn
@@ -14,7 +15,6 @@ import pytest
 import torch
 
 from priml.cost import cost
-from priml.model.attention.kernel import attention_kernel_cost
 from priml.model.coatnet import (
     CoAtAttention,
     CoAtConvMLP,
@@ -33,10 +33,8 @@ from priml.model.coatnet import (
 )
 from priml.model.conv import Conv2d
 from priml.model.custom_types import ChannelsInOutConfig
-from priml.model.norm import BatchNorm2d
 from priml.model.squeeze_excitation import SqueezeExcitation
-from priml.model.swiglu import sigmoid
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 @pytest.mark.parametrize(
@@ -98,37 +96,10 @@ def test_inferred_pool_width_uses_the_parameter_free_shortcut(
     )
 
 
-@pytest.mark.parametrize("activation", ["silu", "sigmoid", "unsupported"])
-def test_activated_norm_cost_prices_the_actual_injected_function(
-    activation: str,
-) -> None:
-    config = CoAtNorm.Config(channels_in=5)
-    if activation == "unsupported":
-        config.activation = torch.sin
-        with pytest.raises(TypeError, match="sin has no cost"):
-            cost(
-                config.copy_tree().finalize(),
-                seq_len=3,
-                batch_size=2,
-                dtype=torch.float32,
-            )
-        return
-    if activation == "sigmoid":
-        config.activation = sigmoid
-    norm = BatchNorm2d.Config(channels_in=5, elementwise_affine=True)
-    base = cost(norm, seq_len=3, batch_size=2, dtype=torch.float32)
-    actual = cost(config, seq_len=3, batch_size=2, dtype=torch.float32)
-    primal, adjoint = (5, 5) if activation == "silu" else (4, 3)
-    for phase, factor in (("primal", primal), ("adjoint", adjoint)):
-        assert (
-            actual["flops", phase, "elementwise", torch.float32]
-            == base["flops", phase, "elementwise", torch.float32] + factor * 2 * 3 * 5
-        )
-
-
 @pytest.mark.parametrize(
     "component",
     [
+        "norm",
         "pool",
         "se",
         "mbconv",
@@ -137,16 +108,17 @@ def test_activated_norm_cost_prices_the_actual_injected_function(
         "mlp",
         "downnorm",
         "transformer",
+        "block",
         "stem",
         "stage",
         "network",
     ],
 )
-def test_native_cost_counts_every_projection_and_owned_parameter(
-    component: str,
-) -> None:
+def test_every_component_places_its_forward_and_traces_on_meta(component: str) -> None:
     channels, grid = 5, (6, 10)
-    if component == "pool":
+    if component == "norm":
+        config = CoAtNorm.Config(channels_in=channels)
+    elif component == "pool":
         config = CoAtPool.Config(channels_in=channels, channels_out=7)
     elif component == "se":
         channels = 12
@@ -187,6 +159,13 @@ def test_native_cost_counts_every_projection_and_owned_parameter(
         config.attention.channels_head = 3
         config.attention.relative.feature_size = (3, 5)
         config.attention.relative.mlp.channels_hidden = 6
+    elif component == "block":
+        channels, grid = 12, (3, 5)
+        config = CoAtTransformer.Config()
+        config.channels_in = config.channels_out = channels
+        config.attention.channels_head = 3
+        config.attention.relative.feature_size = grid
+        config.attention.relative.mlp.channels_hidden = 6
     elif component == "stem":
         channels = 3
         config = CoAtStem.Config(channels_hidden=(5, 7))
@@ -201,106 +180,30 @@ def test_native_cost_counts_every_projection_and_owned_parameter(
         channels, grid = 3, (32, 64)
         config = _config()
         config.image_size = grid
-        # One block a stage: the ``stage`` case counts a stage's repeated blocks.
         config.blocks_per_stage = (1, 1, 1, 1)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, channels, *grid, requires_grad=True),
-        input_grid=grid,
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    module = config.copy_tree().finalize().make()
+    params = sum(p.numel() for p in module.parameters())
+    image = torch.randn(2, channels, *grid, requires_grad=True)
+    assert_forward_placed(module, image)
+    assert cost(config, image).params == params
 
 
-def test_coordinate_mlp_cost_counts_both_trainable_projections() -> None:
+def test_coordinate_mlp_places_its_forward_and_traces_on_meta() -> None:
     config = CoAtLinearMLP.Config(channels_hidden=7, channels_out=11)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(3, 5, 2, requires_grad=True),
-        seq_len=5,
-        batch_size=3,
-        dtype=torch.float32,
-    )
+    module = config.copy_tree().finalize().make()
+    params = sum(p.numel() for p in module.parameters())
+    coordinates = torch.randn(3, 5, 2, requires_grad=True)
+    assert_forward_placed(module, coordinates)
+    assert cost(config, coordinates).params == params
 
 
-def test_se_cost_includes_the_complete_broadcast_gate_gradient() -> None:
-    config = SqueezeExcitation.Config(
-        channels_in=8,
-        channels_hidden=2,
-        act=silu_inplace,
-        fc1=Conv2d.Config(kernel_size=1, padding=0, bias=True),
-        fc2=Conv2d.Config(kernel_size=1, padding=0, bias=True),
-    )
-    actual = cost(
-        config.copy_tree().finalize(),
-        input_grid=(4, 5),
-        batch_size=3,
-        dtype=torch.float32,
-    )
-    assert actual["flops", "adjoint", "reduction", torch.float32] == (
-        (2 + 8) * (3 - 1) + 3 * 8 * (4 * 5 - 1)
-    )
-    assert (
-        actual["bytes", "adjoint", "reduction", torch.float32]
-        == ((3 + 1) * (2 + 8) + 3 * 8 * (4 * 5 + 1)) * torch.float32.itemsize
-    )
-    smaller = cost(
-        config.copy_tree().finalize(),
-        input_grid=(2, 3),
-        batch_size=3,
-        dtype=torch.float32,
-    )
-    for phase, operands in (("primal", 2), ("adjoint", 9)):
-        assert (
-            actual["bytes", phase, "elementwise", torch.float32]
-            - smaller["bytes", phase, "elementwise", torch.float32]
-            == operands * 3 * 8 * (4 * 5 - 2 * 3) * torch.float32.itemsize
-        )
-
-
-def test_attention_cost_includes_the_broadcast_bias_application_and_gradient() -> None:
-    config = CoAtAttention.Config(channels_in=15, channels_out=7, channels_head=3)
-    config.relative.feature_size = (2, 4)
-    config.relative.mlp.channels_hidden = 9
-    config = config.copy_tree().finalize()
-    actual = cost(config, input_grid=(2, 4), batch_size=6, dtype=torch.float32)
-    base = (
-        cost(config.qkv, input_grid=(2, 4), batch_size=6, dtype=torch.float32)
-        + cost(config.relative, batch_size=6, dtype=torch.float32)
-        + attention_kernel_cost(
-            seq_len=8,
-            batch_size=6,
-            dtype=torch.float32,
-            num_heads=5,
-            channels_head=3,
-        )
-        + cost(config.projection, input_grid=(2, 4), batch_size=6, dtype=torch.float32)
-    )
-    assert actual["flops", "primal", "elementwise", torch.float32] == (
-        base["flops", "primal", "elementwise", torch.float32] + 6 * 5 * 8**2
-    )
-    assert actual["flops", "adjoint", "reduction", torch.float32] == (
-        base["flops", "adjoint", "reduction", torch.float32] + (6 - 1) * 5 * 8**2
-    )
-    assert actual["bytes", "primal", "elementwise", torch.float32] == (
-        base["bytes", "primal", "elementwise", torch.float32]
-        + (2 * 6 + 1) * 5 * 8**2 * torch.float32.itemsize
-    )
-    assert actual["bytes", "adjoint", "reduction", torch.float32] == (
-        base["bytes", "adjoint", "reduction", torch.float32]
-        + (6 + 1) * 5 * 8**2 * torch.float32.itemsize
-    )
-
-
-def test_relative_bias_cost_excludes_constant_coordinate_gradients() -> None:
+def test_relative_bias_places_its_table() -> None:
     config = CoAtRelativeBias.Config(feature_size=(3, 5), num_heads=7)
     config.mlp.channels_hidden = 11
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.zeros(()),
-        run=_bias_forward,
-        batch_size=2,
-        dtype=torch.float32,
+    assert_forward_placed(
+        config.copy_tree().finalize().make(),
+        torch.zeros(()),
+        _bias_forward,
     )
 
 
@@ -615,13 +518,40 @@ def test_mbconv_residual_grid_mismatch_is_named() -> None:
 
 
 def test_stage_requires_its_transition_block() -> None:
-    with pytest.raises(ValueError, match="requires its transition block"):
+    with pytest.raises(
+        ValueError,
+        match=r"^A CoAtNet stage requires its transition block\.$",
+    ):
         CoAtStage.Config(blocks_per_stage=0).finalize()
 
 
-def test_mbconv_rounds_a_small_expansion_up_to_the_next_multiple_of_eight() -> None:
-    config = CoAtMBConv.Config(channels_in=11, channels_out=11, expansion=1).finalize()
-    assert config.conv1_1x1.channels_out == 16
+@pytest.mark.parametrize(
+    ("channels_in", "expansion", "middle", "hidden"),
+    [
+        (11, 1.0, 16, 4),
+        (5, 4.0, 24, 6),
+        (35, 1.0, 32, 8),
+        (15, 4.0, 64, 16),
+        (4, 20 / 3, 24, 6),
+    ],
+)
+def test_mbconv_rounds_the_expansion_to_a_multiple_of_eight_within_a_tenth(
+    channels_in: int,
+    expansion: float,
+    middle: int,
+    hidden: int,
+) -> None:
+    """Round to the nearest eight, then add eight if that lost over a tenth.
+
+    ``4 * 20 / 3`` rounds to 24, exactly nine tenths of it, so it stays.
+    """
+    config = CoAtMBConv.Config()
+    config.channels_in = config.channels_out = channels_in
+    config.expansion = expansion
+    config.finalize()
+    assert config.conv1_1x1.channels_out == middle
+    assert config.conv2_kxk.groups == middle
+    assert config.se.channels_hidden == hidden
 
 
 def test_image_too_small_for_the_pooling_stages_names_the_pool_grid() -> None:
@@ -661,11 +591,15 @@ def test_unused_shortcut_projection_geometry_is_ignored_when_widths_match() -> N
     assert config.make().eval()(torch.zeros(2, 3, 64, 96)).shape == (2, 4)
 
 
-class _Plain(nn.Module):
-    """A normalization stand-in that does not declare how it changes the grid."""
+class _Probe(nn.Module):
+    """A child that declares no output grid and prices exactly the bus it is handed."""
 
-    class Config(Fig["_Plain"]):
+    class Config(Fig["_Probe"]):
         channels_in: int = -1
+        """Width a parent pushes in."""
+
+        channels_out: int = -1
+        """Width a parent pushes out."""
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -686,9 +620,143 @@ def test_a_norm_without_an_output_grid_keeps_the_input_grid() -> None:
     assert isinstance(block, list)
     transformer = block[0]
     assert isinstance(transformer, CoAtTransformer.Config)
-    transformer.norm1 = _Plain.Config()
+    transformer.norm1 = _Probe.Config()
     model = config.make().eval()
     assert model(torch.zeros(2, 3, 64, 96)).shape == (2, 4)
+
+
+@pytest.mark.parametrize(
+    ("slot", "name", "protocol", "value"),
+    [
+        ("norm1", "channels_in", "ChannelsIn", 6),
+        ("shortcut", "channels_in", "ChannelsIn", 6),
+        ("shortcut", "channels_out", "ChannelsOut", 8),
+    ],
+)
+def test_transformer_finalize_rejects_a_child_whose_declared_field_is_unset(
+    slot: str,
+    name: str,
+    protocol: str,
+    value: int,
+) -> None:
+    config = CoAtTransformer.Config()
+    config.channels_in, config.channels_out = 6, 8
+    child = _Probe.Config()
+    if name == "channels_in":
+        del child.channels_in
+    else:
+        del child.channels_out
+    if slot == "norm1":
+        config.norm1 = child
+    else:
+        config.shortcut = child
+    message = (
+        f"_Probe.Config satisfies {protocol} but has no attribute {name!r}; "
+        f"cannot propagate value {value!r}."
+    )
+    with pytest.raises(AttributeError, match="^" + re.escape(message) + "$"):
+        config.finalize()
+
+
+@pytest.mark.parametrize(
+    ("name", "protocol", "value"),
+    [("channels_in", "ChannelsIn", 3), ("channels_out", "ChannelsOut", 5)],
+)
+def test_stage_finalize_rejects_a_block_whose_declared_field_is_unset(
+    name: str,
+    protocol: str,
+    value: int,
+) -> None:
+    config = CoAtStage.Config()
+    config.channels_in, config.channels_out = 3, 5
+    child = _Probe.Config()
+    if name == "channels_in":
+        del child.channels_in
+    else:
+        del child.channels_out
+    config.transition = child
+    message = (
+        f"_Probe.Config satisfies {protocol} but has no attribute {name!r}; "
+        f"cannot propagate value {value!r}."
+    )
+    with pytest.raises(AttributeError, match="^" + re.escape(message) + "$"):
+        config.finalize()
+
+
+def test_stage_finalize_sizes_explicit_blocks_in_place() -> None:
+    first, second = CoAtMBConv.Config(), CoAtMBConv.Config()
+    config = CoAtStage.Config()
+    config.channels_in, config.channels_out = 3, 5
+    config.block = [first, second]
+    config.finalize()
+    assert isinstance(config.block, list)
+    assert config.block[0] is first
+    assert config.block[1] is second
+    transition = config.transition
+    assert isinstance(transition, CoAtMBConv.Config)
+    assert (transition.channels_in, transition.channels_out) == (3, 5)
+    assert (first.channels_in, first.channels_out) == (5, 5)
+    assert (second.channels_in, second.channels_out) == (5, 5)
+
+
+def test_stem_finalize_sizes_both_convolutions_and_the_norm() -> None:
+    config = CoAtStem.Config()
+    config.channels_in = 2
+    config.channels_hidden = (5, 7)
+    config.finalize()
+    assert (config.conv1.channels_in, config.conv1.channels_out) == (2, 5)
+    assert config.norm1.channels_in == 5
+    assert (config.conv2.channels_in, config.conv2.channels_out) == (5, 7)
+
+
+def test_network_finalize_sizes_every_stage_from_the_stem_and_halved_grids() -> None:
+    """A 13 x 9 image: the stride-two stem gives 7 x 5, then each stage halves it."""
+    config = CoAtNet.Config()
+    config.image_size = (13, 9)
+    config.stem.channels_hidden = (4, 6)
+    config.channels_hidden = (2, 3, 5, 7)
+    config.finalize()
+    assert config.norm.channels_in == 7
+    assert isinstance(config.stage, list)
+    assert [(stage.channels_in, stage.channels_out) for stage in config.stage] == [
+        (6, 2),
+        (2, 3),
+        (3, 5),
+        (5, 7),
+    ]
+    assert [stage.feature_size for stage in config.stage] == [
+        (4, 3),
+        (2, 2),
+        (1, 1),
+        (1, 1),
+    ]
+    assert [stage.blocks_per_stage for stage in config.stage] == [2, 6, 14, 2]
+
+
+def test_network_finalize_copies_a_stage_template_once_per_width() -> None:
+    template = CoAtStage.Config()
+    config = CoAtNet.Config()
+    config.stage = template
+    config.channels_hidden = (2, 3)
+    config.blocks_per_stage = (2, 3)
+    stages = config.finalize().stage
+    assert isinstance(stages, list)
+    first, second = stages
+    assert first is not template
+    assert second is not template
+    assert first is not second
+    assert [
+        (first.channels_in, first.channels_out),
+        (second.channels_in, second.channels_out),
+    ] == [(128, 2), (2, 3)]
+    assert [first.blocks_per_stage, second.blocks_per_stage] == [2, 3]
+
+
+def test_network_rejects_explicit_stages_that_do_not_match_its_widths() -> None:
+    config = CoAtNet.Config()
+    config.channels_hidden = (2, 3, 5)
+    with pytest.raises(ValueError, match="argument 2 is shorter"):
+        config.finalize()
 
 
 def test_relative_bias_indexes_every_ordered_offset_and_stays_out_of_the_state() -> (

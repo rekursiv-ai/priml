@@ -4,18 +4,24 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Final, cast
+from typing import Final, cast, override
+
+import re
+
+from configgle import Fig
+from torch import Tensor, nn
 
 import pytest
 import torch
 
 from priml.cost import cost
 from priml.math.probability import weyl_randn
+from priml.model.custom_types import DepthIndex
 from priml.model.mlpmixer import MLPMixerBlock
 from priml.model.norm import RMSNorm
 from priml.model.swiglu import SwiGLU
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -67,12 +73,7 @@ def test_mlp_mixer_block_bfb() -> None:
     )
 
 
-def test_mlp_mixer_block_cost_uses_each_childs_concrete_rows() -> None:
-    """The token mixer maps one row per channel; the channel mixer per token.
-
-    A ``[seq_len=2, channels=4]`` input invokes the token children with four
-    rows and the channel children with two rows; torch's count agrees exactly.
-    """
+def test_mlp_mixer_block_traces_and_places_its_forward() -> None:
     config = MLPMixerBlock.Config(
         channels_in=4,
         seq_len=2,
@@ -80,89 +81,103 @@ def test_mlp_mixer_block_cost_uses_each_childs_concrete_rows() -> None:
         channel_mixer=SwiGLU.Config(channels_hidden=5, round_to=1),
         norm_token=RMSNorm.Config(elementwise_affine=True),
     )
-    model_cost = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(3, 2, 4, requires_grad=True),
-        seq_len=2,
-        batch_size=3,
-        dtype=None,
-    )
-    finalized = config.copy_tree().finalize()
-    over_tokens = cost(
-        finalized.token_mixer,
-        seq_len=4,
-        batch_size=1,
-        dtype=None,
-    ) + cost(finalized.norm_token, seq_len=4, batch_size=1, dtype=None)
-    over_channels = cost(
-        finalized.channel_mixer,
-        seq_len=2,
-        batch_size=1,
-        dtype=None,
-    ) + cost(finalized.norm_channel, seq_len=2, batch_size=1, dtype=None)
-    token = 2 * (2 * 3) + 3 * 2  # up_proj is twice the hidden width when gated.
-    channel = 4 * (2 * 5) + 5 * 4
-    assert model_cost["flops", "primal", "matmul"].sum() == 3 * 2 * (
-        4 * token + 2 * channel
-    )
-    assert model_cost["flops", "adjoint", "matmul"].sum() == 3 * 4 * (
-        4 * token + 2 * channel
-    )
-    assert model_cost["flops", "primal", "elementwise"].sum() == (
-        3
-        * (
-            over_tokens["flops", "primal", "elementwise"].sum()
-            + over_channels["flops", "primal", "elementwise"].sum()
-            + 2 * 2 * 4
-        )
-    )
-    assert model_cost.params == token + channel + 2
+    x = torch.randn(3, 2, 4, requires_grad=True)
+    module = config.make()
+    assert cost(config, x).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, x)
 
 
-def test_mixer_cost_uses_transposed_row_sharing_for_traffic() -> None:
+class _Probe(nn.Module):
+    """A child that infers nothing; it records the widths a parent pushes."""
+
+    class Config(Fig["_Probe"]):
+        channels_in: int = -1
+        """Width a parent pushes in."""
+
+        channels_out: int = -1
+        """Width a parent pushes out."""
+
+        depth_index: DepthIndex = ()
+        """Stack position a parent pushes down."""
+
+    def reset_parameters(self) -> None:
+        pass
+
+    @override
+    def forward(self, x: Tensor, **kwargs: object) -> Tensor:
+        del kwargs
+        return x
+
+
+def test_mlp_mixer_block_keeps_its_depth_index() -> None:
     config = MLPMixerBlock.Config()
     config.channels_in = 4
     config.seq_len = 2
-    config.norm_token = RMSNorm.Config()
-    config.norm_token.elementwise_affine = True
-    finalized = config.finalize()
-    result = finalized.cost(seq_len=2, batch_size=3, dtype=torch.bfloat16)
-    token = cost(finalized.token_mixer, seq_len=4, batch_size=3, dtype=torch.bfloat16)
-    channel = cost(
-        finalized.channel_mixer,
-        seq_len=2,
-        batch_size=3,
-        dtype=torch.bfloat16,
+    config.depth_index = ((1, 3),)
+    assert config.make().depth_index == ((1, 3),)
+
+
+def test_mlp_mixer_finalize_sizes_token_children_by_tokens_and_the_rest_by_width() -> (
+    None
+):
+    config = MLPMixerBlock.Config()
+    config.channels_in = 4
+    config.seq_len = 2
+    config.depth_index = ((1, 3),)
+    token = config.token_mixer = _Probe.Config()
+    channel = config.channel_mixer = _Probe.Config()
+    norm_token = config.norm_token = _Probe.Config()
+    norm_channel = config.norm_channel = _Probe.Config()
+    config.finalize()
+    assert (token.channels_in, token.channels_out) == (2, 2)
+    assert (norm_token.channels_in, norm_token.channels_out) == (2, -1)
+    assert (channel.channels_in, channel.channels_out) == (4, 4)
+    assert (norm_channel.channels_in, norm_channel.channels_out) == (4, 4)
+    assert token.depth_index == channel.depth_index == ((1, 3),)
+    assert norm_token.depth_index == norm_channel.depth_index == ()
+
+
+@pytest.mark.parametrize(
+    ("slot", "name", "protocol", "value"),
+    [
+        ("token_mixer", "channels_in", "ChannelsIn", 2),
+        ("token_mixer", "channels_out", "ChannelsOut", 2),
+        ("token_mixer", "depth_index", "HasDepthIndex", ((1, 3),)),
+        ("norm_token", "channels_in", "ChannelsIn", 2),
+        ("channel_mixer", "channels_in", "ChannelsIn", 4),
+        ("channel_mixer", "channels_out", "ChannelsOut", 4),
+        ("channel_mixer", "depth_index", "HasDepthIndex", ((1, 3),)),
+    ],
+)
+def test_mlp_mixer_finalize_rejects_a_child_whose_declared_field_is_unset(
+    slot: str,
+    name: str,
+    protocol: str,
+    value: object,
+) -> None:
+    config = MLPMixerBlock.Config()
+    config.channels_in = 4
+    config.seq_len = 2
+    config.depth_index = ((1, 3),)
+    child = _Probe.Config()
+    if name == "channels_in":
+        del child.channels_in
+    elif name == "channels_out":
+        del child.channels_out
+    else:
+        del child.depth_index
+    if slot == "token_mixer":
+        config.token_mixer = child
+    elif slot == "norm_token":
+        config.norm_token = child
+    else:
+        config.channel_mixer = child
+    message = (
+        f" satisfies {protocol} but has no attribute {name!r}; "
+        f"cannot propagate value {value!r}."
     )
-    assert (
-        result["bytes", "primal", "matmul"].sum()
-        == token["bytes", "primal", "matmul"].sum()
-        + channel["bytes", "primal", "matmul"].sum()
-    )
-    assert (
-        result["bytes", "adjoint", "matmul"].sum()
-        == token["bytes", "adjoint", "matmul"].sum()
-        + channel["bytes", "adjoint", "matmul"].sum()
-    )
-    norm_token = cost(
-        finalized.norm_token,
-        seq_len=4,
-        batch_size=3,
-        dtype=torch.bfloat16,
-    )
-    norm_channel = cost(
-        finalized.norm_channel,
-        seq_len=2,
-        batch_size=3,
-        dtype=torch.bfloat16,
-    )
-    assert (
-        result["flops", "adjoint", "reduction"].sum()
-        == norm_token["flops", "adjoint", "reduction"].sum()
-        + norm_channel["flops", "adjoint", "reduction"].sum()
-    )
-    with pytest.raises(ValueError, match="mixes 2 tokens; costed at 3"):
-        finalized.cost(seq_len=3, batch_size=1, dtype=None)
+    with pytest.raises(AttributeError, match=re.escape(message) + "$"):
+        config.finalize()
 
 
 if __name__ == "__main__":

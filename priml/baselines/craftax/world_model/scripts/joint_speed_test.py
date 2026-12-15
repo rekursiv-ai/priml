@@ -171,25 +171,12 @@ def test_window_stats_count_the_plans_passes_tokens_and_flops() -> None:
         "micro_batches": len(plan.batches),
         "dense_flops": joint_speed._dense_flops(model, plan, layers=2),
     }
-    # The second block adds its matrices on every padded token and its queries
-    # against their keys, four times over: two forwards and the two backwards.
-    second = list(model.transformer.blocks)[1]
-    matrices = sum(p.numel() for p in second.parameters() if p.ndim >= 2)
-    keys = sum(
-        float((batch.positions + 1)[batch.kind != Kind.PAD].sum())
-        for batch in plan.batches
-    )
-    width = model.start.shape[-1]
-    per_layer = 4.0 * (2 * matrices * padded + 4 * width * keys)
+    # The two blocks are alike, so the second adds what the first does: the
+    # one-layer count less the frame encoder's, which is not zero.
     one = joint_speed._dense_flops(model, plan, layers=1)
-    assert stats["dense_flops"] - one == pytest.approx(per_layer)
-    # The first block's share plus the frame encoder's, which is not zero.
-    first = sum(
-        p.numel()
-        for p in next(iter(model.transformer.blocks)).parameters()
-        if p.ndim >= 2
-    )
-    assert one > 4.0 * (2 * first * padded + 4 * width * keys)
+    encoder = joint_speed._dense_flops(model, plan, layers=0)
+    assert 0 < encoder < one
+    assert stats["dense_flops"] - one == pytest.approx(one - encoder)
 
 
 @pytest.mark.parametrize("compiled", [False, True])

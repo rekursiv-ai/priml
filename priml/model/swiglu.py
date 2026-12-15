@@ -19,15 +19,6 @@ from torch.nn import functional
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    map_cost,
-    matmul_cost,
-    resolve_dtype,
-    set_cost,
-)
 from priml.math.basic import ceil_multiple
 from priml.math.custom_types import TensorFn
 from priml.model.custom_types import (
@@ -49,9 +40,8 @@ if TYPE_CHECKING:
     from torch.distributed.device_mesh import DeviceMesh
 
 
-@set_cost(map_cost(primal=5, adjoint=11))
 def gelu(x: Tensor) -> Tensor:
-    """Apply exact GELU with its complete elementwise cost.
+    """Apply exact GELU.
 
     Args:
       x: Pre-activation values, any shape.
@@ -63,7 +53,23 @@ def gelu(x: Tensor) -> Tensor:
     return functional.gelu(x)
 
 
-@set_cost(map_cost(primal=3, adjoint=3))
+def gelu_tanh(x: Tensor) -> Tensor:
+    """Apply the tanh approximation of GELU.
+
+    Args:
+      x: Pre-activation values, any shape.
+
+    Returns:
+      activated: ``0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x**3)))``.
+
+    References:
+      https://arxiv.org/abs/1606.08415
+        Hendrycks & Gimpel 2016, "Gaussian Error Linear Units (GELUs)."
+
+    """
+    return functional.gelu(x, approximate="tanh")
+
+
 def elu(x: Tensor) -> Tensor:
     """Apply ``x`` for positive input and ``exp(x) - 1`` otherwise.
 
@@ -77,9 +83,8 @@ def elu(x: Tensor) -> Tensor:
     return functional.elu(x)
 
 
-@set_cost(map_cost(primal=1, adjoint=1))
 def relu(x: Tensor) -> Tensor:
-    """Apply ``max(0, x)``: one compare forward, one mask multiply back.
+    """Apply ``max(0, x)``.
 
     Args:
       x: Pre-activation values, any shape.
@@ -91,9 +96,6 @@ def relu(x: Tensor) -> Tensor:
     return nn.functional.relu(x)
 
 
-# The sigmoid alone: exp, add, divide, and the negate inside; three back from
-# the saved value.
-@set_cost(map_cost(primal=4, adjoint=3))
 def sigmoid(x: Tensor) -> Tensor:
     """Apply ``1 / (1 + exp(-x))``.
 
@@ -107,9 +109,32 @@ def sigmoid(x: Tensor) -> Tensor:
     return nn.functional.sigmoid(x)
 
 
-# ``x * sigmoid(x)``: the sigmoid's four plus the multiply forward, five in its
-# derivative from the saved sigmoid.
-@set_cost(map_cost(primal=5, adjoint=5))
+def tanh(x: Tensor) -> Tensor:
+    """Apply ``tanh(x)``.
+
+    Args:
+      x: Pre-activation values, any shape.
+
+    Returns:
+      activated: ``tanh(x)``, elementwise.
+
+    """
+    return torch.tanh(x)
+
+
+def softplus(x: Tensor) -> Tensor:
+    """Apply ``log(1 + exp(x))``, linear above torch's threshold of twenty.
+
+    Args:
+      x: Pre-activation values, any shape.
+
+    Returns:
+      activated: ``log1p(exp(x))`` where ``x <= 20``, else ``x``, elementwise.
+
+    """
+    return functional.softplus(x)
+
+
 def silu(x: Tensor) -> Tensor:
     """Apply ``x * sigmoid(x)``; its gate-norm factor is the sigmoid.
 
@@ -123,18 +148,6 @@ def silu(x: Tensor) -> Tensor:
     return nn.functional.silu(x)
 
 
-# A compare and a square forward; ``2 * relu(x)`` back is two multiplies. Two
-# tensor operators, so the primal reads and writes twice.
-@set_cost(
-    map_cost(
-        primal=1,
-        adjoint=2,
-        inputs=2,
-        outputs=2,
-        adjoint_inputs=4,
-        adjoint_outputs=2,
-    ),
-)
 def relu_squared(x: Tensor) -> Tensor:
     """Apply ``relu(x) ** 2``, with continuous derivative ``2 * relu(x)``.
 
@@ -153,18 +166,10 @@ def relu_squared(x: Tensor) -> Tensor:
     return nn.functional.relu(x).square()
 
 
-@set_cost(
-    map_cost(
-        primal=2,
-        adjoint=2,
-        inputs=2,
-        outputs=2,
-        adjoint_inputs=4,
-        adjoint_outputs=2,
-    ),
-)
 def shifted_relu_squared(x: Tensor, *, threshold: float) -> Tensor:
     """Apply ``relu(x - threshold) ** 2``; bind ``threshold`` with ``functools.partial``.
+
+    :func:`relu_squared` after one subtract, whose gradient passes through.
 
     Args:
       x: Pre-activation values, any shape.
@@ -244,7 +249,7 @@ class SwiGLU(nn.Module):
         """
 
         act: TensorFn = silu
-        """Nonlinearity, costed; ``norm`` needs one listed in :data:`FACTORS`."""
+        """Nonlinearity; ``norm`` needs one listed in :data:`FACTORS`."""
 
         depth_index: DepthIndex = ()
         """Block depth index for depth-scaled initializers; empty means no scaling."""
@@ -311,112 +316,6 @@ class SwiGLU(nn.Module):
             if isinstance(self.middle, ChannelsOut) and self.middle.channels_out == -1:
                 self.middle.channels_out = self.channels_hidden  # pyrefly: ignore[attribute-assign-on-never] -- pyrefly narrows isinstance(Optional, Protocol) to Never.
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost projections, activation, products, and optional normalization.
-
-            The activation costs itself; with a gate norm only its factor is
-            paid (the branch is ``factor(g) * norm(g * x)``). The products
-            and the projections are this module's own.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            Raises:
-              TypeError: ``act`` carries no cost (see :func:`set_cost`); a
-                silent zero would understate the model.
-
-            """
-            rows = seq_len * batch_size
-            dt = resolve_dtype(dtype)
-            up_copies = 2 if self.gate and self.split_gate_projection else 1
-            if self.up_proj is None:
-                up = matmul_cost(
-                    channels_in=self.channels_in,
-                    channels_out=self.channels_hidden
-                    * (2 if self.gate else 1)
-                    // up_copies,
-                    bias=self.bias,
-                    rows=rows,
-                    dtype=dt,
-                ).tile(up_copies, copies=up_copies)
-            else:
-                up = cost(
-                    self.up_proj,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dt,
-                    **kwargs,
-                )
-            if self.down_proj is None:
-                down = matmul_cost(
-                    channels_in=self.channels_hidden,
-                    channels_out=self.channels_out,
-                    bias=self.bias,
-                    rows=rows,
-                    dtype=dt,
-                )
-            else:
-                down = cost(
-                    self.down_proj,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dt,
-                    **kwargs,
-                )
-            # With a norm the branch is ``factor(g) * norm(g * x)``, so the
-            # nonlinearity paid for is the factor alone; without one, the act.
-            nonlinearity = FACTORS[self.act] if self.norm is not None else self.act
-            act = cost(nonlinearity, channels=self.channels_hidden * rows, dtype=dt)
-            # Each product is one multiply forward and two backward.
-            products = int(self.gate) + int(self.norm is not None)
-            scalar = elementwise_cost(
-                primal=products * self.channels_hidden * rows,
-                adjoint=2 * products * self.channels_hidden * rows,
-                channels=self.channels_hidden,
-                rows=rows,
-                inputs=2 * products,
-                outputs=products,
-                adjoint_inputs=4 * products,
-                adjoint_outputs=2 * products,
-                dtype=dt,
-            )
-            middle = (
-                Cost()
-                if self.middle is None
-                else cost(
-                    self.middle,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-            )
-            norm = (
-                Cost()
-                if self.norm is None
-                else cost(
-                    self.norm,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-            )
-            return up + down + scalar + act + middle + norm
 
     def __init__(self, config: Config) -> None:
         super().__init__()

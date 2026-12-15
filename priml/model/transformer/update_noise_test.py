@@ -10,10 +10,9 @@ from torch import Tensor, nn
 import pytest
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost
+from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
-from priml.model.special import dropout_cost
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.update_noise import (
@@ -24,7 +23,7 @@ from priml.model.transformer.update_noise import (
     UpdateStochasticDepth,
 )
 from priml.testing.bfb import randomize_parameters
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -139,70 +138,22 @@ def test_an_update_scale_multiplies_in_both_modes() -> None:
 
 
 @pytest.mark.parametrize(
-    ("noise", "expected"),
+    "noise",
     [
-        (
-            UpdateDropout.Config(dropout=0.1),
-            dropout_cost(
-                0.1,
-                elements=BATCH * SEQ * WIDTH,
-                masks=BATCH * SEQ * WIDTH,
-                dtype=None,
-            ),
-        ),
-        (
-            UpdateStochasticDepth.Config(dropout=0.2),
-            dropout_cost(0.2, elements=BATCH * SEQ * WIDTH, masks=BATCH, dtype=None),
-        ),
-        (
-            UpdateScale.Config(scale=0.5),
-            elementwise_cost(
-                primal=BATCH * SEQ * WIDTH,
-                adjoint=BATCH * SEQ * WIDTH,
-                channels=WIDTH,
-                rows=BATCH * SEQ,
-            ),
-        ),
+        UpdateDropout.Config(dropout=0.1),
+        UpdateStochasticDepth.Config(dropout=0.2),
+        UpdateScale.Config(scale=0.5),
     ],
+    ids=["dropout", "depth", "scale"],
 )
-def test_a_noisy_block_costs_the_block_the_update_and_its_noise(
-    noise: Makeable[UpdateNoise],
-    expected: Cost,
+def test_noise_and_its_block_trace_on_meta_and_place_on_the_accelerator(
+    noise: UpdateDropout.Config | UpdateStochasticDepth.Config | UpdateScale.Config,
 ) -> None:
-    config = _noisy(noise)
-    model_cost = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(BATCH, SEQ, WIDTH, requires_grad=True),
-        seq_len=SEQ,
-        batch_size=BATCH,
-        dtype=None,
-    )
-    rows = BATCH * SEQ
-    block = cost(
-        _plain().copy_tree().finalize(),
-        seq_len=SEQ,
-        batch_size=BATCH,
-        dtype=None,
-    )
-    difference_and_sum = elementwise_cost(
-        primal=rows * 2 * WIDTH,
-        adjoint=rows * 2 * WIDTH,
-        channels=2 * WIDTH,
-        rows=rows,
-        inputs=2,
-    )
-    assert model_cost == block + difference_and_sum + expected
-    assert expected != Cost()
-
-
-def test_zero_dropout_costs_nothing() -> None:
-    zero = UpdateDropout.Config().cost(
-        seq_len=SEQ,
-        batch_size=BATCH,
-        dtype=None,
-        channels=WIDTH,
-    )
-    assert zero == Cost()
+    x = torch.randn(BATCH, SEQ, WIDTH)
+    for config in (noise, _noisy(noise)):
+        module = config.make()
+        assert cost(config, x).params == sum(p.numel() for p in module.parameters())
+        assert_forward_placed(module, x)
 
 
 if __name__ == "__main__":

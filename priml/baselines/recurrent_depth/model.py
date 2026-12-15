@@ -16,8 +16,11 @@ a table that tying discards. Registration order is theirs too: the parameters
 are clipped and grouped in that order.
 
 The forward of a training step draws the iteration counts from the injected
-``sampler`` and the initial state from torch's generator; an evaluation passes
-its own counts, as their ``validate`` passes ``num_steps_pair``.
+``sampler`` for the model's ``step`` and the initial state from torch's
+generator; an evaluation passes its own counts, as their ``validate`` passes
+``num_steps_pair``. Under ``torch.compile`` the depth loop and the sampler run
+outside the graph, as theirs do: the depth and the step change every step and
+would otherwise be guards, recompiling each step until dynamo's limit.
 """
 
 from __future__ import annotations
@@ -26,7 +29,6 @@ from collections.abc import Callable
 from dataclasses import field
 from typing import Protocol, Self, cast, override
 
-import functools
 import math
 
 from configgle import Fig, Makeable
@@ -34,18 +36,9 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    matmul_cost,
-    reduction_cost,
-    traffic,
-)
 from priml.model.attention.kernel import SdpaFused
-from priml.model.attention.rope import HuggingFaceFrequencies, RoPE, rotation_cost
+from priml.model.attention.rope import HuggingFaceFrequencies, RoPE
 from priml.model.custom_types import AttentionKernel
-from priml.model.norm import RMSNorm
 from priml.model.swiglu import silu
 
 
@@ -86,8 +79,12 @@ class PoissonLognormalFilling:
         self.mean_recurrence = config.mean_recurrence
         self.mean_backprop_depth = config.mean_backprop_depth
 
+    @torch.compiler.disable(recursive=False)
     def __call__(self, step: int, *, training: bool) -> tuple[Tensor, Tensor]:
         """Draw ``(n, k)`` as ``randomized_iteration_sampler`` does.
+
+        Outside compilation, as theirs is (``torch._dynamo.disable(recursive=
+        False)``): the step's seed is never a compile guard.
 
         Args:
           step: Training steps taken, this one included (their ``model.step``).
@@ -127,35 +124,6 @@ class RmsNorm(nn.Module):
 
         eps: float = 1e-6
         """Added to the mean square (``norm_eps``)."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count priml's affine RMS norm: the same square, mean, rsqrt, and scale.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded.
-
-            Returns:
-              cost: Whole-invocation FLOPs and logical bytes.
-
-            """
-            norm = RMSNorm.Config(channels_in=self.channels_in, elementwise_affine=True)
-            return cost(
-                norm,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -236,80 +204,6 @@ class Attention(nn.Module):
             self.rope.channels_head = self.channels_in // self.num_heads
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the q/k/v product, the q/k biases, the repeat, rotary, the kernel, the output.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs and logical bytes.
-
-            """
-            rows = seq_len * batch_size
-            c = self.channels_in
-            channels_head = c // self.num_heads
-            width_kv = self.num_heads_kv * channels_head
-            bus = {"seq_len": seq_len, "batch_size": batch_size, "dtype": dtype}
-            # Each head's keys and values are copied out ``repeats`` times; the
-            # adjoint sums the copies back.
-            repeated = 2 * c if self.num_heads != self.num_heads_kv else 0
-            return (
-                matmul_cost(
-                    channels_in=c,
-                    channels_out=c + 2 * width_kv,
-                    rows=rows,
-                    dtype=dtype,
-                )
-                + elementwise_cost(
-                    primal=2 * c * rows,
-                    adjoint=0,
-                    channels=2 * c,
-                    params=2 * c,
-                    rows=rows,
-                    dtype=dtype,
-                    adjoint_inputs=1,
-                )
-                + traffic(
-                    "primal",
-                    "elementwise",
-                    elements=rows * (2 * width_kv + repeated) if repeated else 0,
-                    dtype=dtype,
-                )
-                + reduction_cost(
-                    input_elements=rows * repeated,
-                    output_groups=rows * 2 * width_kv if repeated else 0,
-                    dtype=dtype,
-                    phase="adjoint",
-                )
-                + cost(self.rope, **bus, **kwargs)
-                + rotation_cost(
-                    self.rope,
-                    rows=rows,
-                    dtype=dtype,
-                    channels_head=channels_head,
-                    heads=2 * self.num_heads,
-                )
-                + cost(
-                    self.kernel,
-                    **bus,
-                    num_heads=self.num_heads,
-                    channels_head=channels_head,
-                    **kwargs,
-                )
-                + matmul_cost(channels_in=c, channels_out=c, rows=rows, dtype=dtype)
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         c = config.channels_in
@@ -375,54 +269,6 @@ class GatedMlp(nn.Module):
 
         std_out: float = -1.0
         """Init scale of the output projection; -1 takes the block's."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the fused input product, SiLU, the gating product, the output.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, unread.
-
-            Returns:
-              cost: Whole-invocation FLOPs and logical bytes.
-
-            """
-            del kwargs
-            rows = seq_len * batch_size
-            c, hidden = self.channels_in, self.channels_hidden
-            return (
-                matmul_cost(
-                    channels_in=c,
-                    channels_out=2 * hidden,
-                    rows=rows,
-                    dtype=dtype,
-                )
-                + cost(silu, channels=rows * hidden, dtype=dtype)
-                + elementwise_cost(
-                    primal=rows * hidden,
-                    adjoint=2 * rows * hidden,
-                    channels=rows * hidden,
-                    dtype=dtype,
-                    inputs=2,
-                    adjoint_inputs=3,
-                    adjoint_outputs=2,
-                )
-                + matmul_cost(
-                    channels_in=hidden,
-                    channels_out=c,
-                    rows=rows,
-                    dtype=dtype,
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -497,54 +343,6 @@ class SandwichBlock(nn.Module):
                     child.std_out = self.std_out
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the four norms, attention, the MLP, and the two residual adds.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs and logical bytes.
-
-            """
-            run = functools.partial(
-                cost,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-            rows = seq_len * batch_size
-            residual = elementwise_cost(
-                primal=rows * self.channels_in,
-                adjoint=0,
-                channels=self.channels_in,
-                rows=rows,
-                dtype=dtype,
-                inputs=2,
-                adjoint_inputs=1,
-                adjoint_outputs=2,
-            )
-            return (
-                run(self.norm1)
-                + run(self.attn)
-                + run(self.norm2)
-                + run(self.ffn)
-                + run(self.norm3)
-                + run(self.norm4)
-                + residual.tile(2)
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.norm1 = config.norm1.make()
@@ -562,7 +360,13 @@ class SandwichBlock(nn.Module):
 
 
 class RecurrentGpt(nn.Module):
-    """Their ``RecurrentGPT``: prelude, adapter, a core iterated ``n + k`` times, coda."""
+    """Their ``RecurrentGPT``: prelude, adapter, a core iterated ``n + k`` times, coda.
+
+    Attributes:
+      step: Training steps taken, this one included; the train step sets it, as
+        their ``train.py`` sets ``model.step``, and the sampler draws for it.
+
+    """
 
     class Config(Fig["RecurrentGpt"]):
         """Vocabulary, width, the three stacks, and the iteration-count sampler."""
@@ -617,107 +421,12 @@ class RecurrentGpt(nn.Module):
                 self.norm_out.channels_in = self.channels_in
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count one training forward and backward at the sampler's mean depth.
-
-            The core runs ``max(r - s, 0)`` iterations without gradient, which
-            cost their primal alone, then ``min(s, r)`` with, for ``r`` the
-            mean recurrence and ``s`` the backpropagated depth. Activation
-            recomputation is not counted (MFU, not HFU). The head is tied to
-            the token table, so it owns no parameters of its own.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs and logical bytes.
-
-            """
-            run = functools.partial(
-                cost,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-            rows = seq_len * batch_size
-            c, vocab = self.channels_in, self.vocab_size
-            mean, backprop = (
-                self.sampler.mean_recurrence,
-                self.sampler.mean_backprop_depth,
-            )
-            table = vocab * c
-            # The lookup gathers rows; its adjoint scatter-adds them into the table.
-            embed = (
-                Cost(params=table, params_active=table)
-                + traffic("primal", "selection", elements=2 * rows * c, dtype=dtype)
-                + traffic(
-                    "adjoint",
-                    "selection",
-                    elements=2 * rows * c + table,
-                    flops=rows * c,
-                    dtype=dtype,
-                )
-                + elementwise_cost(
-                    primal=rows * c,
-                    adjoint=rows * c,
-                    channels=c,
-                    rows=rows,
-                    dtype=dtype,
-                )
-            )
-            # A normal draw, a truncated redraw, and the scale; no gradient.
-            state = traffic(
-                "primal",
-                "elementwise",
-                elements=4 * rows * c,
-                flops=rows * c,
-                dtype=dtype,
-            )
-            iteration = (
-                traffic("primal", "elementwise", elements=4 * rows * c, dtype=dtype)
-                + matmul_cost(channels_in=2 * c, channels_out=c, rows=rows, dtype=dtype)
-                + run(self.block).tile(
-                    self.num_layers_core,
-                    copies=self.num_layers_core,
-                )
-            )
-            core = (
-                Cost(params=iteration.params, params_active=iteration.params_active)
-                + iteration.only("primal").tile(max(mean - backprop, 0))
-                + iteration.tile(min(backprop, mean), copies=0)
-            )
-            stacks = self.num_layers_prelude + self.num_layers_coda
-            head = matmul_cost(
-                channels_in=c,
-                channels_out=vocab,
-                rows=rows,
-                dtype=dtype,
-            ).tile(1, copies=0)
-            return (
-                embed
-                + run(self.block).tile(stacks, copies=stacks)
-                + state
-                + core
-                + run(self.norm_out).tile(2)
-                + head
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         c = config.channels_in
         std = config.block.std
         self.std = std
+        self.step = 0
         self.embed_scale = cast(float, c**0.5)
         self.mean_recurrence = config.sampler.mean_recurrence
         self.sampler: IterationSampler = config.sampler.make()
@@ -751,21 +460,13 @@ class RecurrentGpt(nn.Module):
             truncated_normal(self.embed.weight, std=std)
 
     @override
-    def forward(
-        self,
-        media: Tensor,
-        num_steps: Tensor | None = None,
-        *,
-        step: int = 0,
-    ) -> Tensor:
+    def forward(self, media: Tensor, num_steps: Tensor | None = None) -> Tensor:
         """Return next-token logits, float32 ``[B, S, V]``.
 
         Args:
           media: Token ids, ``[B, S]``.
           num_steps: ``[n, k]``: iterations without gradient, then with;
-            ``None`` draws them from the sampler.
-          step: Training steps taken, this one included; what the sampler
-            draws for.
+            ``None`` draws them from the sampler for :attr:`step`.
 
         Returns:
           logits: Float32 logits.
@@ -774,19 +475,24 @@ class RecurrentGpt(nn.Module):
         embedded = self.embed(media) * self.embed_scale
         for block in self.prelude:
             embedded = block(embedded)
-        x = self.recur(embedded, num_steps, step=step)
+        x = self.recur(embedded, num_steps)
         for block in self.coda:
             x = block(x)
         return self.lm_head(self.norm_out(x)).float()
 
-    def recur(self, embedded: Tensor, num_steps: Tensor | None, *, step: int) -> Tensor:
+    @torch.compiler.disable(recursive=False)
+    def recur(self, embedded: Tensor, num_steps: Tensor | None) -> Tensor:
         """Their ``iterate_forward``: the drawn state through ``n`` then ``k`` iterations.
+
+        Outside compilation, as theirs is (``torch._dynamo.disable(recursive=
+        False)``): the loop over a sampled depth runs in Python, so neither the
+        depth nor the step is a compile guard, and each iteration's blocks
+        still compile.
 
         Args:
           embedded: The prelude's output, ``[B, S, C]``.
-          num_steps: ``[n, k]``, or ``None`` to draw them after the state, as
-            theirs draws them.
-          step: The step the sampler draws for.
+          num_steps: ``[n, k]``, or ``None`` to draw them for :attr:`step`
+            after the state, as theirs draws them.
 
         Returns:
           state: The last state through ``norm_out``.
@@ -794,7 +500,7 @@ class RecurrentGpt(nn.Module):
         """
         x = self.initial_state(embedded)
         n, k = (
-            self.sampler(step, training=self.training)
+            self.sampler(self.step, training=self.training)
             if num_steps is None
             else num_steps
         )

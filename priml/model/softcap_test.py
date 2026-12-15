@@ -8,12 +8,12 @@ from typing import Final
 import pytest
 import torch
 
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.linear import Linear
 from priml.model.softcap import SoftCap
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -70,6 +70,29 @@ def test_softcap_rejects_integer_dtype() -> None:
         ).make()
 
 
+@pytest.mark.parametrize("cast", [None, torch.float64])
+def test_softcap_traces_and_follows_its_input_device(cast: torch.dtype | None) -> None:
+    config = SoftCap.Config()
+    config.channels_in = 4
+    config.channels_out = 5
+    config.dtype = cast
+    module = config.copy_tree().finalize().make()
+    tokens = torch.randn(2, 3, 4, requires_grad=True)
+    assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, tokens)
+
+
+def test_softcap_casts_to_its_dtype_and_accepts_a_cap_below_one() -> None:
+    config = SoftCap.Config()
+    config.cap = 0.5
+    config.channels_in = 4
+    config.channels_out = 6
+    config.dtype = torch.float64
+    out = config.make()(torch.randn(2, 4) * 100.0)
+    assert out.dtype == torch.float64
+    assert out.abs().max() <= 0.5
+
+
 def test_softcap_keeps_gradient_at_default_dtype() -> None:
     m = SoftCap.Config(cap=5.0, channels_in=4, channels_out=4).make()
     out = m(torch.randn(2, 4))
@@ -88,32 +111,26 @@ def test_softcap_reset_reinitializes_the_wrapped_projection() -> None:
     assert inner.weight.count_nonzero() > 0
 
 
-def test_softcap_cost_separates_projection_and_squash() -> None:
-    """The squash contributes scalar work independently of its projection."""
-    config = SoftCap.Config(cap=5.0, channels_in=4, channels_out=6)
-    model_cost = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(3, 4, requires_grad=True),
-        seq_len=3,
-        batch_size=1,
-        dtype=None,
-    )
-    inner = cost(
-        config.copy_tree().finalize().inner,
-        seq_len=3,
-        batch_size=1,
-        dtype=None,
-    )
-    assert inner.params == 4 * 6
-    f32 = torch.float32
-    assert model_cost == inner + Cost(
-        cells={
-            ("flops", "primal", "elementwise", f32): 3 * 6 * 3,
-            ("flops", "adjoint", "elementwise", f32): 5 * 6 * 3,
-            ("bytes", "primal", "elementwise", f32): 4 * 6 * 6 * 3,
-            ("bytes", "adjoint", "elementwise", f32): 4 * 7 * 6 * 3,
-        },
-    )
+@pytest.mark.parametrize(
+    ("cast", "dtype"),
+    [
+        (torch.float32, torch.bfloat16),
+        (None, torch.bfloat16),
+        (None, torch.float64),
+        (torch.float64, torch.float32),
+    ],
+)
+def test_softcap_output_takes_its_cast_else_the_input_dtype(
+    cast: torch.dtype | None,
+    dtype: torch.dtype,
+) -> None:
+    config = SoftCap.Config()
+    config.channels_in = 4
+    config.channels_out = 5
+    config.dtype = cast
+    module = config.make().to(dtype)
+    output = module(torch.randn(2, 3, 4, dtype=dtype))
+    assert output.dtype == (cast or dtype)
 
 
 if __name__ == "__main__":

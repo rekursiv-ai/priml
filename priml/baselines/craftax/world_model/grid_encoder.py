@@ -21,23 +21,14 @@ from torch.nn import functional
 
 import torch
 
-from priml.baselines.craftax.lib.costs import (
-    activation_cost,
-    broadcast_add_cost,
-    concat_cost,
-    residual_cost,
-)
-from priml.cost import Cost, elementwise_cost, matmul_cost, reduction_cost
-from priml.model.conv import Conv2d
 from priml.model.init import InitFn, call_init
-from priml.model.norm import RMSNorm
 
 
 class GridConvEncoder(nn.Module):
     """Grid convolution over the board, per-slot MLP over the aux, attention pooling."""
 
     class Config(Fig["GridConvEncoder"]):
-        """Two 7 x 7 blocks at width 512, about 0.26 GFLOP per frame (inferred)."""
+        """Two 7 x 7 blocks at width 512: 0.257 GFLOP of forward matmuls per frame."""
 
         channels_in: int = 512
         """Width of the slots, the memory and the pooled vector."""
@@ -68,64 +59,6 @@ class GridConvEncoder(nn.Module):
 
         init_weight: InitFn = partial(nn.init.normal_, std=0.02)
         """Init of the slot embeddings, kernels, matrices and pooling query."""
-
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the aux MLP, FiLM, every board block, the final norm, and the pooling.
-
-            Args:
-              batch_size: Frames in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus; unread.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            del kwargs
-            width, cells = self.channels_in, self.rows * self.columns
-            frames, aux = batch_size, self.num_slots - cells
-            film = self.num_blocks * 2 * width
-            averaged = reduction_cost(
-                input_elements=frames * aux * width,
-                output_groups=frames * width,
-                dtype=dtype,
-            ) + elementwise_cost(
-                primal=frames * width,
-                adjoint=frames * aux * width,
-                channels=width,
-                rows=frames,
-                dtype=dtype,
-            )
-            aux_stage = (
-                broadcast_add_cost(
-                    params=self.num_slots * width,
-                    rows=frames,
-                    dtype=dtype,
-                )
-                + _residual_mlp_cost(self, rows=frames * aux, dtype=dtype)
-                + averaged
-                + matmul_cost(
-                    channels_in=width,
-                    channels_out=film,
-                    rows=frames,
-                    dtype=dtype,
-                )
-            )
-            board = _block_cost(self, frames=frames, dtype=dtype).tile(
-                self.num_blocks,
-                copies=self.num_blocks,
-            )
-            memory = concat_cost(
-                elements=frames * self.num_slots * width,
-                dtype=dtype,
-            ) + _norm_cost(self, rows=frames * self.num_slots, dtype=dtype)
-            return aux_stage + board + memory + _pooling_cost(self, frames, dtype)
 
     def __init__(self, config: Config) -> None:
         cells = config.rows * config.columns
@@ -165,24 +98,6 @@ class GridConvEncoder(nn.Module):
                 nn.init.zeros_(parameter)
             else:
                 call_init(self._init_weight, parameter)
-
-    def frame_macs(self) -> int:
-        """Return one frame's multiply-adds: kernels and MLPs per cell, aux MLP, FiLM.
-
-        Returns:
-          macs: Multiply-adds in the encoder's matrices for one frame.
-
-        """
-        cells = self.rows * self.columns
-        aux = len(self.slot_embedding) - cells
-        per_cell = sum(
-            p.numel()
-            for block in self.blocks
-            for n, p in block.named_parameters()
-            if n != "norm"
-        )
-        per_aux = sum(p.numel() for n, p in self.aux.named_parameters() if n != "norm")
-        return cells * per_cell + aux * per_aux + self.film.numel()
 
     @override
     def forward(self, slots: Tensor) -> tuple[Tensor, Tensor]:
@@ -263,158 +178,6 @@ def grid_encode(
     pooled = torch.einsum("nhs,nshd->nhd", weights.softmax(-1), keys).flatten(-2)
     pooled = _norm(pooled, params["pooled_norm"], eps)
     return pooled.reshape(*lead, width), memory.reshape(*lead, -1, width)
-
-
-def _residual_mlp_cost(
-    config: GridConvEncoder.Config,
-    *,
-    rows: int,
-    dtype: torch.dtype | None,
-) -> Cost:
-    """Cost ``x + _swiglu(_norm(x))`` over ``rows`` slots, the aux slots' stage."""
-    width = config.channels_in
-    return (
-        _norm_cost(config, rows=rows, dtype=dtype)
-        + _swiglu_cost(config, rows=rows, dtype=dtype)
-        + residual_cost(channels=width, rows=rows, dtype=dtype)
-    )
-
-
-# FiLM adds 1 to each frame's scale, then multiplies and shifts every value; back, it
-# multiplies the gradient by the scale and by the value, and sums both products' and the
-# plain gradient's share over each frame's cells.
-def _block_cost(
-    config: GridConvEncoder.Config,
-    *,
-    frames: int,
-    dtype: torch.dtype | None,
-) -> Cost:
-    """Cost one board block: the depthwise window, the norm, FiLM, the residual SwiGLU."""
-    width, rows = config.channels_in, frames * config.rows * config.columns
-    values = rows * width
-    window = Conv2d.Config(
-        channels_in=width,
-        channels_out=width,
-        kernel_size=config.kernel_size,
-        padding=config.kernel_size // 2,
-        groups=width,
-    )
-    film = elementwise_cost(
-        primal=2 * values + frames * width,
-        adjoint=2 * values,
-        channels=width,
-        rows=rows,
-        inputs=3,
-        dtype=dtype,
-    ) + reduction_cost(
-        input_elements=2 * values,
-        output_groups=2 * frames * width,
-        dtype=dtype,
-        phase="adjoint",
-    )
-    return (
-        window.cost(
-            input_grid=(config.rows, config.columns),
-            batch_size=frames,
-            dtype=dtype,
-        )
-        + _norm_cost(config, rows=rows, dtype=dtype)
-        + film
-        + _swiglu_cost(config, rows=rows, dtype=dtype)
-        + residual_cost(channels=width, rows=rows, dtype=dtype)
-    )
-
-
-# The scores are one ``[slots, channels_head] @ [channels_head, 1]`` product per head
-# against the query, which owns its weights; the pooled vector one ``[1, slots] @
-# [slots, channels_head]`` per frame and head. Between them a scale and a softmax over
-# each frame's slots per head.
-def _pooling_cost(
-    config: GridConvEncoder.Config,
-    frames: int,
-    dtype: torch.dtype | None,
-) -> Cost:
-    """Cost the attention pooling: both einsums as torch's batched products, then the norm."""
-    heads, slots = config.num_heads, config.num_slots
-    head = config.channels_in // heads
-    weights = frames * heads * slots
-    scores = matmul_cost(
-        channels_in=head,
-        channels_out=1,
-        rows=frames * slots,
-        dtype=dtype,
-    ).tile(heads, copies=heads)
-    pooled = matmul_cost(
-        channels_in=slots,
-        channels_out=head,
-        weight=False,
-        dtype=dtype,
-    ).tile(frames * heads)
-    softmax = (
-        elementwise_cost(
-            primal=4 * weights,
-            adjoint=3 * weights,
-            channels=slots,
-            rows=frames * heads,
-            dtype=dtype,
-        )
-        + reduction_cost(
-            input_elements=2 * weights,
-            output_groups=2 * frames * heads,
-            dtype=dtype,
-        )
-        + reduction_cost(
-            input_elements=weights,
-            output_groups=frames * heads,
-            dtype=dtype,
-            phase="adjoint",
-        )
-    )
-    return scores + softmax + pooled + _norm_cost(config, rows=frames, dtype=dtype)
-
-
-def _norm_cost(
-    config: GridConvEncoder.Config,
-    *,
-    rows: int,
-    dtype: torch.dtype | None,
-) -> Cost:
-    """Cost ``_norm`` over ``rows`` rows: priml's affine RMSNorm, which it computes."""
-    norm = RMSNorm.Config(
-        channels_in=config.channels_in,
-        eps=config.eps,
-        elementwise_affine=True,
-    )
-    return norm.cost(seq_len=rows, batch_size=1, dtype=dtype)
-
-
-def _swiglu_cost(
-    config: GridConvEncoder.Config,
-    *,
-    rows: int,
-    dtype: torch.dtype | None,
-) -> Cost:
-    """Cost ``_swiglu`` over ``rows`` rows: one fused gate-and-up product, the gate, down."""
-    width, hidden = config.channels_in, config.channels_hidden
-    elements = rows * hidden
-    gate = activation_cost(
-        functional.silu,
-        elements=elements,
-        dtype=dtype,
-    ) + elementwise_cost(
-        primal=elements,
-        adjoint=2 * elements,
-        channels=hidden,
-        rows=rows,
-        inputs=2,
-        adjoint_outputs=2,
-        dtype=dtype,
-    )
-    return (
-        matmul_cost(channels_in=width, channels_out=2 * hidden, rows=rows, dtype=dtype)
-        + gate
-        + matmul_cost(channels_in=hidden, channels_out=width, rows=rows, dtype=dtype)
-    )
 
 
 def _mlp(width: int, hidden: int, *, kernel_size: int = 0) -> nn.ParameterDict:

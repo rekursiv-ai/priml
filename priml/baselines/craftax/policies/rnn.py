@@ -30,7 +30,7 @@ References:
 
 from __future__ import annotations
 
-from dataclasses import field, replace
+from dataclasses import field
 from functools import partial
 from typing import Self, override
 
@@ -39,12 +39,6 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.baselines.craftax.lib.costs import (
-    activation_cost,
-    concat_cost,
-    weight_gradient_only,
-)
-from priml.cost import Cost, elementwise_cost, matmul_cost, nbytes
 from priml.math.custom_types import TensorFn
 from priml.model.linear import Linear
 from priml.model.swiglu import relu
@@ -102,107 +96,6 @@ class ActorCriticRNN(nn.Module):
             self.proj_value.channels_in = self.channels_hidden
             self.proj_value.channels_out = 1
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the learner's window forward: the embedding, the cell per step, the heads.
-
-            The embedding and both heads each run once over the window's
-            ``seq_len * batch_size`` rows; the observations take no gradient,
-            so back the embedding forms its weight's alone. The cell runs once
-            per step on ``batch_size`` rows, re-reading its weights each time:
-            two biased ``width -> 3 width`` products, the input gates' and the
-            state's, then per unit two sigmoid gates (an add and a sigmoid
-            each), the candidate (a product, an add, a tanh) and the
-            interpolation (a subtraction, two products, an add), eleven
-            operations, seventeen in their adjoint. The first step's state is
-            the window's carry, which takes no gradient, so back its product
-            forms its weight's alone. The reset is one select per state unit
-            each way, and the stacked states and the fused row are copies.
-            ``bytes_state`` is the one state each window carries out.
-
-            Args:
-              seq_len: Steps per window.
-              batch_size: Windows in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            rows, width = seq_len * batch_size, self.channels_hidden
-            embed = weight_gradient_only(
-                self.proj_in.cost(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                ),
-            ) + activation_cost(self.activation, elements=rows * width, dtype=dtype)
-            gates = matmul_cost(
-                channels_in=width,
-                channels_out=3 * width,
-                bias=True,
-                rows=batch_size,
-                dtype=dtype,
-            )
-            cell = (
-                gates.tile(seq_len)
-                + gates.tile(seq_len - 1)
-                + weight_gradient_only(gates).tile(1, copies=0)
-                + elementwise_cost(
-                    primal=rows * 11 * width,
-                    adjoint=rows * 17 * width,
-                    channels=width,
-                    rows=rows,
-                    inputs=7,
-                    adjoint_inputs=6,
-                    adjoint_outputs=7,
-                    dtype=dtype,
-                )
-                + elementwise_cost(
-                    primal=rows * width,
-                    adjoint=rows * width,
-                    channels=width,
-                    rows=rows,
-                    inputs=2,
-                    dtype=dtype,
-                )
-                + concat_cost(elements=rows * width, dtype=dtype)
-            )
-            hidden = (
-                self.proj_hidden.cost(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + activation_cost(self.activation, elements=rows * width, dtype=dtype)
-            ).tile(2 * self.num_layers, copies=2 * self.num_layers)
-            outputs = sum(
-                (
-                    head.cost(
-                        seq_len=seq_len,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                    for head in (self.proj_policy, self.proj_value)
-                ),
-                Cost(),
-            )
-            fused = concat_cost(elements=rows * (self.num_actions + 1), dtype=dtype)
-            return replace(
-                embed + cell + hidden + outputs + fused,
-                bytes_state=nbytes(batch_size * width, dtype),
-            )
 
     def __init__(self, config: Config) -> None:
         """Build the embedding, the cell and both heads, in that order.

@@ -16,18 +16,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, field
 from typing import Protocol, Self, cast, override, runtime_checkable
 
-import math
-
 from configgle import Fig, Makeable
 from configgle.walk import copy_tree
 from torch import Tensor, nn
 from torch.nn import functional
 
-import torch
-
-from priml.cost import Cost, cost, elementwise_cost, matmul_cost
 from priml.math.custom_types import TensorFn
-from priml.model.conv import conv_cost
 from priml.model.custom_types import (
     ActivationFn,
     ChannelsIn,
@@ -35,8 +29,6 @@ from priml.model.custom_types import (
     propagate_attr,
 )
 from priml.model.init import InitFn, call_init
-from priml.model.norm import BatchNorm2d
-from priml.model.pool import avg_pool_cost
 from priml.model.swiglu import relu
 
 
@@ -45,36 +37,6 @@ class GlobalAvgPool(nn.Module):
 
     class Config(Fig["GlobalAvgPool"]):
         """No parameters; a config so the pool is a slot a fork can fill."""
-
-        def cost(
-            self,
-            *,
-            channels: int,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one global average over a ``seq_len``-position grid per channel.
-
-            Args:
-              channels: Pooled channels.
-              seq_len: Spatial positions averaged per channel.
-              batch_size: Images in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus; unused.
-
-            Returns:
-              cost: Whole-invocation FLOPs and logical bytes; owns nothing.
-
-            """
-            del kwargs
-            return avg_pool_cost(
-                channels=channels,
-                positions=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         del config
@@ -86,46 +48,7 @@ class GlobalAvgPool(nn.Module):
 
 
 type NormFn = Callable[[int], nn.Module]
-"""Builds a normalization layer for a channel count, such as :class:`BatchNorm`.
-
-The network's cost calls ``cost(norm, channels=, seq_len=, batch_size=,
-dtype=)``, so a builder carries that as a static ``cost``; one without is
-refused there, never costed as some other layer."""
-
-
-class BatchNorm(nn.BatchNorm2d):
-    """``nn.BatchNorm2d`` with the cost :data:`NormFn` asks of a builder."""
-
-    @classmethod
-    def cost(
-        cls,
-        *,
-        channels: int,
-        seq_len: int,
-        batch_size: int,
-        dtype: torch.dtype | None,
-        **kwargs: object,
-    ) -> Cost:
-        """Cost one affine batch norm over ``seq_len`` positions per image.
-
-        Args:
-          channels: Normalized channels.
-          seq_len: Spatial positions per image.
-          batch_size: Images in this invocation.
-          dtype: Activation dtype; ``None`` is torch's default.
-          **kwargs: The open bus, forwarded.
-
-        Returns:
-          cost: Whole-invocation FLOPs, logical bytes and ownership.
-
-        """
-        return cost(
-            BatchNorm2d.Config(channels, elementwise_affine=True),
-            seq_len=seq_len,
-            batch_size=batch_size,
-            dtype=dtype,
-            **kwargs,
-        )
+"""Builds a normalization layer for a channel count, such as ``nn.BatchNorm2d``."""
 
 
 @runtime_checkable
@@ -186,7 +109,7 @@ class BasicBlock(nn.Module):
         activation: ActivationFn = relu
         """Activation after the first normalization and after the sum."""
 
-        norm: NormFn = BatchNorm
+        norm: NormFn = nn.BatchNorm2d
         """Builds each normalization: after each convolution and in the projection."""
 
         @override
@@ -196,93 +119,6 @@ class BasicBlock(nn.Module):
             if self.channels_out == -1:
                 self.channels_out = self.channels_in
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the convolutions, normalizations, activations and the sum.
-
-            Args:
-              seq_len: Positions of the block's input, a square grid.
-              batch_size: Images in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes and ownership.
-
-            Raises:
-              ValueError: ``seq_len`` is not a perfect square.
-
-            """
-            side = math.isqrt(seq_len)
-            if side * side != seq_len:
-                raise ValueError(f"A block needs a square input grid; got {seq_len}.")
-            c_in, c_out, stride = self.channels_in, self.channels_out, self.stride
-            side_out = (side - 1) // stride + 1
-            rows_out = batch_size * side_out**2
-            norm = norm_cost(
-                self.norm,
-                channels=c_out,
-                side=side_out,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-            act = cost(self.activation, channels=c_out * rows_out, dtype=dtype)
-            total = (
-                conv2d_cost(
-                    c_in,
-                    c_out,
-                    kernel_size=3,
-                    side=side,
-                    stride=stride,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + norm
-                + act
-                + conv2d_cost(
-                    c_out,
-                    c_out,
-                    kernel_size=3,
-                    side=side_out,
-                    stride=1,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + norm
-                + act
-                + elementwise_cost(
-                    primal=c_out * rows_out,
-                    adjoint=c_in * batch_size * seq_len,
-                    channels=c_out,
-                    inputs=2,
-                    adjoint_inputs=0,
-                    adjoint_outputs=0,
-                    rows=rows_out,
-                    dtype=dtype,
-                )
-            )
-            if stride != 1 or c_in != c_out:
-                total += (
-                    conv2d_cost(
-                        c_in,
-                        c_out,
-                        kernel_size=1,
-                        side=side,
-                        stride=stride,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                    )
-                    + norm
-                )
-            return total
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -341,9 +177,6 @@ class ResNet(nn.Module):
 
         _: KW_ONLY
 
-        image_size: int = 32
-        """Side of the square input image, which the cost is spread over."""
-
         channels_hidden: tuple[int, ...] = (16, 32, 64)
         """Width of each stage; the first also sizes the stem."""
 
@@ -360,7 +193,7 @@ class ResNet(nn.Module):
         activation: ActivationFn = relu
         """Activation of the stem and, pushed down, of every block."""
 
-        norm: NormFn = BatchNorm
+        norm: NormFn = nn.BatchNorm2d
         """Builds the stem's normalization and, pushed down, every block's."""
 
         pool: Makeable[nn.Module] = field(default_factory=GlobalAvgPool.Config)
@@ -391,106 +224,9 @@ class ResNet(nn.Module):
                 )
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the stem, every block, the pool and the head.
-
-            Args:
-              batch_size: Images in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes and ownership.
-
-            """
-            side = self.image_size
-            width = self.channels_hidden[0]
-            total = (
-                conv2d_cost(
-                    self.channels_in,
-                    width,
-                    kernel_size=3,
-                    side=side,
-                    stride=1,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + norm_cost(
-                    self.norm,
-                    channels=width,
-                    side=side,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + cost(
-                    self.activation,
-                    channels=width * batch_size * side**2,
-                    dtype=dtype,
-                )
-            )
-            for stage in sized_blocks(self):
-                for block, stride in stage:
-                    total += cost(
-                        block,
-                        seq_len=side**2,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                    side = (side - 1) // stride + 1
-            return (
-                total
-                + cost(
-                    self.pool,
-                    channels=self.channels_hidden[-1],
-                    seq_len=side**2,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + self.head_cost(
-                    channels_out=self.channels_out,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            )
-
         def head(self, channels_out: int) -> nn.Linear:
             """Build a linear classifier over the pooled features, ``channels_out`` wide."""
             return nn.Linear(self.channels_hidden[-1], channels_out)
-
-        def head_cost(
-            self,
-            *,
-            channels_out: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-        ) -> Cost:
-            """Cost one :meth:`head` of width ``channels_out``.
-
-            Args:
-              channels_out: Logits of the head.
-              batch_size: Images in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes and ownership.
-
-            """
-            return matmul_cost(
-                channels_in=self.channels_hidden[-1],
-                channels_out=channels_out,
-                bias=True,
-                rows=batch_size,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -541,79 +277,6 @@ class ResNet(nn.Module):
         """Return the pooled ``(B, channels_hidden[-1])`` features the head reads."""
         x = self.stages(self.act(cast(Tensor, self.norm(self.stem(media)))))
         return cast(Tensor, self.pool(x))
-
-
-def conv2d_cost(
-    channels_in: int,
-    channels_out: int,
-    *,
-    kernel_size: int,
-    side: int,
-    stride: int,
-    batch_size: int,
-    dtype: torch.dtype | None,
-) -> Cost:
-    """Cost one bias-free, same-padded convolution over a square grid.
-
-    Args:
-      channels_in: Input channels.
-      channels_out: Output channels.
-      kernel_size: Side of the square kernel.
-      side: Side of the square input grid.
-      stride: Step of the kernel along each axis.
-      batch_size: Images per forward.
-      dtype: Element type of the weights and activations.
-
-    Returns:
-      cost: The convolution's parameters and work.
-
-    """
-    return conv_cost(
-        channels_in=channels_in,
-        channels_out=channels_out,
-        kernel_size=kernel_size,
-        ndim=2,
-        groups=1,
-        bias=False,
-        input_grid=(side, side),
-        batch_size=batch_size,
-        stride=stride,
-        padding=kernel_size // 2,
-        dtype=dtype,
-    )
-
-
-def norm_cost(
-    norm: NormFn,
-    *,
-    channels: int,
-    side: int,
-    batch_size: int,
-    dtype: torch.dtype | None,
-    **kwargs: object,
-) -> Cost:
-    """Cost the layer ``norm`` builds for ``channels`` over a square grid.
-
-    Args:
-      norm: The builder in the slot; must carry ``cost``.
-      channels: Normalized channels.
-      side: Side of the square grid.
-      batch_size: Images in this invocation.
-      dtype: Activation dtype; ``None`` is torch's default.
-      **kwargs: The open bus, forwarded.
-
-    Returns:
-      cost: Whole-invocation FLOPs, logical bytes and ownership.
-
-    """
-    return cost(
-        norm,
-        channels=channels,
-        seq_len=side**2,
-        batch_size=batch_size,
-        dtype=dtype,
-        **kwargs,
-    )
 
 
 # An ``nn.Module`` activation satisfies ``TensorFn``; naming the callable type rather

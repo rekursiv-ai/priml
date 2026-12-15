@@ -1,24 +1,24 @@
-"""Hardware utilization: the model's analytical cost against measured throughput.
+"""Hardware utilization: the model's traced cost against measured throughput.
 
-The model config costs one whole invocation (:mod:`priml.cost`); the
-train loop times each step and puts ``step_sec`` on the metric bus. This metric
-sums tokens and seconds between ``reset`` calls and reports each kernel silo's
-achieved fraction of its datasheet ceiling; the ``matmul`` silo is MFU.
+The model's cost for one whole invocation is traced on the step's own batch
+shape (:mod:`priml.cost`); the train loop times each step and puts
+``step_sec`` on the metric bus. This metric sums tokens and seconds between
+``reset`` calls and reports each kernel silo's achieved fraction of its
+datasheet ceiling; the ``matmul`` silo is MFU.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol, override, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, cast, override, runtime_checkable
 
 import math
 
-from configgle import Fig, LateBound
-from torch import Tensor
+from configgle import Fig, LateBound, Makeable
+from torch import Tensor, nn
 
 import torch
 
 from priml.cost import KERNELS, Cost, Kernel, cost
-from priml.custom_types import HasCost
 
 
 if TYPE_CHECKING:
@@ -43,10 +43,10 @@ class Utilization(LateBound):
         """FP32 CUDA-core peak of ONE device; the H100 SXM default.
 
         The ceiling for every silo that is not a matmul: elementwise,
-        reduction, selection, and sort all run on the vector units."""
+        reduction, selection, sort, and copy all run on the vector units."""
 
         tokens_key: str = "input_ids"
-        """Batch tensor whose element count is the token count."""
+        """Batch tensor fed to the model; its element count is the token count."""
 
     def __init__(self, config: Config) -> None:
         for name, peak in (
@@ -62,11 +62,12 @@ class Utilization(LateBound):
             "reduction": vector,
             "selection": vector,
             "sort": vector,
+            "copy": vector,
         }
         self.tokens_key = config.tokens_key
-        self._model_config: HasCost | None = None
+        self._model_config: Makeable[nn.Module] | None = None
         self._dtype: torch.dtype | None
-        self._cost_by_shape: dict[tuple[int, int], Cost] = {}
+        self._cost_by_shape: dict[tuple[int, ...], Cost] = {}
         self.reset()
 
     @property
@@ -84,7 +85,7 @@ class Utilization(LateBound):
 
         Raises:
           TypeError: ``root`` carries no model config there, or the config
-            cannot cost itself; a silent zero would report every run as idle.
+            makes nothing to trace; a silent zero would report every run as idle.
           ValueError: This training metric is placed in ``metrics_eval``.
 
         """
@@ -103,12 +104,12 @@ class Utilization(LateBound):
                     f"{type(root).__qualname__} exposes no step.config.model; a "
                     "utilization metric needs the model config to cost a token.",
                 )
-        if not isinstance(model_config, HasCost):
+        if not isinstance(model_config, Makeable):
             raise TypeError(
-                f"{type(model_config).__qualname__} has no cost(); a utilization "
-                "metric needs a model config implementing HasCost.",
+                f"{type(model_config).__qualname__} has no make(); a utilization "
+                "metric traces the module the model config makes.",
             )
-        self._model_config = model_config
+        self._model_config = cast("Makeable[nn.Module]", model_config)
         # The step's autocast dtype is what the costed tensors are; ``None``
         # is torch's default, which ``cost`` resolves at costing time.
         step_config = getattr(getattr(root, "step", None), "config", None)
@@ -149,19 +150,15 @@ class Utilization(LateBound):
                 f"batch[{self.tokens_key!r}] is {type(tokens).__qualname__}, "
                 "not a Tensor; tokens_key must select the token tensor.",
             )
-        seq_len = tokens.shape[-1]
-        num_tokens = tokens.numel()
-        batch_size = num_tokens // seq_len
-        shape = (seq_len, batch_size)
+        shape = tuple(tokens.shape)
         whole_step = self._cost_by_shape.get(shape)
         if whole_step is None:
             whole_step = self._cost_by_shape[shape] = cost(
                 self._model_config,
-                seq_len=seq_len,
-                batch_size=batch_size,
+                tokens,
                 dtype=self._dtype,
             )
-        self.tokens += num_tokens
+        self.tokens += tokens.numel()
         self.seconds += step_sec
         for kernel in KERNELS:
             self.flops[kernel] += whole_step["flops", kernel].sum()
@@ -171,8 +168,9 @@ class Utilization(LateBound):
 
         Returns:
           metrics: ``tokens_per_sec``, ``mfu`` (the matmul silo's fraction of
-            peak), and ``utilization_<silo>`` for the other four; empty when
-            nothing was timed, since a zero would read as an idle run.
+            peak), and ``utilization_<silo>`` for the other FLOP-counting
+            silos (``copy`` moves values and has no FLOPs to report); empty
+            when nothing was timed, since a zero would read as an idle run.
 
         """
         if not self.seconds:

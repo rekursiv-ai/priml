@@ -18,9 +18,10 @@ from priml.baselines.imagenet.model import (
     TorchvisionResNet,
     apply_blurpool,
 )
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -167,35 +168,15 @@ def test_forward_maps_images_to_logits() -> None:
     ],
     ids=["strided_net", "basic_block_net", "bottleneck_net", "resnet50"],
 )
-def test_cost_matches_what_torch_dispatches(arch: Callable[..., nn.Module]) -> None:
-    """Every conv, blur, and head matmul is costed, and every parameter owned."""
+def test_resnet_traces_and_places(arch: Callable[..., nn.Module]) -> None:
     config = TorchvisionResNet.Config()
     config.channels_out = 3
-    config.image_size = (8, 7)
     config.arch = PartialConfig(arch)
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 8, 7, requires_grad=True),
-        batch_size=2,
-        dtype=None,
-    )
-    assert analytical["flops", "primal", "elementwise"].sum() > 0
-
-
-def _gelu_arch(num_classes: int) -> nn.Module:
-    return nn.Sequential(
-        nn.Conv2d(3, 4, 3),
-        nn.GELU(),
-        nn.Flatten(),
-        nn.LazyLinear(num_classes),
-    )
-
-
-def test_cost_refuses_a_layer_it_cannot_price() -> None:
-    config = tiny_resnet()
-    config.arch = PartialConfig(_gelu_arch)
-    with pytest.raises(TypeError, match="GELU"):
-        _ = config.cost(batch_size=1, dtype=None)
+    media = torch.randn(2, 3, 8, 7, requires_grad=True)
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, media)
+    assert cost(config, media).params == params
 
 
 def test_resnet_bfb() -> None:

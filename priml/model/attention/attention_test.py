@@ -6,31 +6,35 @@ from functools import partial
 from pathlib import Path
 from typing import Final, cast, override
 
+import re
+
 from configgle import Fig, Makes, PartialConfig
 from torch import Tensor, nn
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Replicate, distribute_tensor
 from treekle import from_plain, to_plain
 
 import pytest
 import torch
 
-from priml.cost import cost, matmul_cost
+from priml.cost import cost
 from priml.math.linear import cast_parameters_to_input
 from priml.math.probability import weyl_randn
 from priml.model.attention.attention import Attention, AttentionProjections
-from priml.model.attention.flash4 import Flash4Attention
-from priml.model.attention.kernel import SdpaFused, SdpaNaive, attention_kernel_cost
+from priml.model.attention.kernel import SdpaFused, SdpaNaive
 from priml.model.attention.kvcache import KVCache, alloc_layer_cache
 from priml.model.attention.multi_stream import MultiStreamAttention
 from priml.model.attention.rope import RoPE
 from priml.model.attention.window import causal_chunk_mask, window_mask
 from priml.model.embedding import Embedding
-from priml.model.linear import Linear
+from priml.model.linear import EnsembleLinear, Linear
 from priml.model.norm import RMSNorm
 from priml.model.sequential import Sequential
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.transformer import Transformer
 from priml.testing.bfb import assert_bfb_against_golden, bfb_devices
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
+from priml.testing.fixtures import single_rank_group
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -46,10 +50,6 @@ class _LearnedRotary(nn.Module):
 
     class Config(Fig["_LearnedRotary"]):
         channels_head: int = 8
-
-        def rotated_channels(self, channels_head: int) -> int:
-            del channels_head
-            return self.channels_head
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -253,8 +253,13 @@ def test_attention_accepts_flat_qkv_projection() -> None:
     assert torch.equal(memory_keys, expected[1])
     assert torch.equal(memory_values, expected[2])
     assert module(inputs).shape == inputs.shape
+    assert module.proj_out.bias is not None
 
     unbatched = inputs[0]
+    torch.testing.assert_close(module(unbatched), module(inputs)[0])
+    unbatched_memory = module.project_memory(unbatched)
+    assert torch.equal(unbatched_memory[0], expected[1][0])
+    assert torch.equal(unbatched_memory[1], expected[2][0])
     unbatched_expected = (
         module.proj_qkv(unbatched).reshape(5, 4, 3).split([2, 1, 1], dim=-2)
     )
@@ -463,33 +468,39 @@ def test_self_attention_reset():
     m.reset_parameters()
 
 
-def test_tensor_parallel_fused_attention_rejects_dtensor_weight(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("fused", [True, False])
+def test_tensor_parallel_refuses_only_the_fused_kernel_on_a_dtensor_weight(
+    tmp_path: Path,
+    *,
+    fused: bool,
 ) -> None:
-    attention = Attention.Config(channels_in=8, num_heads=2, channels_head=4).make()
-    monkeypatch.setattr("priml.model.attention.attention.DTensor", nn.Parameter)
-
-    with pytest.raises(RuntimeError) as error:
-        attention.assert_tensor_parallel_compatible()
+    config = Attention.Config()
+    config.channels_in = 8
+    config.num_heads = 2
+    config.channels_head = 4
+    config.attn_kernel = SdpaFused.Config() if fused else SdpaNaive.Config()
+    attention = config.make()
+    projection = attention.proj_qkv
+    assert isinstance(projection, EnsembleLinear)
+    with single_rank_group(tmp_path):
+        projection.weight = nn.Parameter(
+            distribute_tensor(
+                projection.weight.detach(),
+                init_device_mesh("cpu", (1,)),
+                [Replicate()],
+            ),
+        )
+        assert isinstance(attention.proj_qkv.weight, DTensor)
+        if not fused:
+            attention.assert_tensor_parallel_compatible()
+            return
+        with pytest.raises(RuntimeError) as error:
+            attention.assert_tensor_parallel_compatible()
     assert str(error.value) == (
         "Tensor parallelism requires a DTensor-compatible attention "
         "kernel; set attn_kernel=SdpaNaive (the fused flash kernel has "
         "no DTensor sharding strategy)."
     )
-
-
-def test_tensor_parallel_naive_attention_accepts_dtensor_weight(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    attention = Attention.Config(
-        channels_in=8,
-        num_heads=2,
-        channels_head=4,
-        attn_kernel=SdpaNaive.Config(),
-    ).make()
-    monkeypatch.setattr("priml.model.attention.attention.DTensor", nn.Parameter)
-
-    attention.assert_tensor_parallel_compatible()
 
 
 def test_self_attention_split_qkv_projection() -> None:
@@ -684,25 +695,253 @@ def test_forward_forwards_each_attention_argument(
 
 
 @pytest.mark.parametrize(
-    ("config", "match"),
+    ("extents", "match"),
     [
-        (Attention.Config(), "Need at least two"),
-        (Attention.Config(channels_in=15, num_heads=2), "not divisible by num_heads"),
         (
-            Attention.Config(channels_in=15, num_heads=-1, channels_head=8),
-            "not divisible by channels_head",
+            (-1, 8, -1),
+            "Need at least two of channels_in=-1, num_heads=8, channels_head=-1.",
+        ),
+        (
+            (-1, -1, 8),
+            "Need at least two of channels_in=-1, num_heads=-1, channels_head=8.",
+        ),
+        (
+            (15, 2, -1),
+            (
+                "channels_in=15 not divisible by num_heads=2; set channels_head "
+                "explicitly."
+            ),
+        ),
+        (
+            (15, -1, 8),
+            (
+                "channels_in=15 not divisible by channels_head=8; set num_heads "
+                "explicitly."
+            ),
+        ),
+        (
+            (1, -1, 8),
+            "channels_in=1 not divisible by channels_head=8; set num_heads explicitly.",
         ),
     ],
 )
 def test_self_attention_invalid_head_geometry_prints_before_make_rejects(
-    config: Attention.Config,
+    extents: tuple[int, int, int],
     match: str,
 ) -> None:
+    """``_validate_head_dims`` names what is missing, a width of one included."""
+    config = Attention.Config()
+    config.channels_in, config.num_heads, config.channels_head = extents
     rendered = config.pformat(hide_default_values=False)
 
     assert "Attention.Config" in rendered
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match=f"^{re.escape(match)}$"):
         config.make()
+
+
+@pytest.mark.parametrize(
+    ("given", "inferred"),
+    [
+        ((-1, 0, 4), (-1, 0, 4)),
+        ((-1, 1, 4), (4, 1, 4)),
+        ((-1, 4, 0), (-1, 4, 0)),
+        ((-1, 4, 1), (4, 4, 1)),
+        ((1, 1, -1), (1, 1, 1)),
+        ((8, 0, -1), (8, 0, -1)),
+        ((8, 1, -1), (8, 1, 8)),
+        ((1, -1, 1), (1, 1, 1)),
+        ((8, -1, 0), (8, -1, 0)),
+        ((8, -1, 1), (8, 8, 1)),
+        ((12, -1, 4), (12, 3, 4)),
+    ],
+)
+def test_finalize_infers_the_one_missing_head_extent_from_two_positive_ones(
+    given: tuple[int, int, int],
+    inferred: tuple[int, int, int],
+) -> None:
+    """``_infer_head_dims`` guards at zero and one; each boundary is a case."""
+    config = AttentionProjections.Config()
+    config.channels_in, config.num_heads, config.channels_head = given
+    config = config.finalize()
+    resolved = (config.channels_in, config.num_heads, config.channels_head)
+    assert resolved == inferred
+    assert all(type(extent) is int for extent in resolved)
+
+
+def test_projection_stage_builds_its_default_projections_from_the_config() -> None:
+    config = AttentionProjections.Config()
+    config.channels_in = 7
+    config.num_heads = 2
+    config.channels_head = 3
+    config.depth_index = ((1, 4),)
+    config.init_weight = nn.init.ones_
+    config.split_qkv_projection = True
+    module = config.make()
+    assert module.split_qkv_projection is True
+    for projection, shard in (
+        (module.proj_qkv, "colwise"),
+        (module.proj_out, "rowwise"),
+    ):
+        assert isinstance(projection, (EnsembleLinear, Linear))
+        assert projection.shard == shard
+        assert projection.depth_index == ((1, 4),)
+        assert torch.equal(projection.weight, torch.ones_like(projection.weight))
+
+
+class _RecordingKernel:
+    """A kernel that keeps what it is called with and returns the queries."""
+
+    class Config(Fig["_RecordingKernel"]):
+        """No fields: the kernel only records."""
+
+    def __init__(self, config: Config) -> None:
+        del config
+        self.calls: list[dict[str, object]] = []
+
+    def __call__(self, q: Tensor, k: Tensor, v: Tensor, **kwargs: object) -> Tensor:
+        del v
+        self.calls.append({"q": q, "k": k, **kwargs})
+        return q
+
+
+@pytest.fixture
+def recorded() -> tuple[Attention, list[dict[str, object]]]:
+    """Build a causal attention with dropout; return it and its kernel's calls."""
+    config = Attention.Config()
+    config.channels_in = 8
+    config.num_heads = 2
+    config.channels_head = 4
+    config.causal = True
+    config.dropout = 0.25
+    config.attn_kernel = _RecordingKernel.Config()
+    module = config.make()
+    kernel = module.attn_kernel
+    assert isinstance(kernel, _RecordingKernel)
+    return module, kernel.calls
+
+
+def test_the_kernel_receives_the_training_dropout_unless_the_caller_names_one(
+    recorded: tuple[Attention, list[dict[str, object]]],
+) -> None:
+    module, calls = recorded
+    x = torch.randn(2, 3, 8)
+    module.train()
+    module(x)
+    module.eval()
+    module(x)
+    module(x, dropout_p=0.5)
+    module.train()
+    module(x, dropout_p=0.5)
+    assert [call["dropout_p"] for call in calls] == [0.25, 0.0, 0.5, 0.5]
+
+
+def test_a_cached_chunk_hands_the_kernel_its_window_and_the_mask_it_built(
+    recorded: tuple[Attention, list[dict[str, object]]],
+) -> None:
+    module, calls = recorded
+    x = torch.randn(2, 5, 8)
+    cache = module.alloc_kv_cache(batch=2, max_seq=5)
+    module(x[:, :2], cache=_layer_cache(module, cache))
+    module(x[:, 2:], cache=_layer_cache(module, cache), window=1)
+    prefill, chunk = calls
+    assert prefill["is_causal"] is True
+    assert prefill["attn_mask"] is None
+    assert prefill["window"] == -1
+    q, k = chunk["q"], chunk["k"]
+    assert isinstance(q, Tensor)
+    assert isinstance(k, Tensor)
+    assert k.shape[-3] == 5
+    built = chunk["attn_mask"]
+    assert isinstance(built, Tensor)
+    expected = window_mask(q, k, window=1)
+    assert expected is not None
+    assert torch.equal(built, expected)
+    unwindowed = causal_chunk_mask(q, k)
+    assert isinstance(unwindowed, Tensor)
+    assert not torch.equal(built, unwindowed)
+    assert chunk["is_causal"] is False
+    assert chunk["window"] == 1
+
+
+def test_a_cached_chunk_without_a_window_gets_the_causal_chunk_mask(
+    recorded: tuple[Attention, list[dict[str, object]]],
+) -> None:
+    module, calls = recorded
+    x = torch.randn(2, 5, 8)
+    cache = module.alloc_kv_cache(batch=2, max_seq=5)
+    module(x[:, :2], cache=_layer_cache(module, cache))
+    module(x[:, 2:], cache=_layer_cache(module, cache))
+    chunk = calls[1]
+    q, k = chunk["q"], chunk["k"]
+    assert isinstance(q, Tensor)
+    assert isinstance(k, Tensor)
+    built = chunk["attn_mask"]
+    expected = causal_chunk_mask(q, k)
+    assert isinstance(built, Tensor)
+    assert isinstance(expected, Tensor)
+    assert torch.equal(built, expected)
+
+
+def test_a_cached_single_token_builds_no_mask_and_a_callers_mask_keeps_the_flag(
+    recorded: tuple[Attention, list[dict[str, object]]],
+) -> None:
+    """With one key head per query head the kernel reads the cache, uncopied."""
+    module, calls = recorded
+    x = torch.randn(2, 5, 8)
+    cache = module.alloc_kv_cache(batch=2, max_seq=5)
+    module(x[:, :2], cache=_layer_cache(module, cache))
+    # `Attention._forward` masks only a chunk of several tokens; one token is
+    # the decode step it leaves to the kernel.
+    module(x[:, 2:3], cache=_layer_cache(module, cache))
+    mask = torch.zeros(2, 5)
+    module(x[:, 3:], cache=_layer_cache(module, cache), attn_mask=mask)
+    step, masked = calls[1], calls[2]
+    assert step["attn_mask"] is None
+    assert step["is_causal"] is False
+    keys = step["k"]
+    assert isinstance(keys, Tensor)
+    assert keys.untyped_storage().data_ptr() == cache.k.untyped_storage().data_ptr()
+    assert masked["attn_mask"] is mask
+    assert masked["is_causal"] is True
+
+
+def test_rotary_positions_count_from_the_cache_offset_on_the_inputs_device() -> None:
+    class _RecordingRotary(nn.Module):
+        """A rotary that keeps the positions it is asked for."""
+
+        class Config(Fig["_RecordingRotary"]):
+            channels_head: int = 4
+
+        def __init__(self, config: Config) -> None:
+            del config
+            super().__init__()
+            self.positions: list[Tensor] = []
+
+        @override
+        def forward(self, positions: Tensor, /) -> tuple[Tensor, Tensor]:
+            self.positions.append(positions)
+            return positions, positions
+
+    config = Attention.Config()
+    config.channels_in = 8
+    config.num_heads = 2
+    config.channels_head = 4
+    config.rope = _RecordingRotary.Config()
+    config.rotate = _unrotated
+    module = config.make()
+    rotary = module.rope
+    assert isinstance(rotary, _RecordingRotary)
+    x = torch.randn(2, 5, 8)
+    cache = module.alloc_kv_cache(batch=2, max_seq=5)
+    with torch.device("meta"):
+        module(x[:, :2])
+        module(x[:, :2], cache=_layer_cache(module, cache))
+        module(x[:, 2:], cache=_layer_cache(module, cache))
+    fresh, prefill, chunk = rotary.positions
+    assert fresh.device == prefill.device == chunk.device == x.device
+    assert fresh.tolist() == [0, 1]
+    assert prefill.tolist() == [0, 1]
+    assert chunk.tolist() == [2, 3, 4]
 
 
 def test_self_attention_inner_width_differs_from_residual():
@@ -994,25 +1233,6 @@ def test_self_attention_with_naive_kernel():
     assert out.shape == (2, 8, 64)
 
 
-def test_attention_cost_forwards_the_bus_to_the_kernel() -> None:
-    finalized = (
-        Attention.Config(
-            channels_in=16,
-            num_heads=2,
-            channels_head=8,
-            attn_kernel=Flash4Attention.Config(),
-        )
-        .copy_tree()
-        .finalize()
-    )
-    full = finalized.cost(seq_len=8, batch_size=1, dtype=None)
-    windowed = finalized.cost(seq_len=8, batch_size=1, dtype=None, window=2)
-    assert (
-        windowed["flops", "primal", "matmul"].sum()
-        < full["flops", "primal", "matmul"].sum()
-    )
-
-
 @pytest.mark.parametrize("configured", [False, True])
 def test_causal_override_decides_both_flag_and_chunk_mask(configured: bool) -> None:
     """A cached chunk under ``is_causal`` matches a config with that causal policy."""
@@ -1152,155 +1372,67 @@ def test_projection_stage_width_error_names_the_owner() -> None:
         cfg.make()
 
 
-def test_self_attention_cost_is_projections_plus_scores() -> None:
-    """Projections follow the matrix rule; scores scale with seq_len, not params."""
+def test_self_attention_traces_and_places_on_an_accelerator() -> None:
     config = Attention.Config(
         channels_in=16,
         num_heads=2,
         channels_head=8,
         attn_kernel=SdpaNaive.Config(),
     )
-    model_cost = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 32, 16, requires_grad=True),
-        seq_len=32,
-        batch_size=2,
-        dtype=None,
-    )
-    kernel = attention_kernel_cost(seq_len=32, dtype=None, num_heads=2, channels_head=8)
-    qkv = 16 * 8 * (2 + 2 + 2)
-    out = 16 * 16
-    assert (
-        kernel["flops", "primal", "matmul"].sum() == 4 * 2 * 32 * 8 * 32
-    )  # QK^T and PV, per head-row.
-    assert model_cost.params == qkv + out
-    assert (
-        model_cost["flops", "primal", "matmul"].sum()
-        == 4 * 32 * (qkv + out) + 2 * kernel["flops", "primal", "matmul"].sum()
-    )
-    assert model_cost["flops", "adjoint", "matmul"].sum() == (
-        8 * 32 * (qkv + out) + 2 * kernel["flops", "adjoint", "matmul"].sum()
-    )
-    assert model_cost.bytes_state == 4 * 2 * 2 * 8
+    x = torch.randn(2, 32, 16, requires_grad=True)
+    module = config.make()
+    assert cost(config, x).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, x)
 
 
-def test_attention_projections_cost_is_its_projections_and_slots() -> None:
-    """No kernel here: fused QKV plus the output map, then the injected norms."""
-    config = AttentionProjections.Config(
-        channels_in=16,
-        num_heads=2,
-        channels_head=8,
-        norm_qk=RMSNorm.Config(elementwise_affine=True),
-        share_qk_norm=False,
-        norm_out=RMSNorm.Config(elementwise_affine=True),
-    )
-    finalized = config.copy_tree().finalize()
-    model_cost = finalized.cost(seq_len=32, batch_size=1, dtype=None)
-    qkv = matmul_cost(channels_in=16, channels_out=8, bias=False, rows=32)
-    out = matmul_cost(channels_in=16, channels_out=16, bias=False, rows=32)
-    norm_qk = cost(finalized.norm_qk, seq_len=32, batch_size=2, dtype=None)
-    norm_out = cost(finalized.norm_out, seq_len=32, batch_size=1, dtype=None)
-    assert model_cost["flops", "primal", "matmul"].sum() == (
-        6 * qkv["flops", "primal", "matmul"].sum()
-        + out["flops", "primal", "matmul"].sum()
-    )
-    assert (
-        model_cost.params
-        == 6 * qkv.params + out.params + 2 * norm_qk.params + norm_out.params
-    )
-    assert model_cost.params == sum(p.numel() for p in config.make().parameters())
-    # Two concrete norm invocations (q and k), plus one output invocation.
-    assert model_cost["flops", "primal", "elementwise"].sum() == (
-        2 * norm_qk["flops", "primal", "elementwise"].sum()
-        + norm_out["flops", "primal", "elementwise"].sum()
-    )
-    assert model_cost.bytes_state == 0
+def test_finalize_takes_the_input_width_from_the_output_width_before_the_heads() -> (
+    None
+):
+    config = AttentionProjections.Config()
+    config.channels_out = 12
+    config.num_heads = 3
+    config = config.finalize()
+    assert (config.channels_in, config.channels_head) == (12, 4)
 
 
-def test_rank_two_cross_attention_costs_the_injected_projection_calls() -> None:
-    config = Attention.Config(channels_in=8, num_heads=2, channels_head=4)
-    config.proj_qkv = Linear.Config(channels_in=8, channels_out=16, bias=True)
-    config.proj_out = Linear.Config(channels_in=8, channels_out=8, bias=True)
-    config.attn_kernel = SdpaNaive.Config()
-
-    model_cost = config.finalize().cost(
-        seq_len=3,
-        memory_len=5,
-        batch_size=2,
-        dtype=None,
-    )
-
-    qkv = 2 * 3 * 8 * 16 + 2 * 5 * 8 * 16
-    output = 2 * 3 * 8 * 8
-    assert model_cost["flops", "primal", "matmul"].sum() >= qkv + output
-    assert model_cost.params == 16 * 8 + 16 + 8 * 8 + 8
-
-
-def test_gqa_cost_caches_only_kv_heads() -> None:
-    config = Attention.Config(
-        channels_in=16,
-        num_heads=4,
-        channels_head=4,
-        num_heads_kv=2,
-    )
-    cost = config.copy_tree().finalize().cost(seq_len=8, batch_size=1, dtype=None)
-    assert cost.bytes_state == 4 * 2 * 2 * 4
-    assert cost.params == sum(p.numel() for p in config.make().parameters())
+def test_finalize_sizes_an_unset_output_projection_and_keeps_a_set_one() -> None:
+    config = AttentionProjections.Config()
+    config.channels_in = 7
+    config.num_heads = 3
+    config.channels_head = 4
+    config.proj_out = Linear.Config()
+    unset = config.copy_tree().finalize().proj_out
+    assert isinstance(unset, Linear.Config)
+    assert (unset.channels_in, unset.channels_out) == (12, 7)
+    config.proj_out = Linear.Config()
+    config.proj_out.channels_in = 5
+    config.proj_out.channels_out = 9
+    explicit = config.copy_tree().finalize().proj_out
+    assert isinstance(explicit, Linear.Config)
+    assert (explicit.channels_in, explicit.channels_out) == (5, 9)
 
 
 @pytest.mark.parametrize("seq_len", [1, 6])
-def test_cached_step_cost_matches_torch(seq_len: int) -> None:
+def test_cached_step_traces_and_places_on_an_accelerator(seq_len: int) -> None:
     """Queries after a filled cache attend to every cached key and their own.
 
     ``seq_len=1`` is one decode step, which emits one token; 6 is a chunk.
     The heads are grouped, so the kernel reads the keys the forward repeats.
     """
-    assert_cost_matches_torch(
-        Attention.Config(
-            channels_in=7,
-            num_heads=4,
-            num_heads_kv=2,
-            channels_head=5,
-            attn_kernel=SdpaNaive.Config(),
-        ),
-        build_input=lambda: torch.randn(3, seq_len, 7, requires_grad=True),
-        run=partial(_step_after_cache, context_len=9),
-        seq_len=seq_len,
-        batch_size=3,
-        dtype=None,
-        context_len=9,
+    config = Attention.Config(
+        channels_in=7,
+        num_heads=4,
+        num_heads_kv=2,
+        channels_head=5,
+        attn_kernel=SdpaNaive.Config(),
     )
+    x = torch.randn(3, seq_len, 7, requires_grad=True)
+    module = config.make()
+    assert cost(config, x).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, x, partial(_step_after_cache, context_len=9))
 
 
-def test_transformer_cost_hands_context_len_to_every_attention() -> None:
-    config = Transformer.Config(
-        channels_in=8,
-        num_layers=3,
-        block=TransformerBlock.Config(
-            attn=Attention.Config(num_heads=2, channels_head=4),
-        ),
-    )
-    finalized = config.copy_tree().finalize()
-    step, fresh = (
-        finalized.cost(seq_len=1, batch_size=1, dtype=None, context_len=context_len)
-        for context_len in (5, 0)
-    )
-    reach, own = (
-        attention_kernel_cost(
-            seq_len=keys,
-            rows=1,
-            dtype=None,
-            num_heads=2,
-            channels_head=4,
-        )
-        for keys in (6, 1)
-    )
-    assert step["flops", "matmul"].sum() - fresh["flops", "matmul"].sum() == 3 * (
-        reach["flops", "matmul"].sum() - own["flops", "matmul"].sum()
-    )
-
-
-def test_attention_cost_counts_its_norms_and_rotary() -> None:
+def test_attention_with_norms_and_rotary_traces_and_places() -> None:
     config = Attention.Config(
         channels_in=16,
         num_heads=2,
@@ -1310,79 +1442,10 @@ def test_attention_cost_counts_its_norms_and_rotary() -> None:
         rope=RoPE.Config(channels_head=8),
         attn_kernel=SdpaNaive.Config(),
     )
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 8, 16, requires_grad=True),
-        seq_len=8,
-        batch_size=2,
-        dtype=None,
-    )
-
-
-def test_attention_projection_counts_weights_once_and_scales_itemsize() -> None:
-    config = Attention.Config()
-    config.channels_in = 8
-    config.num_heads = 2
-    config.channels_head = 4
-    config.rope = RoPE.Config(4)
-    config = config.copy_tree().finalize()
-    one = config.cost(seq_len=8, batch_size=1, dtype=torch.bfloat16)
-    batch = config.cost(seq_len=8, batch_size=4, dtype=torch.bfloat16)
-    assert (
-        4 * one["bytes", "primal", "matmul"].sum()
-        - batch["bytes", "primal", "matmul"].sum()
-        == 3 * torch.bfloat16.itemsize * one.params
-    )
-    assert batch.bytes_state == 2 * 2 * 2 * 4
-    wide = config.cost(seq_len=8, batch_size=4, dtype=None)
-    assert (
-        wide["bytes", torch.float32].sum() == batch["bytes", torch.bfloat16].sum() * 2
-    )
-    assert wide.bytes_state == batch.bytes_state * 2
-
-
-def test_independent_qk_norms_read_each_owned_scale_once_per_batch() -> None:
-    config = AttentionProjections.Config()
-    config.channels_in = 8
-    config.num_heads = 2
-    config.num_heads_kv = 1
-    config.norm_qk = RMSNorm.Config()
-    config.norm_qk.elementwise_affine = True
-    shared = (
-        config.copy_tree()
-        .finalize()
-        .cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    )
-    config.share_qk_norm = False
-    separate = (
-        config.copy_tree()
-        .finalize()
-        .cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    )
-    assert (
-        separate["bytes", "primal", "elementwise"].sum()
-        - shared["bytes", "primal", "elementwise"].sum()
-        == torch.bfloat16.itemsize * 4
-    )
-
-
-@pytest.mark.parametrize("split", [False, True])
-def test_qkv_traffic_reads_input_per_projection_not_per_head(split: bool) -> None:
-    config = AttentionProjections.Config()
-    config.channels_in = 8
-    config.num_heads = 2
-    config.num_heads_kv = 1
-    config.split_qkv_projection = split
-    actual = (
-        config.copy_tree()
-        .finalize()
-        .cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    )
-    qkv_heads = (2, 1, 1) if split else (2 + 2 * 1,)
-    qkv = sum(4 * (8 + heads * 4) + 8 * heads * 4 for heads in qkv_heads)
-    output = 4 * (8 + 8) + 8 * 8
-    assert actual["bytes", "primal", "matmul"].sum() == 2 * (qkv + output)
-    assert actual["bytes", "adjoint", "matmul"].sum() == 4 * (qkv + output)
+    x = torch.randn(2, 8, 16, requires_grad=True)
+    module = config.make()
+    assert cost(config, x).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, x)
 
 
 def test_attention_to_a_memory_of_x_is_self_attention() -> None:
@@ -1436,8 +1499,29 @@ def test_a_mask_leaves_out_the_memory_it_excludes(
 def test_attention_to_a_memory_refuses_causality_and_rotary(
     config: Attention.Config,
 ) -> None:
-    with pytest.raises(ValueError, match="memory"):
+    refusal = (
+        r"^Attention to a memory takes no causal mask, window, rotary embedding "
+        r"or cache\.$"
+    )
+    with pytest.raises(ValueError, match=refusal):
         config.make()(torch.randn(2, 4, 8), memory=torch.randn(2, 6, 8))
+
+
+def test_attention_to_a_memory_refuses_rotary_factors_or_a_cache_alone() -> None:
+    config = Attention.Config()
+    config.channels_in = 8
+    config.num_heads = 2
+    attention = config.make()
+    state = attention.alloc_kv_cache(batch=2, max_seq=4)
+    x, memory = torch.randn(2, 4, 8), torch.randn(2, 6, 8)
+    refusal = (
+        r"^Attention to a memory takes no causal mask, window, rotary embedding "
+        r"or cache\.$"
+    )
+    with pytest.raises(ValueError, match=refusal):
+        attention(x, memory=memory, cos_sin=(torch.ones(4, 2), torch.zeros(4, 2)))
+    with pytest.raises(ValueError, match=refusal):
+        attention(x, memory=memory, cache=_layer_cache(attention, state))
 
 
 # A block forwards its keyword messages to every attention, so a window or a causal
@@ -1450,7 +1534,11 @@ def test_attention_to_a_memory_refuses_a_window_or_a_causal_call(
     is_causal: bool,
 ) -> None:
     attention = Attention.Config(channels_in=8, num_heads=2).make()
-    with pytest.raises(ValueError, match="memory"):
+    refusal = (
+        r"^Attention to a memory takes no causal mask, window, rotary embedding "
+        r"or cache\.$"
+    )
+    with pytest.raises(ValueError, match=refusal):
         attention(
             torch.randn(2, 4, 8),
             memory=torch.randn(2, 6, 8),
@@ -1469,9 +1557,11 @@ def test_attention_to_a_memory_accepts_an_unbounded_window() -> None:
 
 
 @pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_projections_read_the_query_heads_and_the_key_value_heads(
     *,
     bias: bool,
+    dtype: torch.dtype,
 ) -> None:
     attention = Attention.Config(
         channels_in=7,
@@ -1480,18 +1570,38 @@ def test_projections_read_the_query_heads_and_the_key_value_heads(
         channels_head=8,
         bias=bias,
     ).make()
-    weight, shift = attention.proj_qkv.weight, attention.proj_qkv.bias
+    shift = attention.proj_qkv.bias
     if shift is None:
         shift = torch.zeros(12, 8)
     else:
         nn.init.normal_(shift)
-    x, memory = torch.randn(2, 4, 7), torch.randn(2, 5, 7)
+    weight, shift = attention.proj_qkv.weight.to(dtype), shift.to(dtype)
+    x, memory = torch.randn(2, 4, 7, dtype=dtype), torch.randn(2, 5, 7, dtype=dtype)
     on_x = torch.einsum("...c,edc->...ed", x, weight) + shift
     on_memory = torch.einsum("...c,edc->...ed", memory, weight) + shift
+    q = attention.project_queries(x)
     k, v = attention.project_memory(memory)
-    torch.testing.assert_close(attention.project_queries(x), on_x[..., :6, :])
+    assert q.dtype == k.dtype == v.dtype == dtype
+    torch.testing.assert_close(q, on_x[..., :6, :])
     torch.testing.assert_close(k, on_memory[..., 6:9, :])
     torch.testing.assert_close(v, on_memory[..., 9:, :])
+    lone_k, lone_v = attention.project_memory(memory[0])
+    torch.testing.assert_close(lone_k, k[0])
+    torch.testing.assert_close(lone_v, v[0])
+
+
+def test_biased_projections_of_a_half_precision_input_stay_half_precision() -> None:
+    config = Attention.Config()
+    config.channels_in = 7
+    config.num_heads = 6
+    config.num_heads_kv = 3
+    config.channels_head = 8
+    config.bias = True
+    attention = config.make()
+    x = torch.randn(2, 4, 7, dtype=torch.float16)
+    k, v = attention.project_memory(x)
+    assert attention.project_queries(x).dtype == torch.float16
+    assert k.dtype == v.dtype == torch.float16
 
 
 def test_memory_attention_attends_projected_queries_to_projected_memory() -> None:
@@ -1521,45 +1631,20 @@ def test_memory_attention_attends_projected_queries_to_projected_memory() -> Non
 
 
 @pytest.mark.parametrize("share_qk_norm", [False, True])
-def test_cross_attention_cost_matches_torch(*, share_qk_norm: bool) -> None:
+def test_cross_attention_traces_and_places_on_an_accelerator(
+    *,
+    share_qk_norm: bool,
+) -> None:
     config = Attention.Config(channels_in=8, num_heads=2, num_heads_kv=1, bias=True)
     config.norm_qk = RMSNorm.Config(elementwise_affine=True)
     config.share_qk_norm = share_qk_norm
-    # Torch's FLOP counter sees the naive kernel's matmuls, not fused SDPA's.
     config.attn_kernel = SdpaNaive.Config()
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: (
-            torch.randn(2, 3, 8, requires_grad=True),
-            torch.randn(2, 5, 8, requires_grad=True),
-        ),
-        run=_attend_to_memory,
-        seq_len=3,
-        batch_size=2,
-        dtype=None,
-        memory_len=5,
-    )
-
-
-def test_cross_attention_cost_carries_no_cache_and_no_rotary() -> None:
-    """Attention to a memory refuses a cache and a rotary embedding.
-
-    So its cost holds no per-token state, and a ``rope`` slot adds no work.
-    """
-    config = Attention.Config(channels_in=24, num_heads=4, num_heads_kv=2)
-    plain = (
-        config.copy_tree()
-        .finalize()
-        .cost(seq_len=3, batch_size=5, dtype=None, memory_len=7)
-    )
-    config.rope = RoPE.Config(channels_head=6)
-    rotary = (
-        config.copy_tree()
-        .finalize()
-        .cost(seq_len=3, batch_size=5, dtype=None, memory_len=7)
-    )
-    assert plain.bytes_state == 0
-    assert rotary == plain
+    x = torch.randn(2, 3, 8, requires_grad=True)
+    memory = torch.randn(2, 5, 8, requires_grad=True)
+    module = config.make()
+    traced = cost(config, x, keywords={"memory": memory})
+    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, (x, memory), _attend_to_memory)
 
 
 # ``reference=True`` forces the same mask the module would build on its own, by

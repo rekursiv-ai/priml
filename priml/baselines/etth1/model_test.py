@@ -10,13 +10,15 @@ import pytest
 import torch
 
 from priml.baselines.etth1.model import (
+    MeanLinear,
     MovingAverage,
     ReferenceLinear,
     SeriesDecomposition,
 )
 from priml.baselines.etth1.testing import golden_record, model_record, tiny_config
+from priml.cost import cost
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import mismatches, read_tensors
 
 
@@ -53,8 +55,18 @@ def test_model_golden_detects_one_ulp_change() -> None:
 def test_moving_average_rejects_invalid_width(kernel_size: int) -> None:
     cfg = MovingAverage.Config()
     cfg.kernel_size = kernel_size
-    with pytest.raises(ValueError, match="positive and odd"):
+    with pytest.raises(
+        ValueError,
+        match=r"^Moving-average kernel_size must be positive and odd\.$",
+    ):
         cfg.make()
+
+
+def test_a_one_wide_moving_average_returns_its_input() -> None:
+    cfg = MovingAverage.Config()
+    cfg.kernel_size = 1
+    x = torch.arange(2 * 5 * 4, dtype=torch.float32).reshape(2, 5, 4)
+    assert torch.equal(cfg.make()(x), x)
 
 
 def test_endpoint_padding_and_gradient() -> None:
@@ -77,20 +89,34 @@ def test_endpoint_padding_and_gradient() -> None:
     assert torch.equal(torch.autograd.grad(actual.sum(), x)[0], torch.ones_like(x))
 
 
-def test_cost_counts_actual_projections_and_inactive_decoder() -> None:
-    cfg = tiny_config().model
-    result = assert_cost_matches_torch(
-        cfg,
-        build_input=lambda: torch.randn(2, 5, 4, requires_grad=True),
-        seq_len=5,
-        batch_size=2,
-        dtype=torch.float32,
-    )
-    assert result.params == 3 * (5 + 1) * 3
-    assert result.params_active == 2 * (5 + 1) * 3
-    assert result["flops", "primal", "matmul"].sum() == 2 * 2 * (2 * 4) * 5 * 3
-    with pytest.raises(ValueError, match="sequence length"):
-        cfg.cost(seq_len=6, batch_size=2, dtype=torch.float32)
+def test_moving_average_traces_on_meta_and_keeps_its_devices() -> None:
+    config = MovingAverage.Config()
+    config.kernel_size = 3
+    x = torch.randn(2, 5, 4, requires_grad=True)
+    model = config.make()
+    assert cost(config, x).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, x)
+
+
+@pytest.mark.parametrize("config", [ReferenceLinear.Config(), MeanLinear.Config()])
+def test_projection_traces_on_meta_and_keeps_its_devices(
+    config: ReferenceLinear.Config,
+) -> None:
+    config = config.copy_tree()
+    config.channels_in = 5
+    config.channels_out = 3
+    x = torch.randn(2, 4, 5, requires_grad=True)
+    model = config.make()
+    assert cost(config, x).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, x)
+
+
+def test_dlinear_traces_on_meta_and_keeps_its_devices() -> None:
+    config = tiny_config().model
+    x = torch.randn(2, 5, 4, requires_grad=True)
+    model = config.make()
+    assert cost(config, x).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, x)
 
 
 def _sum_decomposition(model: nn.Module, x: Tensor) -> Tensor:
@@ -98,25 +124,39 @@ def _sum_decomposition(model: nn.Module, x: Tensor) -> Tensor:
     return seasonal + trend
 
 
-def test_decomposition_cost_has_no_parameters_or_matmuls() -> None:
-    result = assert_cost_matches_torch(
-        SeriesDecomposition.Config(),
-        build_input=lambda: torch.randn(2, 5, 4, requires_grad=True),
-        run=_sum_decomposition,
-        seq_len=5,
-        batch_size=2,
-        channels=4,
-        dtype=torch.float32,
-    )
-    assert result.params == 0
-    assert result["flops", "primal"].sum() == 2 * 5 * 4 * (25 + 1)
+def test_decomposition_traces_on_meta_and_keeps_its_devices() -> None:
+    config = SeriesDecomposition.Config()
+    x = torch.randn(2, 5, 4, requires_grad=True)
+    model = config.make()
+    assert cost(config, x).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, x, _sum_decomposition)
 
 
-def test_model_rejects_empty_history() -> None:
+@pytest.mark.parametrize("field", ["seq_len", "pred_len", "channels"])
+def test_model_rejects_an_empty_dimension(field: str) -> None:
     cfg = tiny_config().model
-    cfg.seq_len = 0
-    with pytest.raises(ValueError, match="must be positive"):
+    setattr(cfg, field, 0)
+    with pytest.raises(
+        ValueError,
+        match=r"^Sequence length, forecast horizon, and channels must be positive\.$",
+    ):
         cfg.make()
+
+
+def test_model_accepts_unit_dimensions_and_keeps_its_geometry() -> None:
+    cfg = tiny_config().model
+    decomposition = cfg.decomposition
+    assert isinstance(decomposition, SeriesDecomposition.Config)
+    average = decomposition.moving_average
+    assert isinstance(average, MovingAverage.Config)
+    average.kernel_size = 1
+    cfg.seq_len = cfg.pred_len = cfg.channels = 1
+    model = cfg.make()
+    assert (model.seq_len, model.pred_len, model.channels) == (1, 1, 1)
+    # DLinear.__init__ admits one step, one horizon, and one channel.
+    assert model(torch.zeros(2, 1, 1)).shape == (2, 1, 1)
+    sized = tiny_config().model.make()
+    assert (sized.seq_len, sized.pred_len, sized.channels) == (5, 3, 4)
 
 
 class DoubleAverage(MovingAverage):
@@ -133,7 +173,7 @@ class AlternateDecomposition(SeriesDecomposition):
         pass
 
 
-def test_model_uses_injected_children_and_their_costs() -> None:
+def test_model_uses_injected_children() -> None:
     cfg = tiny_config().model
     decomposition = cfg.decomposition = AlternateDecomposition.Config()
     average = decomposition.moving_average = DoubleAverage.Config()
@@ -153,9 +193,6 @@ def test_model_uses_injected_children_and_their_costs() -> None:
         assert layer.bias is None
         assert layer.in_features == 5
         assert layer.out_features == 3
-    assert (
-        resolved.cost(seq_len=5, batch_size=2, dtype=torch.float32).params == 3 * 5 * 3
-    )
     media = torch.arange(2 * 5 * 4, dtype=torch.float32).reshape(2, 5, 4)
     trend = model.decomposition.moving_average(media)
     expected = cast(Tensor, model.seasonal((media - trend).permute(0, 2, 1))) + cast(

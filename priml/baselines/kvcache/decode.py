@@ -20,15 +20,16 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
+import copy
 import logging
 import math
 import statistics
 import time
 
 from configgle import Fig
-from torch import Tensor
+from torch import Tensor, nn
 
 import torch
 
@@ -57,6 +58,7 @@ __all__ = [
     "CacheAllocator",
     "DecodeBenchmark",
     "DecodeReport",
+    "DecodeStep",
     "decoder",
     "greedy_decode",
     "token_agreement",
@@ -300,21 +302,40 @@ class DecodeBenchmark:
             step_sec=step_sec,
             kv_bytes_per_token=kv_bytes // (batch * max_seq),
             kv_bytes=kv_bytes,
-            decode_cost=sum(
-                (
-                    cost(
-                        cfg.model,
-                        seq_len=1,
-                        batch_size=batch,
-                        dtype=cfg.dtype,
-                        context_len=cfg.prompt_len + step,
-                    )
-                    for step in range(cfg.num_decode_steps)
-                ),
-                Cost(),
-            ).only("primal"),
+            decode_cost=self._decode_cost(tokens[:, -1:]),
             tokens=tokens.cpu(),
             seed=self.seed,
+        )
+
+    # A step's cost is affine in its context ``L`` (attention reads ``L`` keys), so two
+    # traces give ``c(L) = c(L0) + (L - L0) (c(L0 + 1) - c(L0))`` and the steps sum in
+    # closed form.
+    def _decode_cost(self, token: Tensor) -> Cost:
+        """Forward cost of every decode step, each at its own context."""
+        cfg = self.config
+        step = DecodeStep.Config(model=cfg.model, dtype=cfg.dtype)
+        first, second = (
+            cost(
+                step,
+                token,
+                _cache_at(
+                    cfg.allocate_cache,
+                    self.model,
+                    batch=len(cfg.prompts),
+                    context=cfg.prompt_len + offset,
+                    device=self.prompt.device,
+                ),
+            ).only("primal")
+            for offset in (0, 1)
+        )
+        steps = cfg.num_decode_steps
+        growth = steps * (steps - 1) // 2
+        return Cost(
+            cells={
+                key: steps * first.cells.get(key, 0)
+                + growth * (second.cells.get(key, 0) - first.cells.get(key, 0))
+                for key in first.cells.keys() | second.cells.keys()
+            },
         )
 
     def run(self, *args: str) -> None:
@@ -360,6 +381,34 @@ class DecodeBenchmark:
             )
 
 
+class DecodeStep(nn.Module):
+    """One greedy decode step of a model over a cache holding a given context."""
+
+    class Config(Fig["DecodeStep"]):
+        model: Transformer.Config = field(default_factory=decoder)
+        """The decoder."""
+
+        dtype: torch.dtype = torch.bfloat16
+        """Weight and activation dtype, as the benchmark casts the model."""
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        self.model = config.model.make().to(dtype=config.dtype)
+
+    @override
+    def forward(self, token: Tensor, cache: dict[DepthIndex, object]) -> Tensor:
+        """Return the logits of ``token`` read against a copy of ``cache``.
+
+        Each call writes into a fresh copy at the cache's own length, so
+        repeated calls (a tracer's warm-up, then its count) see one context.
+        Like :func:`greedy_decode` it takes no gradient: a decode kernel such
+        as ``Fp4TritonAttention`` has no backward to trace.
+        """
+        fresh = {key: copy.copy(state) for key, state in cache.items()}
+        with torch.no_grad():
+            return self.model(token, cache=fresh)
+
+
 def token_agreement(control: Tensor, candidate: Tensor) -> float:
     """Fraction of positions two greedy token streams take the same token.
 
@@ -391,6 +440,22 @@ def _synchronize(device: torch.device) -> None:
     """Wait for ``device``'s queued kernels; the CPU has none."""
     if device.type != "cpu":
         torch.accelerator.synchronize(device)
+
+
+def _cache_at(
+    allocate: CacheAllocator,
+    model: Transformer,
+    *,
+    batch: int,
+    context: int,
+    device: torch.device,
+) -> dict[DepthIndex, object]:
+    """Allocate a cache with room for one more token, holding ``context`` tokens."""
+    cache = allocate(model, batch=batch, max_seq=context + 1, device=device)
+    for state in cache.values():
+        assert isinstance(state, KVCache)
+        state.length = state.seen = context
+    return cache
 
 
 def _cache_bytes(cache: dict[DepthIndex, object]) -> int:

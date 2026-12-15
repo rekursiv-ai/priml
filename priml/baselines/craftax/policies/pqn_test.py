@@ -21,8 +21,7 @@ from priml.baselines.craftax.policies.pqn import (
 )
 from priml.baselines.craftax.rollout import TorchPhiloxSampler
 from priml.cost import cost
-from priml.model.norm import BatchRenorm, LayerNorm
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -36,11 +35,7 @@ TIME: Final = 4
 
 
 def _model() -> RecurrentQNetwork:
-    config = RecurrentQNetwork.Config()
-    config.observation_size = OBSERVATION
-    config.num_actions = ACTIONS
-    config.channels_hidden = WIDTH
-    return config.make()
+    return _tiny().make()
 
 
 # The feature is one id per row: ``PreviousAction``'s width.
@@ -237,6 +232,41 @@ def test_training_renormalizes_by_the_whole_window_and_inference_by_the_running_
     )
 
 
+def test_a_float64_network_reads_fp32_observations_and_its_auxiliary_loss_stays_fp32() -> (
+    None
+):
+    """The env writes fp32; both forwards round the observations to the weights' dtype."""
+    model = _model().double()
+    observations = torch.randn(ENVS, TIME, OBSERVATION)
+    state = model.initial_state(ENVS).double()
+    decoded, _, auxiliary = model.forward_sequence(
+        observations,
+        state,
+        torch.zeros(ENVS, TIME),
+        features=_previous(ENVS, TIME),
+    )
+    assert decoded.dtype == torch.float64
+    assert auxiliary.dtype == torch.float32
+    stepped, _ = model.forward_fused(
+        observations[:, 0],
+        state,
+        None,
+        features=_previous(ENVS),
+    )
+    assert stepped.dtype == torch.float64
+    # Integer observations are rounded too: the renormalization needs floats.
+    counts = torch.randint(0, 3, (ENVS, TIME, OBSERVATION))
+    window, _, _ = model.forward_sequence(
+        counts,
+        state,
+        torch.zeros(ENVS, TIME),
+        features=_previous(ENVS, TIME),
+    )
+    assert window.dtype == torch.float64
+    step, _ = model.forward_fused(counts[:, 0], state, None, features=_previous(ENVS))
+    assert step.dtype == torch.float64
+
+
 def test_gradients_reach_every_parameter() -> None:
     model = _model()
     decoded, _, _ = model.forward_sequence(
@@ -283,78 +313,45 @@ def test_a_missing_previous_action_is_refused() -> None:
         )
 
 
-def _stepped(model: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-    """Take one recurrent step from a carried state; reduce the fused rows."""
-    observations, hidden, cell = inputs
+def _windowed(model: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
+    """Run the learner's window from a carried state; reduce the fused rows."""
+    observations, state = inputs
     assert isinstance(model, RecurrentQNetwork)
-    decoded, _ = model.forward_fused(
+    envs, time = observations.shape[:2]
+    decoded, _, _ = model.forward_sequence(
         observations,
-        torch.stack((hidden, cell)),
-        None,
-        features=_previous(observations.shape[0]),
+        state,
+        torch.zeros(envs, time, device=observations.device),
+        features=_previous(envs, time).to(observations.device),
     )
     return decoded.sum()
 
 
-def test_the_cost_matches_torch_and_prices_the_lstm_step() -> None:
-    """One token is one recurrent step of one worker.
-
-    Both carried tensors have gradients, as at every step after a window's
-    first, so torch counts the state-side gate matmul's full adjoint.
-    """
+def _tiny() -> RecurrentQNetwork.Config:
+    """Return the network at test size: 7 inputs, an LSTM of 6, 5 actions."""
     config = RecurrentQNetwork.Config()
     config.observation_size = OBSERVATION
     config.num_actions = ACTIONS
     config.channels_hidden = WIDTH
-    analytical = assert_cost_matches_torch(
+    return config
+
+
+def test_the_window_is_placed_and_the_step_traces() -> None:
+    config = _tiny()
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    traced = cost(
         config,
-        build_input=lambda: (
-            torch.randn(ENVS, OBSERVATION),
-            torch.randn(ENVS, WIDTH, requires_grad=True),
-            torch.randn(ENVS, WIDTH, requires_grad=True),
-        ),
-        seq_len=1,
-        batch_size=ENVS,
-        dtype=None,
-        run=_stepped,
+        torch.randn(ENVS, OBSERVATION),
+        torch.randn(2, ENVS, WIDTH),
+        _previous(ENVS),
     )
-    gates = 4 * WIDTH * (WIDTH + ACTIONS) + 4 * WIDTH * WIDTH
-    weights = OBSERVATION * WIDTH + gates + WIDTH * ACTIONS
-    biases = WIDTH + 2 * 4 * WIDTH + ACTIONS
-    renorm = BatchRenorm.Config()
-    renorm.channels_in = OBSERVATION
-    norms = cost(renorm, seq_len=1, batch_size=ENVS, dtype=None) + cost(
-        LayerNorm.Config(WIDTH, elementwise_affine=True),
-        seq_len=1,
-        batch_size=ENVS,
-        dtype=None,
+    assert traced.params == params
+    assert_forward_placed(
+        module,
+        (torch.randn(ENVS, TIME, OBSERVATION), torch.randn(2, ENVS, WIDTH)),
+        _windowed,
     )
-    assert analytical.params == weights + biases + norms.params
-    assert analytical["flops", "primal", "matmul"].sum() == ENVS * 2 * weights
-    # The one-hot previous action is written, not computed.
-    assert analytical["bytes", "primal", "selection"].sum() == 4 * ENVS * ACTIONS
-    # The greedy value: a max over the actions, a comparison fewer than them.
-    assert analytical["flops", "primal", "reduction"].sum() - norms[
-        "flops",
-        "primal",
-        "reduction",
-    ].sum() == ENVS * (ACTIONS - 1)
-    assert analytical.bytes_state == 4 * ENVS * 2 * WIDTH
-
-
-def test_cost_scales_its_bytes_with_the_dtype_and_not_its_flops() -> None:
-    config = RecurrentQNetwork.Config()
-    config.observation_size = 3
-    config.channels_hidden = 2
-    config.num_actions = 4
-    narrow = config.cost(seq_len=1, batch_size=5, dtype=torch.bfloat16)
-    wide = config.cost(seq_len=1, batch_size=5, dtype=None)
-    assert narrow.bytes_state == 2 * 5 * 2 * 2
-    assert wide.bytes_state == 4 * 5 * 2 * 2
-    assert (
-        wide["bytes", torch.float32].sum() == 2 * narrow["bytes", torch.bfloat16].sum()
-    )
-    assert wide["flops"].sum() == narrow["flops"].sum()
 
 
 def test_exploration_starts_certain_and_ends_rare() -> None:

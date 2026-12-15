@@ -14,6 +14,7 @@ import torch
 from priml.baselines.mlsbench.dl.vision.model import (
     Activation,
     BasicBlock,
+    GlobalAvgPool,
     ResNet,
     activation_layer,
     init_layers,
@@ -21,9 +22,10 @@ from priml.baselines.mlsbench.dl.vision.model import (
     kaiming_normal_fan_out,
     sized_blocks,
 )
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -305,70 +307,62 @@ def test_every_stage_needs_a_block() -> None:
     config.blocks_per_stage = (1, 0, 1)
     with pytest.raises(ValueError, match="Every stage needs a block"):
         config.make()
+    config.blocks_per_stage = (1, 1)
+    with pytest.raises(ValueError, match=r"^zip\(\) argument 2 is shorter"):
+        _ = sized_blocks(config)
 
 
-# Cost tests feed an input that REQUIRES grad, as ``conv_test.py`` does: priml costs
-# every layer's full adjoint, whereas a real image carries no gradient and torch then
-# skips the gradient into the first trainable layer's input. A block is costed on a
-# square grid, so those inputs are square: BasicBlock.Config.cost reads one side from
-# seq_len.
-
-
-def test_a_projected_block_runs_its_convolutions_on_the_strided_grid() -> None:
-    analytical = assert_cost_matches_torch(
-        # ``BasicBlock.cost`` takes a square grid only.
-        BasicBlock.Config(channels_in=4, channels_out=6, stride=2),
-        build_input=lambda: torch.randn(BATCH, 4, 6, 6, requires_grad=True),
-        seq_len=6 * 6,
-        batch_size=BATCH,
-        dtype=None,
-    )
+def test_a_projected_block_owns_its_convolutions_shortcut_and_norms() -> None:
+    config = BasicBlock.Config(channels_in=4, channels_out=6, stride=2)
+    media = torch.randn(BATCH, 4, 6, 5, requires_grad=True)
+    block = config.make()
     conv1, conv2, shortcut = 6 * 4 * 9, 6 * 6 * 9, 6 * 4
-    assert analytical["flops", "primal", "matmul"].sum() == 2 * BATCH * 3 * 3 * (
-        conv1 + conv2 + shortcut
-    )
-    assert analytical.params == conv1 + conv2 + shortcut + 3 * 2 * 6
+    assert cost(config, media).params == sum(p.numel() for p in block.parameters())
+    assert cost(config, media).params == conv1 + conv2 + shortcut + 3 * 2 * 6
+    assert_forward_placed(block, media)
 
 
 def test_an_identity_block_owns_no_shortcut() -> None:
-    analytical = assert_cost_matches_torch(
-        # ``BasicBlock.cost`` takes a square grid only.
-        BasicBlock.Config(channels_in=5, channels_out=5),
-        build_input=lambda: torch.randn(BATCH, 5, 4, 4, requires_grad=True),
-        seq_len=4 * 4,
-        batch_size=BATCH,
-        dtype=None,
-    )
-    assert analytical.params == 2 * (5 * 5 * 9) + 2 * (2 * 5)
+    config = BasicBlock.Config(channels_in=5, channels_out=5)
+    media = torch.randn(BATCH, 5, 4, 3, requires_grad=True)
+    block = config.make()
+    assert cost(config, media).params == sum(p.numel() for p in block.parameters())
+    assert cost(config, media).params == 2 * (5 * 5 * 9) + 2 * (2 * 5)
+    assert_forward_placed(block, media)
 
 
-def test_a_block_cannot_be_costed_on_a_grid_that_is_not_square() -> None:
-    with pytest.raises(ValueError, match="square"):
-        BasicBlock.Config(channels_in=4, channels_out=4).cost(
-            seq_len=6,
-            batch_size=BATCH,
-            dtype=None,
-        )
+def test_a_strided_block_of_one_width_still_projects_its_shortcut() -> None:
+    """It owns two 3x3 convolutions, the 1x1 projection and three norms."""
+    config = BasicBlock.Config(channels_in=4, channels_out=4, stride=2)
+    media = torch.randn(BATCH, 4, 6, 5, requires_grad=True)
+    block = config.make()
+    assert isinstance(block.shortcut, nn.Sequential)
+    assert cost(config, media).params == sum(p.numel() for p in block.parameters())
+    assert cost(config, media).params == 2 * (4 * 4 * 9) + 4 * 4 + 3 * (2 * 4)
+    assert_forward_placed(block, media)
 
 
-def test_the_network_cost_counts_every_matmul_the_forward_issues() -> None:
+def test_global_average_pool_traces_and_makes_its_tensors_on_the_inputs_device() -> (
+    None
+):
+    media = torch.randn(BATCH, 3, 4, 5, requires_grad=True)
+    assert cost(GlobalAvgPool.Config(), media).params == 0
+    assert_forward_placed(GlobalAvgPool.Config().make(), media)
+
+
+def test_the_network_owns_every_layer_it_builds() -> None:
     config = tiny()
-    # ``ResNet.cost`` reads one ``image_size``: the grid is square.
-    config.image_size = 8
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(BATCH, 3, 8, 8, requires_grad=True),
-        batch_size=BATCH,
-        dtype=None,
-    )
+    media = torch.randn(BATCH, 3, HEIGHT, WIDTH, requires_grad=True)
+    model = config.make()
     stem, stage0 = 3 * 4 * 9, 2 * (4 * 4 * 9)
     stage1, stage2 = 5 * 4 * 9 + 5 * 5 * 9 + 5 * 4, 6 * 5 * 9 + 6 * 6 * 9 + 6 * 5
     head = 6 * CLASSES
-    assert analytical["flops", "primal", "matmul"].sum() == 2 * BATCH * (
-        (stem + stage0) * 8 * 8 + stage1 * 4 * 4 + stage2 * 2 * 2 + head
-    )
     norms = 2 * (4 + 4 + 4 + 5 + 5 + 5 + 6 + 6 + 6)
-    assert analytical.params == stem + stage0 + stage1 + stage2 + head + CLASSES + norms
+    assert cost(config, media).params == sum(p.numel() for p in model.parameters())
+    assert cost(config, media).params == (
+        stem + stage0 + stage1 + stage2 + head + CLASSES + norms
+    )
+    assert_forward_placed(model, media)
 
 
 def test_resnet_bfb() -> None:

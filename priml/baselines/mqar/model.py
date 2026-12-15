@@ -33,12 +33,8 @@ from torch.nn import functional
 import numpy as np
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost, matmul_cost
-from priml.model.attention.kernel import attention_kernel_cost
 from priml.model.custom_types import ChannelsIn, propagate_attr
-from priml.model.embedding import Embedding
-from priml.model.norm import LayerNorm
-from priml.model.special import Identity, dropout_cost
+from priml.model.special import Identity
 
 
 class SelfAttention(nn.Module):
@@ -49,65 +45,6 @@ class SelfAttention(nn.Module):
 
         dropout: float = 0.0
         """Dropout on the attention weights in training (``attention_dropout``)."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            num_heads: int,
-            channels_head: int,
-            **kwargs: object,
-        ) -> Cost:
-            """Count both einsum products, the softmax, the dropout, scale and mask.
-
-            A kernel holds no shapes, so its owner hands over the heads and
-            their width, as for any attention kernel.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              num_heads: Heads.
-              channels_head: Width of each head.
-              **kwargs: The open bus, unread.
-
-            Returns:
-              cost: Whole-invocation cost.
-
-            """
-            del kwargs
-            rows = seq_len * batch_size
-            scores = num_heads * rows * seq_len
-            # ``k * scale`` over every key, then the mask added to every score.
-            scale = elementwise_cost(
-                primal=rows * num_heads * channels_head,
-                adjoint=rows * num_heads * channels_head,
-                channels=num_heads * channels_head,
-                rows=rows,
-                dtype=dtype,
-            )
-            mask = elementwise_cost(
-                primal=scores,
-                adjoint=0,
-                channels=num_heads * seq_len,
-                rows=rows,
-                dtype=dtype,
-                inputs=2,
-            )
-            return (
-                attention_kernel_cost(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    num_heads=num_heads,
-                    channels_head=channels_head,
-                    dropout_p=self.dropout,
-                )
-                + scale
-                + mask
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -150,53 +87,6 @@ class Mha(nn.Module):
 
         dropout: float = 0.0
         """Dropout on the attention weights (``dropout``)."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the fused q/k/v product, the attention, and the output product.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to the attention.
-
-            Returns:
-              cost: Whole-invocation cost.
-
-            """
-            rows = seq_len * batch_size
-            c = self.channels_in
-            return (
-                matmul_cost(
-                    channels_in=c,
-                    channels_out=3 * c,
-                    bias=self.bias,
-                    rows=rows,
-                    dtype=dtype,
-                )
-                + SelfAttention.Config(dropout=self.dropout).cost(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    num_heads=self.num_heads,
-                    channels_head=c // self.num_heads,
-                    **kwargs,
-                )
-                + matmul_cost(
-                    channels_in=c,
-                    channels_out=c,
-                    bias=True,
-                    rows=rows,
-                    dtype=dtype,
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         if config.channels_in % config.num_heads:
@@ -292,83 +182,6 @@ class Block(nn.Module):
                 protocol=ChannelsIn,
             )
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count both dropouts, residual sums, norms, and the two mixers.
-
-            The first residual sum is absent in the first block, which starts
-            the residual from its input.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to both mixers.
-
-            Returns:
-              cost: Whole-invocation cost.
-
-            """
-            rows = seq_len * batch_size
-            c = self.channels_in
-            residual = elementwise_cost(
-                primal=rows * c,
-                adjoint=0,
-                channels=c,
-                rows=rows,
-                dtype=dtype,
-                inputs=2,
-            )
-            first = self.dropout_embed if self.depth == 0 else self.dropout_resid
-            # Dropout draws a mask per value; drop path one per example.
-            drop_path = dropout_cost(
-                self.drop_path,
-                elements=rows * c,
-                masks=batch_size,
-                dtype=dtype,
-            )
-            # ``nn.LayerNorm(c)``: eps 1e-5, an affine scale and shift.
-            norm = LayerNorm.Config(channels_in=c, elementwise_affine=True).cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            return (
-                dropout_cost(first, elements=rows * c, masks=rows * c, dtype=dtype)
-                + drop_path
-                + (Cost() if self.depth == 0 else residual)
-                + norm
-                + cost(
-                    self.mixer,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + dropout_cost(
-                    self.dropout_resid,
-                    elements=rows * c,
-                    masks=rows * c,
-                    dtype=dtype,
-                )
-                + drop_path
-                + residual
-                + norm
-                + cost(
-                    self.ffn,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -498,93 +311,6 @@ class ZoologyLm(nn.Module):
             if block.drop_path == -1.0:
                 block.drop_path = self.drop_path
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the lookups, every block, the last residual sum, norm, and head.
-
-            The token table is the head's weight, so the head owns it and the
-            lookup owns nothing.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every block.
-
-            Returns:
-              cost: Whole-invocation cost.
-
-            """
-            rows = seq_len * batch_size
-            c = self.channels_in
-            residual = elementwise_cost(
-                primal=rows * c,
-                adjoint=0,
-                channels=c,
-                rows=rows,
-                dtype=dtype,
-                inputs=2,
-            )
-            words = Embedding.Config(channels_in=self.vocab_size, channels_out=c)
-            # Only the cells: the head owns the table.
-            lookups = Cost(
-                cells=cost(
-                    words,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                ).cells,
-            )
-            if self.max_seq_len > 0:
-                positions = Embedding.Config(
-                    channels_in=self.max_seq_len,
-                    channels_out=c,
-                )
-                # One lookup per position, broadcast over the batch by the sum.
-                lookups += (
-                    cost(positions, seq_len=seq_len, batch_size=1, dtype=dtype)
-                    + residual
-                )
-            blocks = Cost()
-            for depth in range(self.num_layers):
-                block = self.block.copy_tree()
-                block.depth = depth
-                blocks += cost(
-                    block,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-            return (
-                lookups
-                + blocks
-                + dropout_cost(
-                    self.dropout_resid,
-                    elements=rows * c,
-                    masks=rows * c,
-                    dtype=dtype,
-                )
-                + residual
-                + LayerNorm.Config(
-                    channels_in=c,
-                    eps=self.eps,
-                    elementwise_affine=True,
-                ).cost(seq_len=seq_len, batch_size=batch_size, dtype=dtype)
-                + matmul_cost(
-                    channels_in=c,
-                    channels_out=self.vocab_size,
-                    rows=rows,
-                    dtype=dtype,
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

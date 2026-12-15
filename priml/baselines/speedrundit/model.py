@@ -7,7 +7,6 @@ MLP width. The default configuration is the published SiT-B/1 run.
 
 from __future__ import annotations
 
-from functools import partial
 from typing import NamedTuple, override
 
 import math
@@ -17,14 +16,13 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost, matmul_cost
 from priml.math.diffusion.conditioning import modulate
 from priml.math.position_embedding import image_token_positions, sincos_position_table
 from priml.model.attention.rope import RoPE
 from priml.model.attention.value_residual import ValueResidualAttention
 from priml.model.conditioning import LabelEmbedder, TimestepEmbedder
 from priml.model.norm import RMSNorm
-from priml.model.token_routing import SparseDenseFusion, select_tokens
+from priml.model.token_routing import SparseDenseFusion, kept_token_count, select_tokens
 
 
 class SiTBlock(nn.Module):
@@ -190,159 +188,6 @@ class SpeedrunDiT(nn.Module):
         decoder_blocks: int = 2
         """Dense blocks after sparse and dense streams are fused."""
 
-        def cost(
-            self,
-            *,
-            batch_size: int = 1,
-            dtype: torch.dtype | None = None,
-            **kwargs: object,
-        ) -> Cost:
-            """Estimate a training forward at SPRINT's routed sequence lengths.
-
-            Args:
-              batch_size: Samples processed by the forward pass.
-              dtype: Floating-point dtype used by priced operations.
-              **kwargs: Unused compatibility arguments accepted by ``cost``.
-
-            Returns:
-              estimate: Parameter, FLOP, and activation-memory costs.
-
-            """
-            del kwargs
-            width = self.hidden_size
-            grid = self.input_size // self.patch_size
-            dense = grid * grid + 1
-            sparse = max(1, int(dense * (1 - self.drop_ratio)))
-            middle_end = self.depth - self.decoder_blocks
-            linear = partial(_linear_cost, dtype=dtype)
-
-            total = (
-                linear(
-                    self.in_channels * self.patch_size**2,
-                    channels_out=width,
-                    rows=batch_size * (dense - 1),
-                )
-                + linear(self.cls_channels, channels_out=width, rows=batch_size)
-                + cost(
-                    RMSNorm.Config(channels_in=width, elementwise_affine=True),
-                    seq_len=1,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(
-                    TimestepEmbedder.Config(
-                        channels_out=width,
-                        channels_frequency=self.timestep_frequencies,
-                    ),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(
-                    LabelEmbedder.Config(
-                        channels_in=self.num_classes,
-                        channels_out=width,
-                        dropout=self.class_dropout_prob,
-                    ),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(
-                    RoPE.Config(channels_head=(width // self.num_heads // 2,) * 2),
-                    seq_len=dense,
-                    batch_size=1,
-                    dtype=dtype,
-                )
-            )
-            for index in range(self.depth):
-                length = sparse if self.encoder_blocks <= index < middle_end else dense
-                rows = batch_size * length
-                ratio = self.mlp_ratio_min + (
-                    (self.mlp_ratio_max - self.mlp_ratio_min)
-                    * index
-                    / max(1, self.depth - 1)
-                )
-                hidden = int(width * ratio)
-                total += (
-                    cost(
-                        ValueResidualAttention.Config(
-                            channels=width,
-                            heads=self.num_heads,
-                            qk_norm=self.qk_norm,
-                            value_residual=index > 0,
-                        ),
-                        seq_len=length,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                    )
-                    + cost(
-                        RMSNorm.Config(channels_in=width),
-                        seq_len=length,
-                        batch_size=2 * batch_size,
-                        dtype=dtype,
-                    )
-                    + linear(width, channels_out=hidden, rows=rows)
-                    + linear(hidden, channels_out=width, rows=rows)
-                    + linear(width, channels_out=6 * width, rows=batch_size)
-                    + elementwise_cost(
-                        primal=18 * rows * width + 5 * batch_size * width,
-                        adjoint=18 * rows * width + 5 * batch_size * width,
-                        channels=width,
-                        rows=rows,
-                        dtype=dtype,
-                    )
-                )
-                if index + 1 in self.projection_depths:
-                    projection = (
-                        linear(width, channels_out=self.projector_hidden, rows=rows)
-                        + linear(
-                            self.projector_hidden,
-                            channels_out=self.projector_hidden,
-                            rows=rows,
-                        )
-                        + linear(
-                            self.projector_hidden,
-                            channels_out=self.cls_channels,
-                            rows=rows,
-                        )
-                    )
-                    total += projection.tile(1, copies=0)
-            # One projector is shared by every depth, and built even with none.
-            projector = (
-                linear(width, channels_out=self.projector_hidden, rows=1)
-                + linear(
-                    self.projector_hidden,
-                    channels_out=self.projector_hidden,
-                    rows=1,
-                )
-                + linear(self.projector_hidden, channels_out=self.cls_channels, rows=1)
-            )
-            total += Cost(
-                params=projector.params,
-                params_active=projector.params if self.projection_depths else 0,
-            )
-            total += cost(
-                SparseDenseFusion.Config(channels=width),
-                seq_len=dense,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            return (
-                total
-                + cost(
-                    RMSNorm.Config(channels_in=width),
-                    seq_len=dense,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + linear(width, channels_out=2 * width, rows=batch_size)
-                + linear(
-                    width,
-                    channels_out=self.patch_size**2 * self.in_channels,
-                    rows=batch_size * (dense - 1),
-                )
-                + linear(width, channels_out=self.cls_channels, rows=batch_size)
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         if config.depth < config.encoder_blocks + config.decoder_blocks:
@@ -375,7 +220,7 @@ class SpeedrunDiT(nn.Module):
         # happens it can never get a gradient, and a trainable parameter without one
         # lets composable replicate (find_unused_parameters=False) desync the ranks.
         tokens = self.grid_size**2 + 1
-        if max(1, int(tokens * (1 - drop))) >= tokens and chance == 0:
+        if kept_token_count(tokens, drop) >= tokens and chance == 0:
             _ = self.fusion.mask_token.requires_grad_(False)
         self.x_embedder = nn.Conv2d(
             config.in_channels,
@@ -393,7 +238,7 @@ class SpeedrunDiT(nn.Module):
             dropout=config.class_dropout_prob,
         ).make()
         self.pos_embed: Tensor
-        self.register_buffer("pos_embed", self._position_table(), persistent=True)
+        self.register_buffer("pos_embed", self._position_table())
         ratios = [
             config.mlp_ratio_min
             + (config.mlp_ratio_max - config.mlp_ratio_min)
@@ -642,22 +487,6 @@ class SpeedrunDiT(nn.Module):
             grid=self.grid_size,
             compute_dtype=self.config.position_compute_dtype,
         ).unsqueeze(0)
-
-
-def _linear_cost(
-    channels_in: int,
-    channels_out: int,
-    rows: int,
-    *,
-    dtype: torch.dtype | None,
-) -> Cost:
-    return matmul_cost(
-        channels_in=channels_in,
-        channels_out=channels_out,
-        bias=True,
-        rows=rows,
-        dtype=dtype,
-    )
 
 
 def _select_factor(factor: Tensor, kept: Tensor, *, batch: int) -> Tensor:

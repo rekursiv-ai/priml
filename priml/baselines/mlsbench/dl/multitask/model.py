@@ -21,8 +21,6 @@ from configgle import Fig, Makeable
 from configgle.walk import copy_tree
 from torch import Tensor, nn
 
-import torch
-
 from priml.baselines.mlsbench.dl.vision.model import (
     ModelInitFn,
     ResNet,
@@ -32,7 +30,6 @@ from priml.baselines.mlsbench.dl.vision.model import (
 
 
 if TYPE_CHECKING:
-    from priml.cost import Cost
     from priml.model.init import InitFn
 
 
@@ -58,7 +55,7 @@ class Trunk(Protocol):
 
 @runtime_checkable
 class TrunkConfig(Makeable[nn.Module], Protocol):
-    """A vision network's config: its initializers, and how it builds and costs a head."""
+    """A vision network's config: its initializers, and how it builds a head."""
 
     channels_out: int
     init_conv: InitFn
@@ -68,26 +65,6 @@ class TrunkConfig(Makeable[nn.Module], Protocol):
 
     def head(self, channels_out: int) -> nn.Module:
         """Build a head over the pooled features, ``channels_out`` wide."""
-        raise NotImplementedError
-
-    def cost(
-        self,
-        *,
-        batch_size: int,
-        dtype: torch.dtype | None,
-        **kwargs: object,
-    ) -> Cost:
-        """Cost the network."""
-        raise NotImplementedError
-
-    def head_cost(
-        self,
-        *,
-        channels_out: int,
-        batch_size: int,
-        dtype: torch.dtype | None,
-    ) -> Cost:
-        """Cost one head of width ``channels_out``."""
         raise NotImplementedError
 
 
@@ -108,34 +85,6 @@ class TwoHeadResNet(nn.Module):
         Its ``init_conv``, ``init_head``, ``init_bias`` and ``init`` are applied
         here, after the added head exists: ``init_head`` and ``init_bias`` to
         every linear layer of both heads, ``init`` to the trunk."""
-
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the trunk and its head, then the added head on the same features.
-
-            Args:
-              batch_size: Images in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to the trunk.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes and ownership.
-
-            """
-            return self.trunk.cost(
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ) + self.trunk.head_cost(
-                channels_out=self.channels_out,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

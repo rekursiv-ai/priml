@@ -23,7 +23,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import field
-from functools import partial
 from pathlib import Path
 from typing import Protocol, override
 
@@ -37,11 +36,6 @@ import torch
 
 from priml.baselines.sudoku.puzzle_spec import SudokuSpec, sudoku_group_indices
 from priml.baselines.sudoku.runner import checkpoint_payload
-from priml.cost import Cost, cost, elementwise_cost, reduction_cost
-from priml.model.attention.kernel import attention_kernel_cost
-from priml.model.embedding import Embedding
-from priml.model.linear import Linear
-from priml.model.norm import LayerNorm
 from priml.paths import resolve_working_dir
 from priml.runtime import get_device
 
@@ -60,7 +54,7 @@ def cell_positions() -> Tensor:
       index: ``[81, 1]`` long table indices.
 
     """
-    return torch.arange(81).unsqueeze(-1)
+    return torch.arange(81, device="cpu").unsqueeze(-1)
 
 
 def row_column_positions() -> Tensor:
@@ -74,7 +68,7 @@ def row_column_positions() -> Tensor:
       index: ``[81, 2]`` long table indices.
 
     """
-    cell = torch.arange(81)
+    cell = torch.arange(81, device="cpu")
     return torch.stack([cell // 9, 9 + cell % 9], dim=-1)
 
 
@@ -109,80 +103,12 @@ class SudokuVerifier(nn.Module):
 
         position_index: Callable[[], Tensor] = cell_positions
         """``[81, P]`` per-cell indices into one learned position table; a
-        cell's position embedding is the sum of its ``P`` entries."""
+        cell's position embedding is the sum of its ``P`` entries. Build it on
+        the host: its largest entry sizes the table, a value a model built on
+        ``meta`` cannot read."""
 
         vocab_size: int = 11
         """Token vocabulary: 0=pad, 1=blank, 2-10 = digits 1-9."""
-
-        def cost(self, *, batch_size: int, dtype: torch.dtype | None) -> Cost:
-            """Cost one scoring forward over 81-cell rows, and its backward.
-
-            Args:
-              batch_size: (puzzle, candidate) rows in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            width = self.channels_hidden
-            cells = 81
-            rows = cells * batch_size
-            over_cells = partial(
-                cost,
-                seq_len=cells,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            over_rows = partial(cost, seq_len=1, batch_size=batch_size, dtype=dtype)
-            norm = LayerNorm.Config(width, elementwise_affine=True)
-            linear = partial(Linear.Config, bias=True)
-            add = elementwise_cost(
-                primal=width * rows,
-                adjoint=width * rows,
-                channels=width,
-                inputs=2,
-                rows=rows,
-                dtype=dtype,
-            )
-            block = (
-                over_cells(norm).tile(2, copies=2)
-                + over_cells(linear(width, 3 * width))
-                + attention_kernel_cost(
-                    seq_len=cells,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    num_heads=self.heads,
-                    channels_head=width // self.heads,
-                )
-                + over_cells(linear(width, width))
-                + over_cells(linear(width, 4 * width))
-                + _gelu_cost(channels=4 * width, rows=rows, dtype=dtype)
-                + over_cells(linear(4 * width, width))
-                + add.tile(2)
-            )
-            index = self.position_index()
-            lookups = index.shape[-1]
-            tables = (
-                over_cells(Embedding.Config(self.vocab_size, width)).tile(2, copies=2)
-                + over_cells(Embedding.Config(int(index.max()) + 1, width)).tile(
-                    lookups,
-                )
-                + add.tile(1 + lookups)
-            )
-            heads = (
-                over_cells(norm)
-                + over_cells(linear(width, 1))
-                + reduction_cost(
-                    input_elements=rows * width,
-                    output_groups=batch_size * width,
-                    dtype=dtype,
-                )
-                + over_rows(linear(width, width))
-                + _gelu_cost(channels=width, rows=batch_size, dtype=dtype)
-                + over_rows(linear(width, 1))
-            )
-            return tables + block.tile(self.num_layers, copies=self.num_layers) + heads
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -428,17 +354,6 @@ class VerifierAcceptor(CommitteeLock):
                 )
                 chunks.append(member_scores.min(dim=0).values)
         return torch.cat(chunks) if chunks else preds.new_zeros(0, dtype=torch.float32)
-
-
-def _gelu_cost(*, channels: int, rows: int, dtype: torch.dtype | None) -> Cost:
-    """Cost exact GELU over ``rows`` rows of ``channels``: erf forward, pdf back."""
-    return elementwise_cost(
-        primal=8 * channels * rows,
-        adjoint=8 * channels * rows,
-        channels=channels,
-        rows=rows,
-        dtype=dtype,
-    )
 
 
 class _VerifierBlock(nn.Module):

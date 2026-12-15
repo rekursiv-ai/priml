@@ -9,10 +9,9 @@ from torch import Tensor, nn
 import pytest
 import torch
 
-from priml.cost import cost, map_cost, set_cost
+from priml.cost import cost
 from priml.model.resnet import ResNet, ResNetBlock, ResNetStage, relu_inplace
-from priml.model.swiglu import relu
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 def _config() -> ResNet.Config:
@@ -193,7 +192,10 @@ def test_explicit_blocks_take_the_stage_widths_without_a_template() -> None:
 
 def test_stage_and_width_counts_must_match() -> None:
     config = ResNet.Config(stage=[ResNetStage.Config(), ResNetStage.Config()])
-    with pytest.raises(ValueError, match="stage counts must match"):
+    with pytest.raises(
+        ValueError,
+        match=r"^ResNet width and stage counts must match\.$",
+    ):
         config.finalize()
 
 
@@ -224,66 +226,30 @@ def test_a_projection_exists_only_where_width_or_stride_changes() -> None:
     assert same.make().downsample is None
 
 
-@pytest.mark.parametrize("projection", [False, True])
-def test_residual_block_cost_counts_the_actual_shortcut(projection: bool) -> None:
-    config = ResNetBlock.Config(channels_in=3, channels_out=5 if projection else 3)
-    config.stride = 2 if projection else 1
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 12, 14, requires_grad=True),
-        input_grid=(12, 14),
-        batch_size=2,
-        dtype=torch.float32,
-    )
-
-
-def test_full_resnet_cost_counts_every_stage_at_its_own_grid() -> None:
-    assert_cost_matches_torch(
-        _config(),
-        build_input=lambda: torch.randn(3, 2, 32, 64, requires_grad=True),
-        input_grid=(32, 64),
-        batch_size=3,
-        dtype=torch.float32,
-    )
-
-
-@set_cost(map_cost(primal=1, adjoint=3))
-def _square(x: Tensor) -> Tensor:
-    return x.square()
-
-
 @pytest.mark.parametrize(
-    ("activation", "adjoint"),
-    [(relu, 7), (relu_inplace, 7), (_square, 21)],
+    ("config", "shape"),
+    [
+        (ResNetBlock.Config(channels_in=3, channels_out=3), (2, 3, 12, 14)),
+        (ResNetBlock.Config(channels_in=3, channels_out=5, stride=2), (2, 3, 12, 14)),
+        (ResNetStage.Config(channels_in=3, channels_out=5, stride=2), (2, 3, 6, 8)),
+        (_config(), (3, 2, 32, 64)),
+    ],
+    ids=["block", "projected-block", "stage", "resnet"],
 )
-def test_activation_cost_uses_the_injected_function_and_operand_dtype(
-    activation: object,
-    adjoint: int,
+def test_resnet_modules_are_placed_and_trace(
+    config: ResNetBlock.Config | ResNetStage.Config | ResNet.Config,
+    shape: tuple[int, ...],
 ) -> None:
-    execution = cost(activation, channels=7, dtype=torch.float64)
-    assert execution["flops", "primal", "elementwise", torch.float64] == 7
-    assert execution["flops", "adjoint", "elementwise", torch.float64] == adjoint
-    assert execution["bytes", "primal", "elementwise", torch.float64] == 112
-    assert execution["bytes", "adjoint", "elementwise", torch.float64] == 168
-    assert execution[torch.float32].sum() == 0
+    module = config.make()
+    inputs = torch.randn(shape, requires_grad=True)
+    assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, inputs)
 
 
 def test_relu_inplace_rectifies_its_input_storage() -> None:
     x = torch.tensor([-2.0, 0.0, 1.5])
     assert relu_inplace(x).data_ptr() == x.data_ptr()
     assert x.tolist() == [0.0, 0.0, 1.5]
-
-
-def test_unknown_activation_cost_is_rejected_by_the_selected_function() -> None:
-    config = ResNetBlock.Config(channels_in=3, channels_out=5)
-    config.activation = torch.sin
-    with pytest.raises(TypeError, match="sin has no cost"):
-        cost(
-            config.copy_tree().finalize(),
-            input_grid=(6, 8),
-            batch_size=2,
-            dtype=torch.float32,
-        )
 
 
 if __name__ == "__main__":

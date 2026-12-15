@@ -77,11 +77,16 @@ class HypothesisRecursion(LatentRecursion):
                 f"num_hypotheses must be at least 2, got {config.num_hypotheses}.",
             )
         super().__init__(config)
-        generator = torch.Generator(device=self.fast_init.device)
+        # Drawn on the host so a model built on ``meta`` (cost tracing) or an
+        # accelerator stores the same rows as one built on the CPU.
+        generator = torch.Generator()
         generator.manual_seed(config.hypothesis_seed)
         rows = [self.fast_init[0]]
         rows.extend(
-            truncated_normal_(torch.empty_like(self.fast_init[0]), generator=generator)
+            truncated_normal_(
+                torch.empty_like(self.fast_init[0], device="cpu"),
+                generator=generator,
+            ).to(self.fast_init.device)
             for _ in range(config.num_hypotheses - 1)
         )
         self.fast_init = nn.Buffer(torch.stack(rows), persistent=True)
@@ -407,9 +412,11 @@ def equalize_alignment(states: Tensor, top: Tensor, *, batched: bool = False) ->
                 equalized / (equalized.norm(dim=-1, keepdim=True) + eps) * original
             )
         else:
-            # One row: a scalar guard, read once per hypothesis at construction.
-            if bool(current.squeeze() > eps):
-                parallel = parallel / current * parallel_norm
+            parallel = torch.where(
+                current > eps,
+                parallel / current * parallel_norm,
+                parallel,
+            )
             equalized = parallel + perpendicular
             states[head] = equalized / equalized.norm() * original
 

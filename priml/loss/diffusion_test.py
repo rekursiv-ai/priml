@@ -11,59 +11,17 @@ from torch import Tensor, nn
 import pytest
 import torch
 
-from priml.cost import Cost, cost
 from priml.loss.diffusion import DiffusionLoss
 from priml.math.diffusion.schedule import (
     log_sigma_from_log_snr_per_variance_preserving,
     log_snr_from_log_time_per_logtan,
-    log_time_from_log_snr_per_logit,
 )
-from priml.math.diffusion.target import (
-    TargetFn,
-    TargetResult,
-    target_eps,
-    target_rectified_flow,
-    target_v,
-    target_v_eps,
-    target_v_x,
-    target_x,
-)
-from priml.testing.cost import assert_cost_matches_torch
+from priml.math.diffusion.target import TargetResult, target_eps, target_v, target_x
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
     from priml.math.custom_types import Tensorable
-
-
-def _per_sample(config: DiffusionLoss.Config) -> Cost:
-    """Sum one sample's scalar work and each schedule child's own cost."""
-    schedules = [config.logsnr_fn, config.corruption_fn]
-    if config.time_transform is not None:
-        schedules.append(config.time_transform)
-    own = Cost(
-        cells={
-            ("flops", "primal", "elementwise", torch.float32): 5,
-            ("bytes", "primal", "elementwise", torch.float32): 4 * 6,
-        },
-    )
-    return sum((cost(fn, channels=1, dtype=None) for fn in schedules), own)
-
-
-def _per_element(target_fn: TargetFn, *, elements: int, samples: int) -> Cost:
-    """Sum one loss invocation and the target's own cost."""
-    f32 = torch.float32
-    own = Cost(
-        cells={
-            ("flops", "primal", "elementwise", f32): 5 * elements,
-            ("flops", "primal", "reduction", f32): elements - samples,
-            ("bytes", "primal", "elementwise", f32): 4 * 13 * elements,
-            ("bytes", "primal", "reduction", f32): 4 * (elements + samples),
-            ("flops", "adjoint", "elementwise", f32): 3 * elements,
-            ("bytes", "adjoint", "elementwise", f32): 28 * elements,
-            ("bytes", "adjoint", "reduction", f32): 4 * (elements + samples),
-        },
-    )
-    return own + cost(target_fn, dtype=None, elements=elements, samples=samples)
 
 
 def test_diffusion_loss_default_config() -> None:
@@ -440,8 +398,7 @@ def _zero_denoiser(x: Tensor, sigma: Tensor) -> Tensor:
     return torch.zeros_like(x)
 
 
-def test_diffusion_loss_cost_counts_the_complete_batch() -> None:
-    """Count per-element work and each sample's scalar work exactly."""
+def test_diffusion_loss_makes_its_tensors_where_its_inputs_live() -> None:
     scale = torch.ones((), requires_grad=True)
 
     def denoiser(x: Tensor, sigma: Tensor) -> Tensor:
@@ -452,122 +409,7 @@ def test_diffusion_loss_cost_counts_the_complete_batch() -> None:
         assert isinstance(module, DiffusionLoss)
         return module(denoiser=denoiser, x0=x0)["loss"]
 
-    config = DiffusionLoss.Config()
-    measured = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 4, 5),
-        seq_len=3 * 4 * 5,
-        batch_size=2,
-        dtype=None,
-        run=run,
-    )
-    expected = _per_element(
-        target_rectified_flow,
-        elements=2 * 3 * 4 * 5,
-        samples=2,
-    ) + _per_sample(config).tile(2)
-    assert measured == expected
-    assert measured.params == 0
-    assert measured["flops", "matmul"].sum() == 0
-
-
-@pytest.mark.parametrize(
-    ("target_fn", "primal", "adjoint"),
-    [
-        (target_x, 3, 0),
-        (target_eps, 3, 0),
-        (target_rectified_flow, 7, 0),
-        (target_v, 9, 0),
-        (target_v_x, 6, 1),
-        (target_v_eps, 6, 1),
-    ],
-)
-def test_diffusion_loss_cost_asks_the_target_fn_for_its_price(
-    target_fn: TargetFn,
-    primal: int,
-    adjoint: int,
-) -> None:
-    """Passthrough targets add no adjoint; ``v_x``/``v_eps`` scale the gradient once."""
-    config = DiffusionLoss.Config(target_fn=target_fn)
-    costed = cost(config, seq_len=48, batch_size=2, dtype=None)
-    assert costed == _per_element(target_fn, elements=96, samples=2) + _per_sample(
-        config,
-    ).tile(2)
-    own = cost(target_fn, dtype=None, elements=96, samples=2)
-    assert own["flops", "primal", "elementwise"].sum() == primal * 96 + 8 * 2
-    assert own["flops", "adjoint", "elementwise"].sum() == adjoint * 96
-
-
-def test_diffusion_loss_cost_counts_snr_weight_and_time_transform() -> None:
-    """Min-SNR weighting and a time transform count once per sample."""
-    plain = cost(DiffusionLoss.Config(), seq_len=48, batch_size=2, dtype=None)
-    weighted = cost(
-        DiffusionLoss.Config(snr_gamma=5.0),
-        seq_len=48,
-        batch_size=2,
-        dtype=None,
-    )
-    assert weighted["flops", "primal", "elementwise"].sum() == (
-        plain["flops", "primal", "elementwise"].sum() + 5 * 2
-    )
-    assert weighted["flops", "adjoint", "elementwise"].sum() == (
-        plain["flops", "adjoint", "elementwise"].sum() + 1 * 2
-    )
-
-
-def test_diffusion_loss_cost_rejects_unpriced_target_fn() -> None:
-    def target_custom(
-        model: Tensor,
-        x_noisy: Tensor,
-        log_snr: Tensor,
-        log_sigma: Tensor,
-        *,
-        x_original: Tensor | None = None,
-        eps_original: Tensor | None = None,
-    ) -> TargetResult:
-        del x_noisy, log_snr, log_sigma, eps_original
-        return TargetResult(x_original, model, model, model)
-
-    with pytest.raises(TypeError, match="target_custom has no cost"):
-        cost(
-            DiffusionLoss.Config(target_fn=target_custom),
-            seq_len=48,
-            batch_size=1,
-            dtype=None,
-        )
-
-
-def test_diffusion_loss_cost_rejects_an_unpriced_schedule_fn() -> None:
-    config = DiffusionLoss.Config()
-    config.logsnr_fn = lambda log_t: log_snr_from_log_time_per_logtan(log_t, shift=0)
-    with pytest.raises(TypeError, match="<lambda> has no cost"):
-        cost(config, seq_len=48, batch_size=2, dtype=None)
-
-
-def test_diffusion_loss_cost_counts_each_schedule_fn() -> None:
-    """A schedule transform runs once for every sample."""
-    plain = cost(DiffusionLoss.Config(), seq_len=48, batch_size=2, dtype=None)
-    transformed = cost(
-        DiffusionLoss.Config(time_transform=log_time_from_log_snr_per_logit),
-        seq_len=48,
-        batch_size=2,
-        dtype=None,
-    )
-    own = cost(log_time_from_log_snr_per_logit, channels=1, dtype=None)
-    assert transformed["flops", "primal", "elementwise"].sum() == (
-        plain["flops", "primal", "elementwise"].sum()
-        + own["flops", "primal", "elementwise"].sum() * 2
-    )
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float64])
-def test_diffusion_loss_operand_traffic(dtype: torch.dtype) -> None:
-    """Every payload cell scales with the itemsize; nothing is an index."""
-    costed = cost(DiffusionLoss.Config(), seq_len=48, batch_size=2, dtype=dtype)
-    fp32 = cost(DiffusionLoss.Config(), seq_len=48, batch_size=2, dtype=None)
-    assert costed["flops"].sum() == fp32["flops"].sum()
-    assert costed["bytes"].sum() == fp32["bytes"].sum() * dtype.itemsize // 4
-    assert {key[-1] for key in costed.cells} == {dtype}
+    assert_forward_placed(DiffusionLoss.Config().make(), torch.randn(2, 3, 4, 5), run)
 
 
 if __name__ == "__main__":

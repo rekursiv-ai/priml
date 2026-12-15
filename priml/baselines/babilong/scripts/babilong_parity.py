@@ -29,14 +29,18 @@ exactly. Proofs:
 6. PROMPTS: every staged hosted sample loaded and formatted with every part
    and with none.
 
-Then one CONSISTENCY check, not a parity proof: each hosted sample's question
-and target belong to a bAbI training sample whose facts appear, in order, in
-its input.
+Then one CONSISTENCY check, not a parity proof: how many hosted samples have
+a bAbI sample, in the test split and in the training split, of their question
+and target whose facts appear, in order, in their input.
 
 Their sentence splitter, NLTK's ``PunktSentenceTokenizer``, runs on their
 side; ours replays the spans it returned, checking that each input it is
 given has the length theirs was given. Each mismatch is printed with its
 task, field, count, and first example.
+
+A saved reference is proof only on the host that made it: the table
+averages are floats, and another CPU may round them differently. With
+``--reuse``, compare against measurements this host saved.
 
 Examples:
   babilong_parity.py

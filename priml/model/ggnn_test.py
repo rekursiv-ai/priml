@@ -18,7 +18,7 @@ import torch
 from priml.cost import cost
 from priml.model.ggnn import GGNN, GraphBatch, RecurrentCell
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import Unchecked, assert_forward_placed
 from priml.testing.golden import assert_tensor_golden, rng_fingerprint
 
 
@@ -145,6 +145,17 @@ def test_a_second_edge_initializer_redraws_weights_and_zeroes_biases() -> None:
     assert all(0.0 < linear.weight.std() < 1.0 for linear in plain.linears)
 
 
+def test_a_second_edge_initializer_zeroes_a_bias_its_own_draw_left_nonzero() -> None:
+    config = tiny_graph()
+    config.edge.init_bias = None
+    drawn: dict[str, Tensor] = dict(config.copy_tree().make().state_dict())
+    config.init_edge = partial(nn.init.normal_, std=3.0)
+    zeroed: dict[str, Tensor] = dict(config.make().state_dict())
+    for index in range(EDGE_TYPES):
+        assert drawn[f"linears.{index}.bias"].count_nonzero() > 0
+        assert zeroed[f"linears.{index}.bias"].count_nonzero() == 0
+
+
 def test_construction_builds_the_children_then_resets_the_cell_and_edge_maps() -> None:
     config = tiny_graph().finalize()
     with torch.random.fork_rng(devices=[]):
@@ -212,7 +223,7 @@ def test_pooling_rounds_counts_in_the_feature_dtype() -> None:
 @pytest.mark.parametrize("bias", [False, True])
 @pytest.mark.parametrize("input_requires_grad", [False, True])
 @pytest.mark.parametrize("state_requires_grad", [False, True])
-def test_cell_cost_matches_the_complete_torch_invocation(
+def test_cell_traces_and_places_its_forward(
     bias: bool,
     input_requires_grad: bool,
     state_requires_grad: bool,
@@ -221,66 +232,25 @@ def test_cell_cost_matches_the_complete_torch_invocation(
     config.channels_in = 5
     config.channels_out = 7
     config.bias = bias
-    execution = assert_cost_matches_torch(
-        config,
-        build_input=lambda: (
-            torch.randn(6, 5, requires_grad=input_requires_grad),
-            torch.randn(6, 7, requires_grad=state_requires_grad),
-        ),
-        seq_len=2,
-        batch_size=3,
-        dtype=torch.float32,
-        input_requires_grad=input_requires_grad,
-        state_requires_grad=state_requires_grad,
+    inputs = (
+        torch.randn(6, 5, requires_grad=input_requires_grad),
+        torch.randn(6, 7, requires_grad=state_requires_grad),
     )
-    assert execution.params == 3 * 7 * (5 + 7) + (6 * 7 if bias else 0)
-    assert execution.bytes_state == 0
+    module = config.make()
+    assert cost(config, *inputs).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, inputs)
 
 
-@pytest.mark.parametrize("edge_counts", [(2, 3, 4, 5), (2, 3, 0, 0), (0, 0, 0, 0)])
-def test_message_cost_keeps_unused_parameters_and_actual_edge_work(
+@pytest.mark.parametrize(
+    ("edge_counts", "steps"),
+    [((2, 3, 4, 5), 2), ((2, 3, 0, 0), 2), ((0, 0, 0, 0), 2), ((2, 3, 4, 5), 0)],
+)
+def test_message_forward_traces_and_places_up_to_its_edge_grouping(
     edge_counts: tuple[int, ...],
+    steps: int,
 ) -> None:
     config = tiny_graph()
-    edge_type = torch.repeat_interleave(torch.arange(4), torch.tensor(edge_counts))
-    source = torch.arange(sum(edge_counts)).remainder(6)
-    graph = GraphBatch(
-        source=source,
-        destination=(source + 1).remainder(6),
-        edge_type=edge_type,
-        node_counts=torch.tensor([2, 4]),
-    )
-    execution = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(6, 5, requires_grad=True),
-        run=lambda module, values: cast(Tensor, module(graph, values)),
-        seq_len=2,
-        batch_size=3,
-        dtype=torch.float32,
-        edge_counts=edge_counts,
-    )
-    assert execution.params == 4 * (5 * 5 + 5) + 3 * 5 * (5 + 5) + 6 * 5
-    one_step = config.copy_tree()
-    one_step.num_layers = 1
-    single = cost(
-        one_step.finalize(),
-        seq_len=2,
-        batch_size=3,
-        dtype=torch.float32,
-        edge_counts=edge_counts,
-    )
-    assert execution.params == single.params
-    assert execution["flops", "matmul"].sum() == 2 * single["flops", "matmul"].sum()
-    assert execution["bytes", "matmul"].sum() == 2 * single["bytes", "matmul"].sum()
-    assert execution.params_active == (
-        sum(count > 0 for count in edge_counts) * (5 * 5 + 5) + 3 * 5 * (5 + 5) + 6 * 5
-    )
-
-
-def test_message_cost_without_message_steps_has_no_active_parameters() -> None:
-    config = tiny_graph()
-    config.num_layers = 0
-    edge_counts = (2, 3, 4, 5)
+    config.num_layers = steps
     source = torch.arange(sum(edge_counts)).remainder(6)
     graph = GraphBatch(
         source=source,
@@ -288,51 +258,19 @@ def test_message_cost_without_message_steps_has_no_active_parameters() -> None:
         edge_type=torch.repeat_interleave(torch.arange(4), torch.tensor(edge_counts)),
         node_counts=torch.tensor([2, 4]),
     )
-    execution = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(6, 5, requires_grad=True),
-        run=lambda module, values: cast(Tensor, module(graph, values)),
-        seq_len=2,
-        batch_size=3,
-        dtype=torch.float32,
-        edge_counts=edge_counts,
+    values = torch.randn(6, 5, requires_grad=True)
+    module = config.make()
+    traced = cost(config, keywords={"topology": graph, "features": values})
+    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(
+        module,
+        values,
+        lambda module, values: cast(Tensor, module(graph, values)),
+        unchecked=Unchecked(
+            operation="aten::nonzero",
+            reason="GGNN gathers each edge type's edges by their indices.",
+        ),
     )
-    assert execution.params_active == 0
-
-
-def test_message_cost_reads_a_narrower_input_width() -> None:
-    config = tiny_graph().copy_tree().finalize()
-    wide = cost(
-        config,
-        seq_len=2,
-        batch_size=3,
-        dtype=torch.float32,
-        edge_counts=(2, 3, 4, 5),
-    )
-    narrow = cost(
-        config,
-        seq_len=2,
-        batch_size=3,
-        dtype=torch.float32,
-        edge_counts=(2, 3, 4, 5),
-        channels=INPUT,
-    )
-    assert narrow["bytes", "selection"].sum() > wide["bytes", "selection"].sum()
-
-
-def test_message_cost_requires_complete_nonnegative_edge_counts() -> None:
-    config = tiny_graph().finalize()
-    with pytest.raises(TypeError, match="edge_counts"):
-        _ = cost(config, seq_len=2, batch_size=3, dtype=torch.float32)
-    for counts in ((2, 3), (2, 3, -1, 0)):
-        with pytest.raises(ValueError, match="one nonnegative count per edge type"):
-            _ = cost(
-                config,
-                seq_len=2,
-                batch_size=3,
-                dtype=torch.float32,
-                edge_counts=counts,
-            )
 
 
 if __name__ == "__main__":

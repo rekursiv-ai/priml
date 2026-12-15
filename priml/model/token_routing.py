@@ -9,7 +9,20 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, matmul_cost
+
+def kept_token_count(num_tokens: int, drop_ratio: float) -> int:
+    """Return how many of ``num_tokens`` :func:`select_tokens` keeps.
+
+    Args:
+      num_tokens: Tokens per example.
+      drop_ratio: Fraction of tokens to drop, in ``[0, 1)``.
+
+    Returns:
+      kept: The kept share floored in float64, so a ratio below ``2**-53``
+        drops nothing; at least one token is always kept.
+
+    """
+    return max(1, int(num_tokens * (1 - drop_ratio)))
 
 
 def select_tokens(x: Tensor, drop_ratio: float) -> tuple[Tensor, Tensor | None]:
@@ -26,7 +39,7 @@ def select_tokens(x: Tensor, drop_ratio: float) -> tuple[Tensor, Tensor | None]:
     """
     if drop_ratio < 0 or drop_ratio >= 1:
         raise ValueError("drop_ratio must be in [0, 1)")
-    keep = max(1, int(x.shape[1] * (1 - drop_ratio)))
+    keep = kept_token_count(x.shape[1], drop_ratio)
     if keep >= x.shape[1]:
         return x, None
     ids = torch.rand(x.shape[:2], device=x.device).argsort(dim=1)[:, :keep]
@@ -39,35 +52,6 @@ class SparseDenseFusion(nn.Module):
     class Config(Fig["SparseDenseFusion"]):
         channels: int = -1
         """Token width shared by dense and sparse streams."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the fusion projection and its learned mask token.
-
-            Args:
-              seq_len: Tokens per example.
-              batch_size: Examples per batch.
-              dtype: Compute dtype.
-              **kwargs: Ignored cost-protocol arguments.
-
-            Returns:
-              cost: Fusion projection plus mask-token parameter cost.
-
-            """
-            del kwargs
-            return matmul_cost(
-                channels_in=2 * self.channels,
-                channels_out=self.channels,
-                bias=True,
-                rows=seq_len * batch_size,
-                dtype=dtype,
-            ) + Cost(params=self.channels, params_active=self.channels)
 
     def __init__(self, config: Config) -> None:
         super().__init__()

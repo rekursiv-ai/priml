@@ -18,11 +18,12 @@ from typing import TYPE_CHECKING, cast, override
 
 from configgle import Makeable, Makes, PartialConfig
 from torch import Tensor
-from torch.nn import functional
 
 import torch
 
 from priml.baselines.mqar.model import ZoologyLm
+from priml.loss.custom_types import LossOutput
+from priml.loss.simple_loss import SimpleLoss, cross_entropy
 from priml.math.schedules import Schedule
 from priml.optimizers.lr_schedule import AbsoluteRateSchedule, RecursiveCosine
 from priml.train.train_step import TrainStep
@@ -55,6 +56,15 @@ class MqarTrainStep(TrainStep):
         )
         """The rate at each completed epoch (``CosineAnnealingLR``, ``eta_min`` 0)."""
 
+        loss: Makeable[Callable[..., LossOutput]] = field(
+            default_factory=lambda: SimpleLoss.Config(
+                loss_fn=cross_entropy,
+                kwargs={"reduction": "mean"},
+            ),
+        )
+        """Their ``nn.CrossEntropyLoss()``: the mean over labels other than ``-100``,
+        on logits flattened to ``[B * T, V]``."""
+
         compile: (
             Makeable[Callable[[Callable[..., object]], Callable[..., object]]] | None
         ) = None
@@ -75,7 +85,7 @@ class MqarTrainStep(TrainStep):
         assert isinstance(media, Tensor)
         assert isinstance(label, Tensor)
         logits = cast(Tensor, self(media))
-        loss = _cross_entropy(logits, label)
+        loss = self._scored_mean(logits, label)
         loss.backward()
         self.step()
         return {"loss": loss.detach().reshape(1), "model": logits.detach()}
@@ -95,8 +105,14 @@ class MqarTrainStep(TrainStep):
         assert isinstance(label, Tensor)
         logits = cast(Tensor, self.call_eval(preprocessed_batch["media"]))
         with torch.inference_mode():
-            loss = _cross_entropy(logits, label)
+            loss = self._scored_mean(logits, label)
         return {"loss": loss.reshape(1), "model": logits}
+
+    def _scored_mean(self, logits: Tensor, label: Tensor) -> Tensor:
+        """Apply the configured loss to logits and labels flattened over positions."""
+        return self.loss(logits.reshape(-1, logits.size(-1)), label=label.flatten())[
+            "loss"
+        ]
 
     @override
     def apply_learning_rate(self, *, schedule_step: int | None = None) -> None:
@@ -114,11 +130,3 @@ class MqarTrainStep(TrainStep):
                 else schedule_step
             ),
         )
-
-
-def _cross_entropy(logits: Tensor, label: Tensor) -> Tensor:
-    """``nn.CrossEntropyLoss()`` on the flattened logits and labels: the scored mean."""
-    return functional.cross_entropy(
-        logits.reshape(-1, logits.size(-1)),
-        label.flatten(),
-    )

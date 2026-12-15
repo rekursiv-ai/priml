@@ -8,7 +8,6 @@ CompressionTrainLoop.Config(
         │   model=ResNet.Config(
         │       channels_in=3,
         │       channels_out=10,
-        │       image_size=32,
         │       channels_hidden=(16, 32, 64),
         │       blocks_per_stage=(3, 3, 3),
         │       block=BasicBlock.Config(
@@ -16,10 +15,10 @@ CompressionTrainLoop.Config(
         │           channels_out=-1,
         │           stride=1,
         │           activation=priml.model.swiglu.relu,
-        │           norm=<class 'priml.baselines.mlsbench.dl.vision.model.BatchNorm'>
+        │           norm=<class 'torch.nn.modules.batchnorm.BatchNorm2d'>
         │       ),
         │       activation=priml.model.swiglu.relu,
-        │       norm=<class 'priml.baselines.mlsbench.dl.vision.model.BatchNorm'>,
+        │       norm=<class 'torch.nn.modules.batchnorm.BatchNorm2d'>,
         │       pool=GlobalAvgPool.Config(),
         │       init_conv=priml.baselines.mlsbench.dl.multitask.model.keep_default,
         │       init_head=priml.baselines.mlsbench.dl.multitask.model.keep_default,

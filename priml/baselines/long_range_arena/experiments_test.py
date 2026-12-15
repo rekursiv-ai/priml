@@ -20,9 +20,15 @@ from priml.baselines.long_range_arena.experiments import (
     exp_smoke,
     summarize,
 )
-from priml.baselines.long_range_arena.train_step import RsqrtWarmup
+from priml.baselines.long_range_arena.train_step import ListOpsTrainStep, RsqrtWarmup
 from priml.runtime import SingleProcess
-from priml.testing.golden import assert_pprint_golden
+from priml.testing.bfb import host_agnostic_numerics
+from priml.testing.golden import (
+    assert_pprint_golden,
+    assert_tensor_golden,
+    expect_golden_mismatch,
+    rng_fingerprint,
+)
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -182,6 +188,94 @@ def test_exp_smoke_shrinks_only_sizes_and_runs_on_the_cpu() -> None:
     assert (model.channels_hidden, model.num_layers) == (7, 2)
     assert (cfg.dataset.batch_size, cfg.max_steps, cfg.num_steps_eval) == (3, 6, 3)
     assert cfg.step.optimizer == exp000().step.optimizer
+
+
+def _exp000_tiny(tmp_path: Path) -> ListOpsLoop.Config:
+    """exp000 shrunk by size only, its data generated small beneath ``tmp_path``."""
+    cfg = exp000()
+    cfg.base_dir = tmp_path
+    model = cfg.step.model
+    model.max_seq_len = 8
+    model.channels_in = 4
+    model.heads = 2
+    model.channels_head = 5
+    model.channels_hidden = 7
+    model.num_layers = 1
+    cfg.dataset.batch_size = 3
+    cfg.max_steps = 5
+    cfg.seed = 0
+    runtime = cfg.runtime = SingleProcess.Config()
+    runtime.device = "cpu"
+    directory = tmp_path / str(cfg.dataset.working_dir).lstrip("/")
+    directory.mkdir(parents=True)
+    _write_listops(directory, num_train=3, num_valid=2, num_test=2)
+    return cfg
+
+
+def _exp000_record(cfg: ListOpsLoop.Config) -> dict[str, torch.Tensor]:
+    """Train through the real loop, then score validation: the final state and metrics."""
+    with host_agnostic_numerics(), torch.random.fork_rng(devices=[]):
+        loop = cfg.make()
+        try:
+            loop.train()
+            metrics = loop.eval()
+            step = loop.step
+            assert isinstance(step, ListOpsTrainStep)
+            optimizer = step.optimizer
+            assert isinstance(optimizer, torch.optim.AdamW)
+            record = {"global_step": torch.tensor(step.global_step)}
+            for name, parameter in step.model.named_parameters():
+                state = cast(dict[str, torch.Tensor], optimizer.state[parameter])
+                record[f"param/{name}"] = parameter.detach().clone()
+                record[f"exp_avg/{name}"] = state["exp_avg"]
+                record[f"exp_avg_sq/{name}"] = state["exp_avg_sq"]
+            for key in ("val_loss", "val_accuracy"):
+                value = metrics[key]
+                assert isinstance(value, float)
+                record[f"eval/{key}"] = torch.tensor(value)
+            record["rng"] = rng_fingerprint()
+        finally:
+            loop.close()
+    return record
+
+
+def test_exp000_trains_five_updates_and_validates_as_its_golden(tmp_path: Path) -> None:
+    """Pin exp000 at smoke size, bit for bit: data, init, five AdamW updates, validation.
+
+    Changed from exp000 are sizes only: positions, width, heads, head width, MLP
+    width, depth, batch, the update count, and the data: 3 training examples
+    (one batch, so the 5 updates are 5 shuffled passes) and 2 validation
+    examples (one batch). The recipe -- AdamW and its settings, the rsqrt
+    warmup, the loss, init, dropout, shuffles -- is exp000's. The seed is
+    pinned and the run is on the CPU, so the golden replays.
+    """
+    assert_tensor_golden(
+        _CWD / "testdata" / "exp000.pt",
+        _exp000_record(_exp000_tiny(tmp_path)),
+    )
+
+
+def test_the_exp000_golden_detects_a_changed_layer_norm_epsilon(tmp_path: Path) -> None:
+    cfg = _exp000_tiny(tmp_path)
+    cfg.step.model.eps = 1e-5
+    with expect_golden_mismatch("param/"):
+        assert_tensor_golden(_CWD / "testdata" / "exp000.pt", _exp000_record(cfg))
+
+
+def test_the_exp000_golden_detects_a_changed_adam_beta(tmp_path: Path) -> None:
+    cfg = _exp000_tiny(tmp_path)
+    adam = cfg.step.optimizer
+    assert isinstance(adam, PartialConfig)
+    adam.betas = (0.9, 0.981)
+    with expect_golden_mismatch("exp_avg/"):
+        assert_tensor_golden(_CWD / "testdata" / "exp000.pt", _exp000_record(cfg))
+
+
+def test_the_exp000_golden_detects_reordered_token_ids(tmp_path: Path) -> None:
+    cfg = _exp000_tiny(tmp_path)
+    cfg.dataset.vocab = [*cfg.dataset.vocab[1:], cfg.dataset.vocab[0]]
+    with expect_golden_mismatch("param/embed"):
+        assert_tensor_golden(_CWD / "testdata" / "exp000.pt", _exp000_record(cfg))
 
 
 @pytest.mark.parametrize("budget", [math.inf])

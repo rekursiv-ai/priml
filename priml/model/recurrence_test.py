@@ -2,27 +2,24 @@
 
 from __future__ import annotations
 
-from torch import Tensor
+from torch import Tensor, nn
 
 import pytest
 import torch
 
-from priml.cost import Cost
+from priml.cost import cost
 from priml.model.custom_types import CoreOutput
 from priml.model.recurrence import (
     DeepRecurrence,
     SingleLatentRecurrence,
     two_latent_refine,
 )
+from priml.testing.devices import assert_forward_placed
 
 
 def _add_one(z: Tensor, cos_sin: tuple[Tensor, Tensor] | None) -> Tensor:
     del cos_sin
     return z + 1
-
-
-def test_deep_recurrence_costs_nothing() -> None:
-    assert DeepRecurrence.Config().cost(seq_len=3, batch_size=2) == Cost()
 
 
 @pytest.mark.parametrize(("slow_cycles", "fast_cycles"), [(0, 2), (2, 0)])
@@ -32,6 +29,12 @@ def test_deep_recurrence_rejects_a_cycle_count_below_one(
 ) -> None:
     with pytest.raises(ValueError, match="must be >= 1"):
         DeepRecurrence.Config(slow_cycles=slow_cycles, fast_cycles=fast_cycles).make()
+
+
+def test_deep_recurrence_accepts_one_cycle_of_each() -> None:
+    # ``DeepRecurrence.__init__`` puts its lower bound at one cycle.
+    recurrence = DeepRecurrence.Config(slow_cycles=1, fast_cycles=1).make()
+    assert recurrence.config.slow_cycles == recurrence.config.fast_cycles == 1
 
 
 def test_two_latent_refine_updates_fast_cycles_times_then_the_slow_latent() -> None:
@@ -71,6 +74,21 @@ def test_deep_recurrence_refine_is_the_two_latent_update() -> None:
 
     for actual_latent, expected_latent in zip(actual, expected, strict=True):
         assert torch.equal(actual_latent, expected_latent)
+
+
+def test_deep_recurrence_refine_hands_the_rotary_pair_to_every_pass() -> None:
+    recurrence = DeepRecurrence.Config(fast_cycles=2).make()
+    rotary = (torch.ones(3, 2), torch.zeros(3, 2))
+    received: list[tuple[Tensor, Tensor] | None] = []
+
+    def mix(z: Tensor, cos_sin: tuple[Tensor, Tensor] | None) -> Tensor:
+        received.append(cos_sin)
+        return z
+
+    latent = torch.zeros(2, 3, 4)
+    recurrence.refine(mix, latent, latent, latent, rotary)
+
+    assert received == [rotary] * (2 + 1)
 
 
 class _Core:
@@ -163,42 +181,61 @@ def test_deep_recurrence_forward_without_rotary_passes_none_to_every_cycle() -> 
     assert core.cos_sins == [None, None]
 
 
-def test_deep_recurrence_reports_every_stack_pass_as_gradient_bearing() -> None:
-    config = DeepRecurrence.Config(fast_cycles=3)
-
-    assert config.forward_passes == 4
-    assert config.grad_passes == 4
-    assert config.forward_additions == 5
-    assert config.grad_additions == 5
-
-
-def test_single_latent_recurrence_reports_real_pass_counts() -> None:
-    config = SingleLatentRecurrence.Config(fast_cycles=4, inner_grad_loops=2)
-
-    assert config.forward_passes == 4
-    assert config.grad_passes == 2
-    assert config.outer_grad_cycles == 1
-
-
-def test_single_latent_recurrence_handles_more_grad_loops_than_fast_cycles() -> None:
-    config = SingleLatentRecurrence.Config(fast_cycles=2, inner_grad_loops=3)
-
-    assert config.forward_passes == 3
-    assert config.grad_passes == 3
-
-
-def test_single_latent_without_truncation_reports_all_inner_passes() -> None:
-    config = SingleLatentRecurrence.Config(fast_cycles=4, inner_grad_loops=0)
-
-    assert config.forward_passes == 4
-    assert config.grad_passes == 4
-    assert config.forward_additions == 4
-    assert config.grad_additions == 4
-
-
 def test_single_latent_rejects_negative_inner_gradient_loops() -> None:
     with pytest.raises(ValueError, match="inner_grad_loops must be >= 0"):
         SingleLatentRecurrence.Config(fast_cycles=4, inner_grad_loops=-1).make()
+
+
+@pytest.mark.parametrize(
+    "config_type",
+    [DeepRecurrence.Config, SingleLatentRecurrence.Config],
+)
+def test_recurrence_is_placed_and_traces(
+    config_type: type[DeepRecurrence.Config],
+) -> None:
+    config = config_type()
+    config.slow_cycles = 2
+    config.fast_cycles = 3
+    module = config.make()
+    inputs = (
+        torch.randn(2, 3, 4, requires_grad=True),
+        torch.randn(2, 3, 4, requires_grad=True),
+        torch.randn(2, 3, 4, requires_grad=True),
+    )
+    traced = cost(
+        config,
+        _add_core,
+        *inputs,
+        None,
+        keywords={"collect_intermediates": False},
+    )
+    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, inputs, _run_recurrence)
+
+
+def _run_recurrence(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
+    assert isinstance(module, DeepRecurrence)
+    input_emb, z_slow, z_fast = inputs
+    output = module(
+        _add_core,
+        input_emb,
+        z_slow,
+        z_fast,
+        None,
+        collect_intermediates=False,
+    )
+    return output.logits
+
+
+def _add_core(
+    input_emb: Tensor,
+    z_slow: Tensor,
+    z_fast: Tensor,
+    cos_sin: tuple[Tensor, Tensor] | None = None,
+) -> CoreOutput:
+    del cos_sin
+    slow = z_slow + input_emb
+    return CoreOutput(slow, slow.mean(-1).mean(-1), slow, z_fast + 1)
 
 
 @pytest.mark.parametrize(

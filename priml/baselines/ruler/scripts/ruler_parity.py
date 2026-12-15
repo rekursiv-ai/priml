@@ -33,6 +33,9 @@ can write, so ``--nltk-data`` must be private to its owner (``chmod go-w``).
 Every mismatch is printed with the task, length, field, count, and first
 example.
 
+A saved reference (``--reuse``) is valid only on the host that made it: a
+new CPU, interpreter, or library build needs a fresh run without ``--reuse``.
+
 Examples:
   ruler_parity.py --smoke
   ruler_parity.py --lengths 4096 8192 --tasks vt cwe

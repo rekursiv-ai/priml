@@ -189,12 +189,7 @@ NanoChatLoop.Config(
         │   │       frequencies=HuggingFaceFrequencies.Config(base=10000.0),
         │   │       dtype=torch.bfloat16
         │   │   ),
-        │   │   mix=ResidualMix.Config(
-        │   │       num_layers=2,
-        │   │       channels_in=32,
-        │   │       running=1.0,
-        │   │       original=0.1
-        │   │   )
+        │   │   mix=ResidualMix.Config(num_layers=2, running=1.0, original=0.1)
         │   ),
         │   optimizer=CompositeOptimizer.Config(
         │   │   optimizers=[

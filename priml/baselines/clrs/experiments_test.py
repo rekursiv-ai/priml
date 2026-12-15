@@ -5,19 +5,26 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final, cast, override
 
 import logging
 
+from configgle import PartialConfig
+from torch import Tensor, nn
+
 import numpy as np
 import pytest
+import torch
 
 from priml.baselines.clrs import experiments
-from priml.baselines.clrs.data import TASKS
+from priml.baselines.clrs.data import TASKS, as_batch
+from priml.baselines.clrs.model import Pgn
+from priml.baselines.clrs.net import ClrsNet
 from priml.baselines.clrs.probing import DataPoint
 from priml.baselines.clrs.specs import CATEGORIES, CLRS_30_ALGS, Location, Type
 from priml.baselines.clrs.train_step import ClrsTrainStep
-from priml.testing.golden import assert_pprint_golden
+from priml.testing.bfb import assert_bfb_against_golden
+from priml.testing.golden import assert_pprint_golden, expect_golden_mismatch
 
 
 if TYPE_CHECKING:
@@ -57,6 +64,113 @@ FORKS: Final[list[Callable[[], experiments.ClrsLoop.Config]]] = [
     experiments.exp028,
     experiments.exp029,
 ]
+
+
+def _small_exp000(*, lr: float | None = None) -> experiments.ClrsLoop.Config:
+    """``exp000`` shrunk by size only; one 64-batch holds the 32-trajectory val split."""
+    config = experiments.exp000()
+    config.step.model.hidden_dim = 6
+    processor = config.step.model.processor
+    assert isinstance(processor, Pgn.Config)
+    processor.nb_triplet_fts = 5
+    config.dataset.train_lengths = [3, 4]
+    config.dataset.val_length = 3
+    config.dataset.batch_size = 2
+    config.dataset.eval_batch_size = 64
+    config.dataset.max_steps_samples = 3
+    if lr is not None:
+        optimizer = config.step.optimizer
+        assert isinstance(optimizer, PartialConfig)
+        optimizer.lr = lr
+    return config.copy_tree().finalize()
+
+
+class _Exp000(nn.Module):
+    """exp000's dataloader, five updates, and one validation pass."""
+
+    def __init__(self, config: experiments.ClrsLoop.Config, *, nudge: bool) -> None:
+        super().__init__()
+        self.step = config.step.make()
+        self.dataset = config.dataset.make()
+        self.nudge = nudge
+        """Move the source-node encoder's first weight up one float32 ULP first."""
+
+    @override
+    def forward(self, placeholder: Tensor) -> Tensor:
+        del placeholder
+        step = self.step
+        if self.nudge:
+            model = step.model
+            assert isinstance(model, ClrsNet)
+            layer = model.encoder_layers["s"][0]
+            weight = layer.weight.view(-1)
+            # In NumPy: under the float64 upcast, torch's nextafter moves a float64 ULP.
+            first = weight[:1].detach().numpy().astype(np.float32)
+            up = np.nextafter(first, np.float32(np.inf)).astype(np.float32)
+            with torch.no_grad():
+                weight[0] = up.item(0)
+        loader = self.dataset.train_dataloader()
+        losses = [
+            step.train_step(**step.preprocess_batch(next(loader)))["loss"]
+            for _ in range(5)
+        ]
+        (validation,) = self.dataset.eval_dataloader("val")
+        scores = experiments.score_pass(step, [validation])
+        preds = step.predict(**step.preprocess_batch({**as_batch(validation)}))
+        weights = [p.detach().flatten() for p in step.model.parameters()]
+        return torch.cat(
+            [
+                *losses,
+                *weights,
+                *(torch.from_numpy(p.data).flatten() for p in preds.values()),
+                torch.tensor(list(scores.values()), dtype=torch.float64),
+            ],
+        ).to(torch.float32)
+
+
+def test_exp000_small_matches_the_golden() -> None:
+    """Pin exp000 at small size: its data, five updates, and a validation pass."""
+    assert_bfb_against_golden(
+        golden_dir=_CWD / "testdata",
+        golden_name="exp000",
+        build_module=lambda: _Exp000(_small_exp000(), nudge=False),
+        build_input=lambda: torch.zeros(()),
+    )
+
+
+@pytest.mark.parametrize(
+    ("lr", "nudge"),
+    [(1.0001e-3, False), (None, True)],
+    ids=["learning-rate", "weight-one-ulp"],
+)
+def test_the_exp000_golden_detects_a_changed_recipe(
+    *,
+    lr: float | None,
+    nudge: bool,
+) -> None:
+    with expect_golden_mismatch("bitwise comparison failed"):
+        assert_bfb_against_golden(
+            golden_dir=_CWD / "testdata",
+            golden_name="exp000",
+            build_module=lambda: _Exp000(_small_exp000(lr=lr), nudge=nudge),
+            build_input=lambda: torch.zeros(()),
+        )
+
+
+def test_the_small_exp000_differs_from_exp000_in_size_only() -> None:
+    small, full = _small_exp000(), experiments.exp000()
+    rows = small.udiff(full, mode="fields").splitlines()[1:]
+    fields = {row.split()[0].split("[")[0] for row in rows}
+    assert fields == {
+        "step.model.hidden_dim",
+        "step.model.processor.channels",
+        "step.model.processor.nb_triplet_fts",
+        "dataset.train_lengths",
+        "dataset.val_length",
+        "dataset.batch_size",
+        "dataset.eval_batch_size",
+        "dataset.max_steps_samples",
+    }
 
 
 def test_exp000_matches_the_pprint_golden() -> None:
@@ -157,6 +271,8 @@ def test_the_best_weights_are_the_first_then_only_better_ones(tmp_path: Path) ->
     assert loop.best_score == 0.5
     assert loop.best_state is not None
     assert loop.best_state.keys() == model.state_dict().keys()
+    loop.keep_if_best(1, 0.25)
+    assert loop.best_score == 0.25
 
 
 def test_any_score_beats_the_starting_best(tmp_path: Path) -> None:

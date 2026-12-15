@@ -30,12 +30,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from priml.baselines.mlsbench.dl.activation.activations import gelu, mish
+from priml.baselines.mlsbench.dl.activation.activations import mish
 from priml.baselines.mlsbench.dl.vision import experiments, settings
 from priml.baselines.mlsbench.dl.vision.mobilenet import MobileNetV2
 from priml.baselines.mlsbench.dl.vision.model import ResNet
 from priml.baselines.mlsbench.dl.vision.vgg import VGG16BN
-from priml.model.swiglu import relu, silu
+from priml.model.swiglu import gelu, relu, silu
 
 
 if TYPE_CHECKING:

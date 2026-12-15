@@ -48,13 +48,7 @@ from torch.nn import functional
 
 import torch
 
-from priml.baselines.craftax.lib.costs import (
-    activation_cost,
-    concat_cost,
-    residual_cost,
-)
 from priml.baselines.craftax.model import packed_observation_embedding
-from priml.cost import Cost, cost, elementwise_cost, reduction_cost
 from priml.math.custom_types import TensorFn
 from priml.model.conv import Conv2d
 from priml.model.custom_types import ChannelsIn, propagate_attr
@@ -106,47 +100,6 @@ class MLP(nn.Module):
             self.proj_out.channels_out = self.channels_out
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost both projections and the activation between them.
-
-            Args:
-              seq_len: Rows per sequence.
-              batch_size: Sequences in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            rows = seq_len * batch_size
-            return (
-                self.proj_in.cost(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + activation_cost(
-                    self.activation,
-                    elements=rows * self.channels_hidden,
-                    dtype=dtype,
-                )
-                + self.proj_out.cost(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.proj_in = config.proj_in.make()
@@ -190,48 +143,6 @@ class DepthwiseResidual(nn.Module):
             self.depthwise.groups = channels
             self.pointwise.channels_in = self.pointwise.channels_out = channels
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, int],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost both convolutions, the activation, and the residual add.
-
-            Args:
-              input_grid: Rows and columns of each board.
-              batch_size: Boards in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            rows = batch_size * math.prod(input_grid)
-            return (
-                self.depthwise.cost(
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + activation_cost(
-                    self.activation,
-                    elements=rows * self.channels_in,
-                    dtype=dtype,
-                )
-                + self.pointwise.cost(
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + residual_cost(channels=self.channels_in, rows=rows, dtype=dtype)
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -301,62 +212,6 @@ class ConvNextBlock(nn.Module):
             self.mlp.proj_out.init_bias = FanInUniform(fan_in=hidden)
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, int],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the window, the per-cell norm and MLP, the gain, and the residual.
-
-            The gain is one multiply per value forward; back, one for the
-            input's gradient and one for its own, summed over every cell.
-
-            Args:
-              input_grid: Rows and columns of each board.
-              batch_size: Boards in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            cells = math.prod(input_grid)
-            rows, channels = batch_size * cells, self.channels_in
-            gain = elementwise_cost(
-                primal=rows * channels,
-                adjoint=2 * rows * channels,
-                channels=channels,
-                params=channels,
-                rows=rows,
-                dtype=dtype,
-            )
-            return (
-                self.depthwise.cost(
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + self.norm.cost(
-                    seq_len=cells,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + self.mlp.cost(
-                    seq_len=cells,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + gain
-                + residual_cost(channels=channels, rows=rows, dtype=dtype)
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.depthwise = config.depthwise.make()
@@ -419,50 +274,6 @@ class ConvNextTrunk(nn.Module):
             self.proj_out.channels_in = hidden
             self.proj_out.channels_out = self.channels_in
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, int],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the stem, every block, the projection back, and the residual.
-
-            Args:
-              input_grid: Rows and columns of each board.
-              batch_size: Boards in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            rows = batch_size * math.prod(input_grid)
-            blocks = self.block.cost(
-                input_grid=input_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ).tile(self.num_layers, copies=self.num_layers)
-            return (
-                self.stem.cost(
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + blocks
-                + self.proj_out.cost(
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + residual_cost(channels=self.channels_in, rows=rows, dtype=dtype)
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -555,76 +366,6 @@ class FilmBranch(nn.Module):
             self.proj_out.channels_out = self.channels_in
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, int],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the widening, the condition's projection and FiLM, the window, the way back.
-
-            FiLM adds 1 to each board's scale, then multiplies and shifts every
-            wide value; back, it multiplies the gradient by the scale and by the
-            value, and sums both products' and the plain gradient's share over
-            each board's cells.
-
-            Args:
-              input_grid: Rows and columns of each board.
-              batch_size: Boards in this invocation, one condition each.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            rows = batch_size * math.prod(input_grid)
-            wide = rows * self.channels_hidden
-            film = elementwise_cost(
-                primal=2 * wide + batch_size * self.channels_hidden,
-                adjoint=2 * wide,
-                channels=self.channels_hidden,
-                rows=rows,
-                dtype=dtype,
-            ) + reduction_cost(
-                input_elements=2 * wide,
-                output_groups=2 * batch_size * self.channels_hidden,
-                dtype=dtype,
-                phase="adjoint",
-            )
-            return (
-                self.proj_in.cost(
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + activation_cost(self.activation, elements=wide, dtype=dtype)
-                + self.proj_condition.cost(
-                    seq_len=1,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + film
-                + self.depthwise.cost(
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + activation_cost(self.activation, elements=wide, dtype=dtype)
-                + self.proj_out.cost(
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + residual_cost(channels=self.channels_in, rows=rows, dtype=dtype)
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.proj_in = config.proj_in.make()
@@ -686,75 +427,6 @@ class MultiscaleMix(nn.Module):
             self.proj_out.channels_in = self.channels_hidden
             self.proj_out.channels_out = self.channels_in
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, int],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost both averages, the concatenation, both convolutions, and the residual.
-
-            Each local average sums its window and divides once; its gradient
-            spreads a share to every cell of the window. The whole-board mean
-            sums each board's cells per channel and divides once; its gradient
-            is one share per value.
-
-            Args:
-              input_grid: Rows and columns of each board.
-              batch_size: Boards in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            rows, channels = batch_size * math.prod(input_grid), self.channels_in
-            values, window = rows * channels, self.kernel_size**2
-            averages = (
-                reduction_cost(
-                    input_elements=window * values,
-                    output_groups=values,
-                    dtype=dtype,
-                )
-                + reduction_cost(
-                    input_elements=values,
-                    output_groups=batch_size * channels,
-                    dtype=dtype,
-                )
-                + elementwise_cost(
-                    primal=values + batch_size * channels,
-                    adjoint=(window + 1) * values,
-                    channels=channels,
-                    rows=rows,
-                    dtype=dtype,
-                )
-            )
-            return (
-                averages
-                + concat_cost(elements=3 * values, dtype=dtype)
-                + self.proj_in.cost(
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + activation_cost(
-                    self.activation,
-                    elements=rows * self.channels_hidden,
-                    dtype=dtype,
-                )
-                + self.proj_out.cost(
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + residual_cost(channels=channels, rows=rows, dtype=dtype)
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -823,49 +495,6 @@ class BoardCNN(nn.Module):
             self.multiscale.channels_in = self.channels_in
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost every stage over one board per row; the layout changes are views.
-
-            Args:
-              seq_len: Rows per sequence.
-              batch_size: Sequences in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            blocks = cost(
-                self.block,
-                input_grid=self.grid,
-                batch_size=seq_len * batch_size,
-                dtype=dtype,
-                **kwargs,
-            ).tile(self.num_layers, copies=self.num_layers)
-            return (
-                blocks
-                + self.spatial.cost(
-                    input_grid=self.grid,
-                    batch_size=seq_len * batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + self.multiscale.cost(
-                    input_grid=self.grid,
-                    batch_size=seq_len * batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.grid = config.grid
@@ -929,44 +558,6 @@ class ActionConditionedStatus(nn.Module):
             self.block.channels_out = self.channels_in
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the action's lookup and each block's concatenation, MLP, and residual.
-
-            Args:
-              seq_len: Rows per sequence.
-              batch_size: Sequences in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            rows, channels = seq_len * batch_size, self.channels_in
-            block = (
-                concat_cost(elements=rows * self.block.channels_in, dtype=dtype)
-                + self.block.cost(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + residual_cost(channels=channels, rows=rows, dtype=dtype)
-            )
-            return self.embedding.cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ) + block.tile(self.num_layers, copies=self.num_layers)
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.embedding = config.embedding.make()
@@ -1018,49 +609,6 @@ class BoardEncoder(nn.Module):
             self.board.channels_in = self.cells.channels_out
             self.board.channels_condition = self.cells.num_scalars
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the three stages and the features' concatenation.
-
-            Args:
-              seq_len: Rows per sequence.
-              batch_size: Sequences in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            rows = seq_len * batch_size
-            return (
-                self.cells.cost(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + self.status.cost(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + self.board.cost(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + concat_cost(elements=rows * self.channels_concat, dtype=dtype)
-            )
 
     def __init__(self, config: Config) -> None:
         """Build the three stages.

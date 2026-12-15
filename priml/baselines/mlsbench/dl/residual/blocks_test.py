@@ -15,7 +15,8 @@ from priml.baselines.mlsbench.dl.residual.blocks import (
 )
 from priml.baselines.mlsbench.dl.vision.model import BasicBlock, ResNet, sized_blocks
 from priml.baselines.mlsbench.dl.vision.reference import seeded
-from priml.testing.cost import assert_cost_matches_torch
+from priml.cost import cost
+from priml.testing.devices import Unchecked, assert_forward_placed
 
 
 BATCH: Final = 2
@@ -182,74 +183,77 @@ def test_placing_leaves_the_template_and_its_survival_alone() -> None:
     } == {0.25}
 
 
-def test_pre_activation_cost_counts_every_matmul() -> None:
-    # ``_sides`` in ``blocks.py`` takes a square grid only.
-    analytical = assert_cost_matches_torch(
-        PreActivationBlock.Config(channels_in=3, channels_out=5, stride=2),
-        build_input=lambda: torch.randn(BATCH, 3, 6, 6, requires_grad=True),
-        seq_len=6 * 6,
-        batch_size=BATCH,
-        dtype=None,
-    )
-    conv1, conv2, shortcut = 5 * 3 * 9, 5 * 5 * 9, 5 * 3
-    assert analytical.params == conv1 + conv2 + shortcut + 2 * 3 + 2 * 2 * 5 + 1
-
-
-def test_pre_activation_costs_the_norm_its_slot_holds() -> None:
-    config = PreActivationBlock.Config(channels_in=4, channels_out=6, stride=2)
-    config.norm = GroupNorm
-    # ``_sides`` in ``blocks.py`` takes a square grid only.
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(BATCH, 4, 6, 6, requires_grad=True),
-        seq_len=6 * 6,
-        batch_size=BATCH,
-        dtype=None,
-    )
+@pytest.mark.parametrize(
+    ("config", "params"),
+    [
+        (
+            PreActivationBlock.Config(channels_in=3, channels_out=5, stride=2),
+            5 * 3 * 9 + 5 * 5 * 9 + 5 * 3 + 2 * 3 + 2 * 2 * 5 + 1,
+        ),
+        (
+            PreActivationBlock.Config(channels_in=4, channels_out=4),
+            2 * (4 * 4 * 9) + 2 * (2 * 4) + 1,
+        ),
+        (
+            PreActivationBlock.Config(channels_in=4, channels_out=4, stride=2),
+            2 * (4 * 4 * 9) + 4 * 4 + 3 * (2 * 4) + 1,
+        ),
+        (
+            PreActivationBlock.Config(
+                channels_in=4,
+                channels_out=6,
+                stride=2,
+                norm=GroupNorm,
+            ),
+            6 * 4 * 9 + 6 * 6 * 9 + 6 * 4 + 2 * 4 + 2 * 2 * 6 + 1,
+        ),
+        (
+            GatedResidualBlock.Config(channels_in=3, channels_out=5, stride=2),
+            5 * 3 * 9 + 5 * 5 * 9 + 5 * 3 + 3 * 2 * 5 + 1,
+        ),
+    ],
+    ids=["projected", "identity", "strided_one_width", "group_norm", "gated"],
+)
+def test_a_block_traces_and_makes_its_tensors_on_the_inputs_device(
+    config: PreActivationBlock.Config | GatedResidualBlock.Config,
+    params: int,
+) -> None:
+    x = torch.randn(BATCH, config.channels_in, 4, 6, requires_grad=True)
     block = config.make()
-    assert isinstance(block.norm1, GroupNorm)
-    assert analytical.params == sum(p.numel() for p in block.parameters())
+    assert cost(config, x).params == sum(p.numel() for p in block.parameters())
+    assert cost(config, x).params == params
+    assert_forward_placed(block, x)
 
 
-def test_an_identity_pre_activation_block_costs_no_shortcut() -> None:
-    # ``_sides`` in ``blocks.py`` takes a square grid only.
-    analytical = assert_cost_matches_torch(
-        PreActivationBlock.Config(channels_in=4, channels_out=4),
-        build_input=lambda: torch.randn(BATCH, 4, 4, 4, requires_grad=True),
-        seq_len=4 * 4,
-        batch_size=BATCH,
-        dtype=None,
-    )
-    assert analytical.params == 2 * (4 * 4 * 9) + 2 * (2 * 4) + 1
-
-
-def test_gated_cost_adds_the_gate_to_the_basic_block() -> None:
-    # ``_sides`` in ``blocks.py`` takes a square grid only.
-    gated = assert_cost_matches_torch(
-        GatedResidualBlock.Config(channels_in=3, channels_out=5, stride=2),
-        build_input=lambda: torch.randn(BATCH, 3, 6, 6, requires_grad=True),
-        seq_len=6 * 6,
-        batch_size=BATCH,
-        dtype=None,
-    )
-    basic = BasicBlock.Config(channels_in=3, channels_out=5, stride=2).cost(
-        seq_len=6 * 6,
-        batch_size=BATCH,
-        dtype=None,
-    )
-    assert gated.params == basic.params + 1
-    assert gated["flops", "primal", "elementwise"].sum() == (
-        basic["flops", "primal", "elementwise"].sum() + 5 * BATCH * 3 * 3
+def test_stochastic_depth_traces_and_makes_its_tensors_on_the_inputs_device() -> None:
+    config = StochasticDepthBlock.Config(channels_in=3, channels_out=5, stride=2)
+    config.depth, config.num_layers = 2, 2
+    config.survival_last = 1.0
+    x = torch.randn(BATCH, 3, 4, 6, requires_grad=True)
+    owned = sum(p.numel() for p in config.make().parameters())
+    assert cost(config, x).params == owned
+    assert_forward_placed(
+        config.make(),
+        x,
+        unchecked=Unchecked(
+            operation="aten::_local_scalar_dense",
+            reason="the survival draw is compared as a Python number",
+        ),
     )
 
+    def run(module: torch.nn.Module, input: torch.Tensor) -> torch.Tensor:
+        """Run the deterministic evaluation forward, which scales the branch."""
+        assert isinstance(module, StochasticDepthBlock)
+        return module.eval().forward(input)
 
-def test_a_block_cannot_be_costed_on_a_grid_that_is_not_square() -> None:
-    with pytest.raises(ValueError, match="square"):
-        PreActivationBlock.Config(channels_in=4, channels_out=4).cost(
-            seq_len=6,
-            batch_size=BATCH,
-            dtype=None,
-        )
+    assert_forward_placed(config.make(), x, run)
+
+
+def test_a_one_block_schedule_is_valid_and_survives_at_the_last_rate() -> None:
+    config = StochasticDepthBlock.Config(channels_in=3, channels_out=3)
+    config.depth, config.num_layers = 1, 1
+    config.survival_last = 0.25
+    assert config.finalized().make().survival == 0.25
 
 
 if __name__ == "__main__":

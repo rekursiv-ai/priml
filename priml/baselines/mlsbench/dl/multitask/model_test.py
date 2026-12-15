@@ -17,7 +17,8 @@ from priml.baselines.mlsbench.dl.multitask.model import (
 from priml.baselines.mlsbench.dl.vision.mobilenet import MobileNetV2
 from priml.baselines.mlsbench.dl.vision.model import ResNet
 from priml.baselines.mlsbench.dl.vision.vgg import VGG16BN
-from priml.testing.cost import assert_cost_matches_torch
+from priml.cost import cost
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -33,7 +34,6 @@ def resnet() -> ResNet.Config:
     trunk = ResNet.Config()
     trunk.channels_hidden = (2, 4, 5)
     trunk.blocks_per_stage = (1, 1, 1)
-    trunk.image_size = SIDE
     return trunk
 
 
@@ -42,7 +42,6 @@ def vgg() -> VGG16BN.Config:
     trunk = VGG16BN.Config()
     trunk.channels_hidden = ((4,), (5,))
     trunk.channels_hidden_head = 6
-    trunk.image_size = SIDE
     return trunk
 
 
@@ -55,7 +54,6 @@ def mobilenet() -> MobileNetV2.Config:
     trunk.expand_ratios = (1, 2)
     trunk.strides = (1, 2)
     trunk.channels_last = 7
-    trunk.image_size = SIDE
     return trunk
 
 
@@ -190,20 +188,14 @@ def both_heads(model: nn.Module, batch: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("trunk", TRUNKS, ids=TRUNK_IDS)
-def test_the_cost_counts_both_heads_and_matches_torch(
+def test_both_heads_trace_and_make_their_tensors_on_the_inputs_device(
     trunk: Callable[[], TrunkConfig],
 ) -> None:
     cfg = config(trunk)
-    analytical = assert_cost_matches_torch(
-        cfg,
-        build_input=lambda: torch.randn(2, 3, SIDE, SIDE, requires_grad=True),
-        run=both_heads,
-        batch_size=2,
-        dtype=None,
-    )
-    alone = cfg.trunk.cost(batch_size=2, dtype=None)
-    head = cfg.trunk.head_cost(channels_out=COARSE, batch_size=2, dtype=None)
-    assert analytical.params == alone.params + head.params
+    batch = torch.randn(2, 3, SIDE, SIDE, requires_grad=True)
+    model = cfg.make()
+    assert cost(cfg, batch).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, batch, both_heads)
 
 
 if __name__ == "__main__":

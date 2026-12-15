@@ -12,20 +12,23 @@ math environment before torch imports.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final
+from typing import Final, override
 
+from configgle import Fig
 from torch import Tensor, nn
 
 import pytest
 import torch
 
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.multi_stream import MultiStreamAttention
 from priml.model.attention.rope import RoPE
+from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
+from priml.model.special import Skip
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer import mmdit
 from priml.model.transformer.block import TransformerBlock
@@ -37,7 +40,7 @@ from priml.testing.bfb import (
     move_to_device,
     randomize_parameters,
 )
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -185,6 +188,14 @@ def test_conditioning_count_must_match_the_streams():
     xs = [torch.randn(2, 4, 64), torch.randn(2, 4, 64), torch.randn(2, 4, 64)]
     with pytest.raises(ValueError, match="conditioning"):
         m(xs, c=[torch.randn(2, 32), torch.randn(2, 32)])
+
+
+def test_any_positive_conditioning_width_builds_a_modulation_per_stream() -> None:
+    # ``MMDiTBlock.__init__`` conditions on ``cond_dim > 0``: one is the narrowest.
+    conditioned = _cfg(channels_in=8, num_heads=2, cond_dim=1).make()
+    assert conditioned.adalns is not None
+    assert sorted(conditioned.adalns) == ["0", "1"]
+    assert _cfg(channels_in=8, num_heads=2, cond_dim=0).make().adalns is None
 
 
 def test_no_adaln():
@@ -455,6 +466,85 @@ def test_stream_attention_geometry_finalizes_before_stream_norm() -> None:
     finalized.make()([torch.randn(2, 3, 8)])
 
 
+def test_adaln_zero_keeps_a_projection_width_its_caller_stated() -> None:
+    config = AdaLNZero.Config()
+    config.channels_in = 8
+    config.cond_dim = 5
+    config.proj = Linear.Config()
+    config.proj.channels_in = 3
+    config.proj.channels_out = 7
+
+    finalized = config.finalize()
+
+    assert isinstance(finalized.proj, Linear.Config)
+    assert (finalized.proj.channels_in, finalized.proj.channels_out) == (3, 7)
+
+
+class OneSided(nn.Module):
+    """A branch whose configs each state one side of its width alone."""
+
+    class InputWidth(Fig["OneSided"]):
+        channels_in: int = -1
+        """Input width."""
+
+    class OutputWidth(Fig["OneSided"]):
+        channels_out: int = -1
+        """Output width."""
+
+    def __init__(self, config: InputWidth | OutputWidth) -> None:
+        del config
+        super().__init__()
+
+    def reset_parameters(self) -> None:
+        pass
+
+    @override
+    def forward(self, x: Tensor, **kwargs: object) -> Tensor:
+        del kwargs
+        return x
+
+
+def test_stream_pushes_its_width_and_depth_into_each_branch() -> None:
+    """A branch stating one width is handed it; a wrapper's depth lands inside."""
+    config = mmdit.MMDiTStream.Config()
+    config.channels_in = 6
+    config.depth_index = ((3, 4),)
+    config.norm1 = OneSided.OutputWidth()
+    config.ffn = Skip.Config()
+    config.ffn.inner = SwiGLU.Config()
+
+    finalized = config.finalize()
+
+    assert isinstance(finalized.norm1, OneSided.OutputWidth)
+    assert finalized.norm1.channels_out == 6
+    assert isinstance(finalized.ffn, Skip.Config)
+    assert isinstance(finalized.ffn.inner, SwiGLU.Config)
+    assert finalized.ffn.inner.depth_index == ((3, 4),)
+
+
+def test_implicit_streams_size_and_place_the_attention_and_the_ffn_template() -> None:
+    """Each width reaches an FFN that states it alone; depth reaches both children."""
+    config = _cfg(channels_in=8, num_heads=2)
+    config.depth_index = ((3, 4),)
+
+    config.ffn = OneSided.InputWidth()
+    finalized = config.copy_tree().finalize()
+    assert isinstance(finalized.ffn, OneSided.InputWidth)
+    assert finalized.ffn.channels_in == 8
+    assert isinstance(finalized.attn, MultiStreamAttention.Config)
+    assert finalized.attn.depth_index == ((3, 4),)
+
+    config.ffn = OneSided.OutputWidth()
+    finalized = config.copy_tree().finalize()
+    assert isinstance(finalized.ffn, OneSided.OutputWidth)
+    assert finalized.ffn.channels_out == 8
+
+    config.ffn = SwiGLU.Config()
+    finalized = config.copy_tree().finalize()
+    assert isinstance(finalized.ffn, SwiGLU.Config)
+    assert finalized.ffn.depth_index == ((3, 4),)
+
+
 @pytest.mark.parametrize("index", [-1, 1])
 def test_native_loading_rejects_invalid_stream_indices(index: int) -> None:
     source = _native_stream_config().make()
@@ -483,13 +573,17 @@ def test_native_loading_rejects_shapes_atomically_and_postnorm() -> None:
     current = model.state_dict()
     assert all(torch.equal(before[name], value) for name, value in current.items())
     source_cfg.prenorm = False
-    with pytest.raises(ValueError, match="prenorm"):
+    with pytest.raises(ValueError, match="prenorm") as postnorm:
         model.load_stream(0, source=source_cfg.make())
-    with pytest.raises(ValueError, match="explicit"):
+    assert str(postnorm.value) == (
+        "Native stream loading requires a prenorm transformer."
+    )
+    with pytest.raises(ValueError, match="explicit") as implicit:
         _cfg(channels_in=8, num_heads=2).make().load_stream(
             0,
             source=_native_stream_config().make(),
         )
+    assert str(implicit.value) == "Native loading requires explicit streams."
 
 
 def test_native_loading_rejects_a_conditioned_stream() -> None:
@@ -498,201 +592,38 @@ def test_native_loading_rejects_a_conditioned_stream() -> None:
     cfg.streams[0].adaln = AdaLNZero.Config()
     cfg.streams[0].adaln.cond_dim = 4
     model = cfg.make()
-    with pytest.raises(ValueError, match="unconditioned stream"):
+    with pytest.raises(ValueError, match="unconditioned stream") as error:
         model.load_stream(0, source=_native_stream_config().make())
+    assert str(error.value) == (
+        "Native stream loading requires an unconditioned stream."
+    )
 
 
-def test_adaln_zero_cost_matches_torch() -> None:
+def test_adaln_zero_traces_on_meta_and_places_on_the_accelerator() -> None:
     config = AdaLNZero.Config()
     config.channels_in = 8
     config.cond_dim = 5
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(3, 4, 5, requires_grad=True),
-        run=_run_adaln,
-        seq_len=4,
-        batch_size=3,
-        dtype=None,
+    module = config.make()
+    conditioning = torch.randn(3, 4, 5)
+    assert cost(config, conditioning).params == sum(
+        p.numel() for p in module.parameters()
     )
+    assert_forward_placed(module, conditioning, _run_adaln)
 
 
-def test_adaln_zero_cost_is_one_biased_matmul() -> None:
-    config = AdaLNZero.Config(channels_in=8, cond_dim=4)
-    finalized = config.copy_tree().finalize()
-    proj = cost(finalized.proj, seq_len=8, batch_size=1, dtype=None)
-    assert proj.params == 4 * 6 * 8 + 6 * 8
-    f32 = torch.float32
-    assert finalized.cost(seq_len=8, batch_size=1, dtype=None) == proj + Cost(
-        cells={
-            ("flops", "primal", "elementwise", f32): 8 * 5 * 4,
-            ("flops", "adjoint", "elementwise", f32): 8 * 5 * 4,
-            ("bytes", "primal", "elementwise", f32): 4 * 8 * 2 * 4,
-            ("bytes", "adjoint", "elementwise", f32): 4 * 8 * 3 * 4,
-        },
-    )
-    assert proj.params == sum(p.numel() for p in config.make().parameters())
-
-
-def test_stream_cost_sums_its_branches_and_leaves_attention_to_the_joint() -> None:
-    """The joint attention builds ``attn``, so the stream does not cost it."""
-    config = mmdit.MMDiTStream.Config(channels_in=8)
-    config.ffn = SwiGLU.Config(channels_hidden=12)
-    config.adaln = AdaLNZero.Config(cond_dim=4)
-    config.norm1 = RMSNorm.Config(elementwise_affine=True)
-    finalized = config.copy_tree().finalize()
-    children = (finalized.norm1, finalized.norm2, finalized.ffn, finalized.adaln)
-    f32 = torch.float32
-    expected = sum(
-        (cost(child, seq_len=8, batch_size=1, dtype=None) for child in children),
-        Cost(),
-    ) + Cost(
-        cells={
-            ("flops", "primal", "elementwise", f32): 8 * 10 * 8,
-            ("flops", "adjoint", "elementwise", f32): 8 * 10 * 8,
-            ("bytes", "primal", "elementwise", f32): 4 * 8 * 28 * 8,
-            ("bytes", "adjoint", "elementwise", f32): 4 * 8 * 40 * 8,
-        },
-    )
-    assert finalized.cost(seq_len=8, batch_size=1, dtype=None) == expected
-    assert expected.params == sum(p.numel() for p in config.make().parameters())
-    assert expected.params == 8 + (8 * 24 + 12 * 8) + (4 * 48 + 48)
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("conditioned", [False, True])
-def test_stream_traffic_counts_residual_and_modulation_operands(
-    dtype: torch.dtype,
-    conditioned: bool,
-) -> None:
-    config = mmdit.MMDiTStream.Config()
-    config.channels_in = 8
-    if conditioned:
-        config.adaln = AdaLNZero.Config()
-        config.adaln.cond_dim = 4
-    config = config.finalize()
-    itemsize = dtype.itemsize
-    children = (config.norm1, config.norm2, config.ffn)
-    child_cost = sum(
-        (cost(child, seq_len=1, batch_size=1, dtype=dtype) for child in children),
-        Cost(),
-    )
-    if config.adaln is not None:
-        child_cost += cost(config.adaln, seq_len=1, batch_size=1, dtype=dtype)
-    actual = config.cost(seq_len=1, batch_size=1, dtype=dtype)
-    # Per branch: unary scale offset, scale, shift, gate, residual.
-    primal_elements = 2 * (2 + 3 + 3 + 3 + 3) if conditioned else 2 * 3
-    adjoint_elements = 2 * (2 + 6 + 3 + 6 + 3) if conditioned else 2 * 3
-    assert actual["bytes", "primal", "elementwise"].sum() == (
-        child_cost["bytes", "primal", "elementwise"].sum()
-        + itemsize * 8 * primal_elements
-    )
-    assert actual["bytes", "adjoint", "elementwise"].sum() == (
-        child_cost["bytes", "adjoint", "elementwise"].sum()
-        + itemsize * 8 * adjoint_elements
-    )
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("conditioned", [False, True])
-def test_explicit_and_implicit_stream_costs_agree(
-    dtype: torch.dtype,
-    conditioned: bool,
-) -> None:
-    implicit = _cfg(channels_in=8, num_streams=1, num_heads=2)
-    if conditioned:
-        implicit.cond_dim = 4
-    explicit = implicit.copy_tree()
-    stream = mmdit.MMDiTStream.Config()
-    stream.ffn = implicit.ffn.copy_tree()
-    if conditioned:
-        stream.adaln = AdaLNZero.Config()
-        stream.adaln.cond_dim = 4
-    explicit.streams = [stream]
-    assert implicit.finalize().cost(
-        seq_len=4,
-        batch_size=1,
-        dtype=dtype,
-    ) == explicit.finalize().cost(seq_len=4, batch_size=1, dtype=dtype)
-
-
-def test_block_cost_with_implicit_streams_is_the_hand_formula() -> None:
-    """Joint scores over ``seq_len`` keys; every stream pays its own branches."""
-    config = _cfg(channels_in=8, num_streams=2, num_heads=2, cond_dim=4)
-    config.ffn = SwiGLU.Config(channels_hidden=12)
-    seq_len = 16
-    finalized = config.copy_tree().finalize()
-    model_cost = finalized.cost(seq_len=seq_len, batch_size=1, dtype=None)
-    attn = cost(finalized.attn, seq_len=seq_len, batch_size=1, dtype=None)
-    ffn = cost(finalized.ffn, seq_len=seq_len, batch_size=1, dtype=None)
-    adaln = cost(
-        AdaLNZero.Config(channels_in=8, cond_dim=4).finalize(),
-        seq_len=seq_len,
-        batch_size=1,
-        dtype=None,
-    )
-    assert attn.params == 2 * ((2 + 2 * 2) * 8 * 4 + 2 * 4 * 8)
-    assert ffn.params == 8 * 24 + 12 * 8
-    assert adaln.params == 4 * 48 + 48
-    assert model_cost["flops", "primal", "matmul"].sum() == (
-        attn["flops", "primal", "matmul"].sum()
-        + 2
-        * (
-            ffn["flops", "primal", "matmul"].sum()
-            + adaln["flops", "primal", "matmul"].sum()
-        )
-    )
-    assert model_cost["flops", "adjoint", "matmul"].sum() == (
-        attn["flops", "adjoint", "matmul"].sum()
-        + 2
-        * (
-            ffn["flops", "adjoint", "matmul"].sum()
-            + adaln["flops", "adjoint", "matmul"].sum()
-        )
-    )
-    assert model_cost.params == attn.params + 2 * (ffn.params + adaln.params)
-    assert model_cost.params == sum(p.numel() for p in config.make().parameters())
-    # Two streams per position, each caching its own K and V.
-    assert model_cost.bytes_state == 4 * 2 * 2 * 2 * 4
-
-
-def test_block_cost_with_explicit_streams_prices_each_once() -> None:
-    config = _cfg(channels_in=8, num_heads=2)
-    config.streams = [mmdit.MMDiTStream.Config(), mmdit.MMDiTStream.Config()]
-    config.streams[0].adaln = AdaLNZero.Config(cond_dim=4)
-    config.streams[0].ffn = SwiGLU.Config(channels_hidden=12)
-    config.streams[1].ffn = SwiGLU.Config(channels_hidden=16)
-    config.streams[1].attn.norm_qk = RMSNorm.Config(elementwise_affine=True)
-    finalized = config.copy_tree().finalize()
-    model_cost = finalized.cost(seq_len=8, batch_size=1, dtype=None)
-    expected = cost(finalized.attn, seq_len=8, batch_size=1, dtype=None) + sum(
-        (
-            cost(stream, seq_len=8, batch_size=1, dtype=None)
-            for stream in finalized.streams
-        ),
-        Cost(),
-    )
-    assert model_cost == expected
-    assert model_cost.params == sum(p.numel() for p in config.make().parameters())
-
-
-def test_block_cost_matches_torch_without_conditioning() -> None:
-    """Two streams of four tokens: joint attention plus each stream's FFN."""
+def test_block_traces_on_meta_and_places_on_the_accelerator() -> None:
     config = _cfg(channels_in=8, num_streams=2, num_heads=2)
     config.attn = MultiStreamAttention.Config(
         num_heads=2,
         attn_kernel=SdpaNaive.Config(),
     )
     config.ffn = SwiGLU.Config(channels_hidden=12)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: tuple(
-            torch.randn(2, 4, 8, requires_grad=True) for _ in range(2)
-        ),
-        seq_len=4,
-        batch_size=2,
-        dtype=None,
-        run=lambda module, xs: _run_mmdit(module, list(xs)).sum(),
+    module = config.make()
+    streams = (torch.randn(2, 4, 8), torch.randn(2, 4, 8))
+    assert cost(config, list(streams)).params == sum(
+        p.numel() for p in module.parameters()
     )
+    assert_forward_placed(module, streams, lambda m, xs: _run_mmdit(m, list(xs)))
 
 
 def _run_adaln(module: nn.Module, conditioning: Tensor) -> Tensor:

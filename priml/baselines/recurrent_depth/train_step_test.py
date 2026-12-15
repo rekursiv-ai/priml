@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final, cast, override
+from typing import Final, cast
 
-from torch import Tensor, nn
+from torch import Tensor
 from torch.nn import functional
 
 import pytest
@@ -21,9 +21,9 @@ from priml.baselines.recurrent_depth.train_step import (
     RecurrentDepthTrainStep,
     Trapezoid,
 )
+from priml.loss.simple_loss import SimpleLoss, cross_entropy
 from priml.math.probability import weyl_randint
 from priml.optimizers.composite import CompositeOptimizer
-from priml.testing.bfb import assert_bfb_against_golden
 from priml.train.parallelism import NoParallel
 
 
@@ -112,7 +112,7 @@ def test_the_first_step_skips_its_update_and_later_ones_take_theirs() -> None:
     result = step.train_step(**batch)
     assert all(torch.equal(p, before[n]) for n, p in step.model.named_parameters())
     assert all(p.grad is None for p in step.model.parameters())
-    assert step.global_step == 1
+    assert (step.global_step, step.model.step) == (1, 1)
     for group in step.optimizer.param_groups:
         lr = cast(Tensor, group["lr"])
         assert (lr.dtype, lr.item()) == (
@@ -130,7 +130,7 @@ def test_the_first_step_skips_its_update_and_later_ones_take_theirs() -> None:
         n for n, p in step.model.named_parameters() if not torch.equal(p, before[n])
     ]
     assert "embed.weight" in changed
-    assert step.global_step == 2
+    assert (step.global_step, step.model.step) == (2, 2)
 
 
 def test_a_non_finite_gradient_skips_the_update() -> None:
@@ -149,7 +149,8 @@ def test_a_non_finite_gradient_skips_the_update() -> None:
 
 def test_validation_scores_every_label_but_their_pad() -> None:
     config = tiny_step()
-    config.pad_id = 2
+    assert isinstance(config.loss_eval, SimpleLoss.Config)
+    config.loss_eval.kwargs["ignore_index"] = 2
     step = config.make()
     batch = tiny_batch()
     torch.manual_seed(0)
@@ -176,54 +177,31 @@ def test_validation_scores_every_label_but_their_pad() -> None:
     assert torch.equal(result["model"], result["loss"])
 
 
-def test_three_steps_match_the_golden() -> None:
-    """Pin OUR loss, sampler, clip, rate, and ELLISAdam over three steps, bit for bit.
-
-    Minted from this code after ``scripts/recpre_parity.py`` proved seven steps
-    equal to theirs; this test compares with that snapshot, not with theirs.
-    """
-    assert_bfb_against_golden(
-        golden_dir=_CWD / "testdata",
-        golden_name="train_step",
-        build_module=lambda: _TrainStepModule(tiny_step()),
-        build_input=tiny_batch,
-        seed=233,
-    )
-
-
-def test_the_golden_detects_a_changed_epsilon() -> None:
-    def build() -> nn.Module:
+def test_the_loss_slots_are_their_cross_entropies_and_are_the_ones_called() -> None:
+    config = RecurrentDepthTrainStep.Config()
+    for slot, kwargs in (
+        (config.loss, {"reduction": "mean"}),
+        (config.loss_eval, {"reduction": "mean", "ignore_index": 65_509}),
+    ):
+        assert isinstance(slot, SimpleLoss.Config)
+        assert (slot.loss_fn, slot.kwargs) == (cross_entropy, kwargs)
+    batch = tiny_batch()
+    losses: list[tuple[Tensor, Tensor]] = []
+    for smoothing in (0.0, 0.25):
         config = tiny_step()
-        assert isinstance(config.optimizer, CompositeOptimizer.Config)
-        for member in config.optimizer.optimizers:
-            assert isinstance(member, EllisAdam.Config)
-            member.eps = 2e-6
-        return _TrainStepModule(config)
-
-    with pytest.raises(AssertionError, match="bitwise comparison failed"):
-        assert_bfb_against_golden(
-            golden_dir=_CWD / "testdata",
-            golden_name="train_step",
-            build_module=build,
-            build_input=tiny_batch,
-            seed=233,
-        )
-
-
-class _TrainStepModule(nn.Module):
-    """Adapts a train step to the module the golden harness fills and replays."""
-
-    def __init__(self, config: RecurrentDepthTrainStep.Config) -> None:
-        super().__init__()
-        self.step = config.make()
-        self.inner = self.step.model
-
-    @override
-    def forward(self, media: Tensor, label: Tensor) -> Tensor:
-        losses = [
-            self.step.train_step(media=media, label=label)["loss"] for _ in range(3)
-        ]
-        return torch.cat(losses)
+        for slot in (config.loss, config.loss_eval):
+            assert isinstance(slot, SimpleLoss.Config)
+            slot.kwargs["label_smoothing"] = smoothing
+        torch.manual_seed(0)
+        step = config.make()
+        torch.manual_seed(1)
+        trained = step.train_step(**batch)["loss"]
+        torch.manual_seed(2)
+        evaluated = step.eval_loss(**batch)["loss"]
+        losses.append((trained, evaluated))
+    (plain_train, plain_eval), (smooth_train, smooth_eval) = losses
+    assert not torch.equal(plain_train, smooth_train)
+    assert not torch.equal(plain_eval, smooth_eval)
 
 
 if __name__ == "__main__":

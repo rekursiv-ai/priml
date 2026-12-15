@@ -1,4 +1,4 @@
-"""Check Graphormer on small synthetic graphs: bias, init draws, cost and layout."""
+"""Check Graphormer on small synthetic graphs: bias, init draws, trace and layout."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 import pytest
 import torch
 
+from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaFused
 from priml.model.graphormer import (
@@ -25,8 +26,9 @@ from priml.model.graphormer import (
 )
 from priml.model.linear import Linear
 from priml.model.special import Dropout
+from priml.model.swiglu import SwiGLU, gelu
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_tensor_golden, rng_fingerprint
 
 
@@ -322,7 +324,86 @@ def test_finalize_leaves_a_foreign_attention_slot_alone() -> None:
     assert attn.num_heads == 4
 
 
-def test_cost_matches_torch_execution_including_hop_products() -> None:
+def test_graph_attention_finalize_reads_an_unset_width_from_the_kernel() -> None:
+    config = GraphAttention.Config()
+    config.attention.channels_in = 6
+    config.finalize()
+    attention = config.attention
+    assert (attention.channels_in, attention.channels_out) == (6, 6)
+    assert config.dropout.channels_in == 6
+    assert (config.channels_in, config.channels_out) == (6, 6)
+
+
+def test_feed_forward_is_an_ungated_gelu_map_with_two_dropouts() -> None:
+    elements = feed_forward().elements
+    assert isinstance(elements, list)
+    swiglu, dropout = elements
+    assert isinstance(swiglu, SwiGLU.Config)
+    assert swiglu.act is gelu
+    assert (swiglu.gate, swiglu.round_to) == (False, 1)
+    assert isinstance(swiglu.middle, Dropout.Config)
+    assert isinstance(dropout, Dropout.Config)
+    assert (swiglu.middle.p, dropout.p) == (0.1, 0.1)
+
+
+def test_graph_attention_draws_its_query_projection_at_the_reduced_gain() -> None:
+    config = GraphAttention.Config()
+    config.channels_in = HIDDEN
+    config.attention.num_heads = HEADS
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        weight = config.make().attention.proj_qkv.weight
+    fan_out, fan_in = weight.shape
+    # Xavier uniform at gain 1/sqrt(2): the largest of 192 draws nears the bound.
+    bound = cast(float, (0.5 * 6 / (fan_in + fan_out)) ** 0.5)
+    assert 0.9 * bound < float(weight.detach().abs().max()) <= bound
+
+
+def test_attention_bias_divides_each_path_by_its_retained_edge_count() -> None:
+    """Distances 0, 1 and 2 are one edge; longer ones saturate at ``max_hops``."""
+    config = _config()
+    config.max_hops = 2
+    model = config.make()
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+        assert model.edge.bias is not None
+        model.edge.bias.fill_(1.0)
+        model.distance.weight.fill_(1.0)
+    spatial = torch.tensor([[[0, 1, 2], [3, 4, 9], [1, 2, 3]]])
+    combined = model.attention_bias(
+        torch.zeros(1, NODES + 1, NODES + 1),
+        spatial,
+        torch.zeros(1, NODES, NODES, HOPS, EDGE_FEATURES),
+    )
+    assert combined.shape == (1, HEADS, NODES + 1, NODES + 1)
+    edges = torch.tensor([[[1, 1, 1], [2, 2, 2], [1, 1, 2]]])
+    expected = (2 * HEADS / edges).expand(HEADS, -1, -1)
+    assert torch.equal(combined[0, :, 1:, 1:], expected)
+
+
+@pytest.mark.parametrize("component", ["attention", "block"])
+def test_attention_and_block_trace_and_place_sequence_major_states(
+    component: str,
+) -> None:
+    """Three tokens of two graphs, sequence first, as the encoder feeds them."""
+    attention = GraphAttention.Config()
+    attention.channels_in = HIDDEN
+    attention.attention.num_heads = HEADS
+    block = GraphBlock.Config()
+    block.channels_in = HIDDEN
+    block.attn = attention.copy_tree()
+    config = attention if component == "attention" else block
+    states = torch.randn(NODES, BATCH, HIDDEN, requires_grad=True)
+    module = config.make()
+    with sdpa_kernel(SDPBackend.MATH):
+        assert cost(config, states).params == sum(
+            p.numel() for p in module.parameters()
+        )
+        assert_forward_placed(module, states)
+
+
+def test_encoder_traces_and_places_its_hop_products() -> None:
     def run(module: nn.Module, values: tuple[Tensor, ...]) -> Tensor:
         features, bias, spatial, degrees, paths = values
         graph, nodes = cast(
@@ -331,18 +412,25 @@ def test_cost_matches_torch_execution_including_hop_products() -> None:
         )
         return torch.cat([graph[:, None], nodes], dim=1)
 
+    config = _config()
+    values = tuple(
+        value.requires_grad_(value.is_floating_point()) for value in _graph()
+    )
+    features, bias, spatial, degrees, paths = values
+    module = config.make()
     with sdpa_kernel(SDPBackend.MATH):
-        assert_cost_matches_torch(
-            _config(),
-            build_input=lambda: tuple(
-                value.requires_grad_(value.is_floating_point()) for value in _graph()
-            ),
-            run=run,
-            seq_len=NODES,
-            batch_size=BATCH,
-            hops=HOPS,
-            dtype=torch.float32,
+        traced = cost(
+            config,
+            features,
+            keywords={
+                "bias": bias,
+                "spatial": spatial,
+                "degrees": degrees,
+                "paths": paths,
+            },
         )
+        assert traced.params == sum(p.numel() for p in module.parameters())
+        assert_forward_placed(module, values, run)
 
 
 if __name__ == "__main__":

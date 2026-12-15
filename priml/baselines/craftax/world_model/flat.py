@@ -37,12 +37,6 @@ from torch.nn import functional
 
 import torch
 
-from priml.baselines.craftax.lib.costs import (
-    broadcast_add_cost,
-    concat_cost,
-    gather_cost,
-    logits_cost,
-)
 from priml.baselines.craftax.world_model.batch import Kind, PackedBatch
 from priml.baselines.craftax.world_model.loss import ModalityLoss, Nll, modality_loss
 from priml.baselines.craftax.world_model.model import (
@@ -52,7 +46,6 @@ from priml.baselines.craftax.world_model.model import (
     gathered_board,
     prefix_ids,
     schema_tables,
-    slot_loss_cost,
     slot_terms,
 )
 from priml.baselines.craftax.world_model.schema import (
@@ -61,9 +54,6 @@ from priml.baselines.craftax.world_model.schema import (
     craftax_schema,
     number_id,
 )
-from priml.baselines.craftax.world_model.train_step import ForwardCost
-from priml.cost import Cost, cost, elementwise_cost, traffic
-from priml.model.embedding import Embedding
 from priml.model.init import InitFn, call_init
 
 
@@ -232,95 +222,6 @@ class FlatModel(nn.Module):
 
         z_loss: float = 1e-5
         """Weight of each modality's mean squared log-normalizer."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            frames: int,
-            jobs: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost one packed batch's forward: the flat inputs, the stack, heads, loss.
-
-            As ``WorldModel.Config.cost``, ``frames`` and ``jobs`` are the batch's
-            counts. The stack runs over every flat position of every window,
-            padding included; the layout's integer bookkeeping is left out.
-
-            Args:
-              seq_len: Global positions per window, ``t_g``.
-              batch_size: Windows in this invocation.
-              frames: Frames laid out as slots.
-              jobs: Local jobs laid out as heads.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to the stack.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            schema, vocab = self.schema, self.lm.vocab_size
-            width = self.lm.transformer.channels_in
-            flat = batch_size * self.context
-            local = jobs * schema.local_slots
-            hidden = cost(
-                self.lm.transformer,
-                seq_len=self.context,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-            heads = gather_cost(
-                rows=local,
-                width=width,
-                source=flat,
-                dtype=dtype,
-            ) + logits_cost(
-                channels_in=width,
-                channels_out=vocab,
-                rows=local,
-                weight=False,
-                dtype=dtype,
-            )
-            heads += gather_cost(
-                rows=seq_len * batch_size,
-                width=width,
-                source=flat,
-                dtype=dtype,
-            ) + logits_cost(
-                channels_in=width,
-                channels_out=self.num_actions,
-                rows=seq_len * batch_size,
-                weight=False,
-                dtype=dtype,
-            )
-            # A window that does not fit selects NaN over all of its logits.
-            logits = local * vocab + seq_len * batch_size * self.num_actions
-            heads += traffic(
-                "primal",
-                "elementwise",
-                elements=2 * logits,
-                dtype=dtype,
-            ) + traffic("adjoint", "elementwise", elements=2 * logits, dtype=dtype)
-            return (
-                _inputs_cost(
-                    self,
-                    batch_size=batch_size,
-                    frames=frames,
-                    jobs=jobs,
-                    dtype=dtype,
-                )
-                + hidden
-                + heads
-                + slot_loss_cost(
-                    schema,
-                    positions=seq_len * batch_size,
-                    jobs=jobs,
-                    num_actions=self.num_actions,
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         schema = config.schema
@@ -505,97 +406,11 @@ class FlatModel(nn.Module):
         return torch.cat([first[:, None], heads[:, 1:]], dim=1)
 
 
-def flat_cost(model: nn.Module, media: object) -> ForwardCost:
-    """Count the flat model's forward matmul FLOPs: the stack per flat position, then heads.
-
-    Args:
-      model: A ``FlatModel``.
-      media: The ``PackedBatch`` it runs on.
-
-    Returns:
-      cost: Forward FLOPs, attention scores excluded, and the flat positions,
-        padding included.
-
-    """
+def flat_model_positions(model: nn.Module, media: object) -> int:
+    """Return the flat model's forward positions: every flat one, padding included."""
     assert isinstance(model, FlatModel)
     assert isinstance(media, PackedBatch)
-    rows, t_g = media.kind.shape
-    positions = rows * model.context
-    matrices = sum(p.numel() for p in model.lm.transformer.parameters() if p.ndim >= 2)
-    table = model.lm.embedding.weight
-    local = table.numel() * len(media.job_at) * model.schema.local_slots
-    action = table.shape[-1] * model.num_actions * rows * t_g
-    return ForwardCost(
-        flops=2.0 * (matrices * positions + local + action),
-        positions=positions,
-    )
-
-
-# A head is its action's or the start vector, then reward and done; a frame is
-# ``embed_frames``'s slots in the stack's table. Each adds its rows of the slot
-# embeddings, and one scatter-add places every row in the zeroed flat inputs; its
-# adjoint gathers them back.
-def _inputs_cost(
-    config: FlatModel.Config,
-    *,
-    batch_size: int,
-    frames: int,
-    jobs: int,
-    dtype: torch.dtype | None,
-) -> Cost:
-    """Cost embedding the job heads and the frames, then scattering them into place."""
-    schema = config.schema
-    width = config.lm.transformer.channels_in
-    # The head lookup owns the table the frame lookups read.
-    table = Embedding.Config(channels_in=config.lm.vocab_size, channels_out=width)
-    heads = (
-        table.cost(seq_len=HEAD, batch_size=jobs, dtype=dtype)
-        + elementwise_cost(
-            primal=0,
-            adjoint=0,
-            channels=width,
-            params=width,
-            rows=jobs,
-            adjoint_inputs=1,
-            dtype=dtype,
-        )
-        + concat_cost(elements=jobs * HEAD * width, dtype=dtype)
-        + broadcast_add_cost(params=HEAD * width, rows=jobs, dtype=dtype)
-    )
-    slots = (
-        cost(
-            gathered_board,
-            rows=frames * schema.cell_slots,
-            fields=len(schema.cell_fields),
-            vocab=config.lm.vocab_size,
-            width=width,
-            dtype=dtype,
-        )
-        + table.cost(
-            seq_len=schema.frame_slots - schema.cell_slots,
-            batch_size=frames,
-            dtype=dtype,
-        ).tile(1, copies=0)
-        + concat_cost(elements=frames * schema.frame_slots * width, dtype=dtype)
-        + broadcast_add_cost(
-            params=schema.frame_slots * width,
-            rows=frames,
-            dtype=dtype,
-        )
-    )
-    target = batch_size * config.context + 1
-    placed = traffic(
-        "primal",
-        "elementwise",
-        elements=target * width,
-        dtype=dtype,
-    ) + gather_cost(
-        rows=jobs * HEAD + frames * schema.frame_slots,
-        width=width,
-        source=target,
-        dtype=dtype,
-    )
-    return heads + slots + placed
+    return len(media.kind) * model.context
 
 
 def _spread(

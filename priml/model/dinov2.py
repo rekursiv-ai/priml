@@ -13,9 +13,7 @@ from torch.nn import functional
 
 import torch
 
-from priml.cost import Cost, elementwise_cost, matmul_cost
 from priml.hub import load_torch_hub_distributed
-from priml.model.attention.kernel import attention_kernel_cost
 
 
 class DinoV2Teacher(nn.Module):
@@ -43,95 +41,6 @@ class DinoV2Teacher(nn.Module):
 
         image_size: int = 256
         """Side length of the preprocessed teacher image."""
-
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Estimate the frozen ViT-B/14 forward through the requested layer.
-
-            Args:
-              batch_size: Images per batch.
-              dtype: Compute dtype.
-              **kwargs: Ignored cost-protocol arguments.
-
-            Returns:
-              cost: Frozen teacher forward cost.
-
-            Raises:
-              ValueError: No cost model exists for ``variant``.
-
-            """
-            del kwargs
-            if self.variant != "dinov2_vitb14":
-                raise ValueError(f"no cost model for DINOv2 variant {self.variant}")
-            width, heads, mlp_width = 768, 12, 3072
-            patches = (self.image_size // 16) ** 2
-            tokens = patches + 1
-            rows = batch_size * tokens
-            block = (
-                matmul_cost(
-                    channels_in=width,
-                    channels_out=3 * width,
-                    bias=True,
-                    rows=rows,
-                    dtype=dtype,
-                )
-                + matmul_cost(
-                    channels_in=width,
-                    channels_out=width,
-                    bias=True,
-                    rows=rows,
-                    dtype=dtype,
-                )
-                + attention_kernel_cost(
-                    seq_len=tokens,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    num_heads=heads,
-                    channels_head=width // heads,
-                )
-                + matmul_cost(
-                    channels_in=width,
-                    channels_out=mlp_width,
-                    bias=True,
-                    rows=rows,
-                    dtype=dtype,
-                )
-                + matmul_cost(
-                    channels_in=mlp_width,
-                    channels_out=width,
-                    bias=True,
-                    rows=rows,
-                    dtype=dtype,
-                )
-                + elementwise_cost(
-                    primal=8 * rows * width,
-                    adjoint=0,
-                    channels=width,
-                    rows=rows,
-                    dtype=dtype,
-                )
-            )
-            patch = matmul_cost(
-                channels_in=3 * 14 * 14,
-                channels_out=width,
-                bias=True,
-                rows=batch_size * patches,
-                dtype=dtype,
-            )
-            layers = min(12, max((1, *(index + 1 for index in self.layer_indices))))
-            full = patch + block.tile(layers, copies=layers)
-            # The teacher runs under no_grad; keep its parameters but only its
-            # forward kernels in the training cost.
-            return Cost(
-                cells=full.only("primal").cells,
-                params=full.params,
-                params_active=full.params_active,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

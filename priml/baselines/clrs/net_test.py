@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast, override
@@ -15,13 +16,7 @@ import torch
 import torch.nn.functional as F  # noqa: N812 -- torch's own idiom.
 
 from priml.baselines.clrs.data import TASKS, Clrs, as_batch, processed_spec
-from priml.baselines.clrs.model import (
-    Pgn,
-    Probe,
-    Processor,
-    given_adjacency,
-    linear_cost,
-)
+from priml.baselines.clrs.model import Pgn, Probe, Processor, given_adjacency
 from priml.baselines.clrs.net import ClrsNet, _accum_adj_mat, _decoder, postprocess
 from priml.baselines.clrs.samplers import (
     build_sampler,
@@ -29,10 +24,10 @@ from priml.baselines.clrs.samplers import (
     process_pred_as_input,
 )
 from priml.baselines.clrs.specs import CATEGORIES, SPECS, Location, Spec, Stage, Type
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed, fake_accelerator
 from priml.testing.golden import (
     assert_tensor_golden_part,
     expect_golden_mismatch,
@@ -88,92 +83,183 @@ def _net(name: str, **fields: object) -> ClrsNet:
     return _config(name, **fields).make()
 
 
-@pytest.mark.parametrize("fields", [{}, {"hint_teacher_forcing": 1.0}])
-def test_bfs_cost_is_the_sum_of_its_encoders_processor_and_decoders(
-    fields: dict[str, object],
-) -> None:
-    # BFS: inputs pos, s (node), A, adj (edge); hints pi_h (node pointer),
-    # reach_h (node mask); output pi (node pointer). Two graphs of three nodes.
-    config = _config("bfs", **fields).copy_tree().finalize()
-    assert isinstance(config.processor, Pgn.Config)
-    nodes, edges = BATCH * 3, BATCH * 3 * 3
-    h, e = HIDDEN, 2 * HIDDEN  # Triplets widen the edge features the decoders read.
-    fed_back = not fields
-
-    def layer(width_in: int, width_out: int, rows: int, grad: bool = True) -> Cost:
-        return linear_cost(width_in, width_out, rows, grad=grad, dtype=None)
-
-    def step(index: int) -> Cost:
-        hint_grad = fed_back and index > 0
-        pointer = (
-            layer(3 * h, h, nodes).tile(2, copies=2)
-            + layer(e, h, edges)
-            + layer(h, 1, edges)
-        )
-        return (
-            layer(1, h, nodes, grad=False).tile(2, copies=2)  # Pos, s.
-            + layer(1, h, edges, grad=False).tile(2, copies=2)  # A, adj.
-            + layer(1, h, edges, hint_grad)  # pi_h, one-hot over targets.
-            + layer(1, h, nodes, hint_grad)  # reach_h.
-            + cost(
-                config.processor,
-                batch_size=BATCH,
-                nb_nodes=3,
-                edge_grad=True,
-                graph_grad=False,
-                triplet_grad=True,
-                dtype=None,
-            )
-            + pointer.tile(2, copies=2)  # Pi, pi_h.
-            + layer(3 * h, 1, nodes)  # reach_h.
-        )
-
-    later = step(1)
-    expected = step(0) + Cost(cells=later.cells)  # Weights are owned once.
-    priced = cost(config, batch_size=BATCH, nb_nodes=3, steps=2, dtype=None)
-    assert priced == expected
-
-
-@pytest.mark.parametrize("name", ["floyd_warshall", "segments_intersect"])
-def test_cost_is_priced_at_its_dtype(name: str) -> None:
-    # Edge pointers and a graph output: every encoder and decoder shape.
-    config = _config(name).copy_tree().finalize()
-    bus: dict[str, object] = {"batch_size": BATCH, "nb_nodes": 3, "steps": 2}
-    single = cost(config, dtype=torch.float32, **bus)
-    double = cost(config, dtype=torch.float64, **bus)
-    assert double["bytes", torch.float64].sum() == 2 * single["bytes"].sum()
-    assert double["bytes", torch.float32].sum() == 0
-    assert double["flops", torch.float64].sum() == single["flops"].sum()
-
-
-@pytest.mark.parametrize("name", COVER)
-@pytest.mark.parametrize("fields", [{}, {"hint_teacher_forcing": 1.0}])
-def test_cost_matches_torch(name: str, fields: dict[str, object]) -> None:
-    feedback = _feedback(name)
-    batch = as_batch(feedback)
-    steps = max(1, batch["hints"][0].data.shape[0] - 1)
-
-    def run(module: nn.Module, _: Tensor) -> Tensor:
-        outputs, hint_preds = cast(ClrsNet, module)(
-            batch["inputs"],
-            batch["hints"],
-            batch["lengths"],
-            repred=False,
-        )
-        return sum(
-            (value.sum() for step in (outputs, *hint_preds) for value in step.values()),
-            start=torch.zeros(()),
-        )
-
-    assert_cost_matches_torch(
-        _config(name, **fields),
-        build_input=lambda: torch.zeros(()),
-        run=run,
-        batch_size=BATCH,
-        nb_nodes=batch["inputs"][0].data.shape[1],
-        steps=steps,
-        dtype=None,
+@pytest.fixture
+def inputs_only() -> ClrsNet.Config:
+    """Return a node, an edge, and a graph input: a further probe moves no flag."""
+    config = ClrsNet.Config()
+    config.spec = MappingProxyType(
+        {
+            "pos": (Stage.INPUT, Location.NODE, Type.SCALAR),
+            "A": (Stage.INPUT, Location.EDGE, Type.SCALAR),
+            "g": (Stage.INPUT, Location.GRAPH, Type.SCALAR),
+        },
     )
+    config.hidden_dim = 5
+    processor = Pgn.Config()
+    processor.nb_triplet_fts = 0
+    processor.use_ln = processor.gated = False
+    config.processor = processor
+    return config.finalize()
+
+
+def test_the_traced_kinds_are_every_kind_a_shipped_spec_holds() -> None:
+    shipped: set[tuple[str, str, str]] = set()
+    for task in TASKS.values():
+        data = Clrs.Config()
+        data.task = task
+        shipped |= {
+            (str(stage), str(loc), str(t))
+            for stage, loc, t in processed_spec(data).values()
+        }
+    assert shipped == {
+        ("input", "node", "scalar"),
+        ("input", "node", "mask"),
+        ("input", "node", "mask_one"),
+        ("input", "node", "categorical"),
+        ("input", "node", "pointer"),
+        ("input", "edge", "scalar"),
+        ("input", "edge", "mask"),
+        ("input", "graph", "scalar"),
+        ("hint", "node", "scalar"),
+        ("hint", "node", "mask"),
+        ("hint", "node", "mask_one"),
+        ("hint", "node", "categorical"),
+        ("hint", "node", "pointer"),
+        ("hint", "edge", "scalar"),
+        ("hint", "edge", "mask"),
+        ("hint", "edge", "categorical"),
+        ("hint", "edge", "pointer"),
+        ("hint", "graph", "scalar"),
+        ("hint", "graph", "mask"),
+        ("hint", "graph", "categorical"),
+        ("output", "node", "mask"),
+        ("output", "node", "mask_one"),
+        ("output", "node", "pointer"),
+        ("output", "node", "permutation_pointer"),
+        ("output", "edge", "mask"),
+        ("output", "edge", "categorical"),
+        ("output", "edge", "pointer"),
+        ("output", "graph", "mask"),
+    }
+
+
+def _probe_arguments(
+    spec: Spec,
+    device: torch.device,
+) -> tuple[tuple[Probe, ...], tuple[Probe, ...], Tensor]:
+    """Two graphs of three nodes; a hint holds four time steps, so three run."""
+    probes: dict[Stage, list[Probe]] = {Stage.INPUT: [], Stage.HINT: []}
+    for name, (stage, loc, t) in spec.items():
+        if stage == Stage.OUTPUT:
+            continue
+        cells = {Location.NODE: (2, 3), Location.EDGE: (2, 3, 3), Location.GRAPH: (2,)}[
+            loc
+        ]
+        shape = (4, *cells) if stage == Stage.HINT else cells
+        if t == Type.CATEGORICAL:
+            ones = torch.ones(shape, dtype=torch.long, device=device)
+            data = F.one_hot(ones, 4).float()
+        elif t == Type.MASK_ONE:
+            first = torch.zeros(shape[:-1], dtype=torch.long, device=device)
+            data = F.one_hot(first, shape[-1]).float()
+        elif t == Type.POINTER:
+            data = torch.ones(shape, device=device)
+        else:
+            data = torch.full(shape, 0.5, device=device)
+        probes[stage].append(Probe(name=name, location=loc, type_=t, data=data))
+    return (
+        tuple(probes[Stage.INPUT]),
+        tuple(probes[Stage.HINT]),
+        torch.tensor([4, 3], device=device),
+    )
+
+
+def _run_probes(module: nn.Module, stand_in: Tensor) -> Tensor:
+    """Run :func:`_probe_arguments` where ``stand_in`` lives; sum every prediction."""
+    assert isinstance(module, ClrsNet)
+    device = stand_in.device
+    outputs, hint_preds = module(*_probe_arguments(module.spec, device), repred=False)
+    return sum(
+        (value.sum() for step in (outputs, *hint_preds) for value in step.values()),
+        start=torch.zeros((), device=device),
+    )
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        (Stage.INPUT, Location.NODE, Type.SCALAR),
+        (Stage.INPUT, Location.NODE, Type.MASK),
+        (Stage.INPUT, Location.NODE, Type.MASK_ONE),
+        (Stage.INPUT, Location.NODE, Type.CATEGORICAL),
+        (Stage.INPUT, Location.NODE, Type.POINTER),
+        (Stage.INPUT, Location.EDGE, Type.SCALAR),
+        (Stage.INPUT, Location.EDGE, Type.MASK),
+        (Stage.INPUT, Location.GRAPH, Type.SCALAR),
+        (Stage.HINT, Location.NODE, Type.SCALAR),
+        (Stage.HINT, Location.NODE, Type.MASK),
+        (Stage.HINT, Location.NODE, Type.MASK_ONE),
+        (Stage.HINT, Location.NODE, Type.CATEGORICAL),
+        (Stage.HINT, Location.NODE, Type.POINTER),
+        (Stage.HINT, Location.EDGE, Type.SCALAR),
+        (Stage.HINT, Location.EDGE, Type.MASK),
+        (Stage.HINT, Location.EDGE, Type.CATEGORICAL),
+        (Stage.HINT, Location.EDGE, Type.POINTER),
+        (Stage.HINT, Location.GRAPH, Type.SCALAR),
+        (Stage.HINT, Location.GRAPH, Type.MASK),
+        (Stage.HINT, Location.GRAPH, Type.CATEGORICAL),
+        (Stage.OUTPUT, Location.NODE, Type.MASK),
+        (Stage.OUTPUT, Location.NODE, Type.MASK_ONE),
+        (Stage.OUTPUT, Location.NODE, Type.POINTER),
+        (Stage.OUTPUT, Location.NODE, Type.PERMUTATION_POINTER),
+        (Stage.OUTPUT, Location.EDGE, Type.MASK),
+        (Stage.OUTPUT, Location.EDGE, Type.CATEGORICAL),
+        (Stage.OUTPUT, Location.EDGE, Type.POINTER),
+        (Stage.OUTPUT, Location.GRAPH, Type.MASK),
+    ],
+)
+@pytest.mark.parametrize("forcing", [0.0, 1.0])
+def test_traces_on_meta_and_keeps_its_devices(
+    inputs_only: ClrsNet.Config,
+    probe: tuple[Stage, Location, Type],
+    forcing: float,
+) -> None:
+    """``ClrsNet.forward`` reads its step count from the first hint, so one is added."""
+    clock = (
+        {}
+        if probe[0] == Stage.HINT
+        else {"t": (Stage.HINT, Location.GRAPH, Type.SCALAR)}
+    )
+    inputs_only.spec = MappingProxyType({**inputs_only.spec, "x": probe, **clock})
+    inputs_only.categories = {"x": 4} if probe[2] == Type.CATEGORICAL else {}
+    inputs_only.hint_teacher_forcing = forcing
+    model = inputs_only.make()
+    traced = cost(
+        inputs_only,
+        *_probe_arguments(inputs_only.spec, torch.device("cpu")),
+        keywords={"repred": False},
+    )
+    assert traced.params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, torch.zeros(()), _run_probes)
+
+
+def test_traces_on_meta_with_edge_messages_read_by_a_pointer(
+    inputs_only: ClrsNet.Config,
+) -> None:
+    """A triplet processor's edge messages reach the pointer's decoder."""
+    inputs_only.spec = MappingProxyType(
+        {**inputs_only.spec, "x": (Stage.HINT, Location.NODE, Type.POINTER)},
+    )
+    assert isinstance(inputs_only.processor, Pgn.Config)
+    inputs_only.processor.nb_triplet_fts = 2
+    model = inputs_only.make()
+    traced = cost(
+        inputs_only,
+        *_probe_arguments(inputs_only.spec, torch.device("cpu")),
+        keywords={"repred": False},
+    )
+    assert traced.params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, torch.zeros(()), _run_probes)
 
 
 def _run(
@@ -516,10 +602,35 @@ def test_masked_decoders_fill_off_graph_below_minus_one(loc: Location, t: Type) 
 def _pinned(value: float) -> Callable[..., Tensor]:
     """``torch.rand`` replaced by one value of each asked shape."""
 
-    def rand(*size: object) -> Tensor:
-        return torch.full_like(torch.empty(*cast(tuple[int, ...], size)), value)
+    def rand(*size: object, **kwargs: object) -> Tensor:
+        dims: tuple[object, ...] = size
+        if len(size) == 1 and isinstance(size[0], torch.Size):
+            dims = tuple(size[0])
+        shape = tuple(n for n in dims if isinstance(n, int))
+        assert len(shape) == len(dims)
+        device = kwargs.get("device")
+        assert device is None or isinstance(device, torch.device)
+        return torch.full_like(torch.empty(*shape, device=device), value)
 
     return rand
+
+
+@pytest.mark.parametrize("name", COVER)
+@pytest.mark.parametrize("repred", [False, True])
+def test_every_tensor_is_made_where_the_inputs_live(name: str, *, repred: bool) -> None:
+    """Dropout and teacher forcing are on, so the forward draws both."""
+    net = _net(name, dropout=0.5, hint_teacher_forcing=0.5)
+    batch = as_batch(_feedback(name))
+    with fake_accelerator("ClrsNet") as device:
+        net.to(device)
+        inputs, hints = (
+            tuple(replace(p, data=p.data.to(device)) for p in batch[key])
+            for key in ("inputs", "hints")
+        )
+        lengths = batch["lengths"].to(device)
+        outputs, hint_preds = net(inputs, hints, lengths, repred=repred)
+    assert all(v.device.type == "cuda" for v in outputs.values())
+    assert all(v.device.type == "cuda" for step in hint_preds for v in step.values())
 
 
 @pytest.mark.parametrize("fields", [{"hint_teacher_forcing": 0.5}, {"dropout": 0.5}])

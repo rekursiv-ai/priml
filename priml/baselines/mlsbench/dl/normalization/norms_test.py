@@ -15,9 +15,9 @@ from priml.baselines.mlsbench.dl.normalization.norms import (
     GroupNorm,
     SwitchableNorm,
 )
-from priml.baselines.mlsbench.dl.vision.model import BatchNorm, NormFn, ResNet
-from priml.cost import Cost, cost
-from priml.testing.cost import assert_cost_matches_torch
+from priml.baselines.mlsbench.dl.vision.model import NormFn, ResNet
+from priml.cost import cost
+from priml.testing.devices import assert_forward_placed
 
 
 SHAPE: Final = (2, 3, 4, 5)
@@ -25,17 +25,13 @@ SHAPE: Final = (2, 3, 4, 5)
 
 
 class Norm(nn.Module):
-    """One norm from a builder, so the cost harness can build and price it."""
+    """One norm from a builder, so a config can build and trace it."""
 
     class Config(Fig["Norm"]):
         """The builder and the channels it normalizes."""
 
-        norm: NormFn = BatchNorm
+        norm: NormFn = nn.BatchNorm2d
         channels: int = SHAPE[1]
-
-        def cost(self, **bus: object) -> Cost:
-            """Return the builder's cost for ``bus``."""
-            return cost(self.norm, **bus)
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -96,35 +92,31 @@ def test_one_dominant_importance_picks_its_statistics(statistic: int) -> None:
 
 @pytest.mark.parametrize(
     "norm",
-    [BatchNorm, GroupNorm, BatchInstanceNorm, SwitchableNorm],
+    [nn.BatchNorm2d, GroupNorm, BatchInstanceNorm, SwitchableNorm],
     ids=["batch", "group", "batch_instance", "switchable"],
 )
-def test_every_norm_costs_what_it_owns_and_issues_no_matmul(norm: NormFn) -> None:
-    analytical = assert_cost_matches_torch(
-        Norm.Config(norm=norm),
-        build_input=lambda: torch.randn(SHAPE, requires_grad=True),
-        channels=SHAPE[1],
-        seq_len=SHAPE[2] * SHAPE[3],
-        batch_size=SHAPE[0],
-        dtype=None,
-    )
-    assert analytical["flops", "primal", "matmul"].sum() == 0
-    assert analytical["flops", "primal", "elementwise"].sum() > 0
+def test_every_norm_traces_and_makes_its_tensors_on_the_inputs_device(
+    norm: NormFn,
+) -> None:
+    config = Norm.Config(norm=norm)
+    x = torch.randn(SHAPE, requires_grad=True)
+    layer = config.make()
+    assert cost(config, x).params == sum(p.numel() for p in layer.parameters())
+    assert_forward_placed(layer, x)
 
 
 @pytest.mark.parametrize(
     "norm",
-    [BatchNorm, GroupNorm, BatchInstanceNorm, SwitchableNorm],
+    [nn.BatchNorm2d, GroupNorm, BatchInstanceNorm, SwitchableNorm],
     ids=["batch", "group", "batch_instance", "switchable"],
 )
-def test_resnet_cost_owns_exactly_the_parameters_its_norm_slot_builds(
-    norm: NormFn,
-) -> None:
+def test_resnet_traces_whichever_norm_fills_its_slot(norm: NormFn) -> None:
     config = ResNet.Config(channels_in=3, channels_out=5, blocks_per_stage=(1, 1, 1))
+    config.channels_hidden = (4, 6, 8)
     config.norm = norm
-    finalized = config.copy_tree().finalize()
-    owned = sum(p.numel() for p in finalized.make().parameters())
-    assert finalized.cost(batch_size=2, dtype=None).params == owned
+    x = torch.randn(SHAPE)
+    model = config.make()
+    assert cost(config, x).params == sum(p.numel() for p in model.parameters())
 
 
 def test_parameters_register_in_the_reference_order() -> None:

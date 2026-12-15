@@ -10,14 +10,14 @@ own round trip.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final, override
 
 import json
+import re
 
 from safetensors.torch import save_file
 from torch import Tensor, nn
 from torch.nn import functional
-from torch.utils.flop_counter import FlopCounterMode
 from treekle import json_loads
 
 import pytest
@@ -39,8 +39,13 @@ from priml.model.ae.rae import (
     remap_encoder_state_dict,
 )
 from priml.testing.bfb import assert_bfb_against_golden, host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
+from priml.testing.eager_dispatch import EagerDispatchMode
 from priml.testing.golden import assert_pprint_golden, mismatches, read_tensors
+
+
+if TYPE_CHECKING:
+    from torch._ops import OpOverload
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -201,6 +206,15 @@ def test_encoder_remap_refuses_an_unknown_tensor() -> None:
         _ = remap_encoder_state_dict({"pooler.dense.weight": torch.zeros(2, 3)})
 
 
+def test_encoder_remap_drops_the_final_norm_and_keeps_what_follows() -> None:
+    tensor = torch.zeros(2, 3)
+    remapped = remap_encoder_state_dict(
+        {"layernorm.weight": tensor, "embeddings.cls_token": tensor},
+    )
+    assert list(remapped) == ["cls_token"]
+    assert remapped["cls_token"] is tensor
+
+
 def test_decoder_remap_refuses_an_unknown_layer_tensor() -> None:
     with pytest.raises(KeyError, match=r"decoder_layers\.0\.unknown\.weight"):
         _ = remap_decoder_state_dict(
@@ -224,9 +238,9 @@ def test_either_half_can_be_left_out() -> None:
     encoder, decoder = encode_only.make(), decode_only.make()
     latent = encoder.encode(_image()).mode()
     assert decoder.decode(latent).shape == (2, 3, 8, 8)
-    with pytest.raises(ValueError, match="without a decoder"):
+    with pytest.raises(ValueError, match=r"^This RAE was built without a decoder\.$"):
         _ = encoder.decode(latent)
-    with pytest.raises(ValueError, match="without an encoder"):
+    with pytest.raises(ValueError, match=r"^This RAE was built without an encoder\.$"):
         _ = decoder.encode(_image())
 
 
@@ -263,7 +277,11 @@ def test_decode_returns_the_decoder_size_in_the_unit_interval() -> None:
 def test_decode_rejects_a_latent_shape_the_model_was_not_built_for(
     shape: tuple[int, ...],
 ) -> None:
-    with pytest.raises(ValueError, match=r"shape \(8, 2, 2\), got"):
+    message = (
+        f"RAE decodes latents of shape (8, 2, 2), got {shape[-3:]}; the reference "
+        "would reshape them silently."
+    )
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         _ = tiny().make().decode(torch.zeros(shape))
 
 
@@ -283,6 +301,38 @@ def test_decoder_refuses_a_patch_count_that_is_not_a_positive_square(
     config.num_patches = num_patches
     with pytest.raises(ValueError, match="must be a positive square"):
         _ = config.make()
+
+
+def test_decoder_builds_on_a_single_patch() -> None:
+    config = tiny().decoder
+    assert config is not None
+    # The smallest positive square ``Decoder.__init__`` accepts.
+    config.num_patches = 1
+    assert config.make().grid_size == 1
+
+
+def test_decoder_position_table_is_frozen() -> None:
+    decoder = tiny().decoder
+    assert decoder is not None
+    frozen = [
+        name
+        for name, parameter in decoder.make().named_parameters()
+        if not parameter.requires_grad
+    ]
+    assert frozen == ["decoder_pos_embed"]
+
+
+def test_decoder_attention_divides_by_the_root_and_the_encoder_multiplies() -> None:
+    """The decoder's reference divides by ``sqrt(d)``; DINOv2 multiplies by its inverse."""
+    model = tiny().make()
+    assert model.encoder is not None
+    assert model.decoder is not None
+    encoder_layer, decoder_layer = (
+        model.encoder.layers[0],
+        model.decoder.decoder_layers[0],
+    )
+    assert encoder_layer.attention.divide is False
+    assert decoder_layer.attention.divide is True
 
 
 def test_attention_refuses_heads_that_do_not_divide_the_width() -> None:
@@ -318,7 +368,13 @@ def test_rejects_a_decoder_built_for_another_encoder() -> None:
     config = tiny()
     assert config.decoder is not None
     config.decoder.channels_in = 16
-    with pytest.raises(ValueError, match="16-wide tokens"):
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"^The decoder reads 16-wide tokens on 4 patches; the encoder produces "
+            r"8-wide tokens on 4\.$"
+        ),
+    ):
         _ = config.make()
 
 
@@ -338,47 +394,104 @@ def test_rejects_pixel_statistics_that_would_make_latents_nonfinite(
     config = tiny()
     config.pixel_mean = mean
     config.pixel_std = std
-    with pytest.raises(ValueError, match="finite pixel statistics"):
+    message = (
+        f"RAE needs finite pixel statistics and a nonzero std; got mean {mean}, "
+        f"std {std}."
+    )
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         _ = config.make()
 
 
 @pytest.mark.parametrize(
-    ("field", "value", "match"),
+    ("field", "value", "message"),
     [
-        ("model_type", "dinov2", "dinov2_with_registers"),
-        ("use_swiglu_ffn", True, "SwiGLU"),
-        ("qkv_bias", False, "Bias-free"),
-        ("hidden_act", "silu", "exact GELU"),
+        (
+            "model_type",
+            "dinov2",
+            "Expected model_type 'dinov2_with_registers', got 'dinov2'.",
+        ),
+        ("use_swiglu_ffn", True, "The SwiGLU DINOv2 MLP is unsupported."),
+        ("qkv_bias", False, "Bias-free query, key, and value are unsupported."),
+        ("hidden_act", "silu", "Only the exact GELU DINOv2 MLP is supported."),
     ],
 )
 def test_encoder_from_hf_refuses_an_architecture_it_does_not_build(
     field: str,
     value: object,
-    match: str,
+    message: str,
 ) -> None:
     config = _json("dinov2_with_registers_base_config.json")
     config[field] = value
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         _ = Encoder.Config.from_hf(config)
 
 
 @pytest.mark.parametrize(
-    ("field", "value", "match"),
+    ("field", "value", "message"),
     [
-        ("model_type", "vit", "vit_mae"),
-        ("hidden_act", "relu", "exact GELU"),
-        ("qkv_bias", False, "Bias-free"),
+        ("model_type", "vit", "Expected model_type 'vit_mae', got 'vit'."),
+        ("hidden_act", "relu", "Only the exact GELU ViTMAE decoder is supported."),
+        ("qkv_bias", False, "Bias-free query, key, and value are unsupported."),
     ],
 )
 def test_decoder_from_hf_refuses_an_architecture_it_does_not_build(
     field: str,
     value: object,
-    match: str,
+    message: str,
 ) -> None:
     config = _json("rae_vitxl_decoder_config.json")
     config[field] = value
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         _ = Decoder.Config.from_hf(config, patch_size=16)
+
+
+def test_encoder_from_hf_reads_every_field_and_defaults_the_optional_ones() -> None:
+    """Values off the defaults, and no SwiGLU, query-key-value bias, or activation keys."""
+    config = _json("dinov2_with_registers_base_config.json")
+    for optional in ("use_swiglu_ffn", "qkv_bias", "hidden_act"):
+        _ = config.pop(optional, None)
+    config["hidden_size"] = 6
+    config["num_hidden_layers"] = 2
+    config["num_attention_heads"] = 3
+    config["mlp_ratio"] = 5
+    config["patch_size"] = 7
+    config["image_size"] = 21
+    config["num_register_tokens"] = 8
+    config["layer_norm_eps"] = 1e-3
+    expected = Encoder.Config()
+    expected.channels_hidden = 6
+    expected.num_layers = 2
+    expected.heads = 3
+    expected.expansion = 5
+    expected.patch_size = 7
+    expected.image_size = 21
+    expected.num_register_tokens = 8
+    expected.eps = 1e-3
+    expected.checkpoint = None
+    assert Encoder.Config.from_hf(config) == expected
+
+
+def test_decoder_from_hf_reads_every_field_and_defaults_the_optional_ones() -> None:
+    """Values off the defaults, and no activation or query-key-value bias keys."""
+    config = _json("rae_vitxl_decoder_config.json")
+    for optional in ("hidden_act", "qkv_bias"):
+        _ = config.pop(optional, None)
+    config["hidden_size"] = 6
+    config["decoder_hidden_size"] = 10
+    config["decoder_intermediate_size"] = 12
+    config["decoder_num_hidden_layers"] = 2
+    config["decoder_num_attention_heads"] = 5
+    config["layer_norm_eps"] = 1e-3
+    expected = Decoder.Config()
+    expected.channels_in = 6
+    expected.channels_hidden = 10
+    expected.channels_hidden_mlp = 12
+    expected.num_layers = 2
+    expected.heads = 5
+    expected.patch_size = 3
+    expected.eps = 1e-3
+    expected.checkpoint = None
+    assert Decoder.Config.from_hf(config, patch_size=3) == expected
 
 
 def test_encoder_runs_the_injected_activation() -> None:
@@ -392,103 +505,95 @@ def test_encoder_runs_the_injected_activation() -> None:
     assert not torch.equal(swapped.encode(image).mode(), reference.encode(image).mode())
 
 
-def test_encoder_cost_matches_torch() -> None:
-    """Forward and adjoint, at an input that interpolates the 3x3 position table."""
+@pytest.mark.parametrize(
+    "shape",
+    # 10x12 resizes the 3x3 position table; the patch drops the 10px height's
+    # remainder rows. ``Encoder._positions`` skips the resize on its own square
+    # 12x12 grid.
+    [(2, 3, 10, 12), (2, 3, 12, 12)],
+    ids=["resized", "table-grid"],
+)
+def test_encoder_places_its_forward_and_traces_on_meta(shape: tuple[int, ...]) -> None:
     config = tiny().encoder
     assert config is not None
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 8, 12, requires_grad=True),
-        input_grid=(8, 12),
-        batch_size=2,
-        dtype=None,
-    )
-    assert analytical["adjoint"].sum() > 0
-    # The mask token is owned but never read.
-    assert analytical.params - analytical.params_active == 8
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    image = torch.randn(shape, requires_grad=True)
+    assert_forward_placed(module, image)
+    assert cost(config, image).params == params
 
 
-def test_encoder_cost_matches_torch_where_the_resize_is_skipped() -> None:
-    """A 12px input is the 3x3 table's own grid, so no resize runs or is priced."""
-    config = tiny().encoder
-    assert config is not None
-    # ``Encoder._positions`` skips the resize only on its square position grid.
-    _ = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 12, 12, requires_grad=True),
-        input_grid=12,
-        batch_size=2,
-        dtype=None,
-    )
-    bfloat16 = cost(config, input_grid=12, batch_size=2, dtype=torch.bfloat16)
-    assert bfloat16[torch.float32].sum() == 0
-
-
-def test_encoder_cost_resizes_the_position_table_in_float32() -> None:
-    config = tiny().encoder
-    assert config is not None
-    analytical = cost(config, input_grid=8, batch_size=2, dtype=torch.bfloat16)
-    # Antialiased 3 -> 2 reads three taps per axis, five operations per output:
-    # a width pass over 8 x 3 x 2 values, then a height pass over 8 x 2 x 2.
-    assert analytical["flops", "primal", "elementwise", torch.float32] == 5 * (48 + 32)
-    # The resample moves 72 + 2 * 48 + 32 values; the casts write the 9-position
-    # table and read the 4-patch grid, 8 channels each.
-    assert analytical["bytes", "primal", "elementwise", torch.float32] == 4 * (
-        200 + 13 * 8
-    )
-
-
-def test_encoder_cost_refuses_an_unpriced_activation() -> None:
-    config = tiny().encoder
-    assert config is not None
-    config.activation = _unpriced
-    with pytest.raises(TypeError):
-        _ = cost(config, input_grid=8, batch_size=2, dtype=None)
-
-
-def _unpriced(x: Tensor) -> Tensor:
-    """Return ``x``: an activation with no cost model."""
-    return x
-
-
-def test_decoder_cost_matches_torch() -> None:
+def test_decoder_places_its_forward_and_traces_on_meta() -> None:
     config = tiny().decoder
     assert config is not None
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 4, 8, requires_grad=True),
-        batch_size=2,
-        dtype=None,
-    )
-    assert analytical["adjoint"].sum() > 0
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    tokens = torch.randn(2, 4, 8, requires_grad=True)
+    assert_forward_placed(module, tokens)
+    assert cost(config, tokens).params == params
 
 
-# FlopCounterMode directly rather than ``assert_cost_matches_torch``: ``decode``
-# hands the decoder a transposed latent, which torch's ``linear`` runs as a
-# ``bmm`` against the weight expanded per image, so the dispatched matmul bytes
-# re-read that weight once per image where the analytical convention reads it
-# once. The FLOPs, what is gated here, are the same either way.
-@pytest.mark.parametrize("decoder_patch", [4, 8], ids=["same-side", "resized"])
-def test_rae_round_trip_cost_matches_torch(decoder_patch: int) -> None:
-    config = tiny()
-    assert config.decoder is not None
-    config.decoder.patch_size = decoder_patch
-    config.image_size = 2 * decoder_patch
-    analytical = cost(config, batch_size=2, dtype=None)
-    model = config.make()
-    side = config.image_size
-    image = torch.randint(
-        0,
-        256,
-        (2, 3, side, side),
-        generator=torch.Generator().manual_seed(0),
-        dtype=torch.uint8,
-    )
-    with FlopCounterMode(display=False) as counter:
-        _ = model.decode(model.encode(image).mode())
-    assert analytical["flops", "matmul"].sum() == counter.get_total_flops()
-    assert analytical.params == sum(p.numel() for p in model.parameters())
-    assert analytical["adjoint"].sum() == 0
+class _Ops(EagerDispatchMode):
+    """Record the name of every aten op dispatched."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.names: list[str] = []
+
+    @override
+    def _dispatch(
+        self,
+        func: OpOverload[..., object],
+        args: tuple[object, ...],
+        kwargs: dict[str, object],
+    ) -> object:
+        self.names.append(func.name())
+        return func(*args, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("height", "width", "resized"),
+    [
+        # ``Encoder._positions`` skips the resize only on its square position grid.
+        (16, 16, False),
+        (8, 32, True),
+    ],
+)
+def test_encoder_resizes_its_position_table_off_the_table_grid(
+    height: int,
+    width: int,
+    resized: bool,
+) -> None:
+    config = tiny().encoder
+    assert config is not None
+    config.image_size = 16
+    encoder = config.make()
+    image = torch.randn(2, 3, height, width)
+    with torch.no_grad(), _Ops() as ops:
+        _ = encoder(image)
+    assert ("aten::_upsample_bicubic2d_aa" in ops.names) is resized
+
+
+@pytest.mark.parametrize(("side", "resized"), [(8, False), (16, True)])
+def test_encode_resizes_only_an_image_off_the_encoder_side(
+    side: int,
+    resized: bool,
+) -> None:
+    model = tiny().make()
+    # ``RAE.encode`` resizes to a square encoder side.
+    image = weyl_randint(0, 256, (2, 3, side, side), dtype=torch.uint8)
+    with _Ops() as ops:
+        _ = model.encode(image)
+    assert ("aten::upsample_bicubic2d" in ops.names) is resized
+
+
+def test_a_bfloat16_encoder_returns_bfloat16_tokens_off_its_table_grid() -> None:
+    config = tiny().encoder
+    assert config is not None
+    encoder = config.make().to(torch.bfloat16)
+    with torch.no_grad():
+        tokens = encoder(torch.randn(2, 3, 8, 12))
+    assert tokens.dtype == torch.bfloat16
 
 
 def test_latent_norm_is_the_published_imagenet_stats() -> None:
@@ -515,24 +620,23 @@ def test_encode_refuses_a_float_image() -> None:
 def test_config_needs_a_half() -> None:
     config = tiny()
     config.encoder = config.decoder = None
-    with pytest.raises(ValueError, match="needs an encoder or a decoder"):
+    with pytest.raises(
+        ValueError,
+        match=r"^RAE\.Config needs an encoder or a decoder\.$",
+    ):
         _ = config.latent_shape()
-    with pytest.raises(ValueError, match="needs an encoder or a decoder"):
+    with pytest.raises(ValueError, match=r"^RAE needs an encoder or a decoder\.$"):
         _ = config.make()
-
-
-def test_cost_needs_both_halves() -> None:
-    config = tiny()
-    config.decoder = None
-    with pytest.raises(ValueError, match="prices both halves"):
-        _ = config.cost(batch_size=1, dtype=None)
 
 
 def test_halves_load_their_checkpoints_and_load_reads_local_directories(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Published names in, the same weights out, each half from its own file."""
+    """Published names in, the same weights out, each half from its own file.
+
+    The encoder file also holds a pooler, which the encoder never reads.
+    """
     source = tiny().make()
     assert source.encoder is not None
     assert source.decoder is not None
@@ -545,6 +649,7 @@ def test_halves_load_their_checkpoints_and_load_reads_local_directories(
             **_published_encoder(source.encoder.state_dict()),
             "layernorm.weight": torch.ones(8),
             "layernorm.bias": torch.zeros(8),
+            "pooler.dense.weight": torch.zeros(8, 6),
         },
         str(encoder_dir / "model.safetensors"),
     )
@@ -569,6 +674,27 @@ def test_halves_load_their_checkpoints_and_load_reads_local_directories(
         path=encoder_dir / "model.safetensors",
     )
     assert built.decoder.checkpoint == LocalFile.Config(path=decoder_file)
+
+
+def test_encoder_refuses_a_final_norm_tensor_it_has_no_place_for(
+    tmp_path: Path,
+) -> None:
+    config = tiny().encoder
+    assert config is not None
+    path = tmp_path / "model.safetensors"
+    save_file(
+        {
+            **_published_encoder(config.make().state_dict()),
+            "layernorm.extra": torch.zeros(8),
+        },
+        str(path),
+    )
+    config.checkpoint = LocalFile.Config(path=path)
+    with pytest.raises(
+        KeyError,
+        match=r"^'No encoder parameter takes layernorm\.extra\.'$",
+    ):
+        _ = config.make()
 
 
 def _published_encoder(state: dict[str, Tensor]) -> dict[str, Tensor]:

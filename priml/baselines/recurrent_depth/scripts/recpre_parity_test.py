@@ -81,7 +81,8 @@ def _theirs(model: RecurrentGpt.Config) -> _Saved:
     media = (torch.arange(3 * 4) % VOCAB).reshape(3, 4)
     built.train()
     torch.manual_seed(1)
-    logits = built(media, step=1)
+    built.step = 1
+    logits = built(media)
     loss = torch.nn.functional.cross_entropy(logits.view(-1, VOCAB), media.view(-1))
     built.eval()
     torch.manual_seed(2)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import field
-from typing import TYPE_CHECKING, Final, cast, override
+from typing import Final, cast, override
 
 from configgle import Fig
 from torch import Tensor, nn
@@ -14,11 +14,9 @@ import torch
 from priml.baselines.mlsbench.dl.vision.mobilenet import MobileNetV2
 from priml.baselines.mlsbench.dl.vision.model import Activation, ResNet
 from priml.baselines.mlsbench.dl.vision.vgg import VGG16BN
-from priml.testing.cost import assert_cost_matches_torch
+from priml.cost import cost
+from priml.testing.devices import assert_forward_placed
 
-
-if TYPE_CHECKING:
-    from priml.cost import Cost
 
 BATCH: Final = 2
 WIDTH: Final = 5
@@ -59,22 +57,7 @@ class HeadOnly(nn.Module):
         """The network whose head is built."""
 
         network: NetworkConfig = field(default_factory=ResNet.Config)
-        """Builds and costs the head."""
-
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the head alone."""
-            del kwargs
-            return self.network.head_cost(
-                channels_out=OTHER,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
+        """Builds the head."""
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -114,16 +97,15 @@ def test_the_vgg_head_is_the_whole_classifier_with_the_configs_activation() -> N
 
 
 @pytest.mark.parametrize("config", configs(), ids=IDS)
-def test_a_heads_cost_counts_every_matmul_it_issues(config: NetworkConfig) -> None:
+def test_a_head_traces_and_makes_its_tensors_on_the_inputs_device(
+    config: NetworkConfig,
+) -> None:
     carrier = HeadOnly.Config()
     carrier.network = config
-    analytical = assert_cost_matches_torch(
-        carrier,
-        build_input=lambda: torch.randn(BATCH, WIDTH, requires_grad=True),
-        batch_size=BATCH,
-        dtype=None,
-    )
-    assert analytical["flops", "primal", "matmul"].sum() > 0
+    features = torch.randn(BATCH, WIDTH, requires_grad=True)
+    head = carrier.make()
+    assert cost(carrier, features).params == sum(p.numel() for p in head.parameters())
+    assert_forward_placed(head, features)
 
 
 if __name__ == "__main__":

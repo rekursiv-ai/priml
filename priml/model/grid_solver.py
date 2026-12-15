@@ -51,10 +51,9 @@ from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost, nbytes, traffic
 from priml.math.linear import cast_parameters_to_input
 from priml.model.attention.attention import Attention
-from priml.model.attention.rope import RoPE, rotation_cost
+from priml.model.attention.rope import RoPE
 from priml.model.conv import Conv1d, SequenceConv1d
 from priml.model.custom_types import (
     ChannelsIn,
@@ -369,36 +368,6 @@ class GridSolver(nn.Module):
             if self.num_prefix_tokens == -1:
                 self.num_prefix_tokens = _count_prefix_tokens(self.prefix)
             return super().finalize()
-
-        def cost(self, *, batch_size: int, dtype: torch.dtype | None) -> Cost:
-            """Cost one complete invocation over the supplied puzzles.
-
-            Args:
-              batch_size: Puzzles in this invocation.
-              dtype: Activation dtype; ``None`` is torch's default.
-
-            Returns:
-              cost: Whole-invocation FLOPs, logical bytes, and ownership.
-
-            """
-            config = self.copy_tree().finalize()
-            recurrence = config.recurrence
-            return _grid_solver_cost(
-                config,
-                batch_size=batch_size,
-                dtype=dtype,
-                outer_cycles=1 if recurrence is None else recurrence.slow_cycles,
-                forward_passes=2 if recurrence is None else recurrence.forward_passes,
-                grad_passes=2 if recurrence is None else recurrence.grad_passes,
-                forward_additions=(
-                    3 if recurrence is None else recurrence.forward_additions
-                ),
-                grad_additions=(3 if recurrence is None else recurrence.grad_additions),
-                halt_head_config=_halt_head(config),
-                latent_dtype=(
-                    config.dtype or config.dtype_latent_init or torch.float32
-                ),
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -720,95 +689,6 @@ class GridSolver(nn.Module):
         return self.reasoning(z, cos_sin=cos_sin)
 
 
-def _grid_solver_cost(
-    config: GridSolver.Config,
-    *,
-    batch_size: int,
-    dtype: torch.dtype | None,
-    outer_cycles: int,
-    forward_passes: int,
-    grad_passes: int,
-    forward_additions: int,
-    grad_additions: int,
-    halt_head_config: Linear.Config,
-    latent_dtype: torch.dtype,
-) -> Cost:
-    """Cost shared solver geometry with its executed phase counts."""
-    sequence = config.total_seq_len
-    rows = sequence * batch_size
-    stack = cost(
-        config.block,
-        seq_len=sequence,
-        batch_size=batch_size,
-        dtype=dtype,
-    ).tile(config.num_layers, copies=config.num_layers)
-    blocks = (
-        stack.only("primal").tile(outer_cycles * forward_passes)
-        + stack.only("adjoint").tile(grad_passes)
-        + Cost(params=stack.params, params_active=stack.params_active)
-    )
-    adds = elementwise_cost(
-        primal=outer_cycles * forward_additions * rows * config.channels_in,
-        adjoint=grad_additions * rows * config.channels_in,
-        channels=max(forward_additions, grad_additions) * config.channels_in,
-        inputs=2,
-        rows=rows,
-        dtype=dtype,
-    )
-    head = cost(config.head, seq_len=sequence, batch_size=batch_size, dtype=dtype)
-    halt = cost(halt_head_config, seq_len=1, batch_size=batch_size, dtype=dtype)
-    total = (
-        cost(
-            config.embedding,
-            seq_len=config.grid_len,
-            batch_size=batch_size,
-            dtype=dtype,
-        )
-        + blocks
-        + adds
-        + head.only("primal").tile(outer_cycles)
-        + head.only("adjoint")
-        + halt.only("primal").tile(outer_cycles)
-        + halt.only("adjoint")
-        + Cost(
-            params=head.params + halt.params,
-            params_active=head.params_active + halt.params_active,
-        )
-    )
-    if config.prefix is not None:
-        total += cost(config.prefix, seq_len=1, batch_size=batch_size, dtype=dtype)
-        total += traffic(
-            "primal",
-            "selection",
-            elements=2 * sequence * config.channels_in * batch_size,
-            dtype=dtype,
-        )
-    if config.recurrence is not None:
-        total += cost(
-            config.recurrence,
-            seq_len=sequence,
-            batch_size=batch_size,
-            dtype=dtype,
-        )
-    total += Cost(bytes_state=nbytes(2 * config.channels_in, latent_dtype))
-    if config.rope is not None:
-        total += cost(config.rope, seq_len=sequence, batch_size=1, dtype=dtype)
-        if isinstance(config.block, TransformerBlock.Config) and isinstance(
-            config.block.attn,
-            Attention.Config,
-        ):
-            rotated = rotation_cost(
-                config.rope,
-                rows=sequence * batch_size * config.num_layers,
-                dtype=dtype,
-                channels_head=config.block.attn.channels_head,
-                heads=(config.block.attn.num_heads + config.block.attn.num_heads_kv),
-            )
-            total += rotated.only("primal").tile(outer_cycles * forward_passes)
-            total += rotated.only("adjoint").tile(grad_passes)
-    return total
-
-
 def _checkpointed_blocks(config: GridSolver.Config) -> list[Makeable[TensorModule]]:
     """Copy the block config per layer, checkpointing an evenly spaced subset."""
     fraction = config.block_checkpoint_fraction
@@ -846,10 +726,6 @@ def _halt_head(config: GridSolver.Config) -> Linear.Config:
     )
 
 
-# Without a recurrence the core runs once and refines fast, then slow, with two
-# sequential stack passes. A recurrence declares its own refinement schedule -- read
-# from the config so the core stays a plain method the recurrence can call, and so
-# the same numbers cost a forward before anything is built.
 # Read from the config rather than by constructing the module: ``finalize`` runs during
 # ``pprint`` too, where building a large table would be both slow and surprising.
 def _count_prefix_tokens(prefix: PrefixConfig | None) -> int:
@@ -887,7 +763,6 @@ def _single_latent_halt_head() -> Linear.Config:
         channels_out=1,
         bias=True,
         init_weight=corrected_fan_in_normal,
-        init_bias=nn.init.zeros_,
         linear_fn=cast_parameters_to_input,
     )
 
@@ -896,29 +771,24 @@ def _single_latent_block() -> TransformerBlock.Config:
     block = TransformerBlock.Config(prenorm=False)
     attention = Attention.Config(channels_head=64, init_weight=corrected_fan_in_normal)
     attention.proj_qkv = Linear.Config(
-        bias=False,
         init_weight=corrected_fan_in_normal,
         linear_fn=cast_parameters_to_input,
     )
     attention.proj_out = Linear.Config(
-        bias=False,
         init_weight=corrected_fan_in_normal,
         linear_fn=cast_parameters_to_input,
     )
     block.attn = attention
     ffn = SwiGLU.Config(
         expansion=8 / 3,
-        round_to=256,
         init_weight=corrected_fan_in_normal,
         init_weight_out=corrected_fan_in_normal,
     )
     ffn.up_proj = Linear.Config(
-        bias=False,
         init_weight=corrected_fan_in_normal,
         linear_fn=cast_parameters_to_input,
     )
     ffn.down_proj = Linear.Config(
-        bias=False,
         init_weight=corrected_fan_in_normal,
         linear_fn=cast_parameters_to_input,
     )
@@ -1010,37 +880,6 @@ class SingleLatentGridSolver(GridSolver):
             if self.halt_head.channels_out == -1:
                 self.halt_head.channels_out = self.halt_outputs
             return super().finalize()
-
-        @override
-        def cost(self, *, batch_size: int, dtype: torch.dtype | None) -> Cost:
-            """Cost one complete invocation over the supplied puzzles.
-
-            Args:
-              batch_size: Number of grid puzzles in the batch.
-              dtype: Activation dtype; ``None`` uses torch's default.
-
-            Returns:
-              cost: Whole-model cost for one invocation.
-
-            """
-            config = self.copy_tree().finalize()
-            recurrence = config.recurrence
-            return _grid_solver_cost(
-                config,
-                batch_size=batch_size,
-                dtype=dtype,
-                outer_cycles=1 if recurrence is None else recurrence.slow_cycles,
-                forward_passes=2 if recurrence is None else recurrence.forward_passes,
-                grad_passes=2 if recurrence is None else recurrence.grad_passes,
-                forward_additions=(
-                    3 if recurrence is None else recurrence.forward_additions
-                ),
-                grad_additions=(3 if recurrence is None else recurrence.grad_additions),
-                halt_head_config=config.halt_head,
-                latent_dtype=(
-                    config.dtype or config.dtype_latent_init or config.forward_dtype
-                ),
-            )
 
     def __init__(self, config: Config) -> None:
         nn.Module.__init__(self)

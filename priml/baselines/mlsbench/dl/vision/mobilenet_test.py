@@ -18,9 +18,10 @@ from priml.baselines.mlsbench.dl.vision.mobilenet import (
     sized_blocks,
 )
 from priml.baselines.mlsbench.dl.vision.model import Activation
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -35,7 +36,6 @@ def tiny() -> MobileNetV2.Config:
     config = MobileNetV2.Config()
     config.channels_in = 3
     config.channels_out = CLASSES
-    config.image_size = SIDE
     config.channels_stem = 4
     config.channels_hidden = (5, 5, 8)
     config.blocks_per_stage = (1, 2, 1)
@@ -66,6 +66,12 @@ def test_blocks_are_sized_and_strided_per_stage() -> None:
     ]
     assert [c.expand_ratio for c in configs] == [1, 2, 2, 3]
     assert [stride for _, stride in sized] == [1, 1, 1, 2]
+    config = tiny()
+    config.strides = (1, 2, 2)
+    assert [stride for _, stride in sized_blocks(config)] == [1, 2, 1, 2]
+    config.strides = (1, 2)
+    with pytest.raises(ValueError, match=r"^zip\(\) argument 4 is shorter"):
+        _ = sized_blocks(config)
 
 
 def test_only_a_block_whose_shape_is_unchanged_adds_its_input() -> None:
@@ -177,7 +183,14 @@ def test_the_default_is_the_references_cifar_mobilenetv2() -> None:
 @pytest.mark.parametrize(
     ("field", "value", "match"),
     [
-        ("strides", (1, 1), "one entry per stage"),
+        (
+            "strides",
+            (1, 1),
+            (
+                r"^channels_hidden, blocks_per_stage, expand_ratios and strides need "
+                r"one entry per stage\.$"
+            ),
+        ),
         ("blocks_per_stage", (1, 0, 1), "Every stage needs a block"),
     ],
 )
@@ -185,6 +198,16 @@ def test_malformed_stages_are_refused(field: str, value: object, match: str) -> 
     config = tiny()
     setattr(config, field, value)
     with pytest.raises(ValueError, match=match):
+        config.make()
+
+
+def test_a_network_without_stages_is_refused_by_name() -> None:
+    config = tiny()
+    config.channels_hidden = ()
+    config.blocks_per_stage = ()
+    config.expand_ratios = ()
+    config.strides = ()
+    with pytest.raises(ValueError, match="Every stage needs a block"):
         config.make()
 
 
@@ -197,24 +220,34 @@ def test_a_block_infers_the_width_it_is_not_given() -> None:
     )
 
 
-def test_a_block_cannot_be_costed_on_a_grid_that_is_not_square() -> None:
-    with pytest.raises(ValueError, match="square"):
-        InvertedResidual.Config(channels_in=4).cost(
-            seq_len=6,
-            batch_size=BATCH,
-            dtype=None,
-        )
+def test_the_network_traces_and_makes_its_tensors_on_the_inputs_device() -> None:
+    config = tiny()
+    media = torch.randn(BATCH, 3, SIDE, SIDE, requires_grad=True)
+    model = config.make()
+    assert cost(config, media).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, media)
 
 
-# A real image carries no gradient, so torch would skip the first layer's input
-# gradient; the cost counts it, so the input requires grad, as ``conv_test.py``'s do.
-def test_the_cost_counts_every_matmul_the_forward_issues() -> None:
-    _ = assert_cost_matches_torch(
-        tiny(),
-        build_input=lambda: torch.randn(BATCH, 3, SIDE, SIDE, requires_grad=True),
-        batch_size=BATCH,
-        dtype=None,
+@pytest.mark.parametrize(
+    ("channels_out", "expand_ratio", "stride"),
+    [(4, 2, 1), (5, 1, 2)],
+    ids=["residual", "unexpanded_strided"],
+)
+def test_a_block_traces_and_makes_its_tensors_on_the_inputs_device(
+    channels_out: int,
+    expand_ratio: int,
+    stride: int,
+) -> None:
+    config = InvertedResidual.Config(
+        channels_in=4,
+        channels_out=channels_out,
+        expand_ratio=expand_ratio,
+        stride=stride,
     )
+    media = torch.randn(BATCH, 4, 6, 5, requires_grad=True)
+    block = config.make()
+    assert cost(config, media).params == sum(p.numel() for p in block.parameters())
+    assert_forward_placed(block, media)
 
 
 def test_mobilenetv2_bfb() -> None:

@@ -5,14 +5,11 @@ from __future__ import annotations
 from dataclasses import KW_ONLY, field
 from typing import Self, override
 
-import math
-
 from configgle import Fig, Makeable
 from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost, traffic
 from priml.math.custom_types import TensorFn
 from priml.model.conv import Conv2d, ConvTranspose2d
 from priml.model.custom_types import ChannelsIn, TensorModule, propagate_attr
@@ -25,39 +22,6 @@ class ConvNorm(nn.Module):
     """Compose a spatial convolution and an injectable channel normalization."""
 
     class Config(Fig["ConvNorm"]):
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the spatial projection and its output normalization.
-
-            Args:
-                input_grid: Input spatial extents.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete work and parameter ownership.
-
-            """
-            del kwargs
-            return cost(
-                self.conv,
-                input_grid=input_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            ) + cost(
-                self.norm,
-                seq_len=math.prod(self.conv.output_grid(input_grid)),
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-
         channels_in: int = -1
         """Width entering the spatial convolution."""
 
@@ -111,59 +75,6 @@ class VNetInput(nn.Module):
     """Add repeated input channels to a normalized convolution before activation."""
 
     class Config(Fig["VNetInput"]):
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count normalized projection, repeated input, residual and activation.
-
-            Args:
-                input_grid: Input spatial extents.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete work and parameter ownership.
-
-            """
-            del kwargs
-            rows = batch_size * math.prod(input_grid)
-            return (
-                cost(
-                    self.layer,
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(self.activation, channels=rows * self.channels_out, dtype=dtype)
-                + elementwise_cost(
-                    primal=rows * self.channels_out,
-                    adjoint=rows * self.channels_out,
-                    channels=self.channels_out,
-                    rows=rows,
-                    inputs=2,
-                    dtype=dtype,
-                )
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=2 * rows * self.channels_out,
-                    dtype=dtype,
-                )
-                + traffic(
-                    "adjoint",
-                    "reduction",
-                    elements=rows * (self.channels_in + self.channels_out),
-                    flops=rows * (self.channels_out - self.channels_in),
-                    dtype=dtype,
-                )
-            )
-
         channels_in: int = -1
         """Image input width."""
 
@@ -209,62 +120,6 @@ class VNetDown(nn.Module):
     """Downsample, refine, and add the downsampled residual before activation."""
 
     class Config(Fig["VNetDown"]):
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count downsampling and every independently owned refinement layer.
-
-            Args:
-                input_grid: Input spatial extents.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete work and parameter ownership.
-
-            """
-            del kwargs
-            grid = self.proj.conv.output_grid(input_grid)
-            rows = batch_size * math.prod(grid)
-            total = cost(
-                self.proj,
-                input_grid=input_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            total += cost(
-                self.block,
-                input_grid=grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            ).tile(self.num_layers, copies=self.num_layers)
-            total += cost(
-                self.activation,
-                channels=rows * self.channels_out,
-                dtype=dtype,
-            ).tile(self.num_layers + 2)
-            if self.dropout is not None:
-                total += cost(
-                    self.dropout,
-                    seq_len=math.prod(grid),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            return total + elementwise_cost(
-                primal=rows * self.channels_out,
-                adjoint=rows * self.channels_out,
-                channels=self.channels_out,
-                rows=rows,
-                inputs=2,
-                dtype=dtype,
-            )
-
         channels_in: int = -1
         """Incoming spatial-map width."""
 
@@ -335,88 +190,6 @@ class VNetUp(nn.Module):
     """Upsample, concatenate a skip map, refine, and add the concatenated residual."""
 
     class Config(Fig["VNetUp"]):
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the complete decoder transition including its skip branch.
-
-            Args:
-                input_grid: Decoder input spatial extents, before upsampling.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete work and parameter ownership.
-
-            """
-            del kwargs
-            grid = self.proj.output_grid(input_grid)
-            rows = batch_size * math.prod(grid)
-            total = cost(
-                self.proj,
-                input_grid=input_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            total += cost(
-                self.norm,
-                seq_len=math.prod(grid),
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            total += cost(
-                self.activation,
-                channels=rows * self.channels_skip,
-                dtype=dtype,
-            )
-            total += cost(
-                self.block,
-                input_grid=grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            ).tile(self.num_layers, copies=self.num_layers)
-            total += cost(
-                self.activation,
-                channels=rows * 2 * self.channels_skip,
-                dtype=dtype,
-            ).tile(self.num_layers + 1)
-            if self.dropout is not None:
-                total += cost(
-                    self.dropout,
-                    seq_len=math.prod(input_grid),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            total += cost(
-                self.dropout_skip,
-                seq_len=math.prod(grid),
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            return (
-                total
-                + elementwise_cost(
-                    primal=2 * rows * self.channels_skip,
-                    adjoint=2 * rows * self.channels_skip,
-                    channels=2 * self.channels_skip,
-                    rows=rows,
-                    inputs=2,
-                    dtype=dtype,
-                )
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=4 * rows * self.channels_skip,
-                    dtype=dtype,
-                )
-            )
-
         channels_in: int = -1
         """Incoming decoder map width."""
 
@@ -508,43 +281,6 @@ class VNetOutput(nn.Module):
     """Normalize a convolution at the output width, activate, then project."""
 
     class Config(Fig["VNetOutput"]):
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the output-width convolution, activation and final projection.
-
-            Args:
-                input_grid: Input spatial extents.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete work and parameter ownership.
-
-            """
-            del kwargs
-            grid = self.conv.conv.output_grid(input_grid)
-            return (
-                cost(
-                    self.conv,
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(
-                    self.activation,
-                    channels=batch_size * math.prod(grid) * self.channels_out,
-                    dtype=dtype,
-                )
-                + cost(self.proj, input_grid=grid, batch_size=batch_size, dtype=dtype)
-            )
-
         channels_in: int = -1
         """Incoming decoder width."""
 
@@ -595,47 +331,6 @@ class VNet(nn.Module):
     """Compose the full two-dimensional encoder and skip decoder."""
 
     class Config(Fig["VNet"]):
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count all encoder and decoder stages without allocating model state.
-
-            Args:
-                input_grid: Input spatial extents.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Unused outer cost arguments.
-
-            Returns:
-                execution: Complete work and parameter ownership.
-
-            """
-            del kwargs
-            grid = self.input.layer.conv.output_grid(input_grid)
-            total = cost(
-                self.input,
-                input_grid=input_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            for down in self.down:
-                total += cost(down, input_grid=grid, batch_size=batch_size, dtype=dtype)
-                grid = down.proj.conv.output_grid(grid)
-            for up in self.up:
-                total += cost(up, input_grid=grid, batch_size=batch_size, dtype=dtype)
-                grid = up.proj.output_grid(grid)
-            return total + cost(
-                self.output,
-                input_grid=grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-
         channels_in: int = -1
         """Image channel count."""
 

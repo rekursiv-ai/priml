@@ -241,7 +241,7 @@ def test_the_test_is_their_batch_mean_loss_and_example_mean_accuracy(
 
 
 def _record(cfg: MqarLoop.Config) -> dict[str, Tensor]:
-    """Two epochs of a loop from its seeded init: losses, tests, final weights."""
+    """Run a whole loop from its seeded init; return losses, tests, final weights."""
     with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
         loop, losses, tests = _run(cfg)
         step = loop.step
@@ -255,17 +255,61 @@ def _record(cfg: MqarLoop.Config) -> dict[str, Tensor]:
     return record
 
 
-def test_two_epochs_of_exp000_match_the_golden(tmp_path: Path) -> None:
-    """Pin OUR whole loop at a tiny size: init, updates, tests, final weights.
+@pytest.fixture
+def exp000_small(tmp_path: Path) -> MqarLoop.Config:
+    """Return exp000 shrunk by size alone: its recipe, seed, and cosine kept.
+
+    Sizes are exp_smoke's. Five examples in batches of 2 make three updates
+    an epoch, the last short, so five updates cross one epoch boundary and
+    its test. ``max_steps`` bounds the run in place of the epochs, whose
+    count is also the cosine's horizon. Placement and output are the test's:
+    the CPU, no checkpoints, ``tmp_path``.
+
+    Args:
+      tmp_path: The test's own directory, the run's ``base_dir``.
+
+    Returns:
+      cfg: The shrunk exp000.
+
+    """
+    cfg = exp000()
+    cfg.base_dir = tmp_path
+    cfg.checkpointer = None
+    runtime = cfg.runtime = SingleProcess.Config()
+    runtime.device = "cpu"
+    model = cfg.step.model
+    model.vocab_size = 20
+    model.channels_in = 6
+    model.max_seq_len = 8
+    for segment in (*cfg.dataset.train, *cfg.dataset.test):
+        segment.vocab_size = model.vocab_size
+        segment.seq_len = model.max_seq_len
+        segment.num_kv_pairs = 2
+    cfg.dataset.train[0].num_examples = 5
+    cfg.dataset.test[0].num_examples = 3
+    cfg.dataset.batch_size = cfg.dataset.eval_batch_size = 2
+    cfg.max_steps = 5
+    return cfg
+
+
+def test_exp000_at_a_small_size_matches_the_golden(
+    exp000_small: MqarLoop.Config,
+) -> None:
+    """Pin OUR exp000 bit for bit: data, init, five updates, a test, weights.
 
     Minted from this code after ``scripts/zoology_parity.py`` proved a whole
     tiny run of theirs and ours equal in lockstep; compares with that snapshot.
+    One test runs, after the first epoch: ``num_steps_eval`` is 0, so a stop
+    by steps adds none, and updates 4-5 run at the second epoch's rate.
     """
-    assert_tensor_golden(_GOLDEN, _record(_tiny(tmp_path)))
+    record = _record(exp000_small)
+    assert record["losses"].shape == (exp000_small.max_steps,)
+    assert record["tests"].shape == (1, 2)
+    assert_tensor_golden(_GOLDEN, record)
 
 
-def test_the_loop_golden_detects_another_rate(tmp_path: Path) -> None:
-    cfg = _tiny(tmp_path)
+def test_the_loop_golden_detects_another_rate(exp000_small: MqarLoop.Config) -> None:
+    cfg = exp000_small
     optimizer = cfg.step.optimizer
     assert isinstance(optimizer, PartialConfig)
     optimizer.lr = 2e-4

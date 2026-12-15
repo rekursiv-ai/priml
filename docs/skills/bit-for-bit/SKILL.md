@@ -241,7 +241,7 @@ A 1 or a repeat stays only with one of three reasons, written in a comment
 at the line:
 
 1. PRODUCTION code forces it: a check that raises, a reshape, or a hard-coded
-   shape (a standalone block cost rejects a non-square image). The comment
+   shape (a patch reshape rejects a non-square image). The comment
    names that function; the review cites its `file.py:line`. A line number
    in a comment goes stale. Not the test's own helper, not a docstring, not
    "the API contract", not "decode is one token" when cached `forward`
@@ -256,9 +256,6 @@ at the line:
 
 Every shape edit is a coupled edit. Update in the same change:
 
-- `batch_size=` / `seq_len=` passed to `assert_cost_matches_torch` or
-  `.cost(...)`. An input batch 2 priced at `batch_size=1` reports exactly
-  half of torch's FLOPs.
 - Capacities the new length must fit: a KV cache `max_seq`, a pool that must
   not reduce to 0 (`floor((H - 1) / 2**blocks) >= 3` for SpeedNet), a window.
 - Labels and indices that must stay in range: labels `< num_classes`.

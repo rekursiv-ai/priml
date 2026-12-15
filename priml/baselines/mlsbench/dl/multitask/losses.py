@@ -21,8 +21,6 @@ from torch.nn import functional
 
 import torch
 
-from priml.cost import Cost, elementwise_cost
-
 
 if TYPE_CHECKING:
     from torch.autograd.graph import Node
@@ -33,20 +31,6 @@ class SumLoss(nn.Module):
 
     class Config(Fig["SumLoss"]):
         """No parameters; a config so the combination is a slot a fork can fill."""
-
-        def cost(self, *, dtype: torch.dtype | None, **kwargs: object) -> Cost:
-            """Cost one scalar addition.
-
-            Args:
-              dtype: Loss dtype; ``None`` is torch's default.
-              **kwargs: The open bus; unused.
-
-            Returns:
-              cost: A few scalar operations on the two losses.
-
-            """
-            del kwargs
-            return _combination_cost(params=0, dtype=dtype)
 
     def __init__(self, config: Config) -> None:
         del config
@@ -77,20 +61,6 @@ class UncertaintyLoss(nn.Module):
 
     class Config(Fig["UncertaintyLoss"]):
         """No parameters besides the learned log-variances, which start at zero."""
-
-        def cost(self, *, dtype: torch.dtype | None, **kwargs: object) -> Cost:
-            """Cost the weighted sum and the two learned log-variances.
-
-            Args:
-              dtype: Loss dtype; ``None`` is torch's default.
-              **kwargs: The open bus; unused.
-
-            Returns:
-              cost: A few scalar operations on the two losses, owning the log-variances.
-
-            """
-            del kwargs
-            return _combination_cost(params=2, dtype=dtype)
 
     def __init__(self, config: Config) -> None:
         del config
@@ -137,20 +107,6 @@ class DynamicWeightAverage(nn.Module):
 
         eps: float = 1e-8
         """Added to the previous losses before dividing by them."""
-
-        def cost(self, *, dtype: torch.dtype | None, **kwargs: object) -> Cost:
-            """Cost the softmax-weighted sum of two scalars.
-
-            Args:
-              dtype: Loss dtype; ``None`` is torch's default.
-              **kwargs: The open bus; unused.
-
-            Returns:
-              cost: A few scalar operations on the two losses.
-
-            """
-            del kwargs
-            return _combination_cost(params=0, dtype=dtype)
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -236,20 +192,6 @@ class PCGrad(nn.Module):
         eps: float = 1e-12
         """Added to each squared norm before dividing by it."""
 
-        def cost(self, *, dtype: torch.dtype | None, **kwargs: object) -> Cost:
-            """Cost the projection's scalar bookkeeping; its gradients are the step's backward.
-
-            Args:
-              dtype: Loss dtype; ``None`` is torch's default.
-              **kwargs: The open bus; unused.
-
-            Returns:
-              cost: A few scalar operations on the two losses.
-
-            """
-            del kwargs
-            return _combination_cost(params=0, dtype=dtype)
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.eps = config.eps
@@ -309,8 +251,9 @@ def graph_leaves(loss: Tensor) -> list[Tensor]:
     the reference's walk does. The reference marks a node seen by the ``id``
     of its Python wrapper and lets the wrapper go; a later wrapper can reuse
     the freed address, so its walk skips some leaves, and which ones varies
-    from call to call with the heap. Every wrapper is kept alive here until
-    the walk ends, so each ``id`` names one node and every leaf is found.
+    from call to call with the heap. Here the nodes seen are held themselves,
+    not their ``id``: a held wrapper cannot be freed, a node has one wrapper
+    while it is held, and wrappers compare by identity, so every leaf is found.
 
     Args:
       loss: A scalar with a graph.
@@ -320,33 +263,23 @@ def graph_leaves(loss: Tensor) -> list[Tensor]:
 
     """
     params: list[Tensor] = []
-    alive: list[Node] = []
-    _walk(loss.grad_fn, params, set(), alive)
+    _walk(loss.grad_fn, params, set())
     return params
 
 
-def _walk(
-    grad_fn: Node | None,
-    params: list[Tensor],
-    seen: set[int],
-    alive: list[Node],
-) -> None:
+def _walk(grad_fn: Node | None, params: list[Tensor], seen: set[Node]) -> None:
     """Visit every child of ``grad_fn`` not yet seen, collecting leaves."""
     if grad_fn is None:
         return
     for child, _ in grad_fn.next_functions:
-        if child is None:
+        if child is None or child in seen:
             continue
-        alive.append(child)
-        cid = id(child)
-        if cid in seen:
-            continue
-        seen.add(cid)
+        seen.add(child)
         # Only an AccumulateGrad node carries ``variable``: the leaf it feeds.
         p = cast(object, getattr(child, "variable", None))
         if isinstance(p, Tensor) and p.requires_grad:
             params.append(p)
-        _walk(child, params, seen, alive)
+        _walk(child, params, seen)
 
 
 def _flat_grad(loss: Tensor, params: list[Tensor]) -> Tensor:
@@ -357,16 +290,4 @@ def _flat_grad(loss: Tensor, params: list[Tensor]) -> Tensor:
             g.flatten() if g is not None else torch.zeros_like(p).flatten()
             for g, p in zip(grads, params, strict=True)
         ],
-    )
-
-
-def _combination_cost(*, params: int, dtype: torch.dtype | None) -> Cost:
-    """Cost combining two scalar losses, owning ``params`` trained parameters."""
-    return elementwise_cost(
-        primal=2,
-        adjoint=2,
-        channels=2,
-        params=params,
-        dtype=dtype,
-        inputs=2,
     )

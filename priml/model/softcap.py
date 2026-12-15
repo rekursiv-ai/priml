@@ -26,7 +26,6 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost
 from priml.math.numeric import softcap
 from priml.model.custom_types import (
     ChannelsIn,
@@ -85,45 +84,6 @@ class SoftCap(nn.Module):
                 protocol=ChannelsOut,
             )
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost projection and divide/tanh/multiply; the adjoint uses saved tanh.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete invocation.
-
-            """
-            rows = seq_len * batch_size
-            return cost(
-                self.inner,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ) + elementwise_cost(
-                primal=3 * self.channels_out * rows,
-                adjoint=5 * self.channels_out * rows,
-                channels=self.channels_out,
-                rows=rows,
-                inputs=3,
-                outputs=3,
-                adjoint_inputs=4,
-                adjoint_outputs=3,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

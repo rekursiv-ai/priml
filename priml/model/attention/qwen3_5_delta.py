@@ -11,7 +11,6 @@ from torch.nn import functional
 
 import torch
 
-from priml.cost import Cost, elementwise_cost
 from priml.math.gated_delta_rule import (
     chunk_gated_delta_rule,
     recurrent_gated_delta_rule,
@@ -19,7 +18,6 @@ from priml.math.gated_delta_rule import (
 from priml.model.attention.gated_delta_net import GatedDeltaNet
 from priml.model.custom_types import LayerCache, TensorModule
 from priml.model.init import InitFn
-from priml.model.norm import RMSNorm
 
 
 class Qwen35RMSNormGated(nn.Module):
@@ -35,53 +33,6 @@ class Qwen35RMSNormGated(nn.Module):
         def requires_gate(self) -> bool:
             """Return whether the transform consumes an output gate."""
             return True
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count an affine RMSNorm, a SiLU on the gate, and their product.
-
-            Per row: square, mean, epsilon and rsqrt, normalize, scale, SiLU
-            (a sigmoid and a product), and the gating product, around one sum
-            over the row. The adjoint pulls back through the product, SiLU's
-            saved-sigmoid derivative, and the affine norm; the scale's gradient
-            reduces over rows.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            """
-            width = self.channels_in
-            norm = RMSNorm.Config()
-            norm.channels_in = width
-            norm.elementwise_affine = True
-            return norm.cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ) + elementwise_cost(
-                primal=6 * width * seq_len * batch_size,
-                adjoint=7 * width * seq_len * batch_size,
-                channels=width,
-                inputs=3,
-                outputs=2,
-                adjoint_inputs=6,
-                adjoint_outputs=3,
-                dtype=dtype,
-                rows=seq_len * batch_size,
-            )
 
     def __init__(self, config: Config) -> None:
         if not math.isfinite(config.eps) or config.eps <= 0:
@@ -133,12 +84,6 @@ class Qwen35GatedDeltaNet(GatedDeltaNet):
         def uses_output_gate(self) -> bool:
             """Return whether the configured post-transform consumes a gate."""
             return isinstance(self.norm, _GateRequired) and self.norm.requires_gate()
-
-        @override
-        def _output_gate_cost(self, *, rows: int, dtype: torch.dtype | None) -> Cost:
-            """Leave the complete post-delta transform to the injected norm."""
-            del rows, dtype
-            return Cost()
 
     def __init__(self, config: Config) -> None:
         super().__init__(config)
@@ -192,6 +137,13 @@ class Qwen35GatedDeltaNet(GatedDeltaNet):
         key = key.reshape(batch, sequence, -1, self.channels_k_head)
         value = value.reshape(batch, sequence, -1, self.channels_v_head)
         g = -self.A_log.float().exp() * functional.softplus(a.float() + self.dt_bias)
+        # The reference splits off the tokens it steps one at a time (none here)
+        # before the kernel. The split's backward rebuilds each gradient, which
+        # fixes the order ``dt_bias`` and ``A_log`` sum theirs in.
+        query, key, value, beta, g = (
+            torch.tensor_split(tensor, [sequence], dim=1)[0]
+            for tensor in (query, key, value, beta, g)
+        )
         repeats = self.num_heads_v // self.num_heads_k
         if repeats > 1:
             query = query.repeat_interleave(repeats, dim=2)

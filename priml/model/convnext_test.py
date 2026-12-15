@@ -6,6 +6,7 @@ from dataclasses import fields
 from pathlib import Path
 from typing import Final, override
 
+import re
 import warnings
 
 from configgle import Fig
@@ -24,14 +25,16 @@ from priml.model.convnext import (
     ConvNeXtHead,
     ConvNeXtStage,
     ConvNeXtStem,
+    linear_drop_path,
 )
+from priml.model.custom_types import PreservesGrid
 from priml.model.linear import Linear
 from priml.model.norm import BatchNorm, BatchNorm2d, LayerNorm, LayerNorm2d
 from priml.model.sequential import Sequential
 from priml.model.special import Identity
 from priml.model.swiglu import SwiGLU
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import read_tensors
 
 
@@ -130,13 +133,18 @@ def test_explicit_stages_keep_first_downsample_and_child_initializers() -> None:
     assert isinstance(resolved.stage[1].block, list)
     assert resolved.stage[1].block[0].drop_path == 0.375
     assert resolved.feature_grid((48, 80)) == (2, 4)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 48, 80, requires_grad=True),
-        input_grid=(48, 80),
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    images = torch.randn(2, 3, 48, 80, requires_grad=True)
+    module = config.make()
+    assert cost(config, images).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, images)
+
+
+def test_block_counts_reject_a_template_missing_a_stage_count() -> None:
+    config = ConvNeXt.Config()
+    config.channels_hidden = (2, 3, 5)
+    config.blocks_per_stage = (1, 1)
+    with pytest.raises(ValueError, match="argument 2 is shorter"):
+        config.block_counts()
 
 
 def test_injected_schedule_preserves_binary64_rate_bits_and_explicit_blocks() -> None:
@@ -178,7 +186,10 @@ def test_schedule_cardinality_is_checked_before_parameter_allocation() -> None:
     config.drop_path_schedule = _empty_drop_path
     allocations: list[torch.Tensor] = []
     config.stem.conv.init_weight = allocations.append
-    with pytest.raises(ValueError, match="one rate per block"):
+    with pytest.raises(
+        ValueError,
+        match=r"^drop_path_schedule must return one rate per block\.$",
+    ):
         config.make()
     assert allocations == []
 
@@ -243,8 +254,117 @@ def test_template_and_declared_stages_keep_all_initial_state_draws_and_gradients
             assert torch.equal(value, reference.state_dict()[name])
 
 
+class _Probe(nn.Module):
+    """A child that infers nothing and keeps its grid."""
+
+    class Config(PreservesGrid, Fig["_Probe"]):
+        channels_in: int = -1
+        """Width a parent pushes in."""
+
+        channels_out: int = -1
+        """Width a parent pushes out."""
+
+    def reset_parameters(self) -> None:
+        pass
+
+    @override
+    def forward(self, x: Tensor, **kwargs: object) -> Tensor:
+        del kwargs
+        return x
+
+
+def test_block_finalize_sizes_children_that_infer_nothing() -> None:
+    config = ConvNeXtBlock.Config()
+    config.channels_in = 5
+    norm = config.norm = _Probe.Config()
+    mlp = config.mlp = _Probe.Config()
+    config.finalize()
+    assert (norm.channels_in, norm.channels_out) == (5, 5)
+    assert (mlp.channels_in, mlp.channels_out) == (5, 5)
+
+
+@pytest.mark.parametrize(
+    ("component", "name", "protocol", "value"),
+    [
+        ("stem", "channels_in", "ChannelsIn", 5),
+        ("block", "channels_in", "ChannelsIn", 5),
+        ("block", "channels_out", "ChannelsOut", 5),
+        ("stage", "channels_in", "ChannelsIn", 3),
+        ("stage", "channels_out", "ChannelsOut", 5),
+        ("head", "channels_in", "ChannelsIn", 5),
+        ("network", "channels_in", "ChannelsIn", 7),
+    ],
+)
+def test_finalize_rejects_a_child_whose_declared_width_is_unset(
+    component: str,
+    name: str,
+    protocol: str,
+    value: int,
+) -> None:
+    child = _Probe.Config()
+    if name == "channels_in":
+        del child.channels_in
+    else:
+        del child.channels_out
+    if component == "stem":
+        config = ConvNeXtStem.Config()
+        config.channels_in = 3
+        config.channels_out = 5
+        config.norm = child
+    elif component == "block":
+        config = ConvNeXtBlock.Config()
+        config.channels_in = 5
+        config.norm = child
+    elif component == "stage":
+        config = ConvNeXtStage.Config()
+        config.channels_in = 3
+        config.channels_out = 5
+        config.downsample = child
+    elif component == "head":
+        config = ConvNeXtHead.Config()
+        config.channels_in = 5
+        config.norm = child
+    else:
+        config = ConvNeXt.Config()
+        config.channels_hidden = (5, 7)
+        config.blocks_per_stage = (1, 2)
+        config.head = child
+    message = (
+        f" satisfies {protocol} but has no attribute {name!r}; "
+        f"cannot propagate value {value}."
+    )
+    with pytest.raises(AttributeError, match=re.escape(message) + "$"):
+        config.finalize()
+
+
+def test_network_with_a_preserving_head_reaches_its_final_grid() -> None:
+    """Two 24 x 40 images reach the head on a 3 x 5 grid."""
+    config = ConvNeXt.Config()
+    config.channels_hidden = (5, 7)
+    config.blocks_per_stage = (1, 2)
+    config.head = _Probe.Config()
+    config.finalize()
+    assert config.output_grid((24, 40)) == (3, 5)
+
+
+def test_template_blocks_take_consecutive_rates_across_three_stages() -> None:
+    config = ConvNeXt.Config()
+    config.channels_hidden = (3, 4, 5)
+    config.blocks_per_stage = (2, 1, 2)
+    config.drop_path = 0.4
+    config.drop_path_schedule = _binary64_drop_path
+    config.finalize()
+    assert isinstance(config.stage, list)
+    assert tuple(
+        block.drop_path
+        for stage in config.stage
+        if isinstance(stage.block, list)
+        for block in stage.block
+    ) == _binary64_drop_path(0.4, 5)
+
+
 @pytest.mark.parametrize("component", ["stem", "block", "stage", "head", "network"])
-def test_spatial_costs_match_complete_forward_and_backward(component: str) -> None:
+def test_spatial_components_trace_and_place_their_forward(component: str) -> None:
     if component == "stem":
         config = ConvNeXtStem.Config(channels_in=3, channels_out=5)
         channels, grid = 3, (28, 44)
@@ -262,16 +382,13 @@ def test_spatial_costs_match_complete_forward_and_backward(component: str) -> No
         config.channels_hidden = (5, 7)
         config.blocks_per_stage = (1, 2)
         channels, grid = 3, (24, 40)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, channels, *grid, requires_grad=True),
-        input_grid=grid,
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    images = torch.randn(2, channels, *grid, requires_grad=True)
+    module = config.make()
+    assert cost(config, images).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, images)
 
 
-def test_stage_cost_follows_an_injected_convolution_grid() -> None:
+def test_stage_with_an_injected_convolution_traces_and_places_its_forward() -> None:
     config = ConvNeXtStage.Config(channels_in=3, channels_out=5)
     config.downsample = Conv2d.Config(
         3,
@@ -280,13 +397,10 @@ def test_stage_cost_follows_an_injected_convolution_grid() -> None:
         stride=2,
         padding=1,
     )
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 14, 22, requires_grad=True),
-        input_grid=(14, 22),
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    images = torch.randn(2, 3, 14, 22, requires_grad=True)
+    module = config.make()
+    assert cost(config, images).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, images)
 
 
 def test_stage_propagates_widths_into_an_injected_downsampler() -> None:
@@ -301,41 +415,25 @@ def test_stage_propagates_widths_into_an_injected_downsampler() -> None:
 
 
 @pytest.mark.parametrize("network", [False, True])
-def test_encoder_cost_omits_only_the_absent_image_gradient(network: bool) -> None:
+def test_encoder_traces_an_image_without_a_gradient(network: bool) -> None:
     if network:
         config = ConvNeXt.Config(channels_hidden=(5, 7), blocks_per_stage=(1, 2))
     else:
         config = ConvNeXtStem.Config(channels_in=3, channels_out=5)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 24, 40),
-        input_grid=(24, 40),
-        batch_size=2,
-        dtype=torch.float32,
-        input_grad=False,
-    )
+    images = torch.randn(2, 3, 24, 40)
+    module = config.make()
+    assert cost(config, images).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, images)
 
 
-def test_stage_cost_rejects_a_downsampler_that_removes_spatial_axes() -> None:
+def test_stage_output_grid_rejects_a_downsampler_that_removes_spatial_axes() -> None:
     config = ConvNeXtStage.Config(channels_in=3, channels_out=5)
     config.downsample = ConvNeXtHead.Config(channels_in=3)
     with pytest.raises(
         ValueError,
         match=r"^ConvNeXt downsamplers must retain two spatial axes\.$",
     ):
-        cost(
-            config.copy_tree().finalize(),
-            input_grid=(7, 11),
-            batch_size=2,
-            dtype=torch.float32,
-        )
-
-
-def test_stage_cost_requires_a_declared_spatial_transform() -> None:
-    config = ConvNeXtStage.Config(channels_in=3, channels_out=3)
-    config.downsample = Linear.Config()
-    with pytest.raises(TypeError, match="spatial"):
-        cost(config.finalized(), input_grid=(7, 11), batch_size=2, dtype=torch.float32)
+        config.copy_tree().finalize().output_grid((7, 11))
 
 
 def test_stage_output_grid_requires_a_declared_downsampler() -> None:
@@ -346,12 +444,6 @@ def test_stage_output_grid_requires_a_declared_downsampler() -> None:
         match=r"^ConvNeXt requires a spatially declared downsampler\.$",
     ):
         config.finalized().output_grid((7, 11))
-
-
-def test_unfinalized_stage_cost_is_rejected() -> None:
-    # An unfinalized stage still holds its block template, not the block list.
-    with pytest.raises(AssertionError):
-        ConvNeXtStage.Config().cost(input_grid=(7, 11), batch_size=2, dtype=None)
 
 
 def test_explicit_stages_chain_their_downsampled_feature_grid() -> None:
@@ -547,7 +639,7 @@ def test_explicit_block_geometry_preserves_individual_drop_path_edits(
     assert actual == expected
 
 
-def test_nested_downsampling_declares_the_executed_grid_and_cost() -> None:
+def test_nested_downsampling_declares_the_executed_grid_and_traces() -> None:
     config = ConvNeXt.Config()
     config.channels_hidden = (5,)
     config.blocks_per_stage = (1,)
@@ -564,13 +656,10 @@ def test_nested_downsampling_declares_the_executed_grid_and_cost() -> None:
     value = torch.randn(2, 3, 24, 40)
     actual = resolved.make().forward_features(value)
     assert resolved.feature_grid((24, 40)) == actual.shape[-2:]
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: value.clone().requires_grad_(),
-        input_grid=(24, 40),
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    images = value.clone().requires_grad_()
+    module = config.make()
+    assert cost(config, images).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, images)
 
 
 def test_explicit_template_blocks_preserve_the_repeated_probability() -> None:
@@ -588,24 +677,83 @@ def test_explicit_template_blocks_preserve_the_repeated_probability() -> None:
     )
 
 
-@pytest.mark.parametrize("entry", ["forward", "cost"])
-def test_residual_rejects_spatial_broadcasting(entry: str) -> None:
+def test_residual_rejects_spatial_broadcasting() -> None:
     config = ConvNeXtBlock.Config(channels_in=3)
     config.conv_dw.kernel_size = 2
     config.conv_dw.stride = 2
     config.conv_dw.padding = 0
-    if entry == "forward":
-        with pytest.raises(ValueError, match=r"residual.*grid"):
-            # A singleton update is the invalid broadcasting case under test.
-            config.make()(torch.randn(2, 3, 2, 2))
-    else:
-        with pytest.raises(ValueError, match=r"residual.*grid"):
-            cost(
-                config.finalized(),
-                input_grid=(2, 2),
-                batch_size=2,
-                dtype=torch.float32,
-            )
+    with pytest.raises(ValueError, match=r"residual.*grid"):
+        # A singleton update is the invalid broadcasting case under test.
+        config.make()(torch.randn(2, 3, 2, 2))
+
+
+def test_linear_drop_path_stays_on_the_host_whatever_the_default_device() -> None:
+    with torch.device("meta"):
+        rates = linear_drop_path(0.5, 3)
+    assert rates == (0.0, 0.25, 0.5)
+
+
+def test_forward_features_hands_keywords_to_the_stem_and_every_stage() -> None:
+    class _KeywordRecorder(nn.Module):
+        """A normalization stand-in that keeps the keywords its caller handed it."""
+
+        class Config(Fig["_KeywordRecorder"]):
+            channels_in: int = -1
+            """Width a parent pushes in."""
+
+        def __init__(self, config: Config) -> None:
+            del config
+            super().__init__()
+            self.seen: list[dict[str, object]] = []
+
+        def reset_parameters(self) -> None:
+            self.seen.clear()
+
+        @override
+        def forward(self, x: Tensor, **kwargs: object) -> Tensor:
+            self.seen.append(kwargs)
+            return x
+
+    config = ConvNeXt.Config()
+    config.channels_hidden = (5, 7)
+    config.blocks_per_stage = (1, 1)
+    config.stem.norm = _KeywordRecorder.Config()
+    assert isinstance(config.stage, ConvNeXtStage.Config)
+    assert isinstance(config.stage.block, ConvNeXtBlock.Config)
+    config.stage.block.norm = _KeywordRecorder.Config()
+    model = config.make()
+    assert model.num_features == 7
+    x = torch.randn(2, 3, 8, 16)
+    assert model.forward_features(x, flag=True).shape == (2, 7, 1, 2)
+    recorders = [m for m in model.modules() if isinstance(m, _KeywordRecorder)]
+    assert [recorder.seen for recorder in recorders] == [[{"flag": True}]] * 3
+
+
+def test_timm_classifier_names_load_into_the_output_projection() -> None:
+    config = ConvNeXt.Config()
+    config.channels_hidden = (5, 7)
+    config.blocks_per_stage = (1, 1)
+    head = ConvNeXtHead.Config()
+    projection = Linear.Config()
+    projection.channels_out = 3
+    projection.bias = True
+    head.proj_out = projection
+    config.head = head
+    source, target = config.make(), config.make()
+    released = {
+        name.replace("stem.conv.", "stem.0.")
+        .replace("stem.norm.", "stem.1.")
+        .replace(".mlp.up_proj.", ".mlp.fc1.")
+        .replace(".mlp.down_proj.", ".mlp.fc2.")
+        .replace("head.proj_out.", "head.fc."): value
+        for name, value in source.state_dict().items()
+    }
+    assert {"head.fc.weight", "head.fc.bias"} <= released.keys()
+    target.load_timm_state_dict(released)
+    saved = source.state_dict()
+    assert all(
+        torch.equal(value, saved[name]) for name, value in target.state_dict().items()
+    )
 
 
 def test_drop_path_schedule_fixes_float32_independently_of_ambient_dtype() -> None:
@@ -758,7 +906,9 @@ def test_encoder_replays_complete_external_checkpoint() -> None:
 
 
 @pytest.mark.parametrize("projections", [1, 2])
-def test_composed_stage_downsampler_cost_follows_each_grid(projections: int) -> None:
+def test_composed_stage_downsampler_traces_and_places_its_forward(
+    projections: int,
+) -> None:
     config = ConvNeXtStage.Config(channels_in=3, channels_out=5)
     config.blocks_per_stage = 1
     config.downsample = Sequential.Config(
@@ -767,17 +917,14 @@ def test_composed_stage_downsampler_cost_follows_each_grid(projections: int) -> 
             for _ in range(projections)
         ],
     )
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 12, 20, requires_grad=True),
-        input_grid=(12, 20),
-        batch_size=2,
-        dtype=torch.float32,
-    )
+    images = torch.randn(2, 3, 12, 20, requires_grad=True)
+    module = config.make()
+    assert cost(config, images).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, images)
 
 
 @pytest.mark.parametrize("component", ["stem", "block", "head"])
-def test_injected_normalization_owns_its_carried_state(component: str) -> None:
+def test_injected_normalization_traces_and_places_its_forward(component: str) -> None:
     if component == "stem":
         config = ConvNeXtStem.Config(channels_in=3, channels_out=5)
         config.norm = BatchNorm2d.Config(elementwise_affine=True)
@@ -790,16 +937,10 @@ def test_injected_normalization_owns_its_carried_state(component: str) -> None:
         config = ConvNeXtHead.Config(channels_in=3)
         config.norm = BatchNorm.Config(elementwise_affine=True)
         grid = (4, 5)
-    execution = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, *grid, requires_grad=True),
-        input_grid=grid,
-        batch_size=2,
-        dtype=torch.float32,
-    )
-    assert execution.bytes_state == sum(
-        value.numel() * value.element_size() for value in config.make().buffers()
-    )
+    images = torch.randn(2, 3, *grid, requires_grad=True)
+    module = config.make()
+    assert cost(config, images).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, images)
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -824,8 +965,6 @@ def test_stage_rejects_a_composition_with_undeclared_spatial_behavior(
     finalized = config.finalized()
     with pytest.raises(TypeError, match="spatial"):
         finalized.output_grid((6, 8))
-    with pytest.raises(TypeError, match="spatial"):
-        cost(finalized, input_grid=(6, 8), batch_size=2, dtype=torch.float32)
 
 
 def test_invalid_residual_widths_keep_parent_derived_children_inspectable() -> None:

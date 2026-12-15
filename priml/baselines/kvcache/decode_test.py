@@ -16,6 +16,8 @@ import torch
 from priml.baselines.kvcache.decode import (
     DecodeBenchmark,
     DecodeReport,
+    DecodeStep,
+    _cache_at,
     _synchronize,
     greedy_decode,
     token_agreement,
@@ -75,12 +77,6 @@ def test_kv_bytes_equal_the_caches_the_model_allocates() -> None:
     assert report.kv_bytes_per_token == (
         NUM_LAYERS * 2 * NUM_HEADS_KV * CHANNELS_HEAD * itemsize
     )
-    assert (
-        report.kv_bytes_per_token
-        == (
-            cost(bench.config.model, seq_len=1, batch_size=1, dtype=torch.float32)
-        ).bytes_state
-    )
     assert report.kv_bytes == allocated
 
 
@@ -133,25 +129,31 @@ def test_every_decode_step_and_prefill_is_timed_once_per_repeat() -> None:
     assert report.batch_size == len(PROMPTS)
 
 
-def test_decode_cost_prices_each_step_at_its_context() -> None:
+def test_decode_cost_traces_each_step_at_its_context() -> None:
+    """The report extrapolates two traced contexts; a third traced one matches."""
     bench = _tiny().make()
     report = bench.measure()
-
-    expected = sum(
-        (
-            cost(
-                bench.config.model,
-                seq_len=1,
-                batch_size=len(PROMPTS),
-                dtype=torch.float32,
-                context_len=PROMPT_LEN + step,
-            )
-            for step in range(NUM_DECODE_STEPS)
-        ),
-        Cost(),
-    ).only("primal")
-    assert report.decode_cost == expected
+    step = DecodeStep.Config(model=bench.config.model, dtype=torch.float32)
+    token = report.tokens[:, -1:]
+    traced = [
+        cost(
+            step,
+            token,
+            _cache_at(
+                alloc_layer_cache,
+                bench.model,
+                batch=len(PROMPTS),
+                context=PROMPT_LEN + offset,
+                device=token.device,
+            ),
+        )
+        for offset in range(NUM_DECODE_STEPS)
+    ]
+    assert report.decode_cost == sum((one.only("primal") for one in traced), Cost())
     assert report.decode_cost["adjoint"].sum() == 0
+    # Each step reads one more cached key than the last.
+    assert traced[0]["bytes"].sum() < traced[1]["bytes"].sum()
+    assert traced[0].params == sum(p.numel() for p in step.make().parameters())
 
 
 def test_report_rates_count_decode_steps_only() -> None:

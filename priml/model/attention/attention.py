@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import KW_ONLY, field, replace
+from dataclasses import KW_ONLY, field
 from typing import Self, override
 
 from configgle import Fig, Makeable, Makes
@@ -12,10 +12,9 @@ from torch.distributed.tensor import DTensor
 
 import torch
 
-from priml.cost import Cost, cost, matmul_cost, nbytes
 from priml.model.attention.kernel import SdpaFused
 from priml.model.attention.kvcache import KVCache
-from priml.model.attention.rope import RoPE, rotation_cost
+from priml.model.attention.rope import RoPE
 from priml.model.attention.window import causal_chunk_mask, window_mask
 from priml.model.custom_types import (
     AttentionKernel,
@@ -25,7 +24,7 @@ from priml.model.custom_types import (
     HasResetParameters,
     LayerCache,
     LinearProjection,
-    RotaryConfig,
+    RotaryFactors,
     RotaryRotation,
     TensorModule,
     infer_same_width,
@@ -73,7 +72,7 @@ class AttentionProjections(nn.Module):
         causal: bool = False
         """Apply causal (autoregressive) attention mask."""
 
-        rope: RotaryConfig | None = None
+        rope: Makeable[RotaryFactors] | None = None
         """Rotary position embedding (None = no positional encoding)."""
 
         rotate: (
@@ -158,157 +157,6 @@ class AttentionProjections(nn.Module):
             ):
                 self.proj_out.channels_out = self.channels_out  # pyrefly: ignore[attribute-assign-on-never] -- pyrefly narrows isinstance(Optional, Protocol) to Never.
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            memory_len: int = -1,
-            context_len: int = 0,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the projections, norms, and rotary; no kernel here.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              memory_len: Memory positions per sequence the keys and values
-                are projected from; -1 projects them from the sequence itself.
-                Projections from a memory are not rotated.
-              context_len: Tokens already cached. Only the ``seq_len`` new
-                tokens are projected, so it changes nothing here.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            """
-            del context_len
-            rows = seq_len * batch_size
-            dt = dtype
-            inner = self.num_heads * self.channels_head
-            if self.proj_qkv is None:
-                if memory_len < 0:
-                    projection_heads = (
-                        (self.num_heads, self.num_heads_kv, self.num_heads_kv)
-                        if self.split_qkv_projection
-                        else (self.num_heads + 2 * self.num_heads_kv,)
-                    )
-                    projections = [(heads, rows) for heads in projection_heads]
-                else:
-                    projections = [
-                        (self.num_heads, rows),
-                        (2 * self.num_heads_kv, memory_len * batch_size),
-                    ]
-                qkv = sum(
-                    (
-                        matmul_cost(
-                            channels_in=self.channels_in,
-                            channels_out=heads * self.channels_head,
-                            bias=self.bias,
-                            dtype=dt,
-                            rows=projected,
-                        )
-                        for heads, projected in projections
-                    ),
-                    Cost(),
-                )
-            else:
-                qkv = cost(
-                    self.proj_qkv,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dt,
-                    **kwargs,
-                )
-                if memory_len >= 0:
-                    memory_projection = cost(
-                        self.proj_qkv,
-                        seq_len=memory_len,
-                        batch_size=batch_size,
-                        dtype=dt,
-                        **kwargs,
-                    )
-                    qkv += replace(memory_projection, params=0, params_active=0)
-            out = (
-                matmul_cost(
-                    channels_in=inner,
-                    channels_out=self.channels_in,
-                    bias=self.bias,
-                    dtype=dt,
-                    rows=rows,
-                )
-                if self.proj_out is None
-                else cost(
-                    self.proj_out,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dt,
-                    **kwargs,
-                )
-            )
-            total = qkv + out
-            if self.norm_qk is not None and memory_len >= 0:
-                queries = cost(
-                    self.norm_qk,
-                    seq_len=seq_len,
-                    batch_size=batch_size * self.num_heads,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                keys = cost(
-                    self.norm_qk,
-                    seq_len=memory_len,
-                    batch_size=batch_size * self.num_heads_kv,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                # A shared norm owns its parameters once.
-                if self.share_qk_norm:
-                    keys = replace(keys, params=0, params_active=0)
-                total += queries + keys
-            elif self.norm_qk is not None:
-                groups = (
-                    (self.num_heads + self.num_heads_kv,)
-                    if self.share_qk_norm
-                    else (self.num_heads, self.num_heads_kv)
-                )
-                for head_rows in groups:
-                    total += cost(
-                        self.norm_qk,
-                        seq_len=seq_len,
-                        batch_size=batch_size * head_rows,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-            if self.norm_out is not None:
-                total += cost(
-                    self.norm_out,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-            # ``Attention`` refuses a rotary embedding on a memory, so none runs.
-            if self.rope is not None and memory_len < 0:
-                total += cost(
-                    self.rope,
-                    seq_len=seq_len,
-                    batch_size=1,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                total += rotation_cost(
-                    self.rope,
-                    rows=rows,
-                    dtype=dt,
-                    channels_head=self.channels_head,
-                    heads=self.num_heads + self.num_heads_kv,
-                )
-            return total
 
     def __init__(self, config: Config) -> None:
         _validate_head_dims(
@@ -516,65 +364,6 @@ class Attention(AttentionProjections):
 
         attn_kernel: Makeable[AttentionKernel] = field(default_factory=SdpaFused.Config)
         """Attention kernel shared by all heads."""
-
-        @override
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            memory_len: int = -1,
-            context_len: int = 0,
-            **kwargs: object,
-        ) -> Cost:
-            """Add the kernel's products and, for self-attention, the per-token KV cache.
-
-            The kernel is costed at the configured ``dropout`` over the whole
-            sequence, or the whole memory: a window is a ``forward`` argument,
-            not a config field, so the analytical reach is every key.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              memory_len: Memory positions per sequence the queries attend to;
-                -1 attends to the sequence itself. A memory is attended
-                without a cache, so it carries no state.
-              context_len: Tokens each sequence already holds in its KV cache.
-                The ``seq_len`` queries attend to those and to their own keys,
-                so ``seq_len=1`` is one decode step. A memory ignores it.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            """
-            kernel = cost(
-                self.attn_kernel,
-                seq_len=memory_len if memory_len >= 0 else context_len + seq_len,
-                rows=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                num_heads=self.num_heads,
-                channels_head=self.channels_head,
-                dropout_p=self.dropout,
-                **kwargs,
-            )
-            return replace(
-                super().cost(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    memory_len=memory_len,
-                    context_len=context_len,
-                    **kwargs,
-                )
-                + kernel,
-                bytes_state=0
-                if memory_len >= 0
-                else nbytes(2 * self.num_heads_kv * self.channels_head, dtype),
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__(config)

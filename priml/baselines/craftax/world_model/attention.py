@@ -17,7 +17,7 @@ local decoder use SDPA on fixed-length rows: priml's ``Attention``, for both
 self-attention and cross-attention.
 """
 
-from dataclasses import KW_ONLY, field, replace
+from dataclasses import KW_ONLY, field
 from typing import Protocol, override
 
 from configgle import Makeable, Makes
@@ -25,7 +25,6 @@ from torch import Tensor
 
 import torch
 
-from priml.cost import Cost, cost, nbytes
 from priml.model.attention.attention import AttentionProjections
 from priml.model.attention.kernel import SdpaVarlen
 from priml.model.attention.rope import RoPE
@@ -78,59 +77,6 @@ class VarlenAttention(AttentionProjections):
 
         attn_kernel: Makeable[VarlenKernel] = field(default_factory=SdpaVarlen.Config)
         """Varlen kernel: ``SdpaVarlen`` anywhere, ``Flash4Varlen`` on Linux CUDA."""
-
-        @override
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            memory_len: int = -1,
-            context_len: int = 0,
-            **kwargs: object,
-        ) -> Cost:
-            """Add the kernel's products and the per-token KV cache, as ``Attention``'s.
-
-            The kernel is costed as one segment per row, an upper bound.
-
-            Args:
-              seq_len: Tokens per row.
-              batch_size: Rows per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              memory_len: -1: a varlen attention attends to no memory.
-              context_len: 0: a varlen attention attends from no cache.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            """
-            if memory_len >= 0:
-                raise ValueError("A varlen attention attends to no memory.")
-            if context_len:
-                raise ValueError("A varlen attention attends from no cache.")
-            kernel = cost(
-                self.attn_kernel,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                num_heads=self.num_heads,
-                channels_head=self.channels_head,
-                dropout_p=self.dropout,
-            )
-            projections = super().cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                memory_len=memory_len,
-                context_len=context_len,
-                **kwargs,
-            )
-            return replace(
-                projections + kernel,
-                bytes_state=nbytes(2 * self.num_heads_kv * self.channels_head, dtype),
-            )
 
     def __init__(self, config: Config) -> None:
         if not config.causal or config.dropout:

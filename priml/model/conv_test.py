@@ -7,12 +7,10 @@ from typing import Final, cast
 
 import math
 
-from torch.utils.flop_counter import FlopCounterMode
-
 import pytest
 import torch
 
-from priml.cost import cost, map_cost, set_cost
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.conv import (
     Conv1d,
@@ -20,16 +18,11 @@ from priml.model.conv import (
     Conv3d,
     ConvTranspose2d,
     SequenceConv1d,
-    conv_cost,
     conv_output_grid,
 )
 from priml.model.init import kaiming_uniform
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import (
-    _convolution_backward_flops,
-    _TrafficMode,
-    assert_cost_matches_torch,
-)
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -148,26 +141,15 @@ def test_transpose_injected_initializers_keep_depth_and_weight_then_bias_order()
     assert len(calls) == 2
 
 
-def test_transpose_bias_free_leaf_infers_output_width_and_costs_scalar_grid() -> None:
+def test_transpose_bias_free_leaf_infers_output_width_and_traces() -> None:
     config = ConvTranspose2d.Config(channels_in=3, bias=False)
-    resolved = config.finalized()
-    assert resolved.channels_out == 3
+    assert config.finalized().channels_out == 3
     native = config.make()
     assert native.bias is None
     assert list(native.state_dict()) == ["weight"]
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 4, 5, requires_grad=True),
-        input_grid=(4, 5),
-        batch_size=2,
-        dtype=torch.float32,
-    )
-    assert analytical.params == 3 * 3 * 4
-    assert resolved.cost(
-        input_grid=4,
-        batch_size=2,
-        dtype=torch.float32,
-    ) == resolved.cost(input_grid=(4, 4), batch_size=2, dtype=torch.float32)
+    image = torch.randn(2, 3, 4, 5, requires_grad=True)
+    assert cost(config, image).params == 3 * 3 * 4
+    assert_forward_placed(native, image)
 
 
 def test_transpose_zero_output_fan_in_preserves_native_empty_draws() -> None:
@@ -184,67 +166,6 @@ def test_transpose_zero_output_fan_in_preserves_native_empty_draws() -> None:
         assert native.bias is not None
         assert reference.bias is not None
         assert torch.equal(native.bias, reference.bias)
-
-
-@pytest.mark.parametrize("gradient_mask", range(8))
-@pytest.mark.parametrize("groups", [1, 2])
-def test_transpose_cost_matches_complete_native_dispatch(
-    gradient_mask: int,
-    groups: int,
-) -> None:
-    input_grad, weight_grad, bias_grad = (
-        bool(gradient_mask & (1 << index)) for index in range(3)
-    )
-    config = ConvTranspose2d.Config(4, 6)
-    config.kernel_size = (2, 3)
-    config.stride = (2, 3)
-    config.padding = (1, 2)
-    config.output_padding = (1, 2)
-    config.dilation = (2, 1)
-    config.groups = groups
-    config.dtype = torch.float64
-    module = config.make()
-    module.weight.requires_grad_(weight_grad)
-    assert module.bias is not None
-    module.bias.requires_grad_(bias_grad)
-    value = torch.randn(2, 4, 3, 5, dtype=torch.float64, requires_grad=input_grad)
-    moved = _TrafficMode()
-    with (
-        FlopCounterMode(
-            display=False,
-            custom_mapping={
-                torch.ops.aten.convolution_backward: _convolution_backward_flops,
-            },
-        ) as counter,
-        moved,
-    ):
-        output = module(value)
-        if output.requires_grad:
-            output.sum().backward()
-    analytical = config.cost(
-        input_grid=(3, 5),
-        batch_size=2,
-        dtype=torch.float32,
-        input_grad=input_grad,
-        weight_grad=weight_grad,
-        bias_grad=bias_grad,
-    )
-    assert analytical.params == sum(
-        parameter.numel() for parameter in module.parameters()
-    )
-    assert analytical["flops", "matmul"].sum() == counter.get_total_flops()
-    assert analytical["bytes", "matmul"].sum() == moved.bytes["matmul"]
-    rows = output.shape[0] * math.prod(output.shape[2:])
-    assert analytical["flops", "primal", "elementwise"].sum() == rows * 6
-    assert analytical["flops", "adjoint", "reduction"].sum() == (
-        6 * (rows - 1) if bias_grad else 0
-    )
-
-
-@set_cost(map_cost(primal=1, adjoint=1))
-def _costed_relu(value: torch.Tensor) -> torch.Tensor:
-    """Apply ReLU with its one-operation-per-element cost declaration."""
-    return torch.relu(value)
 
 
 def test_conv1d_config_pprint() -> None:
@@ -419,15 +340,6 @@ def test_sequence_conv1d_rejects_a_convolution_shorter_than_the_input() -> None:
         module(inputs)
 
 
-def test_sequence_conv1d_cost_rejects_a_convolution_shorter_than_the_input() -> None:
-    config = SequenceConv1d.Config(
-        conv=Conv1d.Config(3, channels_out=4, kernel_size=3, padding="valid"),
-    )
-
-    with pytest.raises(ValueError, match="output length 2"):
-        config.cost(seq_len=4, batch_size=2, dtype=None)
-
-
 def test_sequence_conv_accepts_an_unbatched_sequence_and_resets_its_child() -> None:
     config = SequenceConv1d.Config(
         conv=Conv1d.Config(3, channels_out=4, kernel_size=1, bias=True),
@@ -486,22 +398,6 @@ def test_sequence_conv1d_casts_to_child_dtype_and_restores_input_dtype() -> None
     assert torch.equal(output, expected)
 
 
-def test_sequence_conv1d_config_has_a_default_and_costs_the_crop() -> None:
-    config = SequenceConv1d.Config()
-    config.conv.channels_in = 3
-    config.conv.channels_out = 4
-    config.conv.kernel_size = 2
-    config.conv.padding = 1
-    config.conv.bias = True
-    config.conv.init_bias = torch.nn.init.zeros_
-
-    cost = config.finalize().cost(seq_len=5, batch_size=2, dtype=None)
-
-    assert cost.params == 4 * 3 * 2 + 4
-    assert cost["flops", "primal", "matmul"].sum() == 2 * 2 * 4 * 3 * 2 * 6
-    assert cost["flops", "primal", "elementwise"].sum() == 5 * 5 * 2 * 4 + 6 * 2 * 4
-
-
 def test_sequence_conv1d_config_adopts_explicit_child_widths() -> None:
     """Adopt explicit child widths into unset wrapper fields."""
     config = SequenceConv1d.Config()
@@ -537,17 +433,47 @@ def test_sequence_conv1d_rejects_conflicting_wrapper_and_child_widths() -> None:
         config.make()
 
 
-def test_sequence_conv1d_costs_an_injected_activation() -> None:
-    """Non-default activations use their declared elementwise cost."""
-    config = SequenceConv1d.Config(
-        conv=Conv1d.Config(2, channels_out=3, kernel_size=1),
-        act=_costed_relu,
-    )
-    measured = cost(config, seq_len=4, batch_size=2, dtype=torch.float32)
-    convolution = cost(config.conv, input_grid=4, batch_size=2, dtype=torch.float32)
-    activation = cost(_costed_relu, channels=24, dtype=torch.float32)
+def test_sequence_conv1d_traces_and_follows_its_input_device() -> None:
+    config = SequenceConv1d.Config()
+    config.channels_in = 3
+    config.channels_out = 4
+    config.conv.kernel_size = 2
+    config.conv.padding = 1
+    config.conv.bias = True
+    module = config.copy_tree().finalize().make()
+    sequence = torch.randn(2, 5, 3, requires_grad=True)
+    assert cost(config, sequence).params == 4 * 3 * 2 + 4
+    assert_forward_placed(module, sequence)
 
-    assert measured == convolution + activation
+
+def test_sequence_conv1d_finalize_keeps_explicit_wrapper_widths() -> None:
+    config = SequenceConv1d.Config()
+    config.channels_in = 3
+    config.channels_out = 4
+    config.conv.channels_in = 5
+    config.conv.channels_out = 6
+
+    config.finalize()
+
+    assert (config.channels_in, config.channels_out) == (3, 4)
+    assert (config.conv.channels_in, config.conv.channels_out) == (5, 6)
+
+
+@pytest.mark.parametrize(
+    ("channels_in", "channels_out"),
+    [(1, 4), (-2, 4), (3, 1), (3, -2)],
+)
+def test_sequence_conv1d_treats_only_minus_one_as_an_unset_child_width(
+    channels_in: int,
+    channels_out: int,
+) -> None:
+    config = SequenceConv1d.Config()
+    config.conv.channels_in = channels_in
+    config.conv.channels_out = channels_out
+
+    config.finalize()
+
+    assert (config.channels_in, config.channels_out) == (channels_in, channels_out)
 
 
 def test_conv1d_channels_infer():
@@ -562,7 +488,11 @@ def test_conv1d_depthwise_group_sentinel_uses_finalized_width() -> None:
 
 
 def test_conv1d_depthwise_group_sentinel_requires_matching_widths() -> None:
-    with pytest.raises(ValueError, match="Depthwise groups require matching"):
+    with pytest.raises(
+        ValueError,
+        match=r"^Depthwise groups require matching input and output channels, "
+        r"got 3 and 4\.$",
+    ):
         Conv1d.Config(channels_in=3, channels_out=4, groups=-1).finalize()
 
 
@@ -753,173 +683,28 @@ def test_conv_reset_uses_torch_bias_draw_when_initializer_is_none(
     assert torch.any(module.bias != 0)
 
 
-def test_conv_cost_rejects_an_unknown_padding_string() -> None:
+def test_conv_output_grid_rejects_an_unknown_padding_string() -> None:
     with pytest.raises(TypeError, match=r"^Unsupported convolution padding: 'full'\.$"):
-        conv_cost(
-            channels_in=2,
-            channels_out=3,
-            kernel_size=3,
-            ndim=1,
-            groups=1,
-            bias=False,
-            input_grid=(4,),
-            batch_size=2,
-            padding="full",
-        )
-
-
-def test_conv_cost_rejects_a_grid_of_the_wrong_rank() -> None:
-    with pytest.raises(ValueError, match=r"^input_grid has 2 axes; ndim is 1\.$"):
-        conv_cost(
-            channels_in=2,
-            channels_out=3,
-            kernel_size=3,
-            ndim=1,
-            groups=1,
-            bias=False,
-            input_grid=(4, 5),
-            batch_size=2,
-        )
+        conv_output_grid((4,), kernel_size=3, stride=1, padding="full", dilation=1)
 
 
 @pytest.mark.parametrize(
-    ("batch_size", "input_grid", "error", "message"),
+    ("config", "shape"),
     [
-        (2.0, (4,), TypeError, r"^Convolution row counts must be integers\.$"),
-        (
-            2,
-            (2,),
-            ValueError,
-            r"^Convolution input and output rows must be positive\.$",
-        ),
+        (Conv2d.Config(2, 3, kernel_size=(3, 5), bias=True), (5, 2, 4, 6)),
+        (Conv1d.Config(4, channels_out=6, kernel_size=3, groups=2), (3, 4, 7)),
+        (Conv3d.Config(2, 3, kernel_size=3), (6, 2, 3, 4, 5)),
     ],
+    ids=["conv2d", "conv1d_grouped", "conv3d"],
 )
-def test_conv_cost_rejects_row_counts_that_are_not_positive_integers(
-    batch_size: int,
-    input_grid: tuple[int, ...],
-    error: type[Exception],
-    message: str,
+def test_convolution_traces_and_follows_its_input_device(
+    config: Conv1d.Config | Conv2d.Config | Conv3d.Config,
+    shape: tuple[int, ...],
 ) -> None:
-    """A float batch is not a row count; a kernel wider than its input leaves none."""
-    with pytest.raises(error, match=message):
-        conv_cost(
-            channels_in=2,
-            channels_out=3,
-            kernel_size=3,
-            ndim=1,
-            groups=1,
-            bias=False,
-            input_grid=input_grid,
-            batch_size=batch_size,
-            padding="valid",
-        )
-
-
-def test_conv_cost_defaults_preserve_spatial_grid_and_include_bias_gradient() -> None:
-    analytical = conv_cost(
-        channels_in=3,
-        channels_out=5,
-        kernel_size=(2, 3),
-        ndim=2,
-        groups=1,
-        bias=True,
-        input_grid=(4, 7),
-        batch_size=2,
-        dtype=torch.float64,
-    )
-    rows, weights = 2 * 4 * 7, 5 * 3 * 2 * 3
-    assert analytical["flops", "primal", "matmul"].sum() == 2 * rows * weights
-    assert analytical["bytes", "adjoint", "reduction"].sum() == (rows * 5 + 5) * 8
-    assert analytical.params_active == weights + 5
-
-
-@pytest.mark.parametrize("transposed", [False, True])
-def test_conv_cost_defaults_to_unit_stride_and_zero_output_padding(
-    transposed: bool,
-) -> None:
-    analytical = conv_cost(
-        channels_in=3,
-        channels_out=5,
-        kernel_size=(2, 3),
-        ndim=2,
-        groups=1,
-        bias=True,
-        input_grid=(4, 7),
-        batch_size=2,
-        padding="valid",
-        transposed=transposed,
-        dtype=torch.float64,
-    )
-    rows = 2 * (5 * 9 if transposed else 3 * 5)
-    assert (
-        analytical["bytes", "primal", "matmul"].sum()
-        == (2 * 3 * 4 * 7 + 5 * 3 * 2 * 3 + rows * 5) * 8
-    )
-
-
-def test_conv_cost_accepts_one_input_and_output_row() -> None:
-    # _validate_row_count accepts the boundary of one spatial row.
-    analytical = conv_cost(
-        channels_in=2,
-        channels_out=3,
-        kernel_size=1,
-        ndim=1,
-        groups=1,
-        bias=True,
-        input_grid=(1,),
-        batch_size=1,
-    )
-    assert analytical["flops", "primal", "matmul"].sum() == 2 * 2 * 3
-
-
-def test_conv2d_cost_is_a_matmul_over_the_receptive_field() -> None:
-    """Count every output position: ``channels_in * prod(kernel_size)`` -> ``channels_out``.
-
-    ``padding="same"`` keeps every input position as an output position, so
-    a ``4 x 6`` image is 24 tokens.
-    """
-    analytical = assert_cost_matches_torch(
-        Conv2d.Config(2, 3, kernel_size=(3, 5), bias=True),
-        build_input=lambda: torch.randn(5, 2, 4, 6, requires_grad=True),
-        input_grid=(4, 6),
-        batch_size=5,
-        dtype=None,
-    )
-    weights = 3 * 2 * 15
-    assert analytical["flops", "primal", "matmul"].sum() == 5 * 2 * 24 * weights
-    assert analytical["flops", "adjoint", "matmul"].sum() == 5 * 4 * 24 * weights
-    assert analytical.params == weights + 3
-    assert analytical["bytes", "primal", "elementwise"].sum() == 4 * 3
-
-
-def test_conv1d_cost_divides_the_fan_in_by_groups() -> None:
-    """Grouped convolution counts only its connected input channels in both passes."""
-    analytical = assert_cost_matches_torch(
-        Conv1d.Config(4, channels_out=6, kernel_size=3, groups=2),
-        build_input=lambda: torch.randn(3, 4, 7, requires_grad=True),
-        input_grid=(7,),
-        batch_size=3,
-        dtype=None,
-    )
-    weights = 6 * (4 // 2) * 3
-    assert analytical["flops", "primal", "matmul"].sum() == 3 * 2 * 7 * weights
-    assert analytical.params == weights
-    assert analytical["bytes", "primal", "matmul"].sum() == 4 * (
-        3 * 7 * 4 + 3 * 7 * 6 + weights
-    )
-
-
-def test_conv3d_cost_cubes_a_scalar_kernel() -> None:
-    analytical = assert_cost_matches_torch(
-        Conv3d.Config(2, 3, kernel_size=3),
-        build_input=lambda: torch.randn(6, 2, 3, 4, 5, requires_grad=True),
-        input_grid=(3, 4, 5),
-        batch_size=6,
-        dtype=None,
-    )
-    assert analytical["flops", "primal", "matmul"].sum() == 6 * 2 * (3 * 4 * 5) * (
-        3 * 2 * 27
-    )
+    module = config.copy_tree().finalize().make()
+    image = torch.randn(*shape, requires_grad=True)
+    assert cost(config, image).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, image)
 
 
 @pytest.mark.parametrize(
@@ -928,7 +713,7 @@ def test_conv3d_cost_cubes_a_scalar_kernel() -> None:
 )
 @pytest.mark.parametrize("groups", [1, 2])
 @pytest.mark.parametrize("geometry", [(1, 0, 1), (2, 1, 2)])
-def test_convolution_cost_tracks_input_and_output_grids(
+def test_convolution_geometry_traces_and_follows_its_input_device(
     config_type: type[Conv1d.Config | Conv2d.Config | Conv3d.Config],
     ndim: int,
     groups: int,
@@ -939,89 +724,10 @@ def test_convolution_cost_tracks_input_and_output_grids(
     config.channels_out = 6
     config.groups = groups
     config.stride, config.padding, config.dilation = geometry
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 4, *((7,) * ndim), requires_grad=True),
-        input_grid=(7,) * ndim,
-        batch_size=2,
-        dtype=None,
-    )
-
-
-@pytest.mark.parametrize("gradient_mask", range(8))
-@pytest.mark.parametrize("groups", [1, 2])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_convolution_cost_counts_only_requested_gradients(
-    gradient_mask: int,
-    groups: int,
-    dtype: torch.dtype,
-) -> None:
-    input_grad, weight_grad, bias_grad = (
-        bool(gradient_mask & (1 << index)) for index in range(3)
-    )
-    config = Conv2d.Config()
-    config.channels_in = 4
-    config.channels_out = 6
-    config.groups = groups
-    config.bias = True
-    config.dtype = dtype
-    config.padding = 1
-    config.stride = 2
-    module = config.make()
-    module.weight.requires_grad_(weight_grad)
-    assert module.bias is not None
-    module.bias.requires_grad_(bias_grad)
-    x = torch.randn(2, 4, 5, 7, dtype=dtype, requires_grad=input_grad)
-    traffic = _TrafficMode()
-    with (
-        FlopCounterMode(
-            display=False,
-            custom_mapping={
-                torch.ops.aten.convolution_backward: _convolution_backward_flops,
-            },
-        ) as counter,
-        traffic,
-    ):
-        output = module(x)
-        if output.requires_grad:
-            output.sum().backward()
-    rows = output.shape[0] * math.prod(output.shape[2:])
-    analytical = conv_cost(
-        channels_in=4,
-        channels_out=6,
-        kernel_size=3,
-        ndim=2,
-        groups=groups,
-        bias=True,
-        input_grid=(5, 7),
-        batch_size=2,
-        stride=2,
-        padding=1,
-        dtype=dtype,
-        input_grad=input_grad,
-        weight_grad=weight_grad,
-        bias_grad=bias_grad,
-    )
-    weights = 6 * (4 // groups) * 9
-    assert counter.get_total_flops() == 2 * weights * rows * (
-        1 + int(input_grad) + int(weight_grad)
-    )
-    assert analytical["flops", "matmul"].sum() == counter.get_total_flops()
-    assert analytical["bytes", "matmul"].sum() == traffic.bytes["matmul"]
-    gradients = int(input_grad) + int(weight_grad)
-    assert analytical["bytes", "adjoint", "matmul"].sum() == (
-        dtype.itemsize * (6 * rows + gradients * (2 * 4 * 5 * 7 + weights))
-        if gradients
-        else 0
-    )
-    assert analytical["bytes", "primal", "elementwise"].sum() == 6 * dtype.itemsize
-    assert analytical["bytes", "adjoint", "reduction"].sum() == (
-        (rows * 6 + 6) * dtype.itemsize if bias_grad else 0
-    )
-    assert analytical.params_active == weights + 6
-    assert (x.grad is not None) == input_grad
-    assert (module.weight.grad is not None) == weight_grad
-    assert (module.bias.grad is not None) == bias_grad
+    module = config.copy_tree().finalize().make()
+    image = torch.randn(2, 4, *((7,) * ndim), requires_grad=True)
+    assert cost(config, image).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, image)
 
 
 if __name__ == "__main__":

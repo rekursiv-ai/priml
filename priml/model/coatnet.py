@@ -5,26 +5,13 @@ from __future__ import annotations
 from dataclasses import KW_ONLY, field
 from typing import TYPE_CHECKING, Self, override
 
-import math
-
 from configgle import Fig, Makeable, Makes
 from torch import Tensor, nn
 from torch.nn import functional
 
 import torch
 
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    map_cost,
-    nbytes,
-    reduction_cost,
-    set_cost,
-    traffic,
-)
 from priml.math.custom_types import TensorFn
-from priml.model.attention.kernel import attention_kernel_cost
 from priml.model.conv import Conv2d
 from priml.model.custom_types import (
     ChannelsIn,
@@ -37,7 +24,7 @@ from priml.model.custom_types import (
 )
 from priml.model.linear import Linear
 from priml.model.norm import BatchNorm2d, LayerNorm2d
-from priml.model.pool import AvgPool2d, avg_pool_cost
+from priml.model.pool import AvgPool2d
 from priml.model.sequential import Sequential
 from priml.model.special import Dropout, Identity
 from priml.model.squeeze_excitation import SqueezeExcitation
@@ -49,9 +36,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 
-@set_cost(map_cost(primal=5, adjoint=5))
 def silu_inplace(x: Tensor) -> Tensor:
-    """Apply SiLU in place, with its elementwise cost."""
+    """Apply SiLU in place."""
     return functional.silu(x, inplace=True)
 
 
@@ -74,39 +60,6 @@ class CoAtNorm(BatchNorm2d):
 
         activation: TensorFn = silu_inplace
         """Activation applied after normalization."""
-
-        @override
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count batch normalization followed by its injected activation.
-
-            Args:
-                seq_len: Positions entering each projection.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Remaining outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            return BatchNorm2d.Config.cost(
-                self,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ) + cost(
-                self.activation,
-                channels=seq_len * batch_size * self.channels_in,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__(config)
@@ -149,43 +102,6 @@ class CoAtPool(CoAtModule):
             self.projection.channels_in = self.channels_in
             self.projection.channels_out = self.channels_out
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count each two-by-two average and the optional width projection.
-
-            Args:
-                input_grid: Spatial extents entering this component.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Remaining outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs
-            grid = self.pool.output_grid(input_grid)
-            total = cost(
-                self.pool,
-                input_grid=input_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            if self.channels_in != self.channels_out:
-                total += cost(
-                    self.projection,
-                    input_grid=grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            return total
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -285,77 +201,6 @@ class CoAtMBConv(CoAtModule):
             self.shortcut.channels_out = self.channels_out
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count expansion, depthwise processing, squeeze-excitation and shortcut.
-
-            Args:
-                input_grid: Spatial extents entering this component.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Remaining outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs
-            total = cost(
-                self.pre_norm,
-                seq_len=math.prod(input_grid),
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            grid = input_grid
-            for projection, norm in (
-                (self.conv1_1x1, self.norm1),
-                (self.conv2_kxk, self.norm2),
-            ):
-                total += cost(
-                    projection,
-                    input_grid=grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                grid = _convolution_grid(grid, config=projection)
-                total += cost(
-                    norm,
-                    seq_len=math.prod(grid),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            total += cost(self.se, input_grid=grid, batch_size=batch_size, dtype=dtype)
-            total += cost(
-                self.conv3_1x1,
-                input_grid=grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            if self.stride == 2:
-                total += cost(
-                    self.shortcut,
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            rows = batch_size * math.prod(
-                _convolution_grid(grid, config=self.conv3_1x1),
-            )
-            return total + elementwise_cost(
-                primal=rows * self.channels_out,
-                adjoint=rows * self.channels_out,
-                channels=self.channels_out,
-                rows=rows,
-                inputs=2,
-                dtype=dtype,
-            )
-
     def __init__(self, config: Config) -> None:
         if config.stride != 2:
             validate_same_width(config)
@@ -406,57 +251,6 @@ class CoAtLinearMLP(CoAtModule):
             self.fc2.channels_out = self.channels_out
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            input_grad: bool = True,
-            **kwargs: object,
-        ) -> Cost:
-            """Count both projections and omit only an absent coordinate input gradient.
-
-            Args:
-                seq_len: Positions entering each projection.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                input_grad: Include the first projection's input gradient.
-                **kwargs: Remaining outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs
-            first = cost(
-                self.fc1,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                input_grad=input_grad,
-            )
-            elements = batch_size * seq_len * self.channels_hidden
-            total = first + cost(
-                self.fc2,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            total += elementwise_cost(
-                primal=elements,
-                adjoint=elements,
-                channels=elements,
-                dtype=dtype,
-            )
-            total += cost(
-                self.dropout,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            return total
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.fc1 = config.fc1.make()
@@ -485,53 +279,6 @@ class CoAtRelativeBias(CoAtModule):
         def finalize(self) -> Self:
             self.mlp.channels_out = self.num_heads
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count one shared coordinate MLP table and its complete ordered gather.
-
-            Args:
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Remaining outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs, batch_size
-            height, width = self.feature_size
-            positions = (2 * height - 1) * (2 * width - 1)
-            area = height * width
-            total = cost(
-                self.mlp,
-                seq_len=positions,
-                batch_size=1,
-                dtype=dtype,
-                input_grad=False,
-            )
-            total += traffic(
-                "primal",
-                "selection",
-                elements=(positions + area**2) * self.num_heads,
-                dtype=dtype,
-            )
-            total += traffic(
-                "adjoint",
-                "selection",
-                elements=(positions + area**2) * self.num_heads,
-                flops=area**2 * self.num_heads,
-                dtype=dtype,
-            )
-            return total + Cost(
-                bytes_state=nbytes(area**2, torch.int64)
-                + nbytes(2 * positions, torch.float32),
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -625,63 +372,6 @@ class CoAtAttention(CoAtModule):
             self.projection.channels_out = self.channels_out
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count fused projections, relative bias, and full dense two-product attention.
-
-            Args:
-                input_grid: Spatial extents entering this component.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Remaining outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs
-            total = cost(
-                self.qkv,
-                input_grid=input_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            grid = _convolution_grid(input_grid, config=self.qkv)
-            total += cost(self.relative, batch_size=batch_size, dtype=dtype)
-            total += attention_kernel_cost(
-                seq_len=math.prod(grid),
-                batch_size=batch_size,
-                dtype=dtype,
-                num_heads=self.channels_in // self.channels_head,
-                channels_head=self.channels_head,
-            )
-            bias_elements = self.relative.num_heads * math.prod(grid) ** 2
-            total += traffic(
-                "primal",
-                kernel="elementwise",
-                elements=(2 * batch_size + 1) * bias_elements,
-                flops=batch_size * bias_elements,
-                dtype=dtype,
-            )
-            total += reduction_cost(
-                input_elements=batch_size * bias_elements,
-                output_groups=bias_elements,
-                phase="adjoint",
-                dtype=dtype,
-            )
-            return total + cost(
-                self.projection,
-                input_grid=grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         if config.channels_in % config.channels_head:
@@ -720,37 +410,6 @@ class CoAtScale(nn.Module):
 
         initial: float = 1e-6
         """Initial channel multiplier."""
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count learned channel multiplication and its reduced scale gradient.
-
-            Args:
-                input_grid: Spatial extents entering this component.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Remaining outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs
-            rows = batch_size * math.prod(input_grid)
-            return elementwise_cost(
-                primal=rows * self.channels_in,
-                adjoint=2 * rows * self.channels_in,
-                channels=self.channels_in,
-                params=self.channels_in,
-                rows=rows,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -794,45 +453,6 @@ class CoAtConvMLP(CoAtModule):
             )
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count both spatial projections and their exact GELU activation.
-
-            Args:
-                input_grid: Spatial extents entering this component.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Remaining outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs
-            grid = _convolution_grid(input_grid, config=self.fc1)
-            elements = batch_size * math.prod(grid) * self.fc1.channels_out
-            return (
-                cost(
-                    self.fc1,
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + elementwise_cost(
-                    primal=5 * elements,
-                    adjoint=11 * elements,
-                    channels=elements,
-                    dtype=dtype,
-                )
-                + cost(self.fc2, input_grid=grid, batch_size=batch_size, dtype=dtype)
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.fc1 = config.fc1.make()
@@ -866,39 +486,6 @@ class CoAtDownNorm(CoAtModule):
         def output_grid(self, input_grid: tuple[int, ...]) -> tuple[int, ...]:
             """Return the pooled spatial extents."""
             return self.down.pool.output_grid(input_grid)
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count channel normalization before the configured transition pooling.
-
-            Args:
-                input_grid: Spatial extents entering this component.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Remaining outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs
-            return cost(
-                self.norm,
-                seq_len=math.prod(input_grid),
-                batch_size=batch_size,
-                dtype=dtype,
-            ) + cost(
-                self.down,
-                input_grid=input_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -976,76 +563,6 @@ class CoAtTransformer(CoAtModule):
             )
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count both scaled residual branches and optional transition pooling.
-
-            Args:
-                input_grid: Spatial extents entering this component.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Remaining outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs
-            total = cost(
-                self.norm1,
-                input_grid=input_grid,
-                seq_len=math.prod(input_grid),
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            total += cost(
-                self.shortcut,
-                input_grid=input_grid,
-                seq_len=math.prod(input_grid),
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            grid = (
-                self.norm1.output_grid(input_grid)
-                if isinstance(self.norm1, HasOutputGrid)
-                else input_grid
-            )
-            total += cost(
-                self.attention,
-                input_grid=grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            grid = _convolution_grid(grid, config=self.attention.projection)
-            for child in (self.ls1, self.mlp, self.ls2):
-                total += cost(
-                    child,
-                    input_grid=grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            total += cost(
-                self.norm2,
-                seq_len=math.prod(grid),
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            rows = batch_size * math.prod(grid)
-            return total + elementwise_cost(
-                primal=2 * rows * self.channels_out,
-                adjoint=2 * rows * self.channels_out,
-                channels=self.channels_out,
-                rows=rows,
-                inputs=2,
-                dtype=dtype,
-            )
-
     def __init__(self, config: Config) -> None:
         if isinstance(config.shortcut, Identity.Config):
             validate_same_width(config)
@@ -1093,44 +610,6 @@ class CoAtStem(CoAtModule):
             ) = self.channels_hidden[0]
             self.conv2.channels_out = self.channels_hidden[1]
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the two spatial stem projections and intermediate activated norm.
-
-            Args:
-                input_grid: Spatial extents entering this component.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Remaining outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs
-            grid = _convolution_grid(input_grid, config=self.conv1)
-            return (
-                cost(
-                    self.conv1,
-                    input_grid=input_grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(
-                    self.norm1,
-                    seq_len=math.prod(grid),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(self.conv2, input_grid=grid, batch_size=batch_size, dtype=dtype)
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -1197,43 +676,6 @@ class CoAtStage(CoAtModule):
                     block.attention.relative.feature_size = self.feature_size
             self.block = blocks
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the transition and every block with independent ownership.
-
-            Args:
-                input_grid: Spatial extents entering this component.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Remaining outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs
-            assert isinstance(self.block, list)
-            total = cost(
-                self.transition,
-                input_grid=input_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            for block in self.block:
-                total += cost(
-                    block,
-                    input_grid=self.feature_size,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            return total
 
     def __init__(self, config: Config) -> None:
         assert isinstance(config.block, list)
@@ -1319,62 +761,6 @@ class CoAtNet(CoAtModule):
         def feature_width(self) -> int:
             """Return the width of each pooled feature vector."""
             return self.channels_hidden[-1]
-
-        def cost(
-            self,
-            *,
-            input_grid: tuple[int, ...],
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count the complete finalized backbone, final norm and global pooling.
-
-            Args:
-                input_grid: Spatial extents entering this component.
-                batch_size: Images in this invocation.
-                dtype: Operand dtype; None uses Torch's default.
-                **kwargs: Remaining outer cost arguments.
-
-            Returns:
-                execution: Complete forward/backward work and parameter ownership.
-
-            """
-            del kwargs
-            total = cost(
-                self.stem,
-                input_grid=input_grid,
-                batch_size=batch_size,
-                dtype=dtype,
-            )
-            grid = _convolution_grid(
-                _convolution_grid(input_grid, config=self.stem.conv1),
-                config=self.stem.conv2,
-            )
-            assert isinstance(self.stage, list)
-            for stage in self.stage:
-                total += cost(
-                    stage,
-                    input_grid=grid,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                grid = stage.feature_size
-            return (
-                total
-                + cost(
-                    self.norm,
-                    seq_len=math.prod(grid),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + avg_pool_cost(
-                    channels=self.channels_hidden[-1],
-                    positions=math.prod(grid),
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         assert isinstance(config.stage, list)

@@ -573,12 +573,7 @@ NgramTrainLoop.Config(
         │   │       frequencies=HuggingFaceFrequencies.Config(base=10000.0),
         │   │       dtype=torch.bfloat16
         │   │   ),
-        │   │   mix=ResidualMix.Config(
-        │   │       num_layers=8,
-        │   │       channels_in=512,
-        │   │       running=1.0,
-        │   │       original=0.1
-        │   │   ),
+        │   │   mix=ResidualMix.Config(num_layers=8, running=1.0, original=0.1),
         │   │   fused_ngram=False,
         │   │   ngram_dirty_clear=False,
         │   │   bigrams={},

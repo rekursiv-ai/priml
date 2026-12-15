@@ -9,8 +9,6 @@ from torch import nn
 
 import torch
 
-from priml.cost import Cost, reduction_cost, traffic
-
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -33,62 +31,6 @@ class AdversarialLoss:
 
         content_weight: float = 100.0
         """Weight for L1 content reconstruction loss."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost the complete adversarial and content loss invocation.
-
-            The L1 content path runs per media element. BCE and the weighting
-            operations run once per sample; each sample's mean is one reduction.
-            The discriminator and ``model_output`` are costed elsewhere.
-
-            Args:
-              seq_len: Media elements per sample.
-              batch_size: Samples per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Integer FLOPs and logical bytes for the complete batch.
-
-            """
-            del kwargs
-            elements = seq_len * batch_size
-            samples = batch_size
-            dt = dtype
-            return (
-                traffic(
-                    "primal",
-                    "elementwise",
-                    elements=5 * elements + 33 * samples,
-                    flops=2 * elements + 11 * samples,
-                    dtype=dt,
-                )
-                + reduction_cost(
-                    input_elements=elements + samples,
-                    output_groups=2 * samples,
-                    dtype=dt,
-                )
-                + traffic(
-                    "adjoint",
-                    "elementwise",
-                    elements=7 * elements + 16 * samples,
-                    flops=3 * elements + 7 * samples,
-                    dtype=dt,
-                )
-                + traffic(
-                    "adjoint",
-                    "reduction",
-                    elements=elements + 3 * samples,
-                    dtype=dt,
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         """Initialize loss.

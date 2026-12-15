@@ -9,17 +9,20 @@ import math
 import re
 
 from torch import Tensor, nn
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
 
 import pytest
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost
+from priml.cost import cost
+from priml.math.linear import cast_parameters_to_input
 from priml.math.probability import weyl_randint
 from priml.model import grid_solver
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.rope import RoPE, RoPEMixed
+from priml.model.conditioning import CategorySlotFiLM
 from priml.model.conv import Conv1d, SequenceConv1d
 from priml.model.custom_types import CoreOutput, ForwardOutput
 from priml.model.embedding import Embedding
@@ -28,11 +31,11 @@ from priml.model.grid_solver import (
     CoreCompile,
     GridSolver,
     SingleLatentGridSolver,
-    _halt_head,
     _latent_init,
     lattice_positions,
 )
 from priml.model.init import (
+    corrected_fan_in_normal,
     fill_truncated_normal,
     kaiming_uniform,
     truncated_normal,
@@ -51,7 +54,7 @@ from priml.model.special import Identity
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -467,60 +470,19 @@ def test_plain_solver_runs_one_fast_and_one_slow_latent_update() -> None:
     assert torch.equal(output.z_fast, expected_fast)
 
 
-def test_grid_solver_cost_respects_recurrence_execution_counts() -> None:
-    """The recurrence slot supplies actual forward and grad-bearing passes."""
-    config = _config()
-    recurrence = SingleLatentRecurrence.Config(
-        slow_cycles=3,
-        fast_cycles=2,
-        inner_grad_loops=4,
-    )
-    config.recurrence = recurrence
-    config.finalize()
-    batch_size = 2
-    dtype = torch.float32
-    sequence = config.total_seq_len
-    stack = cost(
-        config.block,
-        seq_len=sequence,
-        batch_size=batch_size,
-        dtype=dtype,
-    ).tile(config.num_layers, copies=config.num_layers)
-    rows = sequence * batch_size
-    additions = elementwise_cost(
-        primal=recurrence.forward_passes * rows * config.channels_in,
-        adjoint=recurrence.grad_passes * rows * config.channels_in,
-        channels=config.channels_in,
-        rows=rows,
-        inputs=2,
-        dtype=dtype,
-    )
-    embedding = cost(
-        config.embedding,
-        seq_len=config.grid_len,
-        batch_size=batch_size,
-        dtype=dtype,
-    )
-    head = cost(config.head, seq_len=sequence, batch_size=batch_size, dtype=dtype)
-    halt = cost(_halt_head(config), seq_len=1, batch_size=batch_size, dtype=dtype)
-    expected_primal = (
-        _flops(embedding, "primal")
-        + _flops(stack, "primal") * recurrence.slow_cycles * recurrence.forward_passes
-        + _flops(additions, "primal") * recurrence.slow_cycles
-        + _flops(head, "primal") * recurrence.slow_cycles
-        + _flops(halt, "primal") * recurrence.slow_cycles
-    )
-    expected_adjoint = (
-        _flops(embedding, "adjoint")
-        + _flops(stack, "adjoint") * recurrence.grad_passes
-        + _flops(additions, "adjoint")
-        + _flops(halt, "adjoint")
-        + _flops(head, "adjoint")
-    )
-    actual = config.cost(batch_size=batch_size, dtype=dtype)
+def test_grid_solver_reset_rounds_latents_to_the_storage_dtype() -> None:
+    """A bfloat16 model moved to float32 still resets to bfloat16 latents.
 
-    assert _flops(actual, "primal") == expected_primal
-    assert _flops(actual, "adjoint") == expected_adjoint
+    The float32 draw is rounded to the configured storage dtype, so a reset
+    after the move reproduces what a bfloat16 build holds.
+    """
+    config = _config()
+    config.dtype = torch.bfloat16
+    model = config.make().to(torch.float32)
+    model.reset_parameters()
+    for latent in (model.slow_init, model.fast_init):
+        assert latent.dtype is torch.float32
+        assert torch.equal(latent, latent.to(torch.bfloat16).to(torch.float32))
 
 
 def test_grid_solver_reset_matches_constructor_state_and_rng() -> None:
@@ -567,7 +529,7 @@ def test_solver_reset_rejects_a_missing_halt_bias(single_latent: bool) -> None:
     else:
         model = _config().make()
     model.halt_head.register_parameter("bias", None)
-    with pytest.raises(ValueError, match=r"Expected halt_head\.bias to be present"):
+    with pytest.raises(ValueError, match=r"^Expected halt_head\.bias to be present\.$"):
         model.reset_parameters()
 
 
@@ -675,6 +637,22 @@ def test_single_latent_rope_uses_attention_width_only_for_default_sentinel() -> 
 
     assert config.rope is not None
     assert config.rope.channels_head == 4
+    assert config.rope_grid_shape == (2,)
+
+
+def test_single_latent_without_a_rotary_leaves_the_lattice_unset() -> None:
+    config = SingleLatentGridSolver.Config(
+        channels_in=8,
+        vocab_size=3,
+        num_layers=0,
+        prefix=None,
+        rope=None,
+    )
+    config.embedding = GridEmbedding.Config(grid_shape=(2,))
+
+    config.finalize()
+
+    assert config.rope_grid_shape == ()
 
 
 def test_single_latent_halt_head_inherits_the_halt_width() -> None:
@@ -691,8 +669,122 @@ def test_single_latent_rejects_a_halt_head_without_bias() -> None:
     config = _single_latent_validation_config()
     config.halt_head.bias = False
 
-    with pytest.raises(ValueError, match=r"Expected halt_head\.bias to be present"):
+    with pytest.raises(ValueError, match=r"^Expected halt_head\.bias to be present\.$"):
         config.make()
+
+
+def test_single_latent_defaults_are_the_released_recipe() -> None:
+    """Every default the single-state solver declares, child by child.
+
+    The factories carry a trained recipe, so a changed literal is a different
+    model: the checkpoint shapes, the initial draws, and the compute dtypes all
+    follow from these fields.
+    """
+    config = SingleLatentGridSolver.Config()
+
+    embedding = config.embedding
+    assert isinstance(embedding, GridEmbedding.Config)
+    assert embedding.embed_scale == 1.0
+    assert embedding.token_table is not None
+    assert embedding.token_table.init_weight is corrected_fan_in_normal
+    assert embedding.token_table.lookup_dtype is torch.bfloat16
+
+    assert config.head.init_weight is corrected_fan_in_normal
+    assert config.head.linear_fn is cast_parameters_to_input
+
+    halt = config.halt_head
+    assert (halt.channels_out, halt.bias) == (1, True)
+    assert halt.init_weight is corrected_fan_in_normal
+    assert halt.init_bias is nn.init.zeros_
+    assert halt.linear_fn is cast_parameters_to_input
+
+    recurrence = config.recurrence
+    assert isinstance(recurrence, SingleLatentRecurrence.Config)
+    assert (recurrence.slow_cycles, recurrence.fast_cycles) == (1, 12)
+    assert recurrence.inner_grad_loops == 6
+
+    block = config.block
+    assert isinstance(block, TransformerBlock.Config)
+    assert block.prenorm is False
+    assert isinstance(block.norm1, RMSNorm.Config)
+    assert isinstance(block.norm2, RMSNorm.Config)
+    assert (block.norm1.eps, block.norm2.eps) == (1e-5, 1e-5)
+
+    attention = block.attn
+    assert isinstance(attention, Attention.Config)
+    assert attention.channels_head == 64
+    assert attention.init_weight is corrected_fan_in_normal
+
+    ffn = block.ffn
+    assert isinstance(ffn, SwiGLU.Config)
+    assert (ffn.expansion, ffn.round_to) == (8 / 3, 256)
+    assert ffn.init_weight is corrected_fan_in_normal
+    assert ffn.init_weight_out is corrected_fan_in_normal
+
+    for projection in (
+        attention.proj_qkv,
+        attention.proj_out,
+        ffn.up_proj,
+        ffn.down_proj,
+    ):
+        assert isinstance(projection, Linear.Config)
+        assert projection.bias is False
+        assert projection.init_weight is corrected_fan_in_normal
+        assert projection.linear_fn is cast_parameters_to_input
+
+    assert isinstance(ffn.middle, SequenceConv1d.Config)
+    conv = ffn.middle.conv
+    assert (conv.kernel_size, conv.padding, conv.groups) == (2, 1, -1)
+    assert conv.bias is True
+    assert conv.dtype is torch.bfloat16
+    assert conv.init_bias is None
+
+
+def test_single_latent_latents_use_their_configured_dtypes_and_persistence() -> None:
+    """The slow latent is learned state; the fast one is a zero placeholder."""
+    config = _single_latent_validation_config()
+    model = config.make()
+    assert model.slow_init.dtype is torch.bfloat16
+    assert model.fast_init.dtype is torch.bfloat16
+    assert torch.count_nonzero(model.fast_init) == 0
+    state = model.state_dict()
+    assert "slow_init" in state
+    assert "fast_init" not in state
+    assert "_dummy" not in state
+    assert model.device == torch.device("cpu")
+    assert model.compiled is False
+
+    config.dtype_latent_init = torch.float64
+    config.forward_dtype = torch.float32
+    model = config.make()
+    assert model.slow_init.dtype is torch.float64
+    assert model.fast_init.dtype is torch.float32
+
+
+def test_single_latent_storage_dtype_casts_every_parameter() -> None:
+    config = _single_latent_validation_config()
+    config.dtype = torch.float64
+    model = config.make()
+    assert all(parameter.dtype is torch.float64 for parameter in model.parameters())
+    assert model.slow_init.dtype is torch.float64
+
+
+def test_single_latent_recurrence_drives_the_block_stack() -> None:
+    """One slow cycle of three fast passes runs the stack three times."""
+    config = _single_latent_validation_config()
+    config.rope = None
+    config.forward_dtype = torch.float32
+    config.recurrence = SingleLatentRecurrence.Config(slow_cycles=1, fast_cycles=3)
+    model = config.make()
+    assert isinstance(model.recurrence, SingleLatentRecurrence)
+    calls: list[int] = []
+
+    def count_stack(*_: object) -> None:
+        calls.append(1)
+
+    model.reasoning.register_forward_hook(count_stack)
+    model(torch.zeros(2, 6, dtype=torch.long))
+    assert len(calls) == 3
 
 
 @pytest.mark.parametrize("unit", ["core", "reasoning"])
@@ -717,6 +809,7 @@ def test_single_latent_compiles_the_configured_unit(
     model = config.make()
 
     assert len(compiled) == 1
+    assert model.compiled is True
     assert (model._compiled_core is not None) == (unit == "core")
     assert (model._compiled_mix is not None) == (unit == "reasoning")
 
@@ -780,168 +873,89 @@ def test_single_latent_without_recurrence_updates_the_fast_latent() -> None:
     assert torch.equal(output.z_fast, expected_fast)
     assert not torch.equal(output.z_fast, z_fast)
 
-    sequence = config.total_seq_len
-    batch_size = tokens.shape[0]
-    dtype = input_emb.dtype
-    stack_cost = cost(
-        config.block,
-        seq_len=sequence,
-        batch_size=batch_size,
-        dtype=dtype,
-    ).tile(config.num_layers, copies=config.num_layers)
-    additions = elementwise_cost(
-        primal=3 * sequence * batch_size * config.channels_in,
-        adjoint=3 * sequence * batch_size * config.channels_in,
-        channels=3 * config.channels_in,
-        inputs=2,
-        rows=sequence * batch_size,
-        dtype=dtype,
-    )
-    expected_flops = (
-        _flops(
-            cost(
-                config.embedding,
-                seq_len=config.grid_len,
-                batch_size=batch_size,
-                dtype=dtype,
-            ),
-            "primal",
+
+def test_single_latent_grid_token_forward_traces_and_places() -> None:
+    """Two puzzles of six cells, width four, one block, no recurrence."""
+    config = _single_latent_validation_config()
+    config.recurrence = None
+    config.rope = None
+    config.forward_dtype = torch.float32
+
+    def run(module: nn.Module, tokens: Tensor) -> Tensor:
+        assert isinstance(module, SingleLatentGridSolver)
+        output = module(tokens)
+        return output.logits + output.halt[:, None, None]
+
+    tokens = torch.randint(0, 3, (2, 6))
+    module = config.make()
+    with sdpa_kernel(SDPBackend.MATH):
+        assert cost(config, tokens).params == sum(
+            p.numel() for p in module.parameters()
         )
-        + 2 * _flops(stack_cost, "primal")
-        + _flops(additions, "primal")
-        + _flops(
-            cost(config.head, seq_len=sequence, batch_size=batch_size, dtype=dtype),
-            "primal",
-        )
-        + _flops(
-            cost(config.halt_head, seq_len=1, batch_size=batch_size, dtype=dtype),
-            "primal",
-        )
-    )
-    assert _flops(config.cost(batch_size=batch_size, dtype=dtype), "primal") == (
-        expected_flops
-    )
+        assert_forward_placed(module, tokens, run)
 
 
-@pytest.mark.parametrize("recurrent", [False, True])
-def test_single_latent_cost_uses_actual_recurrence_passes(recurrent: bool) -> None:
-    """Both phases price the selected schedule and embedding gradients."""
-    config = SingleLatentGridSolver.Config(
-        channels_in=4,
-        vocab_size=3,
-        num_layers=1,
-        prefix=None,
-        rope=None,
-    )
+def test_single_latent_with_every_slot_filled_traces_and_places() -> None:
+    """Three puzzles of two cells behind a three-token composed prefix.
+
+    A rotary table, one slow cycle of two passes with one differentiated,
+    and the composed prefix all run in one forward and backward.
+    """
+    config = _single_latent_validation_config()
     config.embedding = GridEmbedding.Config(grid_shape=(2,))
-    config.block = _config().block
-    if recurrent:
-        config.recurrence = SingleLatentRecurrence.Config(
-            slow_cycles=3,
-            fast_cycles=2,
-            inner_grad_loops=4,
-        )
-    config.finalize()
-    schedule = config.recurrence
-    outer = 1 if schedule is None else schedule.slow_cycles
-    forward_passes = 2 if schedule is None else schedule.forward_passes
-    grad_passes = 2 if schedule is None else schedule.grad_passes
-    forward_additions = 3 if schedule is None else schedule.forward_additions
-    grad_additions = 3 if schedule is None else schedule.grad_additions
-    batch_size = 2
-    dtype = torch.float32
-    sequence = config.total_seq_len
-    rows = sequence * batch_size
-    stack = cost(
-        config.block,
-        seq_len=sequence,
-        batch_size=batch_size,
-        dtype=dtype,
-    ).tile(config.num_layers, copies=config.num_layers)
-    additions = elementwise_cost(
-        primal=outer * forward_additions * rows * config.channels_in,
-        adjoint=grad_additions * rows * config.channels_in,
-        channels=max(forward_additions, grad_additions) * config.channels_in,
-        inputs=2,
-        rows=rows,
-        dtype=dtype,
+    config.rope_grid_shape = (2,)
+    config.forward_dtype = torch.float32
+    config.recurrence = SingleLatentRecurrence.Config(
+        slow_cycles=1,
+        fast_cycles=2,
+        inner_grad_loops=1,
     )
-    embedding = cost(
-        config.embedding,
-        seq_len=config.grid_len,
-        batch_size=batch_size,
-        dtype=dtype,
+    prefix = ComposedSparsePrefix.Config(channels_out=4, num_tokens=3)
+    prefix.composition = CategorySlotFiLM.Config(
+        num_categories=3,
+        num_augmentations=2,
+        num_slots=2,
     )
-    head = cost(config.head, seq_len=sequence, batch_size=batch_size, dtype=dtype)
-    halt = cost(config.halt_head, seq_len=1, batch_size=batch_size, dtype=dtype)
-    expected_primal = (
-        _flops(embedding, "primal")
-        + _flops(stack, "primal") * outer * forward_passes
-        + _flops(additions, "primal")
-        + _flops(head, "primal") * outer
-        + _flops(halt, "primal") * outer
-    )
-    expected_adjoint = (
-        _flops(embedding, "adjoint")
-        + _flops(stack, "adjoint") * grad_passes
-        + _flops(additions, "adjoint")
-        + _flops(head, "adjoint")
-        + _flops(halt, "adjoint")
-    )
-
-    actual = config.cost(batch_size=batch_size, dtype=dtype)
-
-    assert _flops(actual, "primal") == expected_primal
-    assert _flops(actual, "adjoint") == expected_adjoint
-
-
-def test_single_latent_cost_matches_runtime_parameter_and_buffer_ownership() -> None:
-    config = SingleLatentGridSolver.Config(
-        channels_in=4,
-        vocab_size=3,
-        num_layers=1,
-        prefix=None,
-        rope=None,
-    )
-    config.embedding = GridEmbedding.Config(grid_shape=(2,))
-    config.block = _config().block
-    model = config.make()
-    actual = config.cost(batch_size=2, dtype=torch.float32)
-    runtime_parameters = sum(parameter.numel() for parameter in model.parameters())
-
-    assert actual.params == runtime_parameters
-    assert actual.bytes_state == 2 * config.channels_in * torch.bfloat16.itemsize
-
-
-def test_single_latent_cost_includes_prefix_and_rotary_ownership() -> None:
-    """Optional memory and rotary slots contribute their own cost exactly once."""
-    config = SingleLatentGridSolver.Config(
-        channels_in=4,
-        vocab_size=3,
-        num_layers=1,
-        rope=RoPE.Config(channels_head=2),
-    )
-    config.embedding = GridEmbedding.Config(grid_shape=(2,))
-    config.block = TransformerBlock.Config(
-        channels_in=4,
-        channels_out=4,
-        attn=Attention.Config(num_heads=2, channels_head=2),
-        ffn=SwiGLU.Config(channels_hidden=4),
-    )
-    prefix = ComposedSparsePrefix.Config(channels_out=4, num_tokens=1)
-    prefix.residual.num_puzzles = 3
-    prefix.residual.batch_size = 2
+    prefix.forward_dtype = torch.float32
+    prefix.residual.num_puzzles = 7
+    prefix.residual.batch_size = 3
+    prefix.residual.channels_out = 4
+    prefix.residual.dtype = torch.float32
+    prefix.residual.dtype_scale = torch.float32
     config.prefix = prefix
-    config.finalize()
+    tokens = torch.randint(0, 3, (3, 2))
+    identifiers = tokens[:, 0]
+    module = config.make()
+    with sdpa_kernel(SDPBackend.MATH):
+        traced = cost(
+            config,
+            tokens,
+            keywords={
+                "category_indices": identifiers % 3,
+                "augmentation_indices": identifiers % 2,
+                "slot_permutation": torch.stack(
+                    [identifiers % 2, 1 - identifiers % 2],
+                    -1,
+                ),
+                "puzzle_identifiers": identifiers,
+            },
+        )
+        assert traced.params == sum(p.numel() for p in module.parameters())
+        assert_forward_placed(module, tokens, _logits_and_halt_with_task_ids)
 
-    total = config.cost(batch_size=2, dtype=torch.float32)
 
-    assert total.params > 0
-    assert total.bytes_state > 0
-
-
-def _flops(value: Cost, phase: str) -> int:
-    return value.only(phase).only("flops").sum()
+def _logits_and_halt_with_task_ids(module: nn.Module, tokens: Tensor) -> Tensor:
+    """Run a prefixed solver with task ids read from each puzzle's first cell."""
+    assert isinstance(module, SingleLatentGridSolver)
+    identifiers = tokens[:, 0]
+    output = module(
+        tokens,
+        category_indices=identifiers % 3,
+        augmentation_indices=identifiers % 2,
+        slot_permutation=torch.stack([identifiers % 2, 1 - identifiers % 2], -1),
+        puzzle_identifiers=identifiers,
+    )
+    return output.logits + output.halt[:, None, None]
 
 
 def test_recurrent_forward_bfb() -> None:
@@ -961,90 +975,48 @@ def test_recurrent_forward_bfb() -> None:
     )
 
 
-def test_deep_recurrence_cost_is_zero() -> None:
-    """The recurrence schedules the core and owns nothing; the model costs its cycles."""
-    analytical = assert_cost_matches_torch(
-        DeepRecurrence.Config(slow_cycles=2, fast_cycles=2),
-        build_input=lambda: torch.randn(2, 3, 4, requires_grad=True),
-        seq_len=2,
-        batch_size=1,
-        dtype=None,
-        run=_run_identity_core,
+def test_deep_recurrence_traces_and_places_an_identity_core() -> None:
+    """The recurrence schedules the core and owns nothing."""
+    config = DeepRecurrence.Config(slow_cycles=2, fast_cycles=2)
+    state = torch.randn(2, 3, 4, requires_grad=True)
+    module = config.make()
+    traced = cost(
+        config,
+        keywords={
+            "core": _identity_core,
+            "input_emb": state,
+            "z_slow": state,
+            "z_fast": state,
+            "cos_sin": None,
+        },
     )
-    assert analytical == Cost()
+    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, state, _run_identity_core)
 
 
-@pytest.mark.parametrize("prefix", [False, True])
-def test_plain_cost_matches_torch(prefix: bool) -> None:
-    """One core application per forward; a prefix widens the latent sequence.
-
-    A two-cell grid with a two-token prefix exercises complete-batch totals,
-    so the analytical count matches torch's exactly.
-    """
+@pytest.mark.parametrize(
+    ("prefix", "recurrent"),
+    [(False, False), (True, False), (True, True)],
+)
+def test_solver_traces_and_places_its_forward(prefix: bool, recurrent: bool) -> None:
+    """A prefix widens the latent sequence; a recurrence repeats the core."""
     config = _cost_config(prefix=prefix)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randint(0, 11, (3, 2)),
-        batch_size=3,
-        dtype=None,
-        run=_logits_and_halt,
-    )
+    if recurrent:
+        config.recurrence = DeepRecurrence.Config(slow_cycles=2, fast_cycles=2)
+    tokens = torch.randint(0, 11, (3, 2))
+    module = config.make()
+    assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, tokens, _logits_and_halt)
 
 
-def test_recurrent_cost_matches_torch() -> None:
-    """Every slow cycle runs forward; only the last runs backward."""
-    config = _cost_config(prefix=True)
-    config.recurrence = DeepRecurrence.Config(slow_cycles=2, fast_cycles=2)
-    analytical = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randint(0, 11, (3, 2)),
-        batch_size=3,
-        dtype=None,
-        run=_logits_and_halt,
-    )
-    one_cycle = _cost_config(prefix=True)
-    one_cycle.recurrence = DeepRecurrence.Config(slow_cycles=1, fast_cycles=2)
-    single = cost(one_cycle.copy_tree().finalize(), batch_size=3, dtype=None)
-    assert analytical["flops", "adjoint"] == single["flops", "adjoint"]
-    assert analytical["bytes", "adjoint"] == single["bytes", "adjoint"]
-    assert analytical.params == single.params
-    assert (
-        analytical["flops", "primal", "matmul"].sum()
-        > single["flops", "primal", "matmul"].sum()
-    )
-
-
-def test_cost_uses_puzzles_for_halt_and_register_gradient_reductions() -> None:
-    config = _cost_config(prefix=True)
-    config.block = Identity.Config()
-    config = config.finalize()
-    two = cost(config, batch_size=2, dtype=None)
-    four = cost(config, batch_size=4, dtype=None)
-    # Each puzzle owns one halt row and two register rows, not four latent rows.
-    assert two["flops", "adjoint", "reduction"].sum() == (2 + 2 * 16) * (2 - 1)
-    assert four["flops", "adjoint", "reduction"].sum() == (2 + 2 * 16) * (4 - 1)
-    assert (
-        four["bytes", "primal", "matmul"].sum() > two["bytes", "primal", "matmul"].sum()
-    )
-    assert four["flops", "primal"].sum() == 2 * two["flops", "primal"].sum()
-
-
-def test_cost_counts_grid_prefix_concatenation() -> None:
-    plain = _cost_config(prefix=False).finalize().cost(batch_size=2, dtype=None)
-    prefix = _cost_config(prefix=True).finalize().cost(batch_size=2, dtype=None)
-    assert (
-        prefix["bytes", "primal", "selection"].sum()
-        - plain["bytes", "primal", "selection"].sum()
-        == 4 * 2 * 2 * (2 + 2) * 16
-    )
-
-
-def test_cost_halt_bias_reduction_uses_puzzle_batch_geometry() -> None:
-    config = _cost_config(prefix=False)
-    config.block = Identity.Config()
-    config = config.finalize()
-    costed = cost(config, batch_size=4, dtype=None)
-    assert costed["flops", "adjoint", "reduction"].sum() == 2 * (4 - 1)
+def test_finalize_keeps_a_block_width_the_caller_set() -> None:
+    """Only the sentinel inherits the model's width."""
+    config = _config()
+    assert isinstance(config.block, TransformerBlock.Config)
+    config.block.channels_in = 8
+    config.finalize()
+    assert config.block.channels_in == 8
+    assert config.channels_in == 4
 
 
 def _cost_config(*, prefix: bool) -> GridSolver.Config:

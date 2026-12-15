@@ -17,9 +17,10 @@ from priml.baselines.shakespeare_char.model import (
     Mlp,
     NanoGpt,
 )
+from priml.cost import cost
 from priml.math.probability import weyl_randint, weyl_randn
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_tensor_golden, expect_golden_mismatch
 
 
@@ -61,29 +62,23 @@ def _block() -> Block.Config:
     ],
     ids=["norm", "attention", "mlp", "mlp_without_dropout", "block"],
 )
-def test_each_piece_costs_what_torch_measures(
+def test_each_piece_traces_and_runs_on_its_input_s_device(
     config: LayerNorm.Config | CausalSelfAttention.Config | Mlp.Config | Block.Config,
 ) -> None:
-    assert_cost_matches_torch(
-        config,
-        # Inside the model every piece's input carries a gradient.
-        build_input=lambda: torch.randn(BATCH, LENGTH, WIDTH).requires_grad_(),
-        seq_len=LENGTH,
-        batch_size=BATCH,
-        dtype=None,
-    )
+    final = config.copy_tree().finalize()
+    module = final.make()
+    # Inside the model every piece's input carries a gradient.
+    x = torch.randn(BATCH, LENGTH, WIDTH).requires_grad_()
+    assert cost(final, x).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, x)
 
 
-def test_the_model_costs_what_torch_measures_with_its_head_tied() -> None:
-    measured = assert_cost_matches_torch(
-        tiny_model(),
-        build_input=lambda: torch.randint(VOCAB, (BATCH, LENGTH)),
-        seq_len=LENGTH,
-        batch_size=BATCH,
-        dtype=None,
-    )
-    # The table is the head's: owned once, by the head.
-    assert measured.params == sum(p.numel() for p in tiny_model().make().parameters())
+def test_the_model_traces_owning_its_tied_table_once() -> None:
+    final = tiny_model().finalize()
+    model = final.make()
+    tokens = torch.randint(VOCAB, (BATCH, LENGTH))
+    assert cost(final, tokens).params == sum(p.numel() for p in model.parameters())
+    assert_forward_placed(model, tokens)
 
 
 def test_the_baseline_shape_counts_nanogpt_s_weights() -> None:

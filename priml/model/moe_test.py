@@ -15,13 +15,17 @@ from pathlib import Path
 from typing import Final, Literal, cast, override
 from unittest import mock
 
-from torch import Tensor
+import re
+
+from configgle import Fig
+from torch import Tensor, nn
 
 import pytest
 import torch
 
 from priml.cost import cost
 from priml.math.probability import weyl_randn
+from priml.model.custom_types import DepthIndex
 from priml.model.moe import MoE, Router, SigmoidRouter, SoftmaxRouter
 from priml.model.swiglu import SwiGLU
 from priml.testing.bfb import (
@@ -30,7 +34,7 @@ from priml.testing.bfb import (
     first_tensor,
     move_to_device,
 )
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import Unchecked, assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -98,31 +102,6 @@ def test_sigmoid_router_rejects_groups_it_cannot_form(
         config.make()
 
 
-def test_sigmoid_router_cost_adds_the_grouped_selection() -> None:
-    """Each of four groups sums its top two: one add per group per row."""
-    flat = SigmoidRouter.Config(channels_in=4, num_experts=8, top_k=2)
-    grouped = SigmoidRouter.Config(
-        channels_in=4,
-        num_experts=8,
-        top_k=2,
-        n_group=4,
-        topk_group=2,
-    )
-    rows = 3 * 2
-    plain = flat.cost(seq_len=3, batch_size=2, dtype=None)
-    extra = grouped.cost(seq_len=3, batch_size=2, dtype=None)
-    assert (
-        extra["flops", "primal", "reduction"].sum()
-        == plain["flops", "primal", "reduction"].sum() + rows * 4
-    )
-    assert extra["bytes", "primal", "sort", torch.int64] == plain[
-        "bytes",
-        "primal",
-        "sort",
-        torch.int64,
-    ] + rows * 8 * (4 * 2 + 2)
-
-
 def test_sigmoid_router_reset_zeroes_the_correction_bias() -> None:
     router = SigmoidRouter.Config(channels_in=4, num_experts=3, top_k=1).make()
     bias = router.e_score_correction_bias
@@ -136,26 +115,6 @@ def test_moe_infers_channels_in_from_channels_out() -> None:
     config = MoE.Config(channels_out=6).finalize()
     assert config.channels_in == 6
     assert config.router.channels_in == 6
-
-
-@pytest.mark.parametrize(
-    ("expert_rows", "message"),
-    [
-        ((2, 2, 2), r"^expert_rows has length 3; expected 4\.$"),
-        ((5, -1, 2, 2), r"^expert_rows must contain nonnegative integers\.$"),
-        ((2, 2, 2, 1), r"^expert_rows sums to 7; expected 8 for 4 rows and top_k=2\.$"),
-    ],
-)
-def test_moe_cost_rejects_inconsistent_expert_rows(
-    expert_rows: tuple[int, ...],
-    message: str,
-) -> None:
-    config = MoE.Config(
-        channels_in=4,
-        router=SoftmaxRouter.Config(num_experts=4, top_k=2),
-    ).finalize()
-    with pytest.raises(ValueError, match=message):
-        config.cost(seq_len=4, batch_size=1, dtype=None, expert_rows=expert_rows)
 
 
 def test_router():
@@ -589,156 +548,149 @@ def test_moe_bfb(device: str) -> None:
     ],
     ids=["softmax", "sigmoid"],
 )
-def test_router_cost_is_the_gate_matmul(config: Router.Config) -> None:
-    """The sigmoid correction bias is a buffer, so neither path counts it.
-
-    The top-k pick sorts the expert row and gathers ``top_k`` weights, which
-    the adjoint scatter-adds back.
-    """
-    model_cost = assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(3, 8, requires_grad=True),
-        seq_len=3,
-        batch_size=1,
-        dtype=None,
-        run=_first_tensor,
-    )
-    assert model_cost["flops", "primal", "matmul"].sum() == 2 * 3 * 8 * 4
-    assert model_cost["flops", "adjoint", "matmul"].sum() == 4 * 3 * 8 * 4
-    assert model_cost.params == 8 * 4
-    # Scores in and the top-k values out at fp32; the top-k indices are int64.
-    assert model_cost["bytes", "primal", "sort", torch.float32] == 3 * 4 * (4 + 2)
-    assert model_cost["bytes", "primal", "sort", torch.int64] == 3 * 8 * 2
-    # Gather each chosen weight: index read (int64), value read and write (fp32).
-    assert model_cost["bytes", "primal", "selection", torch.int64] == 3 * 8 * 2
-    assert model_cost["bytes", "primal", "selection", torch.float32] == 3 * 4 * 2 * 2
-    assert model_cost["flops", "adjoint", "selection"].sum() == 3 * 2
+def test_router_is_placed_and_traces(config: Router.Config) -> None:
+    module = config.make()
+    inputs = torch.randn(3, 8, requires_grad=True)
+    traced = cost(config, inputs)
+    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, inputs, _first_tensor)
 
 
-def test_softmax_router_counts_the_softmax_reductions() -> None:
-    config = SoftmaxRouter.Config(channels_in=8, num_experts=4, top_k=2)
-    model_cost = cost(
-        config.copy_tree().finalize(),
-        seq_len=1,
-        batch_size=1,
-        dtype=None,
-    )
-    # Max and sum over four experts in the primal; ``sum(g * p)`` in the adjoint.
-    assert model_cost["flops", "primal", "reduction"].sum() == 2 * 3
-    assert model_cost["flops", "adjoint", "reduction"].sum() == 3
-    assert model_cost["flops", "primal", "elementwise"].sum() == 3 * 4
-
-
-def test_sigmoid_router_prices_nonlinearity_as_one_tensor_operator() -> None:
-    config = SigmoidRouter.Config()
-    config.channels_in = 8
-    config.num_experts = 4
-    config.norm_topk_prob = False
-    config.use_correction_bias = False
-    result = config.cost(seq_len=1, batch_size=1, dtype=torch.bfloat16)
-    assert result["bytes", "primal", "elementwise"].sum() == 2 * (2 * 4 + 2 * 2)
-    assert result["bytes", "adjoint", "elementwise"].sum() == 2 * (3 * 4 + 2 * 2)
-
-
-def test_moe_cost_owns_every_expert_but_activates_top_k() -> None:
-    """Torch's count agrees: every token runs exactly ``top_k`` experts.
-
-    Sort-and-dispatch issues one matmul per active expert with as many rows
-    as it received, so the total is ``top_k * rows`` expert rows however
-    the router assigns them.
-    """
-    expert = SwiGLU.Config(channels_hidden=16, round_to=1)
-    config = MoE.Config(
-        channels_in=8,
-        router=SoftmaxRouter.Config(num_experts=4, top_k=2),
-        expert=expert,
-        num_shared_experts=1,
-        shared_expert=expert.copy_tree(),
-    )
-    finalized = config.copy_tree().finalize()
-    model_cost = finalized.cost(
-        seq_len=6,
-        batch_size=1,
-        dtype=None,
-        expert_rows=(6, 6, 0, 0),
-    )
-    router = cost(finalized.router, seq_len=6, batch_size=1, dtype=None)
-    one_expert = cost(finalized.expert, seq_len=6, batch_size=1, dtype=None)
-    assert router.params == 8 * 4
-    assert one_expert.params == 8 * 32 + 16 * 8
-    assert model_cost.params == router.params + (4 + 1) * one_expert.params
-    assert model_cost.params_active == router.params + (2 + 1) * one_expert.params
-    assert model_cost["flops", "primal", "matmul"].sum() == (
-        router["flops", "primal", "matmul"].sum()
-        + (2 + 1) * one_expert["flops", "primal", "matmul"].sum()
-    )
-    assert model_cost["flops", "adjoint", "matmul"].sum() == (
-        router["flops", "adjoint", "matmul"].sum()
-        + (2 + 1) * one_expert["flops", "adjoint", "matmul"].sum()
-    )
-    # Dispatch: sort the top-k assignments into expert order, int64 in and out.
-    assert (
-        model_cost["bytes", "primal", "sort"].sum()
-        == router["bytes", "primal", "sort"].sum() + 6 * 8 * 2 * 2
-    )
-    assert model_cost["flops", "primal", "selection"].sum() == 6 * (2 + 1) * 8
-    assert (
-        model_cost["flops", "adjoint", "selection"].sum()
-        == 6 * (2 + 1) * 8 + router["flops", "adjoint", "selection"].sum()
-    )
-
-
-def test_moe_cost_does_not_price_an_unused_shared_expert() -> None:
+def test_moe_is_placed_and_traces() -> None:
     config = MoE.Config()
     config.channels_in = 4
-    config.shared_expert = SwiGLU.Config()
-    config.shared_expert.act = torch.nn.functional.gelu
-    config.make()
-    assert (
+    router = config.router = SoftmaxRouter.Config()
+    router.num_experts = 2
+    router.top_k = 1
+    expert = config.expert = SwiGLU.Config()
+    expert.channels_hidden = 3
+    expert.round_to = 1
+    module = config.make()
+    inputs = torch.randn(2, 3, 4, requires_grad=True)
+    traced = cost(config, inputs)
+    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(
+        module,
+        inputs,
+        _with_a_closed_gate,
+        unchecked=Unchecked(
+            operation="aten::unique_consecutive",
+            reason="MoE sorts realized route rows into expert groups.",
+        ),
+    )
+
+
+class _Probe(nn.Module):
+    """An expert that infers nothing and passes its input through."""
+
+    class Config(Fig["_Probe"]):
+        channels_in: int = -1
+        """Width a parent pushes in."""
+
+        channels_out: int = -1
+        """Width a parent pushes out."""
+
+        depth_index: DepthIndex = ()
+        """Stack position a parent pushes down."""
+
+    def reset_parameters(self) -> None:
+        pass
+
+    @override
+    def forward(self, x: Tensor, **kwargs: object) -> Tensor:
+        del kwargs
+        return x
+
+
+def test_moe_finalize_sizes_and_places_both_expert_templates() -> None:
+    config = MoE.Config()
+    config.channels_in = 4
+    config.channels_out = 6
+    config.depth_index = ((1, 3),)
+    expert = config.expert = _Probe.Config()
+    shared = config.shared_expert = _Probe.Config()
+    config.finalize()
+    assert config.router.channels_in == 4
+    assert (expert.channels_in, expert.channels_out) == (4, 6)
+    assert (shared.channels_in, shared.channels_out) == (4, 6)
+    assert expert.depth_index == shared.depth_index == ((1, 3),)
+
+
+@pytest.mark.parametrize(
+    ("name", "protocol", "value"),
+    [
+        ("channels_in", "ChannelsIn", 4),
+        ("channels_out", "ChannelsOut", 6),
+        ("depth_index", "HasDepthIndex", ((1, 3),)),
+    ],
+)
+def test_moe_finalize_rejects_an_expert_whose_declared_field_is_unset(
+    name: str,
+    protocol: str,
+    value: object,
+) -> None:
+    config = MoE.Config()
+    config.channels_in = 4
+    config.channels_out = 6
+    config.depth_index = ((1, 3),)
+    expert = config.expert = _Probe.Config()
+    if name == "channels_in":
+        del expert.channels_in
+    elif name == "channels_out":
+        del expert.channels_out
+    else:
+        del expert.depth_index
+    message = (
+        f" satisfies {protocol} but has no attribute {name!r}; "
+        f"cannot propagate value {value!r}."
+    )
+    with pytest.raises(AttributeError, match=re.escape(message) + "$"):
         config.finalize()
-        .cost(seq_len=1, batch_size=1, dtype=None, expert_rows=(1, 1, 0, 0, 0, 0, 0, 0))
-        .params
-        > 0
-    )
 
 
-def test_moe_cost_requires_realized_expert_rows() -> None:
-    config = MoE.Config(channels_in=4).finalize()
-    with pytest.raises(ValueError, match="expert_rows"):
-        config.cost(seq_len=8, batch_size=1, dtype=None)
-
-
-def test_moe_cost_sums_realized_expert_rows() -> None:
-    config = MoE.Config()
+@pytest.mark.parametrize(
+    ("top_k", "n_group", "message"),
+    [
+        (
+            5,
+            2,
+            (
+                r"^top_k=5 exceeds the 4 experts eligible after grouped routing "
+                r"\(topk_group=1 groups of 4\)\.$"
+            ),
+        ),
+        (9, 1, r"^top_k=9 must satisfy 1 <= top_k <= num_experts=8\.$"),
+    ],
+)
+def test_sigmoid_router_limits_top_k_by_the_groups_it_keeps(
+    top_k: int,
+    n_group: int,
+    message: str,
+) -> None:
+    config = SigmoidRouter.Config()
     config.channels_in = 4
-    config.router.num_experts = 4
-    config.expert = SwiGLU.Config()
-    config.expert.channels_hidden = 3
-    config.expert.bias = True
-    finalized = config.finalize()
-    result = finalized.cost(
-        seq_len=8,
-        batch_size=1,
-        dtype=torch.bfloat16,
-        expert_rows=(4, 4, 4, 4),
-    )
-    router = cost(finalized.router, seq_len=8, batch_size=1, dtype=torch.bfloat16)
-    expert = cost(finalized.expert, seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    assert (
-        result["bytes", "primal", "matmul"].sum()
-        == router["bytes", "primal", "matmul"].sum()
-        + 4 * expert["bytes", "primal", "matmul"].sum()
-    )
-    assert (
-        result["bytes", "adjoint", "matmul"].sum()
-        == router["bytes", "adjoint", "matmul"].sum()
-        + 4 * expert["bytes", "adjoint", "matmul"].sum()
-    )
-    assert result["flops", "adjoint", "reduction"].sum() == router[
-        "flops",
-        "adjoint",
-        "reduction",
-    ].sum() + 4 * expert["flops", "adjoint", "reduction"].sum() + 8 * 2 * (4 - 1)
+    config.top_k = top_k
+    config.n_group = n_group
+    with pytest.raises(ValueError, match=message):
+        config.finalize()
+
+
+def test_sigmoid_router_accepts_top_k_equal_to_the_eligible_experts() -> None:
+    config = SigmoidRouter.Config()
+    config.channels_in = 4
+    config.top_k = 4
+    config.n_group = 2
+    assert config.finalize().top_k == 4
+
+
+def _with_a_closed_gate(module: torch.nn.Module, value: object) -> Tensor:
+    """Zero the router's gate, so every row ties and routes to the first expert."""
+    assert isinstance(module, MoE)
+    assert isinstance(module.router, Router)
+    assert isinstance(value, Tensor)
+    with torch.no_grad():
+        module.router.gate.weight.zero_()
+    return module(value)
 
 
 def _first_tensor(module: torch.nn.Module, value: object) -> Tensor:

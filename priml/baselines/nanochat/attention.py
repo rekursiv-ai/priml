@@ -18,7 +18,6 @@ from torch import Tensor, nn
 import torch
 
 from priml.baselines.nanochat.ngram import NgramSource, ngram_mix
-from priml.cost import Cost, cost, matmul_cost, reduction_cost, traffic
 from priml.kernel import jit_kernel
 from priml.model.attention.rope import rotate_conjugate
 from priml.model.attention.value_gated_attention import ValueGatedAttention
@@ -84,77 +83,6 @@ class CausalAttention(ValueGatedAttention):
                 )
             propagate_attr(self.norm_out, "channels_in", self.channels_head)
             return super().finalize()
-
-        @override
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int = 1,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Cost base attention plus memory gates, output norm, and head gate.
-
-            Ngram tables own their lookups; this module owns the gates and value
-            mixing. Fused kernels retain the same logical unfused accounting.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              total: Whole-invocation work, traffic, and owned parameters.
-
-            """
-            rows = seq_len * batch_size
-            total = super().cost(
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ) + cost(
-                self.norm_out,
-                seq_len=seq_len,
-                batch_size=batch_size * self.num_heads,
-                dtype=dtype,
-                **kwargs,
-            )
-            memory = int(self.bigram) + int(self.trigram)
-            total += (
-                matmul_cost(
-                    channels_in=self.gate_channels,
-                    channels_out=self.num_heads,
-                    rows=rows,
-                    dtype=dtype,
-                )
-                + _value_mix_cost(
-                    heads=self.num_heads,
-                    channels_head=self.channels_head,
-                    channels_in=self.channels_in,
-                    rows=rows,
-                    dtype=dtype,
-                    add=True,
-                )
-            ).tile(memory, copies=memory)
-            if self.head_gate is not None:
-                total += cost(
-                    self.head_gate,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                ) + _value_mix_cost(
-                    heads=self.num_heads,
-                    channels_head=self.channels_head,
-                    channels_in=self.channels_in,
-                    rows=rows,
-                    dtype=dtype,
-                    add=False,
-                )
-            return total
 
     def __init__(self, config: Config) -> None:
         norm = config.norm_qk
@@ -649,42 +577,6 @@ def _qk_norm_rope_bwd_triton(
         language.store(dqo_ptr + base + half, dqr2, mask=m)
         language.store(dko_ptr + base, dkr1, mask=m)
         language.store(dko_ptr + base + half, dkr2, mask=m)
-
-
-def _value_mix_cost(
-    *,
-    heads: int,
-    channels_head: int,
-    channels_in: int,
-    rows: int,
-    dtype: torch.dtype | None,
-    add: bool,
-) -> Cost:
-    """Cost scaled sigmoid gates, broadcast products, and optional value additions."""
-    inner = heads * channels_head
-    dt = dtype
-    return (
-        traffic(
-            "primal",
-            "elementwise",
-            elements=rows * (5 * heads + (5 if add else 3) * inner),
-            flops=rows * (5 * heads + (2 if add else 1) * inner),
-            dtype=dt,
-        )
-        + traffic(
-            "adjoint",
-            "elementwise",
-            elements=rows * (6 * heads + 5 * inner + 3 * channels_in),
-            flops=rows * (5 * heads + 2 * inner + channels_in),
-            dtype=dt,
-        )
-        + reduction_cost(
-            input_elements=rows * inner,
-            output_groups=rows * heads,
-            dtype=dt,
-            phase="adjoint",
-        )
-    )
 
 
 def _optional_message[T](

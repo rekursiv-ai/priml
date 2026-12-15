@@ -11,6 +11,7 @@ import torch
 
 from priml.baselines.mqar.model_test import BATCH, LENGTH, VOCAB, tiny_model
 from priml.baselines.mqar.train_step import MqarTrainStep
+from priml.loss.simple_loss import SimpleLoss, cross_entropy
 from priml.math.probability import weyl_randint
 from priml.optimizers.lr_schedule import RecursiveCosine
 from priml.testing.bfb import assert_bfb_against_golden
@@ -60,6 +61,48 @@ def test_an_update_backpropagates_the_scored_mean_cross_entropy() -> None:
     ]
     assert moved == list(before)
     assert all(p.grad is None for p in step.model.parameters())
+
+
+def test_the_default_loss_is_their_mean_cross_entropy() -> None:
+    loss = MqarTrainStep.Config().loss
+    assert loss == SimpleLoss.Config(
+        loss_fn=cross_entropy,
+        kwargs={"reduction": "mean"},
+    )
+
+
+def test_both_passes_score_with_the_configured_loss() -> None:
+    """The slot the config prints is the loss the step computes.
+
+    Smoothing moves the loss only if the step reads the slot; the eval pass
+    keeps the train pass's weights, so both compare against one forward each.
+    """
+    config = tiny_step()
+    config.loss = SimpleLoss.Config(
+        loss_fn=cross_entropy,
+        kwargs={"reduction": "mean", "label_smoothing": 0.25},
+    )
+    step = config.make()
+    batch = tiny_batch()
+    labels = batch["label"].flatten()
+    trained = step.train_step(**batch)
+    assert torch.equal(
+        trained["loss"],
+        functional.cross_entropy(
+            trained["model"].reshape(-1, VOCAB),
+            labels,
+            label_smoothing=0.25,
+        ).reshape(1),
+    )
+    evaluated = step.eval_loss(**batch)
+    assert torch.equal(
+        evaluated["loss"],
+        functional.cross_entropy(
+            evaluated["model"].reshape(-1, VOCAB),
+            labels,
+            label_smoothing=0.25,
+        ).reshape(1),
+    )
 
 
 def test_the_rate_follows_the_cosine_by_completed_epochs() -> None:

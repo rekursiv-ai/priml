@@ -7,6 +7,7 @@ import json
 import pytest
 import torch
 
+from priml.cost import cost
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.mmdit import MMDiTStream
@@ -25,7 +26,7 @@ from priml.model.transformer.qwen3_test import (
     synth_hf_state_dict,
 )
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -128,29 +129,18 @@ def test_load_rejects_other_qwen_families(tmp_path: Path) -> None:
         Qwen3MMDiTGraft.load(tmp_path)
 
 
-def test_cost_is_inherited_and_matches_torch() -> None:
-    """The inherited graft cost costs this backbone's products exactly.
-
-    One position per stream over three positions, so the joint key length is
-    six; the CPU SDPA op is not counted by torch, so the naive kernel stands
-    in (``mmdit_graft_test``).
-    """
+def test_graft_traces_on_meta_and_places_on_the_accelerator() -> None:
     config = Qwen3MMDiTGraft.Config()
     backbone = canonical_config()
     config.backbone = backbone
     attn(backbone).attn_kernel = SdpaNaive.Config()
     config.streams[0].ffn = SwiGLU.Config(channels_hidden=backbone.channels_in)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: (
-            torch.randint(0, backbone.channels_out, (2, 3)),
-            torch.randn(2, 3, backbone.channels_in, requires_grad=True),
-        ),
-        seq_len=3,
-        batch_size=2,
-        dtype=None,
-        run=run_graft,
-    )
+    module = config.make()
+    tokens = torch.randint(0, backbone.channels_out, (2, 3))
+    other = torch.randn(2, 3, backbone.channels_in)
+    traced = cost(config, tokens, [other], keywords={"attn_mask": [None, None]})
+    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, (tokens, other), run_graft)
 
 
 if __name__ == "__main__":

@@ -10,10 +10,13 @@ import copy
 import dataclasses
 import math
 
+from configgle import Fig
 from torch import Tensor, nn
+from torch._ops import OpOverload
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils import checkpoint
 from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils.checkpoint import CheckpointPolicy, SelectiveCheckpointContext
 
 import pytest
 import torch
@@ -27,6 +30,7 @@ from priml.baselines.craftax.world_model.batch import (
     PackedBatch,
     Segment,
     pack_windows,
+    register_packed_batch,
 )
 from priml.baselines.craftax.world_model.loss import ModalityLoss
 from priml.baselines.craftax.world_model.model import (
@@ -43,21 +47,20 @@ from priml.baselines.craftax.world_model.model import (
     keep_attention,
     multi_hot_board,
     prefix_ids,
-    slot_loss_cost,
+    schema_tables,
     to_autocast_dtype,
 )
 from priml.baselines.craftax.world_model.schema import done_id, number_id
-from priml.baselines.craftax.world_model.testing import naive_attention, small_schema
+from priml.baselines.craftax.world_model.testing import small_schema
 from priml.cost import cost
-from priml.loss import simple_loss
 from priml.model.attention.attention import Attention
-from priml.model.attention.rope import RoPE
+from priml.model.attention.rope import HuggingFaceFrequencies, RoPE
 from priml.model.embedding import Embedding
 from priml.model.norm import RMSNorm
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.transformer import Transformer
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.train.parallelism import materialize_meta, named_meta_state
 
 
@@ -284,6 +287,15 @@ def test_frame_slots_sum_cell_fields_then_append_scalars() -> None:
         slots[frame, schema.cell_slots + scalar],
         weight[int(batch.aux[frame, scalar]) + number_id(0)],
     )
+
+
+def test_a_gathered_board_sums_each_cells_fields_under_any_leading_axes() -> None:
+    """Two leading axes, so the fields' axis is the second from the end, not the third."""
+    table = nn.Embedding(7, 6)
+    ids = torch.randint(7, (2, 3, 4, 5), generator=torch.Generator().manual_seed(0))
+    board = gathered_board(table, ids)
+    assert board.shape == (2, 3, 4, 6)
+    torch.testing.assert_close(board, table.weight[ids].sum(-2))
 
 
 def test_multi_hot_board_embeds_frames_like_the_summed_gathers() -> None:
@@ -808,69 +820,87 @@ def test_global_positions_come_from_batch_pos() -> None:
     assert not torch.allclose(stretched.local, base.local)
 
 
-# Every cost test below runs its attention through explicit products: the CPU's
-# fused SDPA dispatches none that torch's FLOP counter sees, so a measurement of
-# the default kernels would miss exactly the attention the cost prices.
-def test_a_decoder_block_costs_its_self_and_cross_attention() -> None:
+def test_a_decoder_block_is_placed_and_traces() -> None:
     config = DecoderBlock.Config(channels_in=16)
     assert isinstance(config.ffn, SwiGLU.Config)
     config.ffn.channels_hidden = 32
-    naive_attention(config)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: (
-            torch.randn(2, 3, 16, requires_grad=True),
-            torch.randn(2, 5, 16, requires_grad=True),
-        ),
-        run=_decoded,
-        seq_len=3,
-        batch_size=2,
-        memory_len=5,
-        dtype=None,
-    )
+    x = torch.randn(2, 3, 16, requires_grad=True)
+    memory = torch.randn(2, 5, 16, requires_grad=True)
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert cost(config, x, keywords={"memory": memory}).params == params
+    assert_forward_placed(module, (x, memory), _decoded)
 
 
-def test_the_frame_encoder_costs_the_stack_over_its_slots_and_pool() -> None:
+def test_the_frame_encoder_is_placed_and_traces() -> None:
     config = FrameEncoder.Config(channels_in=16, num_slots=3)
     _tiny_local(config.stack)
-    naive_attention(config.stack.block)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: torch.randn(2, 3, 16, requires_grad=True),
-        run=_encoded,
-        batch_size=2,
-        dtype=None,
-    )
+    slots = torch.randn(2, 3, 16, requires_grad=True)
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert cost(config, slots).params == params
+    assert_forward_placed(module, slots, _encoded)
 
 
-def test_the_local_decoder_costs_its_stack_against_the_memory() -> None:
+def test_the_local_decoder_is_placed_and_traces() -> None:
     config = LocalDecoder.Config(channels_in=16, num_slots=3)
     _tiny_local(config.stack)
-    naive_attention(config.stack.block)
-    assert_cost_matches_torch(
+    x = torch.randn(2, 3, 16, requires_grad=True)
+    memory = torch.randn(2, 5, 16, requires_grad=True)
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    traced = cost(
         config,
-        build_input=lambda: (
-            torch.randn(2, 3, 16, requires_grad=True),
-            torch.randn(2, 5, 16, requires_grad=True),
-        ),
-        run=_decoded_jobs,
-        batch_size=2,
-        memory_len=5,
-        dtype=None,
+        x,
+        keywords={"memory": memory, "has_memory": torch.tensor([True, False])},
     )
+    assert traced.params == params
+    assert_forward_placed(module, (x, memory), _decoded_jobs)
 
 
-def test_the_language_model_costs_its_stack_and_a_tied_head() -> None:
+def test_the_global_stack_attention_and_encoder_block_are_placed_and_trace() -> None:
+    """Each class the models only hold as a child, on its own."""
+    stack = GlobalTransformer.Config()
+    _tiny_global(stack, layers=1)
+    attention = _first_block(stack.copy_tree().finalize()).attn
+    assert isinstance(attention, VarlenAttention.Config)
+    x = torch.randn(2, 3, 36, requires_grad=True)
+    segments = {
+        "positions": torch.arange(3).expand(2, 3),
+        "cu_seqlens": row_cu_seqlens(2, 3, device=x.device),
+    }
+    for config in (stack, attention):
+        module = config.make()
+        params = sum(p.numel() for p in module.parameters())
+        assert cost(config, x, keywords=segments).params == params
+        assert_forward_placed(module, x, _one_segment_per_row)
+    encoder = FrameEncoder.Config()
+    encoder.channels_in = 16
+    _tiny_local(encoder.stack)
+    block = _first_block(encoder.copy_tree().finalize().stack)
+    assert isinstance(block, EncoderBlock.Config)
+    rows = torch.randn(2, 3, 16, requires_grad=True)
+    module = block.make()
+    params = sum(p.numel() for p in module.parameters())
+    assert cost(block, rows).params == params
+    assert_forward_placed(module, rows)
+
+
+def test_the_language_model_is_placed_and_traces() -> None:
     config = _tiny_language_model_config()
-    naive_attention(config.transformer.block)
-    assert_cost_matches_torch(
+    tokens = torch.randint(0, 32, (2, 5))
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    traced = cost(
         config,
-        build_input=lambda: torch.randint(0, 32, (2, 5)),
-        run=_language_logits,
-        seq_len=5,
-        batch_size=2,
-        dtype=None,
+        tokens,
+        keywords={
+            "positions": torch.arange(5).expand(2, 5),
+            "cu_seqlens": row_cu_seqlens(2, 5, device=tokens.device),
+        },
     )
+    assert traced.params == params
+    assert_forward_placed(module, tokens, _language_logits)
 
 
 @pytest.mark.parametrize(
@@ -878,7 +908,7 @@ def test_the_language_model_costs_its_stack_and_a_tied_head() -> None:
     [(gathered_board, False), (multi_hot_board, True)],
     ids=["gathered_tied", "multi_hot_untied"],
 )
-def test_the_world_model_costs_the_products_torch_runs(
+def test_the_world_model_is_placed_and_traces(
     board: BoardEmbedding,
     untied: bool,
 ) -> None:
@@ -886,23 +916,13 @@ def test_the_world_model_costs_the_products_torch_runs(
     config.embed_board = board
     if untied:
         config.output_table = Embedding.Config()
-    assert isinstance(config.encoder, FrameEncoder.Config)
-    for stack in (config.encoder.stack, config.decoder.stack, config.transformer):
-        naive_attention(stack.block)
-    # One short episode: the cost counts positions, so a bigger batch adds
-    # only time.
     segment = _segment(2, frames=2, starts=True, terminal=True, seed=1)
     batch = pack_windows([[segment]], t_g=14, s_max=4)
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: batch.kind,
-        run=partial(_packed_loss, batch=batch),
-        seq_len=batch.kind.shape[-1],
-        batch_size=len(batch.kind),
-        frames=len(batch.aux),
-        jobs=len(batch.job_at),
-        dtype=None,
-    )
+    module = config.make()
+    params = sum(p.numel() for p in module.parameters())
+    register_packed_batch()
+    assert cost(config, batch).params == params
+    assert_forward_placed(module, batch.kind, partial(_packed_loss, batch=batch))
 
 
 def test_a_decoder_block_must_keep_its_width() -> None:
@@ -919,51 +939,182 @@ def test_a_decoder_block_needs_its_memory() -> None:
 def test_the_max_attention_logit_is_read_only_after_a_forward() -> None:
     torch.manual_seed(0)
     model = _tiny_language_model_config().make()
-    with pytest.raises(ValueError, match="after a forward"):
+    with pytest.raises(ValueError, match=r"^Read it after a forward\.$"):
         model.transformer.max_attention_logit()
 
 
-def test_the_frame_encoder_counts_its_matrices_over_the_slots_and_pool() -> None:
-    config = FrameEncoder.Config(channels_in=16, num_slots=3)
-    _tiny_local(config.stack)
-    encoder = config.make()
-    matrices = sum(p.numel() for p in encoder.stack.parameters() if p.ndim >= 2)
-    # Three slots and the pooling token.
-    assert encoder.frame_macs() == 4 * matrices > 0
+def test_the_default_global_block_is_the_designs_qwen3_block() -> None:
+    block = GlobalTransformer.Config().block
+    assert isinstance(block, TransformerBlock.Config)
+    assert isinstance(block.ffn, SwiGLU.Config)
+    assert block.ffn.channels_hidden == 3_072
+    assert isinstance(block.attn, VarlenAttention.Config)
+    assert isinstance(block.attn.rope, RoPE.Config)
+    frequencies = block.attn.rope.frequencies
+    assert isinstance(frequencies, HuggingFaceFrequencies.Config)
+    assert frequencies.base == 500_000.0
 
 
-def test_a_cast_stream_adds_its_cast_to_the_local_decoders_cost() -> None:
-    plain = LocalDecoder.Config(channels_in=16, num_slots=3)
-    _tiny_local(plain.stack)
-    cast = plain.copy_tree()
-    cast.cast_stream = to_autocast_dtype
-    priced = [
-        config.finalize().cost(batch_size=2, dtype=None, memory_len=5)
-        for config in (plain, cast)
-    ]
-    # Two jobs of three slots plus their five memory positions, 16 wide, each
-    # cast in forward and its gradient cast back: read and written each way.
-    assert priced[1].sum() - priced[0].sum() == 4 * (2 * 3 + 2 * 5) * 16 * 4
-    assert priced[1]["flops"].sum() == priced[0]["flops"].sum()
+def test_the_language_models_table_draws_from_its_configured_init() -> None:
+    config = _tiny_language_model_config()
+    config.init_weight = nn.init.ones_
+    table = config.make().embedding.weight
+    assert torch.equal(table, torch.ones_like(table))
 
 
-def test_a_cast_stream_adds_its_cast_to_the_frame_encoders_cost() -> None:
-    plain = FrameEncoder.Config(channels_in=16, num_slots=3)
-    _tiny_local(plain.stack)
-    cast = plain.copy_tree()
-    cast.cast_stream = to_autocast_dtype
-    priced = [
-        config.finalize().cost(batch_size=2, dtype=None) for config in (plain, cast)
-    ]
-    # Two frames of three slots and the pooling token, 16 wide, cast as above.
-    assert priced[1].sum() - priced[0].sum() == 4 * (2 * 4) * 16 * 4
-    assert priced[1]["flops"].sum() == priced[0]["flops"].sum()
+def test_the_schema_tables_are_buffers_no_checkpoint_holds() -> None:
+    """They are derived from the schema, so a checkpoint saved without them loads."""
+    # Built here, not copied from the module's cached model: its constructor
+    # registers them.
+    module = _tiny_world_model_config().make()
+    tables = {"cell_offsets", "cell_index", "scalar_rows", "scalar_allowed"}
+    assert tables <= {name for name, _ in module.named_buffers()}
+    assert not tables & module.state_dict().keys()
+
+
+def test_a_schema_of_no_fields_or_slots_has_empty_integer_tables() -> None:
+    empty = dataclasses.replace(
+        small_schema(),
+        cell_fields=(),
+        scalar_names=(),
+        scalar_ranges=(),
+        prefix_names=(),
+        prefix_ranges=(),
+    )
+    tables = schema_tables(empty)
+    assert tables["cell_offsets"].dtype == tables["scalar_rows"].dtype == torch.long
+    assert tables["cell_index"].dtype == torch.long
+    assert tuple(tables["cell_index"].shape) == (0, 0)
+    assert tuple(tables["scalar_rows"].shape) == (0,)
+
+
+def test_each_action_is_scored_from_the_frame_before_it_and_nothing_else_is() -> None:
+    model = _tiny_world_model()
+    # `start`, obs, act, obs, act, then padding: an unfinished episode of 2 decisions.
+    segment = _segment(2, frames=3, starts=True, terminal=False, seed=5)
+    batch = pack_windows([[segment]], t_g=14, s_max=4)
+    with torch.no_grad():
+        _, scored = model.target_terms(batch, model.logits(batch))["action"]
+    assert scored.nonzero().tolist() == [[0, 1], [0, 3]]
+
+
+def test_the_last_column_targets_its_own_rows_first_action() -> None:
+    """The last column is never scored, but its NLL rolls within its own row."""
+    model = _tiny_world_model()
+    batch = _batch()
+    action = batch.action.clone()
+    action[1, 0] = (action[0, 0] + 1) % 43
+    batch = _replace(batch, action=action)
+    with torch.no_grad():
+        logits = model.logits(batch)
+    value, _ = model.target_terms(batch, logits)["action"]
+    expected = torch.nn.functional.cross_entropy(
+        logits.action[:, -1],
+        batch.action[:, 0].long(),
+        reduction="none",
+    )
+    torch.testing.assert_close(value.nll[:, -1], expected)
+
+
+def test_an_action_after_a_non_observation_is_not_scored() -> None:
+    model = _tiny_world_model()
+    batch = _batch()
+    kind = batch.kind.clone()
+    kind[0, 0], kind[0, 1] = Kind.START.value, Kind.ACT.value
+    with torch.no_grad():
+        logits = model.logits(batch)
+    _, scored = model.target_terms(_replace(batch, kind=kind), logits)["action"]
+    assert not scored[0, 0]
+
+
+def test_reward_and_done_are_each_scored_from_their_own_slot() -> None:
+    """Job 1 follows an action; another reward moves its reward's NLL alone."""
+    model = _tiny_world_model()
+    batch = _batch(windows=1)
+    with torch.no_grad():
+        logits = model.logits(batch)
+    reward = batch.job_reward.clone()
+    reward[1] += 1
+    before = model.target_terms(batch, logits)
+    after = model.target_terms(_replace(batch, job_reward=reward), logits)
+    assert not torch.equal(after["reward"][0].nll[1], before["reward"][0].nll[1])
+    assert torch.equal(after["done"][0].nll, before["done"][0].nll)
+
+
+def test_a_decoder_block_adds_each_sublayers_output_to_its_stream() -> None:
+    torch.manual_seed(0)
+    config = DecoderBlock.Config()
+    config.channels_in = 16
+    assert isinstance(config.ffn, SwiGLU.Config)
+    config.ffn.channels_hidden = 32
+    block = config.make()
+    outputs: list[Tensor] = []
+
+    def keep_output(module: nn.Module, args: tuple[object, ...], out: Tensor) -> None:
+        del module, args
+        outputs.append(out)
+
+    for sublayer in (block.attn, block.cross_attn, block.ffn):
+        assert isinstance(sublayer, nn.Module)
+        sublayer.register_forward_hook(keep_output)
+    x = torch.randn(2, 3, 16)
+    out = block(x, memory=torch.randn(2, 5, 16))
+    attended, crossed, fed = outputs
+    assert all(bool(output.any()) for output in outputs)
+    assert torch.equal(out, x + attended + crossed + fed)
+
+
+def test_a_checkpointed_block_asks_its_configured_policy_what_to_store() -> None:
+    asked: list[str] = []
+
+    def recompute_everything(
+        ctx: SelectiveCheckpointContext,
+        op: OpOverload,
+        /,
+        *args: object,
+        **kwargs: object,
+    ) -> CheckpointPolicy:
+        del ctx, args, kwargs
+        asked.append(str(op))
+        return CheckpointPolicy.PREFER_RECOMPUTE
+
+    encoder = FrameEncoder.Config()
+    encoder.channels_in = 16
+    encoding = _first_block(encoder.finalize().stack)
+    assert isinstance(encoding, EncoderBlock.Config)
+    decoding = DecoderBlock.Config()
+    decoding.channels_in = 16
+    for config in (encoding, decoding):
+        config.checkpoint = True
+        asked.clear()
+        config.recompute_policy = recompute_everything
+        block = config.make()
+        x = torch.randn(2, 3, 16, requires_grad=True)
+        block(x, memory=torch.randn(2, 5, 16))
+        assert asked, type(block)
+
+
+def test_keep_attention_stores_every_fused_attention_kernels_output() -> None:
+    ctx = SelectiveCheckpointContext(is_recompute=False)
+    aten = torch.ops.aten
+    for kernel in (
+        aten._scaled_dot_product_cudnn_attention.default,
+        aten._scaled_dot_product_flash_attention.default,
+        aten._scaled_dot_product_efficient_attention.default,
+        aten._scaled_dot_product_flash_attention_for_cpu.default,
+    ):
+        assert keep_attention(ctx, kernel) is CheckpointPolicy.MUST_SAVE, kernel
+    add = aten.add.Tensor
+    assert keep_attention(ctx, add) is CheckpointPolicy.PREFER_RECOMPUTE
 
 
 def test_a_world_model_needs_one_local_width() -> None:
     config = _tiny_world_model_config()
     config.decoder.channels_in = 8
-    with pytest.raises(ValueError, match="share one table, so one width"):
+    with pytest.raises(
+        ValueError,
+        match=r"^The encoder and decoder share one table, so one width\.$",
+    ):
         config.make()
 
 
@@ -974,39 +1125,6 @@ def test_a_world_model_refuses_a_local_prefix_it_cannot_score() -> None:
         config.make()
 
 
-def test_the_action_rows_cost_priml_float32_summed_cross_entropy() -> None:
-    """One more position adds one row of 43 actions: float32 and summed.
-
-    Under a float64 default the rows stay float32: the loss runs on float32
-    logits whatever the default.
-    """
-    schema = small_schema()
-    row = cost(
-        simple_loss.cross_entropy,
-        dtype=torch.float32,
-        channels_out=43,
-        rescale=0,
-    )
-    default = torch.get_default_dtype()
-    torch.set_default_dtype(torch.float64)
-    try:
-        grown = slot_loss_cost(schema, positions=6, jobs=3, num_actions=43)
-        base = slot_loss_cost(schema, positions=5, jobs=3, num_actions=43)
-    finally:
-        torch.set_default_dtype(default)
-    for key, count in row.cells.items():
-        assert grown.cells.get(key, 0) - base.cells.get(key, 0) == count, key
-    assert grown.sum() - base.sum() == row.sum() > 0
-
-
-def test_a_schema_without_cell_fields_costs_no_board_loss() -> None:
-    schema = small_schema()
-    boardless = dataclasses.replace(schema, cell_fields=())
-    with_board = slot_loss_cost(schema, positions=5, jobs=3, num_actions=43)
-    without = slot_loss_cost(boardless, positions=5, jobs=3, num_actions=43)
-    assert 0 < without.sum() < with_board.sum()
-
-
 def test_a_schema_without_a_prefix_feeds_no_prefix_ids() -> None:
     batch = _batch()
     unprefixed = dataclasses.replace(small_schema(), prefix_names=(), prefix_ranges=())
@@ -1015,13 +1133,54 @@ def test_a_schema_without_a_prefix_feeds_no_prefix_ids() -> None:
     assert ids.dtype == torch.int64
 
 
-def test_the_board_embeddings_cost_a_lookup_or_a_one_sided_product() -> None:
-    gathered = cost(gathered_board, rows=6, fields=4, vocab=7, width=5, dtype=None)
-    product = cost(multi_hot_board, rows=6, fields=4, vocab=7, width=5, dtype=None)
-    assert gathered["flops", "matmul"].sum() == 0
-    # Forward, then the table's gradient alone: the multi-hot rows take none.
-    assert product["flops", "matmul"].sum() == 2 * (2 * 6 * 7 * 5)
-    assert gathered.params == product.params == 0
+def test_a_decoder_block_fills_only_the_widths_its_sublayers_left_unset() -> None:
+    class Widths(nn.Module):
+        """A sublayer that infers neither width from the other."""
+
+        class Config(Fig["Widths"]):
+            channels_in: int = -1
+            """Input width."""
+
+            channels_out: int = -1
+            """Output width."""
+
+        def __init__(self, config: Config) -> None:
+            del config
+            super().__init__()
+
+        @override
+        def forward(self, x: Tensor, /, *args: object, **kwargs: object) -> Tensor:
+            del args, kwargs
+            return x
+
+        def reset_parameters(self) -> None:
+            """Own no parameters."""
+
+    config = DecoderBlock.Config()
+    config.channels_in = 16
+    unset, preset = Widths.Config(), Widths.Config()
+    preset.channels_in = 6
+    preset.channels_out = 10
+    config.attn = unset
+    config.ffn = preset
+    config.finalize()
+    assert (config.channels_out, unset.channels_in, unset.channels_out) == (16, 16, 16)
+    assert (preset.channels_in, preset.channels_out) == (6, 10)
+
+
+def test_the_global_rotary_spans_the_head_of_every_listed_block() -> None:
+    config = GlobalTransformer.Config()
+    _tiny_global(config, layers=2)
+    template = config.block
+    assert isinstance(template, TransformerBlock.Config)
+    config.block = [template, template.copy_tree()]
+    config.finalize()
+    assert isinstance(config.block, list)
+    for block in config.block:
+        assert isinstance(block, TransformerBlock.Config)
+        assert isinstance(block.attn, VarlenAttention.Config)
+        assert isinstance(block.attn.rope, RoPE.Config)
+        assert block.attn.rope.channels_head == 4
 
 
 def _oracle_local(batch: PackedBatch, *, frames: Tensor) -> Tensor:
@@ -1204,7 +1363,26 @@ def _decoded_jobs(model: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
     """Run a local decoder on ``(inputs, memory)``, the second job reading the null."""
     assert isinstance(model, LocalDecoder)
     x, memory = inputs
-    return model(x, memory=memory, has_memory=torch.tensor([True, False]))
+    has_memory = torch.tensor([True, False], device=x.device)
+    return model(x, memory=memory, has_memory=has_memory)
+
+
+def _first_block(stack: Transformer.Config) -> TransformerBlock.Config:
+    """Return a finalized stack's first block, at priml's block class."""
+    block = stack.block[0] if isinstance(stack.block, list) else stack.block
+    assert isinstance(block, TransformerBlock.Config)
+    return block
+
+
+def _one_segment_per_row(model: nn.Module, x: Tensor) -> Tensor:
+    """Run a varlen module on ``[rows, length, C]`` inputs, one segment per row."""
+    assert isinstance(model, GlobalTransformer | VarlenAttention)
+    rows, length = x.shape[:2]
+    return model(
+        x,
+        positions=torch.arange(length, device=x.device).expand(rows, length),
+        cu_seqlens=row_cu_seqlens(rows, length, device=x.device),
+    )
 
 
 def _language_logits(model: nn.Module, tokens: Tensor) -> Tensor:
@@ -1220,10 +1398,9 @@ def _language_logits(model: nn.Module, tokens: Tensor) -> Tensor:
 
 
 def _packed_loss(model: nn.Module, inputs: Tensor, *, batch: PackedBatch) -> Tensor:
-    """Return ``model``'s loss on ``batch``; ``inputs`` only stands in for it."""
-    del inputs
+    """Return ``model``'s loss on ``batch``, moved to where ``inputs`` lives."""
     assert isinstance(model, WorldModel)
-    return model(batch).loss
+    return model(batch.to(inputs.device)).loss
 
 
 if __name__ == "__main__":

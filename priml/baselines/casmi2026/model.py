@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import KW_ONLY, dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Self, TypedDict, cast, override
 
@@ -19,18 +19,8 @@ import numpy as np
 import torch
 
 from priml.baselines.casmi2026.isolated import SIMULATOR_HYDROGEN_MASS
-from priml.cost import (
-    Cost,
-    cost,
-    elementwise_cost,
-    matmul_cost,
-    nbytes,
-    reduction_cost,
-    resolve_dtype,
-    traffic,
-)
 from priml.model.attention.attention import Attention, AttentionProjections
-from priml.model.attention.kernel import SdpaFused, attention_kernel_cost
+from priml.model.attention.kernel import SdpaFused
 from priml.model.custom_types import (
     AttentionKernel,
     ChannelsInOutConfig,
@@ -152,43 +142,6 @@ class PeakAttention(nn.Module):
             self.channels_in = self.channels_out = self.attention.channels_in
             return self
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count shared attention and residual dropout without a decoding cache.
-
-            Args:
-              seq_len: Peak tokens per spectrum.
-              batch_size: Spectra per invocation.
-              dtype: Activation dtype; None uses the torch default.
-              **kwargs: Shape and policy messages forwarded to both children.
-
-            Returns:
-              execution: Complete attention and residual-dropout cost.
-
-            """
-            return replace(
-                cost(
-                    self.attention,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                ),
-                bytes_state=0,
-            ) + cost(
-                self.drop,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.attention = config.attention.make()
@@ -245,50 +198,6 @@ class SinEmb(nn.Module):
 
         power: float = 1.0
         """Exponent on the unit-interval wavelength coordinates."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count angle multiplication and both sinusoidal branches and their adjoints.
-
-            Args:
-              seq_len: Scalar masses per spectrum.
-              batch_size: Spectra in the invocation.
-              dtype: Operand dtype; None uses torch's default.
-              **kwargs: Unread cost bus.
-
-            Returns:
-              execution: Complete primal/adjoint cost and persistent wavelength bytes.
-
-            """
-            del kwargs
-            half = self.channels_out // 2
-            rows = seq_len * batch_size
-            return (
-                elementwise_cost(
-                    primal=3 * rows * half,
-                    adjoint=7 * rows * half,
-                    channels=half,
-                    rows=rows,
-                    inputs=3,
-                    outputs=4,
-                    adjoint_inputs=8,
-                    adjoint_outputs=4,
-                    dtype=dtype,
-                )
-                + reduction_cost(
-                    input_elements=rows * half,
-                    output_groups=rows,
-                    dtype=dtype,
-                    phase="adjoint",
-                )
-                + Cost(bytes_state=nbytes(half, None))
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -420,95 +329,6 @@ class FPNet(ReleasedModel):
 
         head_elements: SwiGLU.Config = field(default_factory=element_head)
         """Element counts from the global token and the mean peak token."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count every embedding, global token, transformer and both prediction heads.
-
-            Args:
-              seq_len: Peak slots before prepending the global token.
-              batch_size: Spectra in the invocation.
-              dtype: Operand dtype; None uses torch's default.
-              **kwargs: Cost bus forwarded to the model's children.
-
-            Returns:
-              execution: Full fingerprint and element-head primal/adjoint cost.
-
-            """
-            width = self.channels_hidden
-            context = self.gl.channels_in
-            rows = seq_len * batch_size
-            total = cost(
-                self.block,
-                seq_len=seq_len + 1,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ).tile(self.num_layers, copies=self.num_layers) + cost(
-                self.norm,
-                seq_len=seq_len + 1,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-            for child, positions in (
-                (self.mz_emb, seq_len),
-                (self.nl_emb, seq_len),
-                (self.prec_emb, 1),
-                (self.ce_emb, 1),
-                (self.adduct, 1),
-                (self.int_emb, seq_len),
-                (self.pk, seq_len),
-                (self.gl, 1),
-                (self.head, 1),
-                (self.head_elements, 1),
-            ):
-                total += cost(
-                    child,
-                    seq_len=positions,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-            selected = 2 * (
-                3 * rows * width
-                + batch_size * context
-                + batch_size * (seq_len + 1) * width
-            )
-            return (
-                total
-                + elementwise_cost(
-                    primal=3 * rows + 4 * batch_size + batch_size * width,
-                    adjoint=4 * rows + 4 * batch_size + batch_size * width,
-                    channels=1,
-                    rows=rows,
-                    inputs=5,
-                    outputs=4,
-                    dtype=dtype,
-                )
-                + traffic("primal", kernel="selection", elements=selected, dtype=dtype)
-                + traffic("adjoint", kernel="selection", elements=selected, dtype=dtype)
-                + reduction_cost(
-                    input_elements=rows * (width + 1),
-                    output_groups=batch_size * (width + 1),
-                    dtype=dtype,
-                )
-                + elementwise_cost(
-                    primal=rows * width + batch_size * (width + 1),
-                    adjoint=3 * rows * width,
-                    channels=width,
-                    rows=rows,
-                    inputs=3,
-                    outputs=2,
-                    dtype=dtype,
-                )
-            )
 
         @override
         def finalize(self) -> Self:
@@ -820,75 +640,6 @@ class FourierFeatures(nn.Module):
         channels_out: int = -1
         """Derived concatenated cosine and sine width."""
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Price the fixed basis with an input-only matrix adjoint.
-
-            Args:
-              seq_len: Scalar masses per example.
-              batch_size: Examples in the invocation.
-              dtype: Input dtype before the explicit precision promotion.
-              **kwargs: Unused surrounding cost arguments.
-
-            Returns:
-              execution: Scaling, frozen matrix expansion, trig features and buffer.
-
-            """
-            del kwargs
-            rows = seq_len * batch_size
-            width = self.num_fractional + self.num_integer
-            precise = (
-                torch.float64
-                if resolve_dtype(dtype) == torch.float64
-                else torch.float32
-            )
-            product = matmul_cost(
-                channels_in=1,
-                channels_out=width,
-                rows=rows,
-                weight=False,
-                dtype=precise,
-            ).only("primal")
-            return (
-                product
-                + product.relabel("adjoint")
-                + Cost(bytes_state=nbytes(width, torch.get_default_dtype()))
-                + elementwise_cost(
-                    primal=rows,
-                    adjoint=rows,
-                    channels=1,
-                    rows=rows,
-                    dtype=precise,
-                )
-                + elementwise_cost(
-                    primal=2 * rows * width,
-                    adjoint=6 * rows * width,
-                    channels=width,
-                    rows=rows,
-                    outputs=2,
-                    adjoint_inputs=3,
-                    dtype=precise,
-                )
-                + traffic(
-                    "primal",
-                    kernel="selection",
-                    elements=4 * rows * width,
-                    dtype=precise,
-                )
-                + traffic(
-                    "adjoint",
-                    kernel="selection",
-                    elements=4 * rows * width,
-                    dtype=precise,
-                )
-            )
-
         @override
         def finalize(self) -> Self:
             self.channels_out = 2 * (self.num_fractional + self.num_integer)
@@ -920,10 +671,6 @@ class DreamKernel(nn.Module):
 
         kernel: Makeable[AttentionKernel] = field(default_factory=SdpaFused.Config)
         """Shared sequence/head kernel, including its independent implementation."""
-
-        def cost(self, **kwargs: object) -> Cost:
-            """Delegate the projected head geometry to the configured kernel."""
-            return cost(self.kernel, **kwargs)
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -1016,89 +763,6 @@ class DreamAttention(nn.Module):
             self.channels_in = self.channels_out = self.attention.channels_in
             return self
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Compose projection precision and the explicitly promoted masked kernel.
-
-            Args:
-              seq_len: Spectral tokens per example.
-              batch_size: Spectra in the invocation.
-              dtype: Projection activation dtype.
-              **kwargs: Unused surrounding cost arguments.
-
-            Returns:
-              execution: Complete attention without an unused decoding cache.
-
-            """
-            del kwargs
-            attention = self.attention
-            kernel_dtype = (
-                dtype
-                if self.precision.dtype is None
-                else torch.promote_types(resolve_dtype(dtype), self.precision.dtype)
-            )
-            elements = (
-                batch_size * seq_len * attention.num_heads * attention.channels_head
-            )
-            total = (
-                AttentionProjections.Config.cost(
-                    attention,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-                + cost(
-                    self.precision,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    num_heads=attention.num_heads,
-                    channels_head=attention.channels_head,
-                    channels_v_head=attention.channels_head,
-                    dropout_p=attention.dropout,
-                    dtype=kernel_dtype,
-                )
-                + elementwise_cost(
-                    primal=0,
-                    adjoint=0,
-                    channels=attention.num_heads * attention.channels_head,
-                    rows=batch_size * seq_len,
-                    dtype=dtype,
-                )
-                + traffic(
-                    "primal",
-                    kernel="elementwise",
-                    elements=batch_size * seq_len,
-                    dtype=torch.bool,
-                )
-                + cost(
-                    self.dropout,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                )
-            )
-            if resolve_dtype(kernel_dtype) != resolve_dtype(dtype):
-                for phase in ("primal", "adjoint"):
-                    total += traffic(
-                        phase,
-                        kernel="elementwise",
-                        elements=4 * elements,
-                        dtype=dtype,
-                    )
-                    total += traffic(
-                        phase,
-                        kernel="elementwise",
-                        elements=4 * elements,
-                        dtype=kernel_dtype,
-                    )
-            return total
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.attention = config.attention.make()
@@ -1146,18 +810,6 @@ class DreamFFN(nn.Module):
 
         init_final: InitFn = field(default_factory=WidthNormal)
         """Second initialization applied to both projection weights."""
-
-        def cost(self, **kwargs: object) -> Cost:
-            """Delegate the complete invocation to the feed-forward.
-
-            Args:
-              **kwargs: Whole sequence geometry and activation dtype.
-
-            Returns:
-              execution: Both projections and the expanded hidden operations.
-
-            """
-            return cost(self.ffn, **kwargs)
 
         @override
         def finalize(self) -> Self:
@@ -1277,112 +929,6 @@ class DreamBackbone(nn.Module):
 
         checkpoint_fourier: bool = True
         """Recompute each Fourier chunk during gradient-enabled training."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Price every Fourier chunk with one shared parameter and buffer owner.
-
-            Args:
-              seq_len: Peak and precursor tokens per spectrum.
-              batch_size: Spectra in the invocation.
-              dtype: Peak-projection activation dtype.
-              **kwargs: Additional encoder cost arguments.
-
-            Returns:
-              execution: Complete backbone; checkpoint recomputation is excluded
-                under Priml's ordinary MFU cost convention.
-
-            """
-            rows = batch_size * seq_len
-            precise = (
-                torch.float64
-                if resolve_dtype(dtype) == torch.float64
-                else torch.float32
-            )
-            chunk_size = rows if self.chunk_size is None else self.chunk_size
-            total = Cost()
-            for start in range(0, rows, chunk_size):
-                chunk = min(chunk_size, rows - start)
-                piece = cost(
-                    self.basis,
-                    seq_len=chunk,
-                    batch_size=1,
-                    dtype=precise,
-                ) + cost(self.fourier, seq_len=chunk, batch_size=1, dtype=precise)
-                if start:
-                    total += replace(piece, params=0, params_active=0, bytes_state=0)
-                    total += elementwise_cost(
-                        primal=0,
-                        adjoint=piece.params,
-                        channels=piece.params,
-                        rows=1,
-                        dtype=precise,
-                    )
-                else:
-                    total += piece
-            width = self.channels_peak + self.channels_fourier
-            bus = {
-                **kwargs,
-                "seq_len": seq_len,
-                "batch_size": batch_size,
-                "dtype": dtype,
-            }
-            return (
-                total
-                + cost(self.peak, **bus)
-                + cost(self.encoder, **bus)
-                + elementwise_cost(
-                    primal=2 * rows + batch_size * width + rows,
-                    adjoint=2 * rows + batch_size * width + rows,
-                    channels=2,
-                    rows=rows,
-                    dtype=precise,
-                )
-                + reduction_cost(
-                    input_elements=rows * self.channels_fourier,
-                    output_groups=rows,
-                    dtype=precise,
-                )
-                + traffic(
-                    "adjoint",
-                    kernel="reduction",
-                    elements=rows * (self.channels_fourier + 1),
-                    dtype=precise,
-                )
-                + traffic(
-                    "primal",
-                    kernel="selection",
-                    elements=2
-                    * (rows + rows * self.channels_fourier + 2 * rows * width),
-                    dtype=precise,
-                )
-                + traffic(
-                    "adjoint",
-                    kernel="selection",
-                    elements=2
-                    * (rows + rows * self.channels_fourier + 2 * rows * width),
-                    dtype=precise,
-                )
-                + elementwise_cost(
-                    primal=0,
-                    adjoint=0,
-                    channels=seq_len,
-                    rows=rows,
-                    dtype=precise,
-                )
-                + traffic(
-                    "primal",
-                    kernel="elementwise",
-                    elements=rows * (seq_len + 1),
-                    dtype=torch.bool,
-                )
-            )
 
         @override
         def finalize(self) -> Self:
@@ -1549,136 +1095,6 @@ class DreamsFP(ReleasedModel):
 
         elements: Sequential.Config = field(default_factory=element_mlp)
         """Element head with GELU."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Price raw peak preparation, conditioning, backbone and both heads.
-
-            Args:
-              seq_len: Raw peak slots before intensity selection.
-              batch_size: Spectra in the invocation.
-              dtype: Model activation dtype.
-              **kwargs: Additional backbone cost arguments.
-
-            Returns:
-              execution: Complete fingerprint and element prediction invocation.
-
-            """
-            raw = batch_size * seq_len
-            kept = batch_size * min(seq_len, self.max_peaks)
-            tokens = self.max_peaks + 1
-            rows = batch_size * tokens
-            width = self.backbone.channels_fourier + self.backbone.channels_peak
-            scalar = {"seq_len": 1, "batch_size": batch_size, "dtype": dtype}
-            total = (
-                cost(self.adduct, **scalar)
-                + cost(self.polarity, **scalar)
-                + cost(self.ce, **scalar)
-                + cost(self.condition, **scalar)
-                + cost(
-                    self.backbone,
-                    seq_len=tokens,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + cost(self.head, **scalar)
-                + cost(self.elements, **scalar)
-            )
-            return (
-                total
-                + elementwise_cost(
-                    primal=2 * batch_size * width
-                    + batch_size * (self.ce.channels_out + 2),
-                    adjoint=2 * batch_size * width
-                    + batch_size * (self.ce.channels_out + 2),
-                    channels=width,
-                    rows=batch_size,
-                    inputs=3,
-                    dtype=dtype,
-                )
-                + traffic(
-                    "primal",
-                    kernel="sort",
-                    elements=raw + kept,
-                    dtype=torch.float32,
-                )
-                + traffic("primal", kernel="sort", elements=kept, dtype=torch.int64)
-                + traffic(
-                    "adjoint",
-                    kernel="selection",
-                    elements=raw + kept,
-                    dtype=torch.float32,
-                )
-                + traffic(
-                    "primal",
-                    kernel="selection",
-                    elements=2 * raw + 4 * kept + 4 * rows,
-                    dtype=torch.float32,
-                )
-                + traffic(
-                    "adjoint",
-                    kernel="selection",
-                    elements=2 * raw + 4 * kept + 4 * rows,
-                    dtype=torch.float32,
-                )
-                + elementwise_cost(
-                    primal=raw + 2 * kept,
-                    adjoint=2 * raw + 3 * kept,
-                    channels=1,
-                    rows=max(1, raw),
-                    dtype=torch.float32,
-                )
-                + elementwise_cost(
-                    primal=batch_size + kept,
-                    adjoint=0,
-                    channels=1,
-                    rows=batch_size + kept,
-                    dtype=torch.float64,
-                )
-                + traffic(
-                    "primal",
-                    kernel="elementwise",
-                    elements=3 * raw + kept + rows,
-                    dtype=torch.bool,
-                )
-                + reduction_cost(
-                    input_elements=kept,
-                    output_groups=batch_size,
-                    dtype=torch.float32,
-                )
-                + reduction_cost(
-                    input_elements=rows * (width + 1),
-                    output_groups=batch_size * (width + 1),
-                    dtype=dtype,
-                )
-                + elementwise_cost(
-                    primal=rows * width + batch_size * width,
-                    adjoint=3 * rows * width + 2 * batch_size * width,
-                    channels=width,
-                    rows=rows,
-                    inputs=3,
-                    dtype=dtype,
-                )
-                + traffic(
-                    "primal",
-                    kernel="selection",
-                    elements=4 * batch_size * width,
-                    dtype=dtype,
-                )
-                + traffic(
-                    "adjoint",
-                    kernel="selection",
-                    elements=4 * batch_size * width,
-                    dtype=dtype,
-                )
-            )
 
         @override
         def finalize(self) -> Self:
@@ -2166,131 +1582,6 @@ class FormulaEncoding(nn.Module):
             self.extra.channels_out = self.channels_out
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            num_elements: int,
-            oversized: int,
-            normal_rows: int,
-            counts_dtype: torch.dtype = torch.int64,
-            **kwargs: object,
-        ) -> Cost:
-            """Count masked formula gathers, frozen storage and the learned-token VJP.
-
-            Args:
-              seq_len: Formula rows per example.
-              batch_size: Examples represented by these formula rows.
-              dtype: Outer activation dtype; table/output dtypes are explicit here.
-              num_elements: Element-count entries in each formula.
-              oversized: Actual entries at or above max_count in this invocation.
-              normal_rows: Actual distinct ordinary table rows selected by counts.
-              counts_dtype: Storage dtype of the mutable input counts.
-              **kwargs: Cost metadata forwarded to the learned token.
-
-            Returns:
-              execution: Frozen table ownership, selection traffic and token adjoint.
-
-            Raises:
-              ValueError: Oversized entries exceed the supplied input geometry.
-                Normal rows cannot fit the ordinary entries and fixed table.
-
-            """
-            del dtype
-            entries = seq_len * batch_size * num_elements
-            if oversized < 0 or oversized > entries:
-                raise ValueError(
-                    "oversized must be between zero and the count entries.",
-                )
-            width = self.channels_out
-            ordinary = entries - oversized
-            if normal_rows < (1 if ordinary else 0) or normal_rows > min(
-                ordinary,
-                self.max_count,
-            ):
-                raise ValueError("Normal rows must fit ordinary counts and the table.")
-            output_dtype = resolve_dtype(None)
-            token_dtype = resolve_dtype(self.extra.dtype)
-            token = cost(
-                self.extra,
-                seq_len=oversized,
-                batch_size=1,
-                dtype=token_dtype,
-                **kwargs,
-            )
-            token = replace(token, params_active=width if oversized else 0)
-            total = (
-                token
-                # The absolute-sine table is a frozen Parameter, not a buffer;
-                # constructor sin/abs work is not repeated by a lookup.
-                + Cost(params=self.max_count * width, params_active=normal_rows * width)
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=3 * ordinary * width,
-                    dtype=torch.float32,
-                )
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=oversized * width,
-                    dtype=token_dtype,
-                )
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=entries * width,
-                    dtype=output_dtype,
-                )
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=entries + 6 * oversized,
-                    dtype=counts_dtype,
-                )
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=3 * ordinary + 4 * oversized,
-                    dtype=torch.int64,
-                )
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=11 * entries,
-                    dtype=torch.bool,
-                )
-                + traffic(
-                    "adjoint",
-                    "selection",
-                    elements=2 * oversized * width,
-                    dtype=output_dtype,
-                )
-                + traffic("adjoint", "selection", elements=entries, dtype=torch.bool)
-            )
-            if counts_dtype != torch.int64:
-                total += traffic(
-                    "primal",
-                    "selection",
-                    elements=entries,
-                    dtype=counts_dtype,
-                ) + traffic("primal", "selection", elements=entries, dtype=torch.int64)
-            if token_dtype != output_dtype:
-                total += traffic(
-                    "adjoint",
-                    "selection",
-                    elements=oversized * width,
-                    dtype=output_dtype,
-                ) + traffic(
-                    "adjoint",
-                    "selection",
-                    elements=oversized * width,
-                    dtype=token_dtype,
-                )
-            return total
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.config = config
@@ -2375,162 +1666,6 @@ class GraphConditions(nn.Module):
             )
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            adduct_rows: int,
-            instrument_rows: int,
-            missing_collision: bool,
-            input_requires_grad: bool = True,
-            index_dtype: torch.dtype = torch.int64,
-            **kwargs: object,
-        ) -> Cost:
-            """Count frozen physical tables and missing-aware collision sinusoids.
-
-            Args:
-              seq_len: Graph-condition rows per example.
-              batch_size: Examples represented by the flattened condition rows.
-              dtype: Collision-energy input dtype; None uses Torch's default.
-              adduct_rows: Actual distinct selected adduct rows in this invocation.
-              instrument_rows: Actual distinct selected instrument rows.
-              missing_collision: Whether any collision feature selects missing context.
-              input_requires_grad: Differentiate collision energy, not frozen tables.
-              index_dtype: Input storage dtype of adduct and instrument identities.
-              **kwargs: Unread outer cost metadata.
-
-            Returns:
-              execution: Frozen parameter ownership and complete condition arithmetic.
-
-            Raises:
-              ValueError: Distinct rows cannot fit the batch or declared tables.
-
-            """
-            del kwargs
-            rows = seq_len * batch_size
-            adducts = len(self.adduct_groups)
-            modes = len({mode for groups in self.adduct_groups for mode in groups})
-            minimum = 1 if rows else 0
-            if (
-                adduct_rows < minimum
-                or adduct_rows > min(rows, adducts)
-                or instrument_rows < minimum
-                or instrument_rows > min(rows, self.num_instruments)
-            ):
-                raise ValueError(
-                    "Distinct condition rows must fit the batch and tables.",
-                )
-            identity_width = adducts + modes + self.num_instruments
-            half = self.collision_channels // 2
-            collision = 2 * rows * half
-            default_dtype = resolve_dtype(None)
-            input_dtype = resolve_dtype(dtype)
-            phase_dtype = torch.promote_types(input_dtype, default_dtype)
-            output_dtype = torch.promote_types(phase_dtype, torch.float32)
-            total = (
-                Cost(
-                    params=adducts * (adducts + modes)
-                    + half
-                    + self.collision_channels
-                    + self.num_instruments**2,
-                    params_active=adduct_rows * (adducts + modes)
-                    + instrument_rows * self.num_instruments
-                    + (half if rows else 0)
-                    + (self.collision_channels if missing_collision else 0),
-                )
-                + traffic("primal", "elementwise", elements=rows, dtype=input_dtype)
-                + traffic(
-                    "primal",
-                    "elementwise",
-                    elements=half + self.collision_channels,
-                    dtype=default_dtype,
-                )
-                + traffic(
-                    "primal",
-                    "elementwise",
-                    elements=5 * rows * half + 3 * collision,
-                    flops=3 * rows * half + collision,
-                    dtype=phase_dtype,
-                )
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=3 * rows * identity_width,
-                    dtype=torch.float32,
-                )
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=3 * collision,
-                    dtype=phase_dtype,
-                )
-                + traffic(
-                    "primal",
-                    "selection",
-                    elements=rows * self.channels_out,
-                    dtype=output_dtype,
-                )
-                + traffic("primal", "selection", elements=2 * rows, dtype=torch.int64)
-                + traffic(
-                    "primal",
-                    "elementwise",
-                    elements=2 * collision,
-                    dtype=torch.bool,
-                )
-            )
-            if index_dtype != torch.int64:
-                total += traffic(
-                    "primal",
-                    "selection",
-                    elements=2 * rows,
-                    dtype=index_dtype,
-                ) + traffic("primal", "selection", elements=2 * rows, dtype=torch.int64)
-            if input_requires_grad:
-                # Only CE is differentiable: categorical indices and every
-                # physical table are frozen. Broadcasting CE reduces half waves.
-                total += (
-                    traffic(
-                        "adjoint",
-                        "elementwise",
-                        elements=17 * rows * half + 2 * collision,
-                        flops=7 * rows * half + collision,
-                        dtype=phase_dtype,
-                    )
-                    + traffic(
-                        "adjoint",
-                        "elementwise",
-                        elements=half,
-                        dtype=default_dtype,
-                    )
-                    + traffic(
-                        "adjoint",
-                        "elementwise",
-                        elements=collision,
-                        dtype=torch.bool,
-                    )
-                    + reduction_cost(
-                        input_elements=rows * half,
-                        output_groups=rows,
-                        dtype=phase_dtype,
-                        phase="adjoint",
-                    )
-                )
-                if input_dtype != phase_dtype:
-                    total += traffic(
-                        "adjoint",
-                        "elementwise",
-                        elements=rows,
-                        dtype=phase_dtype,
-                    ) + traffic(
-                        "adjoint",
-                        "elementwise",
-                        elements=rows,
-                        dtype=input_dtype,
-                    )
-            return total
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         modes = len({mode for groups in config.adduct_groups for mode in groups})
@@ -2595,89 +1730,6 @@ class PackedAttention(nn.MultiheadAttention):
         )
         """Shared attention geometry and source-ordered projection initialization."""
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            memory_len: int = -1,
-            **kwargs: object,
-        ) -> Cost:
-            """Price packed self-attention or Torch's sliced cross projections.
-
-            Args:
-              seq_len: Query positions per example.
-              batch_size: Examples in the invocation.
-              dtype: Projection and attention operand dtype.
-              memory_len: Key/value positions; negative denotes self-attention.
-              **kwargs: Additional child cost arguments.
-
-            Returns:
-              execution: Complete projections and dense attention, without a cache.
-
-            """
-            projection = self.projections
-            width = projection.channels_in
-            memory = seq_len if memory_len < 0 else memory_len
-            if memory_len < 0:
-                total = cost(
-                    projection,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-            else:
-                assert isinstance(projection.proj_qkv, Linear.Config)
-                total = (
-                    matmul_cost(
-                        channels_in=width,
-                        channels_out=width,
-                        rows=batch_size * seq_len,
-                        bias=projection.proj_qkv.bias,
-                        dtype=dtype,
-                    )
-                    + matmul_cost(
-                        channels_in=width,
-                        channels_out=2 * width,
-                        rows=batch_size * memory,
-                        bias=projection.proj_qkv.bias,
-                        dtype=dtype,
-                    )
-                    + cost(
-                        projection.proj_out,
-                        seq_len=seq_len,
-                        batch_size=batch_size,
-                        dtype=dtype,
-                        **kwargs,
-                    )
-                )
-            return (
-                total
-                + attention_kernel_cost(
-                    seq_len=memory,
-                    rows=seq_len,
-                    batch_size=batch_size,
-                    num_heads=projection.num_heads,
-                    channels_head=projection.channels_head,
-                    dropout_p=projection.dropout,
-                    dtype=dtype,
-                )
-                + traffic(
-                    "primal",
-                    kernel="selection",
-                    elements=2 * batch_size * width * (seq_len + 2 * memory),
-                    dtype=dtype,
-                )
-                + traffic(
-                    "adjoint",
-                    kernel="selection",
-                    elements=2 * batch_size * width * (seq_len + 2 * memory),
-                    dtype=dtype,
-                )
-            )
-
     def __init__(self, config: Config) -> None:
         nn.Module.__init__(self)
         cfg = config.projections
@@ -2741,53 +1793,6 @@ class LayerSettings:
         )
         """Rectify the expanded hidden activations."""
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            memory_len: int = -1,
-            **kwargs: object,
-        ) -> Cost:
-            """Compose the encoder's attention, FFN and two residual normalizations.
-
-            Args:
-              seq_len: Positions per example.
-              batch_size: Examples in the invocation.
-              dtype: Floating operand dtype.
-              memory_len: Memory geometry reserved for the decoder override.
-              **kwargs: Additional child cost arguments.
-
-            Returns:
-              execution: Every encoder leaf and residual operation.
-
-            """
-            del memory_len
-            bus = {
-                **kwargs,
-                "seq_len": seq_len,
-                "batch_size": batch_size,
-                "dtype": dtype,
-            }
-            return (
-                cost(self.attention, **bus)
-                + cost(self.expand, **bus)
-                + cost(self.activation, channels=self.expand.channels_out, **bus)
-                + cost(self.dropout, channels=self.expand.channels_out, **bus)
-                + cost(self.contract, **bus)
-                + cost(self.norm, **bus).tile(2, copies=2)
-                + cost(self.dropout, channels=self.channels_in, **bus).tile(2)
-                + elementwise_cost(
-                    primal=2 * batch_size * seq_len * self.channels_in,
-                    adjoint=2 * batch_size * seq_len * self.channels_in,
-                    channels=self.channels_in,
-                    rows=batch_size * seq_len,
-                    inputs=2,
-                    dtype=dtype,
-                )
-            )
-
         @override
         def finalize(self) -> Self:
             self.attention.projections.channels_in = self.norm.channels_in = (
@@ -2825,60 +1830,6 @@ class Decoder(nn.TransformerDecoderLayer):
     class Config(Makes["Decoder"], LayerSettings.Config, kw_only=False):
         """Use the encoder geometry for two independently initialized attentions."""
 
-        @override
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            memory_len: int = -1,
-            **kwargs: object,
-        ) -> Cost:
-            """Add the decoder's independent cross-attention residual.
-
-            Args:
-              seq_len: Target positions per example.
-              batch_size: Examples in the invocation.
-              dtype: Floating operand dtype.
-              memory_len: Memory positions; negative uses the target length.
-              **kwargs: Additional child cost arguments.
-
-            Returns:
-              execution: Self/cross attention, FFN and three residual norms.
-
-            """
-            bus = {
-                **kwargs,
-                "seq_len": seq_len,
-                "batch_size": batch_size,
-                "dtype": dtype,
-            }
-            return (
-                super().cost(
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    memory_len=-1,
-                    **kwargs,
-                )
-                + cost(
-                    self.attention,
-                    memory_len=seq_len if memory_len < 0 else memory_len,
-                    **bus,
-                )
-                + cost(self.norm, **bus)
-                + cost(self.dropout, channels=self.channels_in, **bus)
-                + elementwise_cost(
-                    primal=batch_size * seq_len * self.channels_in,
-                    adjoint=batch_size * seq_len * self.channels_in,
-                    channels=self.channels_in,
-                    rows=batch_size * seq_len,
-                    inputs=2,
-                    dtype=dtype,
-                )
-            )
-
     def __init__(self, config: Config) -> None:
         nn.Module.__init__(self)
         self.self_attn = config.attention.make()
@@ -2915,72 +1866,6 @@ class Slots(nn.Module):
 
         decoder: Decoder.Config = field(default_factory=Decoder.Config)
         """Decoder geometry and Priml leaf configurations."""
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            root_len: int = 1,
-            **kwargs: object,
-        ) -> Cost:
-            """Price every retained decoder output and the shared learned query table.
-
-            Args:
-              seq_len: Padded atom positions, excluding root tokens.
-              batch_size: Graphs in the invocation.
-              dtype: Floating operand dtype.
-              root_len: Root tokens concatenated before atoms.
-              **kwargs: Additional decoder cost arguments.
-
-            Returns:
-              execution: All decoder layers, query ownership and stack traffic.
-
-            """
-            width = self.decoder.channels_in
-            memory = seq_len + root_len
-            queries = self.count * width
-            return (
-                cost(
-                    self.decoder,
-                    seq_len=self.count,
-                    memory_len=memory,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                ).tile(self.num_layers, copies=self.num_layers)
-                + Cost(params=queries, params_active=queries)
-                + reduction_cost(
-                    input_elements=batch_size * queries,
-                    output_groups=queries,
-                    dtype=dtype,
-                    phase="adjoint",
-                )
-                + elementwise_cost(
-                    primal=0,
-                    adjoint=max(0, self.num_layers - 1) * batch_size * memory * width,
-                    channels=memory * width,
-                    rows=batch_size,
-                    dtype=dtype,
-                )
-                + traffic(
-                    "primal",
-                    kernel="selection",
-                    elements=2
-                    * batch_size
-                    * (memory * width + self.num_layers * queries),
-                    dtype=dtype,
-                )
-                + traffic(
-                    "adjoint",
-                    kernel="selection",
-                    elements=2
-                    * batch_size
-                    * (memory * width + self.num_layers * queries),
-                    dtype=dtype,
-                )
-            )
 
         @override
         def finalize(self) -> Self:
@@ -3661,19 +2546,6 @@ class FragmentKernel(nn.Module):
     class Config(Fig["FragmentKernel"]):
         """Use the source query-scaling and padding arithmetic."""
 
-        @classmethod
-        def cost(cls, **kwargs: object) -> Cost:
-            """Use the shared two-product logical attention accounting.
-
-            Args:
-              **kwargs: Complete geometry and dtype from the projection owner.
-
-            Returns:
-              execution: Shared attention-kernel cost.
-
-            """
-            return cost(SdpaFused.Config(), **kwargs)
-
     def __init__(self, config: Config) -> None:
         del config
         super().__init__()
@@ -3890,42 +2762,6 @@ class MoleculeMLP(nn.Module):
             self.output.channels_out = self.channels_out
             return super().finalize()
 
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Compose only the two registered affine paths and hidden operations.
-
-            Args:
-              seq_len: Feature rows per example.
-              batch_size: Examples in this invocation.
-              dtype: Floating operand dtype; None uses Torch's default.
-              **kwargs: Cost metadata forwarded to the executed children.
-
-            Returns:
-              execution: Hidden affine/ReLU/dropout and output affine cost.
-
-            """
-            # The discarded affine consumes initialization draws but is neither
-            # registered nor executed, so it owns no invocation parameters.
-            return cost(
-                self.hidden,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ) + cost(
-                self.output,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            )
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.hidden: Sequential = config.hidden.make()
@@ -4015,44 +2851,6 @@ class MoleculeEncoder(nn.Module):
             self.projection.channels_out = self.channels_out
             self.messages.channels_hidden = self.channels_out
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            edge_counts: tuple[int, ...],
-            **kwargs: object,
-        ) -> Cost:
-            """Compose prepared-feature projection and topology-sized shared messages.
-
-            Args:
-              seq_len: Packed real nodes per example, not padded atom slots.
-              batch_size: Examples represented by the packed node rows.
-              dtype: Floating operand dtype; None uses Torch's default.
-              edge_counts: Actual whole-invocation directed edges per declared type.
-              **kwargs: Cost metadata forwarded to the executed children.
-
-            Returns:
-              execution: One owned projection and the recurrent message composition.
-
-            """
-            return cost(
-                self.projection,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                **kwargs,
-            ) + cost(
-                self.messages,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                dtype=dtype,
-                edge_counts=edge_counts,
-                channels=self.channels_out,
-                **kwargs,
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

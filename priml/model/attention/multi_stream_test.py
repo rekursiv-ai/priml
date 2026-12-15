@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast, override
 from unittest.mock import Mock
+
+import sys
 
 from configgle import Makes, PartialConfig
 from torch import Tensor, nn
@@ -14,11 +15,10 @@ from torch import Tensor, nn
 import pytest
 import torch
 
-from priml.cost import Cost, cost
+from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.attention.attention import Attention, AttentionProjections
-from priml.model.attention.flash4 import Flash4Attention
-from priml.model.attention.kernel import SdpaFused, SdpaNaive, attention_kernel_cost
+from priml.model.attention.kernel import SdpaFused, SdpaNaive
 from priml.model.attention.kvcache import (
     KVCache,  # Used in preallocated cache test.
 )
@@ -30,7 +30,7 @@ from priml.testing.bfb import (
     bfb_devices,
     host_agnostic_numerics,
 )
-from priml.testing.cost import assert_cost_matches_torch
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -375,6 +375,65 @@ def test_multi_stream_cache_defaults_to_the_block_device_and_dtype() -> None:
     for state in (tensor for cache in caches for tensor in (cache.k, cache.v)):
         assert state.device.type == "meta"
         assert state.dtype is torch.bfloat16
+
+
+def test_multi_stream_cache_takes_explicit_device_and_dtype() -> None:
+    config = MultiStreamAttention.Config()
+    config.channels_in = 8
+    config.num_heads = 4
+    config.channels_head = 3
+    module = config.make()
+
+    caches = module.alloc_kv_cache(
+        batch=5,
+        max_seq=7,
+        device="meta",
+        dtype=torch.bfloat16,
+    )
+
+    for state in (tensor for cache in caches for tensor in (cache.k, cache.v)):
+        assert state.device.type == "meta"
+        assert state.dtype is torch.bfloat16
+
+
+def test_explicit_streams_allocate_one_cache_per_stream_at_its_dtype() -> None:
+    config = MultiStreamAttention.Config()
+    config.channels_in = 8
+    config.num_heads = 4
+    config.num_heads_kv = 2
+    config.channels_head = 3
+    config.streams = [AttentionProjections.Config(), AttentionProjections.Config()]
+    module = config.make()
+    module.streams[1].to(dtype=torch.bfloat16)
+
+    caches = module.alloc_kv_cache(batch=5, max_seq=7)
+
+    assert [cache.k.shape for cache in caches] == [(5, 2, 7, 3), (5, 2, 7, 3)]
+    assert [cache.v.dtype for cache in caches] == [torch.float32, torch.bfloat16]
+
+
+def test_single_causal_stream_with_leading_dims_keeps_the_causal_flag() -> None:
+    """The key count is read from the sequence axis, not a leading one."""
+    calls: list[dict[str, object]] = []
+
+    def kernel(q: Tensor, k: Tensor, v: Tensor, **kwargs: object) -> Tensor:
+        del k, v
+        calls.append(kwargs)
+        return q
+
+    config = MultiStreamAttention.Config()
+    config.channels_in = 8
+    config.num_heads = 2
+    config.channels_head = 4
+    config.num_streams = 1
+    config.causal = True
+    config.attn_kernel = PartialConfig(kernel)
+    attention = config.make()
+
+    attention([torch.randn(3, 4, 5, 8)])
+
+    assert calls[0]["is_causal"] is True
+    assert calls[0]["attn_mask"] is None
 
 
 def test_multi_stream_rejects_zero_kv_heads() -> None:
@@ -1050,7 +1109,11 @@ def test_tensor_parallel_fused_attention_rejects_dtensor_weights(
     if explicit_streams:
         config.streams = [AttentionProjections.Config(), AttentionProjections.Config()]
     attention = config.make()
-    monkeypatch.setattr("priml.model.attention.multi_stream.DTensor", nn.Parameter)
+    monkeypatch.setattr(
+        sys.modules[MultiStreamAttention.__module__],
+        "DTensor",
+        nn.Parameter,
+    )
 
     with pytest.raises(RuntimeError) as exc_info:
         attention.assert_tensor_parallel_compatible()
@@ -1071,7 +1134,11 @@ def test_tensor_parallel_naive_attention_accepts_dtensor_weights(
         num_streams=2,
         attn_kernel=SdpaNaive.Config(),
     ).make()
-    monkeypatch.setattr("priml.model.attention.multi_stream.DTensor", nn.Parameter)
+    monkeypatch.setattr(
+        sys.modules[MultiStreamAttention.__module__],
+        "DTensor",
+        nn.Parameter,
+    )
 
     attention.assert_tensor_parallel_compatible()
 
@@ -1180,6 +1247,7 @@ def test_cached_causal_chunk_builds_mask_for_prefix() -> None:
 
     attention.forward([torch.randn(2, 3, 8)], cache=_layer_cache(attention, [cache]))
 
+    assert calls[-1]["is_causal"] is False
     mask = calls[-1]["attn_mask"]
     assert isinstance(mask, Tensor)
     assert mask.shape == (3, 6)
@@ -1365,146 +1433,60 @@ def test_native_loading_rejects_shape_mismatch_before_copy() -> None:
     assert torch.equal(model.streams[0].get_buffer("checkpoint_state"), before)
 
 
-def test_multi_stream_cost_sums_projections_and_scores_per_stream() -> None:
-    """Every stream's projections, and each stream's query row over the joint keys."""
+def _run_streams(module: nn.Module, xs: tuple[Tensor, ...]) -> Tensor:
+    assert isinstance(module, MultiStreamAttention)
+    return torch.stack([y.sum() for y in module(list(xs))]).sum()
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_multi_stream_traces_and_places(explicit: bool) -> None:
     config = MultiStreamAttention.Config(
-        channels_in=16,
-        num_heads=2,
-        channels_head=8,
-        num_streams=2,
-        rope=[RoPE.Config(channels_head=8), None],
-    )
-    finalized = config.copy_tree().finalize()
-    model_cost = finalized.cost(seq_len=8, batch_size=1, dtype=None)
-    # One query row against both streams' keys.
-    kernel = attention_kernel_cost(
-        seq_len=16,
-        rows=8,
-        dtype=None,
-        num_heads=2,
-        channels_head=8,
-    )
-    stream = (2 + 2 + 2) * 16 * 8 + 16 * 16
-    stream_primal = 2 * 8 * stream
-    stream_adjoint = 4 * 8 * stream
-    assert kernel["flops", "primal", "matmul"].sum() == 4 * 2 * 8 * 16 * 8
-    assert model_cost.params == 2 * stream
-    assert model_cost.params == sum(p.numel() for p in config.make().parameters())
-    assert model_cost["flops", "primal", "matmul"].sum() == 2 * (
-        stream_primal + kernel["flops", "primal", "matmul"].sum()
-    )
-    assert model_cost["flops", "adjoint", "matmul"].sum() == 2 * (
-        stream_adjoint + kernel["flops", "adjoint", "matmul"].sum()
-    )
-    # A position holds one token per stream, each caching its own K and V.
-    assert model_cost.bytes_state == 4 * 2 * 2 * 2 * 8
-
-
-def test_multi_stream_cost_matches_torch_per_stream_token() -> None:
-    """Every stream token pays its projections once and attends over joint keys.
-
-    Two streams of four tokens each; the naive kernel makes the attention
-    countable. This test caught the kernel being costed once per position
-    rather than once per stream token (measured 15,360 to a claimed 13,824).
-    """
-    config = MultiStreamAttention.Config(
-        channels_in=16,
-        num_heads=2,
-        channels_head=8,
+        channels_in=9,
+        num_heads=6,
+        channels_head=4,
+        num_heads_kv=3,
         num_streams=2,
         attn_kernel=SdpaNaive.Config(),
     )
+    if explicit:
+        stream = AttentionProjections.Config(
+            norm_qk=RMSNorm.Config(elementwise_affine=True),
+            share_qk_norm=False,
+            bias=True,
+        )
+        config.streams = [stream.copy_tree(), stream.copy_tree()]
+    else:
+        config.bias = True
+        config.rope = [None, RoPE.Config(2)]
+        config.norm_qk = RMSNorm.Config(elementwise_affine=True)
+        config.norm_out = RMSNorm.Config(elementwise_affine=True)
+        config.share_qk_norm = False
+    module = config.make()
+    xs = (torch.randn(2, 5, 9), torch.randn(2, 3, 9))
 
-    # ``cost`` costs one position -- every stream's token -- so the token
-    # count is one stream's length.
-    def run(module: nn.Module, xs: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(module, MultiStreamAttention)
-        return torch.stack(module(list(xs))).sum()
-
-    assert_cost_matches_torch(
-        config,
-        build_input=lambda: tuple(
-            torch.randn(2, 4, 16, requires_grad=True) for _ in range(2)
-        ),
-        seq_len=4,
-        batch_size=2,
-        dtype=None,
-        run=run,
-    )
+    assert cost(config, list(xs)).params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, xs, _run_streams)
 
 
 @pytest.mark.parametrize("seq_len", [1, 8])
-def test_multi_stream_cached_step_cost_matches_torch(seq_len: int) -> None:
+def test_multi_stream_cached_step_is_placed(seq_len: int) -> None:
     """Each stream's queries attend to every stream's cached and new keys.
 
     ``seq_len=1`` is one decode step, which emits one token per stream; 8 is
     a chunk.
     """
-    assert_cost_matches_torch(
-        MultiStreamAttention.Config(
-            channels_in=7,
-            num_heads=4,
-            num_heads_kv=2,
-            channels_head=5,
-            num_streams=3,
-            attn_kernel=SdpaNaive.Config(),
-        ),
-        build_input=lambda: tuple(
-            torch.randn(6, seq_len, 7, requires_grad=True) for _ in range(3)
-        ),
-        run=partial(_step_after_cache, context_len=9),
-        seq_len=seq_len,
-        batch_size=6,
-        dtype=None,
-        context_len=9,
-    )
-
-
-def test_multi_stream_cost_counts_shared_norms_once() -> None:
-    config = MultiStreamAttention.Config(
-        channels_in=16,
-        num_heads=2,
-        channels_head=8,
-        num_streams=2,
-        norm_qk=RMSNorm.Config(elementwise_affine=True),
-        norm_out=RMSNorm.Config(elementwise_affine=True),
-        share_qk_norm=False,
-    )
-    cost = config.copy_tree().finalize().cost(seq_len=8, batch_size=1, dtype=None)
-    assert cost.params == 2 * ((2 + 2 + 2) * 16 * 8 + 16 * 16) + 2 * 8 + 16
-    assert cost.params == sum(p.numel() for p in config.make().parameters())
-
-
-def test_multi_stream_cost_prices_explicit_streams_by_their_own_config() -> None:
-    stream = AttentionProjections.Config(
-        norm_qk=RMSNorm.Config(elementwise_affine=True),
-        share_qk_norm=False,
-        bias=True,
-    )
-    config = MultiStreamAttention.Config(
-        channels_in=16,
-        num_heads=2,
-        channels_head=8,
-        streams=[stream.copy_tree(), stream.copy_tree()],
-    )
-    finalized = config.copy_tree().finalize()
-    model_cost = finalized.cost(seq_len=8, batch_size=1, dtype=None)
-    owned = sum(
-        (cost(s, seq_len=8, batch_size=1, dtype=None) for s in finalized.streams),
-        Cost(),
-    )
-    kernel = attention_kernel_cost(
-        seq_len=16,
-        rows=8,
-        dtype=None,
-        num_heads=2,
-        channels_head=8,
-    )
-    assert model_cost.params == owned.params
-    assert model_cost.params == sum(p.numel() for p in config.make().parameters())
-    assert model_cost["flops", "primal", "matmul"].sum() == (
-        owned["flops", "primal", "matmul"].sum()
-        + 2 * kernel["flops", "primal", "matmul"].sum()
+    module = MultiStreamAttention.Config(
+        channels_in=7,
+        num_heads=4,
+        num_heads_kv=2,
+        channels_head=5,
+        num_streams=3,
+        attn_kernel=SdpaNaive.Config(),
+    ).make()
+    assert_forward_placed(
+        module,
+        tuple(torch.randn(6, seq_len, 7) for _ in range(3)),
+        partial(_step_after_cache, context_len=9),
     )
 
 
@@ -1540,96 +1522,33 @@ def test_explicit_streams_reject_parent_stream_fields(
         config.finalize()
 
 
-def test_multi_stream_cost_prices_each_stream_kernel_at_its_own_dropout() -> None:
-    streams = [AttentionProjections.Config(), AttentionProjections.Config(dropout=0.25)]
-    finalized = (
-        MultiStreamAttention.Config(
-            channels_in=16,
-            num_heads=2,
-            channels_head=8,
-            streams=streams,
-        )
-        .copy_tree()
-        .finalize()
-    )
-    model_cost = finalized.cost(seq_len=8, batch_size=1, dtype=None)
-    owned = sum(
-        (cost(s, seq_len=8, batch_size=1, dtype=None) for s in finalized.streams),
-        Cost(),
-    )
-    kernels = sum(
-        (
-            attention_kernel_cost(
-                seq_len=16,
-                rows=8,
-                dtype=None,
-                num_heads=2,
-                channels_head=8,
-                dropout_p=dropout,
-            )
-            for dropout in (0.0, 0.25)
-        ),
-        Cost(),
-    )
-    assert model_cost == replace(owned + kernels, bytes_state=model_cost.bytes_state)
+def test_explicit_streams_name_every_parent_field_they_reject() -> None:
+    config = MultiStreamAttention.Config()
+    config.channels_in = 8
+    config.num_heads = 2
+    config.channels_head = 4
+    config.streams = [AttentionProjections.Config()]
+    config.bias = True
+    config.dropout = 0.25
+
+    with pytest.raises(
+        ValueError,
+        match=r"^bias, dropout must be set on each stream, not on the parent, "
+        r"when streams are explicit\.$",
+    ):
+        config.finalize()
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-def test_multi_stream_cost_forwards_the_bus_to_the_kernel(explicit: bool) -> None:
-    config = MultiStreamAttention.Config(
-        channels_in=16,
-        num_heads=2,
-        channels_head=8,
-        attn_kernel=Flash4Attention.Config(),
-    )
-    if explicit:
-        config.streams = [AttentionProjections.Config(), AttentionProjections.Config()]
+def test_input_width_is_inferred_from_the_output_width() -> None:
+    config = MultiStreamAttention.Config()
+    config.channels_out = 8
+    config.num_heads = 2
+
     finalized = config.copy_tree().finalize()
-    full = finalized.cost(seq_len=8, batch_size=1, dtype=None)
-    windowed = finalized.cost(seq_len=8, batch_size=1, dtype=None, window=2)
-    assert (
-        windowed["flops", "primal", "matmul"].sum()
-        < full["flops", "primal", "matmul"].sum()
-    )
 
-
-def test_multi_stream_traffic_propagates_itemsize_to_rotary_and_projections() -> None:
-    config = MultiStreamAttention.Config()
-    config.channels_in = 8
-    config.num_heads = 2
-    config.rope = [RoPE.Config(4)]
-    config = config.copy_tree().finalize()
-    small = config.cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    large = config.cost(seq_len=4, batch_size=1, dtype=None)
-    assert (
-        large["bytes", torch.float32].sum() == small["bytes", torch.bfloat16].sum() * 2
-    )
-    assert small.bytes_state == 2 * 2 * 2 * 8
-
-
-def test_multistream_independent_qk_norm_scales_are_each_read_once() -> None:
-    config = MultiStreamAttention.Config()
-    config.channels_in = 8
-    config.num_heads = 2
-    config.num_heads_kv = 1
-    config.norm_qk = RMSNorm.Config()
-    config.norm_qk.elementwise_affine = True
-    shared = (
-        config.copy_tree()
-        .finalize()
-        .cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    )
-    config.share_qk_norm = False
-    separate = (
-        config.copy_tree()
-        .finalize()
-        .cost(seq_len=4, batch_size=1, dtype=torch.bfloat16)
-    )
-    assert (
-        separate["bytes", "primal", "elementwise"].sum()
-        - shared["bytes", "primal", "elementwise"].sum()
-        == torch.bfloat16.itemsize * 4
-    )
+    assert (finalized.channels_in, finalized.channels_head) == (8, 4)
+    outputs = config.make()([torch.randn(2, 3, 8), torch.randn(2, 5, 8)])
+    assert [output.shape for output in outputs] == [(2, 3, 8), (2, 5, 8)]
 
 
 def _step_after_cache(

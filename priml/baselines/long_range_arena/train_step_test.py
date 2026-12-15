@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from pathlib import Path
-from typing import Final, cast
+from typing import cast
 
-from configgle import PartialConfig
 from torch import nn
 
 import pytest
@@ -20,17 +18,12 @@ from priml.baselines.long_range_arena.model_test import (
 from priml.baselines.long_range_arena.train_step import (
     ListOpsTrainStep,
     RsqrtWarmup,
+    WeightedCrossEntropy,
     metrics,
 )
-from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.golden import assert_tensor_golden, expect_golden_mismatch, put_steps
+from priml.loss.simple_loss import SimpleLoss, cross_entropy
+from priml.testing.devices import fake_accelerator
 from priml.train.parallelism import NoParallel
-
-
-_CWD: Final[Path] = Path(__file__).resolve().parent
-
-UPDATES: Final = 3
-"""Updates the golden replays: a zero rate, the peak, and the rsqrt decay."""
 
 
 def tiny_step() -> ListOpsTrainStep.Config:
@@ -110,6 +103,58 @@ def test_an_update_runs_at_its_scheduled_rate_on_the_mean_loss() -> None:
     assert step.global_step == 3
 
 
+def test_their_loss_is_the_summed_cross_entropy_over_its_count() -> None:
+    logits = torch.tensor([[0.0, 2.0, 1.0], [3.0, 0.0, 0.0]])
+    label = torch.tensor([1, 2])
+    loss = WeightedCrossEntropy.Config().make()(logits, label=label)
+    summed = metrics(logits, label, num_classes=3)
+    assert torch.equal(loss["loss"], summed["loss"] / summed["denominator"])
+
+
+def test_their_loss_and_metrics_are_made_where_the_logits_live() -> None:
+    with fake_accelerator("WeightedCrossEntropy and metrics") as device:
+        logits = torch.zeros(BATCH, CLASSES, device=device)
+        label = tiny_label().to(device)
+        loss = WeightedCrossEntropy.Config().make()(logits, label=label)["loss"]
+        summed = metrics(logits, label)
+    made = [loss, summed["loss"], summed["accuracy"], summed["denominator"]]
+    assert {t.device.type for t in made} == {"cuda"}
+
+
+def test_both_passes_score_with_the_configured_loss() -> None:
+    """The step calls its ``loss`` slot: a smoothed loss there is what both return."""
+    config = tiny_step()
+    smoothed = config.loss = SimpleLoss.Config(loss_fn=cross_entropy)
+    smoothed.kwargs = {"reduction": "mean", "label_smoothing": 0.25}
+    step = config.make()
+    loss = smoothed.make()
+    trained = step.train_step(media=tiny_media(), label=tiny_label())
+    expected = loss(trained["model"], label=tiny_label())["loss"]
+    assert torch.equal(trained["loss"], expected.reshape(1))
+    evaluated = step.eval_loss(media=tiny_media(), label=tiny_label())
+    expected = loss(evaluated["model"], label=tiny_label())["loss"]
+    assert torch.equal(evaluated["loss"], expected.reshape(1))
+
+
+def test_both_passes_score_a_model_of_any_class_count() -> None:
+    """The one-hot width is the logits': seven classes, not their ten."""
+    config = tiny_step()
+    config.model.num_classes = 7
+    step = config.make()
+    label = tiny_label() % 7
+    for result in (
+        step.train_step(media=tiny_media(), label=label),
+        step.eval_loss(media=tiny_media(), label=label),
+    ):
+        summed = cast(Mapping[str, torch.Tensor], result.get("metrics"))
+        assert summed["denominator"].item() == BATCH
+        torch.testing.assert_close(result["loss"], (summed["loss"] / BATCH).reshape(1))
+
+
+def test_the_step_scores_with_their_loss() -> None:
+    assert tiny_step().loss == WeightedCrossEntropy.Config()
+
+
 def test_evaluation_scores_in_eval_mode_and_keeps_training_mode() -> None:
     step = tiny_step().make()
     step.model.train()
@@ -121,48 +166,6 @@ def test_evaluation_scores_in_eval_mode_and_keeps_training_mode() -> None:
     assert torch.equal(result["model"], logits)
     summed = cast(Mapping[str, torch.Tensor], result.get("metrics"))
     assert summed["accuracy"].dtype == torch.int32
-
-
-def _record(config: ListOpsTrainStep.Config) -> dict[str, torch.Tensor]:
-    """Record seeded updates, then an evaluation."""
-    with host_agnostic_numerics(), torch.random.fork_rng():
-        torch.manual_seed(0)
-        step = config.make()
-        steps: list[dict[str, torch.Tensor]] = []
-        for _ in range(UPDATES):
-            result = step.train_step(media=tiny_media(), label=tiny_label())
-            steps.append(
-                {
-                    "loss": result["loss"],
-                    "rate": torch.tensor(step.optimizer.param_groups[0]["lr"]),
-                },
-            )
-        record: dict[str, torch.Tensor] = {}
-        put_steps(record, "update", steps)
-        optimizer = step.optimizer
-        assert isinstance(optimizer, torch.optim.AdamW)
-        for name, parameter in step.model.named_parameters():
-            record[f"param/{name}"] = parameter.detach().clone()
-            state = cast(dict[str, torch.Tensor], optimizer.state[parameter])
-            record[f"exp_avg/{name}"] = state["exp_avg"]
-            record[f"exp_avg_sq/{name}"] = state["exp_avg_sq"]
-        _, summed = step.eval_metrics(media=tiny_media(), label=tiny_label())
-        record |= {f"eval/{k}": summed[k] for k in ("loss", "accuracy", "denominator")}
-    return record
-
-
-def test_three_updates_and_an_evaluation_match_the_golden() -> None:
-    """Pin OUR seeded initialization, loss, AdamW, rate, dropout, and evaluation."""
-    assert_tensor_golden(_CWD / "testdata" / "train_step.pt", _record(tiny_step()))
-
-
-def test_the_golden_detects_a_changed_beta() -> None:
-    config = tiny_step()
-    adam = config.optimizer
-    assert isinstance(adam, PartialConfig)
-    adam.betas = (0.9, 0.981)
-    with expect_golden_mismatch("param/"):
-        assert_tensor_golden(_CWD / "testdata" / "train_step.pt", _record(config))
 
 
 if __name__ == "__main__":

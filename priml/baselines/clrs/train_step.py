@@ -19,11 +19,12 @@ from torch import Tensor
 
 import torch
 
-from priml.baselines.clrs.losses import hint_loss, output_loss
+from priml.baselines.clrs.losses import ClrsLoss
 from priml.baselines.clrs.model import Probe
 from priml.baselines.clrs.net import ClrsNet, postprocess
 from priml.baselines.clrs.probing import DataPoint
 from priml.baselines.clrs.specs import Location
+from priml.loss.custom_types import LossOutput
 from priml.train.train_step import TrainStep
 
 
@@ -51,6 +52,11 @@ class ClrsTrainStep(TrainStep):
 
         gradient_clip_norm: float = 1.0
         """Global gradient-norm ceiling (``--grad_clip_max_norm``)."""
+
+        loss: Makeable[Callable[..., LossOutput]] = field(
+            default_factory=ClrsLoss.Config,
+        )
+        """Every output's and every hint's loss, summed (``BaselineModel._loss``)."""
 
         compile: (
             Makeable[Callable[[Callable[..., object]], Callable[..., object]]] | None
@@ -156,10 +162,11 @@ class ClrsTrainStep(TrainStep):
             for p in inputs
             if p.location in (Location.NODE, Location.EDGE)
         )
-        total: Tensor | float = 0.0
-        for truth in cast(tuple[Probe, ...], batch["outputs"]):
-            total = total + output_loss(truth, outputs[truth.name], nb_nodes)
-        for truth in hints:
-            preds = [step[truth.name] for step in hint_preds]
-            total = total + hint_loss(truth, preds, lengths, nb_nodes)
-        return cast(Tensor, total), outputs
+        loss = self.loss(
+            (outputs, hint_preds),
+            hints=hints,
+            lengths=lengths,
+            outputs=cast(tuple[Probe, ...], batch["outputs"]),
+            nb_nodes=nb_nodes,
+        )["loss"]
+        return loss, outputs

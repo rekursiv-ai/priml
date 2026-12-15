@@ -10,7 +10,6 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.cost import Cost, cost, elementwise_cost, matmul_cost
 from priml.model.attention.attention import Attention
 from priml.model.custom_types import (
     ChannelsIn,
@@ -83,55 +82,6 @@ class OutputGate(nn.Module):
                 protocol=HasDepthIndex,
             )
             return super().finalize()
-
-        def cost(
-            self,
-            *,
-            seq_len: int,
-            batch_size: int,
-            dtype: torch.dtype | None,
-            **kwargs: object,
-        ) -> Cost:
-            """Count projection, sigmoid, product and the two-path input gradient.
-
-            Args:
-              seq_len: Tokens per sequence.
-              batch_size: Sequences per step.
-              dtype: Activation dtype; ``None`` is torch's default.
-              **kwargs: The open bus, forwarded to every child.
-
-            Returns:
-              cost: Whole-invocation cost over ``seq_len`` and ``batch_size``.
-
-            """
-            rows = seq_len * batch_size
-            return (
-                cost(
-                    self.inner,
-                    seq_len=seq_len,
-                    batch_size=batch_size,
-                    dtype=dtype,
-                    **kwargs,
-                )
-                + matmul_cost(
-                    channels_in=self.channels_in,
-                    channels_out=self.channels_in,
-                    bias=self.bias,
-                    dtype=dtype,
-                    rows=rows,
-                )
-                + elementwise_cost(
-                    primal=5 * self.channels_in * rows,
-                    adjoint=6 * self.channels_in * rows,
-                    channels=self.channels_in,
-                    inputs=4,
-                    outputs=1,
-                    adjoint_inputs=9,
-                    adjoint_outputs=3,
-                    rows=rows,
-                    dtype=dtype,
-                )
-            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
