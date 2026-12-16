@@ -1,8 +1,12 @@
 """Whole-invocation cost of a model, traced from what torch dispatches.
 
 :func:`cost` builds the module a config makes on ``meta``, runs one forward
-and one backward on fake tensors, and counts every dispatched aten op. Work is
-attributed to six kernel silos, one per roofline regime:
+and one backward on fake tensors, and counts every dispatched aten op. Host
+inputs are faked on ``cpu:1``, so the trace also checks placement: a tensor
+the model leaves on the host, in either pass, raises :class:`MixedDeviceError`
+as an accelerator would; :func:`mixed_devices` turns torch's device-mismatch
+errors into one naming the model line, for any harness that runs code on fake
+devices. Work is attributed to six kernel silos, one per roofline regime:
 
 - ``matmul``: any op with a FLOP formula in torch's registry (mm, bmm, addmm,
   convolution, sdpa). A custom op joins it by
@@ -30,17 +34,21 @@ and utilization.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, fields, is_dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field, fields, is_dataclass, replace
+from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, cast, overload, override
 
 import math
+import traceback
 
 from torch import Tensor, nn
 from torch._dynamo.source import LocalSource
 from torch._subclasses.fake_tensor import (
     DataDependentOutputException,
     DynamicOutputShapeException,
+    FakeTensorDeviceMismatchError,
     FakeTensorMode,
 )
 from torch.fx.experimental.symbolic_shapes import (
@@ -50,9 +58,9 @@ from torch.fx.experimental.symbolic_shapes import (
     StatelessSymbolicContext,
 )
 from torch.multiprocessing.reductions import StorageWeakRef
-from torch.nn.utils.stateless import _reparametrize_module
+from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode, _disable_current_modes
-from torch.utils._pytree import tree_leaves, tree_map_only
+from torch.utils._pytree import tree_leaves, tree_map
 from torch.utils.flop_counter import flop_registry, shape_wrapper
 
 import sympy
@@ -60,6 +68,8 @@ import torch
 
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from configgle import Makeable
     from torch._ops import OpOverload
 
@@ -76,10 +86,13 @@ __all__ = [
     "Kernel",
     "Key",
     "Measure",
+    "MixedDeviceError",
     "Phase",
     "Report",
     "cost",
     "intensity",
+    "location",
+    "mixed_devices",
     "nbytes",
     "peak",
     "register_reference",
@@ -428,16 +441,19 @@ def cost(
     """Count one forward and one backward of the module ``config`` makes.
 
     Builds the module on ``meta`` and runs it on fake tensors, counting what
-    torch dispatches, at no real compute. A module whose work depends on the
-    values it reads (routing, ``nonzero``) is counted on a real run of these
-    inputs instead. Given ``dynamic``, the counts come back as a
-    :class:`CostFormula` over the named input sizes.
+    torch dispatches, at no real compute. The fakes of host inputs live on
+    ``cpu:1``, a device no host tensor is on, so combining one with a tensor
+    the module made without naming its input's device fails, as on an
+    accelerator. A module whose work depends on the values it reads (routing,
+    ``nonzero``) is counted on a real run of these inputs instead, checked for
+    placement only up to the first value read. Given ``dynamic``, the counts
+    come back as a :class:`CostFormula` over the named input sizes.
 
     Args:
       config: Makes the module.
       *inputs: Positional forward arguments; tensors, alone or inside lists,
-        tuples and dicts, are read for shape and dtype only; anything else is
-        passed as is.
+        tuples, dicts and dataclasses, are read for shape and dtype only;
+        anything else is passed as is.
       keywords: Keyword forward arguments, read the same way; their sizes stay
         fixed in a formula.
       dtype: The autocast dtype; ``None`` runs without autocast.
@@ -446,6 +462,10 @@ def cost(
 
     Returns:
       cost: The whole-invocation integer cost, or its formula.
+
+    Raises:
+      MixedDeviceError: The forward or backward combined tensors on different
+        devices.
 
     """
     named = dict(keywords or {})
@@ -678,7 +698,7 @@ _REFERENCES: Final[dict[str, Callable[..., object]]] = {}
 """Custom ops counted as the torch ops of their reference implementation."""
 
 
-def register_reference(op: str, reference: Callable[..., object]) -> None:
+def register_reference(op: str, reference: Callable[..., object]) -> Callable[[], None]:
     """Count every call of custom op ``op`` as the torch ops ``reference`` runs.
 
     A custom op hides its kernel from the trace; registering the torch
@@ -690,8 +710,13 @@ def register_reference(op: str, reference: Callable[..., object]) -> None:
       op: The op's qualified name, ``"namespace::name"``.
       reference: The torch implementation, called with the op's arguments.
 
+    Returns:
+      unregister: Restores the reference ``op`` had before this call, or none.
+
     """
+    replaced = _REFERENCES.get(op)
     _REFERENCES[op] = reference
+    return partial(_restore_reference, op, replaced)
 
 
 def intensity(execution: Cost) -> Report:
@@ -1007,6 +1032,60 @@ def utilization(
     return Report(cells=cells, axes=executed.axes)
 
 
+class MixedDeviceError(ValueError):
+    """A forward combined tensors that live on different devices."""
+
+
+@contextmanager
+def mixed_devices(subject: str, *, skip: tuple[str, ...]) -> Generator[None]:
+    """Raise :class:`MixedDeviceError` for an operation inside that mixes devices.
+
+    Args:
+      subject: What runs inside; it leads the error message.
+      skip: Files of the harness running ``subject``, whose frames
+        :func:`location` passes over.
+
+    Yields:
+      None: The block runs once.
+
+    Raises:
+      MixedDeviceError: An operation combined tensors on different devices.
+
+    """
+    try:
+        yield
+    except FakeTensorDeviceMismatchError as error:
+        raise MixedDeviceError(
+            f"{subject} mixes devices in {error.func.name()} at "
+            f"{location(error, skip=skip)}: {error}",
+        ) from error
+    except RuntimeError as error:
+        if "same device" in str(error):
+            raise MixedDeviceError(
+                f"{subject} mixes devices at {location(error, skip=skip)}: {error}",
+            ) from error
+        raise
+
+
+def location(error: BaseException, *, skip: tuple[str, ...]) -> str:
+    """Name the innermost frame outside torch, here and ``skip``: the model line.
+
+    Args:
+      error: The raised error whose traceback is walked.
+      skip: Files whose frames are passed over.
+
+    Returns:
+      where: ``file:line in qualname`` of that frame.
+
+    """
+    frame, line = [
+        (frame, line)
+        for frame, line in traceback.walk_tb(error.__traceback__)
+        if not frame.f_code.co_filename.startswith((torch.__path__[0], __file__, *skip))
+    ][-1]
+    return f"{frame.f_code.co_filename}:{line} in {frame.f_code.co_qualname}"
+
+
 # Checked before any cell is read, so an empty table refuses ``"gemm"`` as a full one
 # does, and ``("primal", "adjoint")`` cannot let the last one win.
 def _validate_axes(wanted: list[object]) -> None:
@@ -1271,64 +1350,64 @@ def _trace(
     # A module may hold a plain tensor attribute that is no parameter or buffer.
     mode = FakeTensorMode(shape_env=shape_env, allow_non_fake_inputs=True)
     sized = {location: name for name, location in dynamic.items()}
+    placed = next(
+        t for t in tree_leaves((inputs, dict(keywords))) if isinstance(t, Tensor)
+    ).device
+    # Host inputs are faked on ``cpu:1``, where no host tensor lives, so a tensor
+    # the model leaves on the host fails to combine with them, forward and
+    # backward, as on an accelerator. ``meta`` would drop CPU autocast, and a
+    # fake ``cuda`` cannot differentiate on a host without one.
+    device = torch.device("cpu", 1) if placed.type == "cpu" else placed
+    moved: dict[int, Tensor] = {}
     fakes: list[object] = []
-    for index, tensor in enumerate(inputs):
-        if not isinstance(tensor, Tensor) or not any(i == index for i, _ in sized):
-            fakes.append(_fake(mode, tensor))
-            continue
-        sizes = [
-            DimDynamic.DYNAMIC if (index, dim) in sized else DimDynamic.STATIC
-            for dim in range(tensor.dim())
-        ]
-        fakes.append(
-            mode.from_tensor(
+    with mode:
+        for index, tensor in enumerate(inputs):
+            if not isinstance(tensor, Tensor) or not any(i == index for i, _ in sized):
+                fakes.append(_fake(mode, tensor, device=device, moved=moved))
+                continue
+            sizes = [
+                DimDynamic.DYNAMIC if (index, dim) in sized else DimDynamic.STATIC
+                for dim in range(tensor.dim())
+            ]
+            fake = mode.from_tensor(
                 tensor,
                 symbolic_context=StatelessSymbolicContext[..., object](
                     dynamic_sizes=sizes,
                 ),
                 source=LocalSource(f"input{index}"),
-            ),
-        )
+            )
+            fakes.append(fake.to(device).detach().requires_grad_(tensor.requires_grad))
+        named = {
+            key: _fake(mode, value, device=device, moved=moved)
+            for key, value in keywords.items()
+        }
     symbols = {
         name: cast(torch.SymInt, cast(Tensor, fakes[index]).shape[dim]).node.expr
         for name, (index, dim) in dynamic.items()
     }
-    placed = next(
-        t for t in tree_leaves((inputs, dict(keywords))) if isinstance(t, Tensor)
-    ).device
-    device = placed.type
     autocast = torch.autocast(
-        device,
+        placed.type,
         dtype=resolve_dtype(dtype),
         enabled=dtype is not None,
     )
-    # Built on ``meta``: no storage and no initializer arithmetic. Its tensors
-    # are re-made as fakes on the inputs' device, keeping shape and grad flag.
+    # Built on ``meta``: no storage and no initializer arithmetic.
     with torch.device("meta"):
         module = config.make()
     module.train()
-    with mode:
-        state = {
-            key: torch.empty_strided(
-                value.shape,
-                value.stride(),
-                dtype=value.dtype,
-                device=placed,
-            ).requires_grad_(value.requires_grad)
-            for key, value in (*module.named_parameters(), *module.named_buffers())
-        }
-        named = {key: _fake(mode, value) for key, value in keywords.items()}
-
-        cells: dict[tuple[object, ...], int | torch.SymInt] | None
-        active = 0
+    cells: dict[tuple[object, ...], int | torch.SymInt] | None
+    active = 0
+    with (
+        mixed_devices(type(module).__qualname__, skip=(__file__,)),
+        mode,
+        _MadeOn(device),
+    ):
+        _materialize(module, device=device)
         try:
-            # Spans the backward: a checkpointed block reruns its forward there.
-            with _reparametrize_module(module, state, tie_weights=True):
-                cells, active = _count(
-                    lambda: cast(object, module(*fakes, **named)),
-                    autocast,
-                    [state[key] for key, _ in module.named_parameters()],
-                )
+            cells, active = _count(
+                lambda: cast(object, module(*fakes, **named)),
+                autocast,
+                list(module.parameters()),
+            )
         except (
             DataDependentOutputException,
             DynamicOutputShapeException,
@@ -1387,13 +1466,115 @@ def _tensors(tree: object) -> list[Tensor]:
     return found
 
 
-def _fake(mode: FakeTensorMode, tree: object) -> object:
-    """Re-make every tensor in ``tree`` as a fake of fixed shape under ``mode``."""
-    return tree_map_only(
-        Tensor,
-        lambda t: mode.from_tensor(t, static_shapes=True),
-        tree,
+def _fake(
+    mode: FakeTensorMode,
+    tree: object,
+    *,
+    device: torch.device,
+    moved: dict[int, Tensor],
+) -> object:
+    """Re-make every tensor in ``tree``, dataclasses included, as a fake on ``device``."""
+    return cast(
+        object,
+        tree_map(partial(_fake_leaf, mode, device=device, moved=moved), tree),
     )
+
+
+# ``moved`` maps a source tensor to its fake, so one passed twice (attention's query
+# as its key) stays one tensor, as a model checking ``q is k`` needs.
+def _fake_leaf(
+    mode: FakeTensorMode,
+    leaf: object,
+    *,
+    device: torch.device,
+    moved: dict[int, Tensor],
+) -> object:
+    """Re-make a tensor, or each field of a dataclass, as a fake on ``device``."""
+    if isinstance(leaf, Tensor):
+        if id(leaf) not in moved:
+            fake = mode.from_tensor(leaf, static_shapes=True)
+            moved[id(leaf)] = (
+                fake.to(device).detach().requires_grad_(leaf.requires_grad)
+            )
+        return moved[id(leaf)]
+    if is_dataclass(leaf) and not isinstance(leaf, type):
+        return replace(
+            leaf,
+            **{
+                item.name: _fake(
+                    mode,
+                    cast(object, getattr(leaf, item.name)),
+                    device=device,
+                    moved=moved,
+                )
+                for item in fields(leaf)
+                if item.init
+            },
+        )
+    return leaf
+
+
+# ``to_empty`` runs each module's ``_apply``, so state a module rebuilds when it moves
+# (a rotary table) is rebuilt on ``device`` too; it re-makes each sharing of a tensor
+# apart, so the sharers are re-tied to the first.
+def _materialize(module: nn.Module, *, device: torch.device) -> None:
+    """Re-make ``module``'s tensors empty on ``device``, a shared one still shared."""
+    sharers: dict[Tensor, list[str]] = {}
+    for name, tensor in (
+        *module.named_parameters(remove_duplicate=False),
+        *module.named_buffers(remove_duplicate=False),
+    ):
+        sharers.setdefault(tensor, []).append(name)
+    module.to_empty(device=device)
+    for first, *rest in sharers.values():
+        owner, _, leaf = first.rpartition(".")
+        kept = cast(object, getattr(module.get_submodule(owner), leaf))
+        for name in rest:
+            owner, _, leaf = name.rpartition(".")
+            setattr(module.get_submodule(owner), leaf, kept)
+
+
+class _MadeOn(TorchFunctionMode):
+    """Make a tensor from data on ``device`` when the call names that device.
+
+    Under fake tensors ``torch.tensor`` and its kin build on the host whatever
+    device they name. This builds there, then moves the result outside every
+    mode, so the move is counted as no work, as the host build was not.
+    """
+
+    def __init__(self, device: torch.device) -> None:
+        super().__init__()
+        self.device = device
+
+    @override
+    def __torch_function__(
+        self,
+        func: Callable[..., object],
+        types: tuple[type, ...],
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+    ) -> object:
+        del types
+        kwargs = kwargs or {}
+        if func not in (
+            torch.tensor,
+            torch.as_tensor,
+            torch.asarray,
+            Tensor.new_tensor,
+        ):
+            return func(*args, **kwargs)
+        data = args[1] if func is Tensor.new_tensor else args[0]
+        default = cast(Tensor, args[0]).device if func is Tensor.new_tensor else None
+        named = kwargs.get("device", default)
+        if (
+            named is None
+            or isinstance(data, Tensor)
+            or torch.device(cast(str | torch.device, named)) != self.device
+        ):
+            return func(*args, **kwargs)
+        made = cast(Tensor, func(*args, **{**kwargs, "device": "cpu"}))
+        with _disable_current_modes():
+            return made.to(self.device)
 
 
 def _count(
@@ -1402,8 +1583,8 @@ def _count(
     params: Sequence[Tensor],
 ) -> tuple[dict[tuple[object, ...], int | torch.SymInt], int]:
     """Tally one forward under ``autocast`` and the backward of its outputs."""
-    # A first forward builds what a module caches lazily (a rotary table),
-    # which one training step does not pay.
+    # A first forward builds what a module caches lazily (fp4's memoized lookup
+    # tables), which one training step does not pay.
     with autocast:
         forward()
     # A storage's identity is shared by every view of the parameter.
@@ -1491,3 +1672,10 @@ class _Tally(TorchDispatchMode):
             return out
         self._add(("flops", self.phase, kernel, floating[0]), flops)
         return out
+
+
+def _restore_reference(op: str, reference: Callable[..., object] | None) -> None:
+    if reference is None:
+        del _REFERENCES[op]
+    else:
+        _REFERENCES[op] = reference

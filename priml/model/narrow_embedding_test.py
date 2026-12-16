@@ -21,7 +21,6 @@ from priml.cost import cost
 from priml.model.embedding import Embedding
 from priml.model.narrow_embedding import NarrowEmbedding
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -113,7 +112,6 @@ def test_narrow_embedding_traces_and_follows_its_input_device() -> None:
     module = config.make()
     tokens = torch.randint(0, config.channels_in, (2, 3))
     assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, tokens, _embed_float)
 
 
 if __name__ == "__main__":

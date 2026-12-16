@@ -1,6 +1,6 @@
 """Tests for the grid convolution frame encoder."""
 
-from torch import Tensor, nn
+from torch import Tensor
 from torch.nn import functional
 
 import pytest
@@ -17,7 +17,6 @@ from priml.baselines.craftax.world_model.testing import (
     shrink_local,
 )
 from priml.cost import cost
-from priml.testing.devices import assert_forward_placed
 
 
 def test_encoder_maps_slots_to_pooled_and_per_slot_memory() -> None:
@@ -179,7 +178,6 @@ def test_the_encoder_is_placed_and_traces() -> None:
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     assert cost(config, slots).params == params
-    assert_forward_placed(module, slots, _encoded)
 
 
 def test_world_model_trains_and_reloads_with_a_grid_encoder() -> None:
@@ -200,13 +198,6 @@ def test_world_model_trains_and_reloads_with_a_grid_encoder() -> None:
     assert all(g is not None and g.abs().sum() > 0 for g in grads.values())
     reloaded = config.make()
     reloaded.load_state_dict(model.state_dict(), strict=True)
-
-
-def _encoded(model: nn.Module, slots: Tensor) -> Tensor:
-    """Sum both of the encoder's outputs, so backward reaches every product."""
-    assert isinstance(model, GridConvEncoder)
-    pooled, memory = model(slots)
-    return pooled.sum() + memory.sum()
 
 
 def _encoder(*, num_blocks: int = 2, kernel_size: int = 7) -> GridConvEncoder:

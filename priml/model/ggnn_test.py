@@ -18,7 +18,7 @@ import torch
 from priml.cost import cost
 from priml.model.ggnn import GGNN, GraphBatch, RecurrentCell, count_edge_types
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.devices import assert_forward_placed, fake_accelerator
+from priml.testing.devices import fake_accelerator
 from priml.testing.golden import assert_tensor_golden, rng_fingerprint
 
 
@@ -259,7 +259,6 @@ def test_cell_traces_and_places_its_forward(
     )
     module = config.make()
     assert cost(config, *inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs)
 
 
 @pytest.mark.parametrize(
@@ -284,28 +283,11 @@ def test_message_forward_traces_and_places_up_to_its_edge_grouping(
     module = config.make()
     traced = cost(config, keywords={"topology": graph, "features": values})
     assert traced.params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(
-        module,
-        (values, graph.source, graph.destination, graph.edge_type, graph.node_counts),
-        lambda module, moved: cast(Tensor, module(_moved(graph, moved[1:]), moved[0])),
-    )
 
 
 def test_edge_type_counts_count_every_type_through_the_largest_present() -> None:
     assert count_edge_types(torch.tensor([3, 1, 1, 3, 3])) == (0, 2, 0, 3)
     assert count_edge_types(torch.zeros(0, dtype=torch.long)) == ()
-
-
-def _moved(graph: GraphBatch, tensors: tuple[Tensor, ...]) -> GraphBatch:
-    """Rebuild ``graph`` around its tensors after a move, keeping the host counts."""
-    source, destination, edge_type, node_counts = tensors
-    return replace(
-        graph,
-        source=source,
-        destination=destination,
-        edge_type=edge_type,
-        node_counts=node_counts,
-    )
 
 
 if __name__ == "__main__":

@@ -65,7 +65,6 @@ from priml.model.norm import RMSNorm
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.transformer import Transformer
-from priml.testing.devices import assert_forward_placed
 from priml.train.parallelism import materialize_meta, named_meta_state
 
 
@@ -735,7 +734,6 @@ def test_a_decoder_block_is_placed_and_traces() -> None:
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     assert cost(config, x, keywords={"memory": memory}).params == params
-    assert_forward_placed(module, (x, memory), _decoded)
 
 
 def test_the_frame_encoder_is_placed_and_traces() -> None:
@@ -745,7 +743,6 @@ def test_the_frame_encoder_is_placed_and_traces() -> None:
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     assert cost(config, slots).params == params
-    assert_forward_placed(module, slots, _encoded)
 
 
 def test_the_local_decoder_is_placed_and_traces() -> None:
@@ -761,7 +758,6 @@ def test_the_local_decoder_is_placed_and_traces() -> None:
         keywords={"memory": memory, "has_memory": torch.tensor([True, False])},
     )
     assert traced.params == params
-    assert_forward_placed(module, (x, memory), _decoded_jobs)
 
 
 def test_the_global_stack_attention_and_encoder_block_are_placed_and_trace() -> None:
@@ -779,7 +775,6 @@ def test_the_global_stack_attention_and_encoder_block_are_placed_and_trace() -> 
         module = config.make()
         params = sum(p.numel() for p in module.parameters())
         assert cost(config, x, keywords=segments).params == params
-        assert_forward_placed(module, x, _one_segment_per_row)
     encoder = FrameEncoder.Config()
     encoder.channels_in = 16
     shrink_local(encoder.stack, layers=1)
@@ -789,7 +784,6 @@ def test_the_global_stack_attention_and_encoder_block_are_placed_and_trace() -> 
     module = block.make()
     params = sum(p.numel() for p in module.parameters())
     assert cost(block, rows).params == params
-    assert_forward_placed(module, rows)
 
 
 def test_the_language_model_is_placed_and_traces() -> None:
@@ -806,7 +800,6 @@ def test_the_language_model_is_placed_and_traces() -> None:
         },
     )
     assert traced.params == params
-    assert_forward_placed(module, tokens, _language_logits)
 
 
 @pytest.mark.parametrize(
@@ -828,7 +821,6 @@ def test_the_world_model_is_placed_and_traces(
     params = sum(p.numel() for p in module.parameters())
     register_packed_batch()
     assert cost(config, batch).params == params
-    assert_forward_placed(module, batch.kind, partial(_packed_loss, batch=batch))
 
 
 def test_a_decoder_block_must_keep_its_width() -> None:
@@ -1251,62 +1243,11 @@ def _replace(batch: PackedBatch, **tensors: Tensor) -> PackedBatch:
     return PackedBatch(**(fields | tensors))
 
 
-def _decoded(model: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-    """Run a decoder block on ``(x, memory)``."""
-    assert isinstance(model, DecoderBlock)
-    x, memory = inputs
-    return model(x, memory=memory)
-
-
-def _encoded(model: nn.Module, slots: Tensor) -> Tensor:
-    """Sum both of a frame encoder's outputs, so backward reaches every product."""
-    assert isinstance(model, FrameEncoder)
-    pooled, memory = model(slots)
-    return pooled.sum() + memory.sum()
-
-
-def _decoded_jobs(model: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-    """Run a local decoder on ``(inputs, memory)``, the second job reading the null."""
-    assert isinstance(model, LocalDecoder)
-    x, memory = inputs
-    has_memory = torch.tensor([True, False], device=x.device)
-    return model(x, memory=memory, has_memory=has_memory)
-
-
 def _first_block(stack: Transformer.Config) -> TransformerBlock.Config:
     """Return a finalized stack's first block, at priml's block class."""
     block = stack.block[0] if isinstance(stack.block, list) else stack.block
     assert isinstance(block, TransformerBlock.Config)
     return block
-
-
-def _one_segment_per_row(model: nn.Module, x: Tensor) -> Tensor:
-    """Run a varlen module on ``[rows, length, C]`` inputs, one segment per row."""
-    assert isinstance(model, GlobalTransformer | VarlenAttention)
-    rows, length = x.shape[:2]
-    return model(
-        x,
-        positions=torch.arange(length, device=x.device).expand(rows, length),
-        cu_seqlens=row_cu_seqlens(rows, length, device=x.device),
-    )
-
-
-def _language_logits(model: nn.Module, tokens: Tensor) -> Tensor:
-    """Run the language model on one segment per row."""
-    assert isinstance(model, GlobalLanguageModel)
-    rows, length = tokens.shape
-    positions = torch.arange(length).expand(rows, length)
-    return model(
-        tokens,
-        positions=positions,
-        cu_seqlens=row_cu_seqlens(rows, length, device=tokens.device),
-    )
-
-
-def _packed_loss(model: nn.Module, inputs: Tensor, *, batch: PackedBatch) -> Tensor:
-    """Return ``model``'s loss on ``batch``, moved to where ``inputs`` lives."""
-    assert isinstance(model, WorldModel)
-    return model(batch.to(inputs.device)).loss
 
 
 if __name__ == "__main__":

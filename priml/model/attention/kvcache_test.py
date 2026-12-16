@@ -285,12 +285,11 @@ def test_kv_cache_from_tensors_uses_sequence_axis_with_leading_dims() -> None:
     k = torch.randn(2, 3, 4, 5, 6)
     v = torch.randn(2, 3, 4, 5, 7)
 
-    cache = KVCache(k, v)
+    cache = KVCache(k=k, v=v, length=4, seen=6)
 
     assert cache.k is k
     assert cache.v is v
-    assert cache.length == 5
-    assert cache.seen == 5
+    assert (cache.max_seq, cache.length, cache.seen) == (5, 4, 6)
 
 
 def test_kv_cache_update_uses_sequence_axis_with_multiple_leading_dims() -> None:

@@ -300,26 +300,16 @@ def test_an_upstream_checkout_at_the_wrong_commit_is_refused(
         prepare_data._stage_upstream(tmp_path)
 
 
-def test_the_pinned_archive_is_verified_then_staged(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The happy path: download, check the sha256, extract the shard."""
-    archive = tmp_path / "downloaded.tar.zst"
-    _write_zstd_tar(archive, {"rollouts/rollouts_part000.jsonl": '{"prompt": "ls"}\n'})
-
-    def archive_path(directory: Path) -> Path:
-        del directory
-        return archive
-
-    monkeypatch.setattr(prepare_data, "_archive_path", archive_path)
-    monkeypatch.setattr(
-        prepare_data,
-        "ARCHIVE_SHA256",
-        hashlib.sha256(archive.read_bytes()).hexdigest(),
-    )
+def test_the_pinned_archive_is_verified_then_staged(tmp_path: Path) -> None:
+    """The happy path: a cached archive, its sha256 checked, the shard extracted."""
     directory = tmp_path / "rollouts"
-    prepare_data._stage_rollouts(directory)
+    archive = prepare_data._archive_path(directory)
+    archive.parent.mkdir()
+    _write_zstd_tar(archive, {"rollouts/rollouts_part000.jsonl": '{"prompt": "ls"}\n'})
+    prepare_data._stage_rollouts(
+        directory,
+        sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+    )
     staged = directory / prepare_data.SHARD_NAME
     assert staged.read_text() == '{"prompt": "ls"}\n'
 
@@ -336,7 +326,7 @@ def test_an_archive_that_fails_its_pin_is_refused(tmp_path: Path) -> None:
     archive = tmp_path / "rollouts.tar.zst"
     archive.write_bytes(b"not the pinned archive")
     with pytest.raises(ValueError, match="is not the pinned archive"):
-        prepare_data._verify_sha256(archive)
+        prepare_data._verify_sha256(archive, sha256=prepare_data.ARCHIVE_SHA256)
 
 
 def test_archive_download_never_publishes_an_interrupted_cache(
@@ -347,11 +337,7 @@ def test_archive_download_never_publishes_an_interrupted_cache(
     target = tmp_path / "rollouts.tar.zst"
     partial = target.with_suffix(target.suffix + ".partial")
     complete = b"complete pinned archive"
-    monkeypatch.setattr(
-        prepare_data,
-        "ARCHIVE_SHA256",
-        hashlib.sha256(complete).hexdigest(),
-    )
+    sha256 = hashlib.sha256(complete).hexdigest()
 
     def interrupt(url: str, destination: Path) -> None:
         del url
@@ -360,7 +346,7 @@ def test_archive_download_never_publishes_an_interrupted_cache(
 
     monkeypatch.setattr(request, "urlretrieve", interrupt)
     with pytest.raises(OSError, match="network interrupted"):
-        prepare_data._download(prepare_data.ARCHIVE_URL, target)
+        prepare_data._download(prepare_data.ARCHIVE_URL, target, sha256=sha256)
     assert not target.exists()
     assert partial.read_bytes() == b"incomplete"
 
@@ -369,7 +355,7 @@ def test_archive_download_never_publishes_an_interrupted_cache(
         destination.write_bytes(complete)
 
     monkeypatch.setattr(request, "urlretrieve", finish)
-    prepare_data._download(prepare_data.ARCHIVE_URL, target)
+    prepare_data._download(prepare_data.ARCHIVE_URL, target, sha256=sha256)
     assert target.read_bytes() == complete
     assert not partial.exists()
 
@@ -669,30 +655,26 @@ def test_a_corrupt_cached_archive_is_replaced(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    archive = tmp_path / "cache.tar.zst"
+    directory = tmp_path / "rollouts"
+    archive = prepare_data._archive_path(directory)
+    archive.parent.mkdir()
     archive.write_bytes(b"corrupt")
     good = tmp_path / "good.tar.zst"
     _write_zstd_tar(good, {"rollouts/part.jsonl": '{"prompt": "ls"}\n'})
     downloads: list[str] = []
 
-    def download(url: str, target: Path) -> None:
+    def retrieve(url: str, destination: Path) -> None:
         downloads.append(url)
-        target.write_bytes(good.read_bytes())
+        destination.write_bytes(good.read_bytes())
 
-    def archive_path(directory: Path) -> Path:
-        del directory
-        return archive
-
-    monkeypatch.setattr(prepare_data, "_archive_path", archive_path)
-    monkeypatch.setattr(
-        prepare_data,
-        "ARCHIVE_SHA256",
-        hashlib.sha256(good.read_bytes()).hexdigest(),
+    monkeypatch.setattr(request, "urlretrieve", retrieve)
+    prepare_data._stage_rollouts(
+        directory,
+        sha256=hashlib.sha256(good.read_bytes()).hexdigest(),
     )
-    monkeypatch.setattr(prepare_data, "_download", download)
-    prepare_data._stage_rollouts(tmp_path / "rollouts")
     assert downloads == [prepare_data.ARCHIVE_URL]
-    assert (tmp_path / "rollouts" / prepare_data.SHARD_NAME).is_file()
+    assert archive.read_bytes() == good.read_bytes()
+    assert (directory / prepare_data.SHARD_NAME).is_file()
 
 
 def test_a_fully_staged_dataset_is_left_alone(
@@ -765,13 +747,12 @@ def test_a_verified_partial_download_is_published_without_refetching(
     target = tmp_path / "archive.tar.zst"
     partial = target.with_suffix(target.suffix + ".partial")
     partial.write_bytes(b"payload")
-    monkeypatch.setattr(
-        prepare_data,
-        "ARCHIVE_SHA256",
-        hashlib.sha256(partial.read_bytes()).hexdigest(),
-    )
     monkeypatch.setattr(request, "urlretrieve", _must_not_call)
-    prepare_data._download("https://example.invalid/a", target)
+    prepare_data._download(
+        "https://example.invalid/a",
+        target,
+        sha256=hashlib.sha256(b"payload").hexdigest(),
+    )
     assert target.read_bytes() == b"payload"
     assert not partial.exists()
 

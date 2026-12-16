@@ -8,7 +8,6 @@ import torch
 
 from priml.baselines.mlsbench.opt.gradient_compression.model import VGG
 from priml.cost import cost
-from priml.testing.devices import assert_forward_placed
 
 
 BATCH: Final = 2
@@ -30,7 +29,6 @@ def test_the_network_traces_and_makes_its_tensors_on_the_inputs_device() -> None
     media = torch.randn(BATCH, 3, 4, 5, requires_grad=True)
     model = config.make()
     assert cost(config, media).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, media)
 
 
 def test_the_default_is_vgg11_with_a_three_layer_classifier() -> None:

@@ -46,7 +46,6 @@ from priml.testing.bfb import (
     host_agnostic_numerics,
     move_to_device,
 )
-from priml.testing.devices import assert_forward_placed
 from priml.testing.fixtures import single_rank_group
 from priml.testing.golden import assert_pprint_golden
 
@@ -459,7 +458,6 @@ def test_mla_traces_and_places_over_the_absorbed_contraction(
     x = torch.randn(2, 8, 32, requires_grad=True)
     module = config.make()
     assert cost(config, x).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, x)
 
 
 @pytest.mark.parametrize("inner", [SdpaFused.Config, SdpaNaive.Config])

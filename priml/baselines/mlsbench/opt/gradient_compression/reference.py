@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
 
+    from priml.baselines.mlsbench.dl.vision.sides import CaptureSides
     from priml.baselines.mlsbench.dl.vision.upstream import Batches
     from priml.baselines.mlsbench.opt.gradient_compression.train_loop import (
         CompressionTrainLoop,
@@ -275,19 +276,21 @@ def eval_epochs_record() -> dict[str, Tensor]:
     return {"eval/epochs": torch.tensor(epochs)}
 
 
-def best_record() -> dict[str, Tensor]:
-    """Report the scripted evaluations of ``exp000``'s evaluation epochs to the metric.
+def best_record(epochs: Tensor) -> dict[str, Tensor]:
+    """Report the scripted evaluations of the evaluation epochs to the metric.
 
     Evaluation ``i`` of the run reports ``SCRIPTED_CORRECT[i]`` hits out of
     ``SCRIPTED_TOTAL``, as the capture's scripted ``evaluate`` does.
+
+    Args:
+      epochs: The epochs evaluated, as :func:`eval_epochs_record` keys them.
 
     Returns:
       record: The best accuracy, rounded to the two places the script prints.
 
     """
     metric = BestAccuracy.Config().make()
-    evaluations = len(eval_epochs_record()["eval/epochs"])
-    for correct in reference.SCRIPTED_CORRECT[:evaluations]:
+    for correct in reference.SCRIPTED_CORRECT[: len(epochs)]:
         metric.load_state_dict(
             {
                 "correct": correct,
@@ -474,21 +477,23 @@ def draw_sites(directory: Path) -> dict[str, int]:
     return counts
 
 
-def port_record(directory: Path) -> dict[str, Tensor]:
+def port_record(directory: Path, *, sides: CaptureSides) -> dict[str, Tensor]:
     """Run every port-side comparison the golden holds.
 
     Args:
       directory: Scratch directory the loader run writes its split to.
+      sides: Runs each record.
 
     Returns:
       record: The union of the records above, keyed as the stored golden is.
 
     """
-    record = eval_epochs_record() | best_record() | metric_record()
-    record |= transform_record()
-    record |= loader_record(directory)
+    record = sides(eval_epochs_record)
+    record |= sides(best_record, record["eval/epochs"]) | sides(metric_record)
+    record |= sides(transform_record)
+    record |= sides(loader_record, directory)
     for name in SETTINGS:
-        record |= schedule_record(name) | network_record(name)
+        record |= sides(schedule_record, name) | sides(network_record, name)
     for name in COMPRESSORS:
-        record |= compressor_record(name) | lockstep_record(name)
+        record |= sides(compressor_record, name) | sides(lockstep_record, name)
     return record

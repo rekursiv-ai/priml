@@ -43,7 +43,6 @@ from priml.model.special import Identity
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.testing.bfb import assert_bfb_against_golden, randomize_parameters
-from priml.testing.devices import assert_forward_placed
 from priml.train.parallelism import materialize_meta
 
 
@@ -389,7 +388,6 @@ def test_scaled_soft_cap_places_its_tensors_and_traces() -> None:
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     x = torch.randn(2, 3, 4, requires_grad=True)
-    assert_forward_placed(module, x)
     assert cost(config, x).params == params
 
 
@@ -466,7 +464,6 @@ def test_the_model_places_its_tensors_and_traces() -> None:
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     tokens = torch.randint(0, VOCAB, (2, SEQ))
-    assert_forward_placed(module, tokens)
     assert cost(config, tokens).params == params
 
 
@@ -1005,16 +1002,10 @@ def test_source_reuse_transformer_places_its_tensors_and_traces() -> None:
     assert isinstance(ffn, SwiGLU.Config)
     ffn.channels_hidden = 4
     config = config.finalize()
-
-    def run(module: nn.Module, values: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(module, SourceReuseTransformerBlock)
-        return module(values[0], attention_source=values[1])
-
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     current = torch.randn(2, 3, 4, requires_grad=True)
     source = torch.randn(2, 3, 4, requires_grad=True)
-    assert_forward_placed(module, (current, source), run)
     traced = cost(config, current, keywords={"attention_source": source})
     assert traced.params == params
 
@@ -1059,23 +1050,16 @@ def test_output_norm_feed_forward_places_its_tensors_and_traces() -> None:
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     x = torch.randn(2, 3, 4, requires_grad=True)
-    assert_forward_placed(module, x)
     assert cost(config, x).params == params
 
 
 def test_gated_residual_places_its_tensors_and_traces() -> None:
     config = GatedResidualMix.Config()
     config.num_layers = 2
-
-    def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(module, GatedResidualMix)
-        return module(inputs[0], original=inputs[1], layer=0)
-
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     current = torch.randn(2, 3, 4, requires_grad=True)
     original = torch.randn(2, 3, 4, requires_grad=True)
-    assert_forward_placed(module, (current, original), run)
     traced = cost(config, current, keywords={"original": original, "layer": 0})
     assert traced.params == params
 
@@ -1091,7 +1075,6 @@ def test_memory_model_places_its_tensors_and_traces() -> None:
     params = sum(p.numel() for p in module.parameters())
     tokens = torch.randint(0, 2, (2, 4))
     with sdpa_kernel(SDPBackend.MATH):
-        assert_forward_placed(module, tokens)
         traced = cost(config, tokens)
     assert traced.params == params
 

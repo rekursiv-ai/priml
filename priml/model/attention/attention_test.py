@@ -1318,7 +1318,6 @@ def test_self_attention_traces_and_places_on_an_accelerator() -> None:
     x = torch.randn(2, 32, 16, requires_grad=True)
     module = config.make()
     assert cost(config, x).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, x)
 
 
 def test_finalize_takes_the_input_width_from_the_output_width_before_the_heads() -> (
@@ -1381,7 +1380,6 @@ def test_attention_with_norms_and_rotary_traces_and_places() -> None:
     x = torch.randn(2, 8, 16, requires_grad=True)
     module = config.make()
     assert cost(config, x).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, x)
 
 
 def test_attention_to_a_memory_of_x_is_self_attention() -> None:
@@ -1580,12 +1578,6 @@ def test_cross_attention_traces_and_places_on_an_accelerator(
     assert cost(config, x, keywords={"memory": memory}).params == sum(
         p.numel() for p in module.parameters()
     )
-
-    def attend(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(module, Attention)
-        return module(inputs[0], memory=inputs[1])
-
-    assert_forward_placed(module, (x, memory), attend)
 
 
 # ``reference=True`` forces the same mask the module would build on its own, by

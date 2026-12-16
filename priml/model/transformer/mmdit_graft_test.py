@@ -40,7 +40,6 @@ from priml.testing.bfb import (
     host_agnostic_numerics,
     randomize_parameters,
 )
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -489,15 +488,6 @@ def test_graft_traces_on_meta_and_places_on_the_accelerator(tie: bool) -> None:
         [other],
         keywords={"attn_mask": [None, None]},
     ).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, (tokens, other), run_graft)
-
-
-def run_graft(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-    """Run a graft on ``(tokens, stream)`` and reduce both outputs to a scalar."""
-    assert isinstance(module, MMDiTGraft)
-    tokens, other = inputs
-    logits, streams = module(tokens, [other], attn_mask=[None, None])
-    return logits.sum() + streams[0].sum()
 
 
 def test_graft_finalize_skips_layers_that_are_not_prenorm_self_attention() -> None:

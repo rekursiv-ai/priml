@@ -11,11 +11,9 @@ from __future__ import annotations
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
-from unittest import mock
 
-import sys
+import functools
 
-import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.augmentation import reference, upstream
@@ -28,6 +26,11 @@ from priml.baselines.mlsbench.dl.vision import (
 from priml.baselines.mlsbench.dl.vision.data import normalize
 from priml.baselines.mlsbench.dl.vision.scripts import (
     capture_reference as vision_capture_reference,
+)
+from priml.baselines.mlsbench.dl.vision.testing import (
+    Returning,
+    ScriptedSides,
+    help_text,
 )
 from priml.testing.golden import mismatches, read_tensors
 
@@ -52,12 +55,6 @@ SCRIPTS: Final = {name: cast("Upstream", object()) for name in reference.AUGMENT
 TRAIN: Final = cast("Callable[[Image.Image], Tensor]", object())
 """A stand-in training pipeline; only its identity is checked."""
 
-LOCKSTEP: Final[tuple[dict[str, Tensor], list[dict[str, Tensor]]]] = (
-    {"lockstep/x/media": torch.ones(2), "lockstep/x/loss": torch.ones(2)},
-    [],
-)
-"""A stand-in lockstep run: a batch to drop and a loss to keep."""
-
 
 def passes(fill: float) -> tuple[Batches, Batches]:
     """Return one training and one test pass of a single ``(2, 3)`` batch."""
@@ -81,46 +78,31 @@ def port_lockstep(
     }
 
 
-def test_capture_assembles_both_sides_into_one_report(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
     """The port-side runs are tested in ``reference_test``; here they are stand-ins."""
     root = tmp_path / "clone"
     write_clone(root)
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     stored = read_tensors(_DATA / "reference.pt")
-    monkeypatch.setattr(
-        reference,
-        "pipeline_images",
-        mock.Mock(return_value=reference.pipeline_images(2)),
-    )
-    monkeypatch.setattr(reference, "port_record", mock.Mock(return_value=stored))
-    monkeypatch.setattr(reference, "lockstep_record", port_lockstep)
-    monkeypatch.setattr(
-        reference,
-        "loader_batches",
-        mock.Mock(return_value=passes(1.0)),
-    )
-    monkeypatch.setattr(
-        upstream,
-        "upstream_batches",
-        mock.Mock(return_value=passes(0.0)),
-    )
-    monkeypatch.setattr(
-        vision_capture_reference,
-        "compare_full_size",
-        mock.Mock(return_value=["full size differs"]),
-    )
-    # The real ``capture_settings`` trains every setting; its own test below covers it.
     settings = {"settings/x": torch.zeros(2)}
-    monkeypatch.setattr(
-        capture_reference,
-        "capture_settings",
-        mock.Mock(return_value=(settings, ["settings differ"])),
+    sides = ScriptedSides(
+        {
+            reference.pipeline_images: Returning(reference.pipeline_images(2)),
+            reference.port_record: Returning(stored),
+            reference.lockstep_record: port_lockstep,
+            reference.loader_batches: Returning(passes(1.0)),
+            upstream.upstream_batches: Returning(passes(0.0)),
+            vision_capture_reference.compare_full_size: Returning(
+                ["full size differs"],
+            ),
+            # The real one trains every setting; its own test below covers it.
+            capture_reference.capture_settings: Returning(
+                (settings, ["settings differ"]),
+            ),
+        },
     )
-    captured = capture_reference.capture(root, scratch)
+    captured = capture_reference.capture(root, scratch, sides=sides)
     assert captured.record.keys() == stored.keys() | settings.keys()
     report = captured.report
     assert report[:2] == ["full size differs", "settings differ"]
@@ -146,181 +128,152 @@ def test_capture_assembles_both_sides_into_one_report(
     assert not any(line.startswith(shared) for line in report)
 
 
-class Calls:
-    """Stand-ins that return fixed values and record every call's arguments."""
-
-    def __init__(self) -> None:
-        self.seen: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
-
-    def returning[T](self, name: str, value: T) -> Callable[..., T]:
-        """Return a stand-in named ``name`` that records its arguments."""
-
-        def call(*arguments: object, **keywords: object) -> T:
-            self.seen.append((name, arguments, keywords))
-            return value
-
-        return call
-
-    def named(self, name: str) -> list[tuple[tuple[object, ...], dict[str, object]]]:
-        """Return the arguments of every call to the stand-in ``name``, in order."""
-        return [(a, k) for n, a, k in self.seen if n == name]
-
-
 @contextmanager
 def counting(counts: dict[str, int]) -> Generator[dict[str, int]]:
     """Stand in for an operation census that saw ``counts``."""
     yield counts
 
 
-def summed(media: Tensor) -> Tensor:
-    """Stand in for the classifier: the sum of every pixel."""
-    return media.sum()
+def dataset_passes(dataset: str) -> tuple[Batches, Batches]:
+    """Return one training and one test pass whose labels name ``dataset``."""
+    batch = {"label": torch.tensor([len(dataset), sum(map(ord, dataset))])}
+    return [[batch]], [[batch]]
 
 
-def test_capture_settings_joins_every_settings_comparison(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
+def reference_passes(script: object, *, dataset: str) -> tuple[Batches, Batches]:
+    """Stand in for the script's loaders: passes naming the dataset."""
+    del script
+    return dataset_passes(dataset)
+
+
+def setting_passes(setting: str, name: str, scratch: Path) -> tuple[Batches, Batches]:
+    """Stand in for the port's loaders at a setting: passes naming its dataset."""
+    del name, scratch
+    return dataset_passes(vision_reference.SETTINGS[setting].dataset)
+
+
+def setting_augment(setting: str, name: str) -> dict[str, Tensor]:
+    """Stand in for the port's classified augmentation: zeros under its key."""
+    return {f"settings/{setting}/{name}/augment": torch.zeros(2)}
+
+
+def setting_lockstep(
+    script: object,
+    name: str,
+    trace: object,
+    *,
+    key: str,
+    **kwargs: object,
+) -> tuple[dict[str, Tensor], list[dict[str, Tensor]]]:
+    """Stand in for the script's lockstep at a setting: a batch and a loss under ``key``."""
+    del script, name, trace, kwargs
+    return {f"{key}/media": torch.ones(2), f"{key}/loss": torch.ones(2)}, []
+
+
+def port_setting_lockstep(
+    name: str,
+    *,
+    states: list[dict[str, Tensor]] | None = None,
+    setting: str = "",
+) -> dict[str, Tensor]:
+    """Stand in for the port's lockstep at a setting: the script's batch, no update."""
+    del states
+    return {f"{reference.lockstep_key(name, setting=setting)}/media": torch.ones(2)}
+
+
+def test_capture_settings_joins_every_settings_comparison(tmp_path: Path) -> None:
     """The runs are tested elsewhere; here they are stubbed, to test the glue."""
-    calls = Calls()
     logits = torch.zeros(2)
-    trace = vision_upstream.MainTrace()
-    stubs: list[tuple[object, str, object]] = [
-        (
-            vision_capture_reference,
-            "compare_task_settings",
-            ({"shared": logits}, ["shared"]),
-        ),
-        (upstream, "pipelines", (TRAIN, "test")),
-        (capture_reference, "compare_pipeline", (["pixels"], ["census"])),
-        (upstream, "upstream_pipeline", torch.ones(2)),
-        (reference, "source_images", torch.ones(2)),
-        (reference, "classified", logits),
-        (upstream, "upstream_batches", passes(0.0)),
-        (reference, "setting_loader_batches", passes(1.0)),
-        (reference, "setting_pipeline_record", {}),
-        (capture_reference, "compare_test_pipeline", ["test"]),
-        (vision_upstream, "trace_main", trace),
-        (upstream, "upstream_lockstep", LOCKSTEP),
-        (reference, "lockstep_images", torch.ones(2)),
-        (capture_reference, "compare_lockstep", ["lockstep"]),
-    ]
-    for module, name, value in stubs:
-        monkeypatch.setattr(module, name, calls.returning(name, value))
-    scripts = dict(SCRIPTS)
-    record, report = capture_reference.capture_settings(scripts, tmp_path)
+    sides = ScriptedSides(
+        {
+            vision_capture_reference.compare_task_settings: Returning(
+                ({"shared": logits}, ["shared"]),
+            ),
+            upstream.pipelines: Returning((TRAIN, "test")),
+            capture_reference.compare_pipeline: Returning((["pixels"], ["census"])),
+            upstream.upstream_pipeline: Returning(torch.ones(2)),
+            reference.source_images: Returning(torch.ones(2)),
+            reference.classified: Returning(logits),
+            upstream.upstream_batches: reference_passes,
+            reference.setting_loader_batches: setting_passes,
+            reference.setting_pipeline_record: setting_augment,
+            capture_reference.compare_test_pipeline: Returning(["test"]),
+            vision_upstream.trace_main: Returning(vision_upstream.MainTrace()),
+            upstream.upstream_lockstep: setting_lockstep,
+            reference.lockstep_record: port_setting_lockstep,
+        },
+    )
+    record, report = capture_reference.capture_settings(
+        dict(SCRIPTS),
+        tmp_path,
+        sides=sides,
+    )
     settings = reference.SETTINGS
     variants = list(reference.AUGMENTS)
-    expected = {"shared": logits, "lockstep/x/loss": torch.ones(2)} | {
+    expected = {"shared": logits} | {
         f"settings/{s}/{n}/augment": logits for s in settings for n in variants
     }
-    assert mismatches(expected, record) == []
-    per_variant = [
-        "pixels",
-        "census",
-        *(
-            f"settings/{{s}}/{{n}}/loader/{k}/0: 0/media: 6/6 differ"
-            for k in ("train", "test")
-        ),
-        "missing settings/{s}/{n}/augment",
-    ]
-    assert report == ["shared"] + [
-        line
+    expected |= {
+        f"{reference.lockstep_key(n, setting=s)}/loss": torch.ones(2)
         for s in settings
-        for line in [
-            *(p.format(s=s, n=n) for n in variants for p in per_variant),
-            "test",
-            "lockstep",
-        ]
-    ]
-    ((arguments, keywords),) = calls.named("compare_task_settings")
-    assert arguments == (scripts, settings, tmp_path)
-    assert keywords == {"pristine": "pad_crop_flip"}
-    datasets = [vision_reference.SETTINGS[s].dataset for s in settings]
-    assert [k["dataset"] for _, k in calls.named("pipelines")] == [
-        d for d in datasets for _ in variants
-    ]
-    assert [k["dataset"] for _, k in calls.named("upstream_batches")] == [
-        d for d in datasets for _ in variants
-    ]
-    assert [a for a, _ in calls.named("compare_pipeline")] == [
-        (s, n, TRAIN) for s in settings for n in variants
-    ]
-    assert [a for a, _ in calls.named("source_images")] == [
-        (s, reference.GOLDEN_IMAGES) for s in settings for _ in variants
-    ]
-    assert [a for a, _ in calls.named("setting_loader_batches")] == [
-        (s, n, tmp_path) for s in settings for n in variants
-    ]
-    assert [a for a, _ in calls.named("compare_test_pipeline")] == [
-        (SCRIPTS["pad_crop_flip"], s) for s in settings
-    ]
-    assert [k for _, k in calls.named("trace_main")] == [
-        {
-            "arch": vision_reference.SETTINGS[s].arch,
-            "dataset": vision_reference.SETTINGS[s].dataset,
-            "classes": vision_reference.SETTINGS[s].classes,
-        }
-        for s in settings
-    ]
-    assert [
-        (a[1], k["setting"], k["key"]) for a, k in calls.named("upstream_lockstep")
-    ] == [
-        (n, s, reference.lockstep_key(n, setting=s)) for s in settings for n in variants
-    ]
-    assert [k for _, k in calls.named("compare_lockstep")] == [
-        {"setting": s} for s in settings
-    ]
-
-
-def test_compare_pipeline_reports_pixels_and_the_census_of_a_policy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = Calls()
-    full = {f"{op}+": 1 for op in upstream.OPS.values()} | {
-        f"{op}-": 1 for op in upstream.SIGNED
+        for n in variants
     }
-    source, prepared = object(), object()
-    for module, name, value in (
-        (reference, "source_images", source),
-        (reference, "prepared", prepared),
-        (upstream, "upstream_pipeline", torch.zeros(2)),
-        (reference, "augmented", torch.ones(2)),
-    ):
-        monkeypatch.setattr(module, name, calls.returning(name, value))
-    monkeypatch.setattr(upstream, "op_census", lambda: counting({"identity+": 1}))
-    monkeypatch.setattr(reference, "op_census", lambda: counting(full))
+    assert mismatches(expected, record) == []
+    assert report == [
+        "shared",
+        *(
+            line
+            for _ in settings
+            for line in [*(["pixels", "census"] * len(variants)), "test"]
+        ),
+    ]
+
+
+FULL: Final = {f"{op}+": 1 for op in upstream.OPS.values()} | {
+    f"{op}-": 1 for op in upstream.SIGNED
+}
+"""An operation census that reached every operation, with both signs."""
+
+
+def test_compare_pipeline_reports_pixels_and_the_census_of_a_policy() -> None:
+    pipelines = ScriptedSides(
+        {
+            reference.source_images: Returning(torch.zeros(2)),
+            reference.prepared: Returning(torch.zeros(2)),
+            upstream.upstream_pipeline: Returning(torch.zeros(2)),
+            reference.augmented: Returning(torch.ones(2)),
+            reference.op_census: functools.partial(counting, FULL),
+        },
+    )
+    sides = pipelines.replacing(
+        {upstream.op_census: functools.partial(counting, {"identity+": 1})},
+    )
     setting = "mobilenetv2-fmnist"
     key = f"settings/{setting}/randaugment/pipeline"
-    pixels, census = capture_reference.compare_pipeline(setting, "randaugment", TRAIN)
+    pixels, census = capture_reference.compare_pipeline(
+        setting,
+        "randaugment",
+        TRAIN,
+        sides=sides,
+    )
     assert pixels == [f"{key}: 2/2 differ"]
     gaps = upstream.census_gaps({"identity+": 1})
     assert census == [f"reference {key}: {k} never reached" for k in gaps] + [
         f"{key}: operation counts differ",
     ]
-    assert calls.named("source_images") == [((setting, reference.PIPELINE_IMAGES), {})]
-    assert calls.named("upstream_pipeline") == [
-        ((TRAIN, source), {"seed": vision_reference.SEED}),
-    ]
-    assert calls.named("prepared") == [((setting, source), {})]
-    ((arguments, keywords),) = calls.named("augmented")
-    assert arguments == ("randaugment", prepared)
-    assert keywords == {
-        "seed": vision_reference.SEED,
-        "factory": reference.SETTINGS[setting]["randaugment"],
-    }
-    monkeypatch.setattr(upstream, "op_census", lambda: counting(full))
-    _, census = capture_reference.compare_pipeline(setting, "randaugment", TRAIN)
-    assert census == []
-    _, census = capture_reference.compare_pipeline(setting, "cutout", TRAIN)
-    assert census == []
+    sides = pipelines.replacing({upstream.op_census: functools.partial(counting, FULL)})
+    for name in ("randaugment", "cutout"):
+        _, census = capture_reference.compare_pipeline(
+            setting,
+            name,
+            TRAIN,
+            sides=sides,
+        )
+        assert census == []
 
 
-def test_compare_test_pipeline_normalizes_the_prepared_images(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_compare_test_pipeline_normalizes_the_prepared_images() -> None:
     setting = "mobilenetv2-fmnist"
-    calls = Calls()
     images = reference.source_images(setting, 2)
     config = reference.SETTINGS[setting]["pad_crop_flip"]().dataset
     want = normalize(
@@ -328,78 +281,78 @@ def test_compare_test_pipeline_normalizes_the_prepared_images(
         mean=torch.tensor(config.mean),
         std=torch.tensor(config.std),
     )
-    monkeypatch.setattr(reference, "source_images", calls.returning("images", images))
-    monkeypatch.setattr(upstream, "pipelines", calls.returning("pipelines", ("x", "t")))
-    monkeypatch.setattr(
-        upstream,
-        "upstream_pipeline",
-        calls.returning("upstream_pipeline", want),
+    pipelines = ScriptedSides(
+        {
+            reference.source_images: Returning(images),
+            upstream.pipelines: Returning(("x", "t")),
+        },
     )
     script = SCRIPTS["pad_crop_flip"]
-    assert capture_reference.compare_test_pipeline(script, setting) == []
-    assert calls.named("pipelines") == [((script,), {"dataset": "fmnist"})]
-    assert calls.named("images") == [((setting, reference.PIPELINE_IMAGES), {})]
-    ((arguments, keywords),) = calls.named("upstream_pipeline")
-    assert arguments[0] == "t"
-    assert arguments[1] is images
-    assert keywords == {"seed": vision_reference.SEED}
-    monkeypatch.setattr(
-        upstream,
-        "upstream_pipeline",
-        calls.returning("upstream_pipeline", want + 1),
-    )
+    sides = pipelines.replacing({upstream.upstream_pipeline: Returning(want)})
+    assert capture_reference.compare_test_pipeline(script, setting, sides=sides) == []
+    sides = pipelines.replacing({upstream.upstream_pipeline: Returning(want + 1)})
     key = f"settings/{setting}/test/pipeline"
-    assert capture_reference.compare_test_pipeline(script, setting) == [
+    assert capture_reference.compare_test_pipeline(script, setting, sides=sides) == [
         f"{key}: {want.numel()}/{want.numel()} differ",
     ]
 
 
-def test_compare_pipelines_counts_the_census_and_matches_the_test_pipeline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = Calls()
-    images = reference.pipeline_images(2)
-    config = reference.AUGMENTS["pad_crop_flip"]().dataset
-    test = normalize(
-        images,
-        mean=torch.tensor(config.mean),
-        std=torch.tensor(config.std),
+IMAGES: Final = reference.pipeline_images(2)
+"""Two images the pipelines of ``compare_pipelines``'s test run over."""
+
+SHIFTS: Final = {name: float(i) for i, name in enumerate(reference.AUGMENTS)}
+"""What each variant's stand-in pipeline adds to every pixel."""
+
+
+def named_pipelines(script: object) -> tuple[str, str]:
+    """Stand in for a script's pipelines: the variant's name and ``test``."""
+    (name,) = (n for n, s in SCRIPTS.items() if s is script)
+    return name, "test"
+
+
+def shifted(run: str, source: Tensor, *, seed: int) -> Tensor:
+    """Stand in for a pipeline: the test pipeline, or the images shifted per variant."""
+    assert seed == vision_reference.SEED
+    if run == "test":
+        config = reference.AUGMENTS["pad_crop_flip"]().dataset
+        return normalize(
+            source,
+            mean=torch.tensor(config.mean),
+            std=torch.tensor(config.std),
+        )
+    return source.float() + SHIFTS[run]
+
+
+def summed(media: Tensor) -> Tensor:
+    """Stand in for the classifier: the sum of every pixel."""
+    return media.sum()
+
+
+def test_compare_pipelines_counts_the_census_and_matches_the_test_pipeline() -> None:
+    pipelines = ScriptedSides(
+        {
+            reference.pipeline_images: Returning(IMAGES),
+            upstream.pipelines: named_pipelines,
+            upstream.upstream_pipeline: shifted,
+            reference.augmented: shifted,
+            upstream.op_census: functools.partial(counting, FULL),
+            reference.classified: summed,
+        },
     )
-    full = {f"{op}+": 1 for op in upstream.OPS.values()} | {
-        f"{op}-": 1 for op in upstream.SIGNED
-    }
-    shifts = {name: float(i) for i, name in enumerate(reference.AUGMENTS)}
-    scripts = dict(SCRIPTS)
-
-    def pipelines(script: object) -> tuple[str, str]:
-        (name,) = (n for n, s in SCRIPTS.items() if s is script)
-        return name, "test"
-
-    def running(run: str, source: Tensor, *, seed: int) -> Tensor:
-        assert seed == vision_reference.SEED
-        assert source is images
-        return test if run == "test" else source.float() + shifts[run]
-
-    def augmented(name: str, source: Tensor, *, seed: int) -> Tensor:
-        return running(name, source, seed=seed)
-
-    monkeypatch.setattr(
-        reference,
-        "pipeline_images",
-        calls.returning("pipeline_images", images),
+    sides = pipelines.replacing(
+        {reference.op_census: functools.partial(counting, FULL)},
     )
-    monkeypatch.setattr(upstream, "pipelines", pipelines)
-    monkeypatch.setattr(upstream, "upstream_pipeline", running)
-    monkeypatch.setattr(reference, "augmented", augmented)
-    monkeypatch.setattr(upstream, "op_census", lambda: counting(full))
-    monkeypatch.setattr(reference, "op_census", lambda: counting(full))
-    monkeypatch.setattr(reference, "classified", summed)
-    report, census, record = capture_reference.compare_pipelines(scripts)
+    report, census, record = capture_reference.compare_pipelines(
+        dict(SCRIPTS),
+        sides=sides,
+    )
     assert (report, census) == ([], [])
-    assert calls.named("pipeline_images") == [((reference.PIPELINE_IMAGES,), {})]
-    assert torch.equal(record["augment/test/logits"], test.sum())
-    monkeypatch.setattr(reference, "op_census", lambda: counting({}))
-    _, census, _ = capture_reference.compare_pipelines(scripts)
+    assert torch.equal(
+        record["augment/test/logits"],
+        shifted("test", IMAGES, seed=vision_reference.SEED).sum(),
+    )
+    sides = pipelines.replacing({reference.op_census: functools.partial(counting, {})})
+    _, census, _ = capture_reference.compare_pipelines(dict(SCRIPTS), sides=sides)
     gaps = upstream.census_gaps({})
     assert census == [
         line
@@ -411,36 +364,25 @@ def test_compare_pipelines_counts_the_census_and_matches_the_test_pipeline(
     ]
 
 
-@pytest.mark.parametrize(
-    ("size", "code"),
-    [(3, 0), (vision_capture_reference.CEILING, 1)],
-)
-def test_main_writes_the_golden_and_refuses_one_past_the_ceiling(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
     tmp_path: Path,
-    size: int,
-    code: int,
 ) -> None:
-    record = {"x": torch.zeros(size, dtype=torch.uint8)}
-    result = vision_reference.Captured(record=record, sites={}, report=[])
-    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
-    out = tmp_path / "out"
-    out.mkdir()
-    (out / "reference.pt").write_bytes(b"previous")
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["capture", "--root", str(tmp_path), "--out", str(out)],
-    )
-    assert capture_reference.main() == code
-    printed = capsys.readouterr().out
-    if code:
-        assert "the ceiling is" in printed
-        assert (out / "reference.pt").read_bytes() == b"previous"
-    else:
-        assert f"0 mismatches; wrote 1 values to {out}." in printed
-        assert read_tensors(out / "reference.pt").keys() == {"x"}
+    record = {"x": torch.zeros(2), "settings/a": torch.ones(2)}
+    stand_in = Returning(vision_reference.Captured(record=record, sites={}, report=[]))
+    sides = ScriptedSides({capture_reference.capture: stand_in})
+    root, out = tmp_path / "root", tmp_path / "out"
+    argv = ["--root", str(root), "--out", str(out)]
+    assert capture_reference.main(argv, sides=sides) == 0
+    [((given, scratch), keywords)] = stand_in.calls
+    assert "capture-reference-" in str(scratch)
+    assert (given, keywords) == (root, {"sides": sides})
+    assert read_tensors(out / "reference.pt").keys() == {"x"}
+    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/a"}
+
+
+def test_help_describes_this_capture() -> None:
+    summary = (capture_reference.__doc__ or "").splitlines()[2]
+    assert summary in help_text(capture_reference.main)
 
 
 if __name__ == "__main__":

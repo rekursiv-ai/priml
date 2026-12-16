@@ -33,8 +33,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final, cast
 
-import functools
-
 from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
     upstream as vision_upstream,
@@ -48,11 +46,13 @@ from priml.baselines.mlsbench.dl.vision.scripts.capture_reference import (
     shared_scores,
     write_records,
 )
+from priml.baselines.mlsbench.dl.vision.sides import CaptureSides, RunSides
 from priml.baselines.mlsbench.tl.machine_unlearning import reference, upstream
 from priml.testing.golden import mismatches
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from torch import Tensor
@@ -79,59 +79,87 @@ REQUIRED_PORT: Final = (
 """Random call sites of the port a capture run must reach."""
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None, *, sides: CaptureSides) -> int:
     """Capture and compare; return the process exit code.
+
+    Args:
+      argv: The command-line arguments; the process's by default.
+      sides: Runs the capture and each of its steps; :class:`RunSides` for real.
 
     Returns:
       code: As :func:`run`.
 
     """
-    flags = cast(Flags, parser(__doc__).parse_args())
+    flags = cast(Flags, parser(__doc__).parse_args(argv))
     return run(
-        functools.partial(capture, flags.root),
+        lambda scratch: sides(capture, flags.root, scratch, sides=sides),
         flags.out,
-        write=lambda out, captured: write_records(
-            out,
-            {"reference.pt": captured.record},
-        ),
+        write=write_goldens,
     )
 
 
-def capture(root: Path, scratch: Path) -> vision_reference.Captured:
+def write_goldens(out: Path, captured: vision_reference.Captured) -> None:
+    """Write every value to ``reference.pt``.
+
+    Args:
+      out: The ``testdata`` directory.
+      captured: The result of :func:`capture`.
+
+    """
+    write_records(out, {"reference.pt": captured.record})
+
+
+def capture(
+    root: Path,
+    scratch: Path,
+    *,
+    sides: CaptureSides,
+) -> vision_reference.Captured:
     """Run both sides and compare them.
 
     Args:
       root: Clone of the benchmark.
       scratch: Directory the edited methods and the synthetic dataset go to.
+      sides: Runs each step of either side.
 
     Returns:
       captured: The harness's values, keyed as the port's are.
 
     """
-    script = upstream.driver(root)
-    modules = upstream.variants(root, scratch)
+    script = sides(upstream.driver, root)
+    modules = sides(upstream.variants, root, scratch)
     with vision_upstream.hidden_accelerators():
-        record = upstream.upstream_recipe(script, root) | upstream.upstream_split(
+        record = sides(upstream.upstream_recipe, script, root) | sides(
+            upstream.upstream_split,
             script,
         )
-        record |= upstream.upstream_evaluation(script)
+        record |= sides(upstream.upstream_evaluation, script)
         states: dict[str, dict[str, Tensor]] = {}
         report: list[str] = []
         for key in reference.SETTINGS:
-            full, states[key] = upstream.upstream_full_size(script, key)
+            full, states[key] = sides(upstream.upstream_full_size, script, key)
             record |= full
-            report += compare_full_forward(script, key)
+            report += sides(compare_full_forward, script, key, sides=sides)
+        runs: dict[str, Tensor] = {}
         for name, module in modules.items():
-            values, theirs = upstream.upstream_method_lockstep(script, module, name)
+            values, theirs = sides(
+                upstream.upstream_method_lockstep,
+                script,
+                module,
+                name,
+            )
             record |= values
-            report += compare_lockstep(name, theirs, reference.method_lockstep(name)[1])
+            port_values, port_states = sides(reference.method_lockstep, name)
+            runs |= port_values
+            report += compare_lockstep(name, theirs, port_states)
         sites: dict[str, dict[str, int]] = {}
         for name, module in modules.items():
-            trace, untouched = upstream.upstream_main(script, module)
+            trace, untouched = sides(upstream.upstream_main, script, module)
             if not untouched:
                 report.append(f"main/{name}: Python's or NumPy's generator was drawn")
             record |= reference.main_record(name, trace)
-            ours = reference.port_main(name, scratch)
+            ours = sides(reference.port_main, name, scratch)
+            runs |= reference.main_record(name, ours)
             report += compare_main(name, trace, ours)
             sites[f"reference-{name}"] = trace.sites
             sites[f"port-{name}"] = ours.sites
@@ -141,13 +169,13 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
                 required=(REQUIRED_UPSTREAM, REQUIRED_PORT),
                 prefix=f"main/{name}: ",
             )
-    port, our_states = reference.port_record(scratch)
+    port, our_states = sides(reference.port_record, sides=sides)
     report += [
         f"full/{key}/state: {line}"
         for key, state in states.items()
         for line in compare_states(state, our_states[key])
     ]
-    report += mismatches(record, port)
+    report += mismatches(record, port | runs)
     report += shared_scores(
         record,
         pairs={
@@ -158,22 +186,28 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
     return vision_reference.Captured(record=record, sites=sites, report=report)
 
 
-def compare_full_forward(script: upstream.Driver, key: str) -> list[str]:
+def compare_full_forward(
+    script: upstream.Driver,
+    key: str,
+    *,
+    sides: CaptureSides,
+) -> list[str]:
     """Compare a setting's full network's draws and forwards; too slow to replay.
 
     Args:
       script: The harness.
       key: A key of :data:`reference.SETTINGS`.
+      sides: Runs each step of either side.
 
     Returns:
       report: One line per differing logits, under ``full/<key>/``.
 
     """
-    theirs, their_draws = upstream.upstream_full_network(script, key)
-    ours, our_draws = reference.full_network(key)
+    theirs, their_draws = sides(upstream.upstream_full_network, script, key)
+    ours, our_draws = sides(reference.full_network, key)
     return mismatches(
-        reference.full_size_values(theirs, their_draws, key=key),
-        reference.full_size_values(ours, our_draws, key=key),
+        sides(reference.full_size_values, theirs, their_draws, key=key),
+        sides(reference.full_size_values, ours, our_draws, key=key),
     )
 
 
@@ -249,5 +283,5 @@ def compare_main(name: str, theirs: MainTrace, ours: MainTrace) -> list[str]:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sides=RunSides()))
 # vim: ft=python

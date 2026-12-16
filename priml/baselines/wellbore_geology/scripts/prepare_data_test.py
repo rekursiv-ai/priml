@@ -10,35 +10,19 @@ import sys
 import pytest
 
 from priml.baselines.wellbore_geology.scripts import prepare_data
-from priml.baselines.wellbore_geology.scripts.prepare_data import StagedData
+from priml.lib.testing.checks import assert_help_without_docstring
 
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
-def test_prepare_command_routes_explicit_paths(
+def test_prepare_command_stages_the_release_at_the_named_directory(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    calls: list[tuple[Path, Path]] = []
-    configured: list[dict[str, object]] = []
-
-    def record(source: Path, *, destination: Path) -> StagedData:
-        calls.append((source, destination))
-        return StagedData(
-            directory=destination,
-            train_wells=("a", "b"),
-            test_wells=("c", "d", "e"),
-        )
-
-    def configure(**kwargs: object) -> None:
-        configured.append(kwargs)
-
-    monkeypatch.setattr(prepare_data, "stage_data", record)
-    monkeypatch.setattr(logging, "basicConfig", configure)
-    source = tmp_path / "source"
+    source = _release(tmp_path / "release")
     destination = tmp_path / "staged"
     monkeypatch.setattr(
         sys,
@@ -47,28 +31,29 @@ def test_prepare_command_routes_explicit_paths(
     )
     with caplog.at_level(logging.INFO, logger=prepare_data.__name__):
         assert prepare_data.main() == 0
-    assert calls == [(source, destination)]
-    assert configured == [{"level": logging.INFO, "format": "%(message)s"}]
     assert caplog.messages == [
-        f"Staged 2 training wells and 3 visible test wells at {destination}.",
+        f"Staged 2 training wells and 1 visible test wells at {destination}.",
     ]
+    assert destination.is_dir()
 
 
-@pytest.mark.parametrize("documented", [False, True])
 def test_prepare_help_contains_description(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    documented: bool,
 ) -> None:
-    if not documented:
-        monkeypatch.setattr(prepare_data, "__doc__", None)
     monkeypatch.setattr(sys, "argv", ["prepare_data", "--help"])
     with pytest.raises(SystemExit, match="0"):
         prepare_data.main()
     text = capsys.readouterr().out
-    assert ("Stage the real ROGII CSV release" in text) is documented
-    assert ("The destination must not already exist." in text) is documented
+    assert "Stage the real ROGII CSV release" in text
+    assert "The destination must not already exist." in text
     assert "exec uv" not in text
+
+
+def test_prepare_help_survives_a_stripped_docstring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert_help_without_docstring(monkeypatch, prepare_data, prepare_data.main)
 
 
 def _release(root: Path, *, horizontal: str = "X,Y,MD\n1,10,0\n3,,1\n") -> Path:

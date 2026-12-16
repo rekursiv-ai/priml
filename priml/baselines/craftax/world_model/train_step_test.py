@@ -42,6 +42,7 @@ from priml.baselines.craftax.world_model.train_step import (
 from priml.cost import Cost, cost
 from priml.optimizers import CompositeOptimizer, FusedAdamW, Muon
 from priml.optimizers.muon import adjust_lr_match_rms_adamw
+from priml.testing.devices import DeviceOnly
 from priml.train.custom_types import TrainStepOutput
 from priml.train.parallelism import NoParallel
 
@@ -402,11 +403,10 @@ def test_series_stack_on_the_training_device() -> None:
     assert stacked.device.type == "cuda"
 
 
-def test_rate_series_are_placed_on_the_step_device(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    step = _step_config().make()
-    monkeypatch.setattr(step.parallelism, "device", torch.device("meta"))
+def test_rate_series_are_placed_on_the_step_device() -> None:
+    config = _step_config()
+    config.parallelism = DeviceOnly.Config(device="meta")
+    step = config.make()
     metrics = _metrics(step.train_step(**next(_batches())))
     for name in ("tok_per_sec", "mfu"):
         value = metrics[name]
@@ -456,10 +456,11 @@ def test_the_window_time_waits_for_a_cuda_device(
     device: str,
     synced: int,
 ) -> None:
-    step = _step_config().make()
+    config = _step_config()
+    config.parallelism = DeviceOnly.Config(device=device)
+    step = config.make()
     calls: list[None] = []
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: calls.append(None))
-    monkeypatch.setattr(step.parallelism, "device", torch.device(device))
     step._window_started = time.perf_counter() - 5.0
     assert step._window_seconds() >= 5.0
     assert len(calls) == synced

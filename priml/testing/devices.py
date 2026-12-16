@@ -6,34 +6,39 @@ accelerator and fails when it mixes devices, as a real one would;
 module.
 :class:`OnCuda` is a host tensor that only reports CUDA, for code that must
 move a CUDA value to the host.
-:func:`save_on_accelerator` writes a checkpoint as a GPU this host lacks saves
-one, for code that must load it onto the host.
+:class:`DeviceOnly` is a parallel strategy that names a device and moves
+nothing, for a train step that must place what it makes there while it trains
+on the host.
+:func:`saved_locations` reads which devices a checkpoint was saved on, for a
+test of code that must load one a GPU saved onto the host.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, NoReturn, cast, override
+from functools import partial
+from typing import TYPE_CHECKING, ClassVar, NoReturn, cast, override
 from unittest import mock
 
 import operator
-import traceback
 import warnings
 
+from configgle import Fig
 from torch import Tensor, autograd
 from torch._subclasses.fake_tensor import (
     DataDependentOutputException,
     DynamicOutputShapeException,
     FakeTensor,
-    FakeTensorDeviceMismatchError,
     FakeTensorMode,
 )
 from torch.fx.immutable_collections import immutable_dict
+from torch.overrides import TorchFunctionMode
 from torch.utils._pytree import tree_leaves, tree_map
 
 import torch
+
+from priml.cost import location, mixed_devices
 
 
 if TYPE_CHECKING:
@@ -43,11 +48,9 @@ if TYPE_CHECKING:
     from configgle import Makeable
     from torch import nn
     from torch._ops import OpOverload
+    from torch.types import Storage
 
     import numpy as np
-
-
-_SAVED_LOCATION: ContextVar[str | None] = ContextVar("_SAVED_LOCATION", default=None)
 
 
 def assert_placed_on_accelerator[I: (Tensor, tuple[Tensor, ...])](
@@ -159,6 +162,12 @@ def fake_accelerator(subject: str) -> Generator[torch.device]:
     be read. Combining the two raises, as on a real accelerator. Call the code
     under test as training calls it, with no default device set.
 
+    A copy of an accelerator tensor to the host holds the accelerator's
+    values, so it is fake too, and reading either one's values raises, by
+    dispatch (``.item()``, ``bool``) or directly (``.tolist()``,
+    ``.numpy()``, ``numpy.asarray``). A copy into an existing host tensor
+    raises where it is made, since that tensor cannot become fake.
+
     Differentiating is refused on every host alike. The autograd engine runs
     each device's work on that device's own thread: with no GPU it refuses a
     ``cuda`` graph, and with one it would not.
@@ -166,6 +175,10 @@ def fake_accelerator(subject: str) -> Generator[torch.device]:
     Torch's warning that autocast disables itself without CUDA is silenced
     inside: under pytest it is an error, and it would fail every model that
     autocasts on its input's device type.
+
+    ``torch.cuda.current_device()`` names the accelerator inside, index 0, as
+    it names a real one, so code that places on the current device lands on
+    it, on every host alike.
 
     Args:
       subject: What runs inside; it leads the error messages.
@@ -182,36 +195,37 @@ def fake_accelerator(subject: str) -> Generator[torch.device]:
     with (
         warnings.catch_warnings(),
         _HostOnlyFakeMode(allow_non_fake_inputs=True),
+        _RefuseHostReads(),
         mock.patch.object(autograd, "_engine_run_backward", _refuse_to_differentiate),
+        mock.patch.object(torch.cuda, "current_device", _accelerator_index),
     ):
         warnings.filterwarnings("ignore", message="CUDA is not available")
         try:
-            yield torch.device("cuda")
-        except FakeTensorDeviceMismatchError as error:
-            raise MixedDeviceError(
-                f"{subject} mixes devices in {error.func.name()} at "
-                f"{_location(error)}: {error}",
-            ) from error
-        except (DataDependentOutputException, DynamicOutputShapeException) as error:
-            operation = error.func.name()
+            with mixed_devices(subject, skip=(__file__,)):
+                yield torch.device("cuda")
+        except (
+            DataDependentOutputException,
+            DynamicOutputShapeException,
+            _ValueReadError,
+        ) as error:
+            operation = (
+                error.operation
+                if isinstance(error, _ValueReadError)
+                else error.func.name()
+            )
             raise UncheckedPlacementError(
                 f"{subject} cannot be checked on a fake accelerator: "
-                f"{operation} at {_location(error)} reads tensor values.",
+                f"{operation} at {location(error, skip=(__file__,))} reads tensor "
+                "values.",
                 operation=operation,
             ) from error
         except _DifferentiatedError as error:
             raise UncheckedPlacementError(
                 f"{subject} cannot be checked on a fake accelerator: "
-                f"torch.autograd at {_location(error)} differentiates, which "
-                "needs a real device.",
+                f"torch.autograd at {location(error, skip=(__file__,))} "
+                "differentiates, which needs a real device.",
                 operation="torch.autograd",
             ) from error
-        except RuntimeError as error:
-            if "same device" in str(error):
-                raise MixedDeviceError(
-                    f"{subject} mixes devices at {_location(error)}: {error}",
-                ) from error
-            raise
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -253,10 +267,6 @@ class RealKernel:
     """Which kernel the forward launches."""
 
 
-class MixedDeviceError(ValueError):
-    """A forward combined tensors that live on different devices."""
-
-
 class UncheckedPlacementError(ValueError):
     """A forward read tensor values or took a gradient; a fake accelerator has neither."""
 
@@ -295,26 +305,43 @@ class OnCuda(Tensor):
         )
 
 
-def save_on_accelerator(state: object, path: Path) -> None:
-    """Save host ``state`` to ``path`` as if it lived on a GPU this host lacks.
+class DeviceOnly:
+    """A parallel strategy that names a device and leaves the model where it was built.
 
-    Every storage is tagged with the first CUDA index past the host's devices
-    (``cuda:0`` on a host without CUDA), through torch's own serialization
-    registry. Loading it without ``map_location`` then raises on every host, as
-    a GPU-trained checkpoint does on a host without one; mapping it to the host
-    reads ``state`` back.
+    A train step reads its device from its strategy and places what it makes
+    there. Naming a device this host lacks, or ``meta``, shows where the step
+    puts what it makes while the model still trains on the host, for real.
+    """
+
+    class Config(Fig["DeviceOnly"]):
+        device: torch.device | str = "meta"
+        """The device the step is told it runs on."""
+
+    def __init__(self, config: Config) -> None:
+        self.device = torch.device(config.device)
+
+    def __call__(self, model: nn.Module) -> nn.Module:
+        """Return ``model`` unmoved."""
+        return model
+
+
+def saved_locations(path: Path) -> set[str]:
+    """Return the devices a checkpoint's storages were saved on, loading none there.
+
+    A checkpoint names each storage's device (``cuda:0``) and ``torch.load``
+    restores it there unless mapped, so this reads the names alone, the same on
+    a host with that device or without it.
 
     Args:
-      state: What ``torch.save`` writes; its host tensors are tagged.
-      path: Where the checkpoint is written.
+      path: The checkpoint file.
+
+    Returns:
+      locations: The saved device names, e.g. ``{"cuda:0"}``.
 
     """
-    torch.serialization.register_package(0, _saved_location, _keep_default_restore)
-    token = _SAVED_LOCATION.set(f"cuda:{torch.cuda.device_count()}")
-    try:
-        torch.save(state, path)
-    finally:
-        _SAVED_LOCATION.reset(token)
+    locations: set[str] = set()
+    torch.load(path, map_location=partial(_recorded, locations), weights_only=True)
+    return locations
 
 
 class _HostOnlyFakeMode(FakeTensorMode):
@@ -333,7 +360,8 @@ class _HostOnlyFakeMode(FakeTensorMode):
 
     Torch's fake kernels for indexing accept device mixes that ATen refuses on a
     real accelerator, so the mode checks them before dispatch, with ATen's rule
-    and wording.
+    and wording. Its ``fill_`` refuses a value on another device, which ATen
+    reads from there, so the mode moves the value first.
     """
 
     @property
@@ -355,9 +383,58 @@ class _HostOnlyFakeMode(FakeTensorMode):
                 return cast(object, func.decompose(*args, **kwargs))
         if func in (aten.index.Tensor, aten.index_put.default, aten.index_put_.default):
             _check_index_devices(args, kwargs)
+        if func is aten.fill_.Tensor:
+            filled, value = cast(tuple[Tensor, Tensor], tuple(args))
+            with self:
+                args = (filled, value.to(filled.device))
         if _on_accelerator(args, kwargs):
-            return super().__torch_dispatch__(func, types, args, kwargs)
+            out = super().__torch_dispatch__(func, types, args, kwargs)
+            _refuse_host_writes(func, args)
+            return cast(object, tree_map(self._held_by_accelerator, out))
         return cast(object, func(*args, **kwargs))
+
+    # Torch's copy to the host allocates its destination with a host factory, which runs
+    # for real, and copies no data into it, so without this the copy reads back as
+    # whatever memory it was given.
+    def _held_by_accelerator(self, leaf: object) -> object:
+        """Make a host result of accelerator values fake too: its values are unknown."""
+        if isinstance(leaf, Tensor) and not isinstance(leaf, FakeTensor):
+            return self.from_tensor(leaf)
+        return leaf
+
+
+class _RefuseHostReads(TorchFunctionMode):
+    """Refuse the value reads that never reach dispatch, on a fake tensor."""
+
+    _reads: ClassVar[Mapping[Callable[..., object], str]] = {
+        Tensor.tolist: "Tensor.tolist",
+        Tensor.numpy: "Tensor.numpy",
+        Tensor.__array__: "Tensor.__array__",
+    }
+
+    @override
+    def __torch_function__(
+        self,
+        func: Callable[..., object],
+        types: object,
+        args: Sequence[object] = (),
+        kwargs: Mapping[str, object] | None = None,
+    ) -> object:
+        kwargs = kwargs or {}
+        operation = self._reads.get(func)
+        if operation is not None and any(
+            isinstance(leaf, FakeTensor) for leaf in tree_leaves((args, kwargs))
+        ):
+            raise _ValueReadError(operation=operation)
+        return func(*args, **kwargs)
+
+
+class _ValueReadError(Exception):
+    """The code on the fake accelerator read values that no fake tensor holds."""
+
+    def __init__(self, *, operation: str) -> None:
+        super().__init__(operation)
+        self.operation = operation
 
 
 def _on_accelerator(args: Sequence[object], kwargs: Mapping[str, object]) -> bool:
@@ -367,6 +444,22 @@ def _on_accelerator(args: Sequence[object], kwargs: Mapping[str, object]) -> boo
         or (isinstance(leaf, torch.device) and leaf.type == "cuda")
         for leaf in tree_leaves((args, kwargs))
     )
+
+
+# Checked after dispatch, which refuses as a mix every host write a real accelerator
+# refuses (``add_``, ``add.out``, ``scatter_``, measured on a GPU). What it accepts is
+# what a GPU accepts too: ``copy_``, ``index_put_`` and ``fill_.Tensor``, whose
+# overload follows the underscore.
+# The fake mode returns a fake result and leaves the host tensor as it was, so a later
+# read of it would see its old values.
+def _refuse_host_writes(func: OpOverload, args: Sequence[object]) -> None:
+    """Refuse writing accelerator values into a host tensor, which cannot become fake."""
+    if (
+        func.name().partition(".")[0].endswith("_")
+        and isinstance(args[0], Tensor)
+        and not isinstance(args[0], FakeTensor)
+    ):
+        raise _ValueReadError(operation=func.name())
 
 
 def _check_index_devices(args: Sequence[object], kwargs: Mapping[str, object]) -> None:
@@ -399,20 +492,10 @@ def _refuse_to_differentiate(*args: object, **kwargs: object) -> NoReturn:
     raise _DifferentiatedError
 
 
-def _saved_location(storage: object) -> str | None:
-    del storage
-    return _SAVED_LOCATION.get()
+def _accelerator_index() -> int:
+    return 0
 
 
-def _keep_default_restore(storage: object, location: str) -> None:
-    del storage, location
-
-
-def _location(error: BaseException) -> str:
-    """Name the innermost frame outside torch and this module: the model line."""
-    frame, line = [
-        (frame, line)
-        for frame, line in traceback.walk_tb(error.__traceback__)
-        if not frame.f_code.co_filename.startswith((torch.__path__[0], __file__))
-    ][-1]
-    return f"{frame.f_code.co_filename}:{line} in {frame.f_code.co_qualname}"
+def _recorded(locations: set[str], storage: Storage, location: str) -> Storage:
+    locations.add(location)
+    return storage

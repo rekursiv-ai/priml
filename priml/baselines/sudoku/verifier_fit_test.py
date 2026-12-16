@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
-from unittest.mock import Mock, call
 
 import logging
 
@@ -14,8 +12,13 @@ import pytest
 import torch
 
 from priml.baselines.sudoku import puzzle_data, verifier_fit
-from priml.baselines.sudoku.testing import FilledDenoisingVerifier, Harness, replay
-from priml.baselines.sudoku.verifier import SudokuVerifier, row_column_positions
+from priml.baselines.sudoku.testing import (
+    FilledDenoisingVerifier,
+    Harness,
+    replay,
+    write_dataset,
+)
+from priml.baselines.sudoku.verifier import row_column_positions
 from priml.baselines.sudoku.verifier_fit import DenoisingLoss, VerifierFit, VerifierLoss
 from priml.testing.bfb import portable_half_precision
 from priml.testing.golden import assert_tensor_golden
@@ -25,8 +28,6 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    from priml.baselines.sudoku.verifier_data import VerifierData
 
 
 def test_verifier_fit_needs_a_positive_step_budget() -> None:
@@ -120,77 +121,40 @@ def test_verifier_fit_needs_a_positive_clip_norm() -> None:
         VerifierFit.Config(gradient_clip_norm=0.0).make()
 
 
+def _stored_fit(scratch: Path) -> VerifierFit.Config:
+    """Return the harness's three-step fit over its stored harvest."""
+    write_dataset(scratch / "data")
+    h = Harness(scratch, train=False)
+    h.harvest(h.generator("gen_a", seed=0))
+    return h.verifier_fit(seed=0)
+
+
 @portable_half_precision()
-def test_a_fit_step_under_autocast_updates_the_weights() -> None:
+def test_a_fit_step_under_autocast_updates_the_weights(tmp_path: Path) -> None:
     """The bf16 forward feeds an fp32 loss and moves every trained matrix."""
-    torch.manual_seed(0)
-    fit = object.__new__(VerifierFit)
-    fit.config = VerifierFit.Config(dtype_autocast=torch.bfloat16)
-    fit.device = torch.device("cpu")
-    fit.model = SudokuVerifier.Config(channels_hidden=4, num_layers=1, heads=2).make()
-    fit.loss = VerifierLoss.Config().make()
-    fit.optimizer = torch.optim.AdamW(fit.model.parameters(), lr=1e-2)
-    fit.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(fit.optimizer, T_max=2)
-    before = fit.model.candidate_embedding.weight.detach().clone()
-    candidate = torch.randint(2, 11, (3, 81))
-    loss = fit._train_step(
-        {
-            "puzzle": torch.ones(3, 81, dtype=torch.long),
-            "candidate": candidate,
-            "label": torch.tensor([1.0, 0.0, 0.0]),
-            "cell_label": (candidate % 2).float(),
-            "cell_mask": torch.ones(3, 81),
-        },
-    )
+    config = _stored_fit(tmp_path)
+    config.dtype_autocast = torch.bfloat16
+    fit = config.make()
+    model = fit.model
+    before = model.candidate_embedding.weight.detach().clone()
+    loss = fit._train_step(next(iter(fit.dataset.train_dataloader())))
     assert torch.isfinite(torch.tensor(loss))
-    assert not torch.equal(fit.model.candidate_embedding.weight, before)
-    assert all(p.grad is None for p in fit.model.parameters())
-
-
-class _Batches:
-    """A dataset whose every epoch is two batches."""
-
-    def train_dataloader(self) -> list[dict[str, Tensor]]:
-        return [{}, {}]
+    assert not torch.equal(model.candidate_embedding.weight, before)
+    assert all(p.grad is None for p in model.parameters())
 
 
 def test_a_fit_runs_its_steps_across_epochs_and_reports_the_ends(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    update, close = Mock(), Mock()
-    bar = Mock(return_value=SimpleNamespace(update=update, close=close))
-    save = Mock(wraps=torch.save)
-    monkeypatch.setattr(verifier_fit, "tqdm", bar)
-    monkeypatch.setattr(torch, "save", save)
-    fit = object.__new__(VerifierFit)
-    fit.config = VerifierFit.Config(max_steps=3, experiment_name="fit")
-    fit.model = SudokuVerifier.Config(channels_hidden=4, num_layers=1, heads=2).make()
-    fit.dataset = cast("VerifierData", _Batches())
-    fit.run_dir = tmp_path
-    fit.checkpoint_path = tmp_path / "checkpoints" / "step.pt"
-    fit.checkpoint_path.parent.mkdir()
-    losses = iter([5.0, 4.0, 3.0])
-
-    def train_step(batch: dict[str, Tensor]) -> float:
-        del batch
-        return next(losses)
-
-    monkeypatch.setattr(fit, "_train_step", train_step)
-
+    fit = _stored_fit(tmp_path).make()
     with caplog.at_level(logging.INFO, logger=verifier_fit.__name__):
         assert fit.run() == fit.checkpoint_path
-
-    assert bar.call_args.kwargs == {"total": 3, "desc": "fit", "unit": "step"}
-    assert update.call_args_list == [call(1)] * 3
-    close.assert_called_once_with()
-    assert save.call_args.args[1] == tmp_path / "checkpoints" / "step.pt.tmp"
-    assert sorted(path.name for path in fit.checkpoint_path.parent.iterdir()) == [
-        "step.pt",
+    assert [path.name for path in fit.checkpoint_path.parent.iterdir()] == [
+        "step_00000003.pt",
     ]
-    metrics = json_loads((tmp_path / "metrics.json").read_text(), dict[str, float])
-    assert metrics == {"step": 3, "train/loss_first": 5.0, "train/loss": 3.0}
+    metrics = json_loads((fit.run_dir / "metrics.json").read_text(), dict[str, float])
+    assert metrics["step"] == 3
     state = cast(
         "dict[str, dict[str, object]]",
         torch.load(fit.checkpoint_path, weights_only=True),
@@ -198,8 +162,9 @@ def test_a_fit_runs_its_steps_across_epochs_and_reports_the_ends(
     assert state["step"]["global_step"] == 3
     assert caplog.messages == [
         (
-            f"verifier fit fit: 3 steps, loss 5.0000 -> 3.0000, checkpoint "
-            f"{fit.checkpoint_path}"
+            f"verifier fit verifier_s0: 3 steps, loss "
+            f"{metrics['train/loss_first']:.4f} -> {metrics['train/loss']:.4f}, "
+            f"checkpoint {fit.checkpoint_path}"
         ),
     ]
 

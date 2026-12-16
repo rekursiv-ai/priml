@@ -38,6 +38,7 @@ from priml.model.transformer.block import TransformerBlock
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.fused_adamw import FusedAdamW
 from priml.testing.bfb import assert_bfb_against_golden
+from priml.testing.devices import DeviceOnly
 from priml.testing.golden import assert_pprint_golden
 from priml.train.parallelism import NoParallel
 
@@ -857,10 +858,10 @@ def test_the_optimizer_recipe_matches_its_golden() -> None:
     )
 
 
-def _smoke_step() -> NanoChatTrainStep:
-    """Build the smoke experiment step on CPU."""
+def _smoke_step(*, device: str = "cpu") -> NanoChatTrainStep:
+    """Build the smoke experiment step on ``device``."""
     config = experiments.exp_smoke().step
-    config.parallelism = NoParallel.Config(device="cpu")
+    config.parallelism = NoParallel.Config(device=device)
     model = config.model
     assert isinstance(model, NanoChatLM.Config)
     model.channels_in = 4
@@ -952,9 +953,7 @@ def test_three_steps_bfb() -> None:
 @pytest.mark.gpu_torch_cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 def test_cuda_synchronize_path() -> None:
-    step = _smoke_step()
-    step.parallelism.device = torch.device("cuda")
-    step._synchronize()
+    _smoke_step(device="cuda")._synchronize()
 
 
 def test_no_pending_divergence_and_gradient_clipping_paths() -> None:
@@ -1085,22 +1084,17 @@ def test_preprocess_moves_tensors_and_passes_other_values_through() -> None:
     assert torch.equal(media, batch["media"])
 
 
-def _cuda_device(step: NanoChatTrainStep) -> torch.device:
-    del step
-    return torch.device("cuda")
-
-
+@pytest.mark.parametrize(("device", "synced"), [("cuda", 1), ("cpu", 0)])
 def test_a_cuda_step_waits_for_queued_device_work(
     monkeypatch: pytest.MonkeyPatch,
+    device: str,
+    synced: int,
 ) -> None:
-    step = _step()
+    step = _step(parallelism=DeviceOnly.Config(device=device))
     synchronized: list[bool] = []
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: synchronized.append(True))
     step._synchronize()
-    assert synchronized == []
-    monkeypatch.setattr(NanoChatTrainStep, "device", property(_cuda_device))
-    step._synchronize()
-    assert synchronized == [True]
+    assert len(synchronized) == synced
 
 
 def test_ngram_train_step_runs_one_cpu_update() -> None:
@@ -1132,20 +1126,16 @@ def test_a_two_pass_update_charges_the_budget_and_guards_the_worst_pass() -> Non
 
 
 def test_call_eval_and_partial_epoch_cleanup() -> None:
-    step = NanoChatTrainStep.__new__(NanoChatTrainStep)
-    step.config = NanoChatTrainStep.Config()
-    step.parallelism = NoParallel.Config(device="cpu").make()
-    step._model = nn.Linear(4, 5)
-    media = torch.randn(2, 3, 4)
+    step = _step(dtype_autocast=torch.bfloat16, tokens_per_optimizer_step=4 * SEQ)
+    media = _batch()["media"]
     logits = step.call_eval(media=media)
-    assert logits.shape == (2, 3, 5)
+    assert logits.shape == (2, SEQ, VOCAB)
     assert not step.model.training
     assert logits.is_inference()
-    assert logits.dtype == step.config.dtype_autocast
-    for parameter in step.model.parameters():
-        parameter.grad = torch.ones_like(parameter)
-    step._pending_passes = 1
-    step._pending_worst = torch.tensor(2.0)
+    assert not torch.equal(logits, _step().call_eval(media=media))
+    step.train_step(**_batch())
+    assert not step.accumulation_complete
+    assert step._pending_worst is not None
     step.on_epoch_end()
     assert step.accumulation_complete
     assert step._pending_worst is None
@@ -1328,17 +1318,12 @@ def test_a_scaled_member_without_a_numeric_rate_is_refused() -> None:
 
 
 def test_train_loss_scores_without_updating() -> None:
-    step = NanoChatTrainStep.__new__(NanoChatTrainStep)
-    step.config = NanoChatTrainStep.Config()
-    step.parallelism = NoParallel.Config(device="cpu").make()
-    step._model = nn.Linear(4, 5)
-    step._compiled_model = None
-    step.loss = step.config.loss.make()
+    step = _step()
     step.model.eval()
-    media = torch.randn(2, 3, 4)
-    label = torch.randint(5, (2, 3))
+    batch = _batch()
+    label = batch["label"]
     before = [parameter.detach().clone() for parameter in step.model.parameters()]
-    result = step.train_loss(media=media, label=label)
+    result = step.train_loss(**batch)
     assert result["loss"].shape == (1,)
     assert result["model"].shape == label.shape
     assert step.model.training

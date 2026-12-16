@@ -40,15 +40,21 @@ from priml.baselines.mlsbench.dl.vision import (
     upstream as vision_upstream,
 )
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
+from priml.baselines.mlsbench.dl.vision.sides import CaptureSides, RunSides
 from priml.testing.golden import mismatches
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None, *, sides: CaptureSides) -> int:
     """Capture and compare; return the process exit code.
+
+    Args:
+      argv: The command-line arguments; the process's by default.
+      sides: Runs the capture and each of its steps; :class:`RunSides` for real.
 
     Returns:
       code: As :func:`capture_reference.run`.
@@ -56,39 +62,50 @@ def main() -> int:
     """
     flags = cast(
         capture_reference.Flags,
-        capture_reference.parser(__doc__).parse_args(),
+        capture_reference.parser(__doc__).parse_args(argv),
     )
     return capture_reference.run(
-        functools.partial(capture, flags.root),
+        lambda scratch: sides(capture, flags.root, scratch, sides=sides),
         flags.out,
         write=capture_reference.write_split,
     )
 
 
-def capture(root: Path, scratch: Path) -> vision_reference.Captured:
+def capture(
+    root: Path,
+    scratch: Path,
+    *,
+    sides: CaptureSides,
+) -> vision_reference.Captured:
     """Run both sides and compare them.
 
     Args:
       root: Clone of the benchmark.
       scratch: Directory the edited scripts go to.
+      sides: Runs each step of either side.
 
     Returns:
       captured: The script's values, keyed as the port's are.
 
     """
-    scripts = upstream.variants(root, scratch)
+    scripts = sides(upstream.variants, root, scratch)
     with vision_upstream.hidden_accelerators():
-        trace = vision_upstream.trace_main(scripts["cross_entropy"])
+        trace = sides(vision_upstream.trace_main, scripts["cross_entropy"])
         lockstep = {
-            name: upstream.upstream_lockstep(script, name, trace)
+            name: sides(upstream.upstream_lockstep, script, name, trace)
             for name, script in scripts.items()
         }
-        record = upstream.upstream_record(scripts, lockstep)
-        losses = upstream.upstream_setting_losses(scripts, reference.SETTING_LOSSES)
+        record = sides(upstream.upstream_record, scripts, lockstep)
+        losses = sides(
+            upstream.upstream_setting_losses,
+            scripts,
+            reference.SETTING_LOSSES,
+        )
         # Every setting's script runs the same SGD flags, so the resnet56
         # trace's optimizer settings are each setting's.
         setting_lockstep = {
-            f"{setting}/{name}": upstream.upstream_lockstep(
+            f"{setting}/{name}": sides(
+                upstream.upstream_lockstep,
                 script,
                 name,
                 trace,
@@ -100,21 +117,23 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
         }
     for values, _ in setting_lockstep.values():
         losses |= values
-    report = mismatches(record, reference.port_record())
+    report = mismatches(record, sides(reference.port_record))
     report += capture_reference.compare_lockstep(
         lockstep,
-        run=reference.lockstep_record,
+        run=functools.partial(sides, reference.lockstep_record),
     )
-    report += mismatches(losses, reference.settings_port_record())
+    report += mismatches(losses, sides(reference.settings_port_record))
     report += capture_reference.compare_lockstep(
         setting_lockstep,
-        run=reference.setting_lockstep_record,
+        run=functools.partial(sides, reference.setting_lockstep_record),
     )
-    settings, settings_report = capture_reference.compare_task_settings(
+    settings, settings_report = sides(
+        capture_reference.compare_task_settings,
         scripts,
         reference.SETTING_LOSSES,
         scratch,
         pristine="cross_entropy",
+        sides=sides,
     )
     report += settings_report
     return vision_reference.Captured(
@@ -125,5 +144,5 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sides=RunSides()))
 # vim: ft=python

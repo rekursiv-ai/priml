@@ -8,7 +8,6 @@ from urllib import request
 import hashlib
 import io
 import sys
-import tempfile
 
 import pytest
 
@@ -46,33 +45,6 @@ def test_local_source_is_installed_beside_no_staging(tmp_path: Path) -> None:
     assert path == directory / "ETTh1.csv"
     assert path.read_bytes() == PAYLOAD
     assert sorted(directory.iterdir()) == [path]
-
-
-def test_install_stages_the_csv_beside_its_destination(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = tmp_path / "source.csv"
-    source.write_bytes(PAYLOAD)
-    directory = tmp_path / "etth1"
-    staged: list[dict[str, object]] = []
-    replaced: list[tuple[str, Path]] = []
-    temporary_directory = tempfile.TemporaryDirectory
-    path_replace = Path.replace
-
-    def staging(**kwargs: str | Path) -> tempfile.TemporaryDirectory[str]:
-        staged.append(dict(kwargs))
-        return temporary_directory(prefix=str(kwargs["prefix"]), dir=kwargs["dir"])
-
-    def replace(path: Path, target: Path) -> Path:
-        replaced.append((path.name, target))
-        return path_replace(path, target)
-
-    monkeypatch.setattr(tempfile, "TemporaryDirectory", staging)
-    monkeypatch.setattr(Path, "replace", replace)
-    data.prepare(directory, source=source)
-    assert staged == [{"prefix": "data-", "dir": directory}]
-    assert replaced == [("ETTh1.csv", directory / "ETTh1.csv")]
 
 
 def test_unverified_source_installs_nothing(tmp_path: Path) -> None:

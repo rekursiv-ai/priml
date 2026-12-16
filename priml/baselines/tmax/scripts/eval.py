@@ -36,6 +36,7 @@ import time
 from treekle import from_plain, json_loads
 
 from priml.baselines.tmax.scripts import upstream
+from priml.lib.files.atomic import write_atomically
 from priml.paths import resolve_working_dir
 
 
@@ -656,18 +657,12 @@ def _write_provenance(
     payload["status"] = status
     if error is not None:
         payload["error"] = error
-    target = config.provenance_path
-    temporary = target.with_suffix(target.suffix + ".tmp")
-    with temporary.open("wb") as stream:
-        stream.write(json.dumps(payload, indent=2, sort_keys=True).encode() + b"\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(target)
-    descriptor = os.open(target.parent, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    write_atomically(
+        config.provenance_path,
+        write=lambda stream: stream.write(text.encode()),
+        durable=True,
+    )
 
 
 def _model_info(config: EvalConfig) -> str:

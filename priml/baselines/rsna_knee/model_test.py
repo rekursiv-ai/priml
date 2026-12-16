@@ -38,8 +38,9 @@ from priml.model.resnet import ResNet
 from priml.model.sequential import Sequential
 from priml.model.special import Dropout, Identity
 from priml.model.swiglu import SwiGLU, gelu
+from priml.testing import regenerate
 from priml.testing.bfb import fill_parameters, host_agnostic_numerics
-from priml.testing.devices import Unchecked, assert_forward_placed, save_on_accelerator
+from priml.testing.devices import Unchecked, assert_forward_placed, saved_locations
 from priml.testing.golden import (
     assert_tensor_golden,
     mismatches,
@@ -51,6 +52,9 @@ from priml.train.train_step import TrainStep
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
+
+_GPU_INITIALIZER: Final = _CWD / "testdata" / "gpu_initializer.pt"
+"""A two-linear backbone's state as a GPU saved it."""
 
 
 def _r7_config() -> R7.Config:
@@ -595,7 +599,6 @@ def test_attention_traces_and_runs_on_its_input_s_device(
     model = final.make()
     features = torch.randn(2, 3, 4, requires_grad=True)
     assert cost(final, features).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, features)
 
 
 def _raptor_config() -> Raptor.Config:
@@ -689,7 +692,6 @@ def test_raptor_traces_and_runs_on_its_input_s_device(chunk_size: float) -> None
     model = final.make()
     media = torch.randn(2, 5, 3, 32, 64, requires_grad=True)
     assert cost(final, media).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, media)
 
 
 def test_raptor_accepts_a_single_window_chunk_and_rejects_less() -> None:
@@ -889,7 +891,6 @@ def test_tiny_pieces_trace_and_run_on_their_input_s_device(
     model = final.make()
     x = torch.randn(shape, requires_grad=True)
     assert cost(final, x).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, x)
 
 
 def test_complete_tiny_traces_and_runs_on_its_input_s_device() -> None:
@@ -897,7 +898,6 @@ def test_complete_tiny_traces_and_runs_on_its_input_s_device() -> None:
     model = final.make()
     image = torch.randn(4, 3, 32, 64, requires_grad=True)
     assert cost(final, image).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, image)
 
 
 def test_composed_tiny_traces_past_the_pooled_head() -> None:
@@ -909,7 +909,6 @@ def test_composed_tiny_traces_past_the_pooled_head() -> None:
     model = final.make()
     image = torch.randn(4, 3, 32, 64, requires_grad=True)
     assert cost(final, image).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, image)
 
 
 @pytest.mark.parametrize(
@@ -1145,7 +1144,6 @@ def test_encoder_and_study_trace_and_run_on_their_input_s_device() -> None:
         model = final.make()
         x = torch.randn(shape, requires_grad=True)
         assert cost(final, x).params == sum(p.numel() for p in model.parameters())
-        assert_forward_placed(model, x)
 
 
 @pytest.mark.parametrize("backbone", [TinyConvNeXt.Config(), ConvNeXt.Config()])
@@ -1160,7 +1158,6 @@ def test_encoder_traces_custom_widths_depths_and_geometry(
     model = final.make()
     image = torch.randn(2, 3, 16, 24, requires_grad=True)
     assert cost(final, image).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, image)
 
 
 class _Architecture(ImageNetEncoder):
@@ -1241,17 +1238,42 @@ def test_encoder_reset_rejects_a_checkpoint_that_does_not_fit_the_backbone(
         encoder.reset_parameters()
 
 
-def test_encoder_loads_a_gpu_saved_checkpoint_onto_the_host(tmp_path: Path) -> None:
+def _initializer_state() -> dict[str, Tensor]:
+    """Return the two-linear backbone's state, each tensor counting up from zero."""
     backbone = nn.Sequential(nn.Linear(4, 5), nn.Linear(5, 6))
-    path = tmp_path / "initializer.pt"
-    save_on_accelerator(backbone.state_dict(), path)
+    return {
+        name: torch.arange(float(value.numel())).view(value.shape)
+        for name, value in backbone.state_dict().items()
+    }
+
+
+@pytest.mark.gpu_torch_cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_the_gpu_initializer_fixture_is_minted_on_a_gpu() -> None:
+    """Writes the fixture when missing or under ``--regenerate-b4b``, else checks it."""
+    if regenerate.b4b() or not _GPU_INITIALIZER.is_file():
+        state = {name: value.cuda() for name, value in _initializer_state().items()}
+        torch.save(state, _GPU_INITIALIZER)
+
+    assert saved_locations(_GPU_INITIALIZER) == {"cuda:0"}
+
+
+def test_encoder_loads_a_gpu_saved_checkpoint_onto_the_host() -> None:
+    assert saved_locations(_GPU_INITIALIZER) == {"cuda:0"}
     config = ImageNetEncoder.Config()
     config.backbone = InlineConfig(nn.Sequential, nn.Linear(4, 5), nn.Linear(5, 6))
-    config.checkpoint.path = path
-    config.checkpoint.sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    config.checkpoint.path = _GPU_INITIALIZER
+    config.checkpoint.sha256 = hashlib.sha256(_GPU_INITIALIZER.read_bytes()).hexdigest()
     config.classifier = "1"
-    loaded = config.make().backbone.state_dict()
-    assert torch.equal(loaded["0.weight"], backbone.state_dict()["0.weight"])
+    encoder = config.make()
+    expected = _initializer_state()
+    read = encoder._read_checkpoint()
+    loaded = encoder.backbone.state_dict()
+    assert read.keys() == expected.keys()
+    assert {value.device for value in read.values()} == {torch.device("cpu")}
+    assert loaded.keys() == {"0.weight", "0.bias"}
+    for name, value in loaded.items():
+        assert torch.equal(value, expected[name]), name
 
 
 def test_encoder_refuses_a_checkpoint_carrying_pickled_code(
@@ -1326,7 +1348,6 @@ def test_anatomy_traces_and_runs_on_its_input_s_device() -> None:
     # The released VNet reads one channel and halves both sides four times.
     x = torch.randn(2, 1, 16, 32, requires_grad=True)
     assert cost(final, x).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, x)
 
 
 def test_anatomy_rejects_incomplete_checkpoint_before_mutating_parameters() -> None:

@@ -11,7 +11,6 @@ import torch
 
 from priml.cost import cost
 from priml.model.resnet import ResNet, ResNetBlock, ResNetStage, relu_inplace
-from priml.testing.devices import assert_forward_placed
 
 
 def _config() -> ResNet.Config:
@@ -243,7 +242,6 @@ def test_resnet_modules_are_placed_and_trace(
     module = config.make()
     inputs = torch.randn(shape, requires_grad=True)
     assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs)
 
 
 def test_relu_inplace_rectifies_its_input_storage() -> None:

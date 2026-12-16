@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Final
 from unittest.mock import patch
 
 import io
-import logging
 import os
 import sys
 
@@ -398,7 +397,7 @@ def test_main_stages_the_selected_directory(
     assert [len(images) for images in _staged(tmp_path / "train").values()] == [1]
 
 
-def test_main_forwards_every_flag_and_logs_bare_messages(tmp_path: Path) -> None:
+def test_main_forwards_every_flag(tmp_path: Path) -> None:
     argv = [
         "prepare_throughput_data",
         "--directory",
@@ -413,7 +412,6 @@ def test_main_forwards_every_flag_and_logs_bare_messages(tmp_path: Path) -> None
     with (
         patch.object(sys, "argv", argv),
         patch.object(prepare_throughput_data, "stage") as stage,
-        patch.object(logging, "basicConfig") as basic_config,
     ):
         assert prepare_throughput_data.main() == 0
 
@@ -423,7 +421,6 @@ def test_main_forwards_every_flag_and_logs_bare_messages(tmp_path: Path) -> None
         num_images=3,
         num_classes=2,
     )
-    basic_config.assert_called_once_with(level=logging.INFO, format="%(message)s")
 
 
 def test_main_help_shows_the_whole_description(

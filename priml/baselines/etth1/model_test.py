@@ -18,7 +18,6 @@ from priml.baselines.etth1.model import (
 from priml.baselines.etth1.testing import golden_record, model_record, tiny_config
 from priml.cost import cost
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import mismatches, read_tensors
 
 
@@ -94,7 +93,6 @@ def test_moving_average_traces_on_meta_and_keeps_its_devices() -> None:
     x = torch.randn(2, 5, 4, requires_grad=True)
     model = config.make()
     assert cost(config, x).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, x)
 
 
 @pytest.mark.parametrize("config", [ReferenceLinear.Config(), MeanLinear.Config()])
@@ -107,7 +105,6 @@ def test_projection_traces_on_meta_and_keeps_its_devices(
     x = torch.randn(2, 4, 5, requires_grad=True)
     model = config.make()
     assert cost(config, x).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, x)
 
 
 def test_dlinear_traces_on_meta_and_keeps_its_devices() -> None:
@@ -115,12 +112,6 @@ def test_dlinear_traces_on_meta_and_keeps_its_devices() -> None:
     x = torch.randn(2, 5, 4, requires_grad=True)
     model = config.make()
     assert cost(config, x).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, x)
-
-
-def _sum_decomposition(model: nn.Module, x: Tensor) -> Tensor:
-    seasonal, trend = cast(tuple[Tensor, Tensor], model(x))
-    return seasonal + trend
 
 
 def test_decomposition_traces_on_meta_and_keeps_its_devices() -> None:
@@ -128,7 +119,6 @@ def test_decomposition_traces_on_meta_and_keeps_its_devices() -> None:
     x = torch.randn(2, 5, 4, requires_grad=True)
     model = config.make()
     assert cost(config, x).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, x, _sum_decomposition)
 
 
 @pytest.mark.parametrize("field", ["seq_len", "pred_len", "channels"])

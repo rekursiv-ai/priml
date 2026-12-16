@@ -502,31 +502,6 @@ def test_diagnostic_failures_abort_before_attempting_methods(tmp_path: Path) -> 
     assert not list(directory.glob("*--*.json"))
 
 
-def test_records_are_written_through_a_temporary_file(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def fail_rename(path: Path, target: Path) -> Path:
-        del path, target
-        raise OSError("rename interrupted")
-
-    cfg = tiny_suite()
-    cfg.recipes = cfg.recipes[:1]
-    suite = cfg.make()
-    run_id = next(suite.plan("audit")).run_id
-    monkeypatch.setattr(Path, "replace", fail_rename)
-    directory = tmp_path / "interrupted"
-    with pytest.raises(OSError, match="rename interrupted"):
-        suite.run(directory, phase="audit")
-    assert (
-        json_loads((directory / f"{run_id}.json.tmp").read_text(), BenchmarkRun)[
-            "run_id"
-        ]
-        == run_id
-    )
-    assert not (directory / f"{run_id}.json").exists()
-
-
 @pytest.mark.parametrize("method", ["pretrained", "sparse"])
 def test_resume_retains_attempts_and_rejects_changed_provenance(
     tmp_path: Path,

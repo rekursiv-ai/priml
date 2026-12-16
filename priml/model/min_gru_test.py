@@ -33,8 +33,8 @@ from priml.model.min_gru import (
     _terminals_view,
 )
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
+from priml.testing.triton_interpreter import triton_interpreter
 
 
 if TYPE_CHECKING:
@@ -280,14 +280,8 @@ def test_min_gru_is_placed_and_traces(channels_in: int, *, highway: bool) -> Non
     config.num_layers = 2
     if not highway:
         config.highway = None
-
-    def run(module: torch.nn.Module, inputs: Tensor) -> Tensor:
-        assert isinstance(module, MinGRU)
-        return module(inputs)[0]
-
     module = config.make()
     inputs = torch.randn(2, 5, channels_in, requires_grad=True)
-    assert_forward_placed(module, inputs, run)
     traced = cost(config, inputs)
     assert traced.params == sum(p.numel() for p in module.parameters())
 
@@ -322,11 +316,6 @@ def test_the_triton_scan_costs_what_the_torch_scan_traces(
 def test_scan_block_traces_and_triton_cpu_dispatch() -> None:
     config = MinGRUBlock.Config()
     config.channels_hidden = 4
-
-    def run(module: torch.nn.Module, values: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(module, MinGRUBlock)
-        return module(values[0], values[1], values[2])[0]
-
     block = config.make()
     values = (
         torch.randn(3, 2, 4, requires_grad=True),
@@ -335,7 +324,6 @@ def test_scan_block_traces_and_triton_cpu_dispatch() -> None:
     )
     traced = cost(config, *values)
     assert traced.params == sum(p.numel() for p in block.parameters())
-    assert_forward_placed(block, values, run)
     block = config.make()
     inputs = torch.randn(2, 3, 4)
     state = torch.zeros(2, 4)
@@ -1214,48 +1202,53 @@ def test_triton_scan_traces_through_its_ops_on_fake_tensors(
     assert traced["bytes", "adjoint"].sum() > 0
 
 
-def test_triton_scan_ops_launch_the_kernels_on_real_tensors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Called on real tensors, the ops launch what the direct path launches."""
-    monkeypatch.setattr(min_gru, "triton", SimpleNamespace(cdiv=_cdiv))
-    kernels = _FakeScanKernels()
-    monkeypatch.setattr(min_gru, "_kernels", Mock(return_value=kernels))
+def test_triton_scan_ops_launch_the_kernels_on_real_tensors() -> None:
+    """Called on real tensors, the ops run the kernels: here Triton's CPU interpreter.
+
+    Eight lanes at a block of four make two programs.
+    """
     ops = min_gru._scan_ops(TritonScan)
     combined, inputs, initial, terminals = _inputs(batch=2, time=3, width=4)
-    outputs, final, states = ops.forward(
+    grad_outputs = torch.randn(inputs.shape).to(inputs.dtype)
+    with triton_interpreter(min_gru._kernels):
+        forward = ops.forward(
+            combined,
+            inputs,
+            initial,
+            terminals,
+            block=4,
+            num_warps=2,
+        )
+        backward = ops.backward(
+            combined,
+            inputs,
+            forward[2],
+            terminals,
+            grad_outputs,
+            block=4,
+            num_warps=2,
+        )
+    reference = TorchScan.Config().make()
+    expected = reference(combined, inputs, initial, terminals)
+    for actual, want in zip(
+        forward,
+        (expected.outputs, expected.final, expected.states),
+        strict=True,
+    ):
+        torch.testing.assert_close(actual, want)
+    gradients = reference.backward(
         combined,
         inputs,
-        initial,
+        expected.states,
         terminals,
-        block=4,
-        num_warps=2,
+        grad_outputs,
     )
-    assert (outputs.shape, final.shape, states.dtype) == (
-        inputs.shape,
-        (2, 4),
-        initial.dtype,
-    )
-    grad_combined, grad_inputs, grad_initial = ops.backward(
-        combined,
-        inputs,
-        states,
-        terminals,
-        outputs,
-        block=4,
-        num_warps=2,
-    )
-    assert (grad_combined.shape, grad_inputs.shape, grad_initial.shape) == (
-        combined.shape,
-        inputs.shape,
-        (2, 4),
-    )
-    for kernel, rows in ((kernels.forward, 10), (kernels.backward, 11)):
-        assert kernel.grid == (2,)
-        arguments, options = kernel.calls[0]
-        assert len(arguments) == rows
-        assert arguments[-3:] == (8, 3, 4)
-        assert options == {"block": 4, "num_warps": 2}
+    for actual, want in zip(
+        backward,
+        (gradients.grad_combined, gradients.grad_inputs, gradients.grad_initial),
+        strict=True,
+    ):
+        torch.testing.assert_close(actual, want)
 
 
 def test_triton_scan_uses_fake_host_launches_on_cpu(

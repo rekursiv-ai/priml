@@ -32,8 +32,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final, cast
 
-import functools
-
 import torch
 
 from priml.baselines.mlsbench.dl.augmentation import reference, upstream
@@ -43,11 +41,12 @@ from priml.baselines.mlsbench.dl.vision import (
 )
 from priml.baselines.mlsbench.dl.vision.data import normalize
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
+from priml.baselines.mlsbench.dl.vision.sides import CaptureSides, RunSides
 from priml.testing.golden import mismatches
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from PIL import Image
@@ -59,8 +58,12 @@ POLICIES: Final = ("randaugment", "trivialaugment")
 """The variants whose operations the census counts."""
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None, *, sides: CaptureSides) -> int:
     """Capture and compare; return the process exit code.
+
+    Args:
+      argv: The command-line arguments; the process's by default.
+      sides: Runs the capture and each of its steps; :class:`RunSides` for real.
 
     Returns:
       code: As :func:`capture_reference.run`.
@@ -68,40 +71,51 @@ def main() -> int:
     """
     flags = cast(
         capture_reference.Flags,
-        capture_reference.parser(__doc__).parse_args(),
+        capture_reference.parser(__doc__).parse_args(argv),
     )
     return capture_reference.run(
-        functools.partial(capture, flags.root),
+        lambda scratch: sides(capture, flags.root, scratch, sides=sides),
         flags.out,
         write=capture_reference.write_split,
     )
 
 
-def capture(root: Path, scratch: Path) -> vision_reference.Captured:
+def capture(
+    root: Path,
+    scratch: Path,
+    *,
+    sides: CaptureSides,
+) -> vision_reference.Captured:
     """Run both sides and compare them.
 
     Args:
       root: Clone of the benchmark.
       scratch: Directory the edited scripts and the loader split go to.
+      sides: Runs each step of either side.
 
     Returns:
       captured: The script's values, keyed as the port's are.
 
     """
-    scripts = upstream.variants(root, scratch)
+    scripts = sides(upstream.variants, root, scratch)
     with vision_upstream.hidden_accelerators():
-        trace = vision_upstream.trace_main(scripts["pad_crop_flip"])
+        trace = sides(vision_upstream.trace_main, scripts["pad_crop_flip"])
         lockstep = {
-            name: upstream.upstream_lockstep(script, name, trace)
+            name: sides(upstream.upstream_lockstep, script, name, trace)
             for name, script in scripts.items()
         }
         batches = {
-            name: upstream.upstream_batches(script) for name, script in scripts.items()
+            name: sides(upstream.upstream_batches, script)
+            for name, script in scripts.items()
         }
-        report = capture_reference.compare_full_size(scripts["pad_crop_flip"], trace)
-    settings, settings_report = capture_settings(scripts, scratch)
+        report = sides(
+            capture_reference.compare_full_size,
+            scripts["pad_crop_flip"],
+            trace,
+        )
+    settings, settings_report = sides(capture_settings, scripts, scratch, sides=sides)
     report += settings_report
-    pipelines, census, test = compare_pipelines(scripts)
+    pipelines, census, test = sides(compare_pipelines, scripts, sides=sides)
     report += pipelines
     record = {
         "schedule/lr": torch.tensor(trace.rates, dtype=torch.float64),
@@ -112,22 +126,23 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
         "draws/exp000": trace.draws,
     } | test
     for name, script in scripts.items():
-        train, _ = upstream.pipelines(script)
-        media = upstream.upstream_pipeline(
+        train, _ = sides(upstream.pipelines, script)
+        media = sides(
+            upstream.upstream_pipeline,
             train,
-            reference.pipeline_images(reference.GOLDEN_IMAGES),
+            sides(reference.pipeline_images, reference.GOLDEN_IMAGES),
             seed=vision_reference.SEED,
         )
-        record[f"augment/{name}/logits"] = reference.classified(media)
+        record[f"augment/{name}/logits"] = sides(reference.classified, media)
         record |= reference.stored(lockstep[name][0])
-    report += mismatches(record, reference.port_record())
-    report += compare_lockstep(lockstep)
+    report += mismatches(record, sides(reference.port_record))
+    report += compare_lockstep(lockstep, sides=sides)
     for name in scripts:
         report += [
             f"{name}: {line}"
             for line in capture_reference.compare_loaders(
                 batches[name],
-                reference.loader_batches(name, scratch),
+                sides(reference.loader_batches, name, scratch),
             )
         ]
     report += census
@@ -137,12 +152,15 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
 def capture_settings(
     scripts: dict[str, Upstream],
     scratch: Path,
+    *,
+    sides: CaptureSides,
 ) -> tuple[dict[str, Tensor], list[str]]:
     """Compare every variant at each other setting with its script.
 
     Args:
       scripts: Each variant of the script, keyed as :data:`reference.AUGMENTS`.
       scratch: Directory the loader splits go to.
+      sides: Runs each step of either side.
 
     Returns:
       record: The script's values, keyed as :func:`reference.settings_record`.
@@ -151,47 +169,67 @@ def capture_settings(
         every policy operation either side never reached on the setting.
 
     """
-    record, report = capture_reference.compare_task_settings(
+    record, report = sides(
+        capture_reference.compare_task_settings,
         scripts,
         reference.SETTINGS,
         scratch,
         pristine="pad_crop_flip",
+        sides=sides,
     )
     with vision_upstream.hidden_accelerators():
         for setting, variants in reference.SETTINGS.items():
             dataset = vision_reference.SETTINGS[setting].dataset
             for name in variants:
                 key = f"settings/{setting}/{name}"
-                train, _ = upstream.pipelines(scripts[name], dataset=dataset)
-                pixels, census = compare_pipeline(setting, name, train)
-                report += pixels + census
-                media = upstream.upstream_pipeline(
+                train, _ = sides(upstream.pipelines, scripts[name], dataset=dataset)
+                pixels, census = sides(
+                    compare_pipeline,
+                    setting,
+                    name,
                     train,
-                    reference.source_images(setting, reference.GOLDEN_IMAGES),
+                    sides=sides,
+                )
+                report += pixels + census
+                media = sides(
+                    upstream.upstream_pipeline,
+                    train,
+                    sides(reference.source_images, setting, reference.GOLDEN_IMAGES),
                     seed=vision_reference.SEED,
                 )
-                record[f"{key}/augment"] = reference.classified(media)
+                record[f"{key}/augment"] = sides(reference.classified, media)
                 report += [
                     f"{key}/{line}"
                     for line in capture_reference.compare_loaders(
-                        upstream.upstream_batches(scripts[name], dataset=dataset),
-                        reference.setting_loader_batches(setting, name, scratch),
+                        sides(
+                            upstream.upstream_batches,
+                            scripts[name],
+                            dataset=dataset,
+                        ),
+                        sides(reference.setting_loader_batches, setting, name, scratch),
                     )
                 ]
                 report += mismatches(
                     {f"{key}/augment": record[f"{key}/augment"]},
-                    reference.setting_pipeline_record(setting, name),
+                    sides(reference.setting_pipeline_record, setting, name),
                 )
-            report += compare_test_pipeline(scripts["pad_crop_flip"], setting)
+            report += sides(
+                compare_test_pipeline,
+                scripts["pad_crop_flip"],
+                setting,
+                sides=sides,
+            )
             known = vision_reference.SETTINGS[setting]
-            trace = vision_upstream.trace_main(
+            trace = sides(
+                vision_upstream.trace_main,
                 scripts["pad_crop_flip"],
                 arch=known.arch,
                 dataset=known.dataset,
                 classes=known.classes,
             )
             lockstep = {
-                name: upstream.upstream_lockstep(
+                name: sides(
+                    upstream.upstream_lockstep,
                     scripts[name],
                     name,
                     trace,
@@ -203,7 +241,7 @@ def capture_settings(
             }
             for values, _ in lockstep.values():
                 record |= reference.stored(values)
-            report += compare_lockstep(lockstep, setting=setting)
+            report += compare_lockstep(lockstep, setting=setting, sides=sides)
     return record, report
 
 
@@ -211,6 +249,8 @@ def compare_pipeline(
     setting: str,
     name: str,
     train: Callable[[Image.Image], Tensor],
+    *,
+    sides: CaptureSides,
 ) -> tuple[list[str], list[str]]:
     """Compare one variant's training pipeline at a setting, pixel by pixel.
 
@@ -218,6 +258,7 @@ def compare_pipeline(
       setting: A key of :data:`reference.SETTINGS`.
       name: A key of :data:`reference.AUGMENTS`.
       train: The script's training pipeline at the setting.
+      sides: Runs each step of either side.
 
     Returns:
       report: A line if the pixels differ.
@@ -226,13 +267,19 @@ def compare_pipeline(
 
     """
     key = f"settings/{setting}/{name}/pipeline"
-    images = reference.source_images(setting, reference.PIPELINE_IMAGES)
-    with upstream.op_census() as theirs:
-        want = upstream.upstream_pipeline(train, images, seed=vision_reference.SEED)
-    with reference.op_census() as ours:
-        got = reference.augmented(
+    images = sides(reference.source_images, setting, reference.PIPELINE_IMAGES)
+    with sides(upstream.op_census) as theirs:
+        want = sides(
+            upstream.upstream_pipeline,
+            train,
+            images,
+            seed=vision_reference.SEED,
+        )
+    with sides(reference.op_census) as ours:
+        got = sides(
+            reference.augmented,
             name,
-            reference.prepared(setting, images),
+            sides(reference.prepared, setting, images),
             seed=vision_reference.SEED,
             factory=reference.SETTINGS[setting][name],
         )
@@ -246,29 +293,43 @@ def compare_pipeline(
     return mismatches({key: want}, {key: got}), census
 
 
-def compare_test_pipeline(script: Upstream, setting: str) -> list[str]:
+def compare_test_pipeline(
+    script: Upstream,
+    setting: str,
+    *,
+    sides: CaptureSides,
+) -> list[str]:
     """Compare the script's fixed test pipeline at a setting with normalization.
 
     Args:
       script: The pristine script.
       setting: A key of :data:`reference.SETTINGS`.
+      sides: Runs each step of either side.
 
     Returns:
       report: A line if the pixels differ.
 
     """
-    _, test = upstream.pipelines(
+    _, test = sides(
+        upstream.pipelines,
         script,
         dataset=vision_reference.SETTINGS[setting].dataset,
     )
-    images = reference.source_images(setting, reference.PIPELINE_IMAGES)
+    images = sides(reference.source_images, setting, reference.PIPELINE_IMAGES)
     config = reference.SETTINGS[setting]["pad_crop_flip"]().dataset
     key = f"settings/{setting}/test/pipeline"
     return mismatches(
-        {key: upstream.upstream_pipeline(test, images, seed=vision_reference.SEED)},
+        {
+            key: sides(
+                upstream.upstream_pipeline,
+                test,
+                images,
+                seed=vision_reference.SEED,
+            ),
+        },
         {
             key: normalize(
-                reference.prepared(setting, images),
+                sides(reference.prepared, setting, images),
                 mean=torch.tensor(config.mean),
                 std=torch.tensor(config.std),
             ),
@@ -278,11 +339,14 @@ def compare_test_pipeline(script: Upstream, setting: str) -> list[str]:
 
 def compare_pipelines(
     scripts: dict[str, Upstream],
+    *,
+    sides: CaptureSides,
 ) -> tuple[list[str], list[str], dict[str, Tensor]]:
     """Compare every variant's training pipeline and the test pipeline, pixel by pixel.
 
     Args:
       scripts: Each variant of the script, keyed as :data:`reference.AUGMENTS`.
+      sides: Runs each step of either side.
 
     Returns:
       report: One line per pipeline whose pixels differ.
@@ -291,15 +355,20 @@ def compare_pipelines(
       test: ``augment/test/logits``, the classified test pipeline's output.
 
     """
-    images = reference.pipeline_images(reference.PIPELINE_IMAGES)
+    images = sides(reference.pipeline_images, reference.PIPELINE_IMAGES)
     report: list[str] = []
     census: list[str] = []
     for name, script in scripts.items():
-        train, _ = upstream.pipelines(script)
-        with upstream.op_census() as theirs:
-            want = upstream.upstream_pipeline(train, images, seed=vision_reference.SEED)
-        with reference.op_census() as ours:
-            got = reference.augmented(name, images, seed=vision_reference.SEED)
+        train, _ = sides(upstream.pipelines, script)
+        with sides(upstream.op_census) as theirs:
+            want = sides(
+                upstream.upstream_pipeline,
+                train,
+                images,
+                seed=vision_reference.SEED,
+            )
+        with sides(reference.op_census) as ours:
+            got = sides(reference.augmented, name, images, seed=vision_reference.SEED)
         report += mismatches({f"pipeline/{name}": want}, {f"pipeline/{name}": got})
         if name in POLICIES:
             census += [
@@ -310,9 +379,9 @@ def compare_pipelines(
                 f"port {name}: {k} never reached" for k in upstream.census_gaps(ours)
             ]
             census += [] if theirs == ours else [f"{name}: operation counts differ"]
-    _, test = upstream.pipelines(scripts["pad_crop_flip"])
+    _, test = sides(upstream.pipelines, scripts["pad_crop_flip"])
     config = reference.AUGMENTS["pad_crop_flip"]().dataset
-    want = upstream.upstream_pipeline(test, images, seed=vision_reference.SEED)
+    want = sides(upstream.upstream_pipeline, test, images, seed=vision_reference.SEED)
     got = normalize(
         images,
         mean=torch.tensor(config.mean),
@@ -322,22 +391,33 @@ def compare_pipelines(
     return (
         report,
         census,
-        {"augment/test/logits": reference.classified(want[: reference.GOLDEN_IMAGES])},
+        {
+            "augment/test/logits": sides(
+                reference.classified,
+                want[: reference.GOLDEN_IMAGES],
+            ),
+        },
     )
 
 
-def compare_lockstep(lockstep: dict[str, Lockstep], *, setting: str = "") -> list[str]:
+def compare_lockstep(
+    lockstep: dict[str, Lockstep],
+    *,
+    setting: str = "",
+    sides: CaptureSides,
+) -> list[str]:
     """Compare each update's batch and every parameter and buffer after it.
 
     Args:
       lockstep: Each variant's :func:`upstream.upstream_lockstep`.
       setting: A key of :data:`reference.SETTINGS`, or empty for ``exp000``'s.
+      sides: Runs each step of either side.
 
     Returns:
       report: One line per tensor that differs, prefixed with the setting.
 
     """
-    run = _Recorded(setting)
+    run = _Recorded(setting, sides=sides)
     report = capture_reference.compare_lockstep(lockstep, run=run)
     for name, (theirs, _) in lockstep.items():
         key = f"{reference.lockstep_key(name, setting=setting)}/media"
@@ -349,8 +429,9 @@ def compare_lockstep(lockstep: dict[str, Lockstep], *, setting: str = "") -> lis
 class _Recorded:
     """The port's lockstep run at one setting, keeping every record it returned."""
 
-    def __init__(self, setting: str) -> None:
+    def __init__(self, setting: str, *, sides: CaptureSides) -> None:
         self.setting = setting
+        self.sides = sides
         self.record: dict[str, Tensor] = {}
 
     def __call__(
@@ -360,11 +441,16 @@ class _Recorded:
         states: list[dict[str, Tensor]] | None = None,
     ) -> dict[str, Tensor]:
         """Run ``name``'s lockstep and keep its record."""
-        record = reference.lockstep_record(name, states=states, setting=self.setting)
+        record = self.sides(
+            reference.lockstep_record,
+            name,
+            states=states,
+            setting=self.setting,
+        )
         self.record |= record
         return record
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sides=RunSides()))
 # vim: ft=python

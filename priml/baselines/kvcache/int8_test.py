@@ -116,6 +116,7 @@ def test_scale_unpacking_handles_every_row_alignment(
         k=torch.zeros(1, 1, 2, channels + SCALE_COLUMNS, dtype=torch.int8),
         v=torch.zeros(1, 1, 2, channels + SCALE_COLUMNS, dtype=torch.int8),
         length=0,
+        seen=0,
     )
     # Length 0/1 exposes _dequantized's empty/singleton dtype-view stride failure.
     incoming = torch.ones(1, 1, length, channels)
@@ -604,6 +605,7 @@ def _cache(*, batch: int = 2, max_seq: int = 5) -> Int8KVCache:
             dtype=torch.int8,
         ),
         length=0,
+        seen=0,
     )
 
 

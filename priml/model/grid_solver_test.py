@@ -54,7 +54,6 @@ from priml.model.special import Identity
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -884,19 +883,12 @@ def test_single_latent_grid_token_forward_traces_and_places() -> None:
     config.recurrence = None
     config.rope = None
     config.forward_dtype = torch.float32
-
-    def run(module: nn.Module, tokens: Tensor) -> Tensor:
-        assert isinstance(module, SingleLatentGridSolver)
-        output = module(tokens)
-        return output.logits + output.halt[:, None, None]
-
     tokens = torch.randint(0, 3, (2, 6))
     module = config.make()
     with sdpa_kernel(SDPBackend.MATH):
         assert cost(config, tokens).params == sum(
             p.numel() for p in module.parameters()
         )
-        assert_forward_placed(module, tokens, run)
 
 
 def test_single_latent_with_every_slot_filled_traces_and_places() -> None:
@@ -939,21 +931,6 @@ def test_single_latent_with_every_slot_filled_traces_and_places() -> None:
                 "puzzle_identifiers": identifiers,
             },
         ).params == sum(p.numel() for p in module.parameters())
-        assert_forward_placed(module, tokens, _logits_and_halt_with_task_ids)
-
-
-def _logits_and_halt_with_task_ids(module: nn.Module, tokens: Tensor) -> Tensor:
-    """Run a prefixed solver with task ids read from each puzzle's first cell."""
-    assert isinstance(module, SingleLatentGridSolver)
-    identifiers = tokens[:, 0]
-    output = module(
-        tokens,
-        category_indices=identifiers % 3,
-        augmentation_indices=identifiers % 2,
-        slot_permutation=torch.stack([identifiers % 2, 1 - identifiers % 2], -1),
-        puzzle_identifiers=identifiers,
-    )
-    return output.logits + output.halt[:, None, None]
 
 
 def test_recurrent_forward_bfb() -> None:
@@ -989,13 +966,6 @@ def test_deep_recurrence_traces_and_places_an_identity_core() -> None:
         },
     ).params == sum(p.numel() for p in module.parameters())
 
-    def run(module: nn.Module, x: Tensor) -> Tensor:
-        out = cast(object, module(_identity_core, x, x, x, None))
-        assert isinstance(out, ForwardOutput)
-        return out.logits
-
-    assert_forward_placed(module, state, run)
-
 
 @pytest.mark.parametrize(
     ("prefix", "recurrent"),
@@ -1009,7 +979,6 @@ def test_solver_traces_and_places_its_forward(prefix: bool, recurrent: bool) -> 
     tokens = torch.randint(0, 11, (3, 2))
     module = config.make()
     assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, tokens, _logits_and_halt)
 
 
 def test_finalize_keeps_a_block_width_the_caller_set() -> None:
@@ -1038,13 +1007,6 @@ def _cost_config(*, prefix: bool) -> GridSolver.Config:
     if prefix:
         config.prefix = RegisterTokens.Config(num_tokens=2)
     return config
-
-
-def _logits_and_halt(module: nn.Module, tokens: Tensor) -> Tensor:
-    """Reduce both heads, so the halt head's backward is counted too."""
-    out = cast(object, module(tokens))
-    assert isinstance(out, ForwardOutput)
-    return out.logits.sum() + out.halt.sum()
 
 
 def _identity_core(

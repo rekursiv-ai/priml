@@ -39,16 +39,22 @@ from priml.baselines.mlsbench.dl.vision import (
     upstream as vision_upstream,
 )
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
+from priml.baselines.mlsbench.dl.vision.sides import CaptureSides, RunSides
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import mismatches
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None, *, sides: CaptureSides) -> int:
     """Capture and compare; return the process exit code.
+
+    Args:
+      argv: The command-line arguments; the process's by default.
+      sides: Runs the capture and each of its steps; :class:`RunSides` for real.
 
     Returns:
       code: As :func:`capture_reference.run`.
@@ -56,62 +62,77 @@ def main() -> int:
     """
     flags = cast(
         capture_reference.Flags,
-        capture_reference.parser(__doc__).parse_args(),
+        capture_reference.parser(__doc__).parse_args(argv),
     )
     return capture_reference.run(
-        functools.partial(capture, flags.root),
+        lambda scratch: sides(capture, flags.root, scratch, sides=sides),
         flags.out,
         write=capture_reference.write_split,
     )
 
 
-def capture(root: Path, scratch: Path) -> vision_reference.Captured:
+def capture(
+    root: Path,
+    scratch: Path,
+    *,
+    sides: CaptureSides,
+) -> vision_reference.Captured:
     """Run both sides and compare them.
 
     Args:
       root: Clone of the benchmark.
       scratch: Directory the edited scripts and the loader split go to.
+      sides: Runs each step of either side.
 
     Returns:
       captured: The script's values, keyed as the port's are.
 
     """
-    scripts = upstream.variants(root, scratch)
+    scripts = sides(upstream.variants, root, scratch)
     pristine = scripts["relu"]
     with vision_upstream.hidden_accelerators():
-        trace = upstream.trace_setting(pristine)
+        trace = sides(upstream.trace_setting, pristine)
         lockstep = {
-            name: upstream.upstream_lockstep(script, name, trace)
+            name: sides(upstream.upstream_lockstep, script, name, trace)
             for name, script in scripts.items()
         }
-        record = upstream.upstream_record(scripts, trace, lockstep)
-        batches = vision_upstream.upstream_batches(pristine, dataset=upstream.DATASET)
-        report = compare_setting(pristine, trace)
-        report += capture_reference.compare_full_size(
+        record = sides(upstream.upstream_record, scripts, trace, lockstep)
+        batches = sides(
+            vision_upstream.upstream_batches,
             pristine,
-            vision_upstream.trace_main(pristine),
+            dataset=upstream.DATASET,
         )
-    report += mismatches(record, reference.port_record())
+        report = sides(compare_setting, pristine, trace, sides=sides)
+        report += sides(
+            capture_reference.compare_full_size,
+            pristine,
+            sides(vision_upstream.trace_main, pristine),
+        )
+    report += mismatches(record, sides(reference.port_record))
     report += capture_reference.compare_lockstep(
         lockstep,
-        run=reference.lockstep_record,
+        run=functools.partial(sides, reference.lockstep_record),
     )
     report += capture_reference.compare_loaders(
         batches,
-        vision_reference.dataset_batches(
+        sides(
+            vision_reference.dataset_batches,
             exp000().dataset,
             scratch,
             split=vision_reference.synthetic_split(),
         ),
     )
-    settings, settings_report = capture_reference.compare_task_settings(
+    settings, settings_report = sides(
+        capture_reference.compare_task_settings,
         scripts,
         reference.SETTING_ACTIVATIONS,
         scratch,
         pristine="relu",
+        sides=sides,
     )
     with vision_upstream.hidden_accelerators():
-        setting_lockstep = vision_upstream.setting_lockstep(
+        setting_lockstep = sides(
+            vision_upstream.setting_lockstep,
             upstream.upstream_lockstep,
             scripts,
             reference.SETTING_ACTIVATIONS,
@@ -121,11 +142,11 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
         settings |= values
     settings_report += mismatches(
         {k: v for k, v in settings.items() if "/lockstep/" in k},
-        reference.settings_record(),
+        sides(reference.settings_record),
     )
     settings_report += capture_reference.compare_lockstep(
         setting_lockstep,
-        run=reference.setting_lockstep_record,
+        run=functools.partial(sides, reference.setting_lockstep_record),
     )
     return vision_reference.Captured(
         record=record | settings,
@@ -137,19 +158,22 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
 def compare_setting(
     script: vision_upstream.Upstream,
     trace: vision_upstream.MainTrace,
+    *,
+    sides: CaptureSides,
 ) -> list[str]:
     """Compare ResNet-20's initial state and forward with the script's.
 
     Args:
       script: The pristine script.
       trace: Its ``main``'s initial state at the ``resnet20-cifar10`` setting.
+      sides: Runs each step of either side.
 
     Returns:
       report: One line per tensor that differs.
 
     """
     with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():
-        ours = vision_reference.full_step(exp000).model
+        ours = sides(vision_reference.full_step, exp000).model
         theirs = script.ResNet(script.BasicBlock, [3, 3, 3], upstream.CLASSES)
         theirs.load_state_dict(trace.state)
         report = capture_reference.compare_states(trace.state, ours.state_dict())
@@ -175,5 +199,5 @@ def compare_setting(
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sides=RunSides()))
 # vim: ft=python

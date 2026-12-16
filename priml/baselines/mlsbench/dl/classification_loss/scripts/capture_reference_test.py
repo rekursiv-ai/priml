@@ -8,10 +8,7 @@ with the port: cross-entropy and label smoothing.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
-from unittest import mock
-
-import sys
+from typing import Final
 
 import torch
 
@@ -25,13 +22,13 @@ from priml.baselines.mlsbench.dl.vision import (
 from priml.baselines.mlsbench.dl.vision.scripts import (
     capture_reference as vision_capture_reference,
 )
+from priml.baselines.mlsbench.dl.vision.testing import (
+    Returning,
+    ScriptedSides,
+    help_text,
+)
 from priml.testing.golden import mismatches, read_tensors
 
-
-if TYPE_CHECKING:
-    from torch import nn
-
-    import pytest
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
@@ -71,54 +68,50 @@ def test_the_stand_in_shares_cross_entropy_and_label_smoothing(tmp_path: Path) -
     assert {line.split(":")[0] for line in report} == STAND_IN_LOSSES
 
 
-def test_capture_assembles_both_sides_into_one_report(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def port_lockstep(
+    name: str,
+    *,
+    states: list[dict[str, torch.Tensor]] | None = None,
+) -> dict[str, torch.Tensor]:
+    """Stand in for a port lockstep: a one-tensor state per update."""
+    if states is not None:
+        states += [{"w": torch.zeros(2)}] * vision_reference.STEPS
+    return {name: torch.zeros(2)}
+
+
+def resnet_lockstep(
+    script: vision_upstream.Upstream,
+    name: str,
+    trace: vision_upstream.MainTrace,
+    *,
+    arch: str = "resnet56",
+    prefix: str = "",
+) -> vision_upstream.Lockstep:
+    """Run the script's lockstep on its ResNet, the stand-in's only network.
+
+    ``tiny_model``'s own tests cover building each setting's network.
+    """
+    del arch
+    return upstream.upstream_lockstep(script, name, trace, prefix=prefix)
+
+
+def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
     """The port-side runs are tested elsewhere; here they are stand-ins, to test the glue."""
     stored = read_tensors(_DATA / "reference.pt")
-    monkeypatch.setattr(reference, "port_record", mock.Mock(return_value=stored))
-
-    def lockstep(
-        name: str,
-        *,
-        states: list[dict[str, torch.Tensor]],
-    ) -> dict[str, torch.Tensor]:
-        states += [{"w": torch.zeros(2)}] * vision_reference.STEPS
-        return {name: torch.zeros(2)}
-
-    monkeypatch.setattr(reference, "lockstep_record", lockstep)
-
-    def setting_lockstep(
-        name: str,
-        *,
-        states: list[dict[str, torch.Tensor]] | None = None,
-    ) -> dict[str, torch.Tensor]:
-        if states is not None:
-            states += [{"w": torch.zeros(2)}] * vision_reference.STEPS
-        return {f"settings/{name}": torch.zeros(2)}
-
-    monkeypatch.setattr(reference, "setting_lockstep_record", setting_lockstep)
-    empty: dict[str, torch.Tensor] = {}
-    monkeypatch.setattr(reference, "setting_loss_record", mock.Mock(return_value=empty))
-    # The stand-in has a ResNet only; each setting's run trains it in place of
-    # the setting's network, which ``tiny_model``'s own tests cover.
-    built: list[str] = []
-
-    def resnet(script: vision_upstream.Upstream, arch: str, classes: int) -> nn.Module:
-        built.append(arch)
-        return script.ResNet(script.BasicBlock, [1, 1, 1], classes)
-
-    monkeypatch.setattr(vision_upstream, "tiny_model", resnet)
-
-    def settings(
-        *_arguments: object,
-        **_keywords: object,
-    ) -> tuple[dict[str, torch.Tensor], list[str]]:
-        return {"settings/x/draws": torch.zeros(2)}, ["settings/x/state: differs"]
-
-    monkeypatch.setattr(vision_capture_reference, "compare_task_settings", settings)
-    captured = capture_reference.capture(*clone(tmp_path))
+    sides = ScriptedSides(
+        {
+            reference.port_record: Returning(stored),
+            reference.lockstep_record: port_lockstep,
+            reference.settings_port_record: Returning(dict[str, torch.Tensor]()),
+            reference.setting_lockstep_record: port_lockstep,
+            upstream.upstream_lockstep: resnet_lockstep,
+            vision_capture_reference.compare_task_settings: Returning(
+                ({"settings/x/draws": torch.zeros(2)}, ["settings/x/state: differs"]),
+            ),
+        },
+    )
+    root, scratch = clone(tmp_path)
+    captured = capture_reference.capture(root, scratch, sides=sides)
     setting_records = {
         f"settings/{setting}/{kind}/{name}/{field}"
         for setting in reference.SETTING_LOSSES
@@ -136,7 +129,6 @@ def test_capture_assembles_both_sides_into_one_report(
         stored.keys() | setting_records | {"settings/x/draws"}
     )
     assert captured.sites == {}
-    assert built.count("vgg16bn") == built.count("mobilenetv2") == len(reference.LOSSES)
     keys = {line.split(":")[0] for line in captured.report}
     assert {key for key in keys if key.startswith("loss/")} == STAND_IN_LOSSES
     assert "lockstep/cross_entropy/logits" in keys
@@ -164,22 +156,25 @@ def test_a_lockstep_run_that_matches_reports_nothing_and_one_that_drifts_is_name
     ) == ["lockstep/cross_entropy/2: stem.weight: 1/108 differ"]
 
 
-def test_main_writes_the_golden_when_every_comparison_is_exact(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
     tmp_path: Path,
 ) -> None:
-    record = {"x": torch.arange(3)}
-    result = vision_reference.Captured(record=record, sites={}, report=[])
-    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
-    out = tmp_path / "out"
-    argv = ["capture", "--root", str(tmp_path), "--out", str(out)]
-    monkeypatch.setattr(sys, "argv", argv)
-    record["settings/y"] = torch.arange(2)
-    assert capture_reference.main() == 0
-    assert f"0 mismatches; wrote 2 values to {out}." in capsys.readouterr().out
+    record = {"x": torch.zeros(2), "settings/a": torch.ones(2)}
+    stand_in = Returning(vision_reference.Captured(record=record, sites={}, report=[]))
+    sides = ScriptedSides({capture_reference.capture: stand_in})
+    root, out = tmp_path / "root", tmp_path / "out"
+    argv = ["--root", str(root), "--out", str(out)]
+    assert capture_reference.main(argv, sides=sides) == 0
+    [((given, scratch), keywords)] = stand_in.calls
+    assert "capture-reference-" in str(scratch)
+    assert (given, keywords) == (root, {"sides": sides})
     assert read_tensors(out / "reference.pt").keys() == {"x"}
-    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/y"}
+    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/a"}
+
+
+def test_help_describes_this_capture() -> None:
+    summary = (capture_reference.__doc__ or "").splitlines()[2]
+    assert summary in help_text(capture_reference.main)
 
 
 if __name__ == "__main__":

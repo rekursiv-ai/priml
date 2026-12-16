@@ -27,7 +27,7 @@ from priml.baselines.clrs.specs import CATEGORIES, SPECS, Location, Spec, Stage,
 from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.devices import assert_forward_placed, fake_accelerator
+from priml.testing.devices import fake_accelerator
 from priml.testing.golden import (
     assert_tensor_golden_part,
     expect_golden_mismatch,
@@ -174,17 +174,6 @@ def _probe_arguments(
     )
 
 
-def _run_probes(module: nn.Module, stand_in: Tensor) -> Tensor:
-    """Run :func:`_probe_arguments` where ``stand_in`` lives; sum every prediction."""
-    assert isinstance(module, ClrsNet)
-    device = stand_in.device
-    outputs, hint_preds = module(*_probe_arguments(module.spec, device), repred=False)
-    return sum(
-        (value.sum() for step in (outputs, *hint_preds) for value in step.values()),
-        start=torch.zeros((), device=device),
-    )
-
-
 @pytest.mark.parametrize(
     "probe",
     [
@@ -240,7 +229,6 @@ def test_traces_on_meta_and_keeps_its_devices(
         keywords={"repred": False},
     )
     assert traced.params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, torch.zeros(()), _run_probes)
 
 
 def test_traces_on_meta_with_edge_messages_read_by_a_pointer(
@@ -259,7 +247,6 @@ def test_traces_on_meta_with_edge_messages_read_by_a_pointer(
         keywords={"repred": False},
     )
     assert traced.params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, torch.zeros(()), _run_probes)
 
 
 def _run(

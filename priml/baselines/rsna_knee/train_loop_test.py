@@ -45,6 +45,7 @@ from priml.baselines.rsna_knee.train_loop import (
 )
 from priml.metrics.roc_auc import MacroRocAuc
 from priml.runtime import SingleProcess
+from priml.testing.devices import fake_accelerator
 from priml.train.parallelism import NoParallel
 from priml.train.tracker import TrackerList
 from priml.train.train_loop import EvalTimeLimitError, TrainLoop
@@ -432,25 +433,20 @@ def test_cold_dataset_builds_from_declared_paths_and_keeps_every_study(
     assert restored.timer_epoch.global_count == 3
 
 
-def test_training_order_is_drawn_where_the_studies_live(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_training_order_is_drawn_where_the_studies_live(tmp_path: Path) -> None:
+    """A draw on the accelerator leaves the host's generator where it was."""
     config = ColdStudies.Config()
     config.preparation = SyntheticPreparation.Config()
     config.preparation.input_dir = tmp_path / "raw"
-    config.device = "cpu"
-    data = config.make()
-    devices: list[object] = []
-    randperm = torch.randperm
+    config.device = "cuda"
+    with fake_accelerator("the training order"):
+        data = config.make()
+        host = torch.get_rng_state()
+        batches = list(data.train_dataloader())
+        assert torch.equal(torch.get_rng_state(), host)
 
-    def recording_randperm(n: int, *, device: torch.device | None = None) -> Tensor:
-        devices.append(device)
-        return randperm(n, device=device)
-
-    monkeypatch.setattr(torch, "randperm", recording_randperm)
-    list(data.train_dataloader())
-    assert devices == [data.media.device]
+    assert [batch["valid_count"] for batch in batches] == [2, 2, 2]
+    assert {batch["media"].device for batch in batches} == {torch.device("cuda", 0)}
 
 
 def test_series_selection_prefers_fluid_sensitive_then_lowest_uid() -> None:

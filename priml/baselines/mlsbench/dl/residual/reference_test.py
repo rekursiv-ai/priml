@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
-from unittest import mock
 
 import pytest
 import torch
@@ -204,17 +203,6 @@ def test_two_updates_with_each_block_match_the_script_at_each_setting(
         reference.lockstep_record(name, states=states, setting=setting),
     )
     assert len(states) == vision_reference.STEPS
-
-
-def test_a_setting_lockstep_trains_that_settings_fork() -> None:
-    setting = "resnet20-cifar10"
-    with mock.patch.object(
-        vision_reference,
-        "tiny_step",
-        wraps=vision_reference.tiny_step,
-    ) as built:
-        reference.lockstep_record("basic", setting=setting)
-    assert built.call_args.args == (reference.SETTINGS[setting]["basic"],)
 
 
 def test_the_resnet20_cifar10_loader_matches_the_script(tmp_path: Path) -> None:

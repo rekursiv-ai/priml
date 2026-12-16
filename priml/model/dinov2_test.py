@@ -105,10 +105,7 @@ def test_dino_teacher_resizes_position_and_clamps_layers(
     class TinyEncoder(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            # DINO's learned position table is [batch=1, tokens, channels].
-            self.pos_embed = nn.Parameter(
-                torch.arange(30, dtype=torch.float32).reshape(1, 10, 3),
-            )
+            self.pos_embed = nn.Parameter(_position_table())
             self.probe = nn.Parameter(torch.ones(2))
             self.blocks = nn.ModuleList([nn.Identity(), nn.Identity()])
 
@@ -136,46 +133,7 @@ def test_dino_teacher_resizes_position_and_clamps_layers(
         hub_loads.append((repository, variant, skip_validation))
         return TinyEncoder()
 
-    interpolation_kwargs: list[
-        tuple[tuple[int, int], str, bool | None, bool | None]
-    ] = []
-    original_interpolate = functional.interpolate
-
-    def record_interpolate(
-        input: Tensor,
-        *,
-        size: tuple[int, int],
-        mode: str,
-        align_corners: bool | None = None,
-        antialias: bool | None = False,
-    ) -> Tensor:
-        interpolation_kwargs.append((size, mode, align_corners, antialias))
-        if align_corners is None:
-            if antialias is None:
-                return original_interpolate(input, size=size, mode=mode)
-            return original_interpolate(
-                input,
-                size=size,
-                mode=mode,
-                antialias=antialias,
-            )
-        if antialias is None:
-            return original_interpolate(
-                input,
-                size=size,
-                mode=mode,
-                align_corners=align_corners,
-            )
-        return original_interpolate(
-            input,
-            size=size,
-            mode=mode,
-            align_corners=align_corners,
-            antialias=antialias,
-        )
-
     monkeypatch.setattr("priml.model.dinov2.load_torch_hub_distributed", load)
-    monkeypatch.setattr(functional, "interpolate", record_interpolate)
     config = DinoV2Teacher.Config()
     config.variant = "tiny-test"
     config.image_size = 256
@@ -189,12 +147,10 @@ def test_dino_teacher_resizes_position_and_clamps_layers(
     assert all(
         not parameter.requires_grad for parameter in teacher.encoder.parameters()
     )
-    assert interpolation_kwargs == [((16, 16), "bicubic", False, True)]
-    # DINO position tables use a batch-one token-by-channel contract.
-    source = torch.arange(30, dtype=torch.float32).reshape(1, 10, 3)
+    source = _position_table()
     # DINO position interpolation reshapes the patch tokens to a square grid.
-    patch = original_interpolate(
-        source[:, 1:].reshape(1, 3, 3, 3).permute(0, 3, 1, 2),
+    patch = functional.interpolate(
+        source[:, 1:].reshape(1, 17, 17, 3).permute(0, 3, 1, 2),
         size=(16, 16),
         mode="bicubic",
         align_corners=False,
@@ -249,6 +205,13 @@ def test_rank_zero_hub_failure_reaches_other_ranks(
         match="rank 0 could not load facebookresearch/dinov2",
     ):
         load_torch_hub_distributed("facebookresearch/dinov2", "dinov2_vitb14")
+
+
+# A 17 x 17 grid shrinks to the 16 x 16 the image size asks for: only a
+# downsample reads the antialias filter.
+def _position_table() -> Tensor:
+    """Return a DINO position table, ``[1, 1 + 17 * 17, 3]``: the class token, then the grid."""
+    return torch.randn(1, 1 + 17 * 17, 3, generator=torch.Generator().manual_seed(0))
 
 
 def _cached_weights(

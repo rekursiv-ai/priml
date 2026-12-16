@@ -16,7 +16,6 @@ from priml.baselines.mlsbench.dl.vision.model import ResNet
 from priml.baselines.mlsbench.dl.vision.vgg import VGG16BN
 from priml.cost import cost
 from priml.model.special import Activation
-from priml.testing.devices import assert_forward_placed
 
 
 BATCH: Final = 2
@@ -106,7 +105,6 @@ def test_a_head_traces_and_makes_its_tensors_on_the_inputs_device(
     features = torch.randn(BATCH, WIDTH, requires_grad=True)
     head = carrier.make()
     assert cost(carrier, features).params == sum(p.numel() for p in head.parameters())
-    assert_forward_placed(head, features)
 
 
 if __name__ == "__main__":

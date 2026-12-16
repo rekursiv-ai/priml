@@ -23,7 +23,6 @@ from priml.baselines.mlsbench.dl.vision.model import (
 from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -296,7 +295,6 @@ def test_a_projected_block_owns_its_convolutions_shortcut_and_norms() -> None:
     conv1, conv2, shortcut = 6 * 4 * 9, 6 * 6 * 9, 6 * 4
     assert cost(config, media).params == sum(p.numel() for p in block.parameters())
     assert cost(config, media).params == conv1 + conv2 + shortcut + 3 * 2 * 6
-    assert_forward_placed(block, media)
 
 
 def test_an_identity_block_owns_no_shortcut() -> None:
@@ -305,7 +303,6 @@ def test_an_identity_block_owns_no_shortcut() -> None:
     block = config.make()
     assert cost(config, media).params == sum(p.numel() for p in block.parameters())
     assert cost(config, media).params == 2 * (5 * 5 * 9) + 2 * (2 * 5)
-    assert_forward_placed(block, media)
 
 
 def test_a_strided_block_of_one_width_still_projects_its_shortcut() -> None:
@@ -316,7 +313,6 @@ def test_a_strided_block_of_one_width_still_projects_its_shortcut() -> None:
     assert isinstance(block.shortcut, nn.Sequential)
     assert cost(config, media).params == sum(p.numel() for p in block.parameters())
     assert cost(config, media).params == 2 * (4 * 4 * 9) + 4 * 4 + 3 * (2 * 4)
-    assert_forward_placed(block, media)
 
 
 def test_global_average_pool_traces_and_makes_its_tensors_on_the_inputs_device() -> (
@@ -324,7 +320,6 @@ def test_global_average_pool_traces_and_makes_its_tensors_on_the_inputs_device()
 ):
     media = torch.randn(BATCH, 3, 4, 5, requires_grad=True)
     assert cost(GlobalAvgPool.Config(), media).params == 0
-    assert_forward_placed(GlobalAvgPool.Config().make(), media)
 
 
 def test_the_network_owns_every_layer_it_builds() -> None:
@@ -339,7 +334,6 @@ def test_the_network_owns_every_layer_it_builds() -> None:
     assert cost(config, media).params == (
         stem + stage0 + stage1 + stage2 + head + CLASSES + norms
     )
-    assert_forward_placed(model, media)
 
 
 def test_resnet_bfb() -> None:

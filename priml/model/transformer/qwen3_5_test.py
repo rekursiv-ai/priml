@@ -28,7 +28,6 @@ from priml.model.special import TiedLinear
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3_5 import Qwen35, _full_attention_mask, _layer_types
 from priml.model.transformer.qwen3_5_weights import _sources
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 from priml.testing.qwen3_5 import hf_config
 
@@ -77,7 +76,6 @@ def test_qwen35_traces_on_meta_and_places_on_the_accelerator() -> None:
     module = config.make()
     tokens = torch.randint(0, 32, (2, 3))
     assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, tokens)
 
 
 def test_hybrid_config_preserves_injected_blocks() -> None:

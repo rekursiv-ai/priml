@@ -34,7 +34,6 @@ from priml.cost import cost
 from priml.model.sequential import Sequential
 from priml.model.special import Identity
 from priml.model.swiglu import SwiGLU
-from priml.testing.devices import assert_forward_placed
 from priml.train.ema import EMA
 
 
@@ -77,7 +76,6 @@ def test_dlinear_adapter_traces_and_stays_on_its_input_device(channels: int) -> 
     inputs = torch.randn(3, 7, channels, requires_grad=True)
     module = cfg.make()
     assert cost(cfg, inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs)
 
 
 @pytest.mark.parametrize("channels", [1, 2])
@@ -101,7 +99,6 @@ def test_history_traces_and_stays_on_its_input_device(
     inputs = torch.randn(3, 7, channels, requires_grad=True)
     module = cfg.make()
     assert cost(cfg, inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs)
 
 
 def test_history_finalize_leaves_a_block_that_declares_no_width_alone() -> None:

@@ -20,7 +20,11 @@ import os
 import pkgutil
 import sys
 
-from triton.runtime import interpreter, jit
+from triton.language import (
+    core,
+    math as language_math,
+)
+from triton.runtime import autotuner, interpreter, jit
 
 import numpy as np
 import triton
@@ -81,13 +85,80 @@ def triton_interpreter(*caches: _Cache) -> Generator[None]:
         interpreter.InterpreterBuilder.create_dot = _create_dot
         interpreter.InterpreterBuilder.create_fp_trunc = _create_fp_trunc
         interpreter.InterpretedFunction.rewritten_fn = {}
+        interpreter.InterpretedFunction.run = _run_with_tuple_constexprs
+        autotuner.Autotuner.do_bench = _untimed
         _jit_library()
+        _interpret_libdevice()
         yield
 
 
 def is_jit(value: object) -> TypeIs[jit.JITFunction[..., object]]:
     """Whether ``value`` is a jitted Triton function."""
     return isinstance(value, jit.JITFunction)
+
+
+# The interpreter converts every tuple element to a tensor; a kernel reading a
+# ``language.constexpr`` element of a tuple argument needs the value itself.
+def _run_with_tuple_constexprs(
+    function: interpreter.InterpretedFunction[..., object],
+    *args: object,
+    grid: tuple[int, ...] | Callable[[dict[str, object]], tuple[int, ...]],
+    warmup: bool,
+    **kwargs: object,
+) -> None:
+    """Launch as Triton's ``InterpretedFunction.run``, constexpr tuple elements kept."""
+    if warmup:
+        return
+    annotations = inspect.get_annotations(function.fn)
+    interpreter.GridExecutor(
+        function.rewrite(),
+        function.arg_names,
+        grid,
+        function.pre_run_hooks,
+    )(
+        *(
+            _constant_elements(arg, annotations.get(name))
+            for name, arg in zip(function.arg_names, args, strict=False)
+        ),
+        **{
+            name: _constant_elements(arg, annotations.get(name))
+            for name, arg in kwargs.items()
+        },
+    )
+
+
+def _constant_elements(arg: object, annotation: object) -> object:
+    """Wrap each element of a tuple ``arg`` its annotation marks constexpr."""
+    if not isinstance(annotation, str):
+        return arg
+    text = annotation.strip("'")
+    if not text.startswith("tuple[") or not text.endswith("]"):
+        return arg
+    kinds = [
+        _normalize_bare_constexpr(part.strip(), normalize=str)
+        for part in text.removeprefix("tuple[").removesuffix("]").split(",")
+    ]
+    if "constexpr" not in kinds:
+        return arg
+    values = cast("tuple[object, ...]", arg)
+    if kinds[-1] == "...":
+        kinds = kinds[:1] * len(values)
+    return tuple(
+        core.constexpr(value) if kind == "constexpr" else value
+        for value, kind in zip(values, kinds, strict=True)
+    )
+
+
+# An interpreted kernel's time says nothing of a GPU's, timing each config interprets it
+# many times over, and a host without a GPU has no benchmarker.
+def _untimed(
+    tuner: autotuner.Autotuner,
+    kernel_call: Callable[[], object],
+    quantiles: object,
+) -> float:
+    """Time no config, so the autotuner ties them all and runs its first."""
+    del tuner, kernel_call, quantiles
+    return 0.0
 
 
 # The interpreter matches a constexpr only by its bare name; postponed annotations
@@ -196,6 +267,41 @@ def _jit_library() -> None:
             setattr(module, name, interpreter.InterpretedFunction(value.fn))
 
 
+# Triton's interpreter rewrites ``triton.language.math`` but not libdevice, whose
+# functions refuse to run outside a compiled kernel.
+def _interpret_libdevice() -> None:
+    """Rebind each libdevice function ``triton.language.math`` has, and ``float2ll_rn``."""
+    math = cast("dict[str, object]", vars(language_math))
+    for name, module in list(sys.modules.items()):
+        if name.startswith("triton.language.") and name.endswith(".libdevice"):
+            functions = cast("dict[str, object]", vars(module))
+            for function in list(functions):
+                if not function.startswith("_") and callable(math.get(function)):
+                    functions[function] = _MathCall(function)
+            functions["float2ll_rn"] = _float2ll_rn
+
+
+def _float2ll_rn(value: _InterpretedFloat) -> triton.language.tensor:
+    """Round to the nearest int64, ties to even, as libdevice's ``float2ll_rn``."""
+    int64 = triton.language.int64
+    return triton.language.tensor(
+        interpreter.TensorHandle(np.rint(value.handle.data).astype(np.int64), int64),
+        value.type.with_element_ty(int64),
+    )
+
+
+class _MathCall:
+    """Calls the ``triton.language.math`` function of a name as bound at the call."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __call__(self, *args: object, **kwargs: object) -> object:
+        """Call the function the interpreter bound under this name."""
+        function = cast("Callable[..., object]", getattr(language_math, self.name))
+        return function(*args, **kwargs)
+
+
 class _Cache(Protocol):
     def cache_clear(self) -> None: ...
 
@@ -212,6 +318,11 @@ class _InterpretedTensor(Protocol):
     handle: _InterpretedHandle
 
 
+class _InterpretedFloat(Protocol):
+    handle: interpreter.TensorHandle
+    type: triton.language.dtype
+
+
 def _patched_owners() -> list[object]:
     """Every module and class the interpreter or this context sets attributes on."""
     hooks: list[object] = [
@@ -219,6 +330,7 @@ def _patched_owners() -> list[object]:
         interpreter,
         interpreter.InterpreterBuilder,
         interpreter.InterpretedFunction,
+        autotuner.Autotuner,
     ]
     modules: list[ModuleType] = [
         module

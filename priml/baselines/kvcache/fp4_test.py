@@ -202,6 +202,7 @@ def test_scale_unpacking_handles_every_row_alignment(
         k=torch.zeros(1, 1, 2, _packed(channels) + SCALE_COLUMNS, dtype=torch.uint8),
         v=torch.zeros(1, 1, 2, _packed(channels) + SCALE_COLUMNS, dtype=torch.uint8),
         length=0,
+        seen=0,
         channels_head=channels,
         channels_v_head=channels,
     )
@@ -722,6 +723,7 @@ def _cache(*, batch: int = 2, max_seq: int = 5) -> FP4KVCache:
             dtype=torch.uint8,
         ),
         length=0,
+        seen=0,
         channels_head=_CHANNELS_HEAD_CACHE,
         channels_v_head=_CHANNELS_HEAD_CACHE,
     )

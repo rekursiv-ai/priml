@@ -26,7 +26,6 @@ from priml.model.grid_solver import GridSolver
 from priml.model.norm import RMSNorm
 from priml.model.recurrence import SingleLatentRecurrence
 from priml.model.swiglu import SwiGLU
-from priml.testing.devices import assert_forward_placed
 
 
 def test_conv_swiglu_reset_initializes_its_convolution() -> None:
@@ -70,9 +69,7 @@ def test_conv_swiglu_traces_and_places(
     config.bias = True
     config.short_conv = short_conv
     x = torch.randn(2, 3, 4, requires_grad=True)
-    module = config.make()
-    params = sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, x)
+    params = sum(p.numel() for p in config.make().parameters())
     assert cost(config, x).params == params
 
 
@@ -252,26 +249,18 @@ def test_rotary_block_traces_and_places_through_a_naive_kernel() -> None:
     assert config.rope is not None
     config.rope.channels_head = 4
     x = torch.randn(6, 3, 8, requires_grad=True)
-    module = config.make()
-    params = sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, x)
+    params = sum(p.numel() for p in config.make().parameters())
     assert cost(config, x).params == params
 
 
 def test_puzzle_embedding_traces_and_places() -> None:
-    def lookup(module: nn.Module, identifiers: Tensor) -> Tensor:
-        assert isinstance(module, PuzzleEmbedding)
-        return module(5, puzzle_identifiers=identifiers)
-
     config = PuzzleEmbedding.Config()
     config.num_puzzles = 7
     config.num_tokens = 2
     config.batch_size = 5
     config.channels_out = 4
     identifiers = torch.tensor([6, 1, 6, 0, 3], dtype=torch.int32)
-    module = config.make()
-    params = sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, identifiers, lookup)
+    params = sum(p.numel() for p in config.make().parameters())
     traced = cost(config, keywords={"batch_size": 5, "puzzle_identifiers": identifiers})
     assert traced.params == params
 

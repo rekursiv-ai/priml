@@ -565,19 +565,11 @@ class CraftaxPQNTrainStep:
         rollout: QRollout,
     ) -> tuple[Tensor, Tensor, dict[str, float | Tensor]]:
         """Take every pass over the rollout; return the last minibatch's loss, values and metrics."""
-        config = self.config
-        agents = self.env.num_envs
-        order = shuffles(
-            seed=config.seed,
-            epoch=self.global_step,
-            transitions=agents,
-            passes=config.num_epochs,
-        ).to(self.device)
         self.model.train()
         try:
             *_, (loss, q_values, grad_norm) = [
                 self._learn(rollout, trajectories)
-                for trajectories in order.reshape(-1, agents // config.num_minibatches)
+                for trajectories in self._minibatches()
             ]
         finally:
             self.model.eval()
@@ -586,6 +578,18 @@ class CraftaxPQNTrainStep:
             q_values,
             {"q_loss": loss, "q_mean": q_values.mean(), "grad_norm": grad_norm},
         )
+
+    def _minibatches(self) -> Tensor:
+        """Return the update's minibatches of trajectories, a row each, on the step's device."""
+        config = self.config
+        agents = self.env.num_envs
+        order = shuffles(
+            seed=config.seed,
+            epoch=self.global_step,
+            transitions=agents,
+            passes=config.num_epochs,
+        ).to(self.device)
+        return order.reshape(-1, agents // config.num_minibatches)
 
     def _learn(
         self,

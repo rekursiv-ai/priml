@@ -341,7 +341,7 @@ def _stage_checkpoint(directory: Path) -> None:
         )
 
 
-def _stage_rollouts(directory: Path) -> None:
+def _stage_rollouts(directory: Path, *, sha256: str = ARCHIVE_SHA256) -> None:
     """Reuse a staged rollout file, or check its archive and extract it."""
     target = directory / SHARD_NAME
     if target.is_file():
@@ -350,14 +350,14 @@ def _stage_rollouts(directory: Path) -> None:
     archive = _archive_path(directory)
     if archive.exists():
         try:
-            _verify_sha256(archive)
+            _verify_sha256(archive, sha256=sha256)
         except ValueError:
             logger.warning("rollouts: replacing corrupt cached archive at %s", archive)
             archive.unlink()
     if not archive.exists():
         logger.info("rollouts: downloading %s", ARCHIVE_URL)
         archive.parent.mkdir(parents=True, exist_ok=True)
-        _download(ARCHIVE_URL, archive)
+        _download(ARCHIVE_URL, archive, sha256=sha256)
     directory.mkdir(parents=True, exist_ok=True)
     _extract_shard(archive, target)
     logger.info("rollouts: staged %s", target)
@@ -425,12 +425,12 @@ def _stage_upstream(directory: Path) -> None:
         logger.info("upstream: already staged at %s", directory)
 
 
-def _download(url: str, target: Path) -> None:
+def _download(url: str, target: Path, *, sha256: str) -> None:
     """Check the downloaded archive's hash before moving it into place."""
     partial = target.with_suffix(target.suffix + ".partial")
     if partial.exists():
         try:
-            _verify_sha256(partial)
+            _verify_sha256(partial, sha256=sha256)
         except ValueError:
             partial.unlink()
         else:
@@ -441,7 +441,7 @@ def _download(url: str, target: Path) -> None:
         url,
         partial,
     )
-    _verify_sha256(partial)
+    _verify_sha256(partial, sha256=sha256)
     with partial.open("rb") as stream:
         os.fsync(stream.fileno())
     partial.replace(target)
@@ -501,10 +501,10 @@ def _zstd_tar(archive: Path) -> Generator[tarfile.TarFile]:
         source.close()
 
 
-def _verify_sha256(archive: Path) -> None:
+def _verify_sha256(archive: Path, *, sha256: str) -> None:
     """Check the downloaded archive against its pinned SHA-256 hash."""
     digest = _sha256(archive)
-    if digest != ARCHIVE_SHA256:
+    if digest != sha256:
         raise ValueError(f"{archive} is not the pinned archive: {digest}")
 
 

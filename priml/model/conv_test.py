@@ -22,7 +22,6 @@ from priml.model.conv import (
 )
 from priml.model.init import kaiming_uniform
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -149,7 +148,6 @@ def test_transpose_bias_free_leaf_infers_output_width_and_traces() -> None:
     assert list(native.state_dict()) == ["weight"]
     image = torch.randn(2, 3, 4, 5, requires_grad=True)
     assert cost(config, image).params == 3 * 3 * 4
-    assert_forward_placed(native, image)
 
 
 def test_transpose_zero_output_fan_in_preserves_native_empty_draws() -> None:
@@ -436,10 +434,8 @@ def test_sequence_conv1d_traces_and_follows_its_input_device() -> None:
     config.conv.kernel_size = 2
     config.conv.padding = 1
     config.conv.bias = True
-    module = config.make()
     sequence = torch.randn(2, 5, 3, requires_grad=True)
     assert cost(config, sequence).params == 4 * 3 * 2 + 4
-    assert_forward_placed(module, sequence)
 
 
 def test_sequence_conv1d_finalize_keeps_explicit_wrapper_widths() -> None:
@@ -697,7 +693,6 @@ def test_convolution_traces_and_follows_its_input_device(
     module = config.make()
     image = torch.randn(*shape, requires_grad=True)
     assert cost(config, image).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, image)
 
 
 @pytest.mark.parametrize(
@@ -720,7 +715,6 @@ def test_convolution_geometry_traces_and_follows_its_input_device(
     module = config.make()
     image = torch.randn(2, 4, *(5, 7, 9)[:ndim], requires_grad=True)
     assert cost(config, image).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, image)
 
 
 if __name__ == "__main__":

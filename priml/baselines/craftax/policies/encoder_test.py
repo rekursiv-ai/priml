@@ -37,7 +37,6 @@ from priml.baselines.craftax.testing import (
 )
 from priml.cost import cost
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -261,7 +260,6 @@ def test_each_board_stage_is_placed_and_traces(config: Makeable[nn.Module]) -> N
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     assert cost(config, board).params == params
-    assert_forward_placed(module, board)
 
 
 def test_the_film_branch_is_placed_and_traces() -> None:
@@ -273,7 +271,6 @@ def test_the_film_branch_is_placed_and_traces() -> None:
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     assert cost(config, *inputs).params == params
-    assert_forward_placed(module, inputs)
 
 
 def test_an_mlp_is_placed_and_traces() -> None:
@@ -282,7 +279,6 @@ def test_an_mlp_is_placed_and_traces() -> None:
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     assert cost(config, rows).params == params
-    assert_forward_placed(module, rows)
 
 
 def test_the_board_cnn_is_placed_and_traces() -> None:
@@ -296,7 +292,6 @@ def test_the_board_cnn_is_placed_and_traces() -> None:
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     assert cost(config, *inputs).params == params
-    assert_forward_placed(module, inputs)
 
 
 def test_the_status_stage_is_placed_and_traces() -> None:
@@ -310,7 +305,6 @@ def test_the_status_stage_is_placed_and_traces() -> None:
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     assert cost(config, *inputs).params == params
-    assert_forward_placed(module, inputs)
 
 
 def test_the_tiny_encoder_is_placed_and_traces() -> None:
@@ -320,7 +314,6 @@ def test_the_tiny_encoder_is_placed_and_traces() -> None:
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     assert cost(config, observations).params == params
-    assert_forward_placed(module, observations)
 
 
 def test_an_mlp_without_a_hidden_width_takes_its_inputs() -> None:

@@ -42,7 +42,6 @@ from priml.model.sequential import Sequential
 from priml.model.special import Activation, Dropout
 from priml.model.swiglu import SwiGLU, gelu
 from priml.testing.bfb import host_agnostic_numerics, portable_half_precision
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_tensor_golden
 
 
@@ -61,7 +60,6 @@ def test_image_norm_declares_spatial_geometry() -> None:
     value = torch.randn(2, 3, 5, 7, requires_grad=True)
     module = chain.make()
     assert cost(chain, value).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, value)
 
 
 @pytest.mark.parametrize("kind", ["norm", "conv", "residual"])
@@ -78,7 +76,6 @@ def test_spatial_compositions_trace_and_place_their_forward(kind: str) -> None:
     value = torch.randn(2, 3, 5, 11, requires_grad=True)
     module = config.make()
     assert cost(config, value).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, value)
 
 
 @pytest.mark.parametrize("concatenate", [False, True])
@@ -94,7 +91,6 @@ def test_decoders_trace_rectangular_skip_geometry(concatenate: bool) -> None:
     )
     module = config.make()
     assert cost(config, *inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs)
 
 
 @pytest.mark.parametrize("channels_last", [False, True])
@@ -224,7 +220,6 @@ def test_decoder_residual_accepts_matching_spatial_projection(nested: bool) -> N
     module = config.make()
     assert module(value).shape == (2, 3, 2, 3)
     assert cost(config, value).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, value)
 
 
 @pytest.mark.parametrize("axis", ["batch", "channels"])
@@ -263,7 +258,6 @@ def test_feedforward_traces_and_places_both_affine_projections() -> None:
     value = torch.randn(2, 5, 11, 3, requires_grad=True)
     module = config.make()
     assert cost(config, value).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, value)
 
 
 def test_complete_pretrained_state_loads_before_norm_conversion(tmp_path: Path) -> None:
@@ -475,7 +469,6 @@ def test_feedforward_preserves_injected_affine_bias_and_precision() -> None:
     assert layer.down_proj.weight.dtype == torch.float64
     value = torch.randn(2, 3, dtype=torch.float64, requires_grad=True)
     assert cost(config, value).params == sum(p.numel() for p in layer.parameters())
-    assert_forward_placed(layer, value)
 
 
 def test_backbone_normalization_conversion_preserves_configured_precision() -> None:
@@ -569,7 +562,6 @@ def test_complete_model_and_unet_trace_and_place_their_forward(heads: bool) -> N
     value = torch.randn(2, 3, 16, 32, requires_grad=True)
     module = chosen.make()
     assert cost(chosen, value).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, value, _all_outputs)
 
 
 def test_whole_fresh_constructor_and_rng() -> None:
@@ -664,7 +656,6 @@ def test_supplied_decoder_inherits_boundaries_and_traces(stride: int) -> None:
     value = torch.randn(2, 3, 6, 20, requires_grad=True)
     module = config.make()
     assert cost(config, value).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, value)
 
 
 @pytest.mark.parametrize("stride", [1, 2])
@@ -679,7 +670,6 @@ def test_unet_traces_from_the_executed_stem_grid(stride: int) -> None:
     value = torch.randn(2, 3, 12, 40, requires_grad=True)
     module = config.make()
     assert cost(config, value).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, value)
 
 
 @pytest.mark.parametrize("stem_stride", [1, 2])
@@ -701,7 +691,6 @@ def test_model_traces_with_independent_alignment_and_auxiliary_grids(
     value = torch.randn(2, 3, 16, 32, requires_grad=True)
     module = config.make()
     assert cost(config, value).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, value, _all_outputs)
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -724,19 +713,6 @@ def test_auxiliary_head_traces_nested_running_state(nested: bool) -> None:
     value = torch.randn(2, 3, 4, 6, requires_grad=True)
     module = config.make()
     assert cost(config, value).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, value, _all_outputs)
-
-
-def _all_outputs(module: torch.nn.Module, value: torch.Tensor) -> torch.Tensor:
-    if isinstance(module, PosteriorUNet):
-        return module(value)
-    assert isinstance(module, SequenceModel)
-    prediction, extra = module(value)
-    return (
-        prediction.sum()
-        + extra["alignment_logits"].sum()
-        + extra["unet_GR_RMSE_pred"].sum()
-    )
 
 
 def test_legacy_alignment_head_keys_load_through_the_output_projection() -> None:

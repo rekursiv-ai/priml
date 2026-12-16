@@ -15,7 +15,7 @@ from torch.utils.flop_counter import FlopCounterMode, sdpa_backward_flop_count
 import pytest
 import torch
 
-from priml.cost import cost
+from priml.cost import MixedDeviceError, cost
 from priml.model.attention import flash4
 from priml.model.attention.flash4 import (
     Flash4Attention,
@@ -27,7 +27,7 @@ from priml.model.attention.flash4 import (
 )
 from priml.model.attention.kernel import SdpaFused, SdpaVarlen
 from priml.model.attention.window import segment_mask
-from priml.testing.devices import MixedDeviceError, assert_forward_placed
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -349,9 +349,7 @@ def test_a_traced_cost_counts_fa4s_products_both_ways() -> None:
     rows = 2 * 5 * 3
     assert table["flops", "primal", "matmul"].sum() == 2 * rows * 5 * (4 + 4)
     assert table["flops", "adjoint", "matmul"].sum() == 2 * rows * 5 * (3 * 4 + 2 * 4)
-    module = config.make()
-    assert table.params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, (q, k, v))
+    assert table.params == sum(p.numel() for p in config.make().parameters())
 
 
 @pytest.mark.usefixtures("fake_flash4")

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import cast
 
-from torch import Tensor, nn
+from torch import Tensor
 
 import pytest
 import torch
@@ -26,7 +26,6 @@ from priml.model.init import truncated_normal
 from priml.model.norm import RMSNorm
 from priml.model.prefix import SparsePuzzleEmbedding
 from priml.model.swiglu import SwiGLU
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -849,15 +848,6 @@ def test_latent_recursion_traces_and_runs_on_its_input_s_device(
     z_slow, z_fast = model.init_z(3)
     traced = cost(final, tokens, z_slow, z_fast, torch.tensor([1, 2, 3]), tokens)
     assert traced.params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, tokens, _run_recursion)
-
-
-def _run_recursion(module: nn.Module, tokens: Tensor) -> Tensor:
-    assert isinstance(module, LatentRecursion)
-    z_slow, z_fast = module.init_z(3)
-    identifiers = torch.tensor([1, 2, 3], device=tokens.device)
-    out = module(tokens, z_slow, z_fast, identifiers, feedback_ids=tokens)
-    return out["logits"].sum() + out["q_halt"].sum()
 
 
 if __name__ == "__main__":

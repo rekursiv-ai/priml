@@ -1,7 +1,6 @@
 """Check Craftax bits per byte, its per-target NLL, and the zstd reference."""
 
 from collections.abc import Mapping, Sequence
-from functools import partial
 from pathlib import Path
 from typing import Final, cast, override
 
@@ -27,6 +26,7 @@ from priml.baselines.craftax.world_model.metric import (
     ZSTD_LEVEL,
     CraftaxBitsPerByte,
     NanochatSeries,
+    _all_reduce,
     canonical_records,
     counted_nll,
     craftax_target_nll,
@@ -34,6 +34,7 @@ from priml.baselines.craftax.world_model.metric import (
 from priml.baselines.craftax.world_model.schema import FrameSchema, craftax_schema
 from priml.baselines.craftax.world_model.testing import small_schema, tiny_model
 from priml.lib import zstd_compat
+from priml.testing.devices import fake_accelerator
 from priml.train.tracker import AsyncTracker, FileTracker
 
 
@@ -456,24 +457,21 @@ def test_ranks_sum_before_dividing(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
 
-def test_nccl_ranks_reduce_on_the_current_cuda_device(
+def test_nccl_ranks_reduce_on_the_current_cuda_device_and_return_to_the_host(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    batch = _one_episode()
-    stratum = torch.zeros(WINDOW).long()
-    natural = torch.arange(1, 28, dtype=torch.float64)
-    expected = _scored([batch], [stratum], natural=natural).compute()
     collective = _NcclPeerRank(peer=None)
-    host = _HostCuda()
     monkeypatch.setattr(_METRIC_DIST, collective)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
-    monkeypatch.setattr(torch.Tensor, "to", host)
+    sums = (torch.ones(3, dtype=torch.float64), torch.ones(2, 4, dtype=torch.float64))
 
-    result = _scored([batch], [stratum], natural=natural).compute()
+    with fake_accelerator("the metric's sums"):
+        reduced = _all_reduce(*sums)
 
-    assert host.requested == [torch.device("cuda", 2)]
-    assert collective.devices == [torch.device("cpu")]
-    assert result == pytest.approx(expected)
+    assert collective.devices == [torch.device("cuda", 0)]
+    assert [(part.device, part.shape) for part in reduced] == [
+        (torch.device("cpu"), (3,)),
+        (torch.device("cpu"), (2, 4)),
+    ]
 
 
 class _Recorder:
@@ -639,32 +637,6 @@ class _NcclPeerRank(_PeerRank):
         """Record the device the sums arrived on, then reduce them."""
         self.devices.append(tensor.device)
         super().all_reduce(tensor, op)
-
-
-class _HostCuda:
-    """``Tensor.to`` that records a CUDA destination and keeps the tensor on the host.
-
-    A descriptor, so it binds the tensor as ``self`` when patched onto ``Tensor``.
-    """
-
-    def __init__(self) -> None:
-        self.requested: list[torch.device] = []
-        self._to = torch.Tensor.to
-
-    def __get__(self, tensor: torch.Tensor, owner: type) -> partial[torch.Tensor]:
-        return partial(self._move, tensor)
-
-    def _move(
-        self,
-        tensor: torch.Tensor,
-        device: torch.device,
-        *,
-        non_blocking: bool = False,
-    ) -> torch.Tensor:
-        if device.type == "cuda":
-            self.requested.append(device)
-            return tensor
-        return self._to(tensor, device, non_blocking=non_blocking)
 
 
 def _zstd_bpb(*micro_batches: bytes) -> float:

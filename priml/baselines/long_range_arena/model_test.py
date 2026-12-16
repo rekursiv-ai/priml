@@ -18,7 +18,7 @@ from priml.baselines.long_range_arena.model import (
     sinusoid,
 )
 from priml.cost import cost
-from priml.testing.devices import assert_forward_placed, fake_accelerator
+from priml.testing.devices import fake_accelerator
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -158,7 +158,6 @@ def test_traces_on_meta_and_keeps_its_devices(dropout: float) -> None:
     media = tiny_media()
     model = config.make()
     assert cost(config, media).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, media)
 
 
 @pytest.mark.parametrize("training", [True, False])

@@ -16,7 +16,6 @@ from priml.model.conv import Conv2d
 from priml.model.linear import Linear
 from priml.model.squeeze_excitation import SqueezeExcitation
 from priml.model.swiglu import relu, sigmoid
-from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -142,7 +141,6 @@ def test_squeeze_excitation_is_placed_and_traces(convolutional: bool) -> None:
     module = config.make()
     inputs = torch.randn(shape, requires_grad=True)
     assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs)
 
 
 def test_squeeze_excitation_requires_explicit_positive_bottleneck() -> None:

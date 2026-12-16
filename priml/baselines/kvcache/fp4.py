@@ -28,6 +28,7 @@ midpoint ties select the lower magnitude and signed zero is preserved.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Final, override
 
@@ -76,6 +77,7 @@ _CODE_VALUES: Final = (
 """What each of the 16 e2m1 codes holds; the sign bit selects code + 8."""
 
 
+@dataclass(slots=True, kw_only=True)
 class FP4KVCache(KVCache):
     """KV cache storing packed e2m1 codes and one packed scale per token.
 
@@ -89,32 +91,11 @@ class FP4KVCache(KVCache):
     whole under FIFO eviction, so codes and scales always shift together.
     """
 
-    __slots__ = ("channels_head", "channels_v_head")
+    channels_head: int
+    """Key channels the cache serves, padding excluded."""
 
-    def __init__(
-        self,
-        k: Tensor,
-        v: Tensor,
-        length: int | None = None,
-        *,
-        channels_head: int,
-        channels_v_head: int | None = None,
-    ) -> None:
-        """Wrap packed rows, remembering the channel counts they encode.
-
-        Args:
-          k: Packed key rows ``[..., H, max_seq, packed + SCALE_COLUMNS]``.
-          v: Packed value rows, likewise over its own channel count.
-          length: Tokens already written; defaults to every allocated row.
-          channels_head: Key channels the cache serves, padding excluded.
-          channels_v_head: Value channels served; defaults to key channels.
-
-        """
-        super().__init__(k, v, length)
-        self.channels_head = channels_head
-        self.channels_v_head = (
-            channels_head if channels_v_head is None else channels_v_head
-        )
+    channels_v_head: int
+    """Value channels the cache serves, padding excluded."""
 
     @classmethod
     @override
@@ -167,6 +148,7 @@ class FP4KVCache(KVCache):
                 dtype=torch.uint8,
             ),
             length=0,
+            seen=0,
             channels_head=channels_head,
             channels_v_head=v_dim,
         )

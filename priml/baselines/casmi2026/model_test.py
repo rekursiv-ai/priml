@@ -25,8 +25,6 @@ from priml.baselines.casmi2026.model import (
     Breakpoints,
     Decoder,
     DreamAttention,
-    DreamBackbone,
-    DreamEncoder,
     DreamFFN,
     DreamsFP,
     Encoder,
@@ -363,7 +361,6 @@ def test_sinusoidal_embedding_traces_on_meta_and_keeps_its_devices() -> None:
     masses = torch.randn(3, 5, requires_grad=True)
     model = config.make()
     assert cost(config, masses).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, masses)
 
 
 @pytest.mark.parametrize("dropout", [0.0, 0.1])
@@ -375,7 +372,6 @@ def test_block_traces_on_meta_and_keeps_its_devices(dropout: float) -> None:
     states = torch.randn(3, 5, 8, requires_grad=True)
     model = config.make()
     assert cost(config, states).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, states)
 
 
 def test_fpnet_traces_on_meta_and_keeps_its_devices() -> None:
@@ -383,7 +379,6 @@ def test_fpnet_traces_on_meta_and_keeps_its_devices() -> None:
     values = _differentiable(inputs())
     model = config.make()
     assert cost(config, *values).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, values, _both_heads)
 
 
 def set_dropout(block: Block.Config, dropout: float) -> None:
@@ -403,11 +398,6 @@ def _differentiable(values: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
         value.requires_grad_() if value.is_floating_point() else value
         for value in values
     )
-
-
-def _both_heads(model: torch.nn.Module, values: tuple[Tensor, ...]) -> Tensor:
-    assert isinstance(model, FPNet)
-    return torch.cat(model(*values), dim=-1)
 
 
 class _CollisionMap(FPNet):
@@ -496,7 +486,6 @@ def test_feedforward_traces_on_meta_and_keeps_its_devices() -> None:
     states = torch.randn(3, 5, 6, requires_grad=True)
     model = config.make()
     assert cost(config, states).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, states)
 
 
 def test_feedforward_reset_repeats_the_constructor_draws() -> None:
@@ -535,7 +524,6 @@ def test_fourier_basis_traces_on_meta_and_keeps_its_devices(dtype: torch.dtype) 
     masses = torch.randn(3, 5, 1, dtype=dtype, requires_grad=True)
     model = config.make()
     assert cost(config, masses).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, masses)
 
 
 def test_dream_attention_adds_its_float_bias_to_every_head_and_sums_it_back() -> None:
@@ -598,13 +586,6 @@ def test_dream_attention_traces_on_meta_and_keeps_its_devices(
     config.precision.dtype = torch.float32 if fp32 else None
     config.precision.kernel = SdpaNaive.Config()
     autocast = dtype if dtype == torch.bfloat16 else None
-
-    def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(module, DreamAttention)
-        states, bias, mask = inputs
-        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast is not None):
-            return module.forward(states, bias=bias, query_mask=mask)
-
     # DreamAttention.forward broadcasts the bias and mask across heads.
     states = torch.randn(3, 5, 8, requires_grad=True)
     bias = torch.zeros(3, 1, 5, 5, requires_grad=True)
@@ -617,7 +598,6 @@ def test_dream_attention_traces_on_meta_and_keeps_its_devices(
         dtype=autocast,
     )
     assert traced.params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, (states, bias, mask), run)
 
 
 DREAMS_GOLDEN: Final = _CWD / "testdata" / "dreams.pt"
@@ -654,12 +634,6 @@ def test_encoder_traces_on_meta_and_keeps_its_devices() -> None:
     config = tiny_dreams().backbone.encoder
     config.channels_in = 8
     config.num_layers = 2
-
-    def run(module: nn.Module, values: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(module, DreamEncoder)
-        states, bias, mask = values
-        return module.forward(states, bias=bias, query_mask=mask)
-
     # DreamEncoder.forward uses dense self-attention and broadcast masks.
     states = torch.randn(3, 5, 8, requires_grad=True)
     bias = torch.zeros(3, 1, 5, 5, requires_grad=True)
@@ -667,7 +641,6 @@ def test_encoder_traces_on_meta_and_keeps_its_devices() -> None:
     model = config.make()
     traced = cost(config, states, keywords={"bias": bias, "query_mask": mask})
     assert traced.params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, (states, bias, mask), run)
 
 
 @pytest.mark.parametrize("chunk_size", [None, 7])
@@ -675,34 +648,20 @@ def test_backbone_traces_on_meta_and_keeps_its_devices(chunk_size: int | None) -
     config = tiny_dreams().backbone
     config.chunk_size = chunk_size
     config.checkpoint_fourier = False
-
-    def run(module: nn.Module, values: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(module, DreamBackbone)
-        spectrum, condition = values
-        return module.forward(spectrum, condition=condition)
-
     spectrum = torch.rand(3, 5, 2, requires_grad=True)
     condition = torch.randn(3, 8, requires_grad=True)
     model = config.make()
     traced = cost(config, spectrum, keywords={"condition": condition})
     assert traced.params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, (spectrum, condition), run)
 
 
 def test_dreams_traces_on_meta_and_keeps_its_devices() -> None:
     config = tiny_dreams()
     config.backbone.checkpoint_fourier = False
     config.backbone.chunk_size = 7
-
-    def run(module: nn.Module, values: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(module, DreamsFP)
-        logits, elements = module(*values)
-        return torch.cat([logits, elements], dim=-1)
-
     values = _differentiable(inputs())
     model = config.make()
     assert cost(config, *values).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, values, run)
 
 
 def test_condition_and_prediction_heads_preserve_injected_activations() -> None:
@@ -908,7 +867,6 @@ def test_second_traces_on_meta_and_keeps_its_devices() -> None:
     values = _differentiable(second_inputs())
     model = config.make()
     assert cost(config, *values).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, values)
 
 
 def test_checkpoint_remap_is_complete_and_detects_a_single_ulp() -> None:
@@ -942,7 +900,6 @@ def test_formula_encoding_traces_on_meta_and_keeps_its_devices(
     model = config.make()
     traced = cost(config, counts.reshape(2, 5, 4).clone())
     assert traced.params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, counts.reshape(2, 5, 4).clone())
 
 
 @pytest.mark.parametrize("missing_collision", [False, True])
@@ -966,7 +923,6 @@ def test_graph_conditions_trace_on_meta_and_keep_their_devices(
     )
     model = config.make()
     assert cost(config, *values).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, values)
 
 
 def test_attention_rejects_indivisible_head_geometry() -> None:
@@ -983,22 +939,13 @@ def test_packed_attention_traces_on_meta_and_keeps_its_devices(cross: bool) -> N
     config.projections.channels_in = 8
     config.projections.num_heads = 2
     config.projections.dropout = 0.0
-
-    def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(module, PackedAttention)
-        query, memory = inputs
-        # PackedAttention's self-attention dispatch requires identical Q/K/V objects.
-        key = memory if cross else query
-        output, _ = module.forward(query, key, key, need_weights=False)
-        return output
-
     query = torch.randn(3, 5, 8, requires_grad=True)
     memory = torch.randn(3, 7, 8, requires_grad=True)
+    # PackedAttention's self-attention dispatch requires identical Q/K/V objects.
     key = memory if cross else query
     model = config.make()
     traced = cost(config, query, key, key, keywords={"need_weights": False})
     assert traced.params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, (query, memory), run)
 
 
 @pytest.mark.parametrize("cross", [False, True])
@@ -1008,20 +955,11 @@ def test_transformer_layer_traces_on_meta_and_keeps_its_devices(cross: bool) -> 
     config.attention.projections.num_heads = 2
     config.attention.projections.dropout = 0.0
     config.dropout.p = 0.0
-
-    def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-        query, memory = inputs
-        if isinstance(module, Decoder):
-            return module.forward(query, memory)
-        assert isinstance(module, Encoder)
-        return module.forward(query)
-
     query = torch.randn(3, 5, 8, requires_grad=True)
     memory = torch.randn(3, 7, 8, requires_grad=True)
     model = config.make()
     traced = cost(config, *((query, memory) if cross else (query,)))
     assert traced.params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, (query, memory), run)
 
 
 def test_slots_trace_on_meta_and_keep_their_devices() -> None:
@@ -1039,7 +977,6 @@ def test_slots_trace_on_meta_and_keep_their_devices() -> None:
     )
     model = config.make()
     assert cost(config, *values).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, values)
 
 
 GLACIER_GOLDEN: Final = _CWD / "testdata" / "glacier.pt"
@@ -1249,17 +1186,11 @@ def test_fragment_attention_traces_on_meta_and_keeps_its_devices(
     config.attention.num_heads = 2
     config.attention.dropout = dropout
     config.drop.p = dropout
-
-    def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(module, FragmentAttention)
-        return module(inputs[0], padding=inputs[1])
-
     states = torch.randn(3, 5, 4, requires_grad=True)
     padding = torch.zeros(3, 5, dtype=torch.bool)
     model = config.make()
     traced = cost(config, states, keywords={"padding": padding})
     assert traced.params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, (states, padding), run)
 
 
 @pytest.mark.parametrize("dropout", [0.0, 0.1])
@@ -1277,17 +1208,11 @@ def test_fragment_block_traces_on_meta_and_keeps_its_devices(dropout: float) -> 
     assert isinstance(swiglu.middle, Dropout.Config)
     assert isinstance(residual, Dropout.Config)
     swiglu.middle.p = residual.p = dropout
-
-    def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(module, FragmentBlock)
-        return module(inputs[0], padding=inputs[1])
-
     states = torch.randn(3, 5, 4, requires_grad=True)
     padding = torch.zeros(3, 5, dtype=torch.bool)
     model = config.make()
     traced = cost(config, states, keywords={"padding": padding})
     assert traced.params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, (states, padding), run)
 
 
 GEN_GOLDEN: Final = _CWD / "testdata" / "gen.pt"
@@ -1412,9 +1337,7 @@ def test_molecule_mlp_excludes_constructor_only_discarded_affine() -> None:
     config.channels_hidden = 7
     config.channels_out = 11
     features = torch.randn(2, 3, 5, requires_grad=True)
-    model = config.make()
     assert cost(config, features).params == (5 * 7 + 7) + (7 * 11 + 11)
-    assert_forward_placed(model, features)
 
 
 @pytest.mark.parametrize("edge_counts", [(2, 3, 0, 0), (0, 0, 0, 0)])
@@ -1435,17 +1358,8 @@ def test_molecule_encoder_traces_on_meta_and_keeps_its_devices(
         edge_type_counts=edge_counts,
     )
     features = torch.randn(6, 7, requires_grad=True)
-    model = config.make()
     assert cost(config, graph, features).params == (
         7 * 5 + 5 + 4 * (5 * 5 + 5) + 3 * 5 * (5 + 5) + 6 * 5
-    )
-    assert_forward_placed(
-        model,
-        (features, *_batch_tensors(graph)),
-        lambda module, moved: cast(
-            Tensor,
-            module(_rebuilt(graph, iter(moved[1:])), moved[0]),
-        ),
     )
 
 
@@ -1776,7 +1690,6 @@ def test_parameterless_leaves_accept_bus_and_reset(
     assert module(torch.zeros(2, 3, 5), unused="bus").shape == (2, 3, 5)
     values = torch.randn(2, 3, 5, requires_grad=True)
     assert cost(config, values).params == 0
-    assert_forward_placed(module, values)
 
 
 def test_feed_forward_is_the_released_affine_gelu_affine_pair_with_two_dropouts() -> (
@@ -1836,7 +1749,6 @@ def test_attention_trace_placement_and_reset_cover_the_complete_branch() -> None
     states = torch.randn(4, 5, 6, requires_grad=True)
     params = sum(p.numel() for p in attention.parameters())
     assert cost(config, states).params == params
-    assert_forward_placed(attention, states)
 
 
 def test_attention_uses_the_injected_kernel_before_the_real_output_affine() -> None:

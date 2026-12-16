@@ -83,7 +83,7 @@ from priml.train.profiler import PhaseTimer
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Mapping, Sequence
 
     from numpy.typing import NDArray
 
@@ -1293,23 +1293,13 @@ def test_unbudgeted_run_never_checks_for_a_cold_cache(
 
 def test_run_help_describes_the_study_and_pprint_shows_every_default(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     cfg = _recorded_study(tmp_path)
     with pytest.raises(SystemExit):
         cfg.make().run("--help")
     assert "Train the complete native study" in capsys.readouterr().out
-    original = cast("Callable[..., object]", WellboreStudy.Config.pprint)
-    seen: list[object] = []
-
-    def pprint(config: WellboreStudy.Config, **kwargs: object) -> object:
-        seen.append(kwargs.get("hide_default_values", "unset"))
-        return original(config, **kwargs)
-
-    monkeypatch.setattr(WellboreStudy.Config, "pprint", pprint)
     cfg.make().run("--pprint")
-    assert seen == [False]
     assert "prepare_particles=False" in capsys.readouterr().out
 
 

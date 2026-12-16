@@ -45,18 +45,24 @@ from priml.baselines.mlsbench.dl.vision import (
     upstream as vision_upstream,
 )
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
+from priml.baselines.mlsbench.dl.vision.sides import CaptureSides, RunSides
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import mismatches
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from torch import Tensor
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None, *, sides: CaptureSides) -> int:
     """Capture and compare; return the process exit code.
+
+    Args:
+      argv: The command-line arguments; the process's by default.
+      sides: Runs the capture and each of its steps; :class:`RunSides` for real.
 
     Returns:
       code: As :func:`capture_reference.run`.
@@ -64,46 +70,57 @@ def main() -> int:
     """
     flags = cast(
         capture_reference.Flags,
-        capture_reference.parser(__doc__).parse_args(),
+        capture_reference.parser(__doc__).parse_args(argv),
     )
     return capture_reference.run(
-        functools.partial(capture, flags.root),
+        lambda scratch: sides(capture, flags.root, scratch, sides=sides),
         flags.out,
         write=capture_reference.write_split,
     )
 
 
-def capture(root: Path, scratch: Path) -> vision_reference.Captured:
+def capture(
+    root: Path,
+    scratch: Path,
+    *,
+    sides: CaptureSides,
+) -> vision_reference.Captured:
     """Run both sides and compare them.
 
     Args:
       root: Clone of the benchmark.
       scratch: Directory the edited scripts and the loader split go to.
+      sides: Runs each step of either side.
 
     Returns:
       captured: The script's values, keyed as the port's are.
 
     """
-    scripts = upstream.variants(root, scratch)
+    scripts = sides(upstream.variants, root, scratch)
     with vision_upstream.hidden_accelerators():
-        traces = {name: upstream.trace_main(s) for name, s in scripts.items()}
+        traces = {name: sides(upstream.trace_main, s) for name, s in scripts.items()}
         lockstep = {
-            name: upstream.upstream_lockstep(script, name, traces["sum"])
+            name: sides(upstream.upstream_lockstep, script, name, traces["sum"])
             for name, script in scripts.items()
         }
-        record = upstream.upstream_record(scripts, traces, lockstep)
-        batches = upstream.upstream_batches(scripts["sum"])
-        report = compare_wiring(traces) + compare_full_size(scripts, traces["sum"])
-    report += mismatches(record, reference.port_record())
+        record = sides(upstream.upstream_record, scripts, traces, lockstep)
+        batches = sides(upstream.upstream_batches, scripts["sum"])
+        report = compare_wiring(traces) + sides(
+            compare_full_size,
+            scripts,
+            traces["sum"],
+            sides=sides,
+        )
+    report += mismatches(record, sides(reference.port_record))
     report += capture_reference.compare_lockstep(
         lockstep,
-        run=reference.lockstep_record,
+        run=functools.partial(sides, reference.lockstep_record),
     )
     report += capture_reference.compare_loaders(
         batches,
-        reference.loader_batches(scratch),
+        sides(reference.loader_batches, scratch),
     )
-    settings, settings_report = capture_settings(scripts)
+    settings, settings_report = sides(capture_settings, scripts, sides=sides)
     return vision_reference.Captured(
         record=record | settings,
         sites={},
@@ -113,6 +130,8 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
 
 def capture_settings(
     scripts: dict[str, upstream.Script],
+    *,
+    sides: CaptureSides,
 ) -> tuple[dict[str, Tensor], list[str]]:
     """Compare every combination at the task's other settings with its script.
 
@@ -121,6 +140,7 @@ def capture_settings(
 
     Args:
       scripts: Each variant's script, keyed as :func:`upstream.variants`.
+      sides: Runs each step of either side.
 
     Returns:
       record: The scripts' values, keyed as :func:`reference.settings_record`.
@@ -132,11 +152,11 @@ def capture_settings(
     lockstep: dict[str, vision_upstream.Lockstep] = {}
     with vision_upstream.hidden_accelerators():
         for setting, arch in reference.SETTINGS.items():
-            traces, values, steps = upstream.upstream_setting(scripts, setting)
+            traces, values, steps = sides(upstream.upstream_setting, scripts, setting)
             record |= values
             lockstep |= steps
             report += [f"settings/{setting}/{line}" for line in compare_wiring(traces)]
-            report += compare_setting(scripts, traces, setting)
+            report += sides(compare_setting, scripts, traces, setting, sides=sides)
             with (
                 vision_reference.seeded(vision_reference.SEED),
                 host_agnostic_numerics(),
@@ -145,17 +165,18 @@ def capture_settings(
             theirs.load_state_dict(traces["sum"].state)
             report += [
                 f"settings/{setting}/{line}"
-                for line in upstream.check_walk(
+                for line in sides(
+                    upstream.check_walk,
                     scripts["pcgrad"],
                     theirs.train(),
                     coarse="classifier_coarse." if arch == "vgg16bn" else "fc_coarse.",
                     media=vision_reference.full_size_media(),
                 )
             ]
-    report += mismatches(record, reference.settings_record())
+    report += mismatches(record, sides(reference.settings_record))
     report += capture_reference.compare_lockstep(
         lockstep,
-        run=reference.setting_lockstep_record,
+        run=functools.partial(sides, reference.setting_lockstep_record),
     )
     return record, report
 
@@ -164,6 +185,8 @@ def compare_setting(
     scripts: dict[str, upstream.Script],
     traces: dict[str, upstream.Trace],
     setting: str,
+    *,
+    sides: CaptureSides,
 ) -> list[str]:
     """Compare every combination's full network at a setting, as ``main`` built it.
 
@@ -171,6 +194,7 @@ def compare_setting(
       scripts: Each variant's script; only the names are read.
       traces: Each variant's ``main`` at the setting.
       setting: A key of :data:`reference.SETTINGS`.
+      sides: Runs each step of either side.
 
     Returns:
       report: One line per tensor that differs, in registration order.
@@ -179,7 +203,8 @@ def compare_setting(
     report: list[str] = []
     for name in scripts:
         with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():
-            ours = reference.full_step(
+            ours = sides(
+                reference.full_step,
                 reference.SETTING_COMBINATIONS[setting][name],
             ).model
         report += [
@@ -213,6 +238,8 @@ def compare_wiring(traces: dict[str, upstream.Trace]) -> list[str]:
 def compare_full_size(
     scripts: dict[str, upstream.Script],
     trace: upstream.Trace,
+    *,
+    sides: CaptureSides,
 ) -> list[str]:
     """Compare the two-head ResNet-56's initial state and forward with the script's.
 
@@ -221,6 +248,7 @@ def compare_full_size(
     Args:
       scripts: Each variant's script.
       trace: The pristine ``main``'s initial state, taken after its seeding.
+      sides: Runs each step of either side.
 
     Returns:
       report: One line per tensor that differs, and any walk finding.
@@ -228,7 +256,7 @@ def compare_full_size(
     """
     pristine = scripts["sum"]
     with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():
-        ours = reference.full_step(reference.COMBINATIONS["sum"]).model
+        ours = sides(reference.full_step, reference.COMBINATIONS["sum"]).model
         theirs = pristine.ResNet(pristine.BasicBlock, [9, 9, 9])
         theirs.load_state_dict(trace.state)
         report = capture_reference.compare_states(trace.state, ours.state_dict())
@@ -247,5 +275,5 @@ def compare_full_size(
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sides=RunSides()))
 # vim: ft=python

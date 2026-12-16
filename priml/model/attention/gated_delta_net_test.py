@@ -35,7 +35,7 @@ from priml.testing.bfb import (
     first_tensor,
     move_to_device,
 )
-from priml.testing.devices import assert_forward_placed
+from priml.testing.devices import fake_accelerator
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -417,7 +417,23 @@ def test_gated_delta_net_traces_and_places() -> None:
     module = config.make()
     x = torch.randn(2, 5, 16)
     assert cost(config, x).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, x)
+
+
+def test_a_fake_accelerator_input_reaches_fla_through_its_fake_backed_op() -> None:
+    """A Triton launch would fail on fake tensors; the op's fake shapes the output."""
+    module = GatedDeltaNet.Config(
+        channels_in=16,
+        num_heads_k=2,
+        num_heads_v=4,
+        channels_k_head=4,
+        channels_v_head=3,
+        conv_kernel_size=3,
+    ).make()
+    x = torch.randn(2, 5, 16)
+    with fake_accelerator("GatedDeltaNet") as device:
+        out = module.to(device)(x.to(device))
+    assert out.device.type == device.type
+    assert out.shape == x.shape
 
 
 class _FlaFakes:

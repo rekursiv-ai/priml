@@ -202,12 +202,11 @@ def test_an_epoch_steps_once_per_minibatch_of_every_pass() -> None:
         terms.append((result := score(*args, **kwargs))[1])
         return result
 
-    with (
-        patch.object(step.optimizer, "step", wraps=step.optimizer.step) as stepped,
-        patch.object(learner, "score", recorded),
-    ):
+    with patch.object(learner, "score", recorded):
         losses, metrics = learner(step, _rollout())
-    assert stepped.call_count == len(terms) == 2 * 2
+    first = next(step.model.parameters())
+    adam_steps = int(cast(Tensor, step.optimizer.state[first]["step"]))
+    assert adam_steps == len(terms) == 2 * 2
     torch.testing.assert_close(losses, torch.stack(terms).mean(dim=0))
     assert metrics == {}
 

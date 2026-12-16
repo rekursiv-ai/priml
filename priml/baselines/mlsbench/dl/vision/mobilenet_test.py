@@ -21,7 +21,6 @@ from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.special import Activation
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -218,7 +217,6 @@ def test_the_network_traces_and_makes_its_tensors_on_the_inputs_device() -> None
     media = torch.randn(BATCH, 3, SIDE, SIDE, requires_grad=True)
     model = config.make()
     assert cost(config, media).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, media)
 
 
 @pytest.mark.parametrize(
@@ -240,7 +238,6 @@ def test_a_block_traces_and_makes_its_tensors_on_the_inputs_device(
     media = torch.randn(BATCH, 4, 6, 5, requires_grad=True)
     block = config.make()
     assert cost(config, media).params == sum(p.numel() for p in block.parameters())
-    assert_forward_placed(block, media)
 
 
 def test_mobilenetv2_bfb() -> None:

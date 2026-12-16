@@ -22,6 +22,7 @@ Decoded values saturate at the incoming dtype's finite limits.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, override
 
 from torch import Tensor
@@ -46,6 +47,7 @@ _CODE_MAX: Final = 127.0
 """Magnitude of the largest code: symmetric int8 range is -127..127."""
 
 
+@dataclass(slots=True, kw_only=True)
 class Int8KVCache(KVCache):
     """KV cache storing int8 codes and one packed scale per token.
 
@@ -55,8 +57,6 @@ class Int8KVCache(KVCache):
     channel count. Rows stay whole under FIFO eviction, so codes and scales
     always shift together.
     """
-
-    __slots__ = ()
 
     @classmethod
     @override
@@ -95,7 +95,7 @@ class Int8KVCache(KVCache):
             # The scale columns would turn a negative width into a positive one.
             if channels < 0:
                 raise ValueError(f"{name} must be non-negative; got {channels}.")
-        return super().alloc(
+        return super(Int8KVCache, cls).alloc(
             batch=batch,
             num_heads=num_heads,
             max_seq=max_seq,

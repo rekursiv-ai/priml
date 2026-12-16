@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from functools import partial, partialmethod
@@ -439,18 +438,9 @@ def test_acquisition_writes_the_exact_receipt_and_series_manifest(
         )
 
     monkeypatch.setattr(httpx, "stream", stream)
-    pools: list[int | None] = []
-
-    class RecordingPool(ThreadPoolExecutor):
-        def __init__(self, max_workers: int | None = None) -> None:
-            pools.append(max_workers)
-            super().__init__(max_workers)
-
-    monkeypatch.setattr(acquisition, "ThreadPoolExecutor", RecordingPool)
     for name in ("httpx", "httpcore", "urllib3"):
         monkeypatch.setattr(logging.getLogger(name), "level", logging.DEBUG)
     config.make().run()
-    assert pools == [2]
     assert set(urls) == {"https://example.test/secret"}
     assert [
         logging.getLogger(name).level for name in ("httpx", "httpcore", "urllib3")

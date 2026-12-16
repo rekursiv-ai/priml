@@ -24,7 +24,6 @@ from priml.model.attention.rope import RoPE
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
 from priml.optimizers.muon import Muon
-from priml.testing.devices import assert_forward_placed
 from priml.train.parallelism import materialize_meta
 
 
@@ -73,7 +72,6 @@ def test_speedrundit_traces_and_stays_on_its_input_device(reference_rope: bool) 
     )
     module = config.make().train()
     assert cost(config, *inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs)
 
 
 @pytest.mark.parametrize(

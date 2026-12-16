@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from unittest import mock
-
-import sys
 
 import torch
 
@@ -15,6 +12,11 @@ from priml.baselines.mlsbench.dl.vision import (
 )
 from priml.baselines.mlsbench.dl.vision.scripts import (
     capture_reference as vision_capture_reference,
+)
+from priml.baselines.mlsbench.dl.vision.testing import (
+    Returning,
+    ScriptedSides,
+    help_text,
 )
 from priml.baselines.mlsbench.tl.membership_inference_defense import reference, upstream
 from priml.baselines.mlsbench.tl.membership_inference_defense.scripts import (
@@ -30,91 +32,78 @@ from priml.testing.golden import read_tensors
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import pytest
+
+def scored_lockstep(script: object, name: str) -> vision_upstream.Lockstep:
+    """Stand in for the driver's lockstep: apart member and nonmember scores."""
+    del script
+    return (
+        {
+            f"lockstep/{name}/scores/member": torch.tensor([0.25]),
+            f"lockstep/{name}/scores/nonmember": torch.tensor([0.5]),
+        },
+        [{"w": torch.zeros(1)}] * reference.LOCKSTEP_EPOCHS,
+    )
 
 
-def test_capture_assembles_both_sides_into_one_report(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
+def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
     """Every run is a stand-in; the runs themselves are tested elsewhere."""
     variants = {"pristine": object(), "relaxloss": object()}
-    zero = {"w": torch.zeros(1)}
-    lockstep = ({"lockstep/x/loss": torch.zeros(2)}, [zero] * reference.LOCKSTEP_EPOCHS)
-    stand_ins: dict[tuple[object, str], object] = {
-        (upstream, "variants"): mock.Mock(return_value=variants),
-        (upstream, "trace_main"): mock.Mock(return_value=upstream.Trace()),
-        (upstream, "initial_main"): mock.Mock(return_value=(upstream.Trace(), None)),
-        (upstream, "upstream_lockstep"): mock.Mock(return_value=lockstep),
-        (capture_reference, "upstream_record"): mock.Mock(
-            return_value={"defense/x": torch.zeros(2)},
-        ),
-        (capture_reference, "compare_recipe"): mock.Mock(
-            return_value=["recipe: differs"],
-        ),
-        (capture_reference, "compare_initial"): mock.Mock(
-            return_value=["initial: differs"],
-        ),
-        (capture_reference, "upstream_pipelines"): mock.Mock(
-            return_value={"pipeline/x": torch.zeros(2)},
-        ),
-        (capture_reference, "upstream_sites"): mock.Mock(return_value={"a": 1}),
-        (capture_reference, "port_sites"): mock.Mock(return_value={"b": 2}),
-        (vision_capture_reference, "check_sites"): mock.Mock(
-            return_value=["sites: unreached"],
-        ),
-        (vision_upstream, "tiny_setting_record"): mock.Mock(
-            return_value={"settings/x/train": torch.zeros(2)},
-        ),
-        (reference, "pipeline_record"): mock.Mock(
-            return_value={"pipeline/x": torch.ones(2)},
-        ),
-        (reference, "port_record"): mock.Mock(
-            return_value={"defense/x": torch.ones(2)},
-        ),
-        (reference, "lockstep_record"): _states_of_zeros,
-        (vision_capture_reference, "shared_scores"): mock.Mock(
-            return_value=["scores: shared"],
-        ),
+    # The attack's sets share a score, which ``shared_scores`` must name.
+    attack = {
+        "attack/scores/member": torch.tensor([0.25, 0.5]),
+        "attack/scores/nonmember": torch.tensor([0.5]),
     }
-    for (module, name), value in stand_ins.items():
-        monkeypatch.setattr(module, name, value)
-    captured = capture_reference.capture(tmp_path, tmp_path)
-    assert set(captured.record) == {"defense/x", "settings/x/train", "lockstep/x/loss"}
+    lockstep = {
+        key: value
+        for name in variants
+        for key, value in scored_lockstep(object(), name)[0].items()
+    }
+    sides = ScriptedSides(
+        {
+            upstream.variants: Returning(variants),
+            upstream.trace_main: Returning(upstream.Trace()),
+            upstream.initial_main: Returning((upstream.Trace(), None)),
+            upstream.upstream_lockstep: scored_lockstep,
+            capture_reference.upstream_record: Returning(
+                {"defense/x": torch.zeros(2), **attack},
+            ),
+            capture_reference.compare_initial: Returning(["initial: differs"]),
+            capture_reference.upstream_pipelines: Returning(
+                {"pipeline/x": torch.zeros(2)},
+            ),
+            capture_reference.upstream_sites: Returning({"a": 1}),
+            capture_reference.port_sites: Returning({"b": 2}),
+            vision_upstream.tiny_setting_record: Returning(
+                {"settings/x/train": torch.zeros(2)},
+            ),
+            reference.pipeline_record: Returning({"pipeline/x": torch.ones(2)}),
+            reference.port_record: Returning(
+                {"defense/x": torch.ones(2), **attack, **lockstep},
+            ),
+            reference.lockstep_record: _states_of_zeros,
+        },
+    )
+    captured = capture_reference.capture(tmp_path, tmp_path, sides=sides)
+    assert set(captured.record) == {"defense/x", "settings/x/train", *attack, *lockstep}
     assert captured.sites == {"reference": {"a": 1}, "port": {"b": 2}}
+    unreached = vision_capture_reference.check_sites(
+        {"a": 1},
+        {"b": 2},
+        required=(capture_reference.REQUIRED_UPSTREAM, capture_reference.REQUIRED_PORT),
+    )
+    assert unreached
     assert captured.report == [
-        "recipe: differs",
+        *capture_reference.compare_recipe(upstream.Trace()),
         *["initial: differs"] * len(reference.SETTINGS),
         "pipeline/x: 2/2 differ",
-        "missing lockstep/x/loss",
         "missing settings/x/train",
         "defense/x: 2/2 differ",
-        "sites: unreached",
-        "scores: shared",
+        *unreached,
+        (
+            "attack/scores/member: 1 scores also in attack/scores/nonmember; "
+            "their order is the host's"
+        ),
     ]
-
-
-def test_main_writes_the_golden_and_the_sites(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-) -> None:
-    result = vision_reference.Captured(
-        record={"x": torch.arange(3)},
-        sites={"port": {"a@b.py:c": 2}},
-        report=[],
-    )
-    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
-    out = tmp_path / "out"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["capture", "--root", str(tmp_path), "--out", str(out)],
-    )
-    assert capture_reference.main() == 0
-    assert f"0 mismatches; wrote 1 values to {out}." in capsys.readouterr().out
-    assert read_tensors(out / "reference.pt").keys() == {"x"}
-    assert (out / "reference_sites.txt").read_text() == "port a@b.py:c 2\n"
 
 
 def test_the_recipe_check_names_each_way_main_could_differ() -> None:
@@ -179,6 +168,24 @@ def test_each_sides_draws_are_counted_over_one_lockstep(tmp_path: Path) -> None:
     assert vision_capture_reference.check_sites(theirs, ours, required=required) == []
 
 
+def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
+    tmp_path: Path,
+) -> None:
+    record = {"x": torch.zeros(2)}
+    sites = {"port": {"a@b.py:c": 2}}
+    captured = vision_reference.Captured(record=record, sites=sites, report=[])
+    stand_in = Returning(captured)
+    sides = ScriptedSides({capture_reference.capture: stand_in})
+    root, out = tmp_path / "root", tmp_path / "out"
+    argv = ["--root", str(root), "--out", str(out)]
+    assert capture_reference.main(argv, sides=sides) == 0
+    [((given, scratch), keywords)] = stand_in.calls
+    assert "capture-reference-" in str(scratch)
+    assert (given, keywords) == (root, {"sides": sides})
+    assert read_tensors(out / "reference.pt").keys() == {"x"}
+    assert (out / "reference_sites.txt").read_text() == "port a@b.py:c 2\n"
+
+
 def _states_of_zeros(
     name: str,
     directory: Path,
@@ -189,6 +196,11 @@ def _states_of_zeros(
     del name, directory
     states.extend({"w": torch.zeros(1)} for _ in range(reference.LOCKSTEP_EPOCHS))
     return {}
+
+
+def test_help_describes_this_capture() -> None:
+    summary = (capture_reference.__doc__ or "").splitlines()[2]
+    assert summary in help_text(capture_reference.main)
 
 
 if __name__ == "__main__":

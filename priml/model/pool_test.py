@@ -7,7 +7,6 @@ import torch
 
 from priml.cost import cost
 from priml.model.pool import AvgPool2d
-from priml.testing.devices import assert_forward_placed
 
 
 @pytest.mark.parametrize("ceil_mode", [False, True])
@@ -62,7 +61,6 @@ def test_average_pool_traces_and_follows_its_input_device() -> None:
     config = AvgPool2d.Config()
     config.channels_in = 3
     image = torch.randn(2, 3, 4, 6, requires_grad=True)
-    assert_forward_placed(config.make(), image)
     assert cost(config, image).params == 0
 
 

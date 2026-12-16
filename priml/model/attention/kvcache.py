@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, override
 
 from torch import Tensor, nn
@@ -23,6 +24,7 @@ class HasModules(Protocol):
         ...
 
 
+@dataclass(slots=True, kw_only=True)
 class KVCache:
     """Static pre-allocated key-value cache for autoregressive generation.
 
@@ -35,16 +37,18 @@ class KVCache:
     kernels (PagedAttention, etc.).
     """
 
-    __slots__ = ("k", "length", "seen", "v")
+    k: Tensor
+    """Keys ``[..., H, max_seq, channels_head]``."""
 
-    def __init__(self, k: Tensor, v: Tensor, length: int | None = None) -> None:
-        self.k: Tensor = k
-        self.v: Tensor = v
-        self.length = length if length is not None else k.shape[-2]
-        # Total tokens ever written. Unlike ``length`` (capped at
-        # ``max_seq`` by FIFO eviction) ``seen`` grows monotonically, so
-        # RoPE can keep assigning absolute positions past capacity.
-        self.seen: int = self.length
+    v: Tensor
+    """Values ``[..., H, max_seq, channels_v_head]``."""
+
+    length: int
+    """Positions holding tokens, capped at ``max_seq`` by FIFO eviction."""
+
+    seen: int
+    """Tokens ever written; unlike ``length`` it grows past capacity, so RoPE
+    keeps assigning absolute positions."""
 
     @classmethod
     def alloc(
@@ -87,6 +91,7 @@ class KVCache:
             k=torch.zeros(k_shape, device=device, dtype=dtype),
             v=torch.zeros(v_shape, device=device, dtype=dtype),
             length=0,
+            seen=0,
         )
 
     @property
@@ -104,11 +109,7 @@ class KVCache:
           frozen: Shared-storage KVCache view with captured progress metadata.
 
         """
-        frozen = _FrozenKVCache(self.k, self.v, self.length)
-        # Preserve the monotonic total so post-freeze RoPE keeps assigning
-        # correct absolute positions; the constructor reset it to ``length``.
-        frozen.seen = self.seen
-        return frozen
+        return _FrozenKVCache(k=self.k, v=self.v, length=self.length, seen=self.seen)
 
     def update(self, k: Tensor, v: Tensor) -> tuple[Tensor, Tensor]:
         """Write new KV pairs into the cache and return the valid slice.

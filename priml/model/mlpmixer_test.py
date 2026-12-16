@@ -21,7 +21,6 @@ from priml.model.mlpmixer import MLPMixerBlock
 from priml.model.norm import RMSNorm
 from priml.model.swiglu import SwiGLU
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -87,7 +86,6 @@ def test_mlp_mixer_block_traces_and_places_its_forward() -> None:
     x = torch.randn(3, 2, 4, requires_grad=True)
     module = config.make()
     assert cost(config, x).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, x)
 
 
 class _Probe(nn.Module):

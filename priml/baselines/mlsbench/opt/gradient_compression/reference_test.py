@@ -7,8 +7,7 @@ edit produced, written by ``scripts/capture_reference.py``. Equality is exact.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
-from unittest import mock
+from typing import Final
 
 import functools
 
@@ -23,6 +22,7 @@ from priml.baselines.mlsbench.dl.vision.scripts import (
     capture_reference as vision_capture_reference,
 )
 from priml.baselines.mlsbench.dl.vision.scripts.capture_reference import CEILING
+from priml.baselines.mlsbench.dl.vision.testing import Keyed, Returning, ScriptedSides
 from priml.baselines.mlsbench.opt.gradient_compression import reference
 from priml.baselines.mlsbench.opt.gradient_compression.compressors import ErrorFeedback
 from priml.baselines.mlsbench.opt.gradient_compression.scripts import capture_reference
@@ -30,9 +30,6 @@ from priml.testing.golden import mismatches, read_tensors
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 _DATA: Final = _CWD / "testdata"
 
@@ -84,23 +81,18 @@ def test_each_setting_network_matches_the_script(name: str) -> None:
 
 
 def test_the_evaluated_epochs_and_reported_accuracy_match_the_script() -> None:
+    epochs = reference.eval_epochs_record()
     assert_exact(
         stored("eval/") | stored("best/"),
-        reference.eval_epochs_record() | reference.best_record(),
+        epochs | reference.best_record(epochs["eval/epochs"]),
     )
 
 
-def test_the_best_accuracy_counts_only_the_evaluated_epochs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        reference,
-        "eval_epochs_record",
-        mock.Mock(return_value={"eval/epochs": torch.tensor([1])}),
-    )
+def test_the_best_accuracy_counts_only_the_evaluated_epochs() -> None:
     first = SCRIPTED_CORRECT[0] / SCRIPTED_TOTAL
     assert first < max(SCRIPTED_CORRECT) / SCRIPTED_TOTAL
-    assert reference.best_record()["best/accuracy"].item() == 100 * first
+    best = reference.best_record(torch.tensor([1]))["best/accuracy"]
+    assert best.item() == 100 * first
 
 
 def test_the_test_metrics_match_the_scripts_evaluate() -> None:
@@ -159,33 +151,42 @@ def test_lockstep_hands_back_the_state_after_every_update() -> None:
     assert record["lockstep/signsgd/loss"].shape == (reference.LOCKSTEP_EPOCHS,)
 
 
-def test_the_record_joins_every_component(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    def fake(name: str) -> Callable[..., dict[str, torch.Tensor]]:
-        def record(*args: object) -> dict[str, torch.Tensor]:
-            return {f"{name}/{'/'.join(map(str, args))}": torch.zeros(2)}
-
-        return record
-
-    components = (
-        "eval_epochs_record",
-        "best_record",
-        "metric_record",
-        "transform_record",
-        "loader_record",
-        "schedule_record",
-        "network_record",
-        "compressor_record",
-        "lockstep_record",
+def test_the_record_joins_every_component(tmp_path: Path) -> None:
+    epochs = {"eval/epochs": torch.tensor([1, 2])}
+    best = Returning({"best/accuracy": torch.zeros(2)})
+    sides = ScriptedSides(
+        {
+            reference.eval_epochs_record: Returning(epochs),
+            reference.best_record: best,
+            reference.metric_record: Keyed("metric"),
+            reference.transform_record: Keyed("transform"),
+            reference.loader_record: Keyed("loader"),
+            reference.schedule_record: Keyed("schedule"),
+            reference.network_record: Keyed("network"),
+            reference.compressor_record: Keyed("compressor"),
+            reference.lockstep_record: Keyed("lockstep"),
+        },
     )
-    for name in components:
-        monkeypatch.setattr(reference, name, fake(name))
-    keys = set(reference.port_record(tmp_path))
-    assert {key.split("/")[0] for key in keys} == set(components)
-    assert {f"schedule_record/{name}" for name in reference.SETTINGS} <= keys
-    assert {f"lockstep_record/{name}" for name in reference.COMPRESSORS} <= keys
+    record = reference.port_record(tmp_path, sides=sides)
+    [((evaluated,), _)] = best.calls
+    assert evaluated is epochs["eval/epochs"]
+    assert set(record) == {
+        "eval/epochs",
+        "best/accuracy",
+        "metric",
+        "transform",
+        f"loader/{tmp_path}",
+        *(
+            f"{part}/{name}"
+            for part in ("schedule", "network")
+            for name in reference.SETTINGS
+        ),
+        *(
+            f"{part}/{name}"
+            for part in ("compressor", "lockstep")
+            for name in reference.COMPRESSORS
+        ),
+    }
 
 
 if __name__ == "__main__":

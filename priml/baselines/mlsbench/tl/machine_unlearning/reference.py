@@ -65,11 +65,12 @@ from priml.train.parallelism import NoParallel
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
     from pathlib import Path
 
     from numpy.typing import NDArray
 
+    from priml.baselines.mlsbench.dl.vision.sides import CaptureSides
     from priml.baselines.mlsbench.tl.machine_unlearning.methods import (
         Batch,
         UnlearningMethod,
@@ -426,18 +427,23 @@ def tiny_model(factory: Callable[[], MachineUnlearning.Config]) -> nn.Module:
     return step.model
 
 
-def method_lockstep(name: str) -> tuple[dict[str, Tensor], list[dict[str, Tensor]]]:
+def method_lockstep(
+    name: str,
+    *,
+    variants: Mapping[str, Callable[[], MachineUnlearning.Config]] = VARIANTS,
+) -> tuple[dict[str, Tensor], list[dict[str, Tensor]]]:
     """Run variant ``name``'s method for the updates of :data:`SCHEDULE`.
 
     Args:
-      name: A key of :data:`VARIANTS`.
+      name: A key of ``variants``.
+      variants: Each variant's experiment.
 
     Returns:
       record: ``methods/<name>/loss`` and ``methods/<name>/probe``.
       states: The student after each update, then each teacher after the last.
 
     """
-    factory = VARIANTS[name]
+    factory = variants[name]
     with reference.seeded(reference.SEED), host_agnostic_numerics():
         model = tiny_model(factory)
         optimizer = factory().unlearn_optimizer.make()(model.parameters())
@@ -459,14 +465,6 @@ def method_lockstep(name: str) -> tuple[dict[str, Tensor], list[dict[str, Tensor
             )
     states = [s.state for s in steps] + list(teachers(method).values())
     return steps_record(f"methods/{name}", steps), states
-
-
-def method_record() -> dict[str, Tensor]:
-    """Return :func:`method_lockstep`'s record for every variant."""
-    record: dict[str, Tensor] = {}
-    for name in VARIANTS:
-        record |= method_lockstep(name)[0]
-    return record
 
 
 def evaluation_batches() -> list[tuple[Tensor, Tensor]]:
@@ -784,24 +782,25 @@ def main_record(name: str, trace: MainTrace) -> dict[str, Tensor]:
 
 
 def port_record(
-    directory: Path,
+    *,
+    sides: CaptureSides,
 ) -> tuple[dict[str, Tensor], dict[str, dict[str, Tensor]]]:
-    """Run every port-side comparison and return all their values.
+    """Run every port-side comparison but the methods' and the end-to-end runs.
+
+    The capture runs those once per variant itself, for both their records and
+    their states.
 
     Args:
-      directory: Scratch directory the end-to-end runs write their dataset to.
+      sides: Runs each record.
 
     Returns:
       record: The union of the records above, keyed as the stored golden is.
       states: Each setting's full network after initialization.
 
     """
-    record = recipe_record() | split_record() | evaluation_record()
+    record = sides(recipe_record) | sides(split_record) | sides(evaluation_record)
     states: dict[str, dict[str, Tensor]] = {}
     for key in SETTINGS:
-        full, states[key] = full_size_record(key)
+        full, states[key] = sides(full_size_record, key)
         record |= full
-    record |= method_record()
-    for name in VARIANTS:
-        record |= main_record(name, port_main(name, directory))
     return record, states

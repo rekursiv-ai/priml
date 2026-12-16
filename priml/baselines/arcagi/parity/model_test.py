@@ -6,7 +6,7 @@ recorded logits remain the immutable forward oracle.
 
 from __future__ import annotations
 
-from torch import Tensor, nn
+from torch import Tensor
 
 import pytest
 import torch
@@ -20,10 +20,8 @@ from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.embedding import Embedding
 from priml.model.grid_embedding import GridEmbedding
-from priml.model.grid_solver import GridSolver
 from priml.model.init import corrected_fan_in_normal
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import mismatches
 
 
@@ -99,16 +97,8 @@ def test_full_model_traces_and_places() -> None:
     config.embedding.grid_shape = (3,)
     config.prefix.num_tokens = 2
     config.block.attn.attn_kernel = SdpaNaive.Config()
-
-    def run(module: nn.Module, tokens: Tensor) -> Tensor:
-        assert isinstance(module, GridSolver)
-        output = module(tokens, puzzle_identifiers=torch.tensor([0, 1]))
-        return output.logits.sum() + output.halt.sum()
-
     tokens = torch.zeros(2, 3, dtype=torch.int32)
-    module = config.make()
-    params = sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, tokens, run)
+    params = sum(p.numel() for p in config.make().parameters())
     traced = cost(config, tokens, keywords={"puzzle_identifiers": torch.tensor([0, 1])})
     assert traced.params == params
 

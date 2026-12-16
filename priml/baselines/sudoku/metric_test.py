@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 
 from priml.baselines.sudoku.metric import GridAccuracy
+from priml.testing.devices import UncheckedPlacementError, fake_accelerator
 
 
 def _packed(predictions: Tensor, prefix: int = 1) -> Tensor:
@@ -199,33 +200,23 @@ def test_compute_moves_counts_to_the_current_cuda_device(
     metric = GridAccuracy.Config().make()
     labels = torch.full((2, 9), 3, dtype=torch.int64)
     metric.update(_packed(labels), label=labels, valid_count=len(labels))
-    device_calls: list[tuple[object, ...]] = []
-    original_device = torch.device
-
-    def device(*args: object) -> torch.device:
-        device_calls.append(args)
-        assert args == ("cuda", 2)
-        return original_device("cpu")
+    reduced: list[tuple[torch.device, torch.dtype]] = []
 
     def fake_all_reduce(counts: Tensor, *, op: dist.ReduceOp) -> None:
-        assert counts.device == original_device("cpu")
         assert op == dist.ReduceOp.SUM
+        reduced.append((counts.device, counts.dtype))
 
-    with monkeypatch.context() as scoped:
-        scoped.setattr(
-            "priml.baselines.sudoku.metric.dist.is_initialized",
-            lambda: True,
-        )
-        scoped.setattr("priml.baselines.sudoku.metric.dist.get_backend", lambda: "nccl")
-        scoped.setattr("priml.baselines.sudoku.metric.dist.all_reduce", fake_all_reduce)
-        scoped.setattr(
-            "priml.baselines.sudoku.metric.torch.cuda.current_device",
-            lambda: 2,
-        )
-        scoped.setattr("priml.baselines.sudoku.metric.torch.device", device)
-        assert metric.compute() == {"exact": 1.0, "cell": 1.0}
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_backend", lambda: "nccl")
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+    with (
+        pytest.raises(UncheckedPlacementError) as caught,
+        fake_accelerator("the grid counts"),
+    ):
+        metric.compute()
 
-    assert device_calls == [("cuda", 2)]
+    assert reduced == [(torch.device("cuda", 0), torch.float64)]
+    assert caught.value.operation == "aten::_local_scalar_dense"
 
 
 if __name__ == "__main__":

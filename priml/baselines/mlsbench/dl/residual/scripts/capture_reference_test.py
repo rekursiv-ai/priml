@@ -9,10 +9,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
-from unittest import mock
-
-import functools
-import sys
 
 import torch
 
@@ -27,6 +23,11 @@ from priml.baselines.mlsbench.dl.vision.model import ResNet
 from priml.baselines.mlsbench.dl.vision.scripts import (
     capture_reference as vision_capture_reference,
 )
+from priml.baselines.mlsbench.dl.vision.testing import (
+    Returning,
+    ScriptedSides,
+    help_text,
+)
 from priml.testing.golden import mismatches, read_tensors
 
 
@@ -35,9 +36,8 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
-    import pytest
-
     from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop
+    from priml.baselines.mlsbench.dl.vision.train_step import VisionTrainStep
     from priml.baselines.mlsbench.dl.vision.upstream import Batches
 
 
@@ -58,67 +58,41 @@ def port_lockstep(name: str, *, states: list[dict[str, Tensor]]) -> dict[str, Te
     return {f"lockstep/{name}/loss": torch.zeros(2)}
 
 
-def shallow(factory: Callable[[], VisionTrainLoop]) -> Callable[[], VisionTrainLoop]:
-    """Return ``factory`` with one identity and one projected block."""
-
-    def build() -> VisionTrainLoop:
-        config = factory()
-        assert isinstance(config.step.model, ResNet.Config)
-        config.step.model.channels_hidden = (2, 3)
-        config.step.model.blocks_per_stage = (1, 1)
-        return config
-
-    return build
+def shallow_step(factory: Callable[[], VisionTrainLoop]) -> VisionTrainStep:
+    """Build ``factory``'s step with one identity and one projected block."""
+    config = factory()
+    assert isinstance(config.step.model, ResNet.Config)
+    config.step.model.channels_hidden = (2, 3)
+    config.step.model.blocks_per_stage = (1, 1)
+    return vision_reference.full_step(lambda: config)
 
 
-def test_capture_assembles_both_sides_into_one_report(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_capture_assembles_both_sides_into_one_report(tmp_path: Path) -> None:
     """The port-side runs are tested in ``reference_test``; here they are stand-ins."""
     root = tmp_path / "clone"
     write_clone(root)
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     stored = read_tensors(_DATA / "reference.pt")
-    monkeypatch.setattr(reference, "port_record", mock.Mock(return_value=stored))
-    monkeypatch.setattr(reference, "lockstep_record", port_lockstep)
-    monkeypatch.setattr(upstream, "FORWARDS", 1)
-    monkeypatch.setattr(
-        reference,
-        "VARIANTS",
-        {name: shallow(factory) for name, factory in reference.VARIANTS.items()},
-    )
-    monkeypatch.setattr(
-        vision_reference,
-        "loader_batches",
-        mock.Mock(return_value=passes(1.0)),
-    )
-    monkeypatch.setattr(
-        vision_upstream,
-        "upstream_batches",
-        mock.Mock(return_value=passes(0.0)),
-    )
-
-    def small_media(step: int) -> Tensor:
-        del step
-        return ((torch.arange(120) * 5 % 17 - 8) / 8).reshape(2, 3, 4, 5)
-
-    monkeypatch.setattr(vision_reference, "fixed_media", small_media)
-    monkeypatch.setattr(
-        vision_capture_reference,
-        "compare_full_size",
-        mock.Mock(return_value=["full size differs"]),
-    )
-    # The real ``capture_settings`` trains every setting; its own test below covers it.
     settings = {"settings/x": torch.zeros(2)}
-    monkeypatch.setattr(
-        capture_reference,
-        "capture_settings",
-        mock.Mock(return_value=(settings, ["settings differ"])),
+    sides = ScriptedSides(
+        {
+            reference.port_record: Returning(stored),
+            reference.lockstep_record: port_lockstep,
+            vision_reference.full_step: shallow_step,
+            vision_reference.loader_batches: Returning(passes(1.0)),
+            vision_upstream.upstream_batches: Returning(passes(0.0)),
+            vision_capture_reference.compare_full_size: Returning(
+                ["full size differs"],
+            ),
+            # The real one trains every setting; its own test below covers it.
+            capture_reference.capture_settings: Returning(
+                (settings, ["settings differ"]),
+            ),
+            reference.settings_record: Returning(settings),
+        },
     )
-    monkeypatch.setattr(reference, "settings_record", mock.Mock(return_value=settings))
-    captured = capture_reference.capture(root, scratch)
+    captured = capture_reference.capture(root, scratch, sides=sides)
     assert settings.items() <= captured.record.items()
     report = captured.report
     assert report[0] == "full size differs"
@@ -140,120 +114,83 @@ def test_capture_assembles_both_sides_into_one_report(
     assert "block/stochastic_depth: the draws reach only one branch" not in report
 
 
-class Calls:
-    """Stand-ins that return fixed values and record every call's arguments."""
-
-    def __init__(self) -> None:
-        self.seen: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
-
-    def returning[T](self, name: str, value: T) -> Callable[..., T]:
-        """Return a stand-in named ``name`` that records its arguments."""
-
-        def call(*arguments: object, **keywords: object) -> T:
-            self.seen.append((name, arguments, keywords))
-            return value
-
-        return call
-
-    def named(self, name: str) -> list[tuple[tuple[object, ...], dict[str, object]]]:
-        """Return the arguments of every call to the stand-in ``name``, in order."""
-        return [(a, k) for n, a, k in self.seen if n == name]
+def keyed_lockstep(
+    script: object,
+    name: str,
+    trace: object,
+    *,
+    classes: int,
+    key: str,
+) -> vision_upstream.Lockstep:
+    """Stand in for the script's lockstep at a setting: a loss under ``key``, one update."""
+    del script, name, trace, classes
+    return {f"{key}/loss": torch.ones(2)}, [{"w": torch.zeros(2)}]
 
 
-def test_capture_settings_joins_every_settings_comparison(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
+def setting_lockstep(
+    name: str,
+    *,
+    states: list[dict[str, Tensor]],
+    setting: str = "",
+) -> dict[str, Tensor]:
+    """Stand in for the port's lockstep: the script's one update, at a setting only."""
+    del name
+    if setting:
+        states.append({"w": torch.zeros(2)})
+    return {}
+
+
+def test_capture_settings_joins_every_settings_comparison(tmp_path: Path) -> None:
     """The runs are tested elsewhere; here they are stubbed, to test the glue."""
-    calls = Calls()
     trace = vision_upstream.MainTrace(
         rates=[0.25],
         settings=dict.fromkeys(vision_reference.HYPERPARAMETERS, 0.5),
     )
     positions = torch.arange(3)
-    lockstep: vision_upstream.Lockstep = ({"lockstep/x/loss": torch.ones(2)}, [])
-    stubs: list[tuple[object, str, object]] = [
-        (
-            vision_capture_reference,
-            "compare_task_settings",
-            ({"shared": positions}, ["shared"]),
-        ),
-        (upstream, "block_positions", positions),
-        (vision_upstream, "trace_main", trace),
-        (
-            vision_reference,
-            "schedule_record",
-            {"schedule/lr": torch.tensor([0.25], dtype=torch.float64)},
-        ),
-        (
-            vision_reference,
-            "optimizer_record",
-            {
-                "optimizer/settings": torch.zeros(
-                    len(vision_reference.HYPERPARAMETERS),
-                    dtype=torch.float64,
-                ),
-            },
-        ),
-        (upstream, "upstream_lockstep", lockstep),
-        (vision_capture_reference, "compare_lockstep", ["lockstep differs"]),
-    ]
-    for module, name, value in stubs:
-        monkeypatch.setattr(module, name, calls.returning(name, value))
+    sides = ScriptedSides(
+        {
+            vision_capture_reference.compare_task_settings: Returning(
+                ({"shared": positions}, ["shared"]),
+            ),
+            upstream.block_positions: Returning(positions),
+            vision_upstream.trace_main: Returning(trace),
+            vision_reference.schedule_record: Returning(
+                {"schedule/lr": torch.tensor([0.25], dtype=torch.float64)},
+            ),
+            vision_reference.optimizer_record: Returning(
+                {
+                    "optimizer/settings": torch.zeros(
+                        len(vision_reference.HYPERPARAMETERS),
+                        dtype=torch.float64,
+                    ),
+                },
+            ),
+            upstream.upstream_lockstep: keyed_lockstep,
+            reference.lockstep_record: setting_lockstep,
+        },
+    )
     scripts = {
         name: cast("vision_upstream.Upstream", object()) for name in reference.VARIANTS
     }
-    record, report = capture_reference.capture_settings(scripts, tmp_path)
+    record, report = capture_reference.capture_settings(scripts, tmp_path, sides=sides)
     settings = reference.SETTINGS
-    expected = {"shared": positions, "lockstep/x/loss": torch.ones(2)} | {
+    expected = {"shared": positions} | {
         f"settings/{s}/stochastic_depth/positions": positions for s in settings
     }
-    assert mismatches(expected, record) == []
-    assert report == ["shared"] + [
-        line
-        for s in settings
-        for line in (
-            (
-                f"settings/{s}/optimizer/settings: "
-                f"{len(vision_reference.HYPERPARAMETERS)}/{len(vision_reference.HYPERPARAMETERS)} differ"
-            ),
-            f"settings/{s}/lockstep differs",
-        )
-    ]
-    ((arguments, keywords),) = calls.named("compare_task_settings")
-    assert arguments == (scripts, settings, tmp_path)
-    assert keywords == {"pristine": "basic"}
-    assert calls.named("block_positions") == [
-        ((scripts["stochastic_depth"], s), {}) for s in settings
-    ]
-    assert calls.named("trace_main") == [
-        (
-            (scripts["basic"],),
-            {
-                "arch": vision_reference.SETTINGS[s].arch,
-                "dataset": vision_reference.SETTINGS[s].dataset,
-                "classes": vision_reference.SETTINGS[s].classes,
-            },
-        )
-        for s in settings
-    ]
-    assert [a for a, _ in calls.named("schedule_record")] == [
-        (settings[s]["basic"],) for s in settings
-    ]
-    assert calls.named("upstream_lockstep") == [
-        (
-            (scripts[n], n, trace),
-            {
-                "classes": vision_reference.SETTINGS[s].classes,
-                "key": reference.lockstep_key(n, setting=s),
-            },
-        )
+    expected |= {
+        f"{reference.lockstep_key(n, setting=s)}/loss": torch.ones(2)
         for s in settings
         for n in reference.VARIANTS
-    ]
-    runs = [k["run"] for _, k in calls.named("compare_lockstep")]
-    assert [(r.func, r.keywords) for r in runs if isinstance(r, functools.partial)] == [
-        (reference.lockstep_record, {"setting": s}) for s in settings
+    }
+    assert mismatches(expected, record) == []
+    hyperparameters = len(vision_reference.HYPERPARAMETERS)
+    assert report == [
+        "shared",
+        *(
+            f"settings/{s}/optimizer/settings: "
+            f"{hyperparameters}/{hyperparameters} differ"
+            for s in settings
+        ),
     ]
 
 
@@ -277,20 +214,25 @@ def test_branches_are_reported_unless_the_draws_together_fall_on_both_sides() ->
     ) == ["block/stochastic_depth: the draws reach only one branch"]
 
 
-def test_main_writes_the_golden_when_every_comparison_is_exact(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
     tmp_path: Path,
 ) -> None:
-    record = {"x": torch.arange(3)}
-    result = vision_reference.Captured(record=record, sites={}, report=[])
-    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
-    out = tmp_path / "out"
-    argv = ["capture", "--root", str(tmp_path), "--out", str(out)]
-    monkeypatch.setattr(sys, "argv", argv)
-    assert capture_reference.main() == 0
-    assert f"0 mismatches; wrote 1 values to {out}." in capsys.readouterr().out
+    record = {"x": torch.zeros(2), "settings/a": torch.ones(2)}
+    stand_in = Returning(vision_reference.Captured(record=record, sites={}, report=[]))
+    sides = ScriptedSides({capture_reference.capture: stand_in})
+    root, out = tmp_path / "root", tmp_path / "out"
+    argv = ["--root", str(root), "--out", str(out)]
+    assert capture_reference.main(argv, sides=sides) == 0
+    [((given, scratch), keywords)] = stand_in.calls
+    assert "capture-reference-" in str(scratch)
+    assert (given, keywords) == (root, {"sides": sides})
     assert read_tensors(out / "reference.pt").keys() == {"x"}
+    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/a"}
+
+
+def test_help_describes_this_capture() -> None:
+    summary = (capture_reference.__doc__ or "").splitlines()[2]
+    assert summary in help_text(capture_reference.main)
 
 
 if __name__ == "__main__":

@@ -31,8 +31,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final, cast, override
 
-import functools
-
 import torch
 
 from priml.baselines.mlsbench.dl.vision import (
@@ -41,6 +39,7 @@ from priml.baselines.mlsbench.dl.vision import (
 )
 from priml.baselines.mlsbench.dl.vision.draws import recorded_draws
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
+from priml.baselines.mlsbench.dl.vision.sides import CaptureSides, RunSides
 from priml.baselines.mlsbench.tl.poison_robust_learning import reference, upstream
 from priml.baselines.mlsbench.tl.poison_robust_learning.data import flipped_labels
 from priml.baselines.mlsbench.tl.poison_robust_learning.experiments import exp000
@@ -49,7 +48,7 @@ from priml.testing.golden import mismatches
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from torch import Tensor
@@ -85,8 +84,12 @@ REQUIRED_PORT: Final = (
 """Random call sites of the port that a lockstep run must reach."""
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None, *, sides: CaptureSides) -> int:
     """Capture and compare; return the process exit code.
+
+    Args:
+      argv: The command-line arguments; the process's by default.
+      sides: Runs the capture and each of its steps; :class:`RunSides` for real.
 
     Returns:
       code: As :func:`capture_reference.run`.
@@ -94,39 +97,47 @@ def main() -> int:
     """
     flags = cast(
         capture_reference.Flags,
-        capture_reference.parser(__doc__).parse_args(),
+        capture_reference.parser(__doc__).parse_args(argv),
     )
     return capture_reference.run(
-        functools.partial(capture, flags.root),
+        lambda scratch: sides(capture, flags.root, scratch, sides=sides),
         flags.out,
         write=capture_reference.write_with_sites,
     )
 
 
-def capture(root: Path, scratch: Path) -> vision_reference.Captured:
+def capture(
+    root: Path,
+    scratch: Path,
+    *,
+    sides: CaptureSides,
+) -> vision_reference.Captured:
     """Run both sides and compare them.
 
     Args:
       root: Clone of the benchmark.
       scratch: Directory the edited losses and the lockstep split go to.
+      sides: Runs each step of either side.
 
     Returns:
       captured: The driver's values, keyed as the port's are.
 
     """
-    scripts = upstream.variants(root, scratch)
+    scripts = sides(upstream.variants, root, scratch)
     pristine = scripts["pristine"]
-    recipe = upstream.trace_main(
+    recipe = sides(
+        upstream.trace_main,
         pristine,
         upstream.recipe_argv("resnet20-cifar10"),
         build=upstream.linear_model,
         split=vision_reference.synthetic_split(),
         serial=True,
     )
-    record = upstream_record(scripts, recipe)
+    record = sides(upstream_record, scripts, recipe)
     report = compare_recipe(recipe)
     for key, (setting, factory) in reference.SETTINGS.items():
-        initial = upstream.trace_main(
+        initial = sides(
+            upstream.trace_main,
             pristine,
             upstream.recipe_argv(setting),
             build=upstream.full_model,
@@ -134,22 +145,29 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
             serial=True,
             stop=True,
         )
-        record |= vision_upstream.tiny_setting_record(
+        record |= sides(
+            vision_upstream.tiny_setting_record,
             cast(vision_upstream.Upstream, pristine),
             vision_reference.SETTINGS[setting].arch,
             key,
         )
-        report += compare_initial(initial, key=key, factory=factory)
+        report += sides(compare_initial, initial, key=key, factory=factory)
     lockstep = {
-        name: upstream.upstream_lockstep(script, name)
+        name: sides(upstream.upstream_lockstep, script, name)
         for name, script in scripts.items()
     }
     for values, _ in lockstep.values():
         record |= values
-    report += mismatches(record, reference.port_record(scratch))
-    report += capture_reference.compare_lockstep(lockstep, run=PortLockstep(scratch))
-    report += compare_pristine_run(pristine, scratch)
-    sites = {"reference": upstream_sites(pristine), "port": port_sites(scratch)}
+    report += mismatches(record, sides(reference.port_record, scratch))
+    report += capture_reference.compare_lockstep(
+        lockstep,
+        run=PortLockstep(scratch, sides=sides),
+    )
+    report += sides(compare_pristine_run, pristine, scratch, sides=sides)
+    sites = {
+        "reference": sides(upstream_sites, pristine),
+        "port": sides(port_sites, scratch),
+    }
     report += capture_reference.check_sites(
         sites["reference"],
         sites["port"],
@@ -316,31 +334,38 @@ def compare_initial(
     ]
 
 
-def compare_pristine_run(script: upstream.Script, scratch: Path) -> list[str]:
+def compare_pristine_run(
+    script: upstream.Script,
+    scratch: Path,
+    *,
+    sides: CaptureSides,
+) -> list[str]:
     """Check the pristine lockstep run's evaluation pixels and its other generators.
 
     Args:
       script: The pristine driver.
       scratch: Directory the port's split is written to.
+      sides: Runs each step of either side.
 
     Returns:
       report: One line per evaluation batch whose pixels differ, and per
         generator of Python's or NumPy's the driver drew from in this process.
 
     """
-    trace = upstream.trace_main(
+    trace = sides(
+        upstream.trace_main,
         script,
         upstream.lockstep_argv(),
         build=upstream.tiny_model,
         split=vision_reference.synthetic_split(),
     )
     ours: list[Tensor] = []
-    reference.lockstep_record("pristine", scratch, media=ours)
+    sides(reference.lockstep_record, "pristine", scratch, media=ours)
     report = mismatches(
         {f"evaluate/media/{i}": media for i, (media, _) in enumerate(trace.evaluated)},
         {f"evaluate/media/{i}": media for i, media in enumerate(ours)},
     )
-    seeded = upstream.seeded_generator_states()
+    seeded = sides(upstream.seeded_generator_states)
     after = trace.generators
     if after is None:
         raise ValueError("The pristine lockstep run recorded no generator states.")
@@ -392,11 +417,13 @@ class PortLockstep:
 
     Args:
       scratch: Directory the lockstep split is written to.
+      sides: Runs each step of either side.
 
     """
 
-    def __init__(self, scratch: Path) -> None:
+    def __init__(self, scratch: Path, *, sides: CaptureSides) -> None:
         self.scratch = scratch
+        self.sides = sides
 
     def __call__(
         self,
@@ -405,7 +432,7 @@ class PortLockstep:
         states: list[dict[str, Tensor]],
     ) -> dict[str, Tensor]:
         """Run variant ``name``, appending its states."""
-        return reference.lockstep_record(name, self.scratch, states=states)
+        return self.sides(reference.lockstep_record, name, self.scratch, states=states)
 
 
 def _labels_only(count: int) -> tuple[Tensor, Tensor]:
@@ -427,5 +454,5 @@ class _Lookup(torch.nn.Module):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sides=RunSides()))
 # vim: ft=python

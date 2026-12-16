@@ -21,6 +21,7 @@ from priml.math.schedules import cosine, polynomial
 from priml.optimizers import CompositeOptimizer, Muon, learning_rate
 from priml.optimizers.parameter_filter import complement, excluding
 from priml.testing.bfb import assert_bfb_against_golden
+from priml.testing.devices import DeviceOnly
 from priml.timer import CheckpointableStepTimer
 from priml.train.custom_types import OptimizerProtocol
 from priml.train.parallelism import NoParallel
@@ -487,16 +488,12 @@ def test_a_one_step_horizon_is_accepted() -> None:
 
 @pytest.mark.parametrize(("device", "channels_last"), [("cpu", True), ("mps", False)])
 def test_convolutions_go_channels_last_except_on_mps(
-    monkeypatch: pytest.MonkeyPatch,
     device: str,
     channels_last: bool,
 ) -> None:
-    def placed(step: Cifar10TrainStep) -> torch.device:
-        del step
-        return torch.device(device)
-
-    monkeypatch.setattr(Cifar10TrainStep, "device", property(placed))
-    step = tiny_step().make()
+    config = tiny_step()
+    config.parallelism = DeviceOnly.Config(device=device)
+    step = config.make()
     kernels = [
         p
         for p in _model(step).parameters()

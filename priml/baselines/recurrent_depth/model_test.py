@@ -220,16 +220,10 @@ def _activations() -> Tensor:
     return weyl_randn(BATCH, LENGTH, WIDTH).requires_grad_()
 
 
-def _assert_traced_and_placed(
-    config: Makeable[nn.Module],
-    *inputs: Tensor,
-    placement: Unchecked | None = None,
-) -> None:
-    """Trace ``config`` on ``inputs``, then place its forward on a fake accelerator."""
-    module = config.make()
-    params = sum(p.numel() for p in module.parameters())
+def _assert_traced_and_placed(config: Makeable[nn.Module], *inputs: Tensor) -> None:
+    """Trace ``config`` on ``inputs``, its forward and backward placed with them."""
+    params = sum(p.numel() for p in config.make().parameters())
     assert cost(config, *inputs).params == params
-    assert_forward_placed(module, inputs, unchecked=placement)
 
 
 def test_attention_traces_and_places() -> None:
@@ -256,12 +250,16 @@ def test_a_block_traces_and_places() -> None:
 
 
 def test_the_model_traces_and_places_at_the_mean_depth() -> None:
-    _assert_traced_and_placed(
-        tiny_model(),
+    inputs = (
         weyl_randint(0, VOCAB, (BATCH, LENGTH)),
         # The sampler's mean: MEAN - BACKPROP iterations without gradient, then BACKPROP.
         torch.as_tensor([MEAN - BACKPROP, BACKPROP]),
-        placement=Unchecked(
+    )
+    _assert_traced_and_placed(tiny_model(), *inputs)
+    assert_forward_placed(
+        tiny_model().make(),
+        inputs,
+        unchecked=Unchecked(
             operation="aten::_local_scalar_dense",
             reason="Torch's trunc_normal_ draws the initial state and reads its bounds.",
         ),

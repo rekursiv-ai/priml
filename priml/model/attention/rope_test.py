@@ -31,7 +31,6 @@ from priml.model.attention.rope import (
 )
 from priml.model.init import fill_truncated_normal
 from priml.testing.bfb import assert_bfb_against_golden, bfb_devices
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -734,11 +733,6 @@ def test_rope_traces_and_places_its_factors(config: RoPE.Config) -> None:
     )
     module = config.make()
     assert cost(config, positions).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(
-        module,
-        positions,
-        lambda rope, pos: torch.cat(cast(RoPE, rope)(pos), dim=-1),
-    )
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)

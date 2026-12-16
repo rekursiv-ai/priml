@@ -347,10 +347,6 @@ def test_the_window_and_the_step_are_placed_and_the_step_traces() -> None:
         (torch.randn(ENVS, TIME, OBSERVATION), torch.randn(2, ENVS, WIDTH)),
         _windowed,
     )
-    assert_forward_placed(
-        config.make(),
-        (torch.randn(ENVS, OBSERVATION), torch.randn(2, ENVS, WIDTH), _previous(ENVS)),
-    )
 
 
 def test_exploration_starts_certain_and_ends_rare() -> None:

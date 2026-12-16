@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock
 
 import logging
-import tempfile
 
 from treekle import ReadError, json_loads
 
@@ -404,40 +403,18 @@ def test_expanded_metadata_counts_the_expanded_puzzles(tmp_path: Path) -> None:
     assert meta["total_groups"] == 1
 
 
-def test_build_stages_beside_a_nested_target(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_build_into_a_nested_target_leaves_no_staging_beside_it(tmp_path: Path) -> None:
     spec = ArcSpec(max_grid=4)
     source = tmp_path / "source"
     _tiny_source(source, spec=spec)
     target = tmp_path / "nested" / "parent" / "target"
-    staged: list[Path] = []
-    original = tempfile.TemporaryDirectory
-
-    def temporary_directory(
-        *,
-        dir: Path,
-        prefix: str,
-    ) -> tempfile.TemporaryDirectory[str]:
-        temporary = original(dir=dir, prefix=prefix)
-        staged.append(Path(temporary.name))
-        return temporary
-
-    monkeypatch.setattr(
-        "priml.baselines.arcagi.scripts.build_spatial_eval.tempfile.TemporaryDirectory",
-        temporary_directory,
-    )
     build_spatial_eval.build_spatial_eval(
         spatial_views=1,
         source_dir=source,
         target_dir=target,
         spec=spec,
     )
-
-    (root,) = staged
-    assert root.parent == target.parent
-    assert root.name.startswith(".target-")
+    assert list(target.parent.iterdir()) == [target]
     assert (target / "test" / "all__inputs.npy").is_file()
 
 
