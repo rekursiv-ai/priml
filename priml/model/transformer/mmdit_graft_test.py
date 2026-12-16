@@ -78,8 +78,9 @@ def _config(
     return config
 
 
-def test_graft_config_pprint() -> None:
+def test_graft_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="mmdit_graft",
         config=_config(conditioned=True),
@@ -94,8 +95,9 @@ def _constructor_state(module: nn.Module, input: Tensor) -> Tensor:
     return golden.joined([*state.values(), golden.rng_fingerprint().float()])
 
 
-def test_graft_constructor_bfb() -> None:
+def test_graft_constructor_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="mmdit_graft_constructor",
         build_module=nn.Identity,
@@ -129,8 +131,9 @@ def _golden_config() -> MMDiTGraft.Config:
     return config
 
 
-def test_graft_forward_bfb() -> None:
+def test_graft_forward_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="mmdit_graft_forward",
         build_module=lambda: _golden_config().make(),
@@ -178,8 +181,9 @@ def _language_only_masks(
     return [mask, None]
 
 
-def test_graft_frozen_step_bfb() -> None:
+def test_graft_frozen_step_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="mmdit_graft_frozen_step",
         build_module=_frozen_graft,

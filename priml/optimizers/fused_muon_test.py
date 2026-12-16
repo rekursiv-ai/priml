@@ -480,7 +480,7 @@ def test_the_state_round_trips_fp32_masters_for_bf16_parameters() -> None:
     assert restored.master_weights[0].dtype == torch.float32
 
 
-def test_a_tiny_stack_matches_its_golden() -> None:
+def test_a_tiny_stack_matches_its_golden(regenerate_b4b: bool) -> None:
     """A five-weight stack: three steps from fp32 masters.
 
     The masters are portable draws that the bf16 parameters only round, as a
@@ -538,7 +538,11 @@ def test_a_tiny_stack_matches_its_golden() -> None:
     ]
     with host_agnostic_numerics():
         record = _step_record(optimizer, parameters, order=order, steps=steps)
-    assert_tensor_golden(_CWD / "testdata" / "fused_muon_tiny.pt", record)
+    assert_tensor_golden(
+        _CWD / "testdata" / "fused_muon_tiny.pt",
+        record,
+        regenerate=regenerate_b4b,
+    )
 
 
 def _two_steps(rate: float | Tensor, *, device: str = "cpu") -> FusedMuon:

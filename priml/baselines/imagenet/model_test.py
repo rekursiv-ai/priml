@@ -175,8 +175,9 @@ def test_resnet_traces_and_places(arch: Callable[..., nn.Module]) -> None:
     assert cost(config, media).params == params
 
 
-def test_resnet_bfb() -> None:
+def test_resnet_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="blurpool_net",
         build_module=lambda: tiny_resnet().make().eval(),

@@ -67,6 +67,7 @@ from treekle import PlainTree, ReadError, from_plain, to_plain
 
 import torch
 
+from priml.baselines.craftax.accelerator import cuda_calls_on
 from priml.baselines.craftax.world_model.archive import (
     Episode,
     read_corpus,
@@ -378,6 +379,7 @@ def measure(
         rows=settings.rows,
         t_max=t_g,
         seed=settings.seed,
+        graphing=cuda_calls_on,
     )
     dreams = _dreams(engine, step, sources=sources, settings=settings)
     seconds["dreams"] = time.monotonic() - clock

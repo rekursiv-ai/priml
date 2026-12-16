@@ -27,8 +27,9 @@ from priml.testing.golden import assert_pprint_golden
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-def test_narrow_embedding_config_pprint() -> None:
+def test_narrow_embedding_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="narrow_embedding",
         config=NarrowEmbedding.Config(
@@ -89,8 +90,9 @@ def _embed_float(module: nn.Module, tokens: Tensor) -> Tensor:
     return module(tokens).float()
 
 
-def test_narrow_embedding_bfb() -> None:
+def test_narrow_embedding_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="narrow_embedding",
         build_module=NarrowEmbedding.Config(

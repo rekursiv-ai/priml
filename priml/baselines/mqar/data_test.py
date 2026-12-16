@@ -180,21 +180,29 @@ def _record(config: Mqar.Config) -> dict[str, torch.Tensor]:
     return record
 
 
-def test_every_batch_matches_the_golden() -> None:
+def test_every_batch_matches_the_golden(regenerate_b4b: bool) -> None:
     """Pin OUR examples, labels, and batches on tiny segments, bit for bit.
 
     Minted from this code after ``scripts/zoology_parity.py`` proved every
     example and batch of exp000 equal to Zoology's; this compares with that
     snapshot only.
     """
-    assert_tensor_golden(_CWD / "testdata" / "data.pt", _record(tiny_data()))
+    assert_tensor_golden(
+        _CWD / "testdata" / "data.pt",
+        _record(tiny_data()),
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_the_data_golden_detects_another_seed() -> None:
     config = tiny_data()
     config.seed = 124
     with expect_golden_mismatch("train/0/media"):
-        assert_tensor_golden(_CWD / "testdata" / "data.pt", _record(config))
+        assert_tensor_golden(
+            _CWD / "testdata" / "data.pt",
+            _record(config),
+            regenerate=False,
+        )
 
 
 if __name__ == "__main__":

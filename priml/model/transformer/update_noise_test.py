@@ -61,8 +61,9 @@ def _plain() -> TransformerBlock.Config:
     return config
 
 
-def test_noisy_update_block_config_pprint() -> None:
+def test_noisy_update_block_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="noisy_update_block",
         config=_noisy(UpdateDropout.Config(dropout=0.1)),

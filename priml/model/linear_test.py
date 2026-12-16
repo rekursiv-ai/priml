@@ -26,12 +26,18 @@ if TYPE_CHECKING:
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-def test_linear_config_pprint() -> None:
-    assert_pprint_golden(test_file=__file__, name="linear", config=Linear.Config(4, 3))
+def test_linear_config_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="linear",
+        config=Linear.Config(4, 3),
+    )
 
 
-def test_linear_bfb() -> None:
+def test_linear_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="linear",
         build_module=lambda: Linear.Config(3, channels_out=2).make(),
@@ -61,16 +67,18 @@ def test_linear_injected_kernel_receives_parameters_and_input() -> None:
     assert calls == [(inputs, module.weight, module.bias)]
 
 
-def test_ensemble_linear_config_pprint() -> None:
+def test_ensemble_linear_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="ensemble_linear",
         config=EnsembleLinear.Config(4, channels_out=3, num_ensemble=2),
     )
 
 
-def test_ensemble_linear_bfb() -> None:
+def test_ensemble_linear_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="ensemble_linear",
         build_module=lambda: EnsembleLinear.Config(

@@ -548,9 +548,13 @@ def test_owned_batches_do_not_sample_random_inputs(
 
 
 @pytest.mark.parametrize("recipe", RECIPES)
-def test_golden_replays_bit_for_bit(recipe: str) -> None:
+def test_golden_replays_bit_for_bit(recipe: str, regenerate_b4b: bool) -> None:
     """The recipe reproduces the frozen trajectory with zero mismatches."""
-    assert_tensor_golden(_CWD / "testdata" / f"{recipe}.pt", run_port(recipe))
+    assert_tensor_golden(
+        _CWD / "testdata" / f"{recipe}.pt",
+        run_port(recipe),
+        regenerate=regenerate_b4b,
+    )
 
 
 # Each bite records only up to the first quantity its change reaches: the

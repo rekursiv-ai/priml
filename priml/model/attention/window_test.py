@@ -314,9 +314,10 @@ def test_a_window_and_is_causal_together_are_accepted() -> None:
         )
 
 
-def test_window_text() -> None:
+def test_window_text(regenerate_golden: bool) -> None:
     output = _window_contract(torch.zeros(2, 4, 3, 5))
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="window",
         rendered=repr(output.tolist()),
@@ -324,8 +325,9 @@ def test_window_text() -> None:
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
-def test_window_bfb(device: str) -> None:
+def test_window_bfb(device: str, regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="window",
         build_module=lambda: _Window().to(device),

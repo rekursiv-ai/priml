@@ -28,12 +28,17 @@ from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import assert_pprint_golden
 
 
-def test_config_defaults_and_make() -> None:
+def test_config_defaults_and_make(regenerate_golden: bool) -> None:
     config = Qwen3MMDiTGraft.Config()
     assert isinstance(config.backbone, Qwen3.Config)
     config.backbone = canonical_config()
     assert isinstance(config.make(), Qwen3MMDiTGraft)
-    assert_pprint_golden(test_file=__file__, name="qwen3_mmdit_graft", config=config)
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="qwen3_mmdit_graft",
+        config=config,
+    )
 
 
 @pytest.mark.parametrize("tie", [False, True])

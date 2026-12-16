@@ -30,8 +30,13 @@ from priml.baselines.etth1.train_step import Etth1TrainLoop, Etth1TrainStep
 from priml.testing.golden import assert_pprint_golden, mismatches
 
 
-def test_canonical_config_golden() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp000", config=exp000())
+def test_canonical_config_golden(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=exp000(),
+    )
 
 
 def test_exp001_changes_only_the_schedule(tmp_path: Path) -> None:

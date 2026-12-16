@@ -48,9 +48,14 @@ if TYPE_CHECKING:
 _GOLDEN: Final[Path] = _CWD / "testdata" / "exp000.pt"
 
 
-def test_exp000_matches_its_golden_config() -> None:
+def test_exp000_matches_its_golden_config(regenerate_golden: bool) -> None:
     """Pin the whole finalized ``exp000``: the control every fork is measured against."""
-    assert_pprint_golden(test_file=__file__, name="exp000", config=exp000())
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=exp000(),
+    )
 
 
 def test_exp000_is_the_paper_s_attention_run() -> None:
@@ -293,6 +298,7 @@ def exp000_small(tmp_path: Path) -> MqarLoop.Config:
 
 def test_exp000_at_a_small_size_matches_the_golden(
     exp000_small: MqarLoop.Config,
+    regenerate_b4b: bool,
 ) -> None:
     """Pin OUR exp000 bit for bit: data, init, five updates, a test, weights.
 
@@ -304,7 +310,7 @@ def test_exp000_at_a_small_size_matches_the_golden(
     record = _record(exp000_small)
     assert record["losses"].shape == (exp000_small.max_steps,)
     assert record["tests"].shape == (1, 2)
-    assert_tensor_golden(_GOLDEN, record)
+    assert_tensor_golden(_GOLDEN, record, regenerate=regenerate_b4b)
 
 
 def test_the_loop_golden_detects_another_rate(exp000_small: MqarLoop.Config) -> None:
@@ -313,7 +319,7 @@ def test_the_loop_golden_detects_another_rate(exp000_small: MqarLoop.Config) -> 
     assert isinstance(optimizer, PartialConfig)
     optimizer.lr = 2e-4
     with expect_golden_mismatch("backbone.blocks.0.mixer.proj_qkv.weight"):
-        assert_tensor_golden(_GOLDEN, _record(cfg))
+        assert_tensor_golden(_GOLDEN, _record(cfg), regenerate=False)
 
 
 def test_exp_smoke_shrinks_only_sizes_and_runs_on_the_cpu() -> None:

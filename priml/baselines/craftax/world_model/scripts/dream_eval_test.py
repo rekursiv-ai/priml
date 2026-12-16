@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import dataclasses
 import hashlib
+import inspect
+import json
 import math
+import re
 import sys
+import time
 
 from treekle import PlainTree, from_plain, json_loads
 
 import pytest
 import torch
 
+from priml.baselines.craftax.accelerator import cuda_calls_on
 from priml.baselines.craftax.world_model.archive import Episode, Receipt, write_shard
 from priml.baselines.craftax.world_model.batch import Segment
 from priml.baselines.craftax.world_model.dream import Rollout, dream
@@ -25,6 +29,7 @@ from priml.baselines.craftax.world_model.engine import (
     Control,
     Decision,
     Engine,
+    GraphedStep,
     Outcome,
     Prefix,
     StartResult,
@@ -34,6 +39,7 @@ from priml.baselines.craftax.world_model.schema import craftax_schema
 from priml.baselines.craftax.world_model.scripts import dream_eval
 from priml.baselines.craftax.world_model.scripts.engine_checks import segment_prefix
 from priml.baselines.craftax.world_model.testing import (
+    ScriptedCuda,
     random_segment,
     small_schema,
     tiny_model,
@@ -41,6 +47,9 @@ from priml.baselines.craftax.world_model.testing import (
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from types import ModuleType
+
     from priml.baselines.craftax.world_model.model import WorldModel
 
 
@@ -483,58 +492,59 @@ def test_compare_ratio_tells_equal_samples_and_counts_a_sample_of_one() -> None:
     assert from_plain(single["diff"], dict[str, object])["value"] == -0.25
 
 
-def test_sampling_engine_steps_eagerly_on_the_cpu() -> None:
+def test_sampling_engine_steps_eagerly_where_the_device_graphs_nothing() -> None:
     model = tiny_model(small_schema())
-    engine, step = dream_eval.sampling_engine(model, rows=2, t_max=16, seed=3)
-    assert engine.rows == 2
-    assert engine.t_max == 16
-    assert step == engine.step
-
-
-@dataclasses.dataclass(slots=True, kw_only=True)
-class _Seeded:
-    """Stand in for a CUDA device's default generator: records its seed."""
-
-    seed: int = -1
-
-    def manual_seed(self, seed: int) -> _Seeded:
-        self.seed = seed
-        return self
-
-
-@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
-class _Built:
-    """Stand in for ``Engine`` and ``GraphedStep``: what each was built from."""
-
-    args: tuple[object, ...]
-    kwargs: dict[str, object]
-
-
-def _built(*args: object, **kwargs: object) -> _Built:
-    return _Built(args=args, kwargs=kwargs)
-
-
-def test_sampling_engine_graphs_a_cuda_model_on_its_devices_generator(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    generators = [_Seeded(), _Seeded()]
-    monkeypatch.setattr(torch.cuda, "default_generators", generators)
-    monkeypatch.setattr(dream_eval, "Engine", _built)
-    monkeypatch.setattr(dream_eval, "GraphedStep", _built)
-    model = SimpleNamespace(start=SimpleNamespace(device=torch.device("cuda", 1)))
     engine, step = dream_eval.sampling_engine(
-        cast("WorldModel", model),
+        model,
         rows=2,
         t_max=16,
         seed=3,
+        graphing=cuda_calls_on,
     )
-    assert generators[1].seed == 3
-    assert generators[0].seed == -1
-    assert engine == _Built(
-        args=(model,),
-        kwargs={"rows": 2, "t_max": 16, "generator": generators[1]},
+    assert engine.rows == 2
+    assert engine.t_max == 16
+    assert engine.generator.initial_seed() == 3
+    assert step == engine.step
+
+
+def test_sampling_engine_steps_eagerly_from_a_generator_on_its_models_device() -> None:
+    """A meta model's generator is asked of the meta device, which has none."""
+    model = tiny_model(small_schema()).to("meta")
+    with pytest.raises(RuntimeError, match="META device type not an accelerator"):
+        dream_eval.sampling_engine(
+            model,
+            rows=2,
+            t_max=16,
+            seed=3,
+            graphing=partial(_record_device, [], None),
+        )
+
+
+def test_sampling_engine_graphs_on_its_devices_seeded_default_generator() -> None:
+    """Where the device graphs, the engine samples from its default generator, seeded."""
+    model = tiny_model(small_schema())
+    cuda = ScriptedCuda(generator=torch.Generator().manual_seed(99))
+    asked: list[torch.device] = []
+    engine, step = dream_eval.sampling_engine(
+        model,
+        rows=2,
+        t_max=16,
+        seed=3,
+        graphing=partial(_record_device, asked, cuda.calls()),
     )
-    assert step == _Built(args=(engine,), kwargs={})
+    assert asked == [model.start.device]
+    # Once to seed it, once by ``GraphedStep``, which refuses any other.
+    assert cuda.devices == [model.start.device] * 2
+    assert engine.generator is cuda.generator
+    assert engine.generator.initial_seed() == 3
+    assert isinstance(step, GraphedStep)
+    assert [graph.captures for graph in cuda.graphs] == [1, 1, 1]
+
+
+def _record_device[T](asked: list[torch.device], calls: T, device: torch.device) -> T:
+    """Return ``calls`` for any device; record which one was asked for."""
+    asked.append(device)
+    return calls
 
 
 @pytest.mark.gpu_torch_cuda
@@ -544,20 +554,36 @@ def test_sampling_engine_seeds_its_models_device_not_the_current_one() -> None:
     model = tiny_model(small_schema()).to("cuda:1")
     generator = torch.cuda.default_generators[model.start.device.index or 0]
     generator.manual_seed(99)
-    engine, _ = dream_eval.sampling_engine(model, rows=2, t_max=16, seed=3)
+    engine, _ = dream_eval.sampling_engine(
+        model,
+        rows=2,
+        t_max=16,
+        seed=3,
+        graphing=cuda_calls_on,
+    )
     assert engine.generator is generator
     assert generator.initial_seed() == 3
 
 
-@pytest.mark.parametrize(("rows", "prefix"), [(5, 2), (4, 20)])
+@pytest.mark.parametrize(
+    ("rows", "prefix", "message"),
+    [
+        (5, 2, "rows / 2 = 2.5 windows; arm 3's validation episodes give 2 of 2 + 3"),
+        (4, 20, "rows / 2 = 2 windows; arm 3's validation episodes give 0 of 20 + 3"),
+    ],
+)
 def test_evaluate_refuses_too_few_windows_before_generating(
     tmp_path: Path,
     rows: int,
     prefix: int,
+    message: str,
 ) -> None:
     _write_val_archive(tmp_path / "archive")
     output = tmp_path / "dreams"
-    with pytest.raises(ValueError, match="Continuations need rows / 2"):
+    with pytest.raises(
+        ValueError,
+        match=re.escape(f"Continuations need {message} decisions."),
+    ):
         dream_eval.evaluate(
             tiny_model(craftax_schema()),
             archive=tmp_path / "archive",
@@ -778,10 +804,16 @@ def test_evaluate_bundles_a_pre_death_continuation(
     continuation = from_plain(stats["continuation"], dict[str, object])
     windows = from_plain(continuation["windows"], list[dict[str, object]])
     assert next(w["kind"] for w in windows) == "pre_death"
+    model_actions = from_plain(continuation["model_actions"], dict[str, object])
+    assert model_actions["checkpoints"] == [1]
     assert death["window"] == windows[0]["name"]
     assert death["row"] == len(windows)
     path = from_plain(death["path"], str)
-    assert (Path(path) / "manifest.json").is_file()
+    manifest = json_loads((Path(path) / "manifest.json").read_text(), dict[str, object])
+    assert manifest["provenance"] == (
+        "World model, open-loop from a held-out validation prefix; "
+        "recorded actions forced."
+    )
     assert stats["comparison"] == _COMPARED_HEAD
 
 
@@ -1015,36 +1047,128 @@ def test_episode_record_holds_every_frame_it_keeps() -> None:
 
 def test_evaluate_writes_statistics_episodes_and_bundles(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     evaluation_inputs: tuple[WorldModel, Path],
 ) -> None:
-    without_decoding(monkeypatch, dream_eval)
     model, archive = evaluation_inputs
-    output = tmp_path / "dreams"
+    output = tmp_path / "new" / "dreams"
+    clock = time.monotonic()
     stats = dream_eval.evaluate(
         model,
         archive=archive,
         output=output,
-        rows=2,
-        t_max=16,
+        rows=6,
+        t_max=8,
         decisions=2,
         prefix=2,
-        continuation=3,
-        horizons=(2,),
+        continuation=2,
+        horizons=(1,),
         seed=0,
         resamples=2,
         permutations=2,
+        provenance={"checkpoint": "ck"},
     )
-    written = json_loads((output / "stats.json").read_text(), dict[str, object])
-    assert written["schema"] == stats["schema"] == "craftax-dream-eval/v1"
-    for key in ("free_running", "comparison", "continuation", "bundles", "provenance"):
-        assert key in written, key
+    elapsed = time.monotonic() - clock
+    assert (output / "stats.json").read_text() == json.dumps(stats, indent=1) + "\n"
+    assert list(stats) == [
+        *("schema", "provenance", "free_running", "real_episodes", "comparison"),
+        *("continuation", "bundles", "episodes_file"),
+    ]
+    assert stats["schema"] == "craftax-dream-eval/v1"
+    assert stats["episodes_file"] == "episodes.json"
+    assert stats["real_episodes"] == [
+        f"val/arm3/w0/shard-000000#{i}" for i in (0, 1, 3, 2)
+    ]
+    provenance = from_plain(stats["provenance"], dict[str, object])
+    seconds = from_plain(provenance.pop("seconds"), dict[str, float])
+    assert list(seconds) == ["free_running", "continuations"]
+    assert all(0 < s < elapsed for s in seconds.values())
+    assert provenance == {
+        "checkpoint": "ck",
+        "archive": str(archive),
+        "arm": 3,
+        "seed": 0,
+        "rows": 6,
+        "t_max": 8,
+        "temperature": 1.0,
+        "graphed": False,
+        "decisions_per_second": {
+            "free_running": 6 * 2 / seconds["free_running"],
+            "continuations": 2 * 6 * 2 / seconds["continuations"],
+        },
+    }
+    continued = from_plain(stats["continuation"], dict[str, object])
+    assert list(continued) == [
+        *("windows", "prefix", "decisions", "model_actions", "real_actions"),
+        *("real_actions_resample", "real_actions_sample_to_sample", "teacher_forced"),
+    ]
+    assert continued["windows"] == [
+        {
+            "name": f"val/arm3/w0/shard-000000#{i}@{i}",
+            "kind": "uniform",
+            "real_decisions": 2,
+        }
+        for i in (3, 1, 0)
+    ]
+    assert (continued["prefix"], continued["decisions"]) == (2, 2)
+    measured = {
+        name: from_plain(continued[name], dict[str, object])
+        for name in (
+            "model_actions",
+            "real_actions",
+            "real_actions_resample",
+            "real_actions_sample_to_sample",
+        )
+    }
+    assert all(m["checkpoints"] == [1] for m in measured.values())
+    assert {
+        name: from_plain(
+            from_plain(m["actions"], dict[str, object])["agreement"],
+            dict[str, object],
+        )["value"]
+        for name, m in measured.items()
+    } == {
+        "model_actions": 0.0,
+        "real_actions": 1.0,
+        "real_actions_resample": 1.0,
+        "real_actions_sample_to_sample": 1.0,
+    }
+    resampled = from_plain(
+        measured["real_actions_resample"]["frame_exact"],
+        dict[str, dict[str, object]],
+    )
+    assert resampled["1"]["value"] == 0.0
+    teacher = from_plain(continued["teacher_forced"], dict[str, object])
+    assert (teacher["rows"], teacher["decisions"]) == (3, 6)
     episodes = json_loads((output / "episodes.json").read_text(), dict[str, object])
-    assert len(from_plain(episodes["episodes"], list[object])) >= 2
-    bundles = sorted(p.name for p in (output / "bundles").iterdir())
-    assert len(bundles) >= 2
-    for name in bundles:
-        assert (output / "bundles" / name / "manifest.json").is_file()
+    shown = from_plain(episodes["episodes"], list[dict[str, object]])
+    assert [(e["name"], e["source"]) for e in shown] == [
+        ("free-typical", "model"),
+        ("free-longest", "model"),
+        ("free-deepest_floor", "model"),
+        ("continuation-recorded_median", "model"),
+        ("continuation-recorded_median-real", "real"),
+        ("continuation-recorded_longest", "model"),
+        ("continuation-recorded_longest-real", "real"),
+        ("continuation-model_actions", "model"),
+        ("free-random-5", "model"),
+        ("free-random-1", "model"),
+    ]
+    bundles = from_plain(stats["bundles"], list[dict[str, object]])
+    for bundle in bundles:
+        path = Path(from_plain(bundle["path"], str))
+        assert path.parent == output / "bundles"
+        manifest = json_loads((path / "manifest.json").read_text(), dict[str, object])
+        assert from_plain(manifest["provenance"], str).startswith("ck, "), bundle
+
+
+def test_evaluate_measures_divergence_at_its_checkpoints_and_keeps_1200_frames() -> (
+    None
+):
+    """The report's checkpoints and frame budget; a tiny run reaches only the first."""
+    assert dream_eval.CHECKPOINTS == (1, 8, 32, 128, 256, 512, 1024)
+    parameter = inspect.signature(dream_eval.evaluate).parameters["max_frames"]
+    default = cast(int, parameter.default)
+    assert default == dream_eval.MAX_FRAMES == 1_200
 
 
 def test_main_rejects_an_existing_output(
@@ -1113,6 +1237,7 @@ def stand_in_engine(
     rows: int,
     t_max: int,
     seed: int,
+    graphing: Callable[[torch.device], object],
 ) -> tuple[Engine, dream_eval.Step]:
     """Stand in for ``sampling_engine``: an engine of ``rows`` that decodes nothing.
 
@@ -1121,13 +1246,14 @@ def stand_in_engine(
       rows: The engine's rows.
       t_max: Not used.
       seed: Not used.
+      graphing: Not used.
 
     Returns:
       engine: Its rows, all :func:`dreamed` reads.
       step: A step never taken.
 
     """
-    del model, t_max, seed
+    del model, t_max, seed, graphing
     return cast("Engine", _Engine(rows=rows)), _undecoded
 
 

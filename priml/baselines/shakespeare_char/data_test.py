@@ -439,13 +439,20 @@ def _record(data: ShakespeareChar) -> dict[str, torch.Tensor]:
     return record
 
 
-def test_the_split_and_first_batches_match_the_golden(tmp_path: Path) -> None:
+def test_the_split_and_first_batches_match_the_golden(
+    tmp_path: Path,
+    regenerate_b4b: bool,
+) -> None:
     """Pin OUR split and first train and eval batches on the tiny text, bit for bit.
 
     Minted from this code after ``scripts/nanogpt_parity.py`` proved the ids
     and batches equal to nanoGPT's; this compares with that snapshot only.
     """
-    assert_tensor_golden(_CWD / "testdata" / "data.pt", _record(_data(tmp_path)))
+    assert_tensor_golden(
+        _CWD / "testdata" / "data.pt",
+        _record(_data(tmp_path)),
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_the_data_golden_detects_another_split(tmp_path: Path) -> None:
@@ -453,7 +460,11 @@ def test_the_data_golden_detects_another_split(tmp_path: Path) -> None:
     data.config.splits = [("train", 0.8), ("val", 0.2)]
     data = ShakespeareChar(data.config)
     with expect_golden_mismatch("train_ids"):
-        assert_tensor_golden(_CWD / "testdata" / "data.pt", _record(data))
+        assert_tensor_golden(
+            _CWD / "testdata" / "data.pt",
+            _record(data),
+            regenerate=False,
+        )
 
 
 def test_the_data_golden_detects_another_seed(tmp_path: Path) -> None:
@@ -461,7 +472,11 @@ def test_the_data_golden_detects_another_seed(tmp_path: Path) -> None:
     data.config.seed = 1
     data = ShakespeareChar(data.config)
     with expect_golden_mismatch("train_media"):
-        assert_tensor_golden(_CWD / "testdata" / "data.pt", _record(data))
+        assert_tensor_golden(
+            _CWD / "testdata" / "data.pt",
+            _record(data),
+            regenerate=False,
+        )
 
 
 def _decoded(data: ShakespeareChar, ids: torch.Tensor) -> str:

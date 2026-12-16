@@ -946,7 +946,7 @@ def test_run_refuses_to_log_a_rate_for_changed_batches(
         _run_lines(job, _report(mismatches=["a", "b"]), monkeypatch, caplog)
 
 
-def test_exp000_batches_match_the_golden(tmp_path: Path) -> None:
+def test_exp000_batches_match_the_golden(tmp_path: Path, regenerate_b4b: bool) -> None:
     jpegs = _jpegs()
     _write(tmp_path, jpegs)
     cfg = _tiny(tmp_path)
@@ -965,7 +965,7 @@ def test_exp000_batches_match_the_golden(tmp_path: Path) -> None:
         record[f"image{index}"] = image.contiguous()
         record[f"label{index}"] = label
 
-    assert_tensor_golden(GOLDEN, record)
+    assert_tensor_golden(GOLDEN, record, regenerate=regenerate_b4b)
 
 
 def test_decode_threads_leave_exp000_batches_alone(

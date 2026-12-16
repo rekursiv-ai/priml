@@ -819,13 +819,18 @@ def test_golden_replays_bit_for_bit(
     case: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    regenerate_b4b: bool,
 ) -> None:
     """The runner reproduces the frozen evaluation with zero mismatches."""
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "torchinductor"))
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))
     puzzle_data.dihedral_indices.cache_clear()
     actual = replay(_RECORDERS[case], tmp_path, train=False)
-    assert_tensor_golden(_CWD / "testdata" / f"{case}.pt", actual)
+    assert_tensor_golden(
+        _CWD / "testdata" / f"{case}.pt",
+        actual,
+        regenerate=regenerate_b4b,
+    )
 
 
 if __name__ == "__main__":

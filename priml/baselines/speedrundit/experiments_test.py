@@ -48,8 +48,14 @@ if TYPE_CHECKING:
 def test_experiment_config_goldens(
     name: str,
     recipe: Callable[[], SpeedrunTrainLoop],
+    regenerate_golden: bool,
 ) -> None:
-    assert_pprint_golden(test_file=__file__, name=name, config=recipe())
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name=name,
+        config=recipe(),
+    )
 
 
 def test_smoke_keeps_the_training_recipe() -> None:

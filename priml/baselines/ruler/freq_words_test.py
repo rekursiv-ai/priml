@@ -43,7 +43,7 @@ def rendered(config: FreqWords.Config, *, seed: int = 42) -> str:
     return "\n".join([*lines, json.dumps({"probes": probes.counts})])
 
 
-def test_every_sample_matches_the_golden() -> None:
+def test_every_sample_matches_the_golden(regenerate_golden: bool) -> None:
     """Pin OUR frequent-words samples, and the sizing's path, as text.
 
     Minted from this code after ``scripts/ruler_parity.py --smoke`` proved
@@ -51,6 +51,7 @@ def test_every_sample_matches_the_golden() -> None:
     """
     assert "fwe" in synthetic()  # codespell:ignore fwe
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="fwe_1024",  # codespell:ignore fwe
         rendered=rendered(FreqWords.Config()),
@@ -60,6 +61,7 @@ def test_every_sample_matches_the_golden() -> None:
 def test_the_golden_detects_another_seed() -> None:
     with expect_golden_mismatch("changed"):
         assert_text_golden(
+            regenerate=False,
             test_file=__file__,
             name="fwe_1024",  # codespell:ignore fwe
             rendered=rendered(FreqWords.Config(), seed=43),

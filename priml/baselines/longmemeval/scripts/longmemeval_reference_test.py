@@ -193,7 +193,7 @@ def test_the_clone_s_modules_and_path_are_gone_afterwards(tmp_path: Path) -> Non
     assert sys.path == path
 
 
-def test_prompt_settings_per_file() -> None:
+def test_prompt_settings_per_file(regenerate_golden: bool) -> None:
     oracle = longmemeval_reference.prompt_settings("original_oracle")
     assert len(oracle) == 7 * 2 * 2 * 2 + 7 * 2 + 4
     assert len({s.name for s in oracle}) == len(oracle)
@@ -201,6 +201,7 @@ def test_prompt_settings_per_file() -> None:
         type(v) is type(d) for s in oracle for v, d in zip(s, oracle[0], strict=True)
     )
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="prompt_settings",
         rendered="\n".join(s.name for s in oracle),

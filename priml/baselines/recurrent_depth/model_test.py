@@ -423,13 +423,17 @@ def test_the_depth_loop_and_its_sampler_run_outside_compilation(
     assert vars(function)["_torchdynamo_disable_recursive"] is False
 
 
-def test_initialization_and_forward_match_the_golden() -> None:
+def test_initialization_and_forward_match_the_golden(regenerate_b4b: bool) -> None:
     """Pin OUR initialization and forward on the tiny model, bit for bit.
 
     Minted from this code after ``scripts/recpre_parity.py`` proved it equal to
     theirs; this test compares with that snapshot, not with their code.
     """
-    assert_tensor_golden(_CWD / "testdata" / "model.pt", _model_record())
+    assert_tensor_golden(
+        _CWD / "testdata" / "model.pt",
+        _model_record(),
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_the_golden_detects_a_one_ulp_change() -> None:
@@ -439,7 +443,7 @@ def test_the_golden_detects_a_one_ulp_change() -> None:
         torch.full_like(record["norm_out.weight"], math.inf),
     )
     with expect_golden_mismatch("norm_out.weight"):
-        assert_tensor_golden(_CWD / "testdata" / "model.pt", record)
+        assert_tensor_golden(_CWD / "testdata" / "model.pt", record, regenerate=False)
 
 
 def _rotate(t: torch.Tensor, angle: torch.Tensor) -> torch.Tensor:

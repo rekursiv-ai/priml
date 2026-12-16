@@ -193,8 +193,13 @@ def test_exp000_runs_with_the_launch_scripts_settings() -> None:
     assert cfg.max_epochs == cfg.step.train_budget_epochs == 200
 
 
-def test_exp000_matches_its_golden_config() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp000", config=exp000())
+def test_exp000_matches_its_golden_config(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=exp000(),
+    )
 
 
 if __name__ == "__main__":

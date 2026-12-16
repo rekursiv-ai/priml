@@ -99,10 +99,14 @@ if TYPE_CHECKING:
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-def test_nexus_augmented_inputs_and_rng_golden() -> None:
+def test_nexus_augmented_inputs_and_rng_golden(regenerate_b4b: bool) -> None:
     with host_agnostic_numerics():
         record = augmentation_record()
-    assert_tensor_golden(_CWD / "testdata" / "augmentation.pt", record)
+    assert_tensor_golden(
+        _CWD / "testdata" / "augmentation.pt",
+        record,
+        regenerate=regenerate_b4b,
+    )
 
 
 def augmentation_record() -> dict[str, torch.Tensor]:

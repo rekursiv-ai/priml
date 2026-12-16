@@ -381,7 +381,7 @@ def test_a_resumed_run_with_imitation_equals_an_uninterrupted_one() -> None:
     assert float(expected[-1][-1]) > 0
 
 
-def test_the_imitation_matches_its_golden() -> None:
+def test_the_imitation_matches_its_golden(regenerate_b4b: bool) -> None:
     """Three epochs of branches scored from a table of logits, frozen.
 
     The recipe runs' ``CombatAuxiliary`` matched this path bit for bit, from
@@ -428,6 +428,7 @@ def test_the_imitation_matches_its_golden() -> None:
     assert_tensor_golden(
         _CWD / "testdata" / "imitation_tiny.pt",
         {"loss": torch.stack(losses), "gradient": torch.stack(gradients)},
+        regenerate=regenerate_b4b,
     )
 
 

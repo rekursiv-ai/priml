@@ -420,7 +420,7 @@ def _tiny_tokens() -> Tensor:
     return weyl_randint(0, 2, (3, 2))
 
 
-def test_plain_forward_bfb() -> None:
+def test_plain_forward_bfb(regenerate_b4b: bool) -> None:
     """Freeze exp000's architecture: same weights in, same logits out.
 
     Guards the whole forward path -- embedding composition, block stack,
@@ -428,6 +428,7 @@ def test_plain_forward_bfb() -> None:
     every shape and name intact.
     """
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_GOLDEN_DIR,
         golden_name="plain",
         build_module=_config().make,
@@ -933,13 +934,14 @@ def test_single_latent_with_every_slot_filled_traces_and_places() -> None:
         ).params == sum(p.numel() for p in module.parameters())
 
 
-def test_recurrent_forward_bfb() -> None:
+def test_recurrent_forward_bfb(regenerate_b4b: bool) -> None:
     """Freeze the recurrence: the cycle schedule is part of the arithmetic.
 
     Separate from the plain golden because the two differ only in a slot's
     value, so a change to the recurrence would leave the plain golden green.
     """
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_GOLDEN_DIR,
         golden_name="recurrent",
         build_module=lambda: _config(recurrent=True).make(),

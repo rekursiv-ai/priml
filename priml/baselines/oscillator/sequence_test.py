@@ -340,8 +340,13 @@ def test_recurrent_sequence_traces_and_stays_on_its_input_device() -> None:
     assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
 
 
-def test_patch_sequence_nexus_is_fully_printable() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp036", config=exp036())
+def test_patch_sequence_nexus_is_fully_printable(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp036",
+        config=exp036(),
+    )
 
 
 def test_recurrent_fork_changes_only_the_finalized_mixing_stack() -> None:

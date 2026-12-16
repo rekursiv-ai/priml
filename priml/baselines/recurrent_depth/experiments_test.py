@@ -59,9 +59,14 @@ PAD: Final = 5
 """A token of the tiny vocabulary standing in for their pad."""
 
 
-def test_exp000_matches_its_golden_config() -> None:
+def test_exp000_matches_its_golden_config(regenerate_golden: bool) -> None:
     """Pin the whole finalized ``exp000``: the control every fork is measured against."""
-    assert_pprint_golden(test_file=__file__, name="exp000", config=exp000())
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=exp000(),
+    )
 
 
 def test_exp000_is_the_paper_s_run() -> None:
@@ -336,7 +341,7 @@ def _record(cfg: RecurrentDepthLoop.Config) -> dict[str, Tensor]:
     return record
 
 
-def test_exp000_matches_its_golden(tmp_path: Path) -> None:
+def test_exp000_matches_its_golden(tmp_path: Path, regenerate_b4b: bool) -> None:
     """Pin exp000, shrunk by size only: loader, init, six steps, their validation.
 
     Six steps are their skipped first update and five more; the record is every
@@ -345,7 +350,11 @@ def test_exp000_matches_its_golden(tmp_path: Path) -> None:
     forward, seven steps, and validation equal to theirs; compares with that
     snapshot, not with theirs.
     """
-    assert_tensor_golden(_CWD / "testdata" / "exp000.pt", _record(tiny_loop(tmp_path)))
+    assert_tensor_golden(
+        _CWD / "testdata" / "exp000.pt",
+        _record(tiny_loop(tmp_path)),
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_the_exp000_golden_detects_a_one_step_longer_warmup(tmp_path: Path) -> None:
@@ -354,7 +363,11 @@ def test_the_exp000_golden_detects_a_one_step_longer_warmup(tmp_path: Path) -> N
     assert isinstance(schedule, Trapezoid.Config)
     schedule.warmup_steps += 1
     with expect_golden_mismatch("adapter.weight"):
-        assert_tensor_golden(_CWD / "testdata" / "exp000.pt", _record(cfg))
+        assert_tensor_golden(
+            _CWD / "testdata" / "exp000.pt",
+            _record(cfg),
+            regenerate=False,
+        )
 
 
 if __name__ == "__main__":

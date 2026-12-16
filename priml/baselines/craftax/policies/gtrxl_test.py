@@ -344,9 +344,10 @@ def test_a_block_is_placed_and_traces() -> None:
     assert cost(config, *inputs).params == params
 
 
-def test_the_tiny_policy_matches_its_bfb_golden() -> None:
+def test_the_tiny_policy_matches_its_bfb_golden(regenerate_b4b: bool) -> None:
     """A window over a part-filled memory with starts, its gradients, then a step."""
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="gtrxl_policy_tiny",
         build_module=_config().make,

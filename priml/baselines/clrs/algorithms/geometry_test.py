@@ -13,9 +13,15 @@ from priml.testing.golden import assert_text_golden
 
 
 @pytest.mark.parametrize("name", ["segments_intersect", "graham_scan", "jarvis_march"])
-def test_probes_match_the_golden(name: str) -> None:
-    assert_text_golden(test_file=__file__, name=name, rendered=render(name, (4, 6), 4))
+def test_probes_match_the_golden(name: str, regenerate_golden: bool) -> None:
     assert_text_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name=name,
+        rendered=render(name, (4, 6), 4),
+    )
+    assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name=f"ties_{name}",
         rendered=render_ties(name),

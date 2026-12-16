@@ -165,8 +165,9 @@ def test_gated_delta_net_loads_a_state_dict_with_the_old_projection_names() -> N
         assert torch.equal(target.state_dict()[name], value), name
 
 
-def test_gated_delta_net_config_pprint() -> None:
+def test_gated_delta_net_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="gated_delta_net",
         config=GatedDeltaNet.Config(
@@ -383,8 +384,9 @@ def test_gated_delta_net_routes_cuda_input_through_the_fla_kernel(
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
-def test_gated_delta_net_bfb(device: str) -> None:
+def test_gated_delta_net_bfb(device: str, regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="gated_delta_net",
         build_module=lambda: (

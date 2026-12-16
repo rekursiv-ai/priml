@@ -36,7 +36,7 @@ from treekle import from_plain
 from priml.math.probability import weyl_randn
 from priml.model.attention.attention import Attention
 from priml.model.transformer.block import TransformerBlock
-from priml.testing import bfb, regenerate
+from priml.testing import bfb
 from priml.testing.bfb import (
     _EXACT_F32_OPS,
     _FLOAT_FACTORIES,
@@ -77,7 +77,7 @@ from priml.testing.bfb import (
     move_to_device,
     portable_half_precision,
     randomize_parameters,
-    regenerate_golden,
+    rewrite_golden,
     save_golden,
     stored_pre_states,
 )
@@ -112,20 +112,6 @@ class _FixedResult:
     def __call__(self, /, *args: object, **kwargs: object) -> Tensor:
         del args, kwargs
         return self.result
-
-
-@pytest.fixture(autouse=True)
-def isolate_regenerate_flag(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Clear ``--regenerate-b4b`` so a global regen run cannot disable these tests.
-
-    The drift-detection and round-trip tests mint into ``tmp_path`` and must
-    compare, not regenerate. A suite-wide ``--regenerate-b4b`` (set to remint
-    committed goldens) would otherwise force every ``assert_bfb_against_golden``
-    to regenerate, so the drift tests see no mismatch and fail "DID NOT RAISE".
-    Tests that need regeneration call ``regenerate_golden``, which sets the flag
-    locally.
-    """
-    regenerate.override(monkeypatch, b4b=False)
 
 
 @pytest.fixture(autouse=True)
@@ -255,6 +241,7 @@ def test_bfb_round_trip(tmp_path: Path) -> None:
             build_module=_build_min_linear,
             build_input=_build_min_input,
             seed=0,
+            regenerate=False,
         )
     assert str(error.value) == (
         f"Missing golden regenerated at {testdata / 'linear_min.pt'}; inspect it, "
@@ -269,6 +256,7 @@ def test_bfb_round_trip(tmp_path: Path) -> None:
         build_module=_build_min_linear,
         build_input=_build_min_input,
         seed=0,
+        regenerate=False,
     )
 
 
@@ -286,7 +274,7 @@ class _ManySmallTensors(nn.Module):
 
 def test_golden_state_is_stored_packed(tmp_path: Path) -> None:
     """State dicts cost their bytes, not ~300 bytes of framing per tensor."""
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="many",
         build_module=_ManySmallTensors,
@@ -299,6 +287,7 @@ def test_golden_state_is_stored_packed(tmp_path: Path) -> None:
         golden_name="many",
         build_module=_ManySmallTensors,
         build_input=_build_min_input,
+        regenerate=False,
     )
 
 
@@ -321,7 +310,7 @@ def test_post_run_state_is_stored_whole(tmp_path: Path) -> None:
     sizes: list[int] = []
     for width in (4, 4_004):
         name = f"wide{width}"
-        regenerate_golden(
+        rewrite_golden(
             golden_dir=tmp_path,
             golden_name=name,
             build_module=partial(_WideMutated, width),
@@ -332,6 +321,7 @@ def test_post_run_state_is_stored_whole(tmp_path: Path) -> None:
             golden_name=name,
             build_module=partial(_WideMutated, width),
             build_input=_build_min_input,
+            regenerate=False,
         )
         sizes.append((tmp_path / f"{name}.pt").stat().st_size)
     growth = sizes[1] - sizes[0]
@@ -354,7 +344,7 @@ class _WideOutput(nn.Module):
 
 def test_output_is_stored_whole(tmp_path: Path) -> None:
     """The stored output is the run's output, readable without rerunning."""
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="out",
         build_module=partial(_WideOutput, 64),
@@ -366,7 +356,7 @@ def test_output_is_stored_whole(tmp_path: Path) -> None:
 
 
 def test_output_drift_reports_ulps(tmp_path: Path) -> None:
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="out",
         build_module=partial(_WideOutput, 64),
@@ -385,6 +375,7 @@ def test_output_drift_reports_ulps(tmp_path: Path) -> None:
             build_module=partial(_WideOutput, 64),
             build_input=_build_min_input,
             run=late_drift,
+            regenerate=False,
         )
 
 
@@ -426,6 +417,7 @@ def test_missing_golden_always_fails_after_minting(tmp_path: Path) -> None:
             build_module=_build_min_linear,
             build_input=_build_min_input,
             seed=0,
+            regenerate=False,
         )
 
     assert (golden_dir / "linear_min.pt").exists()
@@ -660,6 +652,7 @@ def test_bfb_preserves_a_falsey_runner(tmp_path: Path) -> None:
             build_module=_build_min_linear,
             build_input=_build_min_input,
             run=runner,
+            regenerate=False,
         )
 
     assert runner.calls == 2
@@ -677,6 +670,7 @@ def test_bfb_rejects_non_cpu_module(
             golden_name="cuda_is_not_hermetic",
             build_module=_build_min_linear,
             build_input=_build_min_input,
+            regenerate=False,
         )
     assert str(error.value) == "The BFB harness is CPU-only."
 
@@ -686,7 +680,7 @@ def test_bfb_rejects_non_cpu_module_on_replay(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A golden minted on CPU is not replayed against a module elsewhere."""
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="linear_min",
         build_module=_build_min_linear,
@@ -700,16 +694,16 @@ def test_bfb_rejects_non_cpu_module_on_replay(
             golden_name="linear_min",
             build_module=_build_min_linear,
             build_input=_build_min_input,
+            regenerate=False,
         )
     assert str(error.value) == "The BFB harness is CPU-only."
 
 
 def test_explicit_regeneration_of_an_existing_golden_returns_normally(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Only a MISSING golden stays red after minting; a remint is reviewed by diff."""
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="linear_min",
         build_module=_build_min_linear,
@@ -717,13 +711,13 @@ def test_explicit_regeneration_of_an_existing_golden_returns_normally(
     )
     path = tmp_path / "linear_min.pt"
     before = load_golden(path)["output"]
-    regenerate.override(monkeypatch, b4b=True)
 
     assert_bfb_against_golden(
         golden_dir=tmp_path,
         golden_name="linear_min",
         build_module=_build_min_linear,
         build_input=_build_min_input,
+        regenerate=True,
     )
 
     # The archive's internal name changes with the temp file; the payload does not.
@@ -748,7 +742,7 @@ def test_default_runner_splats_a_tuple_input_and_requires_a_tensor(
             torch.linspace(0.0, 1.0, 8).reshape(2, 4),
         )
 
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="two_arg_tuple",
         build_module=TwoArgModule,
@@ -759,6 +753,7 @@ def test_default_runner_splats_a_tuple_input_and_requires_a_tensor(
         golden_name="two_arg_tuple",
         build_module=TwoArgModule,
         build_input=build_input,
+        regenerate=False,
     )
 
     class ListModule(nn.Module):
@@ -767,7 +762,7 @@ def test_default_runner_splats_a_tuple_input_and_requires_a_tensor(
             return [a]
 
     with pytest.raises(TypeError, match="returns a Tensor"):
-        regenerate_golden(
+        rewrite_golden(
             golden_dir=tmp_path,
             golden_name="list_output",
             build_module=ListModule,
@@ -777,7 +772,7 @@ def test_default_runner_splats_a_tuple_input_and_requires_a_tensor(
 
 def test_bfb_reports_state_keys_added_by_the_run(tmp_path: Path) -> None:
     """A runner that grows the state dict fails on the KEY set, not a value."""
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="linear_min",
         build_module=_build_min_linear,
@@ -797,6 +792,7 @@ def test_bfb_reports_state_keys_added_by_the_run(tmp_path: Path) -> None:
             build_module=_build_min_linear,
             build_input=_build_min_input,
             run=growing_runner,
+            regenerate=False,
         )
 
 
@@ -817,7 +813,7 @@ def test_bfb_restores_process_state_after_success(
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
         expected = _capture_torch_process_state()
 
-        regenerate_golden(
+        rewrite_golden(
             golden_dir=tmp_path,
             golden_name="restores_success",
             build_module=_build_min_linear,
@@ -853,6 +849,7 @@ def test_bfb_restores_process_state_after_runner_failure(
                 build_module=_build_min_linear,
                 build_input=_build_min_input,
                 run=_raise_runner_failure,
+                regenerate=False,
             )
 
         _assert_torch_process_state_equal(_capture_torch_process_state(), expected)
@@ -861,7 +858,7 @@ def test_bfb_restores_process_state_after_runner_failure(
 
 
 def test_bfb_detects_forward_drift(tmp_path: Path) -> None:
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="linear_min",
         build_module=_build_min_linear,
@@ -881,12 +878,13 @@ def test_bfb_detects_forward_drift(tmp_path: Path) -> None:
             build_module=lambda: _DriftLinear(4, 3, bias=True),
             build_input=_build_min_input,
             seed=0,
+            regenerate=False,
         )
 
 
 def test_bfb_detects_a_changed_input(tmp_path: Path) -> None:
     """A test whose input moved on no longer matches the golden it replays."""
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="linear_input",
         build_module=_build_min_linear,
@@ -901,15 +899,13 @@ def test_bfb_detects_a_changed_input(tmp_path: Path) -> None:
             build_module=_build_min_linear,
             build_input=lambda: torch.randn(3, 4),
             seed=0,
+            regenerate=False,
         )
     assert str(error.value) == "output: shape mismatch (3, 3) vs (2, 3)"
 
 
-def test_expect_golden_mismatch_blocks_bfb_regeneration(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    regenerate_golden(
+def test_expect_golden_mismatch_blocks_bfb_regeneration(tmp_path: Path) -> None:
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="linear_min",
         build_module=_build_min_linear,
@@ -922,7 +918,6 @@ def test_expect_golden_mismatch_blocks_bfb_regeneration(
         def forward(self, input: Tensor) -> Tensor:
             return super().forward(input) + 1e-3
 
-    regenerate.override(monkeypatch, b4b=True)
     before = (tmp_path / "linear_min.pt").read_bytes()
     assert_bfb_against_golden(
         golden_dir=tmp_path,
@@ -930,10 +925,11 @@ def test_expect_golden_mismatch_blocks_bfb_regeneration(
         build_module=lambda: _DriftLinear(4, 3, bias=True),
         build_input=_build_min_input,
         seed=0,
+        regenerate=True,
     )
     assert (tmp_path / "linear_min.pt").read_bytes() != before
 
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="linear_min",
         build_module=_build_min_linear,
@@ -948,12 +944,13 @@ def test_expect_golden_mismatch_blocks_bfb_regeneration(
             build_module=lambda: _DriftLinear(4, 3, bias=True),
             build_input=_build_min_input,
             seed=0,
+            regenerate=False,
         )
     assert (tmp_path / "linear_min.pt").read_bytes() == before
 
 
 def test_bfb_detects_state_dict_key_drift(tmp_path: Path) -> None:
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="linear_min",
         build_module=_build_min_linear,
@@ -973,28 +970,28 @@ def test_bfb_detects_state_dict_key_drift(tmp_path: Path) -> None:
             build_module=_ExtraParamLinear,
             build_input=_build_min_input,
             seed=0,
+            regenerate=False,
         )
 
 
-def test_regenerate_golden_helper_overwrites(tmp_path: Path) -> None:
-    regenerate_golden(
+def test_rewrite_golden_helper_overwrites(tmp_path: Path) -> None:
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="linear_min",
         build_module=_build_min_linear,
         build_input=_build_min_input,
         seed=0,
     )
-    assert not regenerate.b4b()
     assert (tmp_path / "linear_min.pt").exists()
 
 
-def test_regenerate_golden_does_not_swallow_runner_assertion(tmp_path: Path) -> None:
+def test_rewrite_golden_does_not_swallow_runner_assertion(tmp_path: Path) -> None:
     def runner(module: nn.Module, inp: Tensor) -> Tensor:
         del module, inp
         raise AssertionError("Missing golden regenerated: model failure")
 
     with pytest.raises(AssertionError, match="model failure"):
-        regenerate_golden(
+        rewrite_golden(
             golden_dir=tmp_path,
             golden_name="runner_failure",
             build_module=_build_min_linear,
@@ -1022,7 +1019,7 @@ def test_dict_input_dispatches_via_kwargs(tmp_path: Path) -> None:
             "b": torch.linspace(0.0, 1.0, 8).reshape(2, 4),
         }
 
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="two_arg",
         build_module=build_module,
@@ -1035,6 +1032,7 @@ def test_dict_input_dispatches_via_kwargs(tmp_path: Path) -> None:
         build_module=build_module,
         build_input=build_input,
         seed=0,
+        regenerate=False,
     )
 
 
@@ -1055,7 +1053,7 @@ def test_param_mutating_runner_captures_post_state(tmp_path: Path) -> None:
             module.bias.add_(out.mean())
         return out
 
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="mutating",
         build_module=build_module,
@@ -1071,6 +1069,7 @@ def test_param_mutating_runner_captures_post_state(tmp_path: Path) -> None:
         build_input=build_input,
         seed=0,
         run=mutating_runner,
+        regenerate=False,
     )
 
 
@@ -1089,7 +1088,7 @@ def test_no_checked_in_golden_stores_a_pre_run_state() -> None:
 def test_stored_pre_states_reports_then_clears_a_synthetic_golden(
     tmp_path: Path,
 ) -> None:
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="buffer_mutating",
         build_module=_BufferMutatingModule,
@@ -1188,7 +1187,7 @@ def test_detects_post_state_drift(tmp_path: Path) -> None:
             module.bias.add_(0.7)
         return out
 
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="mutating_drift",
         build_module=build_module,
@@ -1204,6 +1203,7 @@ def test_detects_post_state_drift(tmp_path: Path) -> None:
             build_input=build_input,
             seed=0,
             run=runner_v2,
+            regenerate=False,
         )
 
 
@@ -1235,7 +1235,7 @@ def test_bfb_captures_forward_buffer_mutation(tmp_path: Path) -> None:
     fail. The buffer mutation must be captured and compared bit-for-bit on
     its own.
     """
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="buffer_mutating",
         build_module=_BufferMutatingModule,
@@ -1250,6 +1250,7 @@ def test_bfb_captures_forward_buffer_mutation(tmp_path: Path) -> None:
         build_module=_BufferMutatingModule,
         build_input=_build_min_input,
         seed=0,
+        regenerate=False,
     )
     payload = load_golden(tmp_path / "buffer_mutating.pt")
     assert "post_state" in payload
@@ -1258,7 +1259,7 @@ def test_bfb_captures_forward_buffer_mutation(tmp_path: Path) -> None:
 
 def test_bfb_detects_forward_buffer_drift(tmp_path: Path) -> None:
     """A divergent buffer mutation must be caught."""
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="buffer_mutating",
         build_module=_BufferMutatingModule,
@@ -1280,6 +1281,7 @@ def test_bfb_detects_forward_buffer_drift(tmp_path: Path) -> None:
             build_module=_DriftBuffer,
             build_input=_build_min_input,
             seed=0,
+            regenerate=False,
         )
 
 
@@ -1302,7 +1304,7 @@ def test_regenerate_round_trips_immediately(tmp_path: Path) -> None:
         return out
 
     with pytest.raises(AssertionError):
-        regenerate_golden(
+        rewrite_golden(
             golden_dir=tmp_path,
             golden_name="flaky",
             build_module=_build_min_linear,
@@ -1313,7 +1315,7 @@ def test_regenerate_round_trips_immediately(tmp_path: Path) -> None:
 
 
 def test_failed_regeneration_preserves_the_last_valid_golden(tmp_path: Path) -> None:
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="linear_min",
         build_module=_build_min_linear,
@@ -1331,7 +1333,7 @@ def test_failed_regeneration_preserves_the_last_valid_golden(tmp_path: Path) -> 
         return output + calls * 1e-3
 
     with pytest.raises(AssertionError):
-        regenerate_golden(
+        rewrite_golden(
             golden_dir=tmp_path,
             golden_name="linear_min",
             build_module=_build_min_linear,
@@ -1369,7 +1371,7 @@ def test_mint_keeps_its_candidate_in_the_golden_directory(
         assert isinstance(output, Tensor)
         return output
 
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=golden_dir,
         golden_name="identity",
         build_module=nn.Identity,
@@ -1383,7 +1385,7 @@ def test_mint_keeps_its_candidate_in_the_golden_directory(
 
 def test_regenerate_round_trip_passes_for_clean_module(tmp_path: Path) -> None:
     """A deterministic module regenerates and self-verifies cleanly."""
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="clean",
         build_module=_build_min_linear,
@@ -1397,6 +1399,7 @@ def test_regenerate_round_trip_passes_for_clean_module(tmp_path: Path) -> None:
         build_module=_build_min_linear,
         build_input=_build_min_input,
         seed=0,
+        regenerate=False,
     )
 
 
@@ -1735,12 +1738,14 @@ def test_the_harness_computes_nothing_natively_in_float32(tmp_path: Path) -> Non
                 golden_name="draws",
                 build_module=_DrawsAtConstruction,
                 build_input=lambda: torch.randn(2, 4),
+                regenerate=False,
             )
         assert_bfb_against_golden(
             golden_dir=tmp_path,
             golden_name="draws",
             build_module=_DrawsAtConstruction,
             build_input=lambda: torch.randn(2, 4),
+            regenerate=False,
         )
 
     leaks = _f32_leaking_ops(check, wrap=False)
@@ -2582,6 +2587,7 @@ def test_bfb_rejects_a_float64_golden_output(tmp_path: Path) -> None:
             build_input=_build_min_input,
             seed=0,
             run=_f64_output_runner,
+            regenerate=False,
         )
 
 
@@ -2592,7 +2598,7 @@ def test_bfb_rejects_a_float64_golden_on_replay(tmp_path: Path) -> None:
     cause too rather than failing on a digest mismatch the reader cannot
     attribute.
     """
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="f64_replay",
         build_module=_build_min_linear,
@@ -2607,6 +2613,7 @@ def test_bfb_rejects_a_float64_golden_on_replay(tmp_path: Path) -> None:
             build_input=_build_min_input,
             seed=0,
             run=_f64_output_runner,
+            regenerate=False,
         )
 
 
@@ -2818,7 +2825,7 @@ def test_runner_randomness_is_independent_of_constructor_draws(tmp_path: Path) -
         torch.rand(17)
         return module
 
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="constructor_draws",
         build_module=_build_min_linear,
@@ -2831,6 +2838,7 @@ def test_runner_randomness_is_independent_of_constructor_draws(tmp_path: Path) -
         build_module=build_with_extra_draws,
         build_input=_build_min_input,
         run=_stochastic_runner,
+        regenerate=False,
     )
 
 
@@ -2849,7 +2857,7 @@ def test_bfb_replays_random_and_mutated_inputs(
     tmp_path: Path,
     runner: Callable[[nn.Module, Tensor], Tensor],
 ) -> None:
-    for check in (regenerate_golden, assert_bfb_against_golden):
+    for check in (rewrite_golden, partial(assert_bfb_against_golden, regenerate=False)):
         check(
             golden_dir=tmp_path,
             golden_name="input_lifecycle",
@@ -3021,7 +3029,7 @@ def test_regenerate_failure_keeps_existing_golden(tmp_path: Path) -> None:
         def forward(self, value: Tensor) -> Tensor:
             return value * self.weight
 
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="stable",
         build_module=SmallModule,
@@ -3039,7 +3047,7 @@ def test_regenerate_failure_keeps_existing_golden(tmp_path: Path) -> None:
         return output if calls == 1 else output + 1
 
     with pytest.raises(AssertionError):
-        regenerate_golden(
+        rewrite_golden(
             golden_dir=tmp_path,
             golden_name="stable",
             build_module=SmallModule,
@@ -3196,8 +3204,8 @@ def test_ordered_converts_integer_patterns_to_int64(
     assert ordered.dtype is torch.int64
 
 
-def test_regenerate_golden_persists_requested_seed(tmp_path: Path) -> None:
-    regenerate_golden(
+def test_rewrite_golden_persists_requested_seed(tmp_path: Path) -> None:
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="seeded",
         build_module=_build_min_linear,
@@ -3223,7 +3231,7 @@ def test_bfb_sets_determinism_without_importing_inductor(
         raise AssertionError("bfb called torch.use_deterministic_algorithms")
 
     monkeypatch.setattr(torch, "use_deterministic_algorithms", refuse)
-    for check in (regenerate_golden, assert_bfb_against_golden):
+    for check in (rewrite_golden, partial(assert_bfb_against_golden, regenerate=False)):
         check(
             golden_dir=tmp_path,
             golden_name="no_inductor",
@@ -3256,7 +3264,10 @@ def test_bfb_builds_under_deterministic_algorithms(tmp_path: Path) -> None:
     before = torch.are_deterministic_algorithms_enabled()
     try:
         torch._C._set_deterministic_algorithms(False)
-        for check in (regenerate_golden, assert_bfb_against_golden):
+        for check in (
+            rewrite_golden,
+            partial(assert_bfb_against_golden, regenerate=False),
+        ):
             check(
                 golden_dir=tmp_path,
                 golden_name="deterministic_build",
@@ -3281,7 +3292,7 @@ def _mutate_wide_buffer(module: nn.Module, value: Tensor) -> Tensor:
 
 def test_bfb_rejects_changed_float64_state(tmp_path: Path) -> None:
     with pytest.raises(TypeError, match="float64"):
-        regenerate_golden(
+        rewrite_golden(
             golden_dir=tmp_path,
             golden_name="wide_state",
             build_module=_build_wide_buffer,
@@ -3304,26 +3315,6 @@ def test_bfb_rejects_unrounded_or_complex_state(dtype: torch.dtype) -> None:
         f"bfb golden state[scores] is {dtype}, which is not portable; "
         "narrow computed state before recording it."
     )
-
-
-def test_regenerate_golden_preserves_existing_regenerate_flag(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``regenerate_golden`` restores a caller-set ``--regenerate-b4b``.
-
-    Unconditionally clearing it would silently disable regeneration for later
-    tests in a run launched with ``--regenerate-b4b``.
-    """
-    regenerate.override(monkeypatch, b4b=True)
-    regenerate_golden(
-        golden_dir=tmp_path,
-        golden_name="clean",
-        build_module=_build_min_linear,
-        build_input=_build_min_input,
-        seed=0,
-    )
-    assert regenerate.b4b()
 
 
 def test_assert_equal_handles_tensor_and_non_tensor_mismatches() -> None:
@@ -3446,7 +3437,7 @@ def test_default_runner_reports_exact_non_tensor_error(tmp_path: Path) -> None:
         TypeError,
         match=r"^The default runner requires a module that returns a Tensor\.$",
     ):
-        regenerate_golden(
+        rewrite_golden(
             golden_dir=tmp_path,
             golden_name="non_tensor",
             build_module=NoTensor,
@@ -5324,7 +5315,7 @@ def test_replay_ignores_constructor_sampler_values_and_draw_counts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    regenerate_golden(
+    rewrite_golden(
         golden_dir=tmp_path,
         golden_name="sampler",
         build_module=SampledBuffers,
@@ -5345,6 +5336,7 @@ def test_replay_ignores_constructor_sampler_values_and_draw_counts(
         build_module=SampledBuffers,
         build_input=lambda: torch.arange(12.0).reshape(4, 3),
         buffers=("latent",),
+        regenerate=False,
     )
 
 

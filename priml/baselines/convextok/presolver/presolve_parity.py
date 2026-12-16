@@ -60,11 +60,15 @@ def two_numba_threads() -> Iterator[None]:
 
 @pytest.mark.parametrize("kernels", ["compiled"], indirect=True)
 @pytest.mark.usefixtures("two_numba_threads")
-def test_index_dtypes_share_one_kernel_specialization() -> None:
+def test_index_dtypes_share_one_kernel_specialization(regenerate_golden: bool) -> None:
     """Build states from 32- and 64-bit indices; the state builder compiles once.
 
     Its one signature is recorded as ``presolve_test``'s text golden;
     ``--regenerate-golden`` records it anew.
+
+    Args:
+      regenerate_golden: Rewrite the signature golden instead of asserting it.
+
     """
     # A second specialization of a cached kernel can segfault a later process.
     # ``new_state`` fixes every kernel argument's dtype, so building a small state
@@ -80,6 +84,7 @@ def test_index_dtypes_share_one_kernel_specialization() -> None:
     if len(kernel.signatures) != 1:
         raise ValueError(f"Expected one specialization, got {kernel.signatures}.")
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="new_core_signature",
         rendered=rendered_signature(kernel.signatures[0]),

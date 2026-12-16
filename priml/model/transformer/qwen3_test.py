@@ -81,12 +81,18 @@ def canonical_config() -> Qwen3.Config:
     )
 
 
-def test_qwen3_config_pprint() -> None:
-    assert_pprint_golden(test_file=__file__, name="qwen3", config=canonical_config())
+def test_qwen3_config_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="qwen3",
+        config=canonical_config(),
+    )
 
 
-def test_qwen3_bfb() -> None:
+def test_qwen3_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="qwen3",
         build_module=canonical_config().make,

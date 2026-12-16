@@ -736,8 +736,13 @@ are part of its tested contract:
 from priml.testing.golden import assert_pprint_golden
 
 
-def test_sandwich_config_pprint() -> None:
-    assert_pprint_golden(test_file=__file__, name="sandwich", config=Sandwich.Config())
+def test_sandwich_config_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="sandwich",
+        config=Sandwich.Config(),
+    )
 ```
 
 The harness finalizes the config and forces `hide_default_values=False`, so the
@@ -750,7 +755,10 @@ uv --quiet run --frozen pytest <test_file>::<test_nodeid> --regenerate-golden
 uv --quiet run --frozen pytest <test_file>::<test_nodeid>
 ```
 
-Tensor goldens regenerate with `--regenerate-b4b` instead. Do not call
+Tensor goldens regenerate with `--regenerate-b4b` instead. The fixtures
+`regenerate_golden` and `regenerate_b4b` carry the two flags; pass the one a
+golden reads as `regenerate=`, and `regenerate=False` inside
+`expect_golden_mismatch`. Do not call
 `pformat` manually at the callsite; the harness owns the full finalized
 rendering policy.
 

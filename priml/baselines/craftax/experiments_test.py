@@ -622,7 +622,7 @@ def test_exp014_changes_only_the_budget_and_the_schedules_horizon() -> None:
 
 
 @eager(world=tiny_world)
-def test_exp010s_update_matches_its_golden() -> None:
+def test_exp010s_update_matches_its_golden(regenerate_golden: bool) -> None:
     """exp010's learner at test size from portable weights, one update, frozen.
 
     Adam behind the global clip over one minibatch of 4 agents' rollouts of 3
@@ -654,7 +654,12 @@ def test_exp010s_update_matches_its_golden() -> None:
         f"parameter {parameter} {digest(value)}"
         for parameter, value in step.model.named_parameters()
     ]
-    assert_golden(test_file=__file__, name="exp010_tiny", lines=lines)
+    assert_golden(
+        test_file=__file__,
+        name="exp010_tiny",
+        lines=lines,
+        regenerate=regenerate_golden,
+    )
 
 
 def test_exp013_keeps_exp010s_setup_around_the_q_learner() -> None:
@@ -1255,19 +1260,34 @@ def test_the_q_learning_loops_defaults_finalize_and_print_without_a_warning() ->
 # Only the two reference baselines and the headline recipe carry a config golden.
 # Every other fork is pinned by its delta test against a parent that has one, and
 # each stack's class defaults by its tiny bit-for-bit golden or a stated config.
-def test_exp000_matches_its_golden_config() -> None:
+def test_exp000_matches_its_golden_config(regenerate_golden: bool) -> None:
     """Pin the whole finalized ``exp000`` as readable text, every default shown."""
-    assert_pprint_golden(test_file=__file__, name="exp000", config=exp000())
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=exp000(),
+    )
 
 
-def test_exp010_matches_its_golden_config() -> None:
+def test_exp010_matches_its_golden_config(regenerate_golden: bool) -> None:
     """Pin the whole finalized ``exp010`` as readable text, every default shown."""
-    assert_pprint_golden(test_file=__file__, name="exp010", config=exp010())
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp010",
+        config=exp010(),
+    )
 
 
-def test_exp003_matches_its_golden_config() -> None:
+def test_exp003_matches_its_golden_config(regenerate_golden: bool) -> None:
     """Pin the whole finalized ``exp003`` as readable text, every default shown."""
-    assert_pprint_golden(test_file=__file__, name="exp003", config=exp003())
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp003",
+        config=exp003(),
+    )
 
 
 # Training a recipe at test size is its learner's golden's: exp010's here, exp012's in

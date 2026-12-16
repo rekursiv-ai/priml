@@ -174,6 +174,7 @@ def test_checkpoint_width_must_match_the_configured_features(
 def test_native_qwen_replays_pooled_states_at_every_precision(
     tiny_checkpoint: FrozenQwen.Config,
     dtype: torch.dtype,
+    regenerate_b4b: bool,
 ) -> None:
     tiny_checkpoint.layers = [0, 1, 2, 4]
     tiny_checkpoint.attention_kernel = SdpaNaive.Config()
@@ -202,6 +203,7 @@ def test_native_qwen_replays_pooled_states_at_every_precision(
         _CWD / "testdata" / "encoder.pt",
         prefix=prefix,
         record={f"{prefix}pool": torch.stack(pools)},
+        regenerate=regenerate_b4b,
     )
 
 

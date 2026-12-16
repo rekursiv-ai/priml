@@ -14,6 +14,9 @@ from priml.baselines.craftax.world_model.batch import pack_windows
 from priml.baselines.craftax.world_model.engine import Engine
 from priml.baselines.craftax.world_model.schema import done_id
 from priml.baselines.craftax.world_model.testing import (
+    FakeGraph,
+    FakeStream,
+    ScriptedCuda,
     _seeded_tiny_model,
     context_features,
     context_reference,
@@ -215,6 +218,101 @@ def test_context_reference_equals_each_windows_own_features() -> None:
     # One window packed alone versus two packed together: the padded batch
     # reduces in another order, as context_test.py's replay comparisons allow.
     torch.testing.assert_close(got[0, 1], want[0], rtol=0, atol=2e-6)
+
+
+def test_a_fake_graph_logs_each_replay_and_reruns_what_it_captured() -> None:
+    log: list[str] = []
+    graph = FakeGraph(log, 2)
+    assert (graph.captures, graph.raw_cuda_graph_exec()) == (0, 0x9002)
+    with pytest.raises(AssertionError, match="replayed without a captured body"):
+        graph.replay()
+    ran: list[int] = []
+    graph.run = partial(ran.append, 7)
+    graph.replay()
+    assert (log, ran) == (["replay 2", "replay 2"], [7])
+
+
+def test_a_fake_stream_logs_its_waits_and_refuses_to_synchronize() -> None:
+    log: list[str] = []
+    side, main = FakeStream(log, "side"), FakeStream(log, "main")
+    side.wait_stream(main)
+    assert log == ["side waits main"]
+    assert (side.cuda_stream, side.priority_range()) == (0, (0, -5))
+    with pytest.raises(AssertionError, match="waited on a stream"):
+        side.synchronize()
+
+
+def test_scripted_cuda_records_each_call_in_its_role() -> None:
+    generator = torch.Generator().manual_seed(4)
+    cuda = ScriptedCuda(generator=generator)
+    calls = cuda.calls()
+    device = torch.device("cpu")
+    assert calls.default_generator(device) is generator
+    assert cuda.devices == [device]
+    side = calls.new_stream(device, -1)
+    main = calls.current_stream(device)
+    assert (side.name, main.name) == ("side", "main")
+    main.wait_stream(side)
+    first, second = calls.new_graph(), calls.new_graph()
+    assert cuda.graphs == [first, second]
+    assert (first.index, second.index) == (0, 1)
+    with calls.device(device), calls.stream(side):
+        pass
+    assert cuda.log == [
+        "side on cpu at -1",
+        "main waits side",
+        "enter cpu",
+        "enter side",
+        "exit side",
+        "exit cpu",
+    ]
+
+
+def test_scripted_cuda_fails_every_call_a_graphed_step_never_makes() -> None:
+    calls = ScriptedCuda(generator=torch.Generator()).calls()
+    unexpected = "unexpected CUDA call: "
+    with pytest.raises(AssertionError, match=f"{unexpected}graph_pool_handle"):
+        calls.new_pool()
+    with pytest.raises(AssertionError, match=f"{unexpected}pool of graph 3"):
+        calls.graph_pool(FakeGraph([], 3))
+    with pytest.raises(AssertionError, match=f"{unexpected}synchronize cpu"):
+        calls.synchronize(torch.device("cpu"))
+    with pytest.raises(AssertionError, match=f"{unexpected}libcuda"):
+        calls.driver()
+    with pytest.raises(AssertionError, match=rf"{unexpected}cfunc void\(\)"):
+        calls.compile_launcher("void()")
+
+
+def test_a_scripted_capture_runs_its_body_and_restores_the_engines_state() -> None:
+    generator = torch.Generator().manual_seed(4)
+    cuda = ScriptedCuda(generator=generator)
+    calls = cuda.calls()
+    graph, side = calls.new_graph(), calls.new_stream(torch.device("cpu"), 0)
+    with calls.graph(graph, None, side, "thread_local"):
+        torch.rand(2, generator=generator)
+    engine = Engine(tiny_model(small_schema()), rows=2, t_max=8, generator=generator)
+    cuda.engine = engine
+    length = engine.state.length.clone()
+    with calls.graph(graph, None, side, "global"):
+        engine.state.length.add_(3)
+    assert torch.equal(engine.state.length, length)
+    assert graph.captures == 2
+    assert cuda.log[-2:] == [
+        "capture 0 on side thread_local",
+        "capture 0 on side global",
+    ]
+    first, second = cuda.generator_at_capture
+    assert not torch.equal(first, second)
+    with (
+        pytest.raises(ValueError, match="Expected pool is None"),
+        calls.graph(graph, object(), side, "global"),
+    ):
+        pass
+    with (
+        pytest.raises(ValueError, match="Expected stream is not None"),
+        calls.graph(graph, None, None, "global"),
+    ):
+        pass
 
 
 if __name__ == "__main__":

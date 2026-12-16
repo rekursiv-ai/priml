@@ -327,6 +327,7 @@ def test_step_honors_the_shared_schedule_budget_horizons(field: str) -> None:
 )
 def test_three_training_epochs_match_golden(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
+    regenerate_b4b: bool,
 ) -> None:
     cfg = small_network(model_type)
     with host_agnostic_numerics(), PinnedRandom() as pins:
@@ -361,6 +362,7 @@ def test_three_training_epochs_match_golden(
         _CWD / "testdata" / f"{model_type.__name__.lower()}.pt",
         prefix="train/",
         record={f"train/{key}": value for key, value in actual.items()},
+        regenerate=regenerate_b4b,
     )
     assert step.global_step == 3
 

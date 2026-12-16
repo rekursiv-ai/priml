@@ -36,9 +36,14 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-def test_exp000_config_is_complete_and_hermetic() -> None:
+def test_exp000_config_is_complete_and_hermetic(regenerate_golden: bool) -> None:
     config = exp000()
-    assert_pprint_golden(test_file=__file__, name="exp000", config=config)
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=config,
+    )
     config = config.finalize()
     assert config.device == "cuda"
     assert config.working_dir == Path("/opt/scratch/runs/casmi2026/exp000")
@@ -69,7 +74,12 @@ def test_exp000_config_is_complete_and_hermetic() -> None:
     assert config.ice.batch_size == 96
     assert config.glacier.batch_size == 32
     assert config.ice.chunk_jobs == config.glacier.chunk_jobs == 3000
-    assert_pprint_golden(test_file=__file__, name="exp000", config=config)
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=config,
+    )
 
 
 def test_exp000_pins_every_released_checkpoint_and_simulator_asset() -> None:
@@ -140,8 +150,13 @@ def test_training_protocol_is_explicit_and_separate_from_released_checkpoints(
     assert config.loop.eval_stop_on_time_limit is False
 
 
-def test_train_exp000_config_pprint() -> None:
-    assert_pprint_golden(test_file=__file__, name="train_exp000", config=train_exp000())
+def test_train_exp000_config_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="train_exp000",
+        config=train_exp000(),
+    )
 
 
 def test_exp001_changes_only_the_declared_peak_cap() -> None:

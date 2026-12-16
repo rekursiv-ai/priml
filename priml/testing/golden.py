@@ -27,7 +27,6 @@ import math
 import os
 import re
 import tempfile
-import threading
 import traceback
 import zlib
 
@@ -39,7 +38,6 @@ from treekle import from_plain
 import torch
 
 from priml.math.seed import get_rng_state
-from priml.testing import regenerate
 from priml.testing.eager_dispatch import EagerDispatchMode
 
 
@@ -269,6 +267,7 @@ def assert_pprint_golden(
     config: Maker[object],
     normalize: Callable[[str], str] = str,
     width: int = 80,
+    regenerate: bool,
 ) -> None:
     """Assert a config's full finalized pprint matches its test-local golden.
 
@@ -281,6 +280,7 @@ def assert_pprint_golden(
       config: Config to finalize and render with every field visible.
       normalize: Maps rendered text to its host-independent form.
       width: Maximum line width of the render.
+      regenerate: Rewrite the golden; the ``regenerate_golden`` fixture.
 
     Raises:
       AssertionError: The golden was missing, or the render differs; the
@@ -298,7 +298,7 @@ def assert_pprint_golden(
         + "\n",
     )
     missing = not golden.exists()
-    if missing or regenerate.golden():
+    if missing or regenerate:
         golden.parent.mkdir(parents=True, exist_ok=True)
         golden.write_bytes(rendered.encode())
     if missing:
@@ -321,7 +321,13 @@ def assert_pprint_golden(
     )
 
 
-def assert_text_golden(*, test_file: str, name: str, rendered: str) -> None:
+def assert_text_golden(
+    *,
+    test_file: str,
+    name: str,
+    rendered: str,
+    regenerate: bool,
+) -> None:
     """Assert rendered text matches its test-local golden.
 
     A missing golden is written, then raises for inspection;
@@ -331,6 +337,7 @@ def assert_text_golden(*, test_file: str, name: str, rendered: str) -> None:
       test_file: ``__file__`` of the owning test module.
       name: Golden filename without its extension.
       rendered: Snapshot text without a trailing newline.
+      regenerate: Rewrite the golden; the ``regenerate_golden`` fixture.
 
     Raises:
       AssertionError: The golden was missing, or ``rendered`` differs from it.
@@ -338,7 +345,7 @@ def assert_text_golden(*, test_file: str, name: str, rendered: str) -> None:
     """
     golden = Path(test_file).resolve().parent / "testdata" / f"{name}.txt"
     missing = not golden.exists()
-    if missing or regenerate.golden():
+    if missing or regenerate:
         golden.parent.mkdir(parents=True, exist_ok=True)
         _ = golden.write_text(rendered + "\n", encoding="utf-8")
     if missing:
@@ -559,7 +566,10 @@ def tensor_bits_equal(a: Tensor, b: Tensor) -> bool:
 
 @contextmanager
 def expect_golden_mismatch(match: str | Pattern[str]) -> Generator[None]:
-    """Require a matching golden assertion failure without regeneration.
+    """Require a matching golden assertion failure inside the block.
+
+    The assertion inside passes ``regenerate=False``, so the comparison cannot
+    rewrite the golden it is meant to fail.
 
     Args:
       match: Regular expression matched against the assertion message.
@@ -569,18 +579,22 @@ def expect_golden_mismatch(match: str | Pattern[str]) -> Generator[None]:
 
     """
     mismatch = False
-    with regenerate.suppressed():
-        try:
-            yield
-        except AssertionError as error:
-            if not re.search(match, str(error)):
-                raise
-            mismatch = True
+    try:
+        yield
+    except AssertionError as error:
+        if not re.search(match, str(error)):
+            raise
+        mismatch = True
     if not mismatch:
         raise AssertionError("Expected a golden mismatch, but the comparison passed.")
 
 
-def assert_tensor_golden(path: Path, record: Mapping[str, Tensor]) -> None:
+def assert_tensor_golden(
+    path: Path,
+    record: Mapping[str, Tensor],
+    *,
+    regenerate: bool,
+) -> None:
     """Require ``record`` to equal the tensor golden at ``path``.
 
     A missing golden is written and the call fails, forcing review before the
@@ -589,13 +603,14 @@ def assert_tensor_golden(path: Path, record: Mapping[str, Tensor]) -> None:
     Args:
       path: The ``.pt`` golden.
       record: Flat name-to-tensor record.
+      regenerate: Rewrite the golden; the ``regenerate_b4b`` fixture.
 
     Raises:
       AssertionError: The golden was missing, or ``record`` differs from it.
 
     """
     missing = not path.is_file()
-    if missing or regenerate.b4b():
+    if missing or regenerate:
         path.parent.mkdir(parents=True, exist_ok=True)
         write_tensors(path, record)
     if missing:
@@ -609,6 +624,8 @@ def assert_tensor_golden_part(
     path: Path,
     prefix: str,
     record: Mapping[str, Tensor],
+    *,
+    regenerate: bool,
 ) -> None:
     """Require ``record`` to equal the keys under ``prefix`` of the golden at ``path``.
 
@@ -622,6 +639,7 @@ def assert_tensor_golden_part(
       path: The ``.pt`` golden.
       prefix: The part's key prefix, ending in ``/``.
       record: The part; every key starts with ``prefix``.
+      regenerate: Rewrite the part; the ``regenerate_b4b`` fixture.
 
     Raises:
       ValueError: A key of ``record`` lies outside ``prefix``.
@@ -633,11 +651,11 @@ def assert_tensor_golden_part(
         raise ValueError(f"Golden part {prefix} holds keys outside it: {outside}.")
     path.parent.mkdir(parents=True, exist_ok=True)
     with locked_directory(path.parent):
-        current = read_tensors(path) if path.is_file() else {}
-        part = {k: v for k, v in current.items() if k.startswith(prefix)}
+        existing = read_tensors(path) if path.is_file() else {}
+        part = {k: v for k, v in existing.items() if k.startswith(prefix)}
         missing = not part
-        if missing or regenerate.b4b():
-            kept = {k: v for k, v in current.items() if not k.startswith(prefix)}
+        if missing or regenerate:
+            kept = {k: v for k, v in existing.items() if not k.startswith(prefix)}
             write_tensors(path, kept | dict(record))
             part = dict(record)
     if missing:
@@ -654,8 +672,8 @@ def assert_tensor_golden_part(
 def locked_directory(directory: Path) -> Generator[None]:
     """Hold an exclusive lock on ``directory`` for the block, across processes.
 
-    The holder may take it again inside the block: a regeneration that holds a
-    golden directory's lock mints parts into it under that same lock.
+    Not reentrant: ``flock`` locks per open file, so taking it again inside the
+    block waits on the outer hold forever.
 
     Args:
       directory: An existing directory, typically a golden's; it is not created.
@@ -664,33 +682,12 @@ def locked_directory(directory: Path) -> Generator[None]:
       nothing: Control, with the lock held.
 
     """
-    key = directory.resolve()
-    held = _held_directories.paths
-    if key in held:
-        yield
-        return
-    descriptor = os.open(key, os.O_RDONLY)
+    descriptor = os.open(directory, os.O_RDONLY)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
-        held.add(key)
-        try:
-            yield
-        finally:
-            held.discard(key)
+        yield
     finally:
         os.close(descriptor)
-
-
-class _HeldDirectories(threading.local):
-    """The directories this thread holds :func:`locked_directory` on."""
-
-    def __init__(self) -> None:
-        self.paths: set[Path] = set()
-
-
-# ``flock`` locks per open file, so a second descriptor in the same thread would wait
-# on the first forever; each thread's held directories are taken only once.
-_held_directories: Final = _HeldDirectories()
 
 
 def stored(value: Tensor) -> Tensor:

@@ -323,7 +323,7 @@ def test_seed_and_epoch_are_distinct_named_stream_inputs(dataset_dir: Path) -> N
     )
 
 
-def test_augmentation_preserves_original_outputs_and_rng() -> None:
+def test_augmentation_preserves_original_outputs_and_rng(regenerate_b4b: bool) -> None:
     """Preserve paired augmentation and the generator's subsequent draws."""
     grid = torch.arange(2 * 4).reshape(2, 4) % 11
     record: dict[str, Tensor] = {}
@@ -344,7 +344,11 @@ def test_augmentation_preserves_original_outputs_and_rng() -> None:
             (2,),
             generator=generator,
         )
-    assert_tensor_golden(_CWD / "testdata" / "augmentation.pt", record)
+    assert_tensor_golden(
+        _CWD / "testdata" / "augmentation.pt",
+        record,
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_augmentation_uses_the_dataset_spec() -> None:

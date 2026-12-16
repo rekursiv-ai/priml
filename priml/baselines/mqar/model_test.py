@@ -63,13 +63,17 @@ def _record() -> dict[str, Tensor]:
     return record
 
 
-def test_initialization_and_forward_match_the_golden() -> None:
+def test_initialization_and_forward_match_the_golden(regenerate_b4b: bool) -> None:
     """Pin OUR initialization and forward on the tiny model, bit for bit.
 
     Minted from this code after ``scripts/zoology_parity.py`` proved it equal
     to Zoology's at full size; this test compares with that snapshot only.
     """
-    assert_tensor_golden(_CWD / "testdata" / "model.pt", _record())
+    assert_tensor_golden(
+        _CWD / "testdata" / "model.pt",
+        _record(),
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_the_golden_detects_a_one_ulp_change() -> None:
@@ -80,7 +84,7 @@ def test_the_golden_detects_a_one_ulp_change() -> None:
         torch.full_like(weight, math.inf),
     )
     with expect_golden_mismatch("backbone.norm_out.weight"):
-        assert_tensor_golden(_CWD / "testdata" / "model.pt", record)
+        assert_tensor_golden(_CWD / "testdata" / "model.pt", record, regenerate=False)
 
 
 def _block(depth: int) -> Block.Config:

@@ -14,9 +14,9 @@ platform's libm.
 from __future__ import annotations
 
 from concurrent.futures import Future
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import nullcontext
 from dataclasses import fields, replace
-from functools import cache, partial
+from functools import cache
 from typing import TYPE_CHECKING, cast, override
 
 import copy
@@ -31,6 +31,7 @@ import numpy as np
 import pytest
 import torch
 
+from priml.baselines.craftax.accelerator import HostAccelerator, accelerator
 from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.env import StallCap, WorldPool
 from priml.baselines.craftax.experiments import exp000
@@ -48,6 +49,8 @@ from priml.baselines.craftax.rollout import (
 from priml.baselines.craftax.testing import (
     FakeEnv,
     SmokeWeights,
+    StoppingAccelerator,
+    WaitedError,
     assert_golden,
     digest,
     fp32,
@@ -103,6 +106,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
     from pathlib import Path
 
+    from priml.baselines.craftax.accelerator import DeviceContext, Replay
     from priml.baselines.craftax.rollout import RolloutStorage
     from priml.train.custom_types import TrainStepOutput
 
@@ -1934,7 +1938,10 @@ def _half_rate(base: float, *, step: int, total_steps: int) -> float:
     return base / 2
 
 
-def test_the_tiny_steps_epoch_matches_its_golden(tmp_path: Path) -> None:
+def test_the_tiny_steps_epoch_matches_its_golden(
+    tmp_path: Path,
+    regenerate_golden: bool,
+) -> None:
     """The tiny step's epoch from portable seed-73 masters, frozen on every host.
 
     The whole pipeline in its torch forms: the boot rollout, the learner's
@@ -1948,7 +1955,12 @@ def test_the_tiny_steps_epoch_matches_its_golden(tmp_path: Path) -> None:
     config.train_budget_steps = 1
     with host_agnostic_pipeline():
         lines = _train_out(_from_portable_masters(config, tmp_path))
-    assert_golden(test_file=__file__, name="train_step_tiny", lines=lines)
+    assert_golden(
+        test_file=__file__,
+        name="train_step_tiny",
+        lines=lines,
+        regenerate=regenerate_golden,
+    )
 
 
 def test_a_checkpoint_loaded_into_a_step_that_moved_on_trains_as_it_did() -> None:
@@ -1983,18 +1995,17 @@ def test_a_checkpoint_loaded_into_a_step_that_moved_on_trains_as_it_did() -> Non
         assert torch.equal(ours, theirs), index
 
 
-def test_captured_learner_epochs_train_as_the_eager_ones(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """On CUDA's path: one eager warmup, each slot's next epoch captured, then replays.
+def test_captured_learner_epochs_train_as_the_eager_ones() -> None:
+    """On an accelerator that captures: one eager warmup, each slot's next epoch captured.
 
-    Every epoch runs on the learner stream and waits for it alone. A capture
-    records the epoch without training, and its replay trains, so the four
-    epochs' losses and Muon's state are the eager run's bit for bit.
+    Every rollout waits on the device first; every epoch runs on the learner
+    stream and waits for it alone. A capture records the epoch without
+    training, and its replay trains, so the four epochs' losses and Muon's
+    state are the eager run's bit for bit.
     """
-    step = _train_step(_four_epochs())
-    cuda = _FakeCuda(step)
-    cuda.install(monkeypatch, step)
+    config = _four_epochs()
+    config.accelerator = PartialConfig(_ScriptedAccelerator)
+    step = _train_step(config)
     try:
         losses = [step.train_step()["model"] for _ in range(4)]
     finally:
@@ -2005,34 +2016,40 @@ def test_captured_learner_epochs_train_as_the_eager_ones(
     assert len(actual) == len(expected)
     for index, (ours, theirs) in enumerate(zip(actual, expected, strict=True)):
         assert torch.equal(ours, theirs), index
-    assert cuda.events == [
+    assert isinstance(step.accelerator, _ScriptedAccelerator)
+    assert step.accelerator.events == [
+        "wait device",
+        "wait device",
         "enter",
-        "synchronize",
+        "synchronize stream",
+        "wait device",
         "enter",
-        "capture 0 into pool 1 thread_local",
+        "capture 0 into pool 1",
         "replay 0",
-        "synchronize",
+        "synchronize stream",
+        "wait device",
         "enter",
-        "capture 1 into pool 1 thread_local",
+        "capture 1 into pool 1",
         "replay 1",
-        "synchronize",
+        "synchronize stream",
         "enter",
         "replay 0",
-        "synchronize",
+        "synchronize stream",
     ]
 
 
-def test_a_load_drops_the_captured_epochs_and_recaptures_in_a_new_pool(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_load_drops_the_captured_epochs_and_recaptures_in_a_new_pool() -> None:
     """Epoch 1's checkpoint, loaded after both slots captured: epochs 2 and 3 again.
 
-    The load waits the learner stream on the device's, drops both graphs and
-    takes a fresh pool; each slot's next epoch is captured anew into it.
+    The load drops both graphs and releases their pool, then orders the learner
+    stream after the device's; each slot's next epoch is captured anew into a
+    new pool.
     """
-    step = _train_step(_four_epochs())
-    cuda = _FakeCuda(step)
-    cuda.install(monkeypatch, step)
+    config = _four_epochs()
+    config.accelerator = PartialConfig(_ScriptedAccelerator)
+    step = _train_step(config)
+    accelerated = step.accelerator
+    assert isinstance(accelerated, _ScriptedAccelerator)
     try:
         step.train_step()
         saved = io.BytesIO()
@@ -2040,10 +2057,10 @@ def test_a_load_drops_the_captured_epochs_and_recaptures_in_a_new_pool(
         for _ in range(2):
             step.train_step()
         assert len(step._graphs) == 2
-        cuda.events.clear()
+        accelerated.events.clear()
         step.load_state_dict(_read(saved))
         assert step._graphs == {}
-        assert cuda.events == ["wait current cpu"]
+        assert accelerated.events == ["release graphs", "follow device"]
         losses = [step.train_step()["model"] for _ in range(2)]
     finally:
         step.close()
@@ -2052,42 +2069,51 @@ def test_a_load_drops_the_captured_epochs_and_recaptures_in_a_new_pool(
         zip(losses, expected_losses[1:3], strict=True),
     ):
         assert torch.equal(ours, theirs), index
-    assert cuda.events == [
-        "wait current cpu",
+    assert accelerated.events == [
+        "release graphs",
+        "follow device",
+        "wait device",
         "enter",
-        "capture 2 into pool 2 thread_local",
+        "capture 2 into pool 2",
         "replay 2",
-        "synchronize",
+        "synchronize stream",
+        "wait device",
         "enter",
-        "capture 3 into pool 2 thread_local",
+        "capture 3 into pool 2",
         "replay 3",
-        "synchronize",
+        "synchronize stream",
     ]
 
 
-def test_a_cuda_rollout_launches_after_the_device_lands_the_weight_copies(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    step = _train_step()
-    events: list[str] = []
-    collect = step.rollout.collect
+def test_a_rollout_launches_after_the_step_waits_on_its_device() -> None:
+    """The wait comes after the weight copies and before the launch.
 
-    def collect_after(slot: int) -> RolloutStorage:
-        events.append(f"collect {slot}")
-        return collect(slot)
-
-    # Optional as torch's is: the CUDA cleanup fixture calls it bare while faked.
-    def synchronize(device: torch.device | None = None) -> None:
-        events.append(f"synchronize {device}")
-
-    monkeypatch.setattr(step.rollout, "collect", collect_after)
-    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
-    monkeypatch.setattr(step, "device", torch.device("cuda"))
+    A wait that stops the step shows where it falls: the actor already holds
+    the learner's weights, and no rollout is in flight.
+    """
+    config = _quick(tiny_train_step())
+    config.accelerator = PartialConfig(StoppingAccelerator)
+    step = _train_step(config)
+    pairs = list(zip(step.actor.parameters(), step.model.parameters(), strict=True))
     try:
-        step._boot()
+        assert not all(torch.equal(actor, learner) for actor, learner in pairs)
+        with pytest.raises(WaitedError) as waited:
+            step._boot()
+        assert waited.value.device == step.device
+        assert step._pending is None
+        assert all(torch.equal(actor, learner) for actor, learner in pairs)
     finally:
         step.close()
-    assert events == ["synchronize cuda", "collect 0"]
+
+
+def test_the_step_chooses_its_accelerator_from_its_device_by_default() -> None:
+    assert CraftaxTrainStep.Config().accelerator == PartialConfig(accelerator)
+    step = _train_step()
+    try:
+        assert isinstance(step.accelerator, HostAccelerator)
+        assert step.accelerator.device == step.device
+    finally:
+        step.close()
 
 
 def _four_epochs() -> CraftaxTrainStep.Config:
@@ -2118,118 +2144,57 @@ def _eager_four_epochs() -> tuple[list[Tensor], list[Tensor]]:
     return losses, _masters_and_momentum(step)
 
 
-class _FakeStream:
-    """The learner stream, recording its waits."""
+class _ScriptedReplay[T]:
+    """A captured epoch that ran nothing: each replay runs it, as a graph's replay trains."""
 
-    def __init__(self, events: list[str]) -> None:
-        self.events = events
-
-    def synchronize(self) -> None:
-        self.events.append("synchronize")
-
-    def wait_stream(self, stream: str) -> None:
-        self.events.append(f"wait {stream}")
-
-
-class _FakeGraph:
-    """A CUDA graph whose replay runs the learner epochs captured into it."""
-
-    def __init__(self, events: list[str], index: int) -> None:
+    def __init__(self, events: list[str], index: int, run: Callable[[], T]) -> None:
         self.events = events
         self.index = index
-        self.captured: list[Callable[[], None]] = []
+        self.run = run
 
-    def replay(self) -> None:
+    def replay(self) -> T:
         self.events.append(f"replay {self.index}")
-        for run in self.captured:
-            run()
+        return self.run()
 
 
-class _FakeCuda:
-    """Record the step's CUDA calls on the CPU, in one event list.
+class _ScriptedAccelerator(HostAccelerator):
+    """An accelerator that captures, on the host, recording its calls in one event list."""
 
-    A capture runs no epoch: it hands back zeros shaped as the last eager
-    epoch's outputs, and its graph's replay trains and writes the results into
-    them, as a real graph replays into the outputs it captured.
-    """
+    captures = True
 
-    def __init__(self, step: CraftaxTrainStep) -> None:
+    def __init__(self, device: torch.device) -> None:
+        super().__init__(device)
         self.events: list[str] = []
-        self.stream = _FakeStream(self.events)
-        self.graphs: list[_FakeGraph] = []
-        self.pools = 0
-        self.capturing: _FakeGraph | None = None
-        self._eager = step._learn_epoch
-        self._template: tuple[Tensor, dict[str, Tensor]] | None = None
+        self.graphs = 0
+        self.pool = 1
 
-    def install(self, monkeypatch: pytest.MonkeyPatch, step: CraftaxTrainStep) -> None:
-        monkeypatch.setattr(torch.cuda, "CUDAGraph", self.new_graph)
-        monkeypatch.setattr(torch.cuda, "graph", self.graph)
-        monkeypatch.setattr(torch.cuda, "stream", self.enter)
-        monkeypatch.setattr(torch.cuda, "graph_pool_handle", self.pool)
-        monkeypatch.setattr(torch.cuda, "current_stream", self.current_stream)
-        monkeypatch.setattr(step, "_learn_epoch", self.learn)
-        monkeypatch.setattr(step, "_stream", self.stream)
-        monkeypatch.setattr(step, "_pool", self.pool())
+    @override
+    def synchronize(self) -> None:
+        self.events.append("wait device")
 
-    def new_graph(self) -> _FakeGraph:
-        graph = _FakeGraph(self.events, len(self.graphs))
-        self.graphs.append(graph)
-        return graph
-
-    @contextmanager
-    def graph(
-        self,
-        graph: _FakeGraph,
-        *,
-        pool: int,
-        stream: _FakeStream,
-        capture_error_mode: str,
-    ) -> Generator[None]:
-        assert stream is self.stream
-        self.events.append(
-            f"capture {graph.index} into pool {pool} {capture_error_mode}",
-        )
-        self.capturing = graph
-        try:
-            yield
-        finally:
-            self.capturing = None
-
-    def enter(self, stream: _FakeStream) -> AbstractContextManager[None]:
-        assert stream is self.stream
+    @override
+    def stream(self) -> DeviceContext:
         self.events.append("enter")
         return nullcontext()
 
-    def pool(self) -> int:
-        self.pools += 1
-        return self.pools
+    @override
+    def synchronize_stream(self) -> None:
+        self.events.append("synchronize stream")
 
-    def current_stream(self, device: torch.device) -> str:
-        return f"current {device}"
+    @override
+    def follow_device(self) -> None:
+        self.events.append("follow device")
 
-    def learn(self, storage: RolloutStorage) -> tuple[Tensor, dict[str, Tensor]]:
-        if self.capturing is None:
-            self._template = self._eager(storage)
-            return self._template
-        assert self._template is not None
-        losses, metrics = self._template
-        outputs = (
-            torch.zeros_like(losses),
-            {name: torch.zeros_like(value) for name, value in metrics.items()},
-        )
-        self.capturing.captured.append(partial(self._replay, storage, outputs))
-        return outputs
+    @override
+    def capture[T](self, run: Callable[[], T]) -> Replay[T]:
+        self.events.append(f"capture {self.graphs} into pool {self.pool}")
+        self.graphs += 1
+        return _ScriptedReplay(self.events, self.graphs - 1, run)
 
-    def _replay(
-        self,
-        storage: RolloutStorage,
-        outputs: tuple[Tensor, dict[str, Tensor]],
-    ) -> None:
-        losses, metrics = self._eager(storage)
-        outputs[0].copy_(losses)
-        for name, value in metrics.items():
-            outputs[1][name].copy_(value)
+    @override
+    def release_graphs(self) -> None:
+        self.events.append("release graphs")
+        self.pool += 1
 
 
 @pytest.mark.gpu_triton
@@ -2263,7 +2228,10 @@ def exp009_step() -> Generator[CraftaxTrainStep]:
             step.close()
 
 
-def test_exp009s_epoch_matches_its_golden(exp009_step: CraftaxTrainStep) -> None:
+def test_exp009s_epoch_matches_its_golden(
+    exp009_step: CraftaxTrainStep,
+    regenerate_golden: bool,
+) -> None:
     """exp009 at test size from the policy's own init under torch seed 0, frozen.
 
     From scratch, so the golden moves with the init's draws: their order,
@@ -2273,7 +2241,12 @@ def test_exp009s_epoch_matches_its_golden(exp009_step: CraftaxTrainStep) -> None
     """
     lines = ["# from-scratch: the policy's own init under torch seed 0"]
     lines += _epochs(exp009_step)
-    assert_golden(test_file=__file__, name="train_step_exp009_tiny", lines=lines)
+    assert_golden(
+        test_file=__file__,
+        name="train_step_exp009_tiny",
+        lines=lines,
+        regenerate=regenerate_golden,
+    )
 
 
 def _from_portable_masters(

@@ -34,16 +34,18 @@ from priml.testing.triton_interpreter import triton_interpreter
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-def test_embedding_config_pprint() -> None:
+def test_embedding_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="embedding",
         config=Embedding.Config(2, 4),
     )
 
 
-def test_embedding_bfb() -> None:
+def test_embedding_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="embedding",
         build_module=Embedding.Config(2, 4).make,
@@ -201,18 +203,20 @@ def test_a_multi_hot_embedding_is_as_wide_as_its_layout() -> None:
     assert config.channels_concat == 3 * 2 + 2
 
 
-def test_multi_hot_embedding_config_pprint() -> None:
+def test_multi_hot_embedding_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="multi_hot_embedding",
         config=_small_layout(),
     )
 
 
-def test_multi_hot_embedding_bfb() -> None:
+def test_multi_hot_embedding_bfb(regenerate_b4b: bool) -> None:
     config = _small_layout()
     config.dtype = torch.float32
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="multi_hot_embedding",
         build_module=config.make,

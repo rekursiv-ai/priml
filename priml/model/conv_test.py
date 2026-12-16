@@ -166,16 +166,18 @@ def test_transpose_zero_output_fan_in_preserves_native_empty_draws() -> None:
         assert torch.equal(native.bias, reference.bias)
 
 
-def test_conv1d_config_pprint() -> None:
+def test_conv1d_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="conv1d",
         config=Conv1d.Config(2, channels_out=3),
     )
 
 
-def test_conv1d_bfb() -> None:
+def test_conv1d_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="conv1d",
         build_module=lambda: Conv1d.Config(2, channels_out=3).make(),
@@ -184,12 +186,18 @@ def test_conv1d_bfb() -> None:
     )
 
 
-def test_conv2d_config_pprint() -> None:
-    assert_pprint_golden(test_file=__file__, name="conv2d", config=Conv2d.Config(2, 3))
+def test_conv2d_config_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="conv2d",
+        config=Conv2d.Config(2, 3),
+    )
 
 
-def test_conv2d_bfb() -> None:
+def test_conv2d_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="conv2d",
         build_module=lambda: Conv2d.Config(2, 3).make(),
@@ -198,12 +206,18 @@ def test_conv2d_bfb() -> None:
     )
 
 
-def test_conv3d_config_pprint() -> None:
-    assert_pprint_golden(test_file=__file__, name="conv3d", config=Conv3d.Config(2, 3))
+def test_conv3d_config_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="conv3d",
+        config=Conv3d.Config(2, 3),
+    )
 
 
-def test_conv3d_bfb() -> None:
+def test_conv3d_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="conv3d",
         build_module=lambda: Conv3d.Config(2, 3).make(),

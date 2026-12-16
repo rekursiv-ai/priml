@@ -60,8 +60,9 @@ class _LearnedRotary(nn.Module):
         return factors.cos(), factors.sin()
 
 
-def test_self_attention_config_pprint() -> None:
+def test_self_attention_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="self_attention",
         config=Attention.Config(channels_in=16, num_heads=2, channels_head=8),
@@ -1260,8 +1261,9 @@ def test_self_attention_kernel_injection():
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
-def test_self_attention_bfb(device: str) -> None:
+def test_self_attention_bfb(device: str, regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="self_attention",
         build_module=lambda: (

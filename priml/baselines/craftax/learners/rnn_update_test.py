@@ -424,7 +424,7 @@ def test_captured_epochs_resume_exactly_on_the_gpu() -> None:
 
 
 @eager(world=tiny_world)
-def test_exp012s_update_matches_its_golden() -> None:
+def test_exp012s_update_matches_its_golden(regenerate_golden: bool) -> None:
     """exp012 at test size from portable seed-73 weights, one update, frozen.
 
     exp012's recipe -- its GRU, shuffled trajectories and Adam -- on a GRU of
@@ -474,7 +474,12 @@ def test_exp012s_update_matches_its_golden() -> None:
         f"weight {name} {digest(value)}"
         for name, value in step.model.named_parameters()
     ]
-    assert_golden(test_file=__file__, name="train_step_exp012_tiny", lines=lines)
+    assert_golden(
+        test_file=__file__,
+        name="train_step_exp012_tiny",
+        lines=lines,
+        regenerate=regenerate_golden,
+    )
 
 
 # Returns the ``TorchPPO.Config.LOSS_NAMES`` terms, the total differentiable: the

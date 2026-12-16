@@ -65,9 +65,10 @@ Usage::
 
     from priml.testing.bfb import assert_bfb_against_golden
 
-    def test_mymodule_bfb() -> None:
+    def test_mymodule_bfb(regenerate_b4b: bool) -> None:
         cfg = MyModule.Config(channels=8, num_layers=1)
         assert_bfb_against_golden(
+            regenerate=regenerate_b4b,
             golden_dir=Path(__file__).parent.resolve() / "testdata",
             golden_name="mymodule_min",
             build_module=lambda: cfg.make(),
@@ -117,6 +118,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -141,7 +143,6 @@ import torch
 
 from priml.math.numeric import fixed_pairwise_sum
 from priml.math.probability import weyl_randn
-from priml.testing import regenerate
 from priml.testing.eager_dispatch import EagerDispatchMode
 from priml.testing.golden import pack, tensor_bits_equal, unpack
 
@@ -195,81 +196,83 @@ class _TorchProcessState:
 # absorbs its last-bit error like any other upcast op. In-place samplers
 # (``normal_``/``uniform_``/``bernoulli_``) already carry a tensor argument and
 # need no naming.
-_EXACT_F32_OPS: Final[dict[str, str]] = {
-    "add": "arith",
-    "add_": "arith",
-    "sub": "arith",
-    "sub_": "arith",
-    "mul": "arith",
-    "mul_": "arith",
-    "div": "arith",
-    "div_": "arith",
-    "neg": "arith",
-    "abs": "arith",
-    "clamp": "arith",
-    "clamp_min": "arith",
-    "clamp_max": "arith",
-    "sign": "arith",
-    "maximum": "arith",
-    "minimum": "arith",
-    "ge": "compare",
-    "gt": "compare",
-    "lt": "compare",
-    "le": "compare",
-    "eq": "compare",
-    "ne": "compare",
-    "where": "compare",
-    "argmax": "compare",
-    "argmin": "compare",
-    "isnan": "compare",
-    "isinf": "compare",
-    "t": "movement",
-    "transpose": "movement",
-    "view": "movement",
-    "_unsafe_view": "movement",
-    "reshape": "movement",
-    "_reshape_alias": "movement",
-    "unsqueeze": "movement",
-    "squeeze": "movement",
-    "permute": "movement",
-    "expand": "movement",
-    "as_strided": "movement",
-    "select": "movement",
-    "slice": "movement",
-    "narrow": "movement",
-    "split": "movement",
-    "split_with_sizes": "movement",
-    "unbind": "movement",
-    "chunk": "movement",
-    "cat": "movement",
-    "stack": "movement",
-    "flatten": "movement",
-    "clone": "movement",
-    "contiguous": "movement",
-    "copy_": "movement",
-    "set_": "movement",
-    "detach": "movement",
-    "_to_copy": "movement",
-    "to": "movement",
-    "fill_": "movement",
-    "zero_": "movement",
-    "empty_like": "movement",
-    "zeros_like": "movement",
-    "ones_like": "movement",
-    "new_empty": "movement",
-    "new_empty_strided": "movement",
-    "new_zeros": "movement",
-    "new_ones": "movement",
-    "embedding": "movement",
-    "index": "movement",
-    "index_select": "movement",
-    "gather": "movement",
-    "masked_fill": "movement",
-    "masked_fill_": "movement",
-    "masked_select": "movement",
-    "select_backward": "movement",
-    "slice_backward": "movement",
-}
+_EXACT_F32_OPS: Final[MappingProxyType[str, str]] = MappingProxyType(
+    {
+        "add": "arith",
+        "add_": "arith",
+        "sub": "arith",
+        "sub_": "arith",
+        "mul": "arith",
+        "mul_": "arith",
+        "div": "arith",
+        "div_": "arith",
+        "neg": "arith",
+        "abs": "arith",
+        "clamp": "arith",
+        "clamp_min": "arith",
+        "clamp_max": "arith",
+        "sign": "arith",
+        "maximum": "arith",
+        "minimum": "arith",
+        "ge": "compare",
+        "gt": "compare",
+        "lt": "compare",
+        "le": "compare",
+        "eq": "compare",
+        "ne": "compare",
+        "where": "compare",
+        "argmax": "compare",
+        "argmin": "compare",
+        "isnan": "compare",
+        "isinf": "compare",
+        "t": "movement",
+        "transpose": "movement",
+        "view": "movement",
+        "_unsafe_view": "movement",
+        "reshape": "movement",
+        "_reshape_alias": "movement",
+        "unsqueeze": "movement",
+        "squeeze": "movement",
+        "permute": "movement",
+        "expand": "movement",
+        "as_strided": "movement",
+        "select": "movement",
+        "slice": "movement",
+        "narrow": "movement",
+        "split": "movement",
+        "split_with_sizes": "movement",
+        "unbind": "movement",
+        "chunk": "movement",
+        "cat": "movement",
+        "stack": "movement",
+        "flatten": "movement",
+        "clone": "movement",
+        "contiguous": "movement",
+        "copy_": "movement",
+        "set_": "movement",
+        "detach": "movement",
+        "_to_copy": "movement",
+        "to": "movement",
+        "fill_": "movement",
+        "zero_": "movement",
+        "empty_like": "movement",
+        "zeros_like": "movement",
+        "ones_like": "movement",
+        "new_empty": "movement",
+        "new_empty_strided": "movement",
+        "new_zeros": "movement",
+        "new_ones": "movement",
+        "embedding": "movement",
+        "index": "movement",
+        "index_select": "movement",
+        "gather": "movement",
+        "masked_fill": "movement",
+        "masked_fill_": "movement",
+        "masked_select": "movement",
+        "select_backward": "movement",
+        "slice_backward": "movement",
+    },
+)
 
 # These arithmetic factories can have no tensor operand to identify their dtype.
 # Integer arange stays native; uniform rand already produces identical bytes.
@@ -479,6 +482,7 @@ def assert_bfb_against_golden[InputT](
     seed: int = 0,
     run: Callable[[nn.Module, InputT], Tensor] | None = None,
     buffers: tuple[str, ...] = (),
+    regenerate: bool,
 ) -> None:
     """Assert that running ``module(input)`` reproduces the saved golden.
 
@@ -520,6 +524,7 @@ def assert_bfb_against_golden[InputT](
         ``module(input)`` for tensor inputs, ``module(**input)`` for
         dict inputs, and ``module(*input)`` for tuple inputs.
       buffers: Randomly initialized buffer names included in the deterministic fill.
+      regenerate: Rewrite the golden; the ``regenerate_b4b`` fixture.
 
     """
     state = _capture_torch_process_state()
@@ -536,12 +541,13 @@ def assert_bfb_against_golden[InputT](
                 seed=seed,
                 run=_default_runner if run is None else run,
                 buffers=buffers,
+                regenerate=regenerate,
             )
     finally:
         _restore_torch_process_state(state)
 
 
-def regenerate_golden[InputT](
+def rewrite_golden[InputT](
     *,
     golden_dir: Path,
     golden_name: str,
@@ -566,7 +572,7 @@ def regenerate_golden[InputT](
       buffers: Randomly initialized buffer names included in the deterministic fill.
 
     """
-    with regenerate.forced(), suppress(_MissingGoldenError):
+    with suppress(_MissingGoldenError):
         assert_bfb_against_golden(
             golden_dir=golden_dir,
             golden_name=golden_name,
@@ -575,6 +581,7 @@ def regenerate_golden[InputT](
             seed=seed,
             run=run,
             buffers=buffers,
+            regenerate=True,
         )
 
 
@@ -1562,12 +1569,16 @@ def _add_(self: Tensor, other: Tensor, *, alpha: float) -> Tensor:
     return self.copy_(self + other * alpha)
 
 
-_UNFUSED_UPDATES: Final[dict[object, Callable[..., Tensor]]] = {
-    torch.ops.aten.lerp_.Scalar: _lerp_scalar_,
-    torch.ops.aten.addcmul_.default: _addcmul_,
-    torch.ops.aten.addcdiv_.default: _addcdiv_,
-    torch.ops.aten.add_.Tensor: _add_,
-}
+_UNFUSED_UPDATES: Final[MappingProxyType[object, Callable[..., Tensor]]] = (
+    MappingProxyType(
+        {
+            torch.ops.aten.lerp_.Scalar: _lerp_scalar_,
+            torch.ops.aten.addcmul_.default: _addcmul_,
+            torch.ops.aten.addcdiv_.default: _addcdiv_,
+            torch.ops.aten.add_.Tensor: _add_,
+        },
+    )
+)
 
 
 # The references promote mixed dtypes and broadcast; the updates do neither, so any
@@ -1869,12 +1880,13 @@ def _assert_bfb[InputT](
     seed: int,
     run: Callable[[nn.Module, InputT], Tensor],
     buffers: tuple[str, ...] = (),
+    regenerate: bool,
 ) -> None:
     """Mint or replay a golden; the caller holds ``host_agnostic_numerics``."""
     golden_dir.mkdir(parents=True, exist_ok=True)
     golden_path = golden_dir / f"{golden_name}.pt"
     missing = not golden_path.exists()
-    if missing or regenerate.b4b():
+    if missing or regenerate:
         # The candidate belongs to the destination filesystem and is cleaned
         # up on every exit. Publish only after the complete replay succeeds.
         with tempfile.TemporaryDirectory(

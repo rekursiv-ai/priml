@@ -89,7 +89,11 @@ def rendered(corpora: Path, length: int, *, seed: int = 42) -> str:
 
 # Below, at, and above 4096, where the repeats and the solved example change.
 @pytest.mark.parametrize("golden", ["cwe_1024", "cwe_4096", "cwe_4200"])
-def test_every_sample_matches_the_golden(golden: str, corpora: Path) -> None:
+def test_every_sample_matches_the_golden(
+    golden: str,
+    corpora: Path,
+    regenerate_golden: bool,
+) -> None:
     """Pin OUR cwe samples, and the search's path, as text.
 
     Minted from this code after ``scripts/ruler_parity.py --smoke`` proved
@@ -98,6 +102,7 @@ def test_every_sample_matches_the_golden(golden: str, corpora: Path) -> None:
     task, length = golden.rsplit("_", 1)
     assert task in synthetic()
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name=golden,
         rendered=rendered(corpora, int(length)),
@@ -107,6 +112,7 @@ def test_every_sample_matches_the_golden(golden: str, corpora: Path) -> None:
 def test_the_golden_detects_another_seed(corpora: Path) -> None:
     with expect_golden_mismatch("changed"):
         assert_text_golden(
+            regenerate=False,
             test_file=__file__,
             name="cwe_1024",
             rendered=rendered(corpora, 1024, seed=43),

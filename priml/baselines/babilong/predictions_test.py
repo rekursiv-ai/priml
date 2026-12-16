@@ -118,7 +118,10 @@ def test_model_results_fill_missing_files_and_skip_empty_configurations(
     assert (named, tasks, lengths) == ({"a": [[100.0]]}, ["qa11"], ["0k"])
 
 
-def test_scores_of_every_task_match_the_golden(tmp_path: Path) -> None:
+def test_scores_of_every_task_match_the_golden(
+    tmp_path: Path,
+    regenerate_golden: bool,
+) -> None:
     """Each task's rows scored, its file's accuracy, and the table they make.
 
     The outputs cover each rule: a label from the question ignored, a second
@@ -150,6 +153,7 @@ def test_scores_of_every_task_match_the_golden(tmp_path: Path) -> None:
     results, tasks, lengths = model_results(paths, ["cfg_yes", "cfg_no"])
     rendered["table"] = results_table(results, tasks, lengths)
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="predictions",
         rendered=json.dumps(rendered, indent=1),

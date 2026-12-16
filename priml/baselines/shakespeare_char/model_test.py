@@ -123,7 +123,7 @@ def test_the_model_propagates_width_and_dropout_into_its_blocks() -> None:
     )
 
 
-def test_initialization_and_forward_match_the_golden() -> None:
+def test_initialization_and_forward_match_the_golden(regenerate_b4b: bool) -> None:
     """Pin OUR initialization and forward on the tiny model, bit for bit.
 
     Minted from this code after ``scripts/nanogpt_parity.py`` proved it equal to
@@ -136,7 +136,11 @@ def test_initialization_and_forward_match_the_golden() -> None:
         record = {name: p.detach().clone() for name, p in model.named_parameters()}
         with torch.inference_mode():
             record["logits"] = model(weyl_randint(0, VOCAB, (BATCH, LENGTH)))
-    assert_tensor_golden(_CWD / "testdata" / "model.pt", record)
+    assert_tensor_golden(
+        _CWD / "testdata" / "model.pt",
+        record,
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_the_golden_detects_a_one_ulp_change() -> None:
@@ -151,7 +155,7 @@ def test_the_golden_detects_a_one_ulp_change() -> None:
         torch.full_like(record["norm_out.weight"], math.inf),
     )
     with expect_golden_mismatch("norm_out.weight"):
-        assert_tensor_golden(_CWD / "testdata" / "model.pt", record)
+        assert_tensor_golden(_CWD / "testdata" / "model.pt", record, regenerate=False)
 
 
 def test_initialization_is_gpt2_s() -> None:

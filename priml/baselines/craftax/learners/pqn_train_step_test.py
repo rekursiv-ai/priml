@@ -18,11 +18,12 @@ import io
 import math
 import re
 
-from configgle import Fig
+from configgle import Fig, PartialConfig
 
 import pytest
 import torch
 
+from priml.baselines.craftax.accelerator import HostAccelerator, accelerator
 from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.env import CraftaxEnv, WorldPool
 from priml.baselines.craftax.experiments import exp013
@@ -32,14 +33,11 @@ from priml.baselines.craftax.learners.pqn_train_step import (
     CraftaxPQNTrainStep,
 )
 from priml.baselines.craftax.policies.pqn import EpsilonGreedy, GreedySampler
-from priml.baselines.craftax.rollout import (
-    PhiloxSampler,
-    Rollout,
-    RolloutStorage,
-    TorchPhiloxSampler,
-)
+from priml.baselines.craftax.rollout import PhiloxSampler, TorchPhiloxSampler
 from priml.baselines.craftax.testing import (
     FakeEnv,
+    StoppingAccelerator,
+    WaitedError,
     assert_golden,
     digest,
     fp32,
@@ -429,44 +427,29 @@ def test_collection_does_not_update_the_running_statistics() -> None:
         assert not step.model.training
 
 
-def test_a_cuda_step_synchronizes_its_device_before_replaying(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The learner's updates must land before the actor's replay reads the weights."""
-    events: list[str] = []
-    replay = Rollout.collect
+def test_a_step_waits_on_its_device_before_replaying() -> None:
+    """The learner's updates must land before the actor's replay reads the weights.
 
-    def synchronize(device: torch.device | None = None) -> None:
-        events.append(f"synchronize {device}")
-
-    def recorded(rollout: Rollout, slot: int) -> RolloutStorage:
-        events.append("replay")
-        # The replay and the scoring after it run where the step's tensors live.
-        step.device = torch.device("cpu")
-        return replay(rollout, slot)
-
-    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
-    monkeypatch.setattr(Rollout, "collect", recorded)
-    with _step() as step:
-        step.device = torch.device("cuda")
-
-        rollout = step.collect()
-
-        assert events == ["synchronize cuda", "replay"]
-        assert rollout.q_values.shape == (HORIZON, ENVS, ACTIONS)
-
-
-def test_a_cpu_step_does_not_synchronize(monkeypatch: pytest.MonkeyPatch) -> None:
-    synchronized: list[torch.device | None] = []
-
-    def synchronize(device: torch.device | None = None) -> None:
-        synchronized.append(device)
-
-    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
+    A wait that stops the step shows where it falls: no replay has drawn yet.
+    """
+    config = _config()
+    config.accelerator = PartialConfig(StoppingAccelerator)
+    with _step(config) as step:
+        draws = step.rollout.state_dict(slot=0)["draws"].clone()
+        with pytest.raises(WaitedError) as waited:
+            step.collect()
+        assert waited.value.device == step.device
+        assert torch.equal(step.rollout.state_dict(slot=0)["draws"], draws)
     with _step() as step:
         step.collect()
+        assert not torch.equal(step.rollout.state_dict(slot=0)["draws"], draws)
 
-    assert synchronized == []
+
+def test_the_step_chooses_its_accelerator_from_its_device_by_default() -> None:
+    assert CraftaxPQNTrainStep.Config().accelerator == PartialConfig(accelerator)
+    with _step() as step:
+        assert isinstance(step.accelerator, HostAccelerator)
+        assert step.accelerator.device == step.device
 
 
 def test_the_loss_is_half_the_mean_squared_error_of_the_taken_actions() -> None:
@@ -725,7 +708,7 @@ def test_an_evaluation_plays_greedily_and_changes_nothing_training_reads() -> No
 
 
 @eager(world=tiny_world)
-def test_the_tiny_steps_update_matches_its_golden() -> None:
+def test_the_tiny_steps_update_matches_its_golden(regenerate_golden: bool) -> None:
     """exp013's step at test size from torch seed 0, its first update frozen on every host.
 
     The whole update on the real game by exp013's rules: the epsilon-greedy
@@ -751,7 +734,12 @@ def test_the_tiny_steps_update_matches_its_golden() -> None:
             f"final {name} {digest(value)}"
             for name, value in step.model.state_dict().items()
         ]
-    assert_golden(test_file=__file__, name="train_step_exp013_tiny", lines=lines)
+    assert_golden(
+        test_file=__file__,
+        name="train_step_exp013_tiny",
+        lines=lines,
+        regenerate=regenerate_golden,
+    )
 
 
 @pytest.mark.gpu_triton

@@ -370,9 +370,10 @@ class _EndpointTrajectory(nn.Module):
 # Marked: it pins exp022's eight distinct layers through three updates at the
 # narrowest width they build at; its 0.4 s on x86 is the op-by-op bitwise replay.
 @pytest.mark.compute_training
-def test_exp022_three_updates_match_portable_golden() -> None:
+def test_exp022_three_updates_match_portable_golden(regenerate_b4b: bool) -> None:
     """Pin the CPU reference model and optimizer interaction across three updates."""
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="exp022",
         build_module=_EndpointTrajectory,
@@ -850,8 +851,9 @@ def test_the_selector_is_comparable_not_a_closure() -> None:
     assert nanochat_optimizer() == nanochat_optimizer()
 
 
-def test_the_optimizer_recipe_matches_its_golden() -> None:
+def test_the_optimizer_recipe_matches_its_golden(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="nanochat_optimizer",
         config=nanochat_optimizer(),
@@ -918,7 +920,7 @@ class _SmokeSteps(nn.Module):
 # Marked: an end-to-end freeze of three recipe updates at four channels; its 0.4 s
 # on x86 is the op-by-op bitwise replay, not the model's size.
 @pytest.mark.compute_training
-def test_three_steps_bfb() -> None:
+def test_three_steps_bfb(regenerate_b4b: bool) -> None:
     """Freeze three optimizer steps of the recipe, end to end.
 
     The forward test artifacts in ``model_test`` freeze one pass. This freezes
@@ -941,6 +943,7 @@ def test_three_steps_bfb() -> None:
         return module(batch, clock)
 
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="three_steps",
         build_module=_SmokeSteps,

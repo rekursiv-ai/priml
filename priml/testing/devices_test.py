@@ -22,7 +22,6 @@ import pytest
 import torch
 
 from priml.cost import MixedDeviceError
-from priml.testing import regenerate
 from priml.testing.devices import (
     DeviceOnly,
     OnCuda,
@@ -632,9 +631,9 @@ def test_device_only_names_the_meta_device_by_default() -> None:
 
 @pytest.mark.gpu_torch_cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-def test_the_gpu_saved_fixture_is_minted_on_a_gpu() -> None:
+def test_the_gpu_saved_fixture_is_minted_on_a_gpu(regenerate_b4b: bool) -> None:
     """Writes the fixture when missing or under ``--regenerate-b4b``, else checks it."""
-    if regenerate.b4b() or not GPU_SAVED.is_file():
+    if regenerate_b4b or not GPU_SAVED.is_file():
         torch.save({"weight": torch.arange(6.0, device="cuda").view(2, 3)}, GPU_SAVED)
 
     assert saved_locations(GPU_SAVED) == {"cuda:0"}

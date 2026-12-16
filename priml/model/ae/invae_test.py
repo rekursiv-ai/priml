@@ -80,8 +80,9 @@ def _round_trip(module: nn.Module, image: Tensor) -> Tensor:
     return torch.cat([latent.flatten(), module.decode(latent).flatten()])
 
 
-def test_invae_round_trip_bfb() -> None:
+def test_invae_round_trip_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_TESTDATA,
         golden_name="invae",
         build_module=lambda: tiny().make(),
@@ -551,8 +552,13 @@ def test_round_trip_places_its_forward() -> None:
     assert_forward_placed(tiny().make(), _image(), round_trip)
 
 
-def test_invae_config_pprint() -> None:
-    assert_pprint_golden(test_file=__file__, name="invae_config", config=INVAE.Config())
+def test_invae_config_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="invae_config",
+        config=INVAE.Config(),
+    )
 
 
 def test_config_needs_a_half_for_its_latent_shape() -> None:

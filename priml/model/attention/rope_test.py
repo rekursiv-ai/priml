@@ -47,8 +47,17 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
         ("rope_mixed", RoPEMixed.Config(8)),
     ],
 )
-def test_rope_config_pprint(name: str, config: Fig[object]) -> None:
-    assert_pprint_golden(test_file=__file__, name=name, config=config)
+def test_rope_config_pprint(
+    name: str,
+    config: Fig[object],
+    regenerate_golden: bool,
+) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name=name,
+        config=config,
+    )
 
 
 def test_rope_1d():
@@ -702,8 +711,10 @@ def test_frequency_table_bfb(
     frequencies: GeometricFrequencies.Config
     | HuggingFaceFrequencies.Config
     | YarnScaling.Config,
+    regenerate_b4b: bool,
 ) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name=name,
         build_module=lambda: RoPE.Config(2, frequencies=frequencies).make().to(device),
@@ -736,8 +747,9 @@ def test_rope_traces_and_places_its_factors(config: RoPE.Config) -> None:
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
-def test_rope_bfb(device: str) -> None:
+def test_rope_bfb(device: str, regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="rope",
         build_module=lambda: RoPE.Config(2).make().to(device),
@@ -748,11 +760,12 @@ def test_rope_bfb(device: str) -> None:
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
-def test_rope_mixed_bfb(device: str) -> None:
+def test_rope_mixed_bfb(device: str, regenerate_b4b: bool) -> None:
     config = RoPEMixed.Config(2)
     config.num_heads = 2
     config.learnable = True
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="rope_mixed",
         build_module=lambda: config.make().to(device),

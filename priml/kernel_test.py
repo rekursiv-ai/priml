@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from importlib import import_module
 from types import FunctionType
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+import threading
+
 import pytest
 import torch
 
-from priml.kernel import jit_kernel, require_power_of_two
+from priml.kernel import jit_kernel, registered_once, require_power_of_two
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from triton import language
 else:
     from wrapt import lazy_import
@@ -77,6 +83,46 @@ def test_a_launch_size_must_be_a_positive_power_of_two() -> None:
     for size in (0, -2, 6):
         with pytest.raises(ValueError, match=f"num_warps .* not {size}"):
             require_power_of_two(block=8, num_warps=size)
+
+
+def test_a_registration_runs_once_per_arguments_whatever_the_threads() -> None:
+    """Threads that ask together get the one registration; other arguments, their own."""
+    made: list[str] = []
+    registered = registered_once(partial(_register, made, threading.Event()))
+    barrier = threading.Barrier(4)
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        results = list(workers.map(_after(barrier, registered), ["a"] * 4))
+    assert made == ["a"]
+    assert all(result is results[0] for result in results)
+    assert registered("b") == ["b"]
+    assert registered("a") is results[0]
+    assert made == ["a", "b"]
+
+
+def _register(made: list[str], crowded: threading.Event, name: str) -> list[str]:
+    """Register ``name``; hold the first call until four have entered, or 50 ms pass."""
+    made.append(name)
+    if len(made) == 4:
+        crowded.set()
+    crowded.wait(timeout=0.05)
+    return [name]
+
+
+def _after(
+    barrier: threading.Barrier,
+    registered: Callable[[str], list[str]],
+) -> Callable[[str], list[str]]:
+    """Return ``registered``, called only once every thread has reached ``barrier``."""
+    return partial(_waited, barrier, registered)
+
+
+def _waited(
+    barrier: threading.Barrier,
+    registered: Callable[[str], list[str]],
+    name: str,
+) -> list[str]:
+    barrier.wait()
+    return registered(name)
 
 
 def _twice_triton(x: language.tensor) -> language.tensor:

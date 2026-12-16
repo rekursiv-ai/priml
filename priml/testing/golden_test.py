@@ -25,7 +25,7 @@ import pytest
 import torch
 
 from priml.model.linear import Linear
-from priml.testing import golden, regenerate
+from priml.testing import golden
 from priml.testing.golden import (
     NativeDraws,
     PinnedDropout,
@@ -62,12 +62,6 @@ if TYPE_CHECKING:
     from types import CodeType, FrameType
 
     from torch import Tensor
-
-
-@pytest.fixture(autouse=True)
-def compare_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Assert, not regenerate, whatever flags this run was started with."""
-    regenerate.override(monkeypatch, golden=False, b4b=False)
 
 
 class _DefaultsOnly:
@@ -136,6 +130,7 @@ def test_assert_pprint_golden_reads_full_finalized_config(tmp_path: Path) -> Non
         test_file=str(test_file),
         name="example",
         config=_Example.Config(),
+        regenerate=False,
     )
 
     assert "inherited=7" in path.read_text(encoding="utf-8")
@@ -156,6 +151,7 @@ def test_assert_pprint_golden_pins_rendering_policy(
         test_file=str(test_file),
         name="example",
         config=_Example.Config(),
+        regenerate=False,
     )
 
     assert spy.kwargs == {
@@ -182,6 +178,7 @@ def test_assert_pprint_golden_renders_at_the_requested_width(
         name="example",
         config=_Example.Config(),
         width=81,
+        regenerate=False,
     )
 
     assert spy.kwargs["width"] == 81
@@ -201,6 +198,7 @@ def test_assert_pprint_golden_normalizes_rendered_text(tmp_path: Path) -> None:
         name="example",
         config=_Example.Config(),
         normalize=str.upper,
+        regenerate=False,
     )
 
 
@@ -212,6 +210,7 @@ def test_assert_pprint_golden_writes_full_unchanged_defaults(tmp_path: Path) -> 
             test_file=str(test_file),
             name="defaults",
             config=_DefaultsOnly.Config(),
+            regenerate=False,
         )
 
     rendered = (tmp_path / "nested" / "testdata" / "defaults.txt").read_text(
@@ -235,6 +234,7 @@ def test_assert_pprint_golden_reports_mismatch_without_rewriting(
             test_file=str(test_file),
             name="example",
             config=_Example.Config(),
+            regenerate=False,
         )
 
     assert str(exc_info.value) == (
@@ -272,24 +272,22 @@ def test_assert_pprint_golden_rejects_mismatch_under_optimized_python(
             test_file=str(test_file),
             name="example",
             config=_Example.Config(),
+            regenerate=False,
         )
 
 
-def test_assert_pprint_golden_regenerates_under_the_flag(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
+def test_assert_pprint_golden_regenerates_under_the_flag(tmp_path: Path) -> None:
     test_file = tmp_path / "owner_test.py"
     testdata = tmp_path / "testdata"
     testdata.mkdir()
     path = testdata / "example.txt"
     path.write_text("stale\n", encoding="utf-8")
-    regenerate.override(monkeypatch, golden=True)
 
     assert_pprint_golden(
         test_file=str(test_file),
         name="example",
         config=_Example.Config(),
+        regenerate=True,
     )
 
     assert "inherited=7" in path.read_text(encoding="utf-8")
@@ -301,14 +299,24 @@ def test_assert_text_golden_reads_testdata(tmp_path: Path) -> None:
     testdata.mkdir()
     (testdata / "example.txt").write_text("value\n", encoding="utf-8")
 
-    assert_text_golden(test_file=str(test_file), name="example", rendered="value")
+    assert_text_golden(
+        test_file=str(test_file),
+        name="example",
+        rendered="value",
+        regenerate=False,
+    )
 
 
 def test_assert_text_golden_regenerates_missing_then_fails(tmp_path: Path) -> None:
     test_file = tmp_path / "owner_test.py"
 
     with pytest.raises(AssertionError, match="Missing golden regenerated"):
-        assert_text_golden(test_file=str(test_file), name="example", rendered="value")
+        assert_text_golden(
+            test_file=str(test_file),
+            name="example",
+            rendered="value",
+            regenerate=False,
+        )
 
     assert (tmp_path / "testdata" / "example.txt").read_text() == "value\n"
 
@@ -318,7 +326,12 @@ def test_assert_text_golden_creates_missing_ancestor_directories(
 ) -> None:
     test_file = tmp_path / "absent" / "owner_test.py"
     with pytest.raises(AssertionError, match="Missing golden regenerated"):
-        assert_text_golden(test_file=str(test_file), name="example", rendered="value")
+        assert_text_golden(
+            test_file=str(test_file),
+            name="example",
+            rendered="value",
+            regenerate=False,
+        )
     assert (tmp_path / "absent" / "testdata" / "example.txt").read_text() == "value\n"
 
 
@@ -331,7 +344,12 @@ def test_assert_text_golden_fails_a_changed_render_as_an_assertion(
     (testdata / "example.txt").write_text("value\n", encoding="utf-8")
 
     with pytest.raises(AssertionError) as error:
-        assert_text_golden(test_file=str(test_file), name="example", rendered="other")
+        assert_text_golden(
+            test_file=str(test_file),
+            name="example",
+            rendered="other",
+            regenerate=False,
+        )
     assert str(error.value) == (
         "example changed; read the diff, then rerun with --regenerate-golden "
         "if the change is intended."
@@ -341,14 +359,13 @@ def test_assert_text_golden_fails_a_changed_render_as_an_assertion(
 def _mint_then_signal(path: Path, done: threading.Event) -> None:
     """Mint a golden part, then set ``done``."""
     with contextlib.suppress(AssertionError):
-        assert_tensor_golden_part(path, "a/", {"a/x": torch.tensor([1.0])})
+        assert_tensor_golden_part(
+            path,
+            "a/",
+            {"a/x": torch.tensor([1.0])},
+            regenerate=False,
+        )
     done.set()
-
-
-def _lock_twice(directory: Path, done: threading.Event) -> None:
-    """Hold ``directory``'s lock, take it again inside, then set ``done``."""
-    with golden.locked_directory(directory), golden.locked_directory(directory):
-        done.set()
 
 
 def _torn_save(obj: object, f: Path) -> None:
@@ -699,44 +716,48 @@ def test_mismatches_compares_conjugate_and_negative_views_by_value() -> None:
     assert mismatches({"y": imaginary}, {"y": values.imag}) == ["y: 2/2 differ"]
 
 
-def test_assert_tensor_golden_mints_missing_then_compares(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_assert_tensor_golden_mints_missing_then_compares(tmp_path: Path) -> None:
     path = tmp_path / "testdata" / "g.pt"
     record = _record()
     with pytest.raises(AssertionError, match="Missing golden minted"):
-        assert_tensor_golden(path, record)
-    assert_tensor_golden(path, record)
+        assert_tensor_golden(path, record, regenerate=False)
+    assert_tensor_golden(path, record, regenerate=False)
     changed = {**record, "d": torch.tensor(2.5, dtype=torch.float64)}
     with pytest.raises(AssertionError, match="1 mismatches"):
-        assert_tensor_golden(path, changed)
-    regenerate.override(monkeypatch, b4b=True)
-    assert_tensor_golden(path, changed)
+        assert_tensor_golden(path, changed, regenerate=False)
+    assert_tensor_golden(path, changed, regenerate=True)
     assert torch.equal(read_tensors(path)["d"], changed["d"])
 
 
 def test_a_golden_part_is_minted_once_then_replayed_and_regenerated(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A missing part mints and fails; a stored one replays; a regen keeps the rest."""
     path = tmp_path / "nested" / "testdata" / "golden.pt"
     first = {"a/x": torch.tensor([1.0, 2.0]), "a/z": torch.tensor([0])}
     with pytest.raises(AssertionError, match=r"^Missing golden part a/ minted in "):
-        assert_tensor_golden_part(path, "a/", first)
-    assert_tensor_golden_part(path, "a/", first)
+        assert_tensor_golden_part(path, "a/", first, regenerate=False)
+    assert_tensor_golden_part(path, "a/", first, regenerate=False)
     with pytest.raises(AssertionError, match=r"^Missing golden part b/"):
-        assert_tensor_golden_part(path, "b/", {"b/y": torch.tensor([3])})
+        assert_tensor_golden_part(
+            path,
+            "b/",
+            {"b/y": torch.tensor([3])},
+            regenerate=False,
+        )
     assert read_tensors(path).keys() == {"a/x", "a/z", "b/y"}
     changed = {"a/x": torch.tensor([1.0, 5.0]), "a/z": torch.tensor([1])}
     report = r"^2 mismatches:\na/x: 1/2 differ\na/z: 1/1 differ$"
     with pytest.raises(AssertionError, match=report):
-        assert_tensor_golden_part(path, "a/", changed)
+        assert_tensor_golden_part(path, "a/", changed, regenerate=False)
     with pytest.raises(ValueError, match=r"^Golden part a/ holds keys outside it"):
-        assert_tensor_golden_part(path, "a/", {"b/y": torch.tensor([3])})
-    regenerate.override(monkeypatch, b4b=True)
-    assert_tensor_golden_part(path, "a/", changed)
+        assert_tensor_golden_part(
+            path,
+            "a/",
+            {"b/y": torch.tensor([3])},
+            regenerate=False,
+        )
+    assert_tensor_golden_part(path, "a/", changed, regenerate=True)
     record = read_tensors(path)
     assert record.keys() == {"a/x", "a/z", "b/y"}
     assert torch.equal(record["a/x"], changed["a/x"])
@@ -752,11 +773,10 @@ def test_a_failed_rewrite_leaves_the_golden_as_it_was(
     path = tmp_path / "g.pt"
     write_tensors(path, {"a/x": torch.tensor([1.0])})
     monkeypatch.setattr(torch, "save", _torn_save)
-    regenerate.override(monkeypatch, b4b=True)
     rewrite = (
-        functools.partial(assert_tensor_golden_part, path, "a/")
+        functools.partial(assert_tensor_golden_part, path, "a/", regenerate=True)
         if part
-        else functools.partial(assert_tensor_golden, path)
+        else functools.partial(assert_tensor_golden, path, regenerate=True)
     )
     with pytest.raises(OSError, match=r"^torn$"):
         rewrite({"a/x": torch.tensor([2.0])})
@@ -783,29 +803,6 @@ def test_a_directory_lock_leaves_no_file_another_user_could_own(tmp_path: Path) 
     assert list(tmp_path.iterdir()) == []
 
 
-def test_a_directory_lock_held_again_by_its_holder_does_not_deadlock(
-    tmp_path: Path,
-) -> None:
-    done = threading.Event()
-    nested = threading.Thread(target=_lock_twice, args=(tmp_path, done), daemon=True)
-    nested.start()
-    nested.join(timeout=2)
-    assert done.is_set()
-
-
-def test_a_directory_lock_still_excludes_another_thread_while_nested(
-    tmp_path: Path,
-) -> None:
-    path = tmp_path / "g.pt"
-    done = threading.Event()
-    writer = threading.Thread(target=_mint_then_signal, args=(path, done), daemon=True)
-    with golden.locked_directory(tmp_path), golden.locked_directory(tmp_path):
-        writer.start()
-        assert not done.wait(0.05)
-    writer.join(timeout=5)
-    assert done.is_set()
-
-
 def test_a_directory_lock_excludes_a_second_holder(tmp_path: Path) -> None:
     with golden.locked_directory(tmp_path):
         descriptor = os.open(tmp_path, os.O_RDONLY)
@@ -816,25 +813,21 @@ def test_a_directory_lock_excludes_a_second_holder(tmp_path: Path) -> None:
             os.close(descriptor)
 
 
-def test_expect_golden_mismatch_blocks_regeneration(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_expect_golden_mismatch_blocks_regeneration(tmp_path: Path) -> None:
     path = tmp_path / "testdata" / "g.pt"
     original = _record()
     changed = {**original, "d": torch.tensor(2.5, dtype=torch.float64)}
     with pytest.raises(AssertionError, match="Missing golden minted"):
-        assert_tensor_golden(path, original)
+        assert_tensor_golden(path, original, regenerate=False)
     before = path.read_bytes()
 
-    regenerate.override(monkeypatch, b4b=True)
-    assert_tensor_golden(path, changed)
+    assert_tensor_golden(path, changed, regenerate=True)
     assert path.read_bytes() != before
 
     write_tensors(path, original)
     before = path.read_bytes()
     with expect_golden_mismatch(match=r"1 mismatches"):
-        assert_tensor_golden(path, changed)
+        assert_tensor_golden(path, changed, regenerate=False)
     assert path.read_bytes() == before
 
 
@@ -842,7 +835,7 @@ def test_expect_golden_mismatch_requires_the_message_to_match(tmp_path: Path) ->
     path = tmp_path / "testdata" / "g.pt"
     record = _record()
     with pytest.raises(AssertionError, match="Missing golden minted"):
-        assert_tensor_golden(path, record)
+        assert_tensor_golden(path, record, regenerate=False)
     with (
         pytest.raises(AssertionError, match="different failure"),
         expect_golden_mismatch(match=r"1 mismatches"),
@@ -861,20 +854,25 @@ def test_expect_golden_mismatch_fails_when_the_comparison_passes() -> None:
         pass
 
 
-def test_assert_text_golden_overwrites_only_when_requested(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_assert_text_golden_overwrites_only_when_requested(tmp_path: Path) -> None:
     test_file = tmp_path / "nested" / "owner_test.py"
     path = tmp_path / "nested" / "testdata" / "named.txt"
     path.parent.mkdir(parents=True)
     path.write_text("old\n", encoding="utf-8")
-    regenerate.override(monkeypatch, b4b=True)
     with pytest.raises(AssertionError, match="named changed"):
-        assert_text_golden(test_file=str(test_file), name="named", rendered="new")
+        assert_text_golden(
+            test_file=str(test_file),
+            name="named",
+            rendered="new",
+            regenerate=False,
+        )
     assert path.read_text(encoding="utf-8") == "old\n"
-    regenerate.override(monkeypatch, golden=True)
-    assert_text_golden(test_file=str(test_file), name="named", rendered="new")
+    assert_text_golden(
+        test_file=str(test_file),
+        name="named",
+        rendered="new",
+        regenerate=True,
+    )
     assert path.read_text(encoding="utf-8") == "new\n"
 
 
@@ -884,29 +882,26 @@ def test_assert_tensor_golden_creates_nested_parent_and_reports_every_diff(
     path = tmp_path / "deep" / "nested" / "g.pt"
     original = {"a": torch.tensor([1.0]), "b": torch.tensor([2.0])}
     with pytest.raises(AssertionError, match="Missing golden minted"):
-        assert_tensor_golden(path, original)
+        assert_tensor_golden(path, original, regenerate=False)
 
     changed = {"a": torch.tensor([3.0]), "b": torch.tensor([4.0])}
     with pytest.raises(AssertionError) as error:
-        assert_tensor_golden(path, changed)
+        assert_tensor_golden(path, changed, regenerate=False)
     assert str(error.value) == "2 mismatches:\na: 1/1 differ\nb: 1/1 differ"
 
 
 def test_assert_tensor_golden_regenerates_only_under_the_b4b_flag(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path = tmp_path / "g.pt"
     record = {"x": torch.tensor([1.0, 2.0])}
     with pytest.raises(AssertionError, match="Missing golden minted"):
-        assert_tensor_golden(path, record)
+        assert_tensor_golden(path, record, regenerate=False)
     before = path.read_bytes()
-    regenerate.override(monkeypatch, golden=True)
     with pytest.raises(AssertionError, match="mismatches"):
-        assert_tensor_golden(path, {"x": torch.tensor([3.0, 4.0])})
+        assert_tensor_golden(path, {"x": torch.tensor([3.0, 4.0])}, regenerate=False)
     assert path.read_bytes() == before
-    regenerate.override(monkeypatch, b4b=True)
-    assert_tensor_golden(path, {"x": torch.tensor([3.0, 4.0])})
+    assert_tensor_golden(path, {"x": torch.tensor([3.0, 4.0])}, regenerate=True)
     assert torch.equal(read_tensors(path)["x"], torch.tensor([3.0, 4.0]))
 
 
@@ -1109,8 +1104,12 @@ def test_text_golden_uses_utf8_for_disk_io(
     monkeypatch.setattr(Path, "write_text", track_write)
     monkeypatch.setattr(Path, "read_text", track_read)
 
-    regenerate.override(monkeypatch, golden=True)
-    assert_text_golden(test_file=str(test_file), name="disk", rendered="value")
+    assert_text_golden(
+        test_file=str(test_file),
+        name="disk",
+        rendered="value",
+        regenerate=True,
+    )
     assert writes == [{"encoding": "utf-8"}]
     assert reads == [{"encoding": "utf-8"}]
 

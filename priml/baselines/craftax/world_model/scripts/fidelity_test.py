@@ -19,6 +19,7 @@ from treekle import PlainTree, ReadError, from_plain, json_loads
 import pytest
 import torch
 
+from priml.baselines.craftax.accelerator import cuda_calls_on
 from priml.baselines.craftax.world_model.archive import (
     Episode,
     ManifestLine,
@@ -593,7 +594,13 @@ def test_dreams_rate_every_count_per_thousand_decisions(
     without_decoding(monkeypatch, fidelity)
     corpus = validation_corpus(tmp_path, lengths=(9, 12, 10, 14, 11, 13), deaths=True)
     sources = fidelity.validation_sources(corpus)
-    engine, step = stand_in_engine(tiny_model(small_schema()), rows=2, t_max=16, seed=0)
+    engine, step = stand_in_engine(
+        tiny_model(small_schema()),
+        rows=2,
+        t_max=16,
+        seed=0,
+        graphing=cuda_calls_on,
+    )
     settings = fidelity.Settings(rows=2, decisions=3, real_episodes=3, resamples=8)
     result = fidelity._dreams(engine, step, sources=sources, settings=settings)
     dreamed, real = (
@@ -627,7 +634,13 @@ def test_continuations_score_model_and_frozen_on_the_same_windows(
         decisions=3,
         generator=torch.Generator().manual_seed(0),
     )
-    engine, step = stand_in_engine(tiny_model(small_schema()), rows=4, t_max=16, seed=0)
+    engine, step = stand_in_engine(
+        tiny_model(small_schema()),
+        rows=4,
+        t_max=16,
+        seed=0,
+        graphing=cuda_calls_on,
+    )
     settings = fidelity.Settings(rows=4, prefix=2, continuation=3, resamples=8)
     result = fidelity._continuations(engine, step, windows, settings=settings)
     at = functools.partial(fidelity._at, result)
@@ -674,7 +687,13 @@ def test_continuations_force_the_recorded_actions_then_noop(
         kind="k",
         name="e",
     )
-    engine, step = stand_in_engine(tiny_model(small_schema()), rows=2, t_max=16, seed=0)
+    engine, step = stand_in_engine(
+        tiny_model(small_schema()),
+        rows=2,
+        t_max=16,
+        seed=0,
+        graphing=cuda_calls_on,
+    )
     settings = fidelity.Settings(rows=2, prefix=2, continuation=5, resamples=8)
     fidelity._continuations(engine, step, [cut], settings=settings)
     real = cut.real.actions.long().tolist()

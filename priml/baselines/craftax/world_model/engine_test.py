@@ -4,12 +4,12 @@ The fourth, Gumbel-max frequencies, lives with ``gumbel_max`` in priml's
 ``math/probability_test.py``.
 """
 
-from collections.abc import Callable, Generator
+from __future__ import annotations
+
 from functools import partial
 from pathlib import Path
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, cast, override
 
-import contextlib
 import dataclasses
 
 from torch import Tensor, nn
@@ -17,6 +17,7 @@ from torch import Tensor, nn
 import pytest
 import torch
 
+from priml.baselines.craftax.accelerator import cuda_calls
 from priml.baselines.craftax.testing import fill_portable
 from priml.baselines.craftax.world_model.attention import VarlenAttention
 from priml.baselines.craftax.world_model.batch import Kind, Segment, pack_windows
@@ -37,6 +38,7 @@ from priml.baselines.craftax.world_model.scripts.engine_checks import (
     segment_prefix,
 )
 from priml.baselines.craftax.world_model.testing import (
+    ScriptedCuda,
     random_segment,
     row_state,
     small_schema,
@@ -47,6 +49,10 @@ from priml.model.attention.kernel import SdpaNaive, SdpaVarlen
 from priml.model.transformer.block import TransformerBlock
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import assert_tensor_golden
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -103,7 +109,7 @@ def test_teacher_forced_log_probs_match_training_forward(untied_output: bool) ->
     assert bool(engine.state.needs_start[0])
 
 
-def test_the_engine_matches_its_golden() -> None:
+def test_the_engine_matches_its_golden(regenerate_b4b: bool) -> None:
     """A tiny model's first free-running decision in two rows, frozen.
 
     The engine this one was ported from matched it bit for bit on a trained
@@ -132,6 +138,7 @@ def test_the_engine_matches_its_golden() -> None:
             "tokens": decision.job.tokens,
             "logp": decision.job.logp,
         },
+        regenerate=regenerate_b4b,
     )
 
 
@@ -289,49 +296,62 @@ def test_graphed_reset_leaves_other_rows_unchanged() -> None:
     runs: list[list[tuple[StartResult, Decision]]] = []
     for reset in (False, True):
         engine = Engine(model, rows=2, t_max=32, generator=generator)
-        replay = GraphedStep(engine)
+        replay = GraphedStep(engine, cuda=cuda_calls())
         generator.manual_seed(3)
         runs.append(_reset_run(engine, replay, reset=reset))
     _assert_reset_is_row_local(*runs)
 
 
-def test_a_graphed_step_on_another_generator_is_refused(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(torch.cuda, "default_generators", (torch.Generator(),))
+def test_a_graphed_step_on_another_generator_is_refused() -> None:
     engine = Engine(
         tiny_model(small_schema()),
         rows=2,
         t_max=16,
         generator=torch.Generator(),
     )
+    cuda = ScriptedCuda(generator=torch.Generator())
+    cuda.engine = engine
     with pytest.raises(
         ValueError,
         match=r"^A graphed engine samples from its default CUDA generator\.$",
     ):
-        GraphedStep(engine)
+        GraphedStep(engine, cuda=cuda.calls())
+    assert cuda.log == []
 
 
-def test_a_graphed_step_captures_once_and_replays_eager_steps_into_its_buffers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_graphed_step_captures_once_and_replays_eager_steps_into_its_buffers() -> (
+    None
+):
+    """Two idle warmups on the side stream, then three captures there, on its device.
+
+    The generator stands where two warmups leave it when the first capture
+    begins.
+    """
     model = tiny_model(small_schema())
     eager = Engine(model, rows=2, t_max=16, generator=torch.Generator())
     graphed = Engine(model, rows=2, t_max=16, generator=torch.Generator())
-    cuda = _FakeCuda(graphed)
-    cuda.install(monkeypatch)
-    replay = GraphedStep(graphed, warmup=2)
+    cuda = ScriptedCuda(generator=graphed.generator)
+    cuda.engine = graphed
+    replay = GraphedStep(graphed, cuda=cuda.calls(), warmup=2)
     assert cuda.log == [
+        "enter cpu",
+        "side on cpu at 0",
+        "side waits main",
         "enter side",
-        "warmup start",
-        "warmup decide",
-        "warmup start",
-        "warmup decide",
         "exit side",
-        "capture 0 on side",
-        "capture 1 on side",
-        "capture 2 on side",
+        "main waits side",
+        "capture 0 on side global",
+        "capture 1 on side global",
+        "capture 2 on side global",
+        "exit cpu",
     ]
+    twin = Engine(model, rows=2, t_max=16, generator=torch.Generator())
+    idle = twin.control()
+    idle.active.zero_()
+    for _ in range(2):
+        twin.start(idle)
+        twin.decide(idle)
+    assert torch.equal(cuda.generator_at_capture[0], twin.generator.get_state())
     for graph, method, buffer in zip(
         cuda.graphs,
         ("start", "skip_start", "decide"),
@@ -355,14 +375,9 @@ def test_a_graphed_step_captures_once_and_replays_eager_steps_into_its_buffers(
     assert len(cuda.graphs) == 3
     assert [graph.captures for graph in cuda.graphs] == [1, 1, 1]
     assert cuda.log == [
-        "replay 0",
-        "replay 2",
-        "replay 1",
-        "replay 2",
-        "replay 1",
-        "replay 2",
-        "replay 0",
-        "replay 2",
+        event
+        for start in (0, 1, 1, 0)
+        for event in ("enter cpu", f"replay {start}", "replay 2", "exit cpu")
     ]
     assert [start for start, _ in returned] == [
         replay._start,
@@ -384,30 +399,20 @@ def test_a_graphed_step_captures_once_and_replays_eager_steps_into_its_buffers(
         assert torch.equal(decision_a.job.logp, decision_b.job.logp)
 
 
-def test_step_runs_the_start_job_only_when_a_row_begins_an_episode(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    engine = Engine(
+def test_step_runs_the_start_job_only_when_a_row_begins_an_episode() -> None:
+    engine = _RecordingEngine(
         tiny_model(small_schema()),
         rows=2,
         t_max=16,
         generator=torch.Generator().manual_seed(20),
     )
-    calls: list[Tensor] = []
-    start = engine.start
-
-    def spy(control: Control) -> StartResult:
-        calls.append(engine.state.needs_start.clone())
-        return start(control)
-
-    monkeypatch.setattr(engine, "start", spy)
     begun = [engine.step(no_done(engine))[0] for _ in range(2)]
     engine.reset(torch.tensor([False, True]))
     idle = no_done(engine)
     idle.active[1] = False
     begun.append(engine.step(idle)[0])
     begun.append(engine.step(no_done(engine))[0])
-    assert [row.tolist() for row in calls] == [[True, True], [False, True]]
+    assert [row.tolist() for row in engine.starts] == [[True, True], [False, True]]
     assert [b.started.tolist() for b in begun] == [
         [True, True],
         [False, False],
@@ -423,7 +428,7 @@ def test_graphed_step_replays_eager_steps() -> None:
     generator = torch.cuda.default_generators[0]
     eager = Engine(model, rows=2, t_max=16, generator=generator)
     graphed = Engine(model, rows=2, t_max=16, generator=generator)
-    replay = GraphedStep(graphed)
+    replay = GraphedStep(graphed, cuda=cuda_calls())
     outputs: list[list[tuple[StartResult, Decision]]] = []
     for engine, step in ((eager, eager.step), (graphed, replay)):
         generator.manual_seed(21)
@@ -458,7 +463,7 @@ def test_graphed_step_on_a_device_not_current_replays_eager_steps() -> None:
     generator = torch.cuda.default_generators[model.start.device.index or 0]
     eager = Engine(model, rows=2, t_max=16, generator=generator)
     graphed = Engine(model, rows=2, t_max=16, generator=generator)
-    replay = GraphedStep(graphed)
+    replay = GraphedStep(graphed, cuda=cuda_calls())
     outputs: list[list[tuple[StartResult, Decision]]] = []
     for engine, step in ((eager, eager.step), (graphed, replay)):
         generator.manual_seed(28)
@@ -544,16 +549,14 @@ def test_reprefill_after_a_wrapped_prefill_keeps_the_last_quarter() -> None:
     _assert_same_decision(fresh, engine, seed=17)
 
 
-def test_ensure_room_reprefills_full_rows_a_few_at_a_time(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_ensure_room_reprefills_full_rows_a_few_at_a_time() -> None:
     schema = small_schema()
     model = tiny_model(schema, global_layers=2)
     segments = [random_segment(schema, 7, seed=s, starts=False) for s in (20, 21, 22)]
     calls: list[int] = []
     states: list[list[dict[str, Tensor]]] = []
     for prefill_rows in (2, 3):
-        engine = Engine(
+        engine = _RecordingEngine(
             model,
             rows=3,
             t_max=16,
@@ -564,8 +567,9 @@ def test_ensure_room_reprefills_full_rows_a_few_at_a_time(
             engine.prefill(torch.tensor([row]), segment_prefix(segment))
         engine.decide(no_done(engine))
         assert engine.state.length.tolist() == [16] * 3
-        monkeypatch.setattr(engine, "prefill", _counting(engine.prefill, calls))
+        engine.prefills.clear()
         engine.ensure_room()
+        calls += engine.prefills
         states.append([row_state(engine, row=row) for row in range(3)])
     assert calls == [2, 1, 3]
     for chunked, whole in zip(states[0], states[1], strict=True):
@@ -692,112 +696,6 @@ def test_action_logits_are_the_distribution_decide_samples_from() -> None:
     torch.testing.assert_close(decision.action_logp, logp[[0, 1], [3, 40]])
 
 
-class _FakeGraph:
-    """A CUDA graph on the CPU: counts its captures; ``replay`` calls ``run``."""
-
-    def __init__(self, log: list[str], index: int) -> None:
-        self.log = log
-        self.index = index
-        self.captures = 0
-        self.run: Callable[[], None] = _unwired
-
-    def replay(self) -> None:
-        """Log the replay and rerun what the graph captured."""
-        self.log.append(f"replay {self.index}")
-        self.run()
-
-
-class _FakeStream:
-    """A CUDA stream on the CPU, named for the log."""
-
-    def __init__(self, name: str) -> None:
-        self.name = name
-
-    def wait_stream(self, stream: object) -> None:
-        """Order nothing: the CPU runs in program order."""
-        del stream
-
-
-class _FakeCuda:
-    """The CUDA calls ``GraphedStep`` makes, recorded on the CPU for one engine.
-
-    A capture runs its body eagerly, as the CPU must, then restores the engine's
-    state: a real capture records kernels without running them.
-    """
-
-    def __init__(self, engine: Engine) -> None:
-        self.engine = engine
-        self.log: list[str] = []
-        self.graphs: list[_FakeGraph] = []
-        self._capturing: _FakeGraph | None = None
-
-    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Replace ``torch.cuda``'s graph, stream and device calls with this fake's."""
-        monkeypatch.setattr(torch.cuda, "default_generators", (self.engine.generator,))
-        monkeypatch.setattr(torch.cuda, "device", _no_device)
-        monkeypatch.setattr(torch.cuda, "Stream", lambda: _FakeStream("side"))
-        monkeypatch.setattr(torch.cuda, "current_stream", lambda: _FakeStream("main"))
-        monkeypatch.setattr(torch.cuda, "stream", self.stream)
-        monkeypatch.setattr(torch.cuda, "CUDAGraph", self.new_graph)
-        monkeypatch.setattr(torch.cuda, "graph", self.graph)
-        for name in ("start", "decide"):
-            monkeypatch.setattr(
-                self.engine,
-                name,
-                partial(self._logged, name, getattr(self.engine, name)),
-            )
-
-    def new_graph(self) -> _FakeGraph:
-        """Return a fresh graph."""
-        self.graphs.append(_FakeGraph(self.log, len(self.graphs)))
-        return self.graphs[-1]
-
-    @contextlib.contextmanager
-    def stream(self, stream: _FakeStream) -> Generator[None]:
-        """Log entering and leaving ``stream``."""
-        self.log.append(f"enter {stream.name}")
-        yield
-        self.log.append(f"exit {stream.name}")
-
-    @contextlib.contextmanager
-    def graph(self, graph: _FakeGraph, *, stream: _FakeStream) -> Generator[None]:
-        """Capture into ``graph`` on ``stream``, leaving the engine's state as it was."""
-        graph.captures += 1
-        self.log.append(f"capture {graph.index} on {stream.name}")
-        saved = [
-            cast("Tensor", getattr(self.engine.state, f.name)).clone()
-            for f in dataclasses.fields(self.engine.state)
-        ]
-        self._capturing = graph
-        yield
-        self._capturing = None
-        for f, value in zip(dataclasses.fields(self.engine.state), saved, strict=True):
-            cast("Tensor", getattr(self.engine.state, f.name)).copy_(value)
-
-    def _logged(
-        self,
-        name: str,
-        method: Callable[[Control], object],
-        control: Control,
-    ) -> object:
-        """Log a warmup call of ``method``; captures and replays are logged above."""
-        if self._capturing is None and not self.graphs:
-            self.log.append(f"warmup {name}")
-        return method(control)
-
-
-def _unwired() -> None:
-    """Fail a replay of a graph the test did not wire."""
-    raise AssertionError("A graph replayed without a captured body.")
-
-
-@contextlib.contextmanager
-def _no_device(device: object) -> Generator[None]:
-    """Enter no CUDA device: the CPU has one."""
-    del device
-    yield
-
-
 def _rerun(
     method: Callable[[Control], object],
     control: Control,
@@ -825,17 +723,40 @@ class _OtherVarlen(SdpaVarlen):
     """A varlen kernel the engine was never held to: a subclass may change the math."""
 
 
-def _counting(
-    prefill: Callable[[Tensor, Prefix], None],
-    calls: list[int],
-) -> Callable[[Tensor, Prefix], None]:
-    """Wrap ``prefill`` to record how many rows each call loads."""
+class _RecordingEngine(Engine):
+    """An engine that records the rows each prefill loads and each start's needs."""
 
-    def spy(rows: Tensor, prefix: Prefix) -> None:
-        calls.append(len(rows))
-        prefill(rows, prefix)
+    def __init__(
+        self,
+        model: WorldModel,
+        *,
+        rows: int,
+        t_max: int,
+        generator: torch.Generator,
+        prefill_rows: int = 4,
+    ) -> None:
+        super().__init__(
+            model,
+            rows=rows,
+            t_max=t_max,
+            generator=generator,
+            prefill_rows=prefill_rows,
+        )
+        self.prefills: list[int] = []
+        """How many rows each ``prefill`` loaded, in call order."""
 
-    return spy
+        self.starts: list[Tensor] = []
+        """Which rows needed a start at each ``start``, in call order."""
+
+    @override
+    def prefill(self, rows: Tensor, prefix: Prefix) -> None:
+        self.prefills.append(len(rows))
+        super().prefill(rows, prefix)
+
+    @override
+    def start(self, control: Control) -> StartResult:
+        self.starts.append(self.state.needs_start.clone())
+        return super().start(control)
 
 
 def _reset_run(

@@ -19,16 +19,18 @@ from priml.testing.golden import assert_pprint_golden
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-def test_softcap_config_pprint() -> None:
+def test_softcap_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="soft_cap",
         config=SoftCap.Config(cap=2.0, channels_in=4, channels_out=4),
     )
 
 
-def test_softcap_bfb() -> None:
+def test_softcap_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="soft_cap",
         build_module=SoftCap.Config(cap=2.0, channels_in=4, channels_out=4).make,

@@ -66,16 +66,18 @@ def _canonical_mmdit_config() -> MMDiTBlock.Config:
     return config
 
 
-def test_adaln_zero_config_pprint() -> None:
+def test_adaln_zero_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="ada_ln_zero",
         config=AdaLNZero.Config(channels_in=4, cond_dim=2),
     )
 
 
-def test_adaln_zero_bfb() -> None:
+def test_adaln_zero_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="ada_ln_zero",
         build_module=AdaLNZero.Config(channels_in=4, cond_dim=2).make,
@@ -85,8 +87,9 @@ def test_adaln_zero_bfb() -> None:
     )
 
 
-def test_mmdit_block_config_pprint() -> None:
+def test_mmdit_block_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="mmdit_block",
         config=_canonical_mmdit_config(),
@@ -293,8 +296,9 @@ def test_extra_batch_dims():
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
-def test_mmdit_block_bfb(device: str) -> None:
+def test_mmdit_block_bfb(device: str, regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="mmdit_block",
         build_module=lambda: _canonical_mmdit_config().make().to(device),

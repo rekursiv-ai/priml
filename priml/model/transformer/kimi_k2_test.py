@@ -94,12 +94,18 @@ def canonical_config() -> KimiK2.Config:
     )
 
 
-def test_kimi_k2_config_pprint() -> None:
-    assert_pprint_golden(test_file=__file__, name="kimi_k2", config=canonical_config())
+def test_kimi_k2_config_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="kimi_k2",
+        config=canonical_config(),
+    )
 
 
-def test_kimi_k2_bfb() -> None:
+def test_kimi_k2_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="kimi_k2",
         build_module=lambda: KimiK2.Config.from_hf(hf_config()).make(),

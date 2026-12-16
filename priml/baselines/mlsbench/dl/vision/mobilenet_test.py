@@ -240,8 +240,9 @@ def test_a_block_traces_and_makes_its_tensors_on_the_inputs_device(
     assert cost(config, media).params == sum(p.numel() for p in block.parameters())
 
 
-def test_mobilenetv2_bfb() -> None:
+def test_mobilenetv2_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="mobilenetv2",
         build_module=tiny().make,

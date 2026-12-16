@@ -72,18 +72,32 @@ def finalized_exp000() -> WellboreStudy.Config:
     return study.finalized()
 
 
-def test_exp000_nexus_family_golden(finalized_exp000: WellboreStudy.Config) -> None:
+def test_exp000_nexus_family_golden(
+    finalized_exp000: WellboreStudy.Config,
+    regenerate_golden: bool,
+) -> None:
     family = finalized_exp000.families[-1]
     assert family.name == "0803_V2"
-    assert_pprint_golden(test_file=__file__, name="exp000_0803_v2", config=family)
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000_0803_v2",
+        config=family,
+    )
 
 
 def test_exp000_study_golden_beyond_its_families(
     finalized_exp000: WellboreStudy.Config,
+    regenerate_golden: bool,
 ) -> None:
     study = finalized_exp000.copy_tree()
     study.families = []
-    assert_pprint_golden(test_file=__file__, name="exp000_study", config=study)
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000_study",
+        config=study,
+    )
 
 
 @pytest.mark.parametrize(

@@ -130,8 +130,9 @@ def test_the_network_traces_and_makes_its_tensors_on_the_inputs_device() -> None
     assert cost(config, media).params == sum(p.numel() for p in model.parameters())
 
 
-def test_vgg16bn_bfb() -> None:
+def test_vgg16bn_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="vgg16bn",
         build_module=lambda: tiny().make().eval(),

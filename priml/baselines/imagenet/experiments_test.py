@@ -18,8 +18,13 @@ from priml.math.schedules import cyclic
 from priml.testing.golden import assert_pprint_golden
 
 
-def test_exp000_pprint() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp000", config=exp000())
+def test_exp000_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=exp000(),
+    )
 
 
 def test_exp000_matches_the_ffcv_16_epoch_budget() -> None:

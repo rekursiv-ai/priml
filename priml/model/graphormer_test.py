@@ -225,13 +225,19 @@ def test_initialization_scale_follows_init_std() -> None:
     assert 1.0 < state["blocks.0.attn.attention.proj_qkv.weight"].std() < 4.0
 
 
-def test_initialization_draws_match_the_recorded_state_and_generator_position() -> None:
+def test_initialization_draws_match_the_recorded_state_and_generator_position(
+    regenerate_b4b: bool,
+) -> None:
     with host_agnostic_numerics():
         torch.manual_seed(0)
         model = _config().make()
         state: dict[str, Tensor] = dict(model.state_dict())
         record = {**state, "rng": rng_fingerprint()}
-    assert_tensor_golden(_CWD / "testdata" / "graphormer_init.pt", record)
+    assert_tensor_golden(
+        _CWD / "testdata" / "graphormer_init.pt",
+        record,
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_attention_reset_repeats_the_constructor_draws() -> None:

@@ -29,11 +29,15 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-def test_supported_tiles_compile_for_sm80_as_recorded() -> None:
+def test_supported_tiles_compile_for_sm80_as_recorded(regenerate_golden: bool) -> None:
     """Compile each supported tile for SM80; its launch metadata must not change.
 
     The metadata is what a launch reads: the kernel's name, warps, CTAs,
     pipeline stages and shared memory, and the stages Triton emitted.
+
+    Args:
+      regenerate_golden: Rewrite the metadata golden instead of asserting it.
+
     """
     pytest.importorskip("triton")
     lines = [
@@ -42,6 +46,7 @@ def test_supported_tiles_compile_for_sm80_as_recorded() -> None:
         for block_l in (16, 128)
     ]
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="fp4_sm80_tiles",
         rendered="\n".join(lines),

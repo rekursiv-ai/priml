@@ -765,7 +765,7 @@ def test_value_tables_are_held_at_the_token_tables_dtype() -> None:
         assert all(p.dtype == torch.bfloat16 for p in table.parameters())
 
 
-def test_forward_bfb() -> None:
+def test_forward_bfb(regenerate_b4b: bool) -> None:
     """Freeze exp000's architecture: same weights in, same logits out.
 
     Guards the whole forward path -- embedding, rotary factors, the windowed
@@ -773,6 +773,7 @@ def test_forward_bfb() -> None:
     changes arithmetic while keeping every shape and name intact.
     """
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="plain",
         build_module=_config().make,
@@ -781,13 +782,14 @@ def test_forward_bfb() -> None:
     )
 
 
-def test_value_embedding_forward_bfb() -> None:
+def test_value_embedding_forward_bfb(regenerate_b4b: bool) -> None:
     """Freeze the gated path separately: it is a different slot value.
 
     A change to the gate would leave the plain golden green, since that model
     builds no value embedding at all.
     """
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="value_embedding",
         build_module=lambda: _config(value_embedding_stride=1).make(),
@@ -796,7 +798,7 @@ def test_value_embedding_forward_bfb() -> None:
     )
 
 
-def test_the_shipped_experiments_forward_bfb() -> None:
+def test_the_shipped_experiments_forward_bfb(regenerate_b4b: bool) -> None:
     """Freeze the model the LADDER builds, not one this file assembles.
 
     The two test artifacts above use a config written here, so a change to
@@ -839,6 +841,7 @@ def test_the_shipped_experiments_forward_bfb() -> None:
         return weyl_randint(0, _model().vocab_size, (2, _model().max_seq_len))
 
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="exp_smoke_forward",
         build_module=lambda: _model().make(),

@@ -84,8 +84,9 @@ def _records(cfg: RegimeBenchmark.Config) -> list[RegimeRun]:
     ]
 
 
-def test_config_golden_pins_defaults() -> None:
+def test_config_golden_pins_defaults(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="regime_benchmark",
         config=RegimeBenchmark.Config(),

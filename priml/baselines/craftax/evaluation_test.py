@@ -265,7 +265,9 @@ def test_with_a_feature_an_evaluation_holds_one_history_per_environment_of_its_o
 
 
 @eager(world=tiny_world)
-def test_exp000s_evaluation_from_portable_weights_matches_its_golden() -> None:
+def test_exp000s_evaluation_from_portable_weights_matches_its_golden(
+    regenerate_golden: bool,
+) -> None:
     """The tiny pipeline's evaluation from portable seed-73 weights, frozen on every host.
 
     exp000's recipe in its torch forms, its evaluation config as the step's
@@ -283,11 +285,16 @@ def test_exp000s_evaluation_from_portable_weights_matches_its_golden() -> None:
         assert isinstance(policy, MinGRUPolicy)
         fill_portable(policy, seed=73)
         lines = _score_entries(config.evaluation, policy, episodes=2, ticks=2)
-    assert_golden(test_file=__file__, name="evaluation_tiny", lines=lines)
+    assert_golden(
+        test_file=__file__,
+        name="evaluation_tiny",
+        lines=lines,
+        regenerate=regenerate_golden,
+    )
 
 
 @eager(world=tiny_world)
-def test_exp009s_short_evaluation_matches_its_golden() -> None:
+def test_exp009s_short_evaluation_matches_its_golden(regenerate_golden: bool) -> None:
     """exp009's evaluation at test size, of the policy's own init under torch seed 0.
 
     Frozen on every host. From scratch, so the golden moves with the init's
@@ -307,7 +314,12 @@ def test_exp009s_short_evaluation_matches_its_golden() -> None:
         policy = config.model.make()
         lines = ["# from-scratch: the policy's own init under torch seed 0"]
         lines += _score_entries(config.evaluation, policy, episodes=2, ticks=1)
-    assert_golden(test_file=__file__, name="evaluation_exp009_tiny_short", lines=lines)
+    assert_golden(
+        test_file=__file__,
+        name="evaluation_exp009_tiny_short",
+        lines=lines,
+        regenerate=regenerate_golden,
+    )
 
 
 class _RecordingFeature:

@@ -59,6 +59,18 @@ def cleanup_cuda(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
         _reclaim_cuda()
 
 
+@pytest.fixture(scope="session")
+def regenerate_golden(pytestconfig: pytest.Config) -> bool:
+    """Return whether this run rewrites text goldens (``--regenerate-golden``)."""
+    return bool(pytestconfig.getoption("--regenerate-golden"))
+
+
+@pytest.fixture(scope="session")
+def regenerate_b4b(pytestconfig: pytest.Config) -> bool:
+    """Return whether this run rewrites tensor goldens (``--regenerate-b4b``)."""
+    return bool(pytestconfig.getoption("--regenerate-b4b"))
+
+
 @contextmanager
 def torch_compiler_isolation() -> Generator[None]:
     """Isolate torch.compile process-global state around a block of code.

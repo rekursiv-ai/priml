@@ -6,8 +6,9 @@ from priml.baselines.longmemeval.testing import tiny_instances
 from priml.testing.golden import assert_text_golden
 
 
-def test_the_instances_match_the_golden() -> None:
+def test_the_instances_match_the_golden(regenerate_golden: bool) -> None:
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="tiny_instances",
         rendered=json.dumps(tiny_instances(), indent=1, ensure_ascii=False),

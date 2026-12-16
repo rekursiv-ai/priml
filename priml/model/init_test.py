@@ -43,8 +43,9 @@ if TYPE_CHECKING:
     from priml.model.custom_types import DepthIndex
 
 
-def test_init_api_text() -> None:
+def test_init_api_text(regenerate_golden: bool) -> None:
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="init",
         rendered="\n".join(

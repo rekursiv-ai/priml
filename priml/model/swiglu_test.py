@@ -181,24 +181,27 @@ def test_only_channel_boundaries_are_positional(
     assert positional == ["channels_in", "channels_out"]
 
 
-def test_swiglu_config_pprint() -> None:
+def test_swiglu_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="swiglu",
         config=SwiGLU.Config(channels_in=4, channels_hidden=4),
     )
 
 
-def test_swiglu_relu_squared_config_pprint() -> None:
+def test_swiglu_relu_squared_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="swiglu_relu_squared",
         config=SwiGLUReluSquared.Config(channels_in=4, channels_hidden=4),
     )
 
 
-def test_swiglu_bfb() -> None:
+def test_swiglu_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="swiglu",
         build_module=lambda: SwiGLU.Config(channels_in=4, channels_hidden=4).make(),
@@ -207,8 +210,9 @@ def test_swiglu_bfb() -> None:
     )
 
 
-def test_swiglu_relu_squared_bfb() -> None:
+def test_swiglu_relu_squared_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="swiglu_relu_squared",
         build_module=lambda: SwiGLUReluSquared.Config(
@@ -675,7 +679,10 @@ def test_tensor_parallel_style_preserves_the_logical_gate_split(
 
 
 @pytest.mark.parametrize("recipe", ["base", "custom", "squared"])
-def test_legacy_constructor_rng_and_forward_bfb(recipe: str) -> None:
+def test_legacy_constructor_rng_and_forward_bfb(
+    recipe: str,
+    regenerate_b4b: bool,
+) -> None:
     config = SwiGLUReluSquared.Config() if recipe == "squared" else SwiGLU.Config()
     config.channels_in = 2
     config.channels_hidden = 2
@@ -687,6 +694,7 @@ def test_legacy_constructor_rng_and_forward_bfb(recipe: str) -> None:
         config.init_weight = nn.init.normal_ if recipe == "custom" else kaiming_uniform
         config.init_weight_out = config.init_weight
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name=f"swiglu_constructor_{recipe}",
         build_module=nn.Identity,

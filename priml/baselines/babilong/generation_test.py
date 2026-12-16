@@ -296,6 +296,7 @@ def test_generate_length_draws_in_shuffled_order_and_decodes_records(
 def test_generated_samples_match_the_golden(
     tmp_path: Path,
     tokenizer: Gpt2Tokenizer,
+    regenerate_golden: bool,
 ) -> None:
     """Every sample and record ``generate_length`` makes at 0k and at 396 tokens.
 
@@ -331,6 +332,7 @@ def test_generated_samples_match_the_golden(
         )
         rendered[str(length)] = {"samples": samples, "records": records}
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="generation",
         rendered=json.dumps(rendered, indent=1),

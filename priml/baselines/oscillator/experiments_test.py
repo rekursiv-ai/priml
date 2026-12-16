@@ -86,8 +86,15 @@ from priml.model.swiglu import SwiGLU
 from priml.testing.golden import assert_pprint_golden
 
 
-def test_config_is_printable_without_running_a_simulator() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp000", config=exp000())
+def test_config_is_printable_without_running_a_simulator(
+    regenerate_golden: bool,
+) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=exp000(),
+    )
 
 
 def test_each_experiment_names_itself_and_pins_no_seed() -> None:
@@ -590,8 +597,15 @@ def _splits(data: ForecastData.Config) -> list[InitialStates.Config]:
     return [data.train, data.validation, data.synthetic, data.test, data.shifted]
 
 
-def test_exp044_golden_pins_hidden_velocity_propagation() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp044", config=experiments.exp044())
+def test_exp044_golden_pins_hidden_velocity_propagation(
+    regenerate_golden: bool,
+) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp044",
+        config=experiments.exp044(),
+    )
 
 
 @pytest.mark.parametrize(

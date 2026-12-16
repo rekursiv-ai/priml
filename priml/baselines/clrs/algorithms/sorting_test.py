@@ -63,9 +63,15 @@ def render_ties(name: str) -> str:
     "name",
     ["insertion_sort", "bubble_sort", "heapsort", "quicksort"],
 )
-def test_probes_match_the_golden(name: str) -> None:
-    assert_text_golden(test_file=__file__, name=name, rendered=render(name, (2, 5), 3))
+def test_probes_match_the_golden(name: str, regenerate_golden: bool) -> None:
     assert_text_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name=name,
+        rendered=render(name, (2, 5), 3),
+    )
+    assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name=f"ties_{name}",
         rendered=render_ties(name),

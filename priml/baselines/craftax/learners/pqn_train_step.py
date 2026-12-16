@@ -46,6 +46,7 @@ from treekle import from_plain
 import numpy as np
 import torch
 
+from priml.baselines.craftax.accelerator import AcceleratorFactory, accelerator
 from priml.baselines.craftax.data import CraftaxRollouts
 from priml.baselines.craftax.env import CraftaxEnv
 from priml.baselines.craftax.evaluation import Evaluation
@@ -245,6 +246,12 @@ class CraftaxPQNTrainStep:
         parallelism: NoParallel.Config = field(default_factory=NoParallel.Config)
         """The one device the network, the actor and the learner run on."""
 
+        accelerator: Makeable[AcceleratorFactory] = field(
+            default_factory=lambda: PartialConfig(accelerator),
+        )
+        """Chooses the device's wait from the device, so the actor's graphs read
+        the learner's updates: CUDA's, or the host's none."""
+
         @override
         def finalize(self) -> Self:
             # The env renders the observations and names the actions, so an
@@ -295,6 +302,8 @@ class CraftaxPQNTrainStep:
         _check(config)
         self.config = config
         self.device: torch.device = config.parallelism.make().device
+        self.accelerator = config.accelerator.make()(self.device)
+        """Waits on :attr:`device` before each rollout replays."""
         # Inference by default: the actor and the evaluation read the running
         # normalization; only the learner's passes switch to training.
         self.model = config.model.make().to(self.device).eval()
@@ -388,11 +397,9 @@ class CraftaxPQNTrainStep:
 
         """
         self.env.prepare_rollout()
-        if self.device.type == "cuda":
-            # The learner's updates run on this thread's stream and the actor's
-            # graphs on the buffers' own: they must land before a replay reads
-            # the weights.
-            torch.cuda.synchronize(self.device)
+        # The learner's updates run on this thread's stream and the actor's graphs
+        # on the buffers' own: they must land before a replay reads the weights.
+        self.accelerator.synchronize()
         return self._score(self.rollout.collect(0))
 
     def train_loss(self, **batch: object) -> TrainStepOutput:

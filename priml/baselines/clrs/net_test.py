@@ -317,7 +317,7 @@ def _training_net(name: str, *, masked: bool = False) -> ClrsNet:
 
 @pytest.mark.parametrize("name", COVER)
 @pytest.mark.parametrize("mode", ["train", "eval", "masked"])
-def test_forwards_match_the_golden(name: str, mode: str) -> None:
+def test_forwards_match_the_golden(name: str, mode: str, regenerate_b4b: bool) -> None:
     prefix = f"{name}/{mode}/"
     net = _training_net(name, masked=mode == "masked")
     record = _decoded(net, _feedback(name), repred=mode == "eval")
@@ -325,6 +325,7 @@ def test_forwards_match_the_golden(name: str, mode: str) -> None:
         _CWD / "testdata" / "net.pt",
         prefix,
         {prefix + key: value for key, value in record.items()},
+        regenerate=regenerate_b4b,
     )
 
 
@@ -339,6 +340,7 @@ def test_the_forward_golden_detects_a_changed_processor_weight() -> None:
             _CWD / "testdata" / "net.pt",
             "bfs/eval/",
             {"bfs/eval/" + key: value for key, value in record.items()},
+            regenerate=False,
         )
 
 

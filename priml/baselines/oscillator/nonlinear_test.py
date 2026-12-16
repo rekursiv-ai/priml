@@ -561,12 +561,22 @@ def test_network_batches_pass_through_the_step_preprocessor() -> None:
     assert preprocess.call_count == 6
 
 
-def test_neural_config_is_fully_printable() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp014", config=exp014())
+def test_neural_config_is_fully_printable(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp014",
+        config=exp014(),
+    )
 
 
-def test_two_block_config_is_fully_printable() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp029", config=exp029())
+def test_two_block_config_is_fully_printable(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp029",
+        config=exp029(),
+    )
 
 
 def test_bias_free_single_gate_has_only_a_quadratic_even_part() -> None:

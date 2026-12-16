@@ -240,7 +240,7 @@ def test_evaluation_runs_the_compiled_model_as_estimate_loss_does() -> None:
     assert torch.equal(result["model"], logits)
 
 
-def test_three_updates_match_the_golden() -> None:
+def test_three_updates_match_the_golden(regenerate_b4b: bool) -> None:
     """Pin OUR loss, optimizer, rate, and clip over three updates, bit for bit.
 
     Minted from this code after ``scripts/nanogpt_parity.py`` proved five
@@ -248,6 +248,7 @@ def test_three_updates_match_the_golden() -> None:
     nanoGPT.
     """
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="train_step",
         build_module=lambda: _TrainStepModule(tiny_step()),
@@ -267,6 +268,7 @@ def test_the_golden_detects_a_changed_beta() -> None:
 
     with pytest.raises(AssertionError, match="bitwise comparison failed"):
         assert_bfb_against_golden(
+            regenerate=False,
             golden_dir=_CWD / "testdata",
             golden_name="train_step",
             build_module=build,

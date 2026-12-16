@@ -84,8 +84,13 @@ def test_test_changes_do_not_change_the_fitted_coefficient() -> None:
     assert before["reference_budget"] == after["reference_budget"]
 
 
-def test_config_and_search_are_printable() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp003", config=exp003())
+def test_config_and_search_are_printable(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp003",
+        config=exp003(),
+    )
 
 
 def test_search_budget_is_configurable_and_failure_is_reported() -> None:

@@ -28,12 +28,20 @@ from priml.testing.golden import assert_pprint_golden, assert_tensor_golden_part
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-def test_exp000_pprint() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp000", config=exp000())
+def test_exp000_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=exp000(),
+    )
 
 
 @pytest.mark.parametrize("branch", argvalues=["plain", "centred", "svm"])
-def test_exp000_branch_replays_every_fitted_state_and_output(branch: str) -> None:
+def test_exp000_branch_replays_every_fitted_state_and_output(
+    branch: str,
+    regenerate_b4b: bool,
+) -> None:
     config = recipe()
     plain, centred, svm = (
         config.branches[name] for name in ("plain", "centred", "svm")
@@ -61,6 +69,7 @@ def test_exp000_branch_replays_every_fitted_state_and_output(branch: str) -> Non
             f"{branch}/{name}": value
             for name, value in float32_comparands(record).items()
         },
+        regenerate=regenerate_b4b,
     )
 
 

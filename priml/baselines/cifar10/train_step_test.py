@@ -513,12 +513,20 @@ def test_rejects_out_of_range_warmup() -> None:
         config.make()
 
 
-def test_adamw_train_steps_bfb() -> None:
-    _assert_train_bfb(testdata_name="adamw_three_steps", optimizer=None)
+def test_adamw_train_steps_bfb(regenerate_b4b: bool) -> None:
+    _assert_train_bfb(
+        testdata_name="adamw_three_steps",
+        optimizer=None,
+        regenerate=regenerate_b4b,
+    )
 
 
-def test_muon_train_steps_bfb() -> None:
-    _assert_train_bfb(testdata_name="muon_three_steps", optimizer=muon_optimizer())
+def test_muon_train_steps_bfb(regenerate_b4b: bool) -> None:
+    _assert_train_bfb(
+        testdata_name="muon_three_steps",
+        optimizer=muon_optimizer(),
+        regenerate=regenerate_b4b,
+    )
 
 
 # Wrapping a train step rather than a forward is what makes the golden cover the recipe:
@@ -528,6 +536,7 @@ def _assert_train_bfb(
     *,
     testdata_name: str,
     optimizer: Makeable[Callable[..., torch.optim.Optimizer]] | None,
+    regenerate: bool,
 ) -> None:
     """Pin three optimizer steps: loss, logits, and every resulting weight."""
 
@@ -538,6 +547,7 @@ def _assert_train_bfb(
         return _TrainStepModule(config)
 
     assert_bfb_against_golden(
+        regenerate=regenerate,
         golden_dir=_CWD / "testdata",
         golden_name=testdata_name,
         build_module=build,

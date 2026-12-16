@@ -170,13 +170,14 @@ class _Updates(nn.Module):
         return torch.cat(losses)
 
 
-def test_five_updates_match_the_golden() -> None:
+def test_five_updates_match_the_golden(regenerate_b4b: bool) -> None:
     """Pin OUR loss, dropout draws, AdamW, and cosine over five updates, bit for bit.
 
     Minted from this code after ``scripts/zoology_parity.py`` proved five
     updates of exp000 equal to Zoology's; this compares with that snapshot only.
     """
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="train_step",
         build_module=lambda: _Updates(tiny_step()),
@@ -195,6 +196,7 @@ def test_the_golden_detects_a_changed_weight_decay() -> None:
 
     with expect_golden_mismatch("bitwise comparison failed"):
         assert_bfb_against_golden(
+            regenerate=False,
             golden_dir=_CWD / "testdata",
             golden_name="train_step",
             build_module=build,

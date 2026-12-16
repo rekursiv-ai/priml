@@ -229,24 +229,27 @@ def test_dropout_disabled_and_constant_zero_modes_draw_no_mask(
         assert torch.equal(torch.get_rng_state(), before)
 
 
-def test_identity_config_pprint() -> None:
+def test_identity_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="identity",
         config=Identity.Config(channels_in=4),
     )
 
 
-def test_skip_config_pprint() -> None:
+def test_skip_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="skip",
         config=Skip.Config(inner=Linear.Config(4, 4)),
     )
 
 
-def test_identity_bfb() -> None:
+def test_identity_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="identity",
         build_module=lambda: Identity.Config(channels_in=4).make(),
@@ -255,8 +258,9 @@ def test_identity_bfb() -> None:
     )
 
 
-def test_skip_bfb() -> None:
+def test_skip_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="skip",
         build_module=lambda: Skip.Config(inner=Linear.Config(4, 4)).make(),
@@ -537,8 +541,9 @@ class _LanguageModel(torch.nn.Module):
         return self.head(self.embed(tokens))
 
 
-def test_tied_linear_config_pprint() -> None:
+def test_tied_linear_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="tied_linear",
         config=TiedLinear.Config(8, 17, tied="embed"),

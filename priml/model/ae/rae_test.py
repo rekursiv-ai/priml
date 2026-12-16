@@ -99,8 +99,9 @@ def _round_trip(module: nn.Module, image: Tensor) -> Tensor:
     return torch.cat([latent.flatten(), module.decode(latent).flatten()])
 
 
-def test_rae_round_trip_bfb() -> None:
+def test_rae_round_trip_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_TESTDATA,
         golden_name="rae",
         build_module=lambda: tiny().make(),
@@ -591,8 +592,13 @@ def test_latent_norm_is_the_published_imagenet_stats() -> None:
     assert norm.stats.filename == "stats/dinov2/wReg_base/imagenet1k/stat.pt"
 
 
-def test_rae_config_pprint() -> None:
-    assert_pprint_golden(test_file=__file__, name="rae_config", config=RAE.Config())
+def test_rae_config_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="rae_config",
+        config=RAE.Config(),
+    )
 
 
 def test_encode_refuses_a_float_image() -> None:

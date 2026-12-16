@@ -9,9 +9,10 @@ another test module.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from functools import cache, partial
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, NoReturn, cast
 
 import dataclasses
 
@@ -20,6 +21,7 @@ from torch import Tensor, nn
 import numpy as np
 import torch
 
+from priml.baselines.craftax.accelerator import CudaCalls
 from priml.baselines.craftax.game.state import (
     ATN_DIM,
     OBS_SIZE,
@@ -54,8 +56,11 @@ from priml.model.transformer.block import TransformerBlock
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
+    import ctypes
+
+    from priml.baselines.craftax.accelerator import LauncherCompiler
     from priml.baselines.craftax.world_model.engine import Control, Engine
     from priml.model.transformer.transformer import Transformer
 
@@ -501,6 +506,198 @@ def shrink_local(stack: Transformer.Config, *, layers: int) -> None:
     assert isinstance(block, TransformerBlock.Config | DecoderBlock.Config)
     assert isinstance(block.ffn, SwiGLU.Config)
     block.ffn.channels_hidden = 32
+
+
+class FakeGraph:
+    """A CUDA graph on the CPU: counts its captures; ``replay`` calls ``run``."""
+
+    def __init__(self, log: list[str], index: int) -> None:
+        self.log = log
+        self.index = index
+        self.captures = 0
+        self.run: Callable[[], None] = _unwired
+        """What a replay reruns; the test wires it to the captured call."""
+
+    def replay(self) -> None:
+        """Log the replay and rerun what the graph captured."""
+        self.log.append(f"replay {self.index}")
+        self.run()
+
+    def raw_cuda_graph_exec(self) -> int:
+        """Return a handle; a graphed step never launches one through the driver."""
+        return 0x9000 + self.index
+
+
+class FakeStream:
+    """A CUDA stream on the CPU, named for the log; its waits are logged."""
+
+    def __init__(self, log: list[str], name: str) -> None:
+        self.log = log
+        self.name = name
+        self.cuda_stream = 0
+
+    def synchronize(self) -> None:
+        """Fail: a graphed step never waits on its side stream."""
+        raise AssertionError("GraphedStep waited on a stream")
+
+    def wait_stream(self, stream: FakeStream) -> None:
+        """Log the wait: the CPU runs in program order."""
+        self.log.append(f"{self.name} waits {stream.name}")
+
+    def priority_range(self) -> tuple[int, int]:
+        """Return CUDA's default range."""
+        return (0, -5)
+
+
+class ScriptedCuda:
+    """``torch.cuda``'s calls a graphed step makes, recorded on the CPU.
+
+    A capture runs its body eagerly, as the CPU must, then restores
+    :attr:`engine`'s state: a real capture records kernels without running
+    them. A test that never compares the step's outputs leaves it unset.
+    """
+
+    def __init__(self, *, generator: torch.Generator) -> None:
+        """Script the calls; ``generator`` is the device's default."""
+        self.engine: Engine | None = None
+        """The engine whose state each capture restores; None restores none."""
+        self.generator = generator
+        self.devices: list[torch.device] = []
+        """Each device the default generator was asked for."""
+        self.log: list[str] = []
+        self.graphs: list[FakeGraph] = []
+        self.generator_at_capture: list[Tensor] = []
+        """The generator's state as each capture began."""
+
+    def calls(self) -> CudaCalls[FakeStream, FakeGraph, object]:
+        """Return the calls, each in its role; the rest fail if made.
+
+        Returns:
+          calls: For ``GraphedStep``'s ``cuda``.
+
+        """
+        return CudaCalls(
+            device=self.device,
+            default_generator=self.default_generator,
+            new_stream=self.new_stream,
+            new_graph=self.new_graph,
+            graph=self.graph,
+            new_pool=_no_pool,
+            graph_pool=_no_graph_pool,
+            stream=self.stream,
+            current_stream=self.current_stream,
+            synchronize=_no_synchronize,
+            driver=partial(_no_driver),
+            compile_launcher=_no_compile,
+        )
+
+    def default_generator(self, device: torch.device) -> torch.Generator:
+        """Return the scripted default generator; record the device asked for."""
+        self.devices.append(device)
+        return self.generator
+
+    def new_stream(self, device: torch.device, priority: int) -> FakeStream:
+        """Return the side stream; log the device and priority it was made at."""
+        self.log.append(f"side on {device} at {priority}")
+        return FakeStream(self.log, "side")
+
+    def current_stream(self, device: torch.device) -> FakeStream:
+        """Return the device's current stream."""
+        del device
+        return FakeStream(self.log, "main")
+
+    def new_graph(self) -> FakeGraph:
+        """Return a fresh graph."""
+        self.graphs.append(FakeGraph(self.log, len(self.graphs)))
+        return self.graphs[-1]
+
+    @contextmanager
+    def device(self, device: torch.device) -> Generator[None]:
+        """Log entering and leaving ``device``."""
+        self.log.append(f"enter {device}")
+        yield
+        self.log.append(f"exit {device}")
+
+    @contextmanager
+    def stream(self, stream: FakeStream) -> Generator[None]:
+        """Log entering and leaving ``stream``."""
+        self.log.append(f"enter {stream.name}")
+        yield
+        self.log.append(f"exit {stream.name}")
+
+    @contextmanager
+    def graph(
+        self,
+        graph: FakeGraph,
+        pool: object,
+        stream: FakeStream | None,
+        mode: str,
+    ) -> Generator[None]:
+        """Capture into ``graph`` on ``stream``, leaving the engine's state as it was.
+
+        Args:
+          graph: The graph captured into.
+          pool: None: a graphed step shares no pool.
+          stream: The side stream.
+          mode: The capture error mode, logged.
+
+        Yields:
+          None: Once, while the body to capture runs.
+
+        Raises:
+          ValueError: A pool was given, or no stream.
+
+        """
+        if pool is not None:
+            raise ValueError("Expected pool is None.")
+        if stream is None:
+            raise ValueError("Expected stream is not None.")
+        graph.captures += 1
+        self.log.append(f"capture {graph.index} on {stream.name} {mode}")
+        self.generator_at_capture.append(self.generator.get_state())
+        state: list[Tensor] = [] if self.engine is None else _state_tensors(self.engine)
+        saved = [value.clone() for value in state]
+        yield
+        for value, original in zip(state, saved, strict=True):
+            value.copy_(original)
+
+
+def _state_tensors(engine: Engine) -> list[Tensor]:
+    """Return every tensor of ``engine``'s state, as live views."""
+    return [
+        cast("Tensor", getattr(engine.state, f.name))
+        for f in dataclasses.fields(engine.state)
+    ]
+
+
+def _unwired() -> None:
+    """Fail a replay of a graph the test did not wire."""
+    raise AssertionError("A graph replayed without a captured body.")
+
+
+def _unmade(call: str) -> NoReturn:
+    """Fail a ``torch.cuda`` call a graphed step never makes."""
+    raise AssertionError(f"GraphedStep made an unexpected CUDA call: {call}")
+
+
+def _no_pool() -> object:
+    _unmade("graph_pool_handle")
+
+
+def _no_graph_pool(graph: FakeGraph) -> object:
+    _unmade(f"pool of graph {graph.index}")
+
+
+def _no_synchronize(device: torch.device) -> None:
+    _unmade(f"synchronize {device}")
+
+
+def _no_driver() -> ctypes.CDLL:
+    _unmade("libcuda")
+
+
+def _no_compile(signature: str) -> LauncherCompiler:
+    _unmade(f"cfunc {signature}")
 
 
 @cache

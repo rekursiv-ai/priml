@@ -52,16 +52,18 @@ def test_mlp_mixer_forward_accepts_messages_and_rejects_positional_extras():
         cast(Callable[..., object], m)(x, "extra")
 
 
-def test_mlp_mixer_block_config_pprint() -> None:
+def test_mlp_mixer_block_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="mlp_mixer_block",
         config=MLPMixerBlock.Config(channels_in=4, seq_len=2),
     )
 
 
-def test_mlp_mixer_block_bfb() -> None:
+def test_mlp_mixer_block_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="mlp_mixer_block",
         build_module=lambda: MLPMixerBlock.Config(
