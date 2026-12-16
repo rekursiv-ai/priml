@@ -12,7 +12,7 @@ import torch
 
 from priml.baselines.kvcache import fp4_fused
 from priml.baselines.kvcache.decode import _cache_bytes
-from priml.baselines.kvcache.decode_test import _tiny
+from priml.baselines.kvcache.decode_test import tiny_benchmark
 from priml.baselines.kvcache.experiments import exp003
 from priml.baselines.kvcache.fp4 import (
     _CODE_VALUES,
@@ -41,6 +41,7 @@ from priml.model.attention.multi_stream import MultiStreamAttention
 from priml.model.attention.qwen3_5_delta import Qwen35GatedDeltaNet
 from priml.model.attention.rope import RoPE
 from priml.model.transformer.block import TransformerBlock
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_tensor_golden
 
 
@@ -81,12 +82,11 @@ def test_packed_cache_serves_uint8_rows_in_the_incoming_dtype() -> None:
     assert k_all.dtype == torch.uint8
     assert v_all.dtype == torch.uint8
     assert k_all.shape == (2, _NUM_HEADS, 5, width)
-    # The served rows are the storage itself, not a fresh dequantized copy.
     assert k_all.data_ptr() == cache.k[..., :5, :].data_ptr()
 
 
 def test_fused_allocator_counts_the_same_bytes_as_the_fp4_allocator() -> None:
-    model = _tiny().make().model
+    model = tiny_benchmark().make().model
     max_seq = 64
     reference = fp4_layer_cache(model, batch=2, max_seq=max_seq, dtype=torch.float32)
     fused = fp4_fused_layer_cache(model, batch=2, max_seq=max_seq, dtype=torch.float32)
@@ -97,7 +97,7 @@ def test_fused_allocator_counts_the_same_bytes_as_the_fp4_allocator() -> None:
 
 
 def test_fused_allocator_places_each_cache_on_the_requested_device() -> None:
-    model = _tiny().make().model
+    model = tiny_benchmark().make().model
     states = fp4_fused_layer_cache(model, batch=2, max_seq=7, device="meta").values()
     assert states
     for state in states:
@@ -157,6 +157,7 @@ def test_traced_cost_counts_both_products_over_every_packed_key() -> None:
     traced = cost(Fp4TritonAttention.Config(), q, packed, packed)
     assert traced["flops", "primal", "matmul"].sum() == 2 * (2 * 5 * 3) * 7 * 2 * 16
     assert traced.params == 0
+    assert_forward_placed(Fp4TritonAttention.Config().make(), (q, packed, packed))
 
 
 @pytest.mark.parametrize("shape", [(2, 7, 3, 11), (2, 7, 4, 12), (2, 0, 3, 12)])

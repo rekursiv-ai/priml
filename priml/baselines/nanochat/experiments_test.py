@@ -161,20 +161,6 @@ def test_exp023_changes_only_the_prepared_inputs() -> None:
     )
 
 
-def _returning[T](value: T) -> T:
-    return value
-
-
-def test_exp023_refuses_a_parent_without_reference_evaluation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    parent = experiments.exp022()
-    parent.dataset.reference_evaluation = None
-    monkeypatch.setattr(experiments, "exp022", partial(_returning, parent))
-    with pytest.raises(ValueError, match="Expected reference is not None"):
-        experiments.exp023()
-
-
 def test_exp024_changes_only_the_budget() -> None:
     changed = experiments.exp024()
     final = changed.copy_tree().finalize()

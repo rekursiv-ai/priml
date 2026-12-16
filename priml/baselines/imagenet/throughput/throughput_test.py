@@ -89,7 +89,7 @@ def _write(root: Path, jpegs: list[bytes]) -> None:
     for index, data in enumerate(jpegs):
         synset = SYNSETS[index % len(SYNSETS)]
         (root / "train" / synset).mkdir(parents=True, exist_ok=True)
-        _ = (root / "train" / synset / f"{synset}_{index}.JPEG").write_bytes(data)
+        (root / "train" / synset / f"{synset}_{index}.JPEG").write_bytes(data)
 
 
 def _shrink(pipeline: object, root: Path) -> DataPipeline.Config:
@@ -109,8 +109,8 @@ def _tiny(root: Path) -> LoaderThroughput.Config:
     cfg = exp000()
     cfg.base_dir = None
     cfg.num_repeats = 2
-    _ = _shrink(cfg.pipeline, root)
-    _ = _shrink(cfg.reference, root)
+    _shrink(cfg.pipeline, root)
+    _shrink(cfg.reference, root)
     return cfg
 
 
@@ -225,7 +225,7 @@ def test_rejects_a_nonsensical_count() -> None:
     cfg.num_repeats = 0
 
     with pytest.raises(ValueError, match=r"^num_repeats must be positive; got 0\.$"):
-        _ = LoaderThroughput(cfg)
+        LoaderThroughput(cfg)
 
 
 def test_accepts_a_single_repeat() -> None:
@@ -243,7 +243,7 @@ def test_rejects_comparing_no_fields() -> None:
         ValueError,
         match=r"^fields must name at least one batch key; got \[\]\.$",
     ):
-        _ = LoaderThroughput(cfg)
+        LoaderThroughput(cfg)
 
 
 def test_rejects_a_tolerance_on_a_field_that_is_not_compared() -> None:
@@ -259,7 +259,7 @@ def test_rejects_a_tolerance_on_a_field_that_is_not_compared() -> None:
             r"compared fields are \['image', 'label'\]\.$"
         ),
     ):
-        _ = LoaderThroughput(cfg)
+        LoaderThroughput(cfg)
 
 
 def test_accepts_a_tolerance_on_compared_fields() -> None:
@@ -292,7 +292,7 @@ def test_rejects_a_tolerance_outside_its_range(
     config = _tolerance(max_abs_diff, max_fraction_differing)
 
     with pytest.raises(ValueError, match=match):
-        _ = config.make()
+        config.make()
 
 
 def test_accepts_a_tolerance_at_its_bounds() -> None:
@@ -334,7 +334,7 @@ def test_verdict_refuses_a_failed_or_leaky_pass(
     match: str,
 ) -> None:
     with pytest.raises(RuntimeError, match=match):
-        _ = throughput._verdict(result, exitcode=exitcode, survived=survived)
+        throughput._verdict(result, exitcode=exitcode, survived=survived)
 
 
 class _ScriptedKillpg:
@@ -667,7 +667,7 @@ def test_every_pass_runs_in_a_fresh_spawned_process(
     cfg = _inline(monkeypatch, context)
     cfg.survivor_grace_sec = 0.5
 
-    _ = cfg.make().measure()
+    cfg.make().measure()
 
     assert len(context.processes) == cfg.num_repeats + 1
     assert all(
@@ -691,7 +691,7 @@ def test_run_pass_kills_a_pass_that_will_not_exit(
         match=r"^Pass failed \(exit code -9\):\nit sent a result first\n"
         r"A process the pipeline started outlived its pass",
     ):
-        _ = throughput._run_pass(cfg.pipeline, cfg)
+        throughput._run_pass(cfg.pipeline, cfg)
 
     (process,) = context.processes
     assert (process.killed, process.joins) == (True, [5.0, None])
@@ -713,7 +713,7 @@ def test_run_pass_kills_the_pass_group_when_interrupted(
     monkeypatch.setattr(throughput, "_receive", _interrupted)
 
     with pytest.raises(KeyboardInterrupt):
-        _ = throughput._run_pass(cfg.pipeline, cfg)
+        throughput._run_pass(cfg.pipeline, cfg)
 
     (process,) = context.processes
     ((receiver, _),) = context.pipes
@@ -812,7 +812,7 @@ def test_measure_stops_at_the_first_pass_that_yielded_no_batch(
     cfg.pipeline = _batches(0)
 
     with pytest.raises(ValueError, match=r"^Pass 0 yielded no batch\.$"):
-        _ = cfg.make().measure()
+        cfg.make().measure()
     assert len(context.processes) == 2
 
 
@@ -824,7 +824,7 @@ def test_measure_names_a_reference_that_yielded_no_batch(
     cfg.reference = _batches(0)
 
     with pytest.raises(ValueError, match=r"^The reference yielded no batch\.$"):
-        _ = cfg.make().measure()
+        cfg.make().measure()
     assert len(context.processes) == 1
 
 
@@ -837,7 +837,7 @@ def test_run_pass_says_when_the_pass_sent_nothing(
         RuntimeError,
         match=r"exit code -9\):\nthe pass process exited without a result",
     ):
-        _ = throughput._run_pass(cfg.pipeline, cfg)
+        throughput._run_pass(cfg.pipeline, cfg)
 
 
 def test_run_pass_refuses_a_process_without_a_pid(
@@ -846,8 +846,8 @@ def test_run_pass_refuses_a_process_without_a_pid(
     context = _InlineContext(pid=None)
     cfg = _inline(monkeypatch, context)
 
-    with pytest.raises(ValueError, match=r"^Expected group is not None\.$"):
-        _ = throughput._run_pass(cfg.pipeline, cfg)
+    with pytest.raises(ValueError, match=r"^The started pass process has no pid\.$"):
+        throughput._run_pass(cfg.pipeline, cfg)
 
 
 def _report(
@@ -943,7 +943,7 @@ def test_run_refuses_to_log_a_rate_for_changed_batches(
         RuntimeError,
         match=r"^2 batch mismatches against the reference:\na\nb$",
     ):
-        _ = _run_lines(job, _report(mismatches=["a", "b"]), monkeypatch, caplog)
+        _run_lines(job, _report(mismatches=["a", "b"]), monkeypatch, caplog)
 
 
 def test_exp000_batches_match_the_golden(tmp_path: Path) -> None:
@@ -957,7 +957,7 @@ def test_exp000_batches_match_the_golden(tmp_path: Path) -> None:
         f"jpeg{i}": torch.frombuffer(bytearray(data), dtype=torch.uint8)
         for i, data in enumerate(jpegs)
     }
-    _ = set_seed_local(cfg.seed)
+    set_seed_local(cfg.seed)
     for index, batch in enumerate(pipeline.make()):
         image, label = batch["image"], batch["label"]
         assert isinstance(image, torch.Tensor)
@@ -972,7 +972,7 @@ def test_decode_threads_leave_exp000_batches_alone(
     staged: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _ = _go_inline(monkeypatch, _InlineContext())
+    _go_inline(monkeypatch, _InlineContext())
     cfg = _tiny(staged)
     cfg.num_repeats = 1
     _decode(cfg.pipeline).num_threads = 3
@@ -986,7 +986,7 @@ def test_the_accurate_idct_moves_pixels_a_tolerance_can_admit(
     staged: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _ = _go_inline(monkeypatch, _InlineContext())
+    _go_inline(monkeypatch, _InlineContext())
     cfg = _tiny(staged)
     cfg.num_repeats = 1
     _decode(cfg.pipeline).fast_dct = False

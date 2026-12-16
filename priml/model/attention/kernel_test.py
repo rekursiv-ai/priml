@@ -69,9 +69,7 @@ def test_naive_matches_fused_noncausal():
     v = torch.randn(2, 4, 8, 16)
     sdp = SdpaFused()(q, k, v)
     eager = SdpaNaive()(q, k, v)
-    assert torch.allclose(sdp, eager, atol=1e-6), (
-        f"max diff: {(sdp - eager).abs().max().item():.3e}"
-    )
+    assert torch.allclose(sdp, eager, atol=1e-6)
 
 
 def test_naive_matches_fused_causal():
@@ -81,9 +79,7 @@ def test_naive_matches_fused_causal():
     v = torch.randn(2, 4, 8, 16)
     sdp = SdpaFused()(q, k, v, is_causal=True)
     eager = SdpaNaive()(q, k, v, is_causal=True)
-    assert torch.allclose(sdp, eager, atol=1e-6), (
-        f"max diff: {(sdp - eager).abs().max().item():.3e}"
-    )
+    assert torch.allclose(sdp, eager, atol=1e-6)
 
 
 def test_naive_causal_masking() -> None:
@@ -93,7 +89,6 @@ def test_naive_causal_masking() -> None:
     k = torch.randn(2, 4, 3, 8)
     v = torch.randn(2, 4, 3, 8)
     out_full = kernel(q, k, v, is_causal=True)
-    # Changing k/v at position 3 shouldn't affect output at position 0.
     k2, v2 = k.clone(), v.clone()
     k2[:, 3, :, :] = 999.0
     v2[:, 3, :, :] = 999.0
@@ -113,9 +108,7 @@ def test_naive_matches_fused_causal_non_square() -> None:
     v = torch.randn(2, 5, 4, 16)
     sdp = SdpaFused()(q, k, v, is_causal=True)
     eager = SdpaNaive()(q, k, v, is_causal=True)
-    assert torch.allclose(sdp, eager, atol=1e-6), (
-        f"max diff: {(sdp - eager).abs().max().item():.3e}"
-    )
+    assert torch.allclose(sdp, eager, atol=1e-6)
 
 
 @pytest.mark.parametrize("config", [SdpaFused.Config(), SdpaNaive.Config()])
@@ -136,7 +129,6 @@ def test_cached_kernel_matches_independent_prefix_means(
     window: int,
     expected: tuple[float, ...],
 ) -> None:
-    # Zero scores give uniform weights over the permitted cached suffix/prefix.
     values = (
         torch.stack([torch.full((3, 5), value) for value in (0.0, 0.0, 12.0, 20.0)])
         .unsqueeze(0)
@@ -167,7 +159,6 @@ def test_the_kernels_agree_when_causality_and_a_mask_are_both_supplied() -> None
     fused = SdpaFused()(q, k, v, is_causal=True, attn_mask=mask)
     naive = SdpaNaive()(q, k, v, is_causal=True, attn_mask=mask)
     torch.testing.assert_close(fused, naive, rtol=1e-5, atol=1e-5)
-    # And causality actually held: the future must not reach a past query.
     k2, v2 = k.clone(), v.clone()
     k2[:, -1] = 999.0
     v2[:, -1] = 999.0
@@ -219,8 +210,11 @@ def test_kernel_places_its_masks_on_the_inputs_device(
     ("name", "kernel"),
     [("sdpa_fused", SdpaFused.Config()), ("sdpa_naive", SdpaNaive.Config())],
 )
-def test_kernel_bfb(device: str, name: str, kernel: object) -> None:
-    assert isinstance(kernel, (SdpaFused.Config, SdpaNaive.Config))
+def test_kernel_bfb(
+    device: str,
+    name: str,
+    kernel: SdpaFused.Config | SdpaNaive.Config,
+) -> None:
     assert_bfb_against_golden(
         golden_dir=_CWD / "testdata",
         golden_name=name,

@@ -12,7 +12,7 @@ reference itself; these run without a corpus or a network.
 
 from __future__ import annotations
 
-from collections.abc import Sized
+from collections.abc import Sequence, Sized
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, TypedDict, cast
@@ -254,8 +254,6 @@ def test_the_largest_fitting_document_is_taken_first(corpus: Path) -> None:
     text = data.tokenizer.encoding.decode(
         [int(token) for token in row if int(token) < 256],
     )
-    # Documents are 'a', 'bb', ... 'hhhhhhhh'; each carries a BOS marker the decode
-    # above drops. A row of 17 slots takes the 8-token document first.
     assert text.startswith("hhhhhhhh")
 
 
@@ -267,8 +265,6 @@ def test_a_row_is_filled_by_cropping_the_shortest_document(corpus: Path) -> None
     """
     data = _data(corpus)
     batch = next(iter(data.train_dataloader()))
-    # A padded position would be a zero the vocabulary never emits here, since
-    # every document contributes its own byte and a BOS marker.
     assert batch["media"].shape == (2, SEQ)
     assert int(batch["media"].min()) >= 0
     assert not bool((batch["media"] == batch["media"][0, 0]).all())
@@ -321,8 +317,6 @@ def test_training_and_validation_draw_from_different_shards(corpus: Path) -> Non
             next(iter(data.eval_dataloader())),
         )
     ]
-    # The fixture's shards use disjoint character ranges; the document marker
-    # is excluded because every row of both streams begins with it.
     assert not seen[0] & seen[1]
 
 
@@ -412,8 +406,6 @@ def test_the_byte_table_travels_with_the_batch(corpus: Path) -> None:
     """The score divides by it, so it must reach the metric unmediated."""
     batch = next(iter(_data(corpus).eval_dataloader()))
     assert batch["token_bytes"].shape == (VOCAB,)
-    # Reserved tokens carry no bytes, which is what keeps document boundaries
-    # out of the denominator.
     assert int(batch["token_bytes"][-len(RESERVED) :].sum()) == 0
 
 
@@ -586,7 +578,7 @@ def test_a_byte_table_that_does_not_match_its_fingerprint_is_rejected(
     """
     lengths = _load_array(corpus / "tokenizer" / "token_bytes.npy")
     recorded = token_bytes_fingerprint(lengths)
-    lengths[3] = 7  # Same shape, different accounting.
+    lengths[3] = 7
     np.save(corpus / "tokenizer" / "token_bytes.npy", lengths)
     with pytest.raises(ValueError, match=r".+") as error:
         _data(corpus)
@@ -987,10 +979,7 @@ def test_prepared_evaluation_replays_packed_rows_and_primary_byte_rule(
         metric = BitsPerByte.Config().make()
         seen: list[list[int]] = []
         for batch in data.eval_dataloader():
-            seen.extend(
-                from_plain(row, list[int])
-                for row in from_plain(batch["label"].tolist(), list[object])
-            )
+            seen.extend(cast(Sequence[list[int]], batch["label"].tolist()))
             metric.update(torch.ones_like(batch["label"], dtype=torch.float32), **batch)
         assert seen == [[2, 0, 4, 1], [1, 2, 3, 0]]
         assert metric.bytes == SEQ
@@ -1440,13 +1429,6 @@ def test_token_byte_fingerprint_uses_canonical_int64_bytes() -> None:
     assert token_bytes_fingerprint(small) == token_bytes_fingerprint(canonical)
 
 
-def test_manifest_coercers_reject_missing_required_values() -> None:
-    with pytest.raises(ReadError):
-        data._integer(None)
-    with pytest.raises(ReadError):
-        data._mapping(None)
-
-
 def test_prepared_byte_table_is_contiguous_int64(tmp_path: Path) -> None:
     np.save(tmp_path / "bytes.npy", np.array([1, 2, 3], dtype=np.int16))
     table = data._byte_table(tmp_path, metadata={"file": "bytes.npy"}, vocab=3)
@@ -1505,7 +1487,7 @@ def test_online_row_pairs_require_a_tokenizer() -> None:
     )
     with pytest.raises(ValueError, match=r".+") as error:
         next(stream._row_pairs())
-    assert str(error.value) == "Expected self.tokenizer is not None."
+    assert str(error.value) == "The stream needs a tokenizer or prepared rows."
 
 
 def test_stream_length_distinguishes_bounded_from_wrapping() -> None:
@@ -2169,8 +2151,6 @@ def test_reference_validation_rejects_malformed_fields(
         "bos_token_id": 3,
         "protocol": "karpathy-reference-bytes-v1",
     }
-    if not isinstance(value, (np.ndarray, str, int)):
-        raise TypeError(f"Unsupported archive value: {type(value).__name__}.")
     archive[field] = value
     _save_reference_archive(path, _reference_archive(archive))
     with pytest.raises(

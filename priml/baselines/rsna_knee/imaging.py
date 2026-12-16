@@ -1732,21 +1732,8 @@ class RaptorWindows:
         self.config = config
         self.mean = torch.tensor(config.mean, dtype=torch.float32).view(3, 1, 1)
         self.std = torch.tensor(config.std, dtype=torch.float32).view(3, 1, 1)
-        values = torch.from_numpy(
-            np.arange(256, dtype=np.uint8).astype(np.float32) / 255.0,
-        )
-        self.intensity = values
-        self.normalized = (
-            (
-                (
-                    torch.stack([values, values, values], 0).view(3, 256, 1)
-                    - self.mean.view(3, 1, 1)
-                )
-                / self.std.view(3, 1, 1)
-            )
-            .view(3, 256)
-            .contiguous()
-        )
+        self.intensity = torch.arange(256, dtype=torch.float32) / 255.0
+        self.normalized = (self.intensity - self.mean.view(3, 1)) / self.std.view(3, 1)
 
     def __call__(
         self,
@@ -2011,8 +1998,7 @@ def order_frames(frames: Sequence[NamedFrame], plane: str) -> SeriesOrder:
     first, second = _directions(geometry[0])
     if abs(float(cast(np.float64, np.dot(first, second)))) > 1e-3:
         raise ValueError("DICOM orientation axes are not orthogonal.")
-    normal = np.cross(unit(first), unit(second))
-    normal = unit(normal)
+    normal = unit(np.cross(unit(first), unit(second)))
     if int(np.argmax(np.abs(normal))) != axis:
         raise ValueError("Declared anatomical plane disagrees with its slice normal.")
     if normal.item(axis) < 0:
@@ -2605,26 +2591,20 @@ def _categories(
     rows: list[dict[str, str | None]],
     column: str,
 ) -> list[float | str | None]:
-    values = [row.get(column) for row in rows]
-    missing = PANDAS_NA_VALUES
-    present = [value for value in values if value is not None and value not in missing]
+    values = [
+        None if value in PANDAS_NA_VALUES else value
+        for value in (row.get(column) for row in rows)
+    ]
+    present = [value for value in values if value is not None]
     if present and all(value.casefold() in {"true", "false"} for value in present):
         return [
-            float("nan")
-            if value is None or value in missing
-            else float(value.casefold() == "true")
+            float("nan") if value is None else float(value.casefold() == "true")
             for value in values
         ]
     try:
-        return [
-            float("nan") if value is None or value in missing else float(value)
-            for value in values
-        ]
+        return [float("nan") if value is None else float(value) for value in values]
     except ValueError:
-        return [
-            float("nan") if value is None or value in missing else value
-            for value in values
-        ]
+        return [float("nan") if value is None else value for value in values]
 
 
 def _element(

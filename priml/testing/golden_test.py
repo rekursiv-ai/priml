@@ -999,6 +999,68 @@ def test_stored_narrows_two_exact_whole_numbers() -> None:
     assert torch.equal(result.to(torch.int64), value)
 
 
+def test_describe_difference_reports_shape_and_dtype_first() -> None:
+    a = torch.zeros(2, 3)
+    assert golden.describe_difference("x", a, a.clone()) is None
+    assert golden.describe_difference("x", a, a.mT) == "x: SHAPE (2, 3) vs (3, 2)"
+    assert golden.describe_difference("x", a, a.double()) == (
+        "x: DTYPE torch.float32 vs torch.float64"
+    )
+
+
+def test_describe_difference_locates_signed_zeros_and_ulps() -> None:
+    """Value comparison calls ``-0.0 == 0.0``; the bits differ, so it must report."""
+    a = torch.tensor([1.0, -1.0, 0.0])
+    assert golden.describe_difference("x", a, torch.tensor([1.0, -1.0, -0.0])) == (
+        "x: DIFFERS in 1 of 3, first at flat 2: theirs 0.0 ours -0.0, max_ulp=0"
+    )
+    below = torch.nextafter(a, torch.tensor(-2.0))
+    assert golden.describe_difference("x", a, below) == (
+        f"x: DIFFERS in 3 of 3, first at flat 0: theirs 1.0 ours {below[0].item()!r}, "
+        "max_ulp=1"
+    )
+    tiny = torch.tensor([1e-45, 5.0], dtype=torch.float32)
+    assert golden.describe_difference("x", -tiny[:1], tiny[:1]) == (
+        f"x: DIFFERS in 1 of 1, first at flat 0: theirs {-tiny[0].item()!r} ours "
+        f"{tiny[0].item()!r}, max_ulp=2"
+    )
+
+
+def test_describe_difference_scores_only_the_differing_elements() -> None:
+    """A NaN both sides share does not turn the ULP distance into ``nan``."""
+    a = torch.tensor([1.0, 2.0, float("nan")], dtype=torch.float64)
+    nudged = a.clone()
+    nudged[1] = torch.nextafter(nudged[1], torch.tensor(3.0, dtype=torch.float64))
+    assert golden.describe_difference("x", a, nudged) == (
+        f"x: DIFFERS in 1 of 3, first at flat 1: theirs 2.0 ours {nudged[1].item()!r}, "
+        "max_ulp=1"
+    )
+    nan = torch.tensor([float("nan")])
+    assert golden.describe_difference("x", nan, nan.clone()) is None
+
+
+def test_max_ulp_counts_steps_across_zero_and_in_float64() -> None:
+    tiny = torch.tensor([1e-45], dtype=torch.float32)
+    assert golden.max_ulp(-tiny, tiny) == 2
+    one = torch.tensor([1.0], dtype=torch.float64)
+    assert golden.max_ulp(one, torch.nextafter(one, one + 1)) == 1
+    negative = torch.tensor([-0.0, 1.0], dtype=torch.float64)
+    assert golden.max_ulp(negative, negative.abs()) == 0
+
+
+def test_describe_difference_reports_integers_and_booleans_without_ulps() -> None:
+    assert golden.describe_difference(
+        "n",
+        torch.tensor([3, 4]),
+        torch.tensor([3, 5]),
+    ) == ("n: DIFFERS in 1 of 2, first at flat 1: theirs 4 ours 5, max_ulp=n/a")
+    assert golden.describe_difference(
+        "t",
+        torch.tensor([True]),
+        torch.tensor([False]),
+    ) == ("t: DIFFERS in 1 of 1, first at flat 0: theirs True ours False, max_ulp=n/a")
+
+
 def test_tensor_bits_equal_rejects_shape_or_dtype_independently() -> None:
     value = torch.arange(6, dtype=torch.float32)
     assert not golden.tensor_bits_equal(value, value.reshape(2, 3))

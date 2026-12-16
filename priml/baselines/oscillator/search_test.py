@@ -234,7 +234,6 @@ def test_scalar_search_repeats_the_reference_iterates(
     cfg = BoundedScalarSearch.Config(bounds=bounds, xatol=xatol)
     result = cfg.make()(recorded)
     assert recorded.points == expected
-    # A tie moves the best point to the newer evaluation.
     lowest = min(map(objective, expected))
     assert result.x == [x for x in expected if objective(x) == lowest][-1]
     assert result.success
@@ -313,7 +312,6 @@ def test_bracket_breaks_exact_ties_as_the_reference_does(
     xatol: float,
     expected: float,
 ) -> None:
-    # Dyadic points on a parabola make every tie exact; tol is xatol / 3 at 0.
     f = {t: (t - vertex) * (t - vertex) for t in (0.0, w, v)}
     bracket = _Bracket(low=low, high=high, x=0.0, w=w, v=v, fx=f[0.0], fw=f[w], fv=f[v])
     bracket.previous = previous
@@ -353,7 +351,6 @@ def test_scalar_search_rejects_invalid_bounds(bounds: tuple[float, float]) -> No
 def test_least_squares_recovers_an_exact_nonlinear_fit() -> None:
     recorded = _Recorded(_curve)
     result = BoundedLeastSquares.Config().make()(recorded, _start())
-    # The default gtol stops within about 1e-11 of the exact coefficients.
     torch.testing.assert_close(
         result.x,
         torch.tensor([0.4, 1.3], dtype=torch.float64),
@@ -361,7 +358,6 @@ def test_least_squares_recovers_an_exact_nonlinear_fit() -> None:
         rtol=0,
     )
     assert result.success
-    # The damping schedule decides how many residual calls a fit takes.
     assert len(recorded.points) == 18
 
 
@@ -370,7 +366,6 @@ def test_least_squares_holds_parameters_on_the_bounds_they_press() -> None:
     result = BoundedLeastSquares.Config().make()(recorded, _start())
     assert torch.equal(result.x, torch.tensor([0.0, 2.0], dtype=torch.float64))
     assert result.success
-    # Start, two columns, the trial clipped into the corner, two more columns.
     assert len(recorded.points) == 6
     assert all(bool(((point >= 0) & (point <= 2)).all()) for point in recorded.points)
 
@@ -380,7 +375,6 @@ def test_least_squares_fits_free_parameters_with_one_held_on_a_bound() -> None:
     result = BoundedLeastSquares.Config().make()(recorded, _start())
     assert len(recorded.points) == 23
     assert result.x[0] == 0
-    # The default ftol stops this nonzero-residual fit within about 1e-8.
     torch.testing.assert_close(
         result.x[1],
         torch.tensor(0.6, dtype=torch.float64),
@@ -418,7 +412,6 @@ def test_least_squares_budget_counts_trials_but_not_jacobian_columns() -> None:
     cfg = BoundedLeastSquares.Config(max_evaluations=2, ftol=0.0, xtol=0.0, gtol=0.0)
     recorded = _Recorded(_curve)
     result = cfg.make()(recorded, _start())
-    # Start, two columns, one accepted trial, then two columns at the trial.
     assert len(recorded.points) == 1 + 2 + 1 + 2
     assert torch.equal(result.x, recorded.points[3])
     assert result.success is False
@@ -430,8 +423,6 @@ def test_least_squares_without_tolerances_stalls_in_the_corner() -> None:
     result = cfg.make()(recorded, _start())
     assert torch.equal(result.x, torch.tensor([0.0, 2.0], dtype=torch.float64))
     assert result.success is False
-    # Every held step after the corner is exactly zero and never accepted, so
-    # only the Jacobians at the start and the corner add to the trials.
     assert len(recorded.points) == cfg.max_evaluations + 2 + 2
 
 
@@ -450,7 +441,6 @@ def test_least_squares_stops_on_each_tolerance(
     result = cfg.make()(recorded, _start())
     assert result.success
     assert len(recorded.points) == evaluations
-    # The least-squares line through (1, 0.5), (2, 0.4), and (3, 0.9).
     torch.testing.assert_close(
         result.x,
         torch.tensor([0.2, 0.2], dtype=torch.float64),
@@ -477,7 +467,6 @@ def test_least_squares_damping_settles_a_curved_valley() -> None:
     recorded = _Recorded(_valley)
     result = BoundedLeastSquares.Config().make()(recorded, _start())
     assert result.success
-    # Rejected steps and poorly predicted ones exercise every damping update.
     assert len(recorded.points) == 69
     x = result.x.clone().requires_grad_()
     (gradient,) = torch.autograd.grad(_valley(x).square().sum() / 2, x)
@@ -499,7 +488,6 @@ def test_least_squares_leaves_a_bound_the_gradient_points_away_from() -> None:
 
 
 def test_least_squares_keeps_its_parameters_when_a_short_step_fails() -> None:
-    # The first trial is clipped into the undefined region and meets this xtol.
     result = BoundedLeastSquares.Config(xtol=10.0).make()(_cubes, _start())
     assert torch.equal(result.x, _start())
     assert result.success
@@ -519,7 +507,6 @@ def test_least_squares_ftol_needs_a_smaller_and_well_predicted_gain(fun: str) ->
     cfg = BoundedLeastSquares.Config(max_evaluations=2, ftol=0.5)
     recorded = _Recorded({"half_gain": _half_gain, "quarter_gain": _quarter_gain}[fun])
     cfg.make()(recorded, torch.tensor([0.25, 0.5], dtype=torch.float64))
-    # The trial lands on the corner, misses ftol, and is differenced there.
     assert len(recorded.points) == 1 + 2 + 1 + 2
 
 
@@ -539,8 +526,6 @@ def test_least_squares_frees_a_bound_parameter_with_zero_gradient(
     recorded = _Recorded({"tilted_low": _tilted_low, "tilted_high": _tilted_high}[fun])
     cfg = BoundedLeastSquares.Config()
     result = cfg.make()(recorded, torch.tensor(start, dtype=torch.float64))
-    # The free parameter on the bound joins the coupled Gauss-Newton step,
-    # which the damping shortens by about 1e-3.
     torch.testing.assert_close(
         recorded.points[3],
         torch.tensor(first_trial, dtype=torch.float64),

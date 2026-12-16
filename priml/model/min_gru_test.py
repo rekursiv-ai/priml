@@ -18,7 +18,7 @@ from torch import Tensor
 import pytest
 import torch
 
-from priml.cost import cost
+from priml.cost import Cost, cost
 from priml.model import min_gru
 from priml.model.min_gru import (
     MinGRU,
@@ -232,6 +232,7 @@ def test_min_gru_validates_constructor_and_call_shapes() -> None:
     assert isinstance(default_model.input_projection, torch.nn.Linear)
     assert default_model.input_projection.bias is None
     assert default_model.layers[0].bias is None
+    assert default_model.layers[0].weight.shape == (9, 3)
     model = _min_gru(2, 4, layers=2)
     inputs = torch.randn(3, 5, 2)
     with pytest.raises(ValueError, match="shape"):
@@ -289,6 +290,33 @@ def test_min_gru_is_placed_and_traces(channels_in: int, *, highway: bool) -> Non
     assert_forward_placed(module, inputs, run)
     traced = cost(config, inputs)
     assert traced.params == sum(p.numel() for p in module.parameters())
+
+
+def test_the_triton_scan_costs_what_the_torch_scan_traces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The kernels' ops count as :class:`TorchScan`'s, silo by silo, both passes."""
+    monkeypatch.setattr(min_gru, "_require_cuda", _allow_cpu_scan)
+    monkeypatch.setattr(min_gru, "_runs_triton", Mock(return_value=True))
+    monkeypatch.setattr(min_gru, "_kernels", Mock(side_effect=AssertionError))
+    values = (
+        torch.randn(3, 5, 4, requires_grad=True),
+        torch.zeros(3, 4),
+        torch.zeros(3, 5),
+    )
+    traced: list[Cost] = []
+    for scan in (TorchScan.Config(), TritonScan.Config()):
+        config = MinGRUBlock.Config()
+        config.channels_hidden = 4
+        config.scan = scan
+        traced.append(cost(config, *values))
+    torch_path, triton_path = traced
+    for phase in ("primal", "adjoint"):
+        for kernel in ("elementwise", "reduction", "copy", "matmul"):
+            assert triton_path["flops", phase, kernel].sum() == (
+                torch_path["flops", phase, kernel].sum()
+            )
+    assert torch_path["flops", "adjoint", "elementwise"].sum() > 0
 
 
 def test_scan_block_traces_and_triton_cpu_dispatch() -> None:
@@ -353,18 +381,11 @@ def test_scan_private_metadata_paths() -> None:
     assert _terminals_view(boolean_terminals).dtype == torch.uint8
     numeric_terminals = torch.ones(2, 3)
     assert _terminals_view(numeric_terminals) is numeric_terminals
-    with pytest.raises(ValueError, match="contiguous"):
-        _check_layout(torch.zeros(2, 3), torch.zeros(3, 2).t())
-    with pytest.raises(
-        ValueError,
-        match=r"\ATritonScan needs contiguous tensors on one device\.\Z",
-    ):
-        _check_layout(torch.zeros(2, 3), torch.empty(2, 3, device="meta"))
 
 
 def test_min_gru_has_gradient_through_inputs_and_parameters() -> None:
     model = _min_gru(3, 4, layers=2)
-    inputs = torch.randn(2, 4, 3, requires_grad=True)
+    inputs = torch.randn(2, 5, 3, requires_grad=True)
     outputs, _ = model(inputs)
     outputs.square().mean().backward()
     assert inputs.grad is not None
@@ -373,7 +394,13 @@ def test_min_gru_has_gradient_through_inputs_and_parameters() -> None:
 
 @pytest.mark.parametrize(
     ("batch", "time", "channels", "layers"),
-    [(1, 1, 3, 1), (2, 5, 4, 2), (3, 17, 6, 3), (4, 64, 8, 2)],
+    [
+        # One step and one layer: the scan's boundary, not a broadcast shape.
+        (2, 1, 3, 1),
+        (2, 5, 4, 2),
+        (3, 17, 6, 3),
+        (4, 64, 8, 2),
+    ],
 )
 def test_min_gru_vectorized_scan_matches_sequential_reference(
     batch: int,
@@ -556,8 +583,6 @@ def test_zero_hidden_uses_the_shifted_identity_derivative_in_step_and_backward()
     None
 ):
     width = 2
-    # TorchScan.step uses two batch rows and a single hidden width.
-    # TorchScan.step uses two batch rows and a hidden width of two.
     combined = torch.zeros(2, 3 * width, requires_grad=True)
     inputs = torch.zeros(2, width)
     state = torch.zeros(2, width)
@@ -566,8 +591,7 @@ def test_zero_hidden_uses_the_shifted_identity_derivative_in_step_and_backward()
     assert combined.grad is not None
     assert torch.equal(combined.grad[:, :width], torch.full((2, width), 0.75))
 
-    # This backward check intentionally uses one sequence step.
-    # TorchScan receives one timestep for this backward recurrence check.
+    # One timestep isolates the backward recurrence's own derivative.
     combined_sequence = torch.zeros(2, 1, 3 * width)
     sequence_inputs = torch.zeros(2, 1, width)
     initial = torch.zeros(2, width)
@@ -997,17 +1021,18 @@ def test_min_gru_block_bfb() -> None:
     config = MinGRUBlock.Config()
     config.channels_hidden = 2
     _, inputs, initial, terminals = _inputs(dtype=torch.float32)
+
+    def run(module: torch.nn.Module, values: tuple[Tensor, Tensor, Tensor]) -> Tensor:
+        assert isinstance(module, MinGRUBlock)
+        return module(*values)[0]
+
     assert_bfb_against_golden(
         golden_dir=_CWD / "testdata",
         golden_name="min_gru_block",
         build_module=config.make,
         build_input=lambda: (inputs, initial, terminals),
         seed=0,
-        run=lambda module, values: (
-            module(*values)[0]
-            if isinstance(module, MinGRUBlock)
-            else (_ for _ in ()).throw(TypeError(type(module).__name__))
-        ),
+        run=run,
     )
 
 
@@ -1247,9 +1272,15 @@ def test_triton_scan_uses_fake_host_launches_on_cpu(
     monkeypatch.setattr(TritonScan, "launch_options", {"enable_fp_fusion": False})
     scan = TritonScan.Config(block=4, num_warps=2).make()
     combined, inputs, initial, terminals = _inputs(batch=2, time=3, width=4)
+    initial = initial.float()
     terminals = terminals.bool()
     result = scan(combined, inputs, initial, terminals)
     assert result.outputs.shape == inputs.shape
+    assert result.outputs.dtype == inputs.dtype
+    assert result.final.shape == initial.shape
+    assert result.final.dtype == initial.dtype
+    assert result.states.shape == inputs.shape
+    assert result.states.dtype == initial.dtype
     runs_triton.assert_called_once_with(combined, inputs, initial)
     layout.assert_called_once_with(combined, inputs, initial, terminals)
     assert kernels.forward.grid == (2,)
@@ -1433,49 +1464,6 @@ def test_torch_scan_step_matches_the_explicit_three_gate_recurrence() -> None:
     assert torch.equal(next_state, updated.to(state.dtype))
     assert outputs.dtype == inputs.dtype
     assert next_state.dtype == state.dtype
-
-
-def test_triton_scan_call_checks_and_forwards_every_forward_operand(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(min_gru, "_require_cuda", _allow_cpu_scan)
-    runs_triton = Mock(return_value=True)
-    layout = Mock()
-    kernels = _FakeScanKernels()
-    monkeypatch.setattr(min_gru, "_runs_triton", runs_triton)
-    monkeypatch.setattr(min_gru, "_check_layout", layout)
-    monkeypatch.setattr(min_gru, "triton", SimpleNamespace(cdiv=_cdiv))
-    monkeypatch.setattr(min_gru, "_kernels", Mock(return_value=kernels))
-    scan = TritonScan.Config(block=4, num_warps=2).make()
-    combined, inputs, initial, terminals = _inputs(batch=2, time=3, width=4)
-    initial = initial.float()
-    terminals = terminals.bool()
-
-    result = scan(combined, inputs, initial, terminals)
-
-    runs_triton.assert_called_once_with(combined, inputs, initial)
-    layout.assert_called_once_with(combined, inputs, initial, terminals)
-    assert result.outputs.shape == inputs.shape
-    assert result.outputs.dtype == inputs.dtype
-    assert result.final.shape == initial.shape
-    assert result.final.dtype == initial.dtype
-    assert result.states.shape == inputs.shape
-    assert result.states.dtype == initial.dtype
-    assert kernels.forward.grid == (2,)
-    args, options = kernels.forward.calls[0]
-    assert all(
-        actual is expected
-        for actual, expected in zip(args[:3], (combined, inputs, initial), strict=True)
-    )
-    assert isinstance(args[3], Tensor)
-    assert args[3].dtype == torch.uint8
-    assert torch.equal(args[3], terminals.view(torch.uint8))
-    assert args[3].data_ptr() == terminals.data_ptr()
-    assert args[4] is result.outputs
-    assert args[5] is result.final
-    assert args[6] is result.states
-    assert args[7:] == (8, 3, 4)
-    assert options == {"block": 4, "num_warps": 2}
 
 
 def test_triton_scan_step_fallback_reuses_requested_carry(

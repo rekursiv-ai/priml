@@ -108,15 +108,17 @@ class Cifar100Data:
 
         @override
         def finalize(self) -> Self:
-            for name in ("batch_size", "eval_batch_size", "num_streams"):
-                if getattr(self, name) < 1:
-                    raise ValueError(
-                        f"{name} must be at least 1; got {getattr(self, name)}.",
-                    )
             self.working_dir = resolve_working_dir(self.base_dir, self.working_dir)
             return super().finalize()
 
     def __init__(self, config: Config) -> None:
+        for name, value in (
+            ("batch_size", config.batch_size),
+            ("eval_batch_size", config.eval_batch_size),
+            ("num_streams", config.num_streams),
+        ):
+            if value < 1:
+                raise ValueError(f"{name} must be at least 1; got {value}.")
         self.config = config
         self.timer_epoch = CheckpointableStepTimer()
         """Passes over the data; ticked by the loop when the loader runs out."""
@@ -377,7 +379,7 @@ class EvalLoader:
         # The reference loader takes a seed from the global generator on every
         # pass, used or not. Dropping this draw shifts the shuffle of every
         # epoch that follows an evaluation.
-        _ = torch.empty((), dtype=torch.int64).random_()
+        torch.empty((), dtype=torch.int64).random_()
         for start in range(0, len(self.media), self.batch_size):
             stop = start + self.batch_size
             yield {

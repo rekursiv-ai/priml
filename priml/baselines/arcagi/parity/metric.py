@@ -6,10 +6,11 @@ The source's own scoring, kept for parity; the rungs score with
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import field
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, TypedDict, override
+from typing import TYPE_CHECKING, Self, TypedDict, cast, override
 
 from configgle import Fig, Makeable
 from torch import Tensor
@@ -122,10 +123,10 @@ class PassK:
         header = output.shape[1] - inputs.shape[1]
         if header != 1:
             raise ValueError("Expected one halt column followed by the grid")
-        confidence = from_plain(output[:, 0].double().sigmoid().tolist(), list[float])
+        confidence = cast(Sequence[float], output[:, 0].double().sigmoid().tolist())
         input_rows = _uint8_rows(inputs)
         prediction_rows = _uint8_rows(output[:, 1:])
-        idents = from_plain(identifiers.detach().cpu().tolist(), list[int])
+        idents = cast(Sequence[int], identifiers.detach().cpu().tolist())
         for index, ident in enumerate(idents):
             if ident == self.blank_identifier:
                 continue
@@ -158,9 +159,7 @@ class PassK:
                 list[dict[str, object]],
             )
             counts = {
-                f"{ranking}@{k}": 0
-                for ranking in ("pass", "votes_times_mean_q", "votes_times_max_q")
-                for k in self.config.pass_ks
+                f"{ranking}@{k}": 0 for ranking in rankings for k in self.config.pass_ks
             }
             for pair in pairs:
                 records = votes.get(name, {}).get(

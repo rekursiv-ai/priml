@@ -261,8 +261,8 @@ class PuzzleBatches:
             default=0,
         )
         self.n_examples = len(self.inputs)
-        self.n_puzzles = int(self.puzzle_indices.size - 1)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
-        self.n_groups = int(self.group_indices.size - 1)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+        self.n_puzzles = self.puzzle_indices.size - 1
+        self.n_groups = self.group_indices.size - 1
         self.iters = 0
         """Train passes started; the next pass seeds Philox with ``seed + iters + 1``."""
 
@@ -652,13 +652,13 @@ class GridStore:
 
         """
         shape = [
-            _numpy_int(cast(SupportsIndex, self.shapes[index, axis]))
+            operator.index(cast(SupportsIndex, self.shapes[index, axis]))
             for axis in range(2)
         ]
         height, width = shape
         if height == 0 or width == 0:
             return None
-        start = _numpy_int(cast(SupportsIndex, self.offsets[index]))
+        start = operator.index(cast(SupportsIndex, self.offsets[index]))
         return self.values[start : start + height * width].reshape(height, width)
 
 
@@ -709,16 +709,16 @@ class ParquetSourceData:
 
         """
         return (
-            _numpy_int(cast(SupportsIndex, self.dih_idxs[index])),
+            operator.index(cast(SupportsIndex, self.dih_idxs[index])),
             tuple(
-                _numpy_int(cast(SupportsIndex, self.colorperm_slots[index, slot]))
+                operator.index(cast(SupportsIndex, self.colorperm_slots[index, slot]))
                 for slot in range(9)
             ),
         )
 
     def offline_aug_name(self, index: int) -> str:
         """Return the literal raw identity string for one descriptor."""
-        aug_id = _numpy_int(cast(SupportsIndex, self.offline_aug_ids[index]))
+        aug_id = operator.index(cast(SupportsIndex, self.offline_aug_ids[index]))
         return self.offline_aug_strings[aug_id]
 
     def get_pair(
@@ -737,7 +737,7 @@ class ParquetSourceData:
 
         """
         if pair_kind == 0:
-            row_index = _numpy_int(
+            row_index = operator.index(
                 cast(
                     SupportsIndex,
                     np.searchsorted(self.row_train_starts, pair_index, side="right")
@@ -746,7 +746,7 @@ class ParquetSourceData:
             )
             inputs, outputs = self.train_inputs, self.train_outputs
         elif pair_kind == 1:
-            row_index = _numpy_int(
+            row_index = operator.index(
                 cast(
                     SupportsIndex,
                     np.searchsorted(self.row_test_starts, pair_index, side="right") - 1,
@@ -1471,11 +1471,8 @@ class ArcParquetDataset(Dataset[PairViewSample]):
         instance_id = _array_int(self.index.instance_ids, index=index)
         dih_idx = _array_int(source.dih_idxs, index=aug_idx)
         color_slots = tuple(_array_ints(source.colorperm_slots, index=aug_idx))
-        inp, out, puzzle_name = source.get_pair(
-            pair_idx,
-            pair_kind=_array_int(self.index.pair_kinds, index=index),
-        )
         pair_kind = _array_int(self.index.pair_kinds, index=index)
+        inp, out, puzzle_name = source.get_pair(pair_idx, pair_kind=pair_kind)
         pair_type = "train" if pair_kind == 0 else "test"
         original_pair_indices = (
             source.train_original_indices
@@ -1502,9 +1499,7 @@ class ArcParquetDataset(Dataset[PairViewSample]):
             if self.rng_for_sample is None
             else self.rng_for_sample(index)
         )
-        if self.is_training:
-            if self.p_translate is None:
-                raise ValueError("Expected self.p_translate is not None.")
+        if self.p_translate is not None:
             if viewed_output is None:
                 raise ValueError(
                     f"{source.path.name} puzzle {puzzle_name!r} "
@@ -1643,8 +1638,7 @@ def _source_indices(
     index = _empty_sample_index(sample_count)
     index.source_slots.fill(source_slot)
     cursor = 0
-    for row_idx, _ in enumerate(source.puzzle_names):
-        puzzle_name = source.puzzle_names[row_idx]
+    for row_idx, puzzle_name in enumerate(source.puzzle_names):
         train_count = _array_int(source.row_train_counts, index=row_idx)
         row_kinds = [0] * train_count
         row_pairs = list(
@@ -1713,21 +1707,19 @@ def _build_eval_index(
             continue
         aug_start = _array_int(source.row_augmentation_starts, index=row_idx)
         aug_count = _array_int(source.row_augmentation_counts, index=row_idx)
-        pair_count = test_count
-        length = pair_count * aug_count
-        end = cursor + length
+        end = cursor + test_count * aug_count
         index.pair_indices[cursor:end] = np.tile(
             np.arange(test_start, test_start + test_count, dtype=np.int64),
             aug_count,
         )
         index.augmentation_indices[cursor:end] = np.repeat(
             np.arange(aug_start, aug_start + aug_count, dtype=np.int64),
-            pair_count,
+            test_count,
         )
         index.task_ids[cursor:end].fill(task_to_id[puzzle_name])
         for view_offset, aug_idx in enumerate(range(aug_start, aug_start + aug_count)):
-            view_start = cursor + view_offset * pair_count
-            view_end = view_start + pair_count
+            view_start = cursor + view_offset * test_count
+            view_end = view_start + test_count
             index.instance_ids[view_start:view_end].fill(
                 instance_to_id[(puzzle_name, source.offline_aug_name(aug_idx))],
             )
@@ -1815,17 +1807,13 @@ class _IndexedValues(Protocol):
 
 def _array_int(values: object, *, index: int) -> int:
     indexed = cast(_IndexedValues, values)
-    return _numpy_int(cast(SupportsIndex, indexed[index]))
+    return operator.index(cast(SupportsIndex, indexed[index]))
 
 
 def _array_ints(values: object, *, index: int) -> list[int]:
     indexed = cast(_IndexedValues, values)
     row = cast(_IndexedValues, indexed[index])
-    return [_numpy_int(cast(SupportsIndex, row[slot])) for slot in range(9)]
-
-
-def _numpy_int(value: SupportsIndex) -> int:
-    return operator.index(value)
+    return [operator.index(cast(SupportsIndex, row[slot])) for slot in range(9)]
 
 
 def _validate_selected_test_targets(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock, call
@@ -10,7 +11,6 @@ import logging
 
 from torch import Tensor
 from torchvision import datasets
-from treekle import from_plain
 
 import numpy as np
 import pytest
@@ -190,7 +190,7 @@ def test_missing_split_names_the_preparer(tmp_path: Path) -> None:
     config.working_dir = tmp_path
     config.device = "cpu"
     with pytest.raises(FileNotFoundError) as error:
-        _ = config.make()
+        config.make()
     assert str(error.value) == (
         f"Prepared CIFAR-10 split not found at {tmp_path / 'train.pt'}. "
         "Run `uv --quiet run --frozen python -m "
@@ -210,7 +210,7 @@ def test_foreign_cache_is_rejected_by_name(tmp_path: Path) -> None:
     config.working_dir = tmp_path
     config.device = "cpu"
     with pytest.raises(ValueError, match="not a prepared CIFAR-10 split") as error:
-        _ = config.make()
+        config.make()
     assert str(error.value) == (
         f"{tmp_path / 'train.pt'} is not a prepared CIFAR-10 split: "
         "missing ['label', 'media']. Delete it and re-run `uv --quiet run "
@@ -227,7 +227,7 @@ def test_rejects_nonpositive_batch_sizes(tmp_path: Path) -> None:
         ValueError,
         match="batch_size and eval_batch_size must be positive; got 0 and 4\\.",
     ):
-        _ = config.make()
+        config.make()
 
     config.batch_size = 3
     config.eval_batch_size = 0
@@ -235,7 +235,7 @@ def test_rejects_nonpositive_batch_sizes(tmp_path: Path) -> None:
         ValueError,
         match="batch_size and eval_batch_size must be positive; got 3 and 0\\.",
     ):
-        _ = config.make()
+        config.make()
 
 
 def test_single_image_batches_are_valid(tmp_path: Path) -> None:
@@ -398,8 +398,8 @@ def test_prepare_normalizes_and_writes_both_splits(
         assert payload["media"].shape == (2, 3, 4, 5)
         assert payload["media"].dtype == torch.float32
         assert payload["label"].dtype == torch.int64
-        values = from_plain(payload["media"][0, :, 0, 0].tolist(), list[float])
-        labels = from_plain(payload["label"].tolist(), list[int])
+        values = cast(Sequence[float], payload["media"][0, :, 0, 0].tolist())
+        labels = list(cast(Sequence[int], payload["label"].tolist()))
         assert values == pytest.approx(expected)
         assert labels == [0, 1]
         assert (destination / f"{split}.pt").read_bytes()

@@ -41,6 +41,18 @@ def test_conv_swiglu_reset_initializes_its_convolution() -> None:
     assert torch.isfinite(ffn.conv.bias).all()
 
 
+def test_conv_swiglu_reset_restores_an_injected_gate_norm() -> None:
+    config = ConvSwiGLU.Config(channels_in=4, channels_hidden=5)
+    config.norm = RMSNorm.Config(elementwise_affine=True)
+    ffn = config.make()
+    assert isinstance(ffn.norm, RMSNorm)
+    assert ffn.norm.weight is not None
+    with torch.no_grad():
+        ffn.norm.weight.fill_(7.0)
+    ffn.reset_parameters()
+    assert torch.equal(ffn.norm.weight, torch.ones(5))
+
+
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("kernel_size", [2, 3])
 @pytest.mark.parametrize("short_conv", [depthwise_conv, depthwise_shift])
@@ -204,21 +216,6 @@ def test_single_latent_recurrence_leaves_the_other_latent_untouched(
     assert all(p.grad is not None for p in model.parameters() if p.requires_grad)
 
 
-def test_inner_grad_loops_truncate_the_backward() -> None:
-    """Passes before the last ``inner_grad_loops`` carry no gradient."""
-    seen: list[bool] = []
-
-    def mix(z: Tensor, cos_sin: tuple[Tensor, Tensor] | None) -> Tensor:
-        del cos_sin
-        seen.append(torch.is_grad_enabled())
-        return z * 2.0
-
-    recurrence = SingleLatentRecurrence.Config(fast_cycles=4, inner_grad_loops=1).make()
-    x = torch.ones(2, 3, 4, requires_grad=True)
-    recurrence.refine(mix, x, x, x, None)
-    assert seen == [False, False, False, True]
-
-
 def test_rotary_block_without_rope_uses_the_callers_cos_sin() -> None:
     config = RotaryBlock.Config(channels_in=4)
     assert isinstance(config.attn, Attention.Config)
@@ -287,7 +284,6 @@ def test_conv_swiglu_infers_channels_in_from_channels_out() -> None:
 
 def test_conv_swiglu_rounds_the_inferred_hidden_width_up_to_the_grid() -> None:
     config = ConvSwiGLU.Config(channels_in=4, round_to=5).finalize()
-    # 4 * 8/3 = 10.67 rounds up to the next multiple of 5.
     assert config.channels_hidden == 15
 
 

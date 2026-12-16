@@ -31,7 +31,7 @@ from priml.baselines.mlsbench.dl.activation.experiments import (
     exp011,
 )
 from priml.baselines.mlsbench.dl.vision import reference
-from priml.baselines.mlsbench.dl.vision.model import ResNet, built_activation
+from priml.baselines.mlsbench.dl.vision.model import ResNet
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import rng_fingerprint
 
@@ -91,10 +91,9 @@ def activation_record() -> dict[str, Tensor]:
     for name, factory in ACTIVATIONS.items():
         model = factory().step.model
         assert isinstance(model, ResNet.Config)
-        activation = built_activation(model.activation)
         leaf = fixed_inputs().requires_grad_()
         with host_agnostic_numerics():
-            value = activation(leaf)
+            value = model.activation(leaf)
             value.sum().backward()
         assert isinstance(leaf.grad, Tensor)
         record[f"activation/{name}/value"] = value.detach()

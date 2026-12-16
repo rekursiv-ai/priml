@@ -401,7 +401,6 @@ class ScheduledOptimizerUpdate:
         """Ordered weight-decay pulses; the first matching interval takes precedence."""
 
     def __init__(self, config: Config) -> None:
-        super().__init__()
         for name, value in (
             ("muon_warmdown", config.muon_warmdown),
             ("adam_warmdown", config.adam_warmdown),

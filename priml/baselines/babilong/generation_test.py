@@ -16,7 +16,6 @@ from priml.baselines.babilong.generation import (
     PROMPT_TOKENS,
     NoiseInjector,
     NumpyDraws,
-    NumpyShuffle,
     SentenceSampler,
     generate_length,
 )
@@ -106,11 +105,9 @@ def test_in_order_sentences_within_bounds_fill_the_size_exactly(
         min_sentence_len=13,
         max_sentence_len=15,
     )
-    # 18 is over the max, 15 at it; 16 over; 12 under the min; 14 fills 29 exactly.
     first = sampler.sample(29)
     assert [tokenizer.decode(s) for s in first] == [" Delta epsilon.", " Lambda mu nu."]
     assert sampler.sentences == []
-    # The empty book splits into nothing; the third's first sentence is cut to 3.
     assert [tokenizer.decode(s) for s in sampler.sample(3)] == [" Xi"]
     assert sampler.sentences == [
         "Rho sigma tau.",
@@ -133,8 +130,6 @@ def test_a_drawn_stretch_is_ten_characters_a_token_less_its_edges(
         min_sentence_len=None,
         max_sentence_len=None,
     )
-    # An empty drawn book draws no start. 50 characters are ten sentences; less
-    # the first and the last, eight; one fills the size.
     assert [tokenizer.decode(s) for s in sampler.sample(5)] == [" A b."]
     assert draws.calls == [("index", 2), ("index", 2), ("index", 100)]
     assert sampler.sentences == ["A b."] * 7
@@ -159,7 +154,6 @@ def test_facts_go_before_their_sentence_or_at_the_end(
         " Alpha beta gamma.",
         " Delta epsilon.",
     ]
-    # Three slots; the draws pick the last and the second, sorted.
     assert draws.candidates == [[0, 1, 2]]
     assert sample["fact_positions"] == [1, 2]
     assert tokenizer.decode(sample["input_tokens"]) == (
@@ -174,10 +168,7 @@ def test_facts_go_before_their_sentence_or_at_the_end(
 @pytest.mark.parametrize(
     ("window", "candidates"),
     [
-        # Sentences start at 0, 18, 33, 49, 61, 75, 90, 105, 118, 133 of 146 tokens.
-        # From 33 inclusive to 159 - 54 = 105 exclusive.
         ((33.4 / 200, 159.4 / 200), [2, 3, 4, 5, 6]),
-        # From 34: the sentence at 33 is out.
         ((34.4 / 200, 159.4 / 200), [3, 4, 5, 6]),
     ],
 )
@@ -233,7 +224,6 @@ def test_mixed_sizes_draw_one_unless_the_chance_picks_the_largest(
         window=None,
     )
     assert len(injector[0]["input_tokens"]) == 70
-    # A draw equal to the ratio takes the largest.
     assert len(injector[0]["input_tokens"]) == 120
     assert [c[0] for c in draws.calls] == [
         "uniform",
@@ -268,7 +258,7 @@ def test_the_fact_limit_is_an_eighth_of_the_message(
         tokenizer=tokenizer,
         splitter=split_sentences,
         draws=NumpyDraws,
-        shuffle=NumpyShuffle(np.random.RandomState(0)),
+        shuffle=np.random.RandomState(0).shuffle,
     )
     assert limits == [limit]
     assert type(limits[0]) is type(limit)
@@ -288,7 +278,7 @@ def test_generate_length_draws_in_shuffled_order_and_decodes_records(
         tokenizer=tokenizer,
         splitter=split_sentences,
         draws=NumpyDraws,
-        shuffle=NumpyShuffle(np.random.RandomState(0)),
+        shuffle=np.random.RandomState(0).shuffle,
         seed_noise=3,
     )
     order = list(range(5))
@@ -322,8 +312,6 @@ def test_generated_samples_match_the_golden(
     long_book = (
         "Who goes there ? A friend , sir ! It 's late , is n't it . Ok, done. Hi. "
     ) * 400
-    # Lengths are 96, 24, and 120 tokens after the 300 set aside for the prompt;
-    # 24 keeps samples of at most 3 lines.
     for length, books in (
         (0, [long_book]),
         (396, BOOKS),
@@ -338,7 +326,7 @@ def test_generated_samples_match_the_golden(
             tokenizer=tokenizer,
             splitter=split_sentences,
             draws=NumpyDraws,
-            shuffle=NumpyShuffle(np.random.RandomState(11)),
+            shuffle=np.random.RandomState(11).shuffle,
             seed_noise=5,
         )
         rendered[str(length)] = {"samples": samples, "records": records}

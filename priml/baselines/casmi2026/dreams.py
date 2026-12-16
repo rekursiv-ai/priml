@@ -17,7 +17,6 @@ import numpy as np
 import torch
 
 from priml.baselines.casmi2026.chemistry import merge_main
-from priml.baselines.casmi2026.custom_types import PoolIndices, RankingScores
 from priml.baselines.casmi2026.fusion import safe_extend
 from priml.baselines.casmi2026.isolated import ScientificDataUnpickler, adduct_index
 from priml.baselines.casmi2026.model import (
@@ -39,15 +38,12 @@ if TYPE_CHECKING:
     from priml.baselines.casmi2026.custom_types import SpectrumRequest
 
 
-type PeakVector = NDArray[np.float32]
-
-
 @dataclass(frozen=True, slots=True, kw_only=True, eq=False)
 class BankItem:
     """Retain one prepared spectrum and every Full1/A/B/D conditioning field."""
 
-    mass: PeakVector
-    intensity: PeakVector
+    mass: NDArray[np.float32]
+    intensity: NDArray[np.float32]
     precursor: float
     adduct: int
     energy: float
@@ -60,11 +56,11 @@ class BankItem:
 class ModelViews:
     """Keep model, spectrum and output axes before any bank averaging."""
 
-    single: PeakVector
-    single_elements: PeakVector
-    merged: PeakVector
-    merged_elements: PeakVector
-    modes: PeakVector
+    single: NDArray[np.float32]
+    single_elements: NDArray[np.float32]
+    merged: NDArray[np.float32]
+    merged_elements: NDArray[np.float32]
+    modes: NDArray[np.float32]
 
 
 def merged_adduct(adducts: Sequence[str]) -> str:
@@ -262,7 +258,7 @@ class MainBank:
         items: Sequence[BankItem],
         *,
         each: bool = False,
-    ) -> tuple[PeakVector, PeakVector]:
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
         """Return all logits and element predictions, averaging models only on request.
 
         Args:
@@ -281,8 +277,8 @@ class MainBank:
                 (*leading, 10),
                 np.float32,
             )
-        logits: list[PeakVector] = []
-        elements: list[PeakVector] = []
+        logits: list[NDArray[np.float32]] = []
+        elements: list[NDArray[np.float32]] = []
         for start in range(0, len(items), self.config.batch_size):
             arguments = collate_main(
                 items[start : start + self.config.batch_size],
@@ -472,8 +468,6 @@ def collate_main(
     )
 
 
-type DreamsRows = NDArray[np.generic]
-
 RELATIVE_WINDOW: Final = 10e-6
 """Half-width, relative to the target mass, of the pinned DREAMS neighbor window."""
 
@@ -497,10 +491,10 @@ class TailAudit(TypedDict):
 class DreamsIndex:
     """Retain all mass and string rows plus both complete stable index arrays."""
 
-    mass: RankingScores
-    smiles: DreamsRows
-    order: PoolIndices
-    sorted_mass: RankingScores
+    mass: NDArray[np.float64]
+    smiles: NDArray[np.generic]
+    order: NDArray[np.int64]
+    sorted_mass: NDArray[np.float64]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True, eq=False)
@@ -509,7 +503,7 @@ class DreamsSelection:
 
     low: int
     high: int
-    rows: PoolIndices
+    rows: NDArray[np.int64]
     smiles: tuple[str, ...]
 
 
@@ -538,7 +532,7 @@ class DreamsStore:
         """
         if self.index is None:
             mass = cast(
-                "DreamsRows",
+                "NDArray[np.generic]",
                 np.load(self.directory / "dreams_np_mass.npy", allow_pickle=False),
             ).astype(np.float64)
             smiles = _smiles_array(self.directory / "dreams_np_smiles.npy")
@@ -567,10 +561,6 @@ class DreamsStore:
                 value.decode() if isinstance(value, bytes) else str(value),
             )
         return DreamsSelection(low=low, high=high, rows=rows, smiles=tuple(candidates))
-
-    def candidates(self, target: float) -> tuple[str, ...]:
-        """Return all left/left 10ppm rows in stable absolute-distance order."""
-        return self.select(target).smiles
 
 
 def safe_tail[Identity: Hashable](
@@ -616,7 +606,7 @@ def safe_tail[Identity: Hashable](
     ):
         revised = safe_extend(
             revised,
-            dreams.candidates(target),
+            dreams.select(target).smiles,
             identity=identity,
             limit=limit,
         )
@@ -629,12 +619,11 @@ def safe_tail[Identity: Hashable](
         key in new_ranks and new_ranks[key] <= rank for key, rank in ranks.items()
     ):
         raise AssertionError
-    invalid_count = sum(identity(value) is None for value in original)
     audit: TailAudit = {
         "molecule_id": molecule_id,
         "original_count": len(original),
         "original_unique": len(ranks),
-        "invalid_count": invalid_count,
+        "invalid_count": sum(identity(value) is None for value in original),
         "duplicate_count": sum(identity(value) is not None for value in original)
         - len(ranks),
         "revised_count": len(revised),
@@ -659,7 +648,7 @@ def _first_ranks[Identity: Hashable](
     return ranks
 
 
-def _smiles_array(path: Path) -> DreamsRows:
+def _smiles_array(path: Path) -> NDArray[np.generic]:
     with path.open("rb") as handle:
         try:
             values = cast(object, np.load(handle, allow_pickle=False))
@@ -672,7 +661,7 @@ def _smiles_array(path: Path) -> DreamsRows:
             values = cast(object, ScientificDataUnpickler(handle).load())
     if not isinstance(values, np.ndarray):
         raise TypeError("DREAMS SMILES payload must be a NumPy array.")
-    return cast("DreamsRows", values)
+    return cast("NDArray[np.generic]", values)
 
 
 # Tensor shapes are checked when the released state loads; the attention head count,

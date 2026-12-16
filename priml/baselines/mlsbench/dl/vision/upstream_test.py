@@ -459,7 +459,7 @@ def requested_workers(
     pristine = script(tmp_path)
     recording = RecordingLoaders(pristine)
     with mock.patch.object(pristine, "get_dataloaders", recording):
-        _ = run(pristine)
+        run(pristine)
     return recording.workers
 
 
@@ -625,7 +625,7 @@ def test_batches_come_from_loaders_with_the_scripts_own_worker_count(
         ],
     )
     with mock.patch.object(pristine, "get_dataloaders", recording):
-        _ = upstream.upstream_batches(pristine)
+        upstream.upstream_batches(pristine)
     assert recording.workers == [workers]
 
 
@@ -662,11 +662,9 @@ def test_the_record_has_every_key_the_goldens_hold(tmp_path: Path) -> None:
 
 def test_the_stand_in_draws_from_the_samplers_it_uses(tmp_path: Path) -> None:
     counts = upstream.upstream_sites(script(tmp_path))
-    # The network's two layers: torch's default init, then the script's own.
     assert counts["uniform_@nn/init.py:kaiming_uniform_"] == 2
     assert counts["normal_@nn/init.py:kaiming_normal_"] == 2
     assert counts["random_@data/dataloader.py:__init__"] == 4
-    # One permutation per pass and one more, sliced to nothing, for the remainder.
     assert counts["randperm@data/sampler.py:__iter__"] == 2 * reference.LOADER_PASSES
     assert counts["randint@transforms/transforms.py:get_params"] == 2 * (
         reference.LOADER_PASSES * reference.LOADER_IMAGES + 2
@@ -842,8 +840,8 @@ def test_a_forked_loader_forks_only_a_loader_with_workers() -> None:
         return DataLoader(dataset)
 
     forked = upstream.ForkedLoader(loader)
-    _ = forked(cast("Dataset[tuple[Tensor, Tensor]]", []), batch_size=2, num_workers=4)
-    _ = forked(cast("Dataset[tuple[Tensor, Tensor]]", []), shuffle=True)
+    forked(cast("Dataset[tuple[Tensor, Tensor]]", []), batch_size=2, num_workers=4)
+    forked(cast("Dataset[tuple[Tensor, Tensor]]", []), shuffle=True)
     assert built == [
         {
             "batch_size": 2,
@@ -862,6 +860,17 @@ def test_a_forked_loader_forks_only_a_loader_with_workers() -> None:
     ]
 
 
+def test_an_image_reaches_pil_in_its_own_mode() -> None:
+    # One channel: upstream.pil squeezes it to the 2-D array PIL.Image.fromarray
+    # reads as mode L, Fashion-MNIST's; three channels are fromarray's RGB.
+    gray = torch.arange(8, dtype=torch.uint8).reshape(1, 2, 4)
+    color = torch.arange(24, dtype=torch.uint8).reshape(3, 2, 4)
+    as_gray, as_color = upstream.pil(gray), upstream.pil(color)
+    assert (as_gray.mode, as_gray.size) == ("L", (4, 2))
+    assert (as_color.mode, as_color.size) == ("RGB", (4, 2))
+    assert as_color.getpixel((1, 0)) == tuple(color[:, 0, 1].tolist())
+
+
 def test_the_criterion_spy_is_cross_entropy_and_keeps_what_it_saw() -> None:
     spy = upstream.CriterionSpy()
     logits, targets = reference.fixed_logits()
@@ -873,6 +882,104 @@ def test_the_criterion_spy_is_cross_entropy_and_keeps_what_it_saw() -> None:
     assert torch.equal(weighted(logits, targets), loss)
     assert [x.shape for x in spy.logits] == [logits.shape]
     assert spy.losses[0].requires_grad is False
+
+
+def test_sgd_takes_each_setting_main_was_traced_with() -> None:
+    weight = torch.nn.Parameter(torch.zeros(2))
+    settings = {
+        "lr": 0.5,
+        "momentum": 0.25,
+        "dampening": 0.0,
+        "weight_decay": 0.125,
+        "nesterov": 1.0,
+    }
+    (group,) = upstream.sgd([weight], settings).param_groups
+    assert {name: group[name] for name in settings} == settings | {"nesterov": True}
+    assert group["params"] == [weight]
+
+
+def test_train_updates_runs_each_epoch_on_its_batch_then_probes_and_steps() -> None:
+    linear = torch.nn.Linear(240, reference.CLASSES)
+    model = torch.nn.Sequential(torch.nn.Flatten(), linear)
+    seen: list[tuple[int, Tensor, Tensor]] = []
+    before: list[tuple[bool, Tensor, Tensor]] = []
+    optimizer = torch.optim.SGD(model.parameters(), lr=1.0)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5)
+    probe_media = reference.fixed_media(reference.STEPS)
+
+    def train(index: int, batch: list[tuple[Tensor, Tensor]]) -> None:
+        ((media, label),) = batch
+        seen.append((index, media, label))
+        with torch.no_grad():
+            logits = reference.model_logits(model, probe_media)
+        before.append((model.training, logits, linear.weight.clone()))
+        model.train()
+        with torch.no_grad():
+            linear.weight.add_(index + 1)
+        optimizer.step()
+
+    probes, states = upstream.train_updates(model, train, scheduler=scheduler)
+    assert [index for index, _, _ in seen] == list(range(reference.STEPS))
+    for index, media, label in seen:
+        assert torch.equal(media, reference.fixed_media(index))
+        assert torch.equal(label, reference.fixed_label(index))
+    assert [training for training, _, _ in before[1:]] == [False]
+    assert not model.training
+    assert scheduler.get_last_lr() == [0.5**reference.STEPS]
+    assert torch.equal(states[0]["1.weight"], before[1][2])
+    assert torch.equal(states[1]["1.weight"], linear.weight)
+    assert torch.equal(probes[0], before[1][1])
+    with torch.no_grad():
+        assert torch.equal(probes[1], reference.model_logits(model, probe_media))
+
+
+def test_train_updates_trains_on_the_given_media_in_order() -> None:
+    model = torch.nn.Sequential(
+        torch.nn.Flatten(),
+        torch.nn.Linear(240, reference.CLASSES),
+    )
+    media = [reference.fixed_media(5), reference.fixed_media(7)]
+    seen: list[Tensor] = []
+    upstream.train_updates(
+        model,
+        lambda _, batch: seen.append(batch[0][0]),
+        media=media,
+    )
+    assert seen == media
+
+
+def test_setting_lockstep_runs_each_variant_on_each_settings_network() -> None:
+    scripts = {name: cast("upstream.Upstream", object()) for name in ("a", "b")}
+    trace = upstream.MainTrace()
+    run = mock.Mock(side_effect=[({}, [{"i": torch.tensor(i)}]) for i in range(4)])
+    settings = ["vgg16bn-cifar100", "mobilenetv2-fmnist"]
+    lockstep = upstream.setting_lockstep(run, scripts, settings, trace)
+    assert [(key, int(states[0]["i"])) for key, (_, states) in lockstep.items()] == [
+        (f"{setting}/{name}", index)
+        for index, (setting, name) in enumerate(
+            (setting, name) for setting in settings for name in scripts
+        )
+    ]
+    assert run.call_args_list == [
+        mock.call(
+            script,
+            name,
+            trace,
+            arch=reference.SETTINGS[setting].arch,
+            prefix=f"settings/{setting}/lockstep/{name}/",
+        )
+        for setting in settings
+        for name, script in scripts.items()
+    ]
+
+
+def test_recipe_keys_the_rates_and_every_compared_setting() -> None:
+    settings = {name: i / 8 for i, name in enumerate(reference.HYPERPARAMETERS)}
+    trace = upstream.MainTrace(rates=[0.5, 0.25], settings=settings)
+    record = upstream.recipe(trace)
+    assert record["schedule/lr"].tolist() == [0.5, 0.25]
+    assert record["optimizer/settings"].tolist() == list(settings.values())
+    assert {v.dtype for v in record.values()} == {torch.float64}
 
 
 def _shallow_step(

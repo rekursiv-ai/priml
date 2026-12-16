@@ -7,8 +7,10 @@ MLP width. The default configuration is the published SiT-B/1 run.
 
 from __future__ import annotations
 
-from typing import NamedTuple, override
+from dataclasses import field
+from typing import NamedTuple, Self, override
 
+import itertools
 import math
 
 from configgle import Fig
@@ -21,6 +23,8 @@ from priml.math.position_embedding import image_token_positions, sincos_position
 from priml.model.attention.rope import RoPE
 from priml.model.attention.value_residual import ValueResidualAttention
 from priml.model.conditioning import LabelEmbedder, TimestepEmbedder
+from priml.model.conv import Conv2d
+from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
 from priml.model.token_routing import SparseDenseFusion, kept_token_count, select_tokens
 
@@ -28,36 +32,62 @@ from priml.model.token_routing import SparseDenseFusion, kept_token_count, selec
 class SiTBlock(nn.Module):
     """RMSNorm + adaLN-Zero block with GELU feedforward."""
 
-    def __init__(
-        self,
-        channels: int,
-        heads: int,
-        mlp_ratio: float,
-        *,
-        qk_norm: bool,
-        value_residual: bool,
-        reference_rope: bool,
-    ) -> None:
+    class Config(Fig["SiTBlock"]):
+        channels_in: int = -1
+        """Token width."""
+
+        channels_hidden: int = -1
+        """Feedforward width."""
+
+        norm1: RMSNorm.Config = field(default_factory=RMSNorm.Config)
+        """Pre-attention norm, scale-free (REG's)."""
+
+        attn: ValueResidualAttention.Config = field(
+            default_factory=ValueResidualAttention.Config,
+        )
+        """Attention; its ``channels_in`` follows the block's."""
+
+        norm2: RMSNorm.Config = field(default_factory=RMSNorm.Config)
+        """Pre-feedforward norm, scale-free (REG's)."""
+
+        mlp_in: Linear.Config = field(
+            default_factory=lambda: Linear.Config(bias=True, init_bias=None),
+        )
+        """``channels_in -> channels_hidden``."""
+
+        mlp_out: Linear.Config = field(
+            default_factory=lambda: Linear.Config(bias=True, init_bias=None),
+        )
+        """``channels_hidden -> channels_in``."""
+
+        modulation: Linear.Config = field(
+            default_factory=lambda: Linear.Config(bias=True, init_bias=None),
+        )
+        """Condition to the six adaLN shifts, scales and gates."""
+
+        @override
+        def finalize(self) -> Self:
+            width, hidden = self.channels_in, self.channels_hidden
+            self.norm1.channels_in = self.norm2.channels_in = width
+            self.attn.channels_in = width
+            self.mlp_in.channels_in = self.mlp_out.channels_out = width
+            self.mlp_in.channels_out = self.mlp_out.channels_in = hidden
+            self.modulation.channels_in = width
+            self.modulation.channels_out = 6 * width
+            return super().finalize()
+
+    def __init__(self, config: Config) -> None:
         super().__init__()
-        self.norm1 = nn.RMSNorm(channels, eps=1e-6, elementwise_affine=False)
-        self.attn = ValueResidualAttention.Config(
-            channels=channels,
-            heads=heads,
-            qk_norm=qk_norm,
-            value_residual=value_residual,
-            reference_rope=reference_rope,
-        ).make()
-        self.norm2 = nn.RMSNorm(channels, eps=1e-6, elementwise_affine=False)
-        hidden = int(channels * mlp_ratio)
+        # Registration order is REG's; it fixes the initial draws.
+        self.norm1 = config.norm1.make()
+        self.attn = config.attn.make()
+        self.norm2 = config.norm2.make()
         self.mlp = nn.Sequential(
-            nn.Linear(channels, hidden),
+            config.mlp_in.make(),
             nn.GELU(approximate="tanh"),
-            nn.Linear(hidden, channels),
+            config.mlp_out.make(),
         )
-        self.adaLN_modulation = nn.Sequential(
-            nn.SiLU(),
-            nn.Linear(channels, 6 * channels),
-        )
+        self.adaLN_modulation = nn.Sequential(nn.SiLU(), config.modulation.make())
 
     @override
     def forward(
@@ -82,21 +112,43 @@ class SiTBlock(nn.Module):
 class FinalLayer(nn.Module):
     """Project the CLS and image tokens into their velocity targets."""
 
-    def __init__(
-        self,
-        channels: int,
-        patch_size: int,
-        out_channels: int,
-        cls_channels: int,
-    ) -> None:
-        super().__init__()
-        self.norm_final = nn.RMSNorm(channels, eps=1e-6, elementwise_affine=False)
-        self.linear = nn.Linear(channels, patch_size**2 * out_channels)
-        self.linear_cls = nn.Linear(channels, cls_channels)
-        self.adaLN_modulation = nn.Sequential(
-            nn.SiLU(),
-            nn.Linear(channels, 2 * channels),
+    class Config(Fig["FinalLayer"]):
+        channels_in: int = -1
+        """Token width."""
+
+        norm_final: RMSNorm.Config = field(default_factory=RMSNorm.Config)
+        """Output norm, scale-free (REG's)."""
+
+        proj_out: Linear.Config = field(
+            default_factory=lambda: Linear.Config(bias=True, init_bias=None),
         )
+        """Token width to one patch of velocities; its ``channels_out`` is set."""
+
+        proj_cls: Linear.Config = field(
+            default_factory=lambda: Linear.Config(bias=True, init_bias=None),
+        )
+        """Token width to the CLS velocity; its ``channels_out`` is set."""
+
+        modulation: Linear.Config = field(
+            default_factory=lambda: Linear.Config(bias=True, init_bias=None),
+        )
+        """Condition to the adaLN shift and scale."""
+
+        @override
+        def finalize(self) -> Self:
+            width = self.channels_in
+            self.norm_final.channels_in = width
+            self.proj_out.channels_in = self.proj_cls.channels_in = width
+            self.modulation.channels_in = width
+            self.modulation.channels_out = 2 * width
+            return super().finalize()
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        self.norm_final = config.norm_final.make()
+        self.linear = config.proj_out.make()
+        self.linear_cls = config.proj_cls.make()
+        self.adaLN_modulation = nn.Sequential(nn.SiLU(), config.modulation.make())
 
     @override
     def forward(self, x: Tensor, condition: Tensor) -> tuple[Tensor, Tensor]:
@@ -128,16 +180,16 @@ class SpeedrunDiT(nn.Module):
         input_size: int = 16
         """Latent grid side; the dataset's autoencoder must produce it."""
 
-        in_channels: int = 32
+        channels_in: int = 32
         """Latent channels (INVAE's 32); the dataset's autoencoder must produce them."""
 
         patch_size: int = 1
         """Latent cells in each patch side."""
 
-        hidden_size: int = 768
+        channels_hidden: int = 768
         """Transformer token width."""
 
-        depth: int = 12
+        num_layers: int = 12
         """Total number of transformer blocks."""
 
         num_heads: int = 12
@@ -190,11 +242,11 @@ class SpeedrunDiT(nn.Module):
 
     def __init__(self, config: Config) -> None:
         super().__init__()
-        if config.depth < config.encoder_blocks + config.decoder_blocks:
-            raise ValueError("depth shorter than SPRINT dense prefix and suffix")
+        if config.num_layers < config.encoder_blocks + config.decoder_blocks:
+            raise ValueError("num_layers shorter than SPRINT dense prefix and suffix")
         if tuple(sorted(set(config.projection_depths))) != config.projection_depths:
             raise ValueError("projection_depths must be strictly increasing")
-        if any(d < 1 or d > config.depth for d in config.projection_depths):
+        if any(d < 1 or d > config.num_layers for d in config.projection_depths):
             raise ValueError("projection depth outside the model")
         if config.input_size % config.patch_size:
             raise ValueError("input_size must be divisible by patch_size")
@@ -215,26 +267,29 @@ class SpeedrunDiT(nn.Module):
         self.grid_size = config.input_size // config.patch_size
         # Match the reference module registration order. Global gradient
         # clipping reduces gradients in that order, which affects low bits.
-        self.fusion = SparseDenseFusion.Config(channels=config.hidden_size).make()
+        self.fusion = SparseDenseFusion.Config(channels=config.channels_hidden).make()
         # The mask token fills dropped tokens and dropped paths. When neither ever
         # happens it can never get a gradient, and a trainable parameter without one
         # lets composable replicate (find_unused_parameters=False) desync the ranks.
         tokens = self.grid_size**2 + 1
         if kept_token_count(tokens, drop) >= tokens and chance == 0:
-            _ = self.fusion.mask_token.requires_grad_(False)
-        self.x_embedder = nn.Conv2d(
-            config.in_channels,
-            config.hidden_size,
-            config.patch_size,
-            config.patch_size,
-        )
+            self.fusion.mask_token.requires_grad_(False)
+        self.x_embedder = Conv2d.Config(
+            config.channels_in,
+            config.channels_hidden,
+            kernel_size=config.patch_size,
+            stride=config.patch_size,
+            padding=0,
+            bias=True,
+            init_bias=None,
+        ).make()
         self.t_embedder = TimestepEmbedder.Config(
-            channels_out=config.hidden_size,
+            channels_out=config.channels_hidden,
             channels_frequency=config.timestep_frequencies,
         ).make()
         self.y_embedder = LabelEmbedder.Config(
             channels_in=config.num_classes,
-            channels_out=config.hidden_size,
+            channels_out=config.channels_hidden,
             dropout=config.class_dropout_prob,
         ).make()
         self.pos_embed: Tensor
@@ -243,36 +298,50 @@ class SpeedrunDiT(nn.Module):
             config.mlp_ratio_min
             + (config.mlp_ratio_max - config.mlp_ratio_min)
             * i
-            / max(1, config.depth - 1)
-            for i in range(config.depth)
+            / max(1, config.num_layers - 1)
+            for i in range(config.num_layers)
         ]
-        self.blocks = nn.ModuleList(
-            SiTBlock(
-                config.hidden_size,
-                heads=config.num_heads,
-                mlp_ratio=ratio,
-                qk_norm=config.qk_norm,
-                value_residual=i > 0,
-                reference_rope=config.reference_rope,
-            )
-            for i, ratio in enumerate(ratios)
+        blocks: list[SiTBlock] = []
+        for i, ratio in enumerate(ratios):
+            block = SiTBlock.Config()
+            block.channels_in = config.channels_hidden
+            block.channels_hidden = int(config.channels_hidden * ratio)
+            block.attn.num_heads = config.num_heads
+            if not config.qk_norm:
+                block.attn.norm_qk = None
+            block.attn.value_residual = i > 0
+            block.attn.reference_rope = config.reference_rope
+            blocks.append(block.make())
+        self.blocks = nn.ModuleList(blocks)
+        widths = (
+            config.channels_hidden,
+            config.projector_hidden,
+            config.projector_hidden,
+            config.cls_channels,
         )
-        self.projector = nn.Sequential(
-            nn.Linear(config.hidden_size, config.projector_hidden),
-            nn.SiLU(),
-            nn.Linear(config.projector_hidden, config.projector_hidden),
-            nn.SiLU(),
-            nn.Linear(config.projector_hidden, config.cls_channels),
-        )
-        self.final_layer = FinalLayer(
-            config.hidden_size,
-            patch_size=config.patch_size,
-            out_channels=config.in_channels,
-            cls_channels=config.cls_channels,
-        )
-        self.cls_projector = nn.Linear(config.cls_channels, config.hidden_size)
-        self.wg_norm = nn.RMSNorm(config.hidden_size, eps=1e-6)
-        axis_channels = config.hidden_size // config.num_heads // 2
+        layers: list[nn.Module] = []
+        for width_in, width_out in itertools.pairwise(widths):
+            layers += [
+                Linear.Config(width_in, width_out, bias=True, init_bias=None).make(),
+                nn.SiLU(),
+            ]
+        self.projector = nn.Sequential(*layers[:-1])
+        final = FinalLayer.Config()
+        final.channels_in = config.channels_hidden
+        final.proj_out.channels_out = config.patch_size**2 * config.channels_in
+        final.proj_cls.channels_out = config.cls_channels
+        self.final_layer = final.make()
+        self.cls_projector = Linear.Config(
+            config.cls_channels,
+            config.channels_hidden,
+            bias=True,
+            init_bias=None,
+        ).make()
+        self.wg_norm = RMSNorm.Config(
+            config.channels_hidden,
+            elementwise_affine=True,
+        ).make()
+        axis_channels = config.channels_hidden // config.num_heads // 2
         self.rope = RoPE.Config(channels_head=(axis_channels, axis_channels)).make()
         if config.reference_rope:
             factors = self.rope(
@@ -323,7 +392,7 @@ class SpeedrunDiT(nn.Module):
         # build's weights are unchanged.
         nn.init.zeros_(self.fusion.mask_token)
         for module in self.modules():
-            if isinstance(module, (nn.RMSNorm, RMSNorm)) and module.weight is not None:
+            if isinstance(module, RMSNorm) and module.weight is not None:
                 nn.init.ones_(module.weight)
             if (
                 isinstance(module, ValueResidualAttention)
@@ -331,13 +400,13 @@ class SpeedrunDiT(nn.Module):
             ):
                 nn.init.constant_(module.v1_lambda, 0.5)
         with torch.no_grad():
-            _ = self.pos_embed.copy_(self._position_table())
+            self.pos_embed.copy_(self._position_table())
             if self.config.reference_rope:
                 cos, sin = self.rope(
                     image_token_positions(self.grid_size, device=self.pos_embed.device),
                 )
-                _ = self.reference_rope_cos.copy_(cos)
-                _ = self.reference_rope_sin.copy_(sin)
+                self.reference_rope_cos.copy_(cos)
+                self.reference_rope_sin.copy_(sin)
 
     @override
     def forward(
@@ -354,7 +423,7 @@ class SpeedrunDiT(nn.Module):
         """Predict latent and CLS velocities plus intermediate DINO projections.
 
         Args:
-          x: ``[B, in_channels, input_size, input_size]`` noisy latents.
+          x: ``[B, channels_in, input_size, input_size]`` noisy latents.
           t: ``[B]`` flow times.
           y: ``[B]`` class labels.
           cls_token: ``[B, cls_channels]`` noisy DINO CLS features.
@@ -375,7 +444,7 @@ class SpeedrunDiT(nn.Module):
         cfg = self.config
         batch, channels, height, width = x.shape
         if (channels, height, width) != (
-            cfg.in_channels,
+            cfg.channels_in,
             cfg.input_size,
             cfg.input_size,
         ):
@@ -434,7 +503,7 @@ class SpeedrunDiT(nn.Module):
             if kept is not None and first_v is not None
             else first_v
         )
-        middle_end = cfg.depth - cfg.decoder_blocks
+        middle_end = cfg.num_layers - cfg.decoder_blocks
         for i in range(cfg.encoder_blocks, middle_end):
             sparse, _ = self.blocks[i](
                 sparse,
@@ -449,7 +518,7 @@ class SpeedrunDiT(nn.Module):
                 torch.distributed.broadcast(coin, 0)
             drop_sparse_path = drop_sparse_path or bool(coin < cfg.path_drop_prob)
         x = self.fusion(dense, sparse=sparse, ids_keep=kept, drop_path=drop_sparse_path)
-        for i in range(middle_end, cfg.depth):
+        for i in range(middle_end, cfg.num_layers):
             x, _ = self.blocks[i](
                 x,
                 condition=condition,
@@ -481,9 +550,9 @@ class SpeedrunDiT(nn.Module):
             projections.append(Projection(tokens=self.projector(x), ids_keep=ids))
 
     def _position_table(self) -> Tensor:
-        """Return the fixed ``[1, tokens, hidden_size]`` sin-cos position table."""
+        """Return the fixed ``[1, tokens, channels_hidden]`` sin-cos position table."""
         return sincos_position_table(
-            self.config.hidden_size,
+            self.config.channels_hidden,
             grid=self.grid_size,
             compute_dtype=self.config.position_compute_dtype,
         ).unsqueeze(0)

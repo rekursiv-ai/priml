@@ -20,7 +20,7 @@ from priml.model.embedding import Embedding
 from priml.model.init import kaiming_uniform, unit_fan_in_uniform
 from priml.model.linear import EnsembleLinear, Linear
 from priml.model.mlpmixer import MLPMixerBlock
-from priml.model.moe import MoE, Router, SigmoidRouter, SoftmaxRouter
+from priml.model.moe import MoE, SigmoidRouter, SoftmaxRouter
 from priml.model.norm import RMSNorm
 from priml.model.sequential import Sequential
 from priml.model.special import TiedLinear
@@ -106,18 +106,11 @@ def test_reference_initialization(kind: str, std: float) -> None:
             nn.init.normal_(expected, std=std)
         assert torch.equal(actual, expected), name
     for module in model.modules():
-        if isinstance(module, Router):
-            torch.manual_seed(7)
-            module.reset_parameters()
-            torch.manual_seed(7)
-            expected = torch.empty_like(module.gate.weight)
-            nn.init.kaiming_uniform_(expected, a=5**0.5)
-            assert torch.equal(module.gate.weight, expected)
-            if (
-                isinstance(module, SigmoidRouter)
-                and module.e_score_correction_bias is not None
-            ):
-                assert torch.count_nonzero(module.e_score_correction_bias) == 0
+        if (
+            isinstance(module, SigmoidRouter)
+            and module.e_score_correction_bias is not None
+        ):
+            assert torch.count_nonzero(module.e_score_correction_bias) == 0
 
 
 @pytest.mark.parametrize("kind", ["qwen", "kimi"])

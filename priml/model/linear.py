@@ -187,9 +187,9 @@ class EnsembleLinear(nn.Module):
     def tensor_parallel_style(self) -> ParallelStyle:
         """Return the ensemble-dim ParallelStyle for tensor parallelism.
 
-        The einsum ``"...c,edc->...ed"`` needs both operands to be DTensors
-        (a naive ``Shard(0)`` weight over a plain input fails with a mixed
-        Tensor/DTensor ``bmm``). The style shards the ensemble (head) dim of
+        The forward's ``matmul`` needs both operands to be DTensors (a naive
+        ``Shard(0)`` weight over a plain input fails on mixed Tensor and
+        DTensor operands). The style shards the ensemble (head) dim of
         the weight, replicates the input, and leaves the output sharded on
         the ensemble dim so downstream per-head splits stay consistent.
 
@@ -204,7 +204,7 @@ class _EnsembleParallel(ParallelStyle):
     """Ensemble-dim tensor-parallel style for :class:`EnsembleLinear`.
 
     Shards the ensemble (head) axis of the ``[e, d, c]`` weight (and the
-    ``[e, d]`` bias), replicates the input, and runs the einsum entirely over
+    ``[e, d]`` bias), replicates the input, and runs the forward entirely over
     DTensor operands. The output is a DTensor sharded on the ensemble dim
     (``-2``) so a downstream per-head ``split``/``movedim`` stays aligned with
     the shard boundary.

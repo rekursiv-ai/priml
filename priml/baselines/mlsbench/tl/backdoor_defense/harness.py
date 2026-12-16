@@ -11,7 +11,7 @@ bit given the same network.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 from numpy.typing import NDArray
 from torch import Tensor, nn
@@ -114,7 +114,7 @@ def collect_features(
     assert isinstance(model, nn.Module)
     # A submodule is reached through ``nn.Module.__getattr__``, which a
     # runtime-checkable protocol's static attribute lookup does not see.
-    head = _classifier(model.get_submodule("head"))
+    head = cast(Classifier, model.get_submodule("head"))
     model.eval()
     features: list[NDArray[np.float32]] = []
     logits: list[NDArray[np.float32]] = []
@@ -240,8 +240,3 @@ def attack_success_rate(
         logits = model(triggered[start : start + batch_size].to(device))
         success += int(logits.argmax(dim=1).cpu().eq(target_class).sum())
     return success / max(len(triggered), 1)
-
-
-def _classifier(module: Classifier) -> Classifier:
-    """Return a module typed as the batch-to-scores map the harness calls."""
-    return module

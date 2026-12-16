@@ -14,6 +14,7 @@ import torch
 from priml.baselines.speedrundit.model import ModelOutput, SpeedrunDiT
 from priml.baselines.speedrundit.objective import LossTerms, SpeedrunObjective
 from priml.baselines.speedrundit.optimizers import speedrundit_optimizer
+from priml.custom_types import TakesClosure
 from priml.model.ae.latent_norm import LatentNormalizer
 from priml.model.dinov2 import DinoV2Teacher
 from priml.train.custom_types import EMAProtocol
@@ -98,7 +99,7 @@ class SpeedrunTrainStep(TrainStep):
                 "dataset's autoencoder, or set it on the step directly.",
             )
         super().__init__(config)
-        if getattr(self.optimizer, "requires_closure", False):
+        if isinstance(self.optimizer, TakesClosure) and self.optimizer.requires_closure:
             raise ValueError(
                 "SpeedrunTrainStep cannot drive a closure-based optimizer: its "
                 "objective draws fresh times and noise on every call, so a closure "

@@ -94,7 +94,6 @@ def test_the_boss_tier_is_arm_3_of_the_captures_playing_exp004s_final_policy() -
     assert (config.arm, config.generation, config.decisions) == (3, 1, 1)
     assert config.root == _finalized(experiments.capture_high).root
     source = _source(config)
-    # exp004's 5,722 epochs past the parent's run.
     assert source.checkpoint == Path(
         "/opt/scratch/runs/craftax/exp004/checkpoints/step_00005722.pt",
     )

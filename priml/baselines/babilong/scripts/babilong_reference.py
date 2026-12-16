@@ -264,13 +264,6 @@ class LoggedShuffle:
         self.state.shuffle(items)
 
 
-class SplitLog:
-    """Every sentence split: the input's length and each sentence's span in it."""
-
-    def __init__(self) -> None:
-        self.splits: list[tuple[int, list[tuple[int, int]]]] = []
-
-
 def dump(clone: Path, data: Path, out: Path, parts: Sequence[str]) -> None:
     """Run the named measurements and save each under ``out``.
 
@@ -286,15 +279,15 @@ def dump(clone: Path, data: Path, out: Path, parts: Sequence[str]) -> None:
     books = _pg19_test(data)
     for part in parts:
         if part == "pg19":
-            _write(out / "pg19.json", books)
+            (out / "pg19.json").write_text(json.dumps(books))
         elif part == "babi":
-            _write(out / "babi.json", _babi(data))
+            (out / "babi.json").write_text(json.dumps(_babi(data)))
         elif part == "generation":
             _generation(clone, data, books, out / "generation")
         elif part == "variants":
-            _write(out / "variants.json", _variants(data, books))
+            (out / "variants.json").write_text(json.dumps(_variants(data, books)))
         elif part == "scores":
-            _write(out / "scores.json", _scores(clone))
+            (out / "scores.json").write_text(json.dumps(_scores(clone)))
         elif part == "prompts":
             _prompts(data, out / "prompts")
         else:
@@ -382,11 +375,12 @@ class _LocalDownloads:
         return str(self.root / name)
 
 
-# A ``max_n_facts`` whose frame equals the previous one's is recorded as ``"same"``
-# rather than sampled again.
 def _babi(data: Path) -> dict[str, object]:
     """Every ``TaskDataset`` sample, per task, split, and ``max_n_facts``."""
-    task_dataset = _utils().TaskDataset
+    task_dataset = cast(
+        _Utils,
+        importlib.import_module("babilong.babilong_utils"),
+    ).TaskDataset
     record: dict[str, object] = {}
     for task in TASKS:
         for split in ("train", "test"):
@@ -443,18 +437,16 @@ def _generation(clone: Path, data: Path, books: list[Book], out: Path) -> None:
                 if path.exists():
                     continue
                 path.parent.mkdir(parents=True, exist_ok=True)
-                _write(
-                    path,
-                    _create_tasks(
-                        clone,
-                        data,
-                        books,
-                        task=task,
-                        name=name,
-                        value=value,
-                        mode=mode,
-                    ),
+                generated = _create_tasks(
+                    clone,
+                    data,
+                    books,
+                    task=task,
+                    name=name,
+                    value=value,
+                    mode=mode,
                 )
+                path.write_text(json.dumps(generated))
 
 
 # Their script is executed from its source with its settings overlaid:
@@ -472,7 +464,7 @@ def _create_tasks(
 ) -> dict[str, object]:
     """Run their ``create_tasks.py`` for one task and length under pinned draws."""
     log = DrawLog()
-    splits = SplitLog()
+    splits: list[tuple[int, list[tuple[int, int]]]] = []
     samples: list[dict[str, object]] = []
     script = clone / "data" / "create_tasks.py"
     with (
@@ -492,13 +484,11 @@ def _create_tasks(
         argv, cwd = sys.argv, Path.cwd()
         sys.argv = [str(script), task]
         os.chdir(scratch)
-        code = compile(tree, str(script), "exec")
         try:
-            exec(code, {"__name__": "__main__"})  # noqa: S102 -- Their pinned script, run from its source.
+            exec(compile(tree, str(script), "exec"), {"__name__": "__main__"})  # noqa: S102 -- Their pinned script, run from its source.
         finally:
             sys.argv = argv
             os.chdir(cwd)
-        # Theirs writes one file, in a folder named for the task's number.
         (written,) = Path(scratch).glob(f"*/{name}.json")
         records = cast(list[dict[str, str]], json.loads(written.read_text()))
     return {
@@ -507,7 +497,7 @@ def _create_tasks(
         "draws": log.draws,
         "sites": dict(log.sites),
         "generators": log.generators,
-        "splits": splits.splits,
+        "splits": splits,
     }
 
 
@@ -532,7 +522,7 @@ def _patched(
     books: list[Book],
     *,
     log: DrawLog,
-    splits: SplitLog,
+    splits: list[tuple[int, list[tuple[int, int]]]],
     mode: str,
     samples: list[dict[str, object]],
 ) -> Generator[None]:
@@ -540,7 +530,10 @@ def _patched(
     datasets = cast(_Datasets, importlib.import_module("datasets"))
     transformers = cast(_Transformers, importlib.import_module("transformers"))
     punkt = cast(_Nltk, importlib.import_module("nltk")).PunktSentenceTokenizer
-    injection = _utils().NoiseInjectionDataset
+    injection = cast(
+        _Utils,
+        importlib.import_module("babilong.babilong_utils"),
+    ).NoiseInjectionDataset
     dataset = datasets.Dataset.from_dict(
         {
             "short_book_title": [b["short_book_title"] for b in books],
@@ -568,7 +561,7 @@ def _patched(
         spans = list(self.span_tokenize(text))
         if [text[a:b] for a, b in spans] != sentences:
             raise AssertionError("Punkt's sentences are not its spans.")
-        splits.splits.append((len(text), spans))
+        splits.append((len(text), spans))
         return sentences
 
     getitem = injection.__getitem__
@@ -640,19 +633,14 @@ class _Utils(Protocol):
     NoiseInjectionDataset: type[_Injection]
 
 
-def _utils() -> _Utils:
-    """Their ``babilong.babilong_utils``, from the clone on the path."""
-    return cast(_Utils, importlib.import_module("babilong.babilong_utils"))
-
-
 def _variants(data: Path, books: list[Book]) -> dict[str, object]:
     """Their classes on paths ``create_tasks.py`` leaves off, at a small size, pinned."""
-    utils = _utils()
+    utils = cast(_Utils, importlib.import_module("babilong.babilong_utils"))
     injection = cast(Callable[..., _Injection], utils.NoiseInjectionDataset)
     record: dict[str, object] = {}
     for name, sampler_kwargs, injection_kwargs in VARIANTS:
         log = DrawLog()
-        splits = SplitLog()
+        splits: list[tuple[int, list[tuple[int, int]]]] = []
         samples: list[dict[str, object]] = []
         with _patched(
             data,
@@ -679,7 +667,7 @@ def _variants(data: Path, books: list[Book]) -> dict[str, object]:
             error = ""
             try:
                 for index in VARIANT_INDICES:
-                    _ = built[index]
+                    built[index]
             except IndexError as raised:
                 error = str(raised)
         record[name] = {
@@ -688,7 +676,7 @@ def _variants(data: Path, books: list[Book]) -> dict[str, object]:
             "draws": log.draws,
             "sites": dict(log.sites),
             "generators": log.generators,
-            "splits": splits.splits,
+            "splits": splits,
         }
     return record
 
@@ -754,7 +742,6 @@ def _scores(clone: Path) -> dict[str, object]:
         return result
 
     record: dict[str, object] = {}
-    get_model_results = module.get_model_results
     with (
         mock.patch.object(pandas, "read_csv", reading),
         mock.patch.object(module, "compare_answers", scoring),
@@ -764,11 +751,14 @@ def _scores(clone: Path) -> dict[str, object]:
                 p for p in root.glob("*/*") if p.is_dir() and ".git" not in str(p)
             ):
                 key = f"{root.name}@{'repo' if root.parent == clone else 'hf'}/{model.relative_to(root)}"
-                all_tasks = [f"qa{n}" for n in range(1, 21)]
-                results, tasks, lengths = get_model_results(model, all_tasks, [])
+                results, tasks, lengths = module.get_model_results(
+                    model,
+                    [f"qa{n}" for n in range(1, 21)],
+                    [],
+                )
                 files = dict(rows)
                 rows.clear()
-                table_results, table_tasks, table_lengths = get_model_results(
+                table_results, table_tasks, table_lengths = module.get_model_results(
                     model,
                     [],
                     [],
@@ -843,8 +833,6 @@ class _Pandas(Protocol):
     def read_csv(self, path: object) -> object: ...
 
 
-# One JSON-lines file per set, task, and length: each sample's question, target, and its
-# prompt under each configuration.
 def _prompts(data: Path, out: Path) -> None:
     """Load each staged hosted set with their ``datasets`` and format every prompt."""
     datasets = importlib.import_module("datasets")
@@ -886,31 +874,25 @@ def _prompts(data: Path, out: Path) -> None:
                         f.write(json.dumps(line) + "\n")
 
 
-def _write(path: Path, value: object) -> None:
-    """Write ``value`` as JSON."""
-    path.write_text(json.dumps(value))
-
-
 # Libraries are the installed packages (NumPy among them) and the standard library; the
 # callers wanted are their scripts and ours, which run from checkouts.
 def _call_site() -> str:
     """``file:line`` of the innermost caller outside this file, libraries, and our draws."""
-    libraries = [Path(sysconfig.get_path(name)).resolve() for name in _LIBRARY_PATHS]
+    libraries = [
+        Path(sysconfig.get_path(name)).resolve()
+        for name in ("stdlib", "platstdlib", "purelib", "platlib")
+    ]
     # Not ``walk_stack(None)``: on 3.12, the export's floor, it starts frames up.
     return next(
         f"{path.name}:{line}"
         for frame, line in traceback.walk_stack(inspect.currentframe())
         if (path := Path(frame.f_code.co_filename).resolve()) != _THIS
         and not any(path.is_relative_to(root) for root in libraries)
-        and not (path.name == "generation.py" and frame.f_code.co_name in _DRAW_METHODS)
+        and not (
+            path.name == "generation.py"
+            and frame.f_code.co_name in {"index", "indices", "uniform"}
+        )
     )
-
-
-_LIBRARY_PATHS: Final = ("stdlib", "platstdlib", "purelib", "platlib")
-"""``sysconfig`` paths of the standard library and installed packages."""
-
-
-_DRAW_METHODS: Final = frozenset({"index", "indices", "uniform", "__call__"})
 
 
 if __name__ == "__main__":

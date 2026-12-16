@@ -55,9 +55,9 @@ def test_unrecognized_image_names_keep_their_stem(tmp_path: Path) -> None:
     _corpus(tmp_path, config=_source(tmp_path), count=1)
     image = tmp_path / "images" / "00000" / "img00000000.png"
     latent = tmp_path / "vae-in" / "00000" / "img-latents-00000000.npy"
-    _ = image.rename(image.with_name("scene.png"))
-    _ = latent.rename(latent.with_name("scene.npy"))
-    _ = (tmp_path / "vae-in" / "dataset.json").write_text(
+    image.rename(image.with_name("scene.png"))
+    latent.rename(latent.with_name("scene.npy"))
+    (tmp_path / "vae-in" / "dataset.json").write_text(
         json.dumps({"labels": [["00000/scene.npy", 1]]}),
     )
     dataset = _source(tmp_path).make()
@@ -83,12 +83,12 @@ def test_two_files_of_one_pair_id_are_refused(tmp_path: Path) -> None:
     """Both namings map to one id; keeping either would silently drop the other."""
     _corpus(tmp_path, config=_source(tmp_path), count=2)
     latent_dir = tmp_path / "vae-in" / "00000"
-    _ = shutil.copyfile(
+    shutil.copyfile(
         latent_dir / "img-latents-00000000.npy",
         latent_dir / "img00000000.npy",
     )
     with pytest.raises(ValueError, match=r"img00000000\.npy"):
-        _ = _source(tmp_path).make()
+        _source(tmp_path).make()
 
 
 @pytest.mark.parametrize(
@@ -112,7 +112,7 @@ def test_a_corpus_without_a_receipt_is_refused(tmp_path: Path) -> None:
     _corpus(tmp_path, config=_source(tmp_path), count=2)
     (tmp_path / "vae-in" / "corpus.json").unlink()
     with pytest.raises(FileNotFoundError, match="receipt-only"):
-        _ = _source(tmp_path).make()
+        _source(tmp_path).make()
 
 
 def test_an_unfinished_corpus_is_refused(tmp_path: Path) -> None:
@@ -128,7 +128,7 @@ def test_an_unfinished_corpus_is_refused(tmp_path: Path) -> None:
         details={"provenance": PREPARING},
     )
     with pytest.raises(CorpusMismatchError, match="is unfinished"):
-        _ = config.make()
+        config.make()
 
 
 def test_a_corpus_from_another_autoencoder_is_refused(tmp_path: Path) -> None:
@@ -142,21 +142,21 @@ def test_a_corpus_from_another_autoencoder_is_refused(tmp_path: Path) -> None:
         CorpusMismatchError,
         match=r"autoencoder\.encoding\.encoder\.checkpoint",
     ):
-        _ = config.make()
+        config.make()
 
 
 def test_a_corpus_from_another_codec_is_refused(tmp_path: Path) -> None:
     _corpus(tmp_path, config=_source(tmp_path), count=2)
     config = _source(tmp_path, codec=FloatCodec.Config(dtype=torch.float16))
     with pytest.raises(CorpusMismatchError, match=r"codec\.stored_dtype"):
-        _ = config.make()
+        config.make()
 
 
 def test_a_latent_without_an_image_is_refused(tmp_path: Path) -> None:
     _corpus(tmp_path, config=_source(tmp_path), count=2)
     (tmp_path / "images" / "00000" / "img00000000.png").unlink()
     with pytest.raises(ValueError, match="each with an image"):
-        _ = _source(tmp_path).make()
+        _source(tmp_path).make()
 
 
 def test_an_unlabelled_latent_is_refused(tmp_path: Path) -> None:
@@ -165,7 +165,7 @@ def test_an_unlabelled_latent_is_refused(tmp_path: Path) -> None:
         json.dumps({"labels": [["00000/img-latents-00000000.npy", 5]]}),
     )
     with pytest.raises(ValueError, match="missing class label for 00000/img-latents"):
-        _ = _source(tmp_path).make()
+        _source(tmp_path).make()
 
 
 def test_a_latent_of_the_wrong_geometry_is_refused(tmp_path: Path) -> None:
@@ -240,7 +240,6 @@ def test_eval_loader_reads_every_full_batch_in_order(tmp_path: Path) -> None:
     data.config.pin_memory = False
     loader = data.eval_dataloader()
     order = [batch["label"].tolist() for batch in loader]
-    # drop_last discards the fifth sample.
     assert order == [[5 + 0, 5 + 1], [5 + 2, 5 + 3]]
     assert loader.num_workers == 0
     assert loader.pin_memory is False
@@ -255,10 +254,8 @@ def test_worker_loader_carries_its_prefetch_settings(tmp_path: Path) -> None:
     assert loader.batch_size == 2
     assert loader.pin_memory is True
     assert loader.drop_last
-    train_sampler: object = loader.sampler
-    _assert_random_sampler(train_sampler)
-    eval_sampler: object = data.eval_dataloader().sampler
-    _assert_sequential_sampler(eval_sampler)
+    assert isinstance(loader.sampler, RandomSampler)
+    assert isinstance(data.eval_dataloader().sampler, SequentialSampler)
 
 
 @pytest.mark.cli_python_subprocess
@@ -266,7 +263,6 @@ def test_worker_processes_read_every_full_batch(tmp_path: Path) -> None:
     _corpus(tmp_path, config=_source(tmp_path), count=5)
     loader = _data(tmp_path, num_workers=2).eval_dataloader()
     loader.multiprocessing_context = _WORKER_CONTEXT
-    # drop_last discards the fifth sample.
     assert [batch["label"].shape[0] for batch in loader] == [2, 2]
 
 
@@ -281,13 +277,13 @@ def test_distributed_loader_uses_a_reshuffled_sampler(tmp_path: Path) -> None:
     )
     try:
         loader = data.train_dataloader()
-        sampler: object = loader.sampler
-        _assert_distributed_sampler(sampler)
+        sampler = loader.sampler
+        assert isinstance(sampler, DistributedSampler)
         assert isinstance(sampler, _SamplerOptions)
         assert sampler.drop_last is True
         assert sampler.shuffle is True
-        eval_sampler: object = data.eval_dataloader().sampler
-        _assert_distributed_sampler(eval_sampler)
+        eval_sampler = data.eval_dataloader().sampler
+        assert isinstance(eval_sampler, DistributedSampler)
         assert isinstance(eval_sampler, _SamplerOptions)
         assert eval_sampler.drop_last is True
         assert eval_sampler.shuffle is False
@@ -313,8 +309,6 @@ def test_distributed_sampler_orders_each_epoch_by_its_seed(tmp_path: Path) -> No
     finally:
         dist.destroy_process_group()
     data.dataset.set_epoch(3)
-    # One rank's sampler draws the whole permutation seeded by seed 0 + epoch,
-    # and the loader reads its batches in that order; labels start at 5.
     order = torch.randperm(4, generator=torch.Generator().manual_seed(3)) + 5
     labels = [batch["label"] for batch in loader]
     assert torch.equal(torch.cat(labels), order)
@@ -353,31 +347,6 @@ def _source(root: Path, **fields: object) -> PairedImageLatentDataset.Config:
     return config
 
 
-def _prepared_pair(
-    root: Path,
-    name: str,
-    label: int,
-    *,
-    subdir: str = "vae-in",
-    image_suffix: str = ".png",
-) -> None:
-    image_dir = root / "images" / "00000"
-    latent_dir = root / subdir / "00000"
-    image_dir.mkdir(parents=True, exist_ok=True)
-    latent_dir.mkdir(parents=True, exist_ok=True)
-    image_path = image_dir / f"img{name}{image_suffix}"
-    if image_suffix == ".npy":
-        np.save(image_path, np.full((3, 4, 5), label, dtype=np.uint8))
-    else:
-        Image.new("RGB", (4, 3), color=(label, 0, 0)).save(image_path)
-    # PairedImageLatentDataset.__getitem__ strips the leading axis REG corpora
-    # store, and INVAE.Config.latent_shape is square: (channels_latent, side, side).
-    np.save(
-        latent_dir / f"img-latents-{name}.npy",
-        np.full((1, 32, 2, 2), label, dtype=np.float32),
-    )
-
-
 def _corpus(
     root: Path,
     config: PairedImageLatentDataset.Config,
@@ -386,18 +355,26 @@ def _corpus(
     image_suffix: str = ".png",
 ) -> None:
     """Write ``count`` float32 pairs, labelled from 5, and a matching receipt."""
+    image_dir = root / "images" / "00000"
+    latent_dir = root / config.latent_subdir
+    image_dir.mkdir(parents=True, exist_ok=True)
+    (latent_dir / "00000").mkdir(parents=True, exist_ok=True)
     labels: list[list[str | int]] = []
     for index in range(count):
         name = f"{index:08d}"
-        _prepared_pair(
-            root,
-            name=name,
-            label=index + 5,
-            subdir=config.latent_subdir,
-            image_suffix=image_suffix,
+        label = index + 5
+        image_path = image_dir / f"img{name}{image_suffix}"
+        if image_suffix == ".npy":
+            np.save(image_path, np.full((3, 4, 5), label, dtype=np.uint8))
+        else:
+            Image.new("RGB", (4, 3), color=(label, 0, 0)).save(image_path)
+        # PairedImageLatentDataset.__getitem__ strips the leading axis REG corpora
+        # store, and INVAE.Config.latent_shape is square: (channels_latent, side, side).
+        np.save(
+            latent_dir / "00000" / f"img-latents-{name}.npy",
+            np.full((1, 32, 2, 2), label, dtype=np.float32),
         )
-        labels.append([f"00000/img-latents-{name}.npy", index + 5])
-    latent_dir = root / config.latent_subdir
+        labels.append([f"00000/img-latents-{name}.npy", label])
     (latent_dir / "dataset.json").write_text(json.dumps({"labels": labels}))
     write_receipt(
         latent_dir,
@@ -417,18 +394,6 @@ def _data(root: Path, *, num_workers: int = 0) -> SpeedrunImageNetData:
     config.num_workers = num_workers
     config.pin_memory = False
     return config.make()
-
-
-def _assert_random_sampler(sampler: object) -> None:
-    assert isinstance(sampler, RandomSampler)
-
-
-def _assert_sequential_sampler(sampler: object) -> None:
-    assert isinstance(sampler, SequentialSampler)
-
-
-def _assert_distributed_sampler(sampler: object) -> None:
-    assert isinstance(sampler, DistributedSampler)
 
 
 def test_a_source_base_dir_set_by_hand_is_kept(tmp_path: Path) -> None:

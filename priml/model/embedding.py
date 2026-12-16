@@ -13,7 +13,7 @@ References:
 from __future__ import annotations
 
 from dataclasses import KW_ONLY, dataclass
-from functools import lru_cache, partial
+from functools import cache, lru_cache, partial
 from typing import TYPE_CHECKING, Protocol, override
 
 import itertools
@@ -25,6 +25,7 @@ from torch.nn import functional
 
 import torch
 
+from priml.cost import register_reference
 from priml.kernel import jit_kernel
 from priml.model.custom_types import DepthIndex, ShardStyle
 from priml.model.init import InitFn, call_init, normal, truncated_normal
@@ -282,7 +283,6 @@ def multi_hot_forward(
     input: Tensor,
     weight: Tensor,
     offsets: Tensor,
-    field_offsets: list[int],
     num_cells: int,
 ) -> Tensor:
     """Embed packed rows: Triton for a CUDA bf16 table, else the torch reference.
@@ -291,14 +291,12 @@ def multi_hot_forward(
       input: Packed rows, ``[..., num_cells * fields + scalars]``.
       weight: The table, ``[rows, width]``.
       offsets: Each field's first table row, on the table's device.
-      field_offsets: The same offsets on the host, kept for the backward.
       num_cells: Cells per packed row.
 
     Returns:
       features: ``[..., num_cells * width + scalars]`` in the table's dtype.
 
     """
-    del field_offsets
     if input.is_cuda and weight.dtype == torch.bfloat16:
         return multi_hot_forward_triton(input, weight, offsets, num_cells)
     return multi_hot_forward_torch(input, weight, offsets, num_cells)
@@ -1030,12 +1028,11 @@ def _embed_decode_triton(
     language.store(output_ptr + entry, value.to(language.bfloat16), mask=live)
 
 
-# Real tensors launch directly, as before the ops existed: dispatching through a
-# custom op measured 30 us more per step. Only fake tensors (a traced cost, a
-# compile), which a Triton launch cannot take, go through the ops and their
-# fakes. Every tensor the backward reads is saved from the forward's arguments,
-# never read off a module, which a ``functional_call`` swaps back once the
-# forward returns.
+# Real tensors launch directly: dispatching through a custom op measured 30 us
+# more per step. Only fake tensors (a traced cost, a compile), which a Triton
+# launch cannot take, go through the ops and their fakes. Every tensor the
+# backward reads is saved from the forward's arguments, never read off the
+# module, whose tensors a caller may have swapped for the forward only.
 class _MultiHotLookup(torch.autograd.Function):
     """The lookup as an autograd node whose backward is the fixed-point one."""
 
@@ -1054,12 +1051,10 @@ class _MultiHotLookup(torch.autograd.Function):
         ctx.field_offsets = field_offsets
         ctx.num_cells = num_cells
         ctx.save_for_backward(input, weight, offsets)
-        forward = (
-            _multi_hot_forward_op
-            if isinstance(input, FakeTensor)
-            else multi_hot_forward
-        )
-        return forward(input, weight, offsets, field_offsets, num_cells)
+        if isinstance(input, FakeTensor):
+            _register_cost_references()
+            return _multi_hot_forward_op(input, weight, offsets, num_cells)
+        return multi_hot_forward(input, weight, offsets, num_cells)
 
     # Torch declares ``backward`` a staticmethod, and an override must stay one.
     backward = staticmethod(_lookup_backward)
@@ -1070,10 +1065,9 @@ def _multi_hot_forward_op(
     input: Tensor,
     weight: Tensor,
     offsets: Tensor,
-    field_offsets: list[int],
     num_cells: int,
 ) -> Tensor:
-    return multi_hot_forward(input, weight, offsets, field_offsets, num_cells)
+    return multi_hot_forward(input, weight, offsets, num_cells)
 
 
 @_multi_hot_forward_op.register_fake
@@ -1081,11 +1075,9 @@ def _multi_hot_forward_fake(
     input: Tensor,
     weight: Tensor,
     offsets: Tensor,
-    field_offsets: list[int],
     num_cells: int,
 ) -> Tensor:
-    del offsets
-    scalars = input.shape[-1] - num_cells * len(field_offsets)
+    scalars = input.shape[-1] - num_cells * offsets.shape[0]
     return input.new_empty(
         (*input.shape[:-1], num_cells * weight.shape[1] + scalars),
         dtype=weight.dtype,
@@ -1124,3 +1116,11 @@ def _multi_hot_backward_fake(
 ) -> Tensor:
     del input, offsets, field_offsets, num_cells
     return grad_output.new_empty(weight.shape, dtype=weight.dtype)
+
+
+# Once per process, on the first traced lookup: ``cost`` then counts both ops as
+# the torch path's ops.
+@cache
+def _register_cost_references() -> None:
+    register_reference("priml::multi_hot_forward", multi_hot_forward_torch)
+    register_reference("priml::multi_hot_backward", multi_hot_backward_torch)

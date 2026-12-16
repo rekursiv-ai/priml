@@ -159,7 +159,9 @@ class DynamicWeightAverage(nn.Module):
     def set_extra_state(self, state: object) -> None:
         """Restore the previous step's losses from :meth:`get_extra_state`."""
         if state is not None and not isinstance(state, Tensor):
-            raise ValueError("Expected state is None or isinstance(state, Tensor).")
+            raise ValueError(
+                f"A saved loss history is a Tensor or None; got {type(state).__name__}.",
+            )
         self.prev_losses = state
 
 

@@ -112,7 +112,6 @@ def test_fit_sums_gradients_in_float64_and_unpacks_the_solver_layout(
         .fit(features, targets=np.tile(np.arange(4, dtype=np.int64), reps=2))
     )
     assert solver.gradients[0].reshape((4, 6), order="F")[3, 1] == 1 + 2**-23
-    # The solver returned 0, 1, ... laid out column-major by class, then column.
     assert model.coef_.tolist() == [[k + 4 * j for j in range(5)] for k in range(4)]
     assert model.intercept_.tolist() == [k + 4 * 5 for k in range(4)]
     assert model.n_iter_.tolist() == [7]
@@ -140,7 +139,6 @@ def test_regularizer_rounds_the_float64_square_sum_once(
         penalty=2,
     )
     loss, _ = objective(weights.ravel(order="F"))
-    # Zero features give each row the uniform loss log(3).
     assert loss == float(np.float32(math.log(3))) + expected
 
 
@@ -170,7 +168,6 @@ def test_public_width_objective_returns_the_closed_form_loss_and_gradient() -> N
     objective = logistic._Objective(features=features, targets=targets, penalty=0.125)
     loss, gradient = objective(weights.ravel(order="F"))
     squares = np.square(weights.astype(np.float64)).ravel().tolist()
-    # Zero features leave each row the loss log(18); half the penalty is 1 / 16.
     regularizer = float(np.float32(math.fsum(squares))) / 16
     assert loss == float(np.float32(math.log(18))) + regularizer
     expected = weights * np.float32(0.125)

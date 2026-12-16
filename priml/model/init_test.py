@@ -19,7 +19,6 @@ from priml.model.attention.mla import MultiHeadLatentAttention
 from priml.model.attention.rope import RoPE, RoPEMixed
 from priml.model.init import (
     call_init,
-    dirac,
     fan_in_truncated_normal,
     fill_truncated_normal,
     kaiming_normal,
@@ -61,7 +60,6 @@ def test_init_api_text() -> None:
                 fan_in_truncated_normal,
                 unit_fan_in_uniform,
                 mup_output,
-                dirac,
             )
         ),
     )
@@ -213,7 +211,7 @@ def test_all_init_fns():
     ):
         w = torch.empty(32, 33)
         fn(w, depth_index=((2, 3),))
-        assert w.std() > 0, f"{fn.__name__} produced zero std"
+        assert w.std() > 0, fn.__name__
 
 
 def test_depth_scaling():
@@ -312,7 +310,6 @@ def test_truncated_normal_variance_correction_realizes_requested_std():
     truncated_normal(uncorrected, std=1.0, depth_index=())
 
     assert abs(corrected.std().item() - 1.0) < 0.01
-    # ~0.88: the truncated tail mass the correction restores.
     assert uncorrected.std().item() < 0.92
 
 
@@ -355,7 +352,7 @@ def test_fan_in_truncated_normal_is_truncated_normal_at_fan_in_std(width: int) -
     std = cast(float, width**-0.5)
 
     def drawn(init: Callable[[torch.Tensor], object]) -> torch.Tensor:
-        w = torch.empty(3, width)
+        w = torch.empty(2, 5, width)
         torch.manual_seed(0)
         init(w)
         return w
@@ -470,19 +467,6 @@ def test_a_bf16_linear_holds_the_fp32_linears_init_rounded_once() -> None:
     assert torch.equal(narrow.bias, wide.bias.bfloat16())
 
 
-def test_dirac_conv2d():
-    w = torch.empty(8, 10, 3, 5)
-    dirac(w)
-    # Center pixel of each filter for matching in/out channel should be ~1.
-    center = w[:, :, 1, 2]
-    expected = torch.cat((torch.eye(8), torch.zeros(8, 2)), dim=1)
-    assert torch.allclose(center, expected, atol=1e-6)
-    # Non-center pixels should be zero.
-    mask = torch.ones(3, 5, dtype=torch.bool)
-    mask[1, 2] = False
-    assert torch.allclose(w[:, :, mask], torch.zeros(8, 10, 14))
-
-
 @pytest.mark.parametrize(
     "name",
     [
@@ -584,7 +568,6 @@ def test_reset_parameters_reinitializes_every_param(name: str) -> None:
         ),
     }
     model = builders[name]()
-    # Name -> tensor over params + buffers, matching the materialize audit.
     state = [*model.named_parameters(), *model.named_buffers()]
     with torch.no_grad():
         for _, tensor in state:
@@ -594,9 +577,7 @@ def test_reset_parameters_reinitializes_every_param(name: str) -> None:
     for key, tensor in state:
         if not tensor.is_floating_point():
             continue
-        assert torch.isfinite(tensor).all(), (
-            f"{name}.{key}: reset_parameters left it NaN (incomplete init source)"
-        )
+        assert torch.isfinite(tensor).all(), key
 
 
 if __name__ == "__main__":

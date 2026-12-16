@@ -62,13 +62,12 @@ def test_channels_inherit_the_models_width() -> None:
         FactoredPositions.Config(grid_shape=(9, 9), box_shape=(3, 3)),
         PredictionFeedback.Config(),
     ]
-    final = config.copy_tree().finalize()
+    final = config.finalize()
     positions, feedback = final.channels
     assert isinstance(positions, FactoredPositions.Config)
     assert isinstance(feedback, PredictionFeedback.Config)
     assert positions.channels_out == 8
     assert feedback.channels_out == 8
-    # The vocabulary reaches the one channel that is sized by it.
     assert feedback.channels_in == config.channels_in
 
 
@@ -77,7 +76,7 @@ def test_finalize_fills_the_token_table_and_grid_sized_channels() -> None:
     config.token_table = Embedding.Config()
     config.channels = [_GridSized.Config()]
 
-    final = config.copy_tree().finalize()
+    final = config.finalize()
 
     assert final.token_table is not None
     assert (final.token_table.channels_in, final.token_table.channels_out) == (11, 8)
@@ -243,7 +242,7 @@ def test_token_table_child_owns_initialization_when_present(has_table: bool) -> 
     config.init_weight = nn.init.ones_
     if has_table:
         config.token_table = Embedding.Config(init_weight=nn.init.zeros_)
-    module = config.copy_tree().finalize().make()
+    module = config.make()
     weight = module.embed_tokens.weight
     expected = torch.zeros(5, 4) if has_table else torch.ones(5, 4)
     assert torch.equal(weight, expected)
@@ -301,10 +300,8 @@ def test_factored_positions_share_a_row() -> None:
     embedding = _embedding(FactoredPositions.Config())
     positions = embedding.channels[0]
     assert isinstance(positions, FactoredPositions)
-    # Cells 0..8 are row 0; cells 9..17 are row 1.
     assert set(positions.row_index[:9].tolist()) == {0}
     assert set(positions.row_index[9:18].tolist()) == {1}
-    # Column indices cycle within a row.
     assert positions.col_index[:9].tolist() == list(range(9))
     # The first three cells of the first three rows are one box.
     box = positions.box_index.reshape(9, 9)
@@ -331,7 +328,6 @@ def test_factored_positions_number_boxes_in_row_major_order() -> None:
     upper = [0, 0, 0, 1, 1, 1]
     lower = [2, 2, 2, 3, 3, 3]
     assert module.box_index.tolist() == upper + upper + lower + lower
-    # The indices are rebuilt from the config, so a checkpoint holds tables only.
     assert module.state_dict().keys() == {
         "embed_pos_row",
         "embed_pos_col",
@@ -465,15 +461,14 @@ def test_feedback_is_inert_until_stashed_and_consumed_once() -> None:
     base = embedding(tokens)
 
     feedback.set_feedback(torch.randint(0, 11, (2, 81)))
-    assert torch.equal(embedding(tokens), base)  # Zero table: no contribution.
+    assert torch.equal(embedding(tokens), base)
     assert feedback._feedback_ids is None
 
-    # A trained table does contribute, and only for the step it was stashed on.
     with torch.no_grad():
         feedback.embed_feedback.fill_(0.5)
     feedback.set_feedback(torch.randint(0, 11, (2, 81)))
     assert not torch.equal(embedding(tokens), base)
-    assert torch.equal(embedding(tokens), base)  # `stash` already consumed.
+    assert torch.equal(embedding(tokens), base)
 
 
 def test_prediction_feedback_reset_clears_parameters_and_stash() -> None:
@@ -519,8 +514,6 @@ def test_grid_embedding_reset_resets_owned_channels() -> None:
 def test_channel_order_changes_the_result() -> None:
     """Order is a numerics contract, so the test states it rather than assumes."""
     tokens = torch.randint(0, 11, (2, 81))
-    # Same channels, different draw order at init: the tables differ, so the
-    # sum differs. Equality here would mean the order was not observable.
     assert not torch.equal(_ordered(tokens, swap=False), _ordered(tokens, swap=True))
 
 
@@ -548,7 +541,13 @@ def test_prediction_feedback_traces_and_places_its_forward() -> None:
     inputs = (torch.randint(0, 11, (2, 16)), torch.zeros(2, 16, 8))
     module = config.make()
     assert cost(config, *inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs, _run_feedback)
+
+    def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
+        assert isinstance(module, PredictionFeedback)
+        module.set_feedback(inputs[0])
+        return module(inputs[0], inputs[1])
+
+    assert_forward_placed(module, inputs, run)
 
 
 def test_grid_embedding_traces_and_places_the_token_table_and_every_channel() -> None:
@@ -579,14 +578,6 @@ class _GridSized(nn.Module):
     def forward(self, tokens: Tensor, embeddings: Tensor) -> Tensor:
         del tokens, embeddings
         return self.table
-
-
-def _run_feedback(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-    """Stash ``tokens`` as the fed-back grid, then run the channel."""
-    assert isinstance(module, PredictionFeedback)
-    tokens, embeddings = inputs
-    module.set_feedback(tokens)
-    return module(tokens, embeddings)
 
 
 def _run_with_feedback(module: nn.Module, tokens: Tensor) -> Tensor:

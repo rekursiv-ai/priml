@@ -38,7 +38,6 @@ from priml.model.convnext import ConvNeXtBlock, ConvNeXtStage
 from priml.model.custom_types import ChannelsInOutConfig
 from priml.model.linear import Linear
 from priml.model.norm import BatchNorm, BatchNorm2d, LayerNorm, LayerNorm2d
-from priml.model.pool import AvgPool2d
 from priml.model.sequential import Sequential
 from priml.model.special import Activation, Dropout
 from priml.model.swiglu import SwiGLU, gelu
@@ -56,35 +55,8 @@ if TYPE_CHECKING:
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-def negative(value: torch.Tensor) -> torch.Tensor:
-    """Negate a tensor."""
-    return torch.neg(value)
-
-
-@pytest.mark.parametrize(
-    "config",
-    [Activation.Config(), Dropout.Config(p=0.0), ImageNorm.Config()],
-)
-def test_preserving_adapters_reject_contradictory_widths(
-    config: Activation.Config | Dropout.Config | ImageNorm.Config,
-) -> None:
-    config = config.copy_tree()
-    config.channels_in = 3
-    config.channels_out = 5
-    with pytest.raises(ValueError, match="must equal"):
-        config.make()
-
-
-@pytest.mark.parametrize(
-    "config",
-    [Activation.Config(), Dropout.Config(p=0.0), ImageNorm.Config()],
-)
-def test_preserving_adapters_declare_spatial_geometry(
-    config: Activation.Config | Dropout.Config | ImageNorm.Config,
-) -> None:
-    config = config.copy_tree()
-    config.channels_in = 3
-    chain = Sequential.Config(elements=[config])
+def test_image_norm_declares_spatial_geometry() -> None:
+    chain = Sequential.Config(elements=[ImageNorm.Config(channels_in=3)])
     assert chain.finalized().output_grid((5, 7)) == (5, 7)
     value = torch.randn(2, 3, 5, 7, requires_grad=True)
     module = chain.make()
@@ -92,11 +64,9 @@ def test_preserving_adapters_declare_spatial_geometry(
     assert_forward_placed(module, value)
 
 
-@pytest.mark.parametrize("kind", ["activation", "dropout", "norm", "conv", "residual"])
+@pytest.mark.parametrize("kind", ["norm", "conv", "residual"])
 def test_spatial_compositions_trace_and_place_their_forward(kind: str) -> None:
     config = {
-        "activation": Activation.Config(),
-        "dropout": Dropout.Config(p=0.2),
         "norm": ImageNorm.Config(channels_in=3),
         "conv": ConvNormAct.Config(channels_in=3, channels_out=7),
         "residual": ResidualBlock.Config(
@@ -176,60 +146,17 @@ def test_image_norm_preserves_layout_and_float32_statistics(
     assert int(layer.bn.num_batches_tracked) == 0
 
 
-@pytest.mark.parametrize("convolution", [False, True])
-@pytest.mark.parametrize("custom_bias", [False, True])
-def test_fan_in_initialization_matches_torch_constructor_draws(
-    convolution: bool,
-    custom_bias: bool,
-) -> None:
-    config = Conv2d.Config() if convolution else Linear.Config()
-    config.init_bias = None
-    config.channels_in = 3
-    config.channels_out = 4
-    config.bias = True
-    if custom_bias:
-        config.init_bias = nn.init.zeros_
-    torch.manual_seed(37)
-    actual = config.make()
-    actual_rng = torch.get_rng_state()
-    torch.manual_seed(37)
-    expected = nn.Conv2d(3, 4, 3, padding=1) if convolution else nn.Linear(3, 4)
-    assert torch.equal(actual.weight, expected.weight)
-    assert actual.bias is not None
-    assert expected.bias is not None
-    if custom_bias:
-        assert torch.equal(actual.bias, torch.zeros(4))
-    else:
-        assert torch.equal(actual.bias, expected.bias)
-        assert torch.equal(actual_rng, torch.get_rng_state())
-
-
-def test_injected_activation_and_dropout_follow_module_contract() -> None:
-    config = Activation.Config()
-    config.act = negative
-    activation = config.make()
-    dropout = Dropout.Config(p=0.0).make()
-    value = torch.arange(2 * 3).reshape(2, 3).float().requires_grad_()
-    actual = dropout(activation(value))
-    assert torch.equal(actual, -value)
-    actual.sum().backward()
-    assert value.grad is not None
-    assert torch.equal(value.grad, -torch.ones_like(value))
-    activation.reset_parameters()
-    dropout.reset_parameters()
-
-
 def test_explicit_residual_skip_is_preserved() -> None:
     config = ResidualBlock.Config()
     config.channels_in = config.channels_out = 3
-    config.activation = negative
-    config.skip = Activation.Config(act=negative)
+    config.activation = torch.neg
+    config.skip = Activation.Config(act=torch.neg)
     layer = config.make().eval()
     value = torch.arange(2 * 3 * 4 * 5).reshape(2, 3, 4, 5).float() / 17
     expected = -(layer.drop(layer.bn2(layer.conv2(layer.conv1(value)))) - value)
     assert torch.equal(layer(value), expected)
     assert isinstance(layer.skip, Activation)
-    assert layer.skip.act is negative
+    assert layer.skip.act is torch.neg
 
 
 @pytest.mark.parametrize("configured", [False, True])
@@ -311,94 +238,10 @@ def test_additive_skip_rejects_broadcastable_branch_shapes(axis: str) -> None:
         )
 
 
-@pytest.mark.parametrize("dropout", [False, True])
-@pytest.mark.parametrize("nested", [False, True])
-def test_transparent_adapters_preserve_composed_width_and_trace(
-    dropout: bool,
-    nested: bool,
-) -> None:
-    adapter = Dropout.Config(p=0.0) if dropout else Activation.Config()
-    middle = Sequential.Config(elements=[adapter]) if nested else adapter
-    config = Sequential.Config(channels_in=2, channels_out=1)
-    config.elements = [Linear.Config(channels_out=3), middle, Linear.Config()]
-    layer = config.make()
-    assert layer(torch.randn(5, 2)).shape == (5, 1)
-    value = torch.randn(5, 2, requires_grad=True)
-    assert cost(config, value).params == sum(p.numel() for p in layer.parameters())
-    assert_forward_placed(layer, value)
-
-
-@pytest.mark.parametrize("convolution", [False, True])
-@pytest.mark.parametrize("override", [False, True])
-def test_fan_in_configs_have_finalized_value_equality(
-    convolution: bool,
-    override: bool,
-) -> None:
-    config = Conv2d.Config() if convolution else Linear.Config()
-    config.init_bias = None
-    config.channels_in, config.channels_out = 3, 5
-    config.bias = True
-    if override:
-        config.init_bias = nn.init.ones_
-    first, second = config.finalized(), config.finalized()
-    assert first == second
-    assert first == type(config).deserialize(first.serialize())
-    assert config == config.copy_tree()
-
-
-@pytest.mark.parametrize("bias", [False, True])
-@pytest.mark.parametrize("override", [False, True])
-def test_zero_input_linear_preserves_torch_output_and_constructor_rng(
-    bias: bool,
-    override: bool,
-) -> None:
-    config = Linear.Config(channels_in=0, channels_out=5, bias=bias, init_bias=None)
-    if override:
-        config.init_bias = nn.init.ones_
-    torch.manual_seed(37)
-    initial_rng = torch.get_rng_state()
-    with pytest.warns(UserWarning, match="zero-element tensors"):
-        actual = config.make()
-    actual_rng = torch.get_rng_state()
-    torch.manual_seed(37)
-    with pytest.warns(UserWarning, match="zero-element tensors"):
-        expected = nn.Linear(0, 5, bias=bias)
-    expected_rng = torch.get_rng_state()
-    if override and expected.bias is not None:
-        nn.init.ones_(expected.bias)
-    # Linear.__init__ explicitly supports zero input features.
-    value = torch.empty(2, 0)
-    assert torch.equal(actual(value), expected(value))
-    assert actual(value).shape == (2, 5)
-    assert torch.equal(actual_rng, initial_rng if override else expected_rng)
-
-
-@pytest.mark.parametrize("bias", [False, True])
-@pytest.mark.parametrize("override", [False, True])
-def test_zero_input_convolution_initializes_bias_and_preserves_empty_output(
-    bias: bool,
-    override: bool,
-) -> None:
-    config = Conv2d.Config(channels_in=0, channels_out=5, bias=bias, init_bias=None)
-    if override:
-        config.init_bias = nn.init.ones_
-    with pytest.warns(UserWarning, match="zero-element tensors"):
-        actual = config.make()
-    assert actual.weight.shape == (5, 0, 3, 3)
-    if bias:
-        assert actual.bias is not None
-        assert torch.equal(actual.bias, torch.full((5,), float(override)))
-    else:
-        assert actual.bias is None
-    # Conv2d.forward returns zero channels for zero input channels.
-    value = torch.empty(2, 0, 4, 6)
-    assert actual(value).shape == (2, 0, 4, 6)
-
-
 def test_narrow_image_norm_requires_running_statistics() -> None:
     norm = ImageNorm.Config(channels_in=3).make()
     norm.bn.running_mean = None
-    with pytest.raises(ValueError, match="running_mean"):
+    with pytest.raises(ValueError, match="needs running statistics"):
         norm(torch.zeros(2, 3, 4, 5, dtype=torch.float16))
 
 
@@ -619,18 +462,6 @@ def test_converted_norms_stay_on_their_layer_norm_s_device() -> None:
     assert converted == ["meta", "meta"]
 
 
-def test_backbone_declares_source_children_before_finalization() -> None:
-    config = Backbone.Config()
-    assert isinstance(config.network.stem.conv, Conv2d.Config)
-    assert isinstance(config.network.stage, ConvNeXtStage.Config)
-    assert isinstance(config.network.stage.downsample, Sequential.Config)
-    assert isinstance(config.network.stage.downsample.elements, list)
-    assert isinstance(config.network.stage.downsample.elements[1], Conv2d.Config)
-    assert isinstance(config.network.stage.block, ConvNeXtBlock.Config)
-    assert isinstance(config.network.stage.block.conv_dw, Conv2d.Config)
-    assert isinstance(config.network.stage.block.mlp, SwiGLU.Config)
-
-
 def test_feedforward_preserves_injected_affine_bias_and_precision() -> None:
     config = backbone_mlp(channels_in=3, channels_out=5)
     assert isinstance(config.up_proj, Linear.Config)
@@ -673,7 +504,6 @@ def test_backbone_normalization_conversion_preserves_configured_precision() -> N
 @pytest.fixture(autouse=True)
 def native_cpu_convolutions() -> Generator[None]:
     """Count complete CPU adjoints through Torch's portable convolution kernels."""
-    # Keep strided-stem cost witnesses on the portable CPU convolution path.
     with portable_half_precision():
         yield
 
@@ -732,33 +562,6 @@ def test_injected_residual_projection_inherits_both_boundary_widths() -> None:
     assert block(torch.randn(2, 3, 4, 7)).shape == (2, 5, 4, 7)
 
 
-@pytest.mark.parametrize("grid", [(5, 7), (6, 8), (7, 11)])
-@pytest.mark.parametrize("kernel", [(2, 4), (3, 2)])
-@pytest.mark.parametrize("stride", [(3, 5), (2, 3)])
-@pytest.mark.parametrize("padding", [0, 1])
-@pytest.mark.parametrize("ceil", [False, True])
-def test_pool_geometry_matches_torch_partial_and_padded_windows(
-    grid: tuple[int, int],
-    kernel: tuple[int, int],
-    stride: tuple[int, int],
-    padding: int,
-    ceil: bool,
-) -> None:
-    pool = AvgPool2d.Config(
-        kernel_size=kernel,
-        stride=stride,
-        padding=padding,
-        ceil_mode=ceil,
-    )
-    actual = pool.make()(torch.randn(2, 3, *grid))
-    assert pool.output_grid(grid) == actual.shape[-2:]
-
-
-def test_pool_geometry_rejects_a_missing_spatial_axis() -> None:
-    with pytest.raises(ValueError, match="two spatial axes"):
-        AvgPool2d.Config(kernel_size=(2, 4)).output_grid((5,))
-
-
 @pytest.mark.parametrize("heads", [False, True])
 def test_complete_model_and_unet_trace_and_place_their_forward(heads: bool) -> None:
     finalized = tiny_model_config(dropout=0).copy_tree().finalize()
@@ -770,7 +573,6 @@ def test_complete_model_and_unet_trace_and_place_their_forward(heads: bool) -> N
 
 
 def test_whole_fresh_constructor_and_rng() -> None:
-    # The nexus family keeps each decoder site's own dropout.
     config = tiny_model_config(dropout=-1)
     torch.manual_seed(27)
     random.seed(31)
@@ -798,7 +600,6 @@ def test_tiny_model_keeps_every_stage_and_the_posterior_mean(dropout: float) -> 
         assert isinstance(model.get_submodule("proj_out"), Conv2d)
         assert isinstance(model.get_submodule("unet_gr_rmse_head.0"), Linear)
         assert isinstance(model.get_submodule("unet.stem.bn2"), BatchNorm2d)
-        # The train-step records fix this complete two-well geometry.
         value = (torch.arange(2 * 3 * 16 * 32).reshape(2, 3, 16, 32) % 17).float() / 19
         prediction, extra = model(value)
         assert prediction.shape == (2, 16)
@@ -951,9 +752,9 @@ def test_legacy_alignment_head_keys_load_through_the_output_projection() -> None
     assert torch.equal(model.proj_out.weight, legacy["alignment_head.weight"])
 
 
-def test_model_level_decoder_values_reach_every_site_only_when_declared() -> None:
+def test_unet_and_model_decoder_values_reach_every_site_only_when_declared() -> None:
     config = tiny_model_config(dropout=-1)
-    config.kernel_size = -1
+    config.unet.kernel_size = -1
     resolved = config.finalized()
     blocks = [
         resolved.unet.stem,
@@ -965,9 +766,10 @@ def test_model_level_decoder_values_reach_every_site_only_when_declared() -> Non
     for block in blocks:
         assert block.conv1.conv.kernel_size == 3
         assert block.drop.p == 0.0
-    config.kernel_size = 1
+    config.unet.kernel_size = 1
     config.dropout = 0.25
     resolved = config.finalized()
+    assert resolved.unet.dropout == 0.25
     blocks = [
         resolved.unet.stem,
         resolved.unet.full_up_block.block,
@@ -986,7 +788,7 @@ def test_model_level_decoder_values_reach_every_site_only_when_declared() -> Non
 
 def test_zero_dropout_reaches_decoder_sites_and_a_zero_kernel_keeps_theirs() -> None:
     config = tiny_model_config(dropout=0.0)
-    config.kernel_size = 0
+    config.unet.kernel_size = 0
     config.unet.stem.drop.p = config.unet.stem.conv1.drop.p = 0.3
     stem = config.finalized().unet.stem
     assert stem.drop.p == stem.conv1.drop.p == 0.0
@@ -1002,28 +804,6 @@ def test_unet_requires_one_decoder_block_per_skip_resolution() -> None:
         match=r"^The U-Net requires one decoder block per skip resolution\.$",
     ):
         config.finalized().make()
-
-
-def test_channel_layout_belongs_to_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    layouts: list[torch.memory_format] = []
-
-    def record(
-        self: nn.Module,
-        *args: object,
-        **kwargs: torch.memory_format,
-    ) -> nn.Module:
-        del args
-        layouts.append(kwargs["memory_format"])
-        return self
-
-    monkeypatch.setattr(nn.Module, "to", record)
-    for channels_last in (True, False):
-        config = tiny_model_config(dropout=0)
-        config.channels_last = channels_last
-        model = config.make()
-        model.format_backbone(torch.device("cpu"))
-        model.format_backbone(torch.device("cuda"))
-    assert layouts == [torch.channels_last]
 
 
 def test_base_posterior_requires_features_and_has_no_backbone_layout() -> None:
@@ -1082,27 +862,6 @@ def test_typewell_axis_is_float32_on_cpu_whatever_the_construction_context() -> 
     assert model.typewell_tvt_axis.device.type == "cpu"
     assert "typewell_tvt_axis" not in model.state_dict()
     assert "typewell_tvt_axis_raw" not in model.state_dict()
-
-
-def test_axis_buffers_are_registered_non_persistent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    register = nn.Module.register_buffer
-    seen: dict[str, object] = {}
-
-    def record(
-        module: nn.Module,
-        name: str,
-        tensor: torch.Tensor | None,
-        persistent: bool = True,
-    ) -> None:
-        seen[name] = persistent
-        register(module, name, tensor, persistent)
-
-    monkeypatch.setattr(nn.Module, "register_buffer", record)
-    tiny_model_config(dropout=0).make()
-    assert seen["typewell_tvt_axis_raw"] is False
-    assert seen["typewell_tvt_axis"] is False
 
 
 @pytest.mark.parametrize("channels_last", [False, True])

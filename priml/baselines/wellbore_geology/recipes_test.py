@@ -13,7 +13,7 @@ from priml.baselines.wellbore_geology.recipes import (
     Family,
     _model,
     _paths,
-    _stopping as family_stopping,
+    _stopping,
     family_0719_v1,
     family_0724_v1,
     family_0729_v3,
@@ -22,18 +22,10 @@ from priml.baselines.wellbore_geology.recipes import (
     family_0803_v2,
 )
 from priml.baselines.wellbore_geology.testing import ProbeModel
-from priml.baselines.wellbore_geology.train_step import WellboreTrainStep
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.lr_schedule import RecursiveCosine
-from priml.train.epoch_loop import EarlyStopping
 from priml.train.train_loop import TrainLoop
 from priml.train.train_step import TrainStep
-
-
-def _stopping(family: Family.Config) -> EarlyStopping.Config:
-    stopping = family.training.early_stopping
-    assert isinstance(stopping, EarlyStopping.Config)
-    return stopping
 
 
 def test_complete_public_training_schedules() -> None:
@@ -48,8 +40,6 @@ def test_complete_public_training_schedules() -> None:
             family_0803_v2,
         )
     ]
-    # Epochs, minimum epochs, patience, train and validation batch, accumulation,
-    # repeats, folds and the fold seed.
     assert {
         family.name: (
             family.training.max_epochs,
@@ -118,10 +108,6 @@ def test_family_geometry_never_overwrites_a_declared_consumer_value() -> None:
     assert config.prediction.expansion.downsample == 32
 
 
-def test_native_step_uses_shared_training_lifecycle() -> None:
-    assert issubclass(WellboreTrainStep, TrainStep)
-
-
 def test_family_owns_printable_shared_training_slots() -> None:
     family = family_0803_v2()
     assert isinstance(family.training, TrainLoop.Config)
@@ -157,7 +143,7 @@ def test_published_family_helpers_reject_a_missing_rule() -> None:
     config = family_0803_v2()
     config.training.early_stopping = None
     with pytest.raises(TypeError, match="early stopping"):
-        family_stopping(config)
+        _stopping(config)
     paths = family_0803_v2()
     paths.training.dataset.loader.dataset.transform.paths = None
     with pytest.raises(TypeError, match="path simulation"):
@@ -169,7 +155,6 @@ def test_published_family_helpers_reject_a_missing_rule() -> None:
         match=r"^Every published family declares the complete",
     ):
         _model(model)
-    # A model without the posterior geometry is left as it was declared.
     assert isinstance(model.finalized().training.step.model, ProbeModel.Config)
 
 

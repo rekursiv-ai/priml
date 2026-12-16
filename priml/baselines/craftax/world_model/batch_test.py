@@ -18,9 +18,6 @@ from priml.baselines.craftax.world_model.batch import (
 )
 
 
-KIND_START, KIND_OBS, KIND_ACT, KIND_PAD = Kind.START, Kind.OBS, Kind.ACT, Kind.PAD
-
-
 def _segment(decisions: int, *, frames: int, starts: bool, tag: int) -> Segment:
     cells = torch.zeros(frames, 99, 8, dtype=torch.uint8)
     cells[:, 0, 0] = torch.arange(frames, dtype=torch.uint8) + tag
@@ -40,9 +37,7 @@ def test_episode_start_then_obs_act_pairs() -> None:
     segment = _segment(3, frames=3, starts=True, tag=10)
     batch = pack_windows([[segment]], t_g=8, s_max=4)
     kinds = batch.kind[0].tolist()
-    assert kinds == [KIND_START, KIND_OBS, KIND_ACT] * 1 + [KIND_OBS, KIND_ACT] * 2 + [
-        KIND_PAD,
-    ]
+    assert kinds == [Kind.START, *[Kind.OBS, Kind.ACT] * 3, Kind.PAD]
     assert batch.pos[0, :7].tolist() == list(range(7))
     assert batch.action[0, 2].item() == 10
     assert batch.cells[batch.frame_of[0, 1], 0, 0].item() == 10
@@ -83,14 +78,14 @@ def test_second_episode_starts_new_segment_with_position_reset() -> None:
     batch = pack_windows([[first, second]], t_g=10, s_max=4)
     assert batch.segment[0].tolist() == [0, 0, 0, 0, 1, 1, 1, 1, 1, 2]
     assert batch.pos[0].tolist() == [0, 1, 2, 3, 0, 1, 2, 3, 4, 0]
-    assert batch.kind[0, 4].item() == KIND_START
+    assert batch.kind[0, 4].item() == Kind.START
     assert batch.cu_seqlens.tolist() == [0, 4, 9, 10, 10, 10]
 
 
 def test_truncated_window_keeps_next_frame_of_last_act() -> None:
     segment = _segment(5, frames=6, starts=False, tag=0)
     batch = pack_windows([[segment]], t_g=5, s_max=2)
-    assert batch.kind[0].tolist() == [KIND_OBS, KIND_ACT] * 2 + [KIND_OBS]
+    assert batch.kind[0].tolist() == [Kind.OBS, Kind.ACT] * 2 + [Kind.OBS]
     last_act_job = batch.job_next[-1]
     assert batch.cells[last_act_job, 0, 0].item() == 2
     assert batch.cu_seqlens.tolist() == [0, 5, 5, 5]
@@ -113,7 +108,7 @@ def test_segments_beyond_s_max_are_dropped_and_padded() -> None:
     parts = [_segment(1, frames=1, starts=True, tag=i) for i in range(3)]
     batch = pack_windows([parts], t_g=12, s_max=2)
     assert batch.segment[0].max().item() == 2
-    assert batch.kind[0, 6:].tolist() == [KIND_PAD] * 6
+    assert batch.kind[0, 6:].tolist() == [Kind.PAD] * 6
     assert batch.cu_seqlens.tolist() == [0, 3, 6, 12]
 
 

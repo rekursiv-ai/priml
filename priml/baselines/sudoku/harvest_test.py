@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING, Final, cast, override
+from typing import TYPE_CHECKING, Final, override
 
 from torch import Tensor
 from treekle import json_loads
@@ -15,7 +15,6 @@ from priml.baselines.sudoku.harvest import (
     Harvest,
     _exhaustive_pin_trace,
     _PinTrace,
-    checkpoint_rollout_from_state,
     fixed_hps_node_count,
     make_random_unstuck_starts,
     rows_per_view,
@@ -29,8 +28,6 @@ from priml.testing.bfb import host_agnostic_numerics
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
-
-    from priml.baselines.sudoku.latent_recursion import LatentRecursion
 
 
 def test_harvest_plan_helpers_count_select_and_corrupt() -> None:
@@ -46,7 +43,6 @@ def test_harvest_plan_helpers_count_select_and_corrupt() -> None:
         )
         == 29
     )
-    # Each dimension's floor is 1, alone: a tree of one candidate is valid.
     assert fixed_hps_node_count(depth=1, candidates=1, cell_attempts=1) == 1
     for depth, candidates, cell_attempts in ((0, 2, 2), (2, 0, 2), (2, 2, 0)):
         with pytest.raises(
@@ -134,18 +130,6 @@ def test_unstuck_starts_reject_a_malformed_plan() -> None:
         starts(grid, grid, view_ids=ids, corruption_strengths=(0,))
 
 
-def test_checkpoint_rollout_rejects_misaligned_inputs() -> None:
-    model = cast("LatentRecursion", object())
-    grid = torch.ones(2, 4, dtype=torch.int64)
-    rollout = partial(checkpoint_rollout_from_state, model, {}, 2)
-    with pytest.raises(ValueError, match="aligned grids"):
-        rollout(grid, grid[:1], torch.arange(2), checkpoints=(1,))
-    with pytest.raises(ValueError, match="one source puzzle"):
-        rollout(grid, grid, torch.arange(3), checkpoints=(1,))
-    with pytest.raises(ValueError, match=r"must lie in 1\.\.2"):
-        rollout(grid, grid, torch.arange(2), checkpoints=(3,))
-
-
 _GRID: Final = 4
 """Cells of the toy board the pin-trace tests search."""
 
@@ -199,6 +183,39 @@ def test_pin_trace_stops_where_the_budget_ends() -> None:
     assert empty.predictions.shape == (0, 1, _GRID)
 
 
+def test_pin_trace_types_its_fields_whether_or_not_a_node_fits() -> None:
+    """Budget 1 fits no node, 6 the whole tree; int32 boards stay int32."""
+    for budget, rows in ((1, 0), (6, 18)):
+        trace = _exhaustive_pin_trace(
+            _uniform_rollout,
+            media=torch.ones(3, _GRID, dtype=torch.int32),
+            base_logits=torch.zeros(3, _GRID, _VOCAB),
+            active=torch.ones(3, dtype=torch.bool),
+            depth=2,
+            candidates=2,
+            cell_attempts=1,
+            budget=budget,
+            max_rows=5,
+            checkpoint_count=1,
+        )
+        assert [
+            (field.dtype, tuple(field.shape))
+            for field in (
+                trace.puzzle_rows,
+                trace.node_index,
+                trace.boards,
+                trace.q_scores,
+                trace.predictions,
+            )
+        ] == [
+            (torch.int64, (rows,)),
+            (torch.int64, (rows,)),
+            (torch.int32, (rows, _GRID)),
+            (torch.float32, (rows, 1)),
+            (torch.int64, (rows, 1, _GRID)),
+        ]
+
+
 def test_pin_trace_rejects_a_rollout_with_the_wrong_checkpoint_count() -> None:
     with pytest.raises(ValueError, match="checkpoint_count"):
         _pin_trace(checkpoint_count=2)
@@ -233,11 +250,6 @@ class _FixedShardHarvest(Harvest):
         return self._shard
 
 
-def _offline_harvest(tmp_path: Path, shard: dict[str, np.ndarray]) -> Harvest:
-    """Build a 3-group harvest whose every shard is ``shard``."""
-    return _FixedShardHarvest(tmp_path, shard)
-
-
 def _shard(*, solved: bool) -> dict[str, np.ndarray]:
     return {
         "original": np.ones((2, _GRID), dtype=np.uint8),
@@ -248,7 +260,7 @@ def _shard(*, solved: bool) -> dict[str, np.ndarray]:
 
 
 def test_harvest_resumes_only_onto_a_matching_shard(tmp_path: Path) -> None:
-    out = _offline_harvest(tmp_path, _shard(solved=True)).run()
+    out = _FixedShardHarvest(tmp_path, _shard(solved=True)).run()
     manifest = out / "manifest.json"
     first = json_loads(manifest.read_text(), dict[str, object])
     assert first["row_count"] == 2
@@ -256,13 +268,13 @@ def test_harvest_resumes_only_onto_a_matching_shard(tmp_path: Path) -> None:
     assert first["high_q_wrong_count"] == 0
     assert first["source_counts"] == {"0": 1, "2": 1}
     with pytest.raises(FileExistsError, match="refusing to overwrite"):
-        _offline_harvest(tmp_path, _shard(solved=True)).run()
+        _FixedShardHarvest(tmp_path, _shard(solved=True)).run()
     manifest.unlink()
-    _offline_harvest(tmp_path, _shard(solved=True)).run()
+    _FixedShardHarvest(tmp_path, _shard(solved=True)).run()
     assert json_loads(manifest.read_text(), dict[str, object]) == first
     manifest.unlink()
     with pytest.raises(ValueError, match="does not match the deterministic"):
-        _offline_harvest(tmp_path, _shard(solved=False)).run()
+        _FixedShardHarvest(tmp_path, _shard(solved=False)).run()
 
 
 def test_harvest_publishes_the_corpus_training_froze(tmp_path: Path) -> None:

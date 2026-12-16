@@ -8,7 +8,7 @@ import re
 import pytest
 import torch
 
-from priml.model.attention.kvcache import KVCache
+from priml.model.attention.kvcache import KVCache, alloc_layer_cache
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3_5 import Qwen35
@@ -65,8 +65,8 @@ def test_mixed_cache_weights_only_roundtrip_resumes_exactly(
     reference_cache = (
         DynamicCache(config=reference.config) if split_gate_projection else None
     )
-    cache = model.alloc_cache(batch=1, max_seq=6, dtype=dtype)
-    continuous_cache = model.alloc_cache(batch=1, max_seq=6, dtype=dtype)
+    cache = alloc_layer_cache(model, batch=1, max_seq=6, dtype=dtype)
+    continuous_cache = alloc_layer_cache(model, batch=1, max_seq=6, dtype=dtype)
     for tokens in (torch.tensor([[1, 3]]), torch.tensor([[5]])):
         actual = model.forward(tokens, cache=cache)
         continuous = model.forward(tokens, cache=continuous_cache)

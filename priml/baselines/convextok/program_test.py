@@ -7,16 +7,16 @@ The solver's trajectory depends on this layout, so values, sparsity pattern and
 ordering are all compared exactly.
 """
 
+from __future__ import annotations
+
 from array import array
 from dataclasses import replace
-from pathlib import Path
-from typing import Final, cast
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 from torch import Tensor
 from treekle import json_loads
 
-import numpy as np
 import torch
 
 from priml.baselines.convextok.program import (
@@ -27,10 +27,17 @@ from priml.baselines.convextok.program import (
     build_program,
     token_edges,
 )
-from priml.baselines.convextok.testing import TESTDATA, Candidates, Corpus, Pretokens
+from priml.baselines.convextok.testing import (
+    TESTDATA,
+    Candidates,
+    Corpus,
+    Pretokens,
+    npz,
+)
 
 
-_CWD: Final[Path] = Path(__file__).resolve().parent
+if TYPE_CHECKING:
+    import numpy as np
 
 
 def test_program_matches_upstream_golden() -> None:
@@ -43,7 +50,7 @@ def test_program_matches_upstream_golden() -> None:
         budget=corpus["budget"],
     )
     program = built.program
-    with _npz("program.npz") as golden:
+    with npz(TESTDATA / "program.npz") as golden:
         vertices, columns = (
             int(size) for size in torch.from_numpy(golden["A_eq_shape"])
         )
@@ -267,12 +274,6 @@ def _assert_block(
     assert torch.equal(crow, torch.from_numpy(golden[f"{name}_indptr"]))
     assert torch.equal(col, torch.from_numpy(golden[f"{name}_indices"]))
     assert torch.equal(values, torch.from_numpy(golden[f"{name}_data"]))
-
-
-def _npz(name: str) -> np.lib.npyio.NpzFile:
-    loaded = cast(object, np.load(_CWD / "testdata" / name))
-    assert isinstance(loaded, np.lib.npyio.NpzFile)
-    return loaded
 
 
 if __name__ == "__main__":

@@ -362,7 +362,6 @@ def test_signal_tracker_writes_on_eval_prefix(tmp_path: Path) -> None:
 def test_signal_tracker_branches(tmp_path: Path) -> None:
     tracker = SignalDumpTracker.Config(working_dir=tmp_path / "dump.npz").make()
     tracker.log_metrics({}, 1, prefix="train/")
-    # Only the eval stream writes; an unprefixed payload is not an eval result.
     tracker.log_metrics({"extras": 3}, 1, prefix="")
     tracker.log_metrics({}, 1, prefix="eval/")
     with pytest.raises(TypeError) as mapping_error:

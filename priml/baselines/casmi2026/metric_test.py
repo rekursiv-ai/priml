@@ -113,7 +113,7 @@ def test_invalid_truth_and_absent_mass_window(tmp_path: Path) -> None:
     assert metric.compute()["mrr@25"] == 0
     metric.truth[0] = "invalid"
     with pytest.raises(ValueError, match="Invalid truth"):
-        _ = metric.compute()
+        metric.compute()
 
 
 def test_misaligned_spectrum_fields_are_rejected(tmp_path: Path) -> None:
@@ -164,7 +164,7 @@ def test_nonpositive_limits_fail_before_loading(tmp_path: Path, limit: int) -> N
     config.working_dir = tmp_path
     config.limit = limit
     with pytest.raises(ValueError, match="limit"):
-        _ = config.make()
+        config.make()
 
 
 def test_score_ties_follow_identity_not_pool_order(tmp_path: Path) -> None:

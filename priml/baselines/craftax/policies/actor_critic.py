@@ -57,22 +57,22 @@ class ActorCritic(nn.Module):
         """Applied after every hidden layer."""
 
         proj_in: Linear.Config = field(
-            default_factory=lambda: _orthogonal_linear(gain=2**0.5),
+            default_factory=lambda: orthogonal_linear(gain=2**0.5),
         )
         """Each tower's first layer, ``observation_size -> channels_hidden``."""
 
         proj_hidden: Linear.Config = field(
-            default_factory=lambda: _orthogonal_linear(gain=2**0.5),
+            default_factory=lambda: orthogonal_linear(gain=2**0.5),
         )
         """Each tower's later hidden layers, ``channels_hidden -> channels_hidden``."""
 
         proj_policy: Linear.Config = field(
-            default_factory=lambda: _orthogonal_linear(gain=0.01),
+            default_factory=lambda: orthogonal_linear(gain=0.01),
         )
         """The actor's head, ``channels_hidden -> num_actions``."""
 
         proj_value: Linear.Config = field(
-            default_factory=lambda: _orthogonal_linear(gain=1.0),
+            default_factory=lambda: orthogonal_linear(gain=1.0),
         )
         """The critic's head, ``channels_hidden -> 1``."""
 
@@ -155,7 +155,7 @@ class ActorCritic(nn.Module):
 
         """
         del episode_start
-        _refuse_feature(features)
+        refuse_feature(self, features)
         return self(observations), state if carry is None else carry
 
     def forward_sequence(
@@ -184,7 +184,7 @@ class ActorCritic(nn.Module):
 
         """
         del episode_start, actions
-        _refuse_feature(features)
+        refuse_feature(self, features)
         decoded = self(observations)
         return decoded, state, decoded.new_zeros((), dtype=torch.float32)
 
@@ -197,21 +197,30 @@ class ActorCritic(nn.Module):
             dim=-1,
         )
 
-    def _run(self, tower: nn.ModuleList, features: Tensor) -> Tensor:
+    def _run(self, tower: nn.ModuleList[Linear], features: Tensor) -> Tensor:
         """Apply a tower: the activation after every layer but the head."""
-        *hidden, head = _linears(tower)
+        *hidden, head = tower
         for layer in hidden:
             features = self.activation(layer(features))
         return head(features)
 
 
-def _refuse_feature(features: Tensor | None) -> None:
-    """Raise when a feature reaches the towers, which have nothing to read it with."""
+def refuse_feature(policy: nn.Module, features: Tensor | None) -> None:
+    """Raise when a feature reaches a policy that has nothing to read it with.
+
+    Args:
+      policy: The policy, named in the error.
+      features: Must be None.
+
+    Raises:
+      ValueError: ``features`` is not None.
+
+    """
     if features is not None:
-        raise ValueError("ActorCritic reads no feature")
+        raise ValueError(f"{type(policy).__name__} reads no feature")
 
 
-def _orthogonal_linear(*, gain: float) -> Linear.Config:
+def orthogonal_linear(*, gain: float) -> Linear.Config:
     """Return a biased projection: orthogonal weights of ``gain``, zero biases."""
     config = Linear.Config()
     config.bias = True
@@ -219,16 +228,7 @@ def _orthogonal_linear(*, gain: float) -> Linear.Config:
     return config
 
 
-def _linears(tower: nn.ModuleList) -> list[Linear]:
-    """Return a tower's layers at their class."""
-    layers: list[Linear] = []
-    for layer in tower:
-        assert isinstance(layer, Linear)
-        layers.append(layer)
-    return layers
-
-
-def _tower(config: ActorCritic.Config, *, head: Linear.Config) -> nn.ModuleList:
+def _tower(config: ActorCritic.Config, *, head: Linear.Config) -> nn.ModuleList[Linear]:
     """Build ``proj_in``, ``num_layers - 1`` copies of ``proj_hidden``, ``head``."""
     layers = [config.proj_in.copy_tree()]
     layers += [config.proj_hidden.copy_tree() for _ in range(config.num_layers - 1)]

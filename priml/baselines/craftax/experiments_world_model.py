@@ -298,8 +298,6 @@ def exp003() -> CraftaxTrainLoop:
       cfg: Configured CraftaxTrainLoop.
 
     """
-    # The early fit has no producer in this chain; the record stays in the
-    # docstring above.
     msg = "TODO: exp003 needs a world model fitted to early play; see its docstring."  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
     raise NotImplementedError(msg)
 
@@ -338,8 +336,6 @@ def exp004() -> CraftaxTrainLoop:
       cfg: Configured CraftaxTrainLoop.
 
     """
-    # The mature fit has no producer in this chain; the record stays in the
-    # docstring above.
     msg = "TODO: exp004 needs a world model fitted to mature play; see its docstring."  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
     raise NotImplementedError(msg)
 
@@ -395,8 +391,6 @@ def exp005() -> CraftaxTrainLoop:
       cfg: Configured CraftaxTrainLoop.
 
     """
-    # Its parent raises until its producer lands; the record stays in the
-    # docstring above.
     msg = "TODO: exp005 builds once exp003 does; see exp003's docstring."  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
     raise NotImplementedError(msg)
 
@@ -425,8 +419,6 @@ def exp006() -> CraftaxTrainLoop:
       cfg: Configured CraftaxTrainLoop.
 
     """
-    # Its parent raises until its producer lands; the record stays in the
-    # docstring above.
     msg = "TODO: exp006 builds once exp004 does; see exp004's docstring."  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
     raise NotImplementedError(msg)
 
@@ -458,8 +450,6 @@ def exp007() -> CraftaxTrainLoop:
       cfg: Configured CraftaxTrainLoop.
 
     """
-    # Its parent raises until its producer lands; the record stays in the
-    # docstring above.
     msg = "TODO: exp007 builds once exp003 does; see exp003's docstring."  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
     raise NotImplementedError(msg)
 
@@ -489,7 +479,5 @@ def exp008() -> CraftaxTrainLoop:
       cfg: Configured CraftaxTrainLoop.
 
     """
-    # Its parent raises until its producer lands; the record stays in the
-    # docstring above.
     msg = "TODO: exp008 builds once exp003 does; see exp003's docstring."  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
     raise NotImplementedError(msg)

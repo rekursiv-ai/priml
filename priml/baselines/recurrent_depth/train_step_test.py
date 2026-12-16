@@ -120,11 +120,13 @@ def test_the_first_step_skips_its_update_and_later_ones_take_theirs() -> None:
             torch.tensor(4e-5 / 4096).item(),
         )
     logits = result["model"]
-    expected = functional.cross_entropy(
+    per_position = functional.cross_entropy(
         logits.view(-1, VOCAB),
         batch["label"].reshape(-1),
+        reduction="none",
     )
-    assert torch.equal(result["loss"], expected.reshape(1))
+    expected = per_position.double().sum() / per_position.numel()
+    assert torch.equal(result["loss"], expected.float().reshape(1))
     step.train_step(**batch)
     changed = [
         n for n, p in step.model.named_parameters() if not torch.equal(p, before[n])
@@ -149,8 +151,7 @@ def test_a_non_finite_gradient_skips_the_update() -> None:
 
 def test_validation_scores_every_label_but_their_pad() -> None:
     config = tiny_step()
-    assert isinstance(config.loss_eval, SimpleLoss.Config)
-    config.loss_eval.kwargs["ignore_index"] = 2
+    config.pad_label = 2
     step = config.make()
     batch = tiny_batch()
     torch.manual_seed(0)
@@ -162,13 +163,16 @@ def test_validation_scores_every_label_but_their_pad() -> None:
     torch.manual_seed(0)
     with torch.no_grad():
         logits = step.model(batch["media"], torch.as_tensor([depth, 0]))
-    expected = functional.cross_entropy(
+    labels = batch["label"].reshape(-1)
+    per_position = functional.cross_entropy(
         logits.view(-1, VOCAB),
-        batch["label"].reshape(-1),
+        labels,
         ignore_index=2,
+        reduction="none",
     )
-    assert bool((batch["label"] == 2).any())
-    assert torch.equal(loss, expected)
+    expected = per_position.double().sum() / (labels != 2).sum()
+    assert bool((labels == 2).any())
+    assert torch.equal(loss, expected.float())
     torch.manual_seed(0)
     result = step.eval_loss(**batch)
     torch.manual_seed(0)
@@ -179,12 +183,10 @@ def test_validation_scores_every_label_but_their_pad() -> None:
 
 def test_the_loss_slots_are_their_cross_entropies_and_are_the_ones_called() -> None:
     config = RecurrentDepthTrainStep.Config()
-    for slot, kwargs in (
-        (config.loss, {"reduction": "mean"}),
-        (config.loss_eval, {"reduction": "mean", "ignore_index": 65_509}),
-    ):
+    for slot in (config.loss, config.loss_eval):
         assert isinstance(slot, SimpleLoss.Config)
-        assert (slot.loss_fn, slot.kwargs) == (cross_entropy, kwargs)
+        assert (slot.loss_fn, slot.kwargs) == (cross_entropy, {"reduction": "none"})
+    assert config.pad_label == -1
     batch = tiny_batch()
     losses: list[tuple[Tensor, Tensor]] = []
     for smoothing in (0.0, 0.25):

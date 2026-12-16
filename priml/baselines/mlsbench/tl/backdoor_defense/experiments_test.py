@@ -70,8 +70,6 @@ def test_exp000_is_the_vision_recipe_at_resnet20_cifar10_for_100_epochs() -> Non
         for field in changed_fields(parent, exp000())
         if not field.startswith(("checkpointer.", "eval_epochs.", "dataset."))
     }
-    # The step, the network and the dataset's statistics are the vision
-    # setting's; the loop's class, horizon and the task's own slots are new.
     assert changed == {
         "(class)",
         "study_name",
@@ -125,7 +123,6 @@ def test_a_baseline_changes_only_the_defense(
     factory: ExperimentFactory[BackdoorTrainLoop.Config],
     fields: set[str],
 ) -> None:
-    # A defense's own fields read as changes: the pristine one has none.
     assert changed_fields(exp000(), factory()) == {
         "experiment_name",
         "defense",
@@ -197,7 +194,6 @@ def test_every_experiment_filters_and_retrains_at_minimum_size(
     loop.train()
     assert loop.filtered is not None
     assert loop.report is not None
-    # int(8 * 0.25 * 1.5) = 3 of the 8 training images are removed.
     assert len(loop.filtered.removed) == 3
     assert len(loop.filtered.kept) == 5
     assert 0 <= loop.report.asr <= 1
@@ -219,7 +215,7 @@ def test_construction_reads_no_files(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(torch, "load", boom)
     for factory in ALL_EXPERIMENTS:
-        _ = factory().copy_tree().finalize()
+        factory().copy_tree().finalize()
 
 
 def test_exp000_matches_its_golden_config() -> None:

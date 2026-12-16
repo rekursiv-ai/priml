@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Never, cast
 
 import json
+import os
 import subprocess
 import time
 
@@ -302,6 +303,37 @@ def test_existing_job_must_match_the_checkpoint_identity(tmp_path: Path) -> None
 
     with pytest.raises(ValueError, match="different inputs"):
         eval_module.run(config, popen=_fails("must not start vLLM"))
+
+
+def test_provenance_is_staged_beside_its_target_then_published(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(tmp_path)
+    files = eval_module._checkpoint_files(config.checkpoint)
+    target = config.provenance_path
+    target.parent.mkdir(parents=True)
+    staged: list[list[str]] = []
+    fsync = os.fsync
+
+    def recording_fsync(descriptor: int) -> None:
+        staged.append(
+            sorted(p.name for p in target.parent.iterdir() if target.name in p.name),
+        )
+        fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", recording_fsync)
+    eval_module._write_provenance(
+        config,
+        checkpoint_files=files,
+        status="failed",
+        error="boom",
+    )
+    assert staged == [[f"{target.name}.tmp"], [target.name]]
+    expected = eval_module._evaluation_identity(config, files)
+    expected["status"] = "failed"
+    expected["error"] = "boom"
+    assert target.read_text() == json.dumps(expected, indent=2, sort_keys=True) + "\n"
 
 
 def test_eval_config_rejects_invalid_parallelism(tmp_path: Path) -> None:

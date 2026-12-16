@@ -23,7 +23,7 @@ def _config() -> ResNet.Config:
 
 
 def test_defaults_are_the_canonical_resnet34() -> None:
-    config = ResNet.Config(channels_in=3, channels_out=1000).copy_tree().finalize()
+    config = ResNet.Config(channels_in=3, channels_out=1000).finalize()
     assert (config.channels_in, config.channels_out) == (3, 1000)
     assert config.channels_hidden == (64, 128, 256, 512)
     assert config.blocks_per_stage == (3, 4, 6, 3)

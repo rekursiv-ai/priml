@@ -398,21 +398,16 @@ def _window_stats(
     layers: int,
 ) -> dict[str, float]:
     """Return a window's passes, frames, read and padded tokens, micro-batches and FLOPs."""
-    tokens, padded = _tokens(plan)
     return {
         "passes": plan.passes,
         "frames": len(plan.frame_cells),
-        "tokens": tokens,
-        "padded_tokens": padded,
+        "tokens": sum(
+            int((batch.kind != Kind.PAD.value).sum()) for batch in plan.batches
+        ),
+        "padded_tokens": sum(batch.kind.numel() for batch in plan.batches),
         "micro_batches": len(plan.batches),
         "dense_flops": _dense_flops(model, plan, layers=layers),
     }
-
-
-def _tokens(plan: ReplayPlan) -> tuple[int, int]:
-    """Return a plan's tokens of passes, and of bins with their padding."""
-    real = sum(int((batch.kind != Kind.PAD.value).sum()) for batch in plan.batches)
-    return real, sum(batch.kind.numel() for batch in plan.batches)
 
 
 # The replay runs the first ``layers`` blocks over every bin and the frame encoder over

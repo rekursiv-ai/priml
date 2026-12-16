@@ -135,7 +135,6 @@ def test_blurpool_filter_is_the_normalized_binomial_kernel() -> None:
     # Depthwise Conv2d stores one input plane per output channel.
     assert torch.allclose(blur.blur_filter.sum(dim=(-2, -1)), torch.ones(4, 1))
     x = torch.ones(2, 4, 6, 8)
-    # A constant image passes the blur unchanged away from the zero-padded border.
     assert torch.equal(
         nn.functional.conv2d(x, blur.blur_filter, padding=1, groups=4)[..., 1:-1, 1:-1],
         x[..., 1:-1, 1:-1],
@@ -146,7 +145,6 @@ def test_resnet50_blurpools_the_same_convolutions_ffcv_imagenet_does() -> None:
     with torch.device("meta"):
         model = TorchvisionResNet.Config().make()
     blurred = [n for n, m in model.named_modules() if isinstance(m, BlurPoolConv2d)]
-    # Three stride-2 3x3 convs and three stride-2 downsample 1x1s.
     assert len(blurred) == 6
 
 

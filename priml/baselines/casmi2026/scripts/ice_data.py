@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
@@ -79,10 +80,12 @@ def prepare_ice_graphs(
     if batch_rows <= 0:
         raise ValueError("batch_rows must be positive.")
     destination = validated_output_path(output, protected=[input_path])
-    destination.mkdir(parents=True, exist_ok=False)
+    destination.mkdir(parents=True)
     chemistry = IceChemistry(version, directory=destination)
-    source = parquet.read_table(input_path)
-    values = from_plain(source.column("smiles").to_pylist(), list[str | None])
+    values = from_plain(
+        parquet.read_table(input_path).column("smiles").to_pylist(),
+        list[str | None],
+    )
     schema = pa.schema(
         [
             ("input_smiles", pa.string()),
@@ -117,28 +120,29 @@ def prepare_ice_graphs(
     finally:
         writer.close()
     np.save(destination / "element_masses.npy", chemistry.element_masses[:, None])
-    manifest: dict[str, object] = {
-        "format_version": 1,
-        "rdkit": version,
-        "numpy": np.__version__,
-        "rows": total,
-        "valid_rows": valid,
-        "node_features": 32,
-        "inputs": input_digests([input_path]),
-        "generator": source_digests((_THIS, _THIS.with_name("rdkit_backend.py"))),
-        "tautomer_transforms_sha256": hashlib.sha256(
-            (destination / "tautomer-transforms.txt").read_bytes(),
-        ).hexdigest(),
-    }
-    write_manifest(destination, manifest)
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "rdkit": version,
+            "numpy": np.__version__,
+            "rows": total,
+            "valid_rows": valid,
+            "node_features": 32,
+            "inputs": input_digests([input_path]),
+            "generator": source_digests((_THIS, _THIS.with_name("rdkit_backend.py"))),
+            "tautomer_transforms_sha256": hashlib.sha256(
+                (destination / "tautomer-transforms.txt").read_bytes(),
+            ).hexdigest(),
+        },
+    )
 
 
 class IceChemistry:
     """Own isolated canonicalization primitives and the ICE chemical vocabulary."""
 
     def __init__(self, version: str, *, directory: Path) -> None:
-        context = MolecularContext(version)
-        self.chem = context.chem
+        self.chem = MolecularContext(version).chem
         self.table = self.chem.GetPeriodicTable()
         self.elements = SIMULATOR_SYMBOLS
         self.groups = SIMULATOR_GROUPS
@@ -147,7 +151,7 @@ class IceChemistry:
             dtype=np.float64,
         )
         transforms = directory / "tautomer-transforms.txt"
-        _ = transforms.write_text(
+        transforms.write_text(
             "// Name SMARTS Bonds Charges\n"
             "1,3 hetero atom H shift\t[#7,S,O,Se,Te;!H0]-[#7X2,#6,#15]=[#7,#16,#8,Se,Te]\n"
             "1,3 (thio)keto/enol r\t[O,S,Se,Te;X2!H0]-[C]=[C]\n",
@@ -186,28 +190,24 @@ class IceChemistry:
         stereo_free = self.chem.MolToSmiles(molecule)
         molecule = self.chem.MolFromSmiles(stereo_free)
         if molecule is None:
-            raise ValueError("Expected molecule is not None.")
+            raise ValueError(f"RDKit cannot reparse stereo-free {stereo_free!r}.")
         molecule = self.chem.MolFromInchi(self.chem.MolToInchi(molecule))
         if molecule is None:
-            raise ValueError("Expected molecule is not None.")
+            raise ValueError(f"RDKit cannot roundtrip {stereo_free!r} through InChI.")
         canonical = self.chem.MolToSmiles(self.tautomers.Canonicalize(molecule))
         molecule = self.chem.MolFromSmiles(canonical)
         if molecule is None:
-            raise ValueError("Expected molecule is not None.")
+            raise ValueError(f"RDKit cannot reparse canonical tautomer {canonical!r}.")
         formula = CalcMolFormula(molecule)
         self.chem.Kekulize(molecule, True)
-        atoms = tuple(molecule.GetAtoms())
         properties = atom_properties(
-            atoms,
+            tuple(molecule.GetAtoms()),
             formula=formula,
             elements=self.elements,
             masses=self.element_masses,
             periodic_table=self.table,
         )
-        hydrogen_counts = from_plain(
-            cast(object, properties.hydrogens.tolist()),
-            list[int],
-        )
+        hydrogen_counts = list(cast(Sequence[int], properties.hydrogens.tolist()))
         features = [
             [
                 *np.eye(len(self.elements))[element],
@@ -215,7 +215,7 @@ class IceChemistry:
                 *np.eye(6)[count],
             ]
             for element, count in zip(
-                from_plain(cast(object, properties.elements.tolist()), list[int]),
+                cast(Sequence[int], properties.elements.tolist()),
                 hydrogen_counts,
                 strict=True,
             )
@@ -232,15 +232,11 @@ class IceChemistry:
                 ]
                 for bond in bonds
             ],
-            formula=from_plain(cast(object, properties.formula.tolist()), list[float]),
+            formula=list(cast(Sequence[float], properties.formula.tolist())),
             hydrogens=hydrogen_counts,
-            atom_masses=from_plain(
-                cast(object, properties.masses.tolist()),
-                list[float],
-            ),
-            hydrogenated_masses=from_plain(
-                cast(object, properties.hydrogenated_masses.tolist()),
-                list[float],
+            atom_masses=list(cast(Sequence[float], properties.masses.tolist())),
+            hydrogenated_masses=list(
+                cast(Sequence[float], properties.hydrogenated_masses.tolist()),
             ),
             mass=properties.mass,
         )

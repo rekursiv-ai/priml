@@ -16,7 +16,6 @@ def test_the_mean_is_over_images_not_batches() -> None:
     label = torch.tensor([0, 0, 1])
     metric.update(logits[:2], label=label[:2])
     metric.update(logits[2:], label=label[2:])
-    # Each batch's sum leaves torch as a Python float before the two are added.
     first = functional.cross_entropy(logits[:2], label[:2], reduction="sum").item()
     last = functional.cross_entropy(logits[2:], label[2:], reduction="sum").item()
     assert metric.compute() == {"mean": (first + last) / 3}

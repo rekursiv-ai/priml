@@ -43,33 +43,24 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
-
-    from triton.runtime import jit
+    from collections.abc import Iterator
 
     from priml.baselines.craftax.model import MinGRUPolicy
 
 
 def test_the_sum_of_squares_uses_the_halving_tree() -> None:
-    # Sequential fp32 addition loses every 1 after 2^24; the tree adds the
-    # ones to each other first, so the result is 2^24 + 2.
     values = torch.tensor([4096.0, 1.0, 1.0, 1.0])
     assert float(sum_squares(values)) == 16_777_218.0
 
 
 @pytest.mark.parametrize("count", [1, 300, 256 * 256 * 2 + 5])
 def test_the_sum_of_squares_covers_every_element_across_stripes(count: int) -> None:
-    # Ones sum exactly whatever the order, so this checks the striping alone:
-    # one block, two blocks, and three grid-stride passes with padding.
     assert float(sum_squares(torch.ones(count, dtype=torch.bfloat16))) == count
 
 
 @pytest.mark.gpu_triton
 @pytest.mark.parametrize("count", [1, 300, 256 * 256 * 2 + 5, 14_304_672])
 def test_the_cuda_kernels_sum_the_squares_in_the_torch_trees_order(count: int) -> None:
-    # Random values make every reassociation visible in the low bits, so the
-    # Triton kernels must reproduce the CPU tree's result bit for bit at one
-    # block, two blocks, three passes with a tail, and a 14.3M-weight model.
     if not torch.cuda.is_available():
         pytest.skip("the Triton kernels need a CUDA device")
     generator = torch.Generator().manual_seed(count)
@@ -167,8 +158,33 @@ def test_the_exact_muon_reproduces_its_golden() -> None:
         }
         for scale in (2**-4, 2**-7, 2**-4)
     ]
+    record: dict[str, Tensor] = {}
     with host_agnostic_numerics():
-        record = _muon_record(optimizer, parameters, order=order, steps=steps)
+        for index, gradients in enumerate(steps):
+            for name, parameter in parameters.items():
+                parameter.grad = gradients[name]
+            clip = clip_coefficient(
+                optimizer.norm([gradients[name] for name in order]),
+                optimizer.max_grad_norm,
+            )
+            record[f"step/{index}/clip"] = torch.as_tensor(
+                clip,
+                dtype=torch.float32,
+            ).reshape(())
+            optimizer.step()
+            optimizer_state = cast(
+                "dict[int, dict[str, Tensor]]",
+                optimizer.state_dict()["state"],
+            )
+            for position, name in enumerate(order):
+                record[f"step/{index}/master_weight/{name}"] = (
+                    optimizer_state[position]["master_weight"].detach().clone()
+                )
+                record[f"step/{index}/momentum_buffer/{name}"] = (
+                    optimizer_state[position]["momentum_buffer"].detach().clone()
+                )
+            for name, parameter in parameters.items():
+                record[f"step/{index}/parameter/{name}"] = parameter.detach().clone()
     assert_tensor_golden(_CWD / "testdata" / "exact_muon_tiny.pt", record)
 
 
@@ -180,7 +196,8 @@ def test_the_sum_kernels_jit_their_bodies_once_with_the_shared_tree() -> None:
         (kernels.total, compat._sum_squares_total_triton),
     ):
         assert kernel.fn.__code__ is body.__code__
-        tree = _jit_global(kernel.fn.__globals__, "_halving_tree_triton")
+        tree = cast(object, kernel.fn.__globals__["_halving_tree_triton"])
+        assert is_jit(tree)
         assert tree.fn.__code__ is compat._halving_tree_triton.__code__
     ordered = compat._ordered_sum_kernel()
     assert compat._ordered_sum_kernel() is ordered
@@ -189,8 +206,8 @@ def test_the_sum_kernels_jit_their_bodies_once_with_the_shared_tree() -> None:
 
 @pytest.mark.usefixtures("interpreted_kernels")
 def test_the_interpreted_sum_of_squares_kernels_follow_the_torch_tree() -> None:
-    # Two blocks, the second part padding. A second grid-stride pass needs over
-    # 65,536 values, 1.2 s interpreted; the GPU test covers it.
+    # A second grid-stride pass needs over 65,536 values, 1.2 s interpreted; the
+    # GPU test covers it.
     generator = torch.Generator().manual_seed(0)
     values = torch.randn(300, generator=generator).to(torch.bfloat16)
     assert torch.equal(compat._sum_squares_cuda(values), sum_squares(values))
@@ -198,7 +215,6 @@ def test_the_interpreted_sum_of_squares_kernels_follow_the_torch_tree() -> None:
 
 @pytest.mark.usefixtures("interpreted_kernels")
 def test_the_interpreted_block_sum_adds_the_blocks_in_order() -> None:
-    # 2^24 + 1 + 1 in block order loses both ones; any other order keeps one.
     partials = torch.zeros(3, len(TorchPPO.Config.LOSS_NAMES))
     partials[:, 0] = torch.tensor([16_777_216.0, 1.0, 1.0])
     partials[:, 1:] = torch.randn(3, 7, generator=torch.Generator().manual_seed(2))
@@ -231,8 +247,8 @@ def test_the_exact_rule_issues_pufferlibs_intrinsics() -> None:
     """
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA device")
-    batch = random_minibatch(rows=2, horizon=256, device="cuda", seed=3)
     rows, horizon = 2, 256
+    batch = random_minibatch(rows=rows, horizon=horizon, device="cuda", seed=3)
     values = torch.empty(rows, horizon, dtype=torch.bfloat16, device="cuda")
     logps = torch.empty(rows, horizon, 43, device="cuda")
     new_lp = torch.empty(rows, horizon, device="cuda")
@@ -282,46 +298,6 @@ def interpreted_kernels() -> Iterator[None]:
     """Run the module's Triton kernels through Triton's CPU interpreter, uncached."""
     with triton_interpreter(compat._sum_squares_kernels, compat._ordered_sum_kernel):
         yield
-
-
-def _jit_global(scope: Mapping[str, object], name: str) -> jit.JITFunction[..., object]:
-    helper = scope[name]
-    assert is_jit(helper)
-    return helper
-
-
-def _muon_record(
-    optimizer: FusedMuon,
-    parameters: dict[str, torch.nn.Parameter],
-    *,
-    order: list[str],
-    steps: list[dict[str, Tensor]],
-) -> dict[str, Tensor]:
-    """Step once per gradient set and return every clip and tensor state."""
-    record: dict[str, Tensor] = {}
-    for index, gradients in enumerate(steps):
-        for name, parameter in parameters.items():
-            parameter.grad = gradients[name]
-        clip = clip_coefficient(
-            optimizer.norm([gradients[name] for name in order]),
-            optimizer.max_grad_norm,
-        )
-        record[f"step/{index}/clip"] = torch.as_tensor(
-            clip,
-            dtype=torch.float32,
-        ).reshape(())
-        optimizer.step()
-        state = cast("dict[int, dict[str, Tensor]]", optimizer.state_dict()["state"])
-        for position, name in enumerate(order):
-            record[f"step/{index}/master_weight/{name}"] = (
-                state[position]["master_weight"].detach().clone()
-            )
-            record[f"step/{index}/momentum_buffer/{name}"] = (
-                state[position]["momentum_buffer"].detach().clone()
-            )
-        for name, parameter in parameters.items():
-            record[f"step/{index}/parameter/{name}"] = parameter.detach().clone()
-    return record
 
 
 if __name__ == "__main__":

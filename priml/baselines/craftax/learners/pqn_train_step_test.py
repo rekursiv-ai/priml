@@ -248,6 +248,26 @@ def test_each_pass_visits_every_minibatch() -> None:
         assert stepped.call_count == 2 * 2
 
 
+def test_the_minibatches_index_on_the_steps_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _step() as step:
+        rollout = step.collect()
+        seen: list[torch.device] = []
+        last = (torch.tensor(1.0), torch.zeros(2, 3, ACTIONS), torch.tensor(2.0))
+
+        def learn(rollout: QRollout, trajectories: Tensor) -> tuple[Tensor, ...]:
+            del rollout
+            seen.append(trajectories.device)
+            return last
+
+        monkeypatch.setattr(step, "_learn", learn)
+        step.device = torch.device("meta")
+        loss, q_values, metrics = step._optimize(rollout)
+    assert seen == [torch.device("meta")] * (2 * 2)
+    assert (loss, q_values, metrics["grad_norm"]) == last
+
+
 def test_a_step_changes_the_network() -> None:
     with _step() as step:
         before = step.model.encoder.weight.detach().clone()
@@ -414,7 +434,6 @@ def test_collection_does_not_update_the_running_statistics() -> None:
         step.collect()
         assert int(step.model.normalize.steps) == 0
         step.train_step()
-        # The learner's 4 minibatches each fold in their window, once.
         assert int(step.model.normalize.steps) == 2 * 2
         assert not step.model.training
 
@@ -537,7 +556,6 @@ def test_a_checkpoint_resumes_where_the_run_left_off() -> None:
         assert _moments(resumed).keys() == moments.keys()
         for key, value in _moments(resumed).items():
             assert torch.equal(value, moments[key]), key
-        # The episode logs restored, the next update reports from them.
         assert math.isfinite(float(resumed.train_step()["loss"]))
 
 

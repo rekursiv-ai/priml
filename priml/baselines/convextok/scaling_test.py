@@ -120,8 +120,6 @@ def test_zero_ruiz_passes_scale_every_bound_and_objective() -> None:
 
 
 def test_diagonal_matrix_is_equilibrated_by_ruiz() -> None:
-    # Ruiz divides row 0 and column 0 by sqrt(2), row 1 and column 1 by sqrt(8);
-    # later passes and Pock-Chambolle see unit entries.
     scaled = scale_program(_program([[2.0, 0.0], [0.0, 8.0]]))
     expected = 1 / torch.tensor([2.0, 8.0], dtype=torch.float64).sqrt()
     torch.testing.assert_close(scaled.row_scale, expected, rtol=1e-15, atol=0)
@@ -141,8 +139,6 @@ def test_empty_rows_and_columns_keep_unit_scale() -> None:
 
 
 def test_pock_chambolle_divides_by_root_of_absolute_sums() -> None:
-    # Every row and column of [[1, 1], [1, -1]] has max 1, so Ruiz leaves it; each row
-    # and column sums to 2 in absolute value, so Pock-Chambolle divides by sqrt(2).
     scaled = scale_program(_program([[1.0, 1.0], [1.0, -1.0]]))
     assert torch.equal(
         scaled.row_scale,
@@ -208,8 +204,6 @@ def test_bounds_and_objective_are_divided_by_one_plus_their_norms() -> None:
         upper=[2.0, 5.0],
     )
     scaled = scale_program(program)
-    # A unit diagonal is left unscaled. An equality row counts its bound once and an
-    # infinite bound not at all: sqrt(3^2 + 4^2) = 5, and sqrt(12^2) = 12.
     assert scaled.bound_rescaling == 1 / 6
     assert scaled.objective_rescaling == 1 / 13
     assert scaled.program.row_lower.tolist() == [3.0 * (1 / 6), -math.inf]
@@ -219,8 +213,6 @@ def test_bounds_and_objective_are_divided_by_one_plus_their_norms() -> None:
 
 
 def test_bound_norm_counts_each_finite_side_of_each_row_kind() -> None:
-    # Equality 2 counts once; range [-3, 5] counts both sides; [4, inf) and
-    # (-inf, 6] count their finite side: sqrt(4 + 9 + 25 + 16 + 36) = sqrt(90).
     row_lower = torch.tensor([2.0, -3.0, 4.0, -math.inf], dtype=torch.float64)
     row_upper = torch.tensor([2.0, 5.0, math.inf, 6.0], dtype=torch.float64)
     expected = torch.tensor(90.0, dtype=torch.float64).sqrt()

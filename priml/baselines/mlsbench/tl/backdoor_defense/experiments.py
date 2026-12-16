@@ -77,7 +77,6 @@ def exp000() -> BackdoorTrainLoop.Config:
     cfg.dataset = PoisonedData.Config().update(parent.dataset)
     settings.resnet20_cifar10(cfg)
     cfg.max_epochs = cfg.step.train_budget_epochs = 100
-    # The victim and the retrained network share the run directory.
     cfg.checkpointer = None
     return cfg
 

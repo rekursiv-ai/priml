@@ -92,10 +92,10 @@ def greedy_centers(
     centers = np.empty((clusters, points.shape[1]), dtype=np.float64)
     first = rng.choice(len(points), p=np.full(len(points), 1 / len(points)))
     centers[0] = points[first]
-    squared_norms = cast("NDArray[np.float64]", np.einsum("ij,ij->i", points, points))
+    squared_norms = cast("NDArray[np.float64]", np.square(points).sum(axis=1))
     nearest = cast(
         "NDArray[np.float64]",
-        _squared_distances(centers[:1], points, squared_norms=squared_norms)[0],
+        _squared_distances(points[None, first], points, squared_norms=squared_norms)[0],
     )
     potential = float(nearest.sum())
     for cluster in range(1, clusters):
@@ -532,7 +532,7 @@ class GeographicPrior:
             bin_size = self.config.prefix_bin_size
         else:
             if well.depth is None:
-                raise ValueError("Expected well.depth is not None.")
+                raise ValueError(f"Support well {well.well_id} has no target depth.")
             region[well.suffix_start :] = True
             surface = well.depth + well.z
             bin_size = self.config.train_bin_size
@@ -764,7 +764,7 @@ def _squared_distances(
     squared_norms: NDArray[np.float64],
 ) -> NDArray[np.float64]:
     distance = -2 * (centers @ points.T)
-    norms = cast("NDArray[np.float64]", np.einsum("ij,ij->i", centers, centers))
+    norms = cast("NDArray[np.float64]", np.square(centers).sum(axis=1))
     distance += norms[:, None]
     distance += squared_norms[None, :]
     return np.maximum(distance, 0)
@@ -774,7 +774,7 @@ def _labels(
     points: NDArray[np.float64],
     centers: NDArray[np.float64],
 ) -> NDArray[np.int64]:
-    norms = cast("NDArray[np.float64]", np.einsum("ij,ij->i", centers, centers))
+    norms = cast("NDArray[np.float64]", np.square(centers).sum(axis=1))
     return np.argmin(-2 * (points @ centers.T) + norms[None, :], axis=1).astype(
         np.int64,
     )

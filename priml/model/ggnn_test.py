@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -10,15 +11,14 @@ from typing import Final, cast
 import re
 
 from torch import Tensor, nn
-from treekle import from_plain
 
 import pytest
 import torch
 
 from priml.cost import cost
-from priml.model.ggnn import GGNN, GraphBatch, RecurrentCell
+from priml.model.ggnn import GGNN, GraphBatch, RecurrentCell, count_edge_types
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.devices import Unchecked, assert_forward_placed
+from priml.testing.devices import assert_forward_placed, fake_accelerator
 from priml.testing.golden import assert_tensor_golden, rng_fingerprint
 
 
@@ -38,11 +38,22 @@ def tiny_graph() -> GGNN.Config:
 
 def topology() -> GraphBatch:
     """Three disconnected graphs with ordered directed edges of every type."""
+    edge_type = torch.arange(10).remainder(EDGE_TYPES)
     return GraphBatch(
         source=torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 8, 5]),
         destination=torch.tensor([1, 0, 3, 4, 2, 6, 7, 8, 5, 7]),
-        edge_type=torch.arange(10).remainder(EDGE_TYPES),
+        edge_type=edge_type,
         node_counts=torch.tensor([2, 3, 4]),
+        edge_type_counts=count_edge_types(edge_type),
+    )
+
+
+def retyped(graph: GraphBatch, edge_type: Tensor) -> GraphBatch:
+    """Replace the edge types and their host counts together."""
+    return replace(
+        graph,
+        edge_type=edge_type,
+        edge_type_counts=count_edge_types(edge_type),
     )
 
 
@@ -56,9 +67,9 @@ def reference(model: GGNN, graph: GraphBatch, values: Tensor) -> Tensor:
     for _ in range(model.config.num_layers):
         aggregate = torch.zeros_like(state)
         for source, destination, kind in zip(
-            from_plain(cast(object, graph.source.tolist()), list[int]),
-            from_plain(cast(object, graph.destination.tolist()), list[int]),
-            from_plain(cast(object, graph.edge_type.tolist()), list[int]),
+            cast(Sequence[int], graph.source.tolist()),
+            cast(Sequence[int], graph.destination.tolist()),
+            cast(Sequence[int], graph.edge_type.tolist()),
             strict=True,
         ):
             aggregate[destination] += model.linears[kind](state[source])
@@ -67,7 +78,7 @@ def reference(model: GGNN, graph: GraphBatch, values: Tensor) -> Tensor:
 
 
 def test_defaults_size_every_child_from_one_hidden_width() -> None:
-    config = GGNN.Config().copy_tree().finalize()
+    config = GGNN.Config().finalize()
     assert (config.channels_hidden, config.num_layers, config.num_edge_types) == (
         128,
         4,
@@ -81,14 +92,14 @@ def test_defaults_size_every_child_from_one_hidden_width() -> None:
 
 
 def test_forward_matches_a_per_edge_reference_for_every_edge_layout() -> None:
-    _ = torch.manual_seed(0)
+    torch.manual_seed(0)
     model = tiny_graph().make()
-    _ = model.eval()
+    model.eval()
     empty = torch.zeros(0, dtype=torch.long)
     for graph in (
         topology(),
-        replace(topology(), edge_type=topology().edge_type.remainder(3)),
-        replace(topology(), source=empty, destination=empty, edge_type=empty),
+        retyped(topology(), topology().edge_type.remainder(3)),
+        replace(retyped(topology(), empty), source=empty, destination=empty),
     ):
         assert torch.allclose(
             model(graph, features()),
@@ -126,7 +137,7 @@ def test_state_dict_layout_is_stable() -> None:
 def test_a_second_edge_initializer_redraws_weights_and_zeroes_biases() -> None:
     config = tiny_graph()
     config.init_edge = partial(nn.init.normal_, std=3.0)
-    _ = torch.manual_seed(0)
+    torch.manual_seed(0)
     model = config.make()
     first = [linear.weight.clone() for linear in model.linears]
     assert all(1.0 < weight.std() < 6.0 for weight in first)
@@ -135,7 +146,7 @@ def test_a_second_edge_initializer_redraws_weights_and_zeroes_biases() -> None:
         state[f"linears.{index}.bias"].count_nonzero() == 0
         for index in range(EDGE_TYPES)
     )
-    _ = torch.manual_seed(0)
+    torch.manual_seed(0)
     model.reset_parameters()
     assert all(
         not torch.equal(before, linear.weight)
@@ -148,7 +159,7 @@ def test_a_second_edge_initializer_redraws_weights_and_zeroes_biases() -> None:
 def test_a_second_edge_initializer_zeroes_a_bias_its_own_draw_left_nonzero() -> None:
     config = tiny_graph()
     config.edge.init_bias = None
-    drawn: dict[str, Tensor] = dict(config.copy_tree().make().state_dict())
+    drawn: dict[str, Tensor] = dict(config.make().state_dict())
     config.init_edge = partial(nn.init.normal_, std=3.0)
     zeroed: dict[str, Tensor] = dict(config.make().state_dict())
     for index in range(EDGE_TYPES):
@@ -159,9 +170,9 @@ def test_a_second_edge_initializer_zeroes_a_bias_its_own_draw_left_nonzero() -> 
 def test_construction_builds_the_children_then_resets_the_cell_and_edge_maps() -> None:
     config = tiny_graph().finalize()
     with torch.random.fork_rng(devices=[]):
-        _ = torch.manual_seed(2)
+        torch.manual_seed(2)
         model = config.make()
-        _ = torch.manual_seed(2)
+        torch.manual_seed(2)
         linears = [config.edge.make() for _ in range(EDGE_TYPES)]
         cell = config.cell.make()
         cell.reset_parameters()
@@ -184,7 +195,7 @@ def test_initialization_draws_match_the_recorded_state_and_generator_position() 
     config = tiny_graph()
     config.init_edge = partial(nn.init.xavier_normal_, gain=2**0.5)
     with host_agnostic_numerics():
-        _ = torch.manual_seed(0)
+        torch.manual_seed(0)
         model = config.make()
         state: dict[str, Tensor] = dict(model.state_dict())
         record = {**state, "rng": rng_fingerprint()}
@@ -218,6 +229,16 @@ def test_pooling_rounds_counts_in_the_feature_dtype() -> None:
         dtype=torch.bfloat16,
     )
     assert torch.equal(graph.average(values), expected)
+
+
+def test_pooling_reads_no_device_values() -> None:
+    """Sizing the node-to-graph index from the counts would sync the device."""
+    graph, values = topology(), features()
+    with fake_accelerator("GraphBatch.average") as device:
+        graph = replace(graph, node_counts=graph.node_counts.to(device))
+        pooled = graph.average(values.to(device))
+    assert pooled.device.type == device.type
+    assert pooled.shape == (3, INPUT)
 
 
 @pytest.mark.parametrize("bias", [False, True])
@@ -257,6 +278,7 @@ def test_message_forward_traces_and_places_up_to_its_edge_grouping(
         destination=(source + 1).remainder(6),
         edge_type=torch.repeat_interleave(torch.arange(4), torch.tensor(edge_counts)),
         node_counts=torch.tensor([2, 4]),
+        edge_type_counts=edge_counts,
     )
     values = torch.randn(6, 5, requires_grad=True)
     module = config.make()
@@ -264,12 +286,25 @@ def test_message_forward_traces_and_places_up_to_its_edge_grouping(
     assert traced.params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(
         module,
-        values,
-        lambda module, values: cast(Tensor, module(graph, values)),
-        unchecked=Unchecked(
-            operation="aten::nonzero",
-            reason="GGNN gathers each edge type's edges by their indices.",
-        ),
+        (values, graph.source, graph.destination, graph.edge_type, graph.node_counts),
+        lambda module, moved: cast(Tensor, module(_moved(graph, moved[1:]), moved[0])),
+    )
+
+
+def test_edge_type_counts_count_every_type_through_the_largest_present() -> None:
+    assert count_edge_types(torch.tensor([3, 1, 1, 3, 3])) == (0, 2, 0, 3)
+    assert count_edge_types(torch.zeros(0, dtype=torch.long)) == ()
+
+
+def _moved(graph: GraphBatch, tensors: tuple[Tensor, ...]) -> GraphBatch:
+    """Rebuild ``graph`` around its tensors after a move, keeping the host counts."""
+    source, destination, edge_type, node_counts = tensors
+    return replace(
+        graph,
+        source=source,
+        destination=destination,
+        edge_type=edge_type,
+        node_counts=node_counts,
     )
 
 

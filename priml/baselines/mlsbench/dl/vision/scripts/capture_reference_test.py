@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
+from unittest import mock
 
 import re
 import sys
@@ -36,15 +37,6 @@ _DATA: Final = _CWD.parent / "testdata"
 
 NO_PASSES: Final[tuple[upstream.Batches, upstream.Batches]] = ([], [])
 """A loader run of no passes, as a stubbed loader returns it."""
-
-
-def returning[T](value: T) -> Callable[..., T]:
-    """Return a function that ignores its arguments and gives back ``value``."""
-
-    def call(*_arguments: object) -> T:
-        return value
-
-    return call
 
 
 @pytest.fixture
@@ -115,24 +107,24 @@ def test_capture_assembles_both_sides_into_one_report(
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     sites = {"uniform_@nn/init.py:f": 1}
-    monkeypatch.setattr(reference, "port_record", returning(stored))
-    monkeypatch.setattr(reference, "draw_sites", returning(sites))
-    monkeypatch.setattr(reference, "fmnist_draw_sites", returning(sites))
+    monkeypatch.setattr(reference, "port_record", mock.Mock(return_value=stored))
+    monkeypatch.setattr(reference, "draw_sites", mock.Mock(return_value=sites))
+    monkeypatch.setattr(reference, "fmnist_draw_sites", mock.Mock(return_value=sites))
     monkeypatch.setattr(
         capture_reference,
         "compare_full_size",
-        returning(["full size differs"]),
+        mock.Mock(return_value=["full size differs"]),
     )
     monkeypatch.setattr(
         capture_reference,
         "compare_tiny_settings",
-        returning(["tiny differs"]),
+        mock.Mock(return_value=["tiny differs"]),
     )
     settings = {"settings/x": torch.zeros(2)}
     monkeypatch.setattr(
         capture_reference,
         "capture_settings",
-        returning((settings, ["setting differs"])),
+        mock.Mock(return_value=(settings, ["setting differs"])),
     )
     captured = capture_reference.capture(clone, scratch)
     assert captured.record.keys() == stored.keys() | settings.keys() | {
@@ -261,8 +253,6 @@ def test_compare_tiny_settings_reports_each_setting_under_its_name(
     monkeypatch.setattr(reference, "model_logits", weight_sum)
     script = SimpleNamespace(initialize_weights=calls.returning("init", None))
     report = capture_reference.compare_tiny_settings(cast(upstream.Upstream, script))
-    # Both sides are the same stub, so the draws and both forwards agree and only
-    # the stubbed state comparison reports.
     assert report == [
         "tiny/vgg16bn-cifar100: state differs",
         "tiny/mobilenetv2-fmnist: state differs",
@@ -361,7 +351,7 @@ def test_main_prints_the_report_and_writes_nothing_when_something_differs(
     tmp_path: Path,
 ) -> None:
     result = reference.Captured(record={}, sites={}, report=["a differs", "b differs"])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
+    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
     out = tmp_path / "out"
     monkeypatch.setattr(
         sys,
@@ -394,7 +384,7 @@ def test_main_writes_the_goldens_when_every_comparison_is_exact(
         sites={"port": {"a@b.py:c": 2}},
         report=[],
     )
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
+    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
     out = tmp_path / "out"
     monkeypatch.setattr(
         sys,
@@ -438,6 +428,58 @@ def test_a_golden_over_the_ceiling_is_refused_and_writes_nothing(
     assert sorted(p.name for p in tmp_path.iterdir()) == ["reference.pt"]
 
 
+def test_a_run_whose_golden_is_refused_prints_why_and_fails(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    captured = reference.Captured(record={"x": torch.zeros(2)}, sites={}, report=[])
+    scratches: list[Path] = []
+
+    def capture(scratch: Path) -> reference.Captured:
+        scratches.append(scratch)
+        assert scratch.is_dir()
+        return captured
+
+    refuse = mock.Mock(side_effect=ValueError("too large"))
+    assert capture_reference.run(capture, tmp_path, write=refuse) == 1
+    assert capsys.readouterr().out == "too large\n"
+    refuse.assert_called_once_with(tmp_path, captured)
+    assert scratches[0].name.startswith("capture-reference-")
+    assert not scratches[0].exists()
+
+
+def test_the_parser_requires_both_paths_and_describes_from_the_third_line() -> None:
+    parsed = capture_reference.parser("Title.\n\nBody line.\nMore.")
+    assert parsed.description == "Body line.\nMore."
+    flags = cast(
+        capture_reference.Flags,
+        parsed.parse_args(["--root", "a", "--out", "b"]),
+    )
+    assert (flags.root, flags.out) == (Path("a"), Path("b"))
+    for argv in (["--root", "a"], ["--out", "b"]):
+        with pytest.raises(SystemExit):
+            parsed.parse_args(argv)
+    assert capture_reference.parser(None).description is None
+
+
+def test_the_split_and_site_writers_place_each_value_in_its_golden(
+    tmp_path: Path,
+) -> None:
+    captured = reference.Captured(
+        record={"x": torch.zeros(2), "settings/a/y": torch.ones(2)},
+        sites={"port": {"a@b.py:c": 2}},
+        report=[],
+    )
+    capture_reference.write_split(tmp_path / "split", captured)
+    assert read_tensors(tmp_path / "split/reference.pt").keys() == {"x"}
+    assert read_tensors(tmp_path / "split/reference_settings.pt").keys() == {
+        "settings/a/y",
+    }
+    capture_reference.write_with_sites(tmp_path / "sites", captured)
+    assert read_tensors(tmp_path / "sites/reference.pt").keys() == {"x", "settings/a/y"}
+    assert capture_reference.read_sites(tmp_path / "sites") == captured.sites
+
+
 def test_help_describes_the_command(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -466,6 +508,15 @@ def test_a_call_site_that_a_side_never_reached_is_reported_for_that_side() -> No
     assert capture_reference.check_sites(reference_side, port) == [
         "reference: random call site rand@transforms/transforms.py was never reached",
         "port: random call site randint@vision/data.py was never reached",
+    ]
+    assert capture_reference.check_sites(
+        {"x@a.py:f": 1},
+        {},
+        required=(["x@a.py", "y@a.py"], ["z@b.py"]),
+        prefix="main/v: ",
+    ) == [
+        "main/v: reference: random call site y@a.py was never reached",
+        "main/v: port: random call site z@b.py was never reached",
     ]
 
 
@@ -605,32 +656,27 @@ def test_sites_are_reached_when_both_sides_reach_them_and_the_port_replays(
 ) -> None:
     sites = {"reference": {"draw@a.py:f": 1}, "port": {"draw@b.py:g": 2}}
     capture_reference.write_sites(tmp_path, sites)
+    reached = (["draw@a.py"], ["draw@b.py"])
     capture_reference.assert_sites_reached(
         tmp_path,
         port=lambda: {"draw@b.py:g": 2},
-        check=_both_reached,
+        required=reached,
     )
-    with pytest.raises(AssertionError, match="unreached"):
+    with pytest.raises(
+        AssertionError,
+        match=re.escape("port: random call site draw@c.py"),
+    ):
         capture_reference.assert_sites_reached(
             tmp_path,
             port=lambda: {"draw@b.py:g": 2},
-            check=_never_reached,
+            required=(["draw@a.py"], ["draw@c.py"]),
         )
     with pytest.raises(AssertionError, match="replays"):
         capture_reference.assert_sites_reached(
             tmp_path,
             port=lambda: {"draw@b.py:g": 3},
-            check=_both_reached,
+            required=reached,
         )
-
-
-def _both_reached(upstream: dict[str, int], port: dict[str, int]) -> list[str]:
-    return [] if upstream and port else ["unreached"]
-
-
-def _never_reached(upstream: dict[str, int], port: dict[str, int]) -> list[str]:
-    del upstream, port
-    return ["unreached"]
 
 
 def test_a_score_in_both_sets_of_an_auc_is_reported() -> None:

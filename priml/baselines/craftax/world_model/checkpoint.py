@@ -4,14 +4,14 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 
-from configgle import Makeable, traverse
+from configgle import traverse
 from configgle.cli_override import apply_overrides
 from configgle.launch import resolve_config
 
 import torch
 
+from priml.baselines.craftax.world_model.experiments import WorldModelLoop
 from priml.baselines.craftax.world_model.model import WorldModel
-from priml.baselines.craftax.world_model.train_step import WorldModelTrainStep
 from priml.model.attention.flash4 import Flash4Varlen
 from priml.model.attention.kernel import SdpaVarlen
 
@@ -20,15 +20,15 @@ def build_world_model(
     experiment: str,
     *,
     overrides: Sequence[str] = (),
-) -> tuple[WorldModel, Makeable[object]]:
+) -> tuple[WorldModel, WorldModelLoop.Config]:
     """Build an experiment's world model, initialized from the global generator.
 
     Every FlashAttention 4 kernel is built as ``SdpaVarlen``: a kernel holds no
     weights, and FA4 runs only on Linux CUDA, so the model builds anywhere.
 
     Args:
-      experiment: Dotted path of the experiment factory: a ``TrainLoop.Config``
-        whose ``WorldModelTrainStep`` trains a ``WorldModel``.
+      experiment: Dotted path of the experiment factory: a
+        ``WorldModelLoop.Config`` whose step trains a ``WorldModel``.
       overrides: ``PATH=VALUE`` config overrides the run was launched with.
 
     Returns:
@@ -42,15 +42,14 @@ def build_world_model(
     config = resolve_config(experiment)
     apply_overrides(config, list(overrides))
     config = config.copy_tree().finalize()
-    step: object = getattr(config, "step", None)
-    if not isinstance(step, WorldModelTrainStep.Config) or not isinstance(
-        step.model,
+    if not isinstance(config, WorldModelLoop.Config) or not isinstance(
+        config.step.model,
         WorldModel.Config,
     ):
         raise TypeError(f"{experiment} does not train a WorldModel.")
-    for match in traverse(step.model, Flash4Varlen.Config):
+    for match in traverse(config.step.model, Flash4Varlen.Config):
         match.replace(SdpaVarlen.Config())
-    return step.model.make(), config
+    return config.step.model.make(), config
 
 
 def load_world_model(
@@ -58,7 +57,7 @@ def load_world_model(
     checkpoint: Path,
     *,
     overrides: Sequence[str] = (),
-) -> tuple[WorldModel, Makeable[object]]:
+) -> tuple[WorldModel, WorldModelLoop.Config]:
     """Build an experiment's world model and load a training checkpoint into it.
 
     Args:

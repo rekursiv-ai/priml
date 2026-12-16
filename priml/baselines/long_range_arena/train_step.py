@@ -67,7 +67,7 @@ class RsqrtWarmup:
 
 
 class WeightedCrossEntropy:
-    """Their ``compute_weighted_cross_entropy`` over its count: the mean they minimize."""
+    """Their ``compute_weighted_cross_entropy``, one value per example."""
 
     class Config(Fig["WeightedCrossEntropy"]):
         """No options: the one-hot width is the logits'."""
@@ -76,20 +76,25 @@ class WeightedCrossEntropy:
         del config
 
     def __call__(self, logits: Tensor, **batch: object) -> LossOutput:
-        """Return ``-sum(onehot * log_softmax(logits))`` over the one-hot count.
+        """Return each example's ``-sum(onehot * log_softmax(logits))``.
 
         Args:
           logits: ``[B, num_classes]``.
           **batch: ``label`` ``[B]``.
 
         Returns:
-          result: ``loss``, a scalar.
+          result: ``loss`` ``[B]``, unreduced; the step averages it.
 
         """
         label = batch["label"]
         assert isinstance(label, Tensor)
-        summed = metrics(logits, label, logits.shape[-1])
-        return {"loss": summed["loss"] / summed["denominator"]}
+        onehot = functional.one_hot(label, logits.shape[-1]).to(logits.dtype)
+        return {"loss": -(onehot * functional.log_softmax(logits, dim=-1)).sum(-1)}
+
+
+def mean_over_examples(per_example: Tensor) -> Tensor:
+    """Return their mean: the summed loss over the one-hot count, as they divide."""
+    return per_example.sum() / per_example.new_tensor(float(per_example.numel()))
 
 
 class ListOpsTrainStep(TrainStep):
@@ -114,7 +119,7 @@ class ListOpsTrainStep(TrainStep):
         loss: Makeable[Callable[..., LossOutput]] = field(
             default_factory=WeightedCrossEntropy.Config,
         )
-        """The mean loss both passes score with. Not ``SimpleLoss``'s
+        """Per-example loss both passes average. Not ``SimpleLoss``'s
         ``cross_entropy``: its float32 value differs from theirs by an ULP in
         about half of batches (their gradient is the same)."""
 
@@ -135,7 +140,7 @@ class ListOpsTrainStep(TrainStep):
         assert isinstance(media, Tensor)
         assert isinstance(label, Tensor)
         logits = cast(Tensor, self(media))
-        mean = self.loss(logits, label=label)["loss"]
+        mean = mean_over_examples(self.loss(logits, label=label)["loss"])
         mean.backward()
         self.step()
         logits = logits.detach()
@@ -164,7 +169,9 @@ class ListOpsTrainStep(TrainStep):
         """
         logits, summed = self.eval_metrics(**preprocessed_batch)
         with torch.inference_mode():
-            mean = self.loss(logits, label=preprocessed_batch["label"])["loss"]
+            mean = mean_over_examples(
+                self.loss(logits, label=preprocessed_batch["label"])["loss"],
+            )
         return {
             "loss": mean.reshape(1),
             "model": logits,

@@ -48,7 +48,6 @@ def load_trained(
     """
     load = _declared_model if device.type == "cuda" else load_world_model
     model, config = load(experiment, checkpoint, overrides=overrides)
-    assert isinstance(config, WorldModelLoop.Config)
     return model.to(device), config
 
 

@@ -621,8 +621,7 @@ def _json_default(value: object) -> object:
     if isinstance(value, torch.Tensor):
         return value.detach().cpu().tolist()
     if isinstance(value, np.ndarray | np.generic):
-        plain: object = value.tolist()
-        return plain
+        return cast("object", value.tolist())
     dump = getattr(value, "model_dump", None)
     if callable(dump):
         return dump()

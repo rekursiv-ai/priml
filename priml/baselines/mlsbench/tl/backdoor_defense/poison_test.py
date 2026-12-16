@@ -102,10 +102,10 @@ def test_the_analysis_pass_is_in_order_and_triggers_only_poisoned_images(
 def test_the_analysis_pass_draws_only_the_workers_seed(tmp_path: Path) -> None:
     data = poisoned(tmp_path)
     torch.manual_seed(0)
-    _ = list(data.analysis_dataloader())
+    list(data.analysis_dataloader())
     after = torch.get_rng_state()
     torch.manual_seed(0)
-    _ = torch.empty((), dtype=torch.int64).random_()
+    torch.empty((), dtype=torch.int64).random_()
     assert torch.equal(after, torch.get_rng_state())
 
 

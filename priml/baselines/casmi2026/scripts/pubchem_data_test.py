@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
@@ -25,15 +26,12 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
 
-_SCRIPTS_DIR = _CWD
-
-
 def test_pubchem_preparation_requires_the_exact_scientific_release() -> None:
     with pytest.raises(
         ValueError,
         match=r"^PubChem preparation requires RDKit 2026\.03\.3\.$",
     ):
-        _ = PubChemChemistry(SIMULATOR_RDKIT)
+        PubChemChemistry(SIMULATOR_RDKIT)
 
 
 def _ethanol_bits() -> NDArray[np.uint8]:
@@ -62,7 +60,6 @@ def test_complete_primitive_records_and_independent_sdk_failures(
     assert partial.dtype == full.dtype == np.uint8
     np.testing.assert_array_equal(partial, _ethanol_bits()[:512])
     np.testing.assert_array_equal(full, _ethanol_bits())
-    # The last bit of every generator block lands in that block's last byte.
     _, partial, _, full, key = chemistry.record("C[N+](C)(C)C")
     assert key == "QEMXHQIAXOOASZ"
     assert np.flatnonzero(partial).tolist() == [511]
@@ -154,10 +151,7 @@ def test_writer_retains_duplicate_rows_full_layouts_and_empty_requests(
     }
     assert from_plain(manifest["generator"], dict[str, str]) == {
         path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in (
-            _SCRIPTS_DIR / "pubchem_data.py",
-            _SCRIPTS_DIR / "rdkit_backend.py",
-        )
+        for path in (_CWD / "pubchem_data.py", _CWD / "rdkit_backend.py")
     }
     with pytest.raises(ValueError, match="batch_rows must be positive"):
         pubchem_data.prepare_pubchem(
@@ -264,10 +258,7 @@ class ObservedChemistry:
     def maccs_keys(self, value: str) -> list[int]:
         if value == "raw_error":
             raise OSError("independent raw-fingerprint error")
-        return from_plain(
-            cast(object, self.bits[value][16_384:16_551].tolist()),
-            list[int],
-        )
+        return list(cast(Sequence[int], self.bits[value][16_384:16_551].tolist()))
 
 
 class ObservedFingerprint:

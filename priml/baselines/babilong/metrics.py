@@ -218,5 +218,4 @@ def _column_mean(column: list[float]) -> float:
         return MISSING
     # NumPy's sum, as pandas' ``mean`` takes it: Python 3.12+'s ``sum`` compensates
     # its rounding, so it lands one ULP from theirs on some columns.
-    total = float(np.asarray(column).sum())
-    return total / len(column)
+    return float(np.asarray(column).sum()) / len(column)

@@ -52,6 +52,13 @@ module-level constant holding a tunable, an `os.environ` read, etc.
 Since `finalize()` is for config inspection, it should be lightweight. NEVER use
 it for durable side-effects, staging data, monkeypatching, etc.
 
+Validate in `__init__` by default: a value or range check (`dropout` in
+`[0, 1)`, a positive batch size) belongs there, so a malformed config still
+prints with its derived values filled in. A `finalize()` may raise only to
+guard a value it is itself computing -- lengths it zips, a width it divides, an
+index it reads -- since that derivation would fail anyway; the raise just
+names why.
+
 Future-proof `Config`s by injecting likely-to-change components. Eg, assign the
 field `torch.relu` rather than `"relu"`. An `Enum` or `Literal` puts the next
 variant upstream, in code its author does not own.
@@ -290,7 +297,7 @@ Dependencies point down, never up -- `math/` imports nothing from priml, and a
 type-checks.
 
 Import from the module that DEFINES a symbol
-(`from priml.model.init import dirac`), never a re-exporter. Before writing
+(`from priml.model.init import kaiming_uniform`), never a re-exporter. Before writing
 anything, grep priml: ~40 exports in `model/`, 15 in `optimizers/`, ten `math/`
 modules.
 
@@ -467,7 +474,7 @@ words. Use these; do not invent a synonym.
 | `proj_out` / `lm_head` | Output projection slot; owns its own scaling and init. |
 | `norm` / `norm_qk` / `norm_out` | Normalization slots, named for their position. |
 | `init_weight` / `init_bias` | `InitFn` slots. |
-| `activation` | `ActivationFn`: a config, a Module, or a plain function. |
+| `activation` | `TensorFn`; `Makeable[nn.Module]` only where an experiment supplies a built module. |
 | `eps` / `bias` / `dropout` / `stride` / `kernel_size` | Torch's own spellings; do not rename. |
 | `device` / `dtype` / `dtype_autocast` | Placement and precision. |
 | `base_dir` / `working_dir` | Resource root and the logical path resolved beneath it. |

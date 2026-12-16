@@ -74,8 +74,8 @@ Triton's defaults contract a multiply into the add that follows, which moves
 the last bit."""
 
 
-# The device functions come before the classes whose ``helpers`` bind them. Each is
-# a leaf: a kernel class jits and binds it by name, which reaches no callee of its own.
+# Each device function is a leaf: a kernel class jits and binds it by name, which
+# reaches no callee of its own.
 def sigmoid_rn_triton(x: language.tensor) -> language.tensor:
     """Return the overflow-safe sigmoid with libdevice's ``expf`` and ``div_rn``.
 

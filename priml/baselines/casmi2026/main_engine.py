@@ -43,9 +43,7 @@ from priml.baselines.casmi2026.custom_types import (
     EngineResult,
     FloatArray,
     FragnetRecord,
-    GenerationFlags,
     MolecularIdentity,
-    PoolIndices,
     PreparationHeader,
     ProposalHeader,
     ProposalRow,
@@ -1079,15 +1077,14 @@ def formula_vector(formula: str) -> NDArray[np.int64] | None:
       counts: C/H/N/O/P/S/F/Cl/Br/I counts, or None for a known unsupported formula.
 
     """
-    elements = FORMULA_ELEMENTS
     text = formula.replace("+", "").replace("-", "")
     counts = np.zeros(10, np.int64)
     consumed = 0
     for token in re.finditer(r"([A-Z][a-z]?)(\d*)", text):
         symbol, number = token.group(1, 2)
-        if token.start() != consumed or symbol not in elements:
+        if token.start() != consumed or symbol not in FORMULA_ELEMENTS:
             return None
-        counts[elements.index(symbol)] += int(number) if number else 1
+        counts[FORMULA_ELEMENTS.index(symbol)] += int(number) if number else 1
         consumed = token.end()
     return counts if formula and consumed == len(text) else None
 
@@ -1338,11 +1335,10 @@ class TreeBank:
         missing = [name for name in self.features if name not in positions]
         if missing:
             raise ValueError(f"Ranker features are missing: {missing}")
-        selected = np.ascontiguousarray(
+        numeric = np.ascontiguousarray(
             values[:, [positions[name] for name in self.features]],
             dtype=np.float32,
-        )
-        numeric = selected.astype(np.float64)
+        ).astype(np.float64)
         return np.mean([model.predict(numeric) for model in self.models], axis=0)
 
 
@@ -1443,11 +1439,11 @@ class DerivationContext:
     smiles: tuple[str, ...]
     keys: tuple[str | None, ...]
     formulas: tuple[str, ...]
-    generated: GenerationFlags
-    parent_sid: PoolIndices
+    generated: NDArray[np.bool_]
+    parent_sid: NDArray[np.int64]
     similarities: FloatArray
     combos: tuple[Combo | None, ...]
-    analog_sid: PoolIndices
+    analog_sid: NDArray[np.int64]
     model_score: FloatArray
     parent_smiles: tuple[str, ...]
     logs: tuple[DerivationLog, ...]
@@ -1484,12 +1480,18 @@ class DerivationPriors:
           priors: Every count table and metadata entry with its numerical backoff.
 
         """
-        raw = checked_bytes(path, expected_sha256)
-        tables = from_plain(
-            cast(object, PlainDataUnpickler(io.BytesIO(raw)).load()),
-            PriorTables,
+        return cls(
+            from_plain(
+                cast(
+                    object,
+                    PlainDataUnpickler(
+                        io.BytesIO(checked_bytes(path, expected_sha256)),
+                    ).load(),
+                ),
+                PriorTables,
+            ),
+            proposals=proposals,
         )
-        return cls(tables, proposals=proposals)
 
     def p_transform(self, name: str) -> float:
         """Return the smoothed transform rate or the complete global backoff."""
@@ -1615,7 +1617,7 @@ def supports(
         selected = maps[log.kind == "gen", log.how].get(log.identity)
         if selected is None and log.how == "smi" and log.kind == "gen":
             if log.identity is None:
-                raise ValueError("Expected log.identity is not None.")
+                raise ValueError("A generated SMILES log has no SMILES.")
             key = proposals.identity(log.identity)[0]
             selected = (
                 maps[False, "key"].get(key, []) + maps[True, "key"].get(key, [])
@@ -1890,10 +1892,6 @@ class DerivationTable:
         return self._identities[smiles]
 
 
-type FragmentRows = tuple[NDArray[np.float64], ...]
-type CapabilityMatrix = NDArray[np.uint8]
-
-
 @dataclass(frozen=True, slots=True, kw_only=True, eq=False)
 class MainFamilyRows:
     """Retain every required prepared row in candidate or analog encounter order."""
@@ -1901,9 +1899,9 @@ class MainFamilyRows:
     candidate_structures: tuple[AnalogRecord, ...]
     analog_structures: tuple[AnalogRecord, ...]
     train_smiles: tuple[str, ...]
-    depth1: FragmentRows
-    depth2: FragmentRows
-    capabilities: CapabilityMatrix
+    depth1: tuple[NDArray[np.float64], ...]
+    depth2: tuple[NDArray[np.float64], ...]
+    capabilities: NDArray[np.uint8]
     fragnet: tuple[FragnetRecord | None, ...]
     priors: DerivationPriors
 
@@ -1996,6 +1994,7 @@ def family_features(
     views = views_bank.views(prepared)
     rows, analogs = base.rows, base.analogs
     inputs = provider.select(rows, analogs)
+
     fz = base.features[:, main_feature_names().index("fz")]
     analog_sid = np.array([analog.sid for analog in analogs], np.int64)
     analog_fp = np.unpackbits(train_fingerprints[analog_sid], axis=1)[:, : len(bits)]
@@ -2648,22 +2647,21 @@ class MainEngine:
             pool=pool,
             model_score=model_score,
         )
-        matrix = main_features(
-            rows,
-            target=target,
-            spectra=spectra,
-            library=evidence,
-            analogs=analogs,
-            train_fingerprints=train_fingerprints,
-            views=views,
-            fragments=fragment,
-            fragment_counts=fragment_counts,
-            subformulas=subformulas,
-            similarity_power=self.config.similarity_power,
-        )
         return MainBase(
             rows=rows,
-            features=matrix,
+            features=main_features(
+                rows,
+                target=target,
+                spectra=spectra,
+                library=evidence,
+                analogs=analogs,
+                train_fingerprints=train_fingerprints,
+                views=views,
+                fragments=fragment,
+                fragment_counts=fragment_counts,
+                subformulas=subformulas,
+                similarity_power=self.config.similarity_power,
+            ),
             analogs=analogs,
             diagnostics=EngineDiagnostics(
                 n_cand=count,
@@ -2771,10 +2769,12 @@ class MainEngine:
             max_candidates=self.config.family_max_candidates,
             pairwise_rank_limit=self.config.pairwise_rank_limit,
         )
-        values = {
-            name: base.features[:, i] for i, name in enumerate(main_feature_names())
-        } | families
-        features = select_features(values, names=rankers.features, count=count)
+        features = select_features(
+            {name: base.features[:, i] for i, name in enumerate(main_feature_names())}
+            | families,
+            names=rankers.features,
+            count=count,
+        )
         return EngineResult(
             candidates=base.rows.candidates,
             features=features,
@@ -2993,7 +2993,7 @@ def training_smiles(path: Path) -> tuple[str, ...]:
         key=lambda row: row["sid"],
     )
     if [row["sid"] for row in records] != list(range(len(records))):
-        raise ValueError("Expected one structure per contiguous training SID.")
+        raise ValueError(f"{path} must hold one structure per SID 0..N-1.")
     return tuple(row["smiles"] for row in records)
 
 
@@ -3096,16 +3096,16 @@ class MainFamilyData:
                     0
                 ]
             fragnet.append(self.fragnet.for_smiles(smiles))
-            _ = self.priors.proposals.identity(smiles)
+            self.priors.proposals.identity(smiles)
             raw = rows.raw[position]
             if raw is not None:
-                _ = self.priors.proposals.identity(raw)
+                self.priors.proposals.identity(raw)
             parent, combo = rows.parent_sid.item(position), rows.combos[position]
             if parent >= 0:
                 if parent >= len(self.train_smiles):
                     raise IndexError(parent)
                 if combo is not None:
-                    _ = self.priors.proposals.paths(self.train_smiles[parent], combo)
+                    self.priors.proposals.paths(self.train_smiles[parent], combo)
         analog_structures: list[AnalogRecord] = []
         for analog in analogs:
             if analog.sid < 0 or analog.sid >= len(self.train_smiles):
@@ -3484,9 +3484,11 @@ def _mean(
 
 
 def _transform_codes() -> NDArray[np.int64]:
-    elements = FORMULA_ELEMENTS
     vectors = [
-        np.array([dict(rule.delta).get(element, 0) for element in elements], np.int64)
+        np.array(
+            [dict(rule.delta).get(element, 0) for element in FORMULA_ELEMENTS],
+            np.int64,
+        )
         for rule in v6_reaction_rules()
     ]
     differences = [np.zeros(10, np.int64), *vectors]

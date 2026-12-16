@@ -109,7 +109,7 @@ def test_an_active_dropblock_term_is_positive_and_reaches_the_gradient() -> None
             step = cfg.make()
         step.timer_epoch.global_count = EPOCHS - 1
         step.regularization = spy = _Spy(step.regularization)
-        _ = step.train_step(**batch())
+        step.train_step(**batch())
         (value,) = spy.values
         return value, [p.detach().clone() for p in step.model.parameters()]
 

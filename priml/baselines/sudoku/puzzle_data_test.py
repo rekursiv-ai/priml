@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
+from typing import cast
 from unittest.mock import Mock, patch
 
 import json
 
 from torch import Tensor
-from treekle import ReadError, from_plain, json_loads
+from treekle import ReadError, json_loads
 
 import numpy as np
 import pytest
@@ -320,7 +322,7 @@ def test_epoch_order_reads_the_bounds_without_a_per_instance_sync(
     shuffled._order()
     assert synced == []
     assert ordered._order().tolist() == [0, 1, 2, 3, 4]
-    assert len(synced) == 2  # Only the first and last bound.
+    assert len(synced) == 2
 
 
 def test_augmentation_preserves_tokens_and_pairing() -> None:
@@ -355,18 +357,18 @@ def test_augmentation_rejects_rectangular_grid() -> None:
     spec = SudokuSpec(grid_shape=(2, 3), box_shape=(1, 3))
     inputs = torch.zeros((2, 6), dtype=torch.int64)
 
-    with pytest.raises(ValueError, match="Expected") as error:
+    with pytest.raises(ValueError, match="square grid") as error:
         augment_sudoku(inputs, inputs, spec=spec)
-    assert str(error.value) == "Expected inputs.shape[1] == n * n."
+    assert str(error.value) == "Puzzle length 6 is not a square grid."
 
 
 def test_augmentation_rejects_spec_with_wrong_grid_shape() -> None:
     spec = SudokuSpec(grid_shape=(2, 3), box_shape=(1, 3))
     inputs = torch.zeros((2, 9), dtype=torch.int64)
 
-    with pytest.raises(ValueError, match="Expected") as error:
+    with pytest.raises(ValueError, match="grid_shape") as error:
         augment_sudoku(inputs, inputs, spec=spec)
-    assert str(error.value) == "Expected spec.grid_shape == (n, n)."
+    assert str(error.value) == "spec.grid_shape (2, 3) must be (3, 3)."
 
 
 def test_augmentation_factories_use_input_device_and_dtype() -> None:
@@ -457,6 +459,12 @@ def test_iterator_constructor_uses_requested_meta_device(tmp_path: Path) -> None
     assert iterator.instance_bounds.device.type == "meta"
     assert iterator.augment is True
     assert iterator._augment_generator is None
+
+
+def test_eval_loader_places_the_split_on_the_configured_device(tmp_path: Path) -> None:
+    _write(tmp_path, split_name="test")
+    loader = _config(tmp_path, device="meta").make().eval_dataloader()
+    assert loader.inputs.device.type == "meta"
 
 
 def test_iterator_applies_sample_cap_before_instance_cap(tmp_path: Path) -> None:
@@ -610,7 +618,7 @@ def test_full_batches_skip_padding_allocation() -> None:
     new_zeros.assert_not_called()
 
 
-def _ordered_first_epoch(root: Path, seed: int) -> list[int]:
+def _ordered_first_epoch(root: Path, seed: int) -> Sequence[int]:
     dataset = _config(
         root,
         batch_size=4,
@@ -618,14 +626,14 @@ def _ordered_first_epoch(root: Path, seed: int) -> list[int]:
         num_instances=2,
         max_samples=6,
     ).make()
-    return from_plain(
+    return cast(
+        Sequence[int],
         torch.cat(
             [
                 batch["media"][: batch["valid_count"], 0]
                 for batch in dataset.train_dataloader()
             ],
         ).tolist(),
-        list[int],
     )
 
 

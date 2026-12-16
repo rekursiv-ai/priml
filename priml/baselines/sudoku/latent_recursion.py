@@ -55,6 +55,7 @@ must not be renamed.
 
 from __future__ import annotations
 
+from dataclasses import field
 from typing import NamedTuple, Protocol, Self, TypedDict, cast, override
 
 import functools
@@ -151,21 +152,11 @@ class LatentRecursion(nn.Module):
         """Q-head logits. Index 0 is q_halt; index 1 (q_continue) is unused
         but kept for reference-TRM weight-shape parity."""
 
-        num_puzzle_identifiers: int = 1
-        """Vocab size of the per-puzzle embedding (0 disables it)."""
-
-        puzzle_emb_len: int = 16
-        """Number of prefix tokens contributed by the puzzle embedding."""
-
-        puzzle_emb_ndim: int = -1
-        """Per-identifier embedding dim. -1 = channels_in (reference default)."""
-
-        puzzle_emb_batch_size: int = 384
-        """Train batch size; sizes the sparse puzzle embedding's local
-        gradient buffer."""
-
-        puzzle_emb_init_std: float = 0.0
-        """Stddev for the sparse puzzle embedding init. Reference uses 0."""
+        puzzle_emb: SparsePuzzleEmbedding.Config | None = field(
+            default_factory=SparsePuzzleEmbedding.Config,
+        )
+        """Per-puzzle prefix; None disables it. Its token width, dtype, and an
+        inherited (-1) ``channels_out`` follow this model's."""
 
         pos2d_grid_shape: tuple[int, int] | None = (0, 0)
         """(rows, cols) factorization of the flat grid for the row/col/box
@@ -208,39 +199,25 @@ class LatentRecursion(nn.Module):
         @property
         def num_prefix_tokens(self) -> int:
             """Return the number of prefix tokens."""
-            return self.puzzle_emb_len if self.num_puzzle_identifiers > 0 else 0
+            return 0 if self.puzzle_emb is None else self.puzzle_emb.num_tokens
 
         @property
         def total_seq_len(self) -> int:
             """Return the total sequence length."""
             return self.num_prefix_tokens + self.num_puzzle_grid_tokens
 
-        def puzzle_emb_config(self) -> SparsePuzzleEmbedding.Config:
-            """Return the per-puzzle prefix config.
-
-            Returns:
-              config: Rows of ``puzzle_emb_ndim`` padded to ``puzzle_emb_len``
-                tokens of ``channels_in``, scaled like the grid tokens.
-
-            """
-            table = SparsePuzzleEmbedding.Config()
-            table.channels_in = self.channels_in
-            table.channels_out = self.puzzle_emb_ndim
-            table.num_puzzles = self.num_puzzle_identifiers
-            table.num_tokens = self.puzzle_emb_len
-            table.batch_size = self.puzzle_emb_batch_size
-            table.init_std = self.puzzle_emb_init_std
-            table.dtype = self.dtype
-            # The reference rounds rows to ``dtype`` but scales them in master
-            # precision, as it does the grid tokens; scaling in bf16 would round
-            # the prefix a second time.
-            table.dtype_scale = None if self.dtype is None else torch.float32
-            return table
-
         @override
         def finalize(self) -> Self:
-            if self.puzzle_emb_ndim == -1:
-                self.puzzle_emb_ndim = self.channels_in
+            table = self.puzzle_emb
+            if table is not None:
+                table.channels_in = self.channels_in
+                if table.channels_out == -1:
+                    table.channels_out = self.channels_in
+                table.dtype = self.dtype
+                # The reference rounds rows to ``dtype`` but scales them in master
+                # precision, as it does the grid tokens; scaling in bf16 would
+                # round the prefix a second time.
+                table.dtype_scale = None if self.dtype is None else torch.float32
             if self.block is None:
                 self.block = recipe_block()
             if self.block.channels_in == -1:
@@ -309,9 +286,7 @@ class LatentRecursion(nn.Module):
         ).make()
 
         self.puzzle_emb: SparsePuzzleEmbedding | None = (
-            config.puzzle_emb_config().make()
-            if config.num_puzzle_identifiers > 0
-            else None
+            None if config.puzzle_emb is None else config.puzzle_emb.make()
         )
 
         block = config.block
@@ -442,8 +417,8 @@ class LatentRecursion(nn.Module):
           input_ids: ``[B, grid_len]`` token ids.
           z_slow: ``[B, total_seq_len, hidden]`` slow latent state.
           z_fast: ``[B, total_seq_len, hidden]`` fast latent state.
-          puzzle_identifiers: ``[B]`` puzzle ids; required when
-            ``num_puzzle_identifiers > 0``.
+          puzzle_identifiers: ``[B]`` puzzle ids; required when ``puzzle_emb``
+            is set.
           feedback_ids: ``[B, grid_len]`` decoded-grid tokens; when None the
             stash set via :meth:`set_feedback` (if any) is consumed instead,
             so both calling conventions compose.
@@ -503,8 +478,8 @@ class LatentRecursion(nn.Module):
           input_ids: ``[B, grid_len]`` token ids.
           z_slow: ``[B, total_seq_len, hidden]`` slow latent.
           z_fast: ``[B, total_seq_len, hidden]`` fast latent.
-          puzzle_identifiers: ``[B]`` puzzle ids; required when
-            ``num_puzzle_identifiers > 0``.
+          puzzle_identifiers: ``[B]`` puzzle ids; required when ``puzzle_emb``
+            is set.
           feedback_ids: ``[B, grid_len]`` decoded-grid tokens (see
             :meth:`forward`).
 
@@ -645,7 +620,7 @@ class LatentRecursion(nn.Module):
         if self.puzzle_emb is not None:
             if puzzle_identifiers is None:
                 raise ValueError(
-                    "puzzle_identifiers is required when num_puzzle_identifiers > 0.",
+                    "puzzle_identifiers is required when puzzle_emb is set.",
                 )
             # Reference TRM concatenates the raw puzzle embedding with the raw
             # token embedding and scales the whole sequence afterwards; the
@@ -678,11 +653,11 @@ class LatentRecursion(nn.Module):
     def _pos2d(self) -> Tensor:
         """Factored ``[grid_len, hidden]`` positional embedding: row+col+box."""
         if self.embed_pos_row is None:
-            raise ValueError("Expected self.embed_pos_row is not None.")
+            raise ValueError("The model has no row position embedding.")
         if self.embed_pos_col is None:
-            raise ValueError("Expected self.embed_pos_col is not None.")
+            raise ValueError("The model has no column position embedding.")
         if self.embed_pos_box is None:
-            raise ValueError("Expected self.embed_pos_box is not None.")
+            raise ValueError("The model has no box position embedding.")
         return (
             self.embed_pos_row[self.row_index]
             + self.embed_pos_col[self.col_index]

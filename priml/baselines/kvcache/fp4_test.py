@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING, Final
-
-from torch import Tensor
+from typing import Final
 
 import pytest
 import torch
 
-from priml.baselines.kvcache.decode import _cache_bytes, decoder
+from priml.baselines.kvcache.decode import _cache_bytes
 from priml.baselines.kvcache.decode_test import (
     CHANNELS_HEAD,
     NUM_DECODE_STEPS,
@@ -19,7 +17,7 @@ from priml.baselines.kvcache.decode_test import (
     PROMPT_LEN,
     VOCAB,
     _prompt,
-    _tiny,
+    tiny_benchmark,
 )
 from priml.baselines.kvcache.fp4 import (
     _MAGNITUDE_MAX,
@@ -31,19 +29,12 @@ from priml.baselines.kvcache.fp4 import (
     _quantize,
     fp4_layer_cache,
 )
-from priml.model.attention.attention import Attention
+from priml.baselines.kvcache.int8_test import _record_allocation, _small_decoder
 from priml.model.attention.gated_attention import GatedAttention
 from priml.model.attention.kvcache import KVCache, alloc_layer_cache
 from priml.model.attention.mla import MultiHeadLatentAttention
 from priml.model.attention.multi_stream import MultiStreamAttention
 from priml.model.attention.qwen3_5_delta import Qwen35GatedDeltaNet
-from priml.model.transformer.block import TransformerBlock
-
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-    from priml.model.transformer.transformer import Transformer
 
 
 _NUM_HEADS: Final = 3
@@ -62,12 +53,7 @@ def test_fp4_cache_counts_its_scales_inside_the_cache_tensors() -> None:
     assert isinstance(first, KVCache)
     channels = first.k.shape[-1]
     rows = len(default) * first.k.shape[0] * first.k.shape[1] * max_seq
-    # exp000's storage at the model's dtype, spelled out so the identity
-    # below does not depend on the model's dtype: two values, two bytes.
     bf16_bytes = rows * 2 * channels * torch.bfloat16.itemsize
-    # Two codes share one byte; the float32 scales ride in-row and are
-    # counted too: 36/128 of bf16 at 64 channels, under a third but not
-    # a quarter.
     assert fp4_bytes == rows * 2 * (_packed(channels) + SCALE_COLUMNS)
     assert fp4_bytes * 3 < bf16_bytes
     assert fp4_bytes < float_bytes
@@ -508,7 +494,7 @@ def test_layer_allocator_honors_the_requested_device(
     model_device: str,
     cache_device: str,
 ) -> None:
-    model = _tiny().model.make().to(device=model_device)
+    model = tiny_benchmark().model.make().to(device=model_device)
 
     caches = fp4_layer_cache(model, batch=2, max_seq=4, device=cache_device)
 
@@ -521,7 +507,7 @@ def test_layer_allocator_honors_the_requested_device(
 def test_layer_allocator_allocates_only_the_packed_cache_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    model = _tiny().model.make()
+    model = tiny_benchmark().model.make()
     allocations: list[int] = []
     monkeypatch.setattr(
         torch,
@@ -579,7 +565,6 @@ def test_layer_allocator_matches_the_float_allocator_without_a_rotary_key() -> N
     state = packed[cfg.depth_index]
     assert isinstance(float_state, KVCache)
     assert isinstance(state, FP4KVCache)
-    # A zero-width rotary key packs to no code columns, only its scale.
     assert state.v.shape == (4, 1, 5, SCALE_COLUMNS)
     assert actual.shape == expected.shape
     assert state.length == float_state.length == 5
@@ -701,11 +686,11 @@ def test_freeze_is_refused_because_the_frozen_view_serves_raw_codes() -> None:
 
 
 def test_exp002_decodes_on_cpu_with_a_smaller_cache() -> None:
-    cfg = _tiny()
+    cfg = tiny_benchmark()
     cfg.allocate_cache = fp4_layer_cache
     first = cfg.make().measure()
     again = cfg.make().measure()
-    control = _tiny().make().measure()
+    control = tiny_benchmark().make().measure()
 
     assert torch.equal(first.tokens, again.tokens)
     assert first.tokens.shape == (len(first.tokens), PROMPT_LEN + NUM_DECODE_STEPS + 1)
@@ -718,23 +703,11 @@ def test_exp002_decodes_on_cpu_with_a_smaller_cache() -> None:
 
 
 def test_the_prompt_the_end_to_end_run_feeds_is_still_exp000s() -> None:
-    cfg = _tiny()
+    cfg = tiny_benchmark()
     cfg.allocate_cache = fp4_layer_cache
     report = cfg.make().measure()
 
     assert torch.equal(report.tokens[:, :PROMPT_LEN], _prompt())
-
-
-def _small_decoder() -> Transformer.Config:
-    """Keep 64-wide rows for the byte ratio with distinct batch/head/sequence axes."""
-    cfg = decoder()
-    cfg.channels_in, cfg.num_layers = 128, 2
-    block = cfg.block
-    assert isinstance(block, TransformerBlock.Config)
-    attn = block.attn
-    assert isinstance(attn, Attention.Config)
-    attn.num_heads, attn.num_heads_kv = 6, 3
-    return cfg
 
 
 def _cache(*, batch: int = 2, max_seq: int = 5) -> FP4KVCache:
@@ -752,19 +725,6 @@ def _cache(*, batch: int = 2, max_seq: int = 5) -> FP4KVCache:
         channels_head=_CHANNELS_HEAD_CACHE,
         channels_v_head=_CHANNELS_HEAD_CACHE,
     )
-
-
-def _record_allocation(
-    shape: tuple[int, ...],
-    *,
-    device: torch.device | str | None = None,
-    dtype: torch.dtype | None = None,
-    make: Callable[..., Tensor],
-    allocations: list[int],
-) -> Tensor:
-    tensor = make(shape, device=device, dtype=dtype)
-    allocations.append(tensor.nbytes)
-    return tensor
 
 
 if __name__ == "__main__":

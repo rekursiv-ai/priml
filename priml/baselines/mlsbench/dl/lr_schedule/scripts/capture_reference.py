@@ -28,11 +28,9 @@ Examples:
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, cast
 
-import argparse
-import tempfile
+import functools
 
 from priml.baselines.mlsbench.dl.lr_schedule import reference, upstream
 from priml.baselines.mlsbench.dl.lr_schedule.experiments import exp000
@@ -44,40 +42,26 @@ from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
 from priml.testing.golden import mismatches
 
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
 def main() -> int:
     """Capture and compare; return the process exit code.
 
     Returns:
-      code: 0 when every comparison is exact and the golden was written, 1 when
-        any comparison differs.
+      code: As :func:`capture_reference.run`.
 
     """
-    parser = argparse.ArgumentParser(
-        description=__doc__.split("\n", 2)[2] if __doc__ else None,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+    flags = cast(
+        capture_reference.Flags,
+        capture_reference.parser(__doc__).parse_args(),
     )
-    _add_arguments(parser)
-    flags = cast(_Flags, parser.parse_args())
-    with tempfile.TemporaryDirectory(prefix="capture-reference-") as scratch:
-        captured = capture(flags.root, Path(scratch))
-    if captured.report:
-        print("\n".join(captured.report))
-        print(f"{len(captured.report)} mismatches; nothing written.")
-        return 1
-    record = captured.record
-    capture_reference.write_records(
+    return capture_reference.run(
+        functools.partial(capture, flags.root),
         flags.out,
-        {
-            "reference.pt": {
-                k: v for k, v in record.items() if not k.startswith("settings/")
-            },
-            "reference_settings.pt": {
-                k: v for k, v in record.items() if k.startswith("settings/")
-            },
-        },
+        write=capture_reference.write_split,
     )
-    print(f"0 mismatches; wrote {len(captured.record)} values to {flags.out}.")
-    return 0
 
 
 def capture(root: Path, scratch: Path) -> vision_reference.Captured:
@@ -150,29 +134,6 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
         record=record | schedules | settings,
         sites={},
         report=report,
-    )
-
-
-class _Flags(Protocol):
-    """Parsed command-line flags."""
-
-    root: Path
-    out: Path
-
-
-def _add_arguments(parser: argparse.ArgumentParser) -> None:
-    """Register flags on ``parser``."""
-    parser.add_argument(
-        "--root",
-        type=Path,
-        required=True,
-        help="Clone of the benchmark at the pinned commit.",
-    )
-    parser.add_argument(
-        "--out",
-        type=Path,
-        required=True,
-        help="The testdata directory the golden is written to.",
     )
 
 

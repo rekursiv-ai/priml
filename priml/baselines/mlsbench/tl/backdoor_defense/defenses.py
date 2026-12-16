@@ -13,10 +13,10 @@ refactor.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Protocol, cast
 
 from configgle import Fig
-from treekle import from_plain
 
 import numpy as np
 
@@ -181,7 +181,6 @@ class SpectralSignature:
             mask: NDArray[np.bool_] = np.equal(labels, cls)
             rows = x[mask]
             if rows.shape[0] < 2:
-                # One image has no spread: its direction is zero.
                 self.centers[cls] = rows.mean(axis=0)
                 self.directions[cls] = np.zeros_like(self.centers[cls])
                 continue
@@ -296,9 +295,9 @@ class ActivationClustering:
         scores = np.zeros(len(x))
         for cls, indices in self.indices.items():
             center = self.small_center[cls]
-            small = from_plain(torch.from_numpy(self.small[cls]).tolist(), list[int])
+            small = cast(Sequence[int], torch.from_numpy(self.small[cls]).tolist())
             for j, index in enumerate(
-                from_plain(torch.from_numpy(indices).tolist(), list[int]),
+                cast(Sequence[int], torch.from_numpy(indices).tolist()),
             ):
                 # One norm per row: ``norm(.., axis=1)`` sums in another order.
                 distance = np.linalg.norm(_row(x, index) - center)
@@ -415,9 +414,9 @@ def _softmax(logits: NDArray[np.float32]) -> NDArray[np.float32]:
     return torch.softmax(torch.as_tensor(logits), dim=1).numpy()
 
 
-def _classes(labels: NDArray[np.integer]) -> list[int]:
+def _classes(labels: NDArray[np.integer]) -> Sequence[int]:
     """Return the distinct labels, ascending."""
-    return from_plain(torch.from_numpy(np.unique(labels)).tolist(), list[int])
+    return cast(Sequence[int], torch.from_numpy(np.unique(labels)).tolist())
 
 
 def _row(x: NDArray[np.float64], index: int) -> NDArray[np.float64]:

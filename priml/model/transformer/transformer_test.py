@@ -223,7 +223,6 @@ def test_separate_proj_out():
     head = m.proj_out[1]
     assert isinstance(head, Linear)
     assert isinstance(m.proj_in, Embedding)
-    # Distinct parameter, not the embed matrix.
     assert head.weight.data_ptr() != m.proj_in.weight.data_ptr()
 
 
@@ -247,7 +246,7 @@ def test_transformer_preserves_an_explicit_proj_out_width() -> None:
     config = _tiny_config()
     config.proj_out = Linear.Config(channels_in=7, channels_out=128)
 
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalized()
 
     assert isinstance(finalized.proj_out, Linear.Config)
     assert finalized.proj_out.channels_in == 7
@@ -263,7 +262,7 @@ def test_transformer_reports_the_head_width_when_composed() -> None:
         elements=[RMSNorm.Config(), Linear.Config(32, 99)],
     )
 
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalized()
 
     assert finalized.channels_out == 99
     assert config.make()(torch.zeros(2, 3, dtype=torch.long)).shape == (2, 3, 99)
@@ -288,7 +287,7 @@ def test_input_width_is_read_from_a_projection_that_only_reports_its_output() ->
 
 
 def test_construction_requires_a_finalized_block_list() -> None:
-    config = _tiny_config().copy_tree().finalize()
+    config = _tiny_config().finalize()
     assert isinstance(config.block, list)
     config.block = config.block[0]
     with pytest.raises(
@@ -332,7 +331,6 @@ def test_generate_interop():
     m.eval()
     prompt = torch.randint(0, 128, (2, 4))
     gen = generate(m, prompt, max_new_tokens=3, temperature=0.0, max_seq_len=16)
-    # Prompt + 3 generated.
     assert gen.shape == (2, 7)
 
 
@@ -422,7 +420,7 @@ def test_transformer_preserves_an_explicit_head_norm_width() -> None:
     config.channels_out = -1
     config.proj_out = RMSNorm.Config(channels_in=7)
 
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalized()
 
     assert isinstance(finalized.proj_out, RMSNorm.Config)
     assert finalized.proj_out.channels_in == 7
@@ -583,7 +581,7 @@ def test_a_projection_without_an_input_width_takes_the_stacks() -> None:
         num_layers=1,
         proj_in=Linear.Config(channels_out=8),
     )
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalized()
     assert isinstance(finalized.proj_in, Linear.Config)
     assert finalized.proj_in.channels_in == 6
     assert config.make()(torch.randn(2, 3, 6)).shape == (2, 3, 8)
@@ -592,8 +590,7 @@ def test_a_projection_without_an_input_width_takes_the_stacks() -> None:
 def test_transformer_rejects_a_block_that_does_not_build_a_module(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    config = Transformer.Config(channels_in=8, channels_out=8, num_layers=1)
-    config = config.finalize()
+    config = Transformer.Config(channels_in=8, channels_out=8, num_layers=1).finalize()
     monkeypatch.setattr(TransformerBlock.Config, "make", Mock(return_value=object()))
     with pytest.raises(
         TypeError,

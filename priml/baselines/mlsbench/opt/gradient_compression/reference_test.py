@@ -8,12 +8,17 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
+from unittest import mock
 
 import functools
 
 import pytest
 import torch
 
+from priml.baselines.mlsbench.dl.vision.reference import (
+    SCRIPTED_CORRECT,
+    SCRIPTED_TOTAL,
+)
 from priml.baselines.mlsbench.dl.vision.scripts import (
     capture_reference as vision_capture_reference,
 )
@@ -24,10 +29,10 @@ from priml.baselines.mlsbench.opt.gradient_compression.scripts import capture_re
 from priml.testing.golden import mismatches, read_tensors
 
 
+_CWD: Final[Path] = Path(__file__).resolve().parent
+
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-_CWD: Final[Path] = Path(__file__).resolve().parent
 
 _DATA: Final = _CWD / "testdata"
 
@@ -85,6 +90,19 @@ def test_the_evaluated_epochs_and_reported_accuracy_match_the_script() -> None:
     )
 
 
+def test_the_best_accuracy_counts_only_the_evaluated_epochs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        reference,
+        "eval_epochs_record",
+        mock.Mock(return_value={"eval/epochs": torch.tensor([1])}),
+    )
+    first = SCRIPTED_CORRECT[0] / SCRIPTED_TOTAL
+    assert first < max(SCRIPTED_CORRECT) / SCRIPTED_TOTAL
+    assert reference.best_record()["best/accuracy"].item() == 100 * first
+
+
 def test_the_test_metrics_match_the_scripts_evaluate() -> None:
     assert_exact(stored("metric/"), reference.metric_record())
 
@@ -106,7 +124,7 @@ def test_the_port_reaches_the_same_random_call_sites(tmp_path: Path) -> None:
     vision_capture_reference.assert_sites_reached(
         _DATA,
         port=functools.partial(reference.draw_sites, tmp_path),
-        check=capture_reference.check_sites,
+        required=(capture_reference.REQUIRED_UPSTREAM, capture_reference.REQUIRED_PORT),
     )
 
 

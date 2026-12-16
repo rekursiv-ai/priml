@@ -240,19 +240,13 @@ class ShuffledTransitions:
           metrics: None beyond the terms.
 
         """
-        # ``begin_epoch`` drew this epoch's shuffles before it.
         assert isinstance(self.order, Tensor)
         horizon = step.config.rollout.horizon
         advantages, returns = self.advantage(rollout)
-        total = torch.zeros(
-            len(TorchPPO.Config.LOSS_NAMES),
-            dtype=torch.float32,
-            device=step.device,
-        )
-        # Pass by pass, each pass's shuffle cut in order into its minibatches.
+        total = advantages.new_zeros(len(TorchPPO.Config.LOSS_NAMES))
         minibatches = self.order.reshape(-1, self.size)
         for chosen in minibatches:
-            step.optimizer.zero_grad(set_to_none=True)
+            step.optimizer.zero_grad()
             loss, losses = self.score(
                 step.model,
                 rollout,
@@ -325,13 +319,11 @@ class ShuffledTransitions:
           returns: ``advantages`` plus the recorded values, likewise.
 
         """
-        rewards = rollout.rewards.float()
         values = rollout.values.float()
-        dones = rollout.terminals.float()
         advantages, returns = generalized_advantage(
-            rewards=rewards[:, 1:].T,
+            rewards=rollout.rewards.float()[:, 1:].T,
             values=values[:, :-1].T,
-            dones=dones[:, 1:].T,
+            dones=rollout.terminals.float()[:, 1:].T,
             last_value=values[:, -1],
             discount=self.config.discount,
             trace_decay=self.config.trace_decay,

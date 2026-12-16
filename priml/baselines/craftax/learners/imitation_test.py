@@ -85,7 +85,6 @@ def test_the_loss_is_the_masked_cross_entropy_mean_over_the_branch() -> None:
     assert bool(torch.isfinite(logits.grad).all())
     assert torch.equal(logits.grad[2:], torch.zeros(2, 3))
     assert float(logits.grad[0, 2]) == 0.0
-    # An empty branch weighs nothing and learns nothing.
     fresh = logits.detach().requires_grad_(True)
     empty = imitation_loss(fresh, actions, mask, torch.tensor(0), coefficient=0.01)
     empty.backward()
@@ -147,7 +146,6 @@ def test_the_archive_keeps_the_newest_branches_in_completion_order() -> None:
     policy = _RecordingPolicy()
     assert _replayed(imitation, policy, times=3) == [10, 12, 10]
     imitation.ingest(_rollout(epoch=2, starts=(1,), terminals=((1, 3),)))
-    # The cursor stands at 3: past the oldest (row 2), at row 1 of epoch 2.
     assert _replayed(imitation, policy, times=2) == [21, 12]
 
 
@@ -179,14 +177,12 @@ def test_the_state_round_trips_and_an_empty_state_empties_the_archive() -> None:
     restored = _imitation(rows=3, capacity=2)
     restored.load_state_dict(saved)
     assert _replayed(restored, policy, times=2) == _replayed(imitation, policy, times=2)
-    # Loaded into a live archive, the tensors are copied, not rebound.
     live = restored.state_dict()["observations"]
     restored.load_state_dict(saved)
     assert restored.state_dict()["observations"] is live
     restored.load_state_dict({})
     assert int(restored.state_dict()["count"]) == 0
     assert float(restored.loss(policy)[0].detach()) == 0.0
-    # Without a feature the state is what it was before features existed.
     assert "features" not in saved
     assert policy.read[-1] is None
 

@@ -147,11 +147,6 @@ def test_constructor_forwards_device_dtype_and_bias() -> None:
     assert not layer.weight.requires_grad
 
 
-def test_weights_frozen():
-    layer = PCAWhiteningConv2d(3, 54, kernel_size=3, padding=1, bias=False)
-    assert not layer.weight.requires_grad
-
-
 def test_whitening_text() -> None:
     assert_text_golden(
         test_file=__file__,
@@ -173,7 +168,6 @@ def test_whitening_bfb(device: str) -> None:
         build_module=lambda: PCAWhiteningConv2d(2, 16, kernel_size=2, bias=False).to(
             device,
         ),
-        # Kernel size 2 requires spatial inputs at least 2x2.
         build_input=lambda: (weyl_randn(3, 2, 4, 5), weyl_randn(3, 2, 4, 5, salt=1)),
         seed=0,
         run=run,

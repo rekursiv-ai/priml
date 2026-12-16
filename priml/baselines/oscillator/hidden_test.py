@@ -58,7 +58,6 @@ def test_schedule_mixes_stationary_and_changed_without_future_switches() -> None
     recent = 60 - episode.change_at[changed]
     assert int(recent.min()) >= 20
     assert int(recent.max()) <= 40
-    # The hidden partner and coupling persist; only the observed mass changes.
     assert torch.equal(
         episode.before[:, OBSERVED_TERMS:],
         episode.after[:, OBSERVED_TERMS:],

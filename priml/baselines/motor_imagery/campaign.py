@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, Self, cast, override, runtime_checkable
@@ -14,7 +15,6 @@ import time
 from configgle import Fig, Makeable
 from torch import Tensor, nn
 from torch.nn import functional
-from treekle import from_plain
 
 import numpy as np
 import torch
@@ -283,7 +283,7 @@ class MotorImageryCampaign:
         return {
             "trial_accuracy": pooled_accuracy(probability, labels=label, trials=trial),
             "source_window_accuracy": correct / len(label),
-            "validation_trials": float(len(set(from_plain(trial.tolist(), list[int])))),
+            "validation_trials": float(len(set(cast(Sequence[int], trial.tolist())))),
         }
 
     def _make_loop(

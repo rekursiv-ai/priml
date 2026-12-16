@@ -25,12 +25,12 @@ if TYPE_CHECKING:
 
 
 def test_rollouts_return_row_logits_and_checkpoint_scores() -> None:
-    typed_model = tiny_recursion_config().make().eval()
+    model = tiny_recursion_config().make().eval()
     boards = torch.full((2, 81), 1, dtype=torch.long)
     boards[:, 0] = 2
     kwargs: dict[str, Tensor] = {}
     logits, scores = segmented_rollout_rows(
-        typed_model,
+        model,
         kwargs,
         10,
         boards,
@@ -41,7 +41,7 @@ def test_rollouts_return_row_logits_and_checkpoint_scores() -> None:
     assert logits.shape == (2, 81, 11)
     assert scores.shape == (2,)
     checkpoint = learned_checkpoint_rollout_rows(
-        typed_model,
+        model,
         kwargs,
         3,
         boards,
@@ -428,6 +428,47 @@ def test_checkpoint_rollout_gathers_puzzle_identifiers_by_row() -> None:
     assert [ids.tolist() for ids in seen] == [[41, 17], [41, 17]]
 
 
+def test_checkpoint_rollout_starts_from_initial_feedback_under_the_givens() -> None:
+    boards = torch.tensor([[2, 1, 1], [1, 1, 3]])
+    seen: list[Tensor] = []
+
+    class RecordingModel:
+        device = torch.device("cpu")
+
+        def init_z(self, batch_size: int) -> tuple[Tensor, Tensor]:
+            return torch.zeros(batch_size, 1), torch.zeros(batch_size, 1)
+
+        def act_step(
+            self,
+            input_ids: Tensor,
+            z_slow: Tensor,
+            z_fast: Tensor,
+            *,
+            puzzle_identifiers: Tensor | None = None,
+            feedback_ids: Tensor,
+        ) -> dict[str, Tensor]:
+            del puzzle_identifiers
+            seen.append(feedback_ids.clone())
+            return {
+                "logits": torch.zeros(len(input_ids), 3, 4),
+                "q_halt": torch.ones(len(input_ids)),
+                "z_slow": z_slow + 1,
+                "z_fast": z_fast + 1,
+            }
+
+    learned_checkpoint_rollout_rows(
+        cast("latent_recursion.LatentRecursion", RecordingModel()),
+        {},
+        1,
+        boards,
+        torch.arange(2),
+        checkpoints=(1,),
+        initial_feedback=torch.tensor([[7, 8, 9], [4, 5, 6]]),
+    )
+
+    assert seen[0].tolist() == [[2, 8, 9], [4, 5, 3]]
+
+
 def test_family_rollout_reads_q8_at_the_cap_and_needs_a_step() -> None:
     """Below eight ACT steps the UNSAT probe reads the last step's halt logit."""
     torch.manual_seed(0)
@@ -437,7 +478,7 @@ def test_family_rollout_reads_q8_at_the_cap_and_needs_a_step() -> None:
     out, q_halt8 = family_rollout(model, boards, step_kwargs={}, max_steps=2)
     assert out["logits"].shape == (2, 81, 11)
     assert torch.equal(q_halt8, out["q_halt"])
-    with pytest.raises(ValueError, match="q_halt8"):
+    with pytest.raises(ValueError, match="max_steps must be at least 1, got 0"):
         family_rollout(model, boards, step_kwargs={}, max_steps=0)
 
 

@@ -62,7 +62,7 @@ def test_average_pool_traces_and_follows_its_input_device() -> None:
     config = AvgPool2d.Config()
     config.channels_in = 3
     image = torch.randn(2, 3, 4, 6, requires_grad=True)
-    assert_forward_placed(config.copy_tree().finalize().make(), image)
+    assert_forward_placed(config.make(), image)
     assert cost(config, image).params == 0
 
 

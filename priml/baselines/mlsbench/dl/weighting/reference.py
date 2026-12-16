@@ -344,7 +344,7 @@ def draws_record() -> dict[str, Tensor]:
 
     """
     with reference.seeded(reference.SEED), host_agnostic_numerics():
-        _ = reference.full_step(exp000)
+        reference.full_step(exp000)
         return {"draws/exp000": rng_fingerprint()}
 
 

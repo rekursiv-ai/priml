@@ -721,10 +721,10 @@ class RaptorScore:
 
         """
         scores = [self._pass(model, windows=windows) for windows in views]
-        total = scores[0]
-        for score in scores[1:]:
-            total = total + score
-        return cast("NDArray[np.float32]", total / len(scores))
+        return cast(
+            "NDArray[np.float32]",
+            sum(scores[1:], start=scores[0]) / len(scores),
+        )
 
     def _pass(self, model: TensorFn, windows: Tensor) -> NDArray[np.float32]:
         images = windows.unsqueeze(0).to(self.device)
@@ -987,12 +987,11 @@ class R7Postprocess:
                 raise ValueError(
                     "Fluid class weights differ from the deployed line mix.",
                 )
-            values = [row["b_z"], row["b_lv"], row["b_miss"]]
             self.fluid.append(
                 _Calibration(
                     finding=FINDINGS.index(name),
                     features=("z", "lv", "miss"),
-                    coefficients=np.asarray(values),
+                    coefficients=np.asarray([row["b_z"], row["b_lv"], row["b_miss"]]),
                     intercept=row["b0"],
                     volume=row["volume_column"],
                 ),
@@ -1004,8 +1003,7 @@ class R7Postprocess:
             if row["volume_column"] is not None and row["volume_column"] != "":
                 if row["volume_column"] not in REGION_VIEWS:
                     raise ValueError("State calibration uses an unknown fluid volume.")
-                wanted.append(("lv", "lv"))
-                wanted.append(("miss", "miss"))
+                wanted.extend((("lv", "lv"), ("miss", "miss")))
             kept = [
                 (feature, column)
                 for feature, column in wanted
@@ -1102,12 +1100,11 @@ class R7Postprocess:
                         ),
                     )
                     if math.isfinite(logit):
-                        probability = (
+                        probabilities[calibration.finding] = (
                             1 / (1 + math.exp(-logit))
                             if logit >= 0
                             else math.exp(logit) / (1 + math.exp(logit))
                         )
-                        probabilities[calibration.finding] = probability
                     else:
                         failures.append(
                             f"Non-finite stacker logit for {FINDINGS[calibration.finding]}.",
@@ -1773,8 +1770,7 @@ def _correlations(
         ("raptor_raw_vs_sub", raw384, sub384),
         ("raptor224_raw_vs_sub", raw224, sub224),
     ):
-        ranks = _ordinal_ranks(raw)
-        expected = ranks.astype(str).astype(np.float64)
+        expected = _ordinal_ranks(raw).astype(str).astype(np.float64)
         if not np.array_equal(submitted, expected):
             raise RuntimeError(f"{name} does not preserve its own submission ranks.")
     output: dict[str, dict[str, float]] = {}

@@ -29,9 +29,6 @@ if TYPE_CHECKING:
 
     from numpy import typing as npt
 
-type Scores = npt.NDArray[np.float32]
-"""One membership score per image."""
-
 
 class MembershipInference:
     """Accuracy and largest-probability scores per split, reduced to the privacy metrics."""
@@ -92,10 +89,10 @@ class MembershipInference:
             "privacy_score": test_acc - max(auc - 0.5, 0.0),
         }
 
-    def split_scores(self, split: str) -> Scores:
+    def split_scores(self, split: str) -> npt.NDArray[np.float32]:
         """Return one split's scores so far, in the order they were seen."""
         return cast(
-            "Scores",
+            "npt.NDArray[np.float32]",
             np.concatenate([score.numpy() for score in self.scores[split]]),
         )
 
@@ -132,7 +129,10 @@ class MembershipInference:
         self.total = dict(state["total"])
 
 
-def auc_from_scores(member: Scores, nonmember: Scores) -> float:
+def auc_from_scores(
+    member: npt.NDArray[np.float32],
+    nonmember: npt.NDArray[np.float32],
+) -> float:
     """Return the probability a member outscores a non-member, by Mann-Whitney's U.
 
     Args:

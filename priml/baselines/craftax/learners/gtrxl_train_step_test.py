@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import patch
 
 import copy
@@ -195,11 +195,20 @@ def test_the_carries_stay_those_of_the_collection_weights_in_every_pass() -> Non
 def test_an_epoch_steps_once_per_minibatch_of_every_pass() -> None:
     step, learner = _step(), _learner()
     learner.begin_epoch(step, 0)
-    with patch.object(step.optimizer, "step", wraps=step.optimizer.step) as stepped:
+    score = cast("Callable[..., tuple[Tensor, Tensor]]", learner.score)
+    terms: list[Tensor] = []
+
+    def recorded(*args: object, **kwargs: object) -> tuple[Tensor, Tensor]:
+        terms.append((result := score(*args, **kwargs))[1])
+        return result
+
+    with (
+        patch.object(step.optimizer, "step", wraps=step.optimizer.step) as stepped,
+        patch.object(learner, "score", recorded),
+    ):
         losses, metrics = learner(step, _rollout())
-    assert stepped.call_count == 2 * 2
-    assert losses.shape == (len(TorchPPO.Config.LOSS_NAMES),)
-    assert bool(losses.isfinite().all())
+    assert stepped.call_count == len(terms) == 2 * 2
+    torch.testing.assert_close(losses, torch.stack(terms).mean(dim=0))
     assert metrics == {}
 
 
@@ -440,8 +449,8 @@ def _rollout_fields(*, seed: int) -> dict[str, Tensor]:
     }
 
 
-def _rollout(*, seed: int = 0) -> LearnerRollout:
-    return _as_rollout(_rollout_fields(seed=seed))
+def _rollout() -> LearnerRollout:
+    return _as_rollout(_rollout_fields(seed=0))
 
 
 def _as_rollout(tensors: dict[str, Tensor]) -> LearnerRollout:

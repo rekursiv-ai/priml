@@ -193,6 +193,7 @@ class NanoChatLM(nn.Module):
                 self.block = [self.block.copy_tree() for _ in range(self.num_layers)]
             gated = set(self.value_embedding_layers)
             last = self.num_layers - 1
+            finalized: list[HasAttention] = []
             for layer, block in enumerate(self.block):
                 propagate_attr(
                     block,
@@ -221,8 +222,8 @@ class NanoChatLM(nn.Module):
                 # Ahead of the cascade: an attention left at its ``num_heads``
                 # sentinel derives the count inside its own finalize, and the
                 # rotary factors and value tables below are sized from it.
-                if not getattr(block, "_finalized", False):
-                    block.finalize()
+                finalized.append(block.finalized())
+            self.block = finalized
             propagate_attr(self.embedding, "channels_out", self.channels_in)
             propagate_attr(self.embedding, "channels_in", self.vocab_size)
             propagate_attr(self.lm_head, "channels_in", self.channels_in)
@@ -269,14 +270,10 @@ class NanoChatLM(nn.Module):
         assert isinstance(embedding, nn.Module)
         self.embed: TensorModule = embedding
         self.lm_head = config.lm_head.make()
-        blocks: list[nn.Module] = []
-        for block in config.block:
-            built = block.make()
-            blocks.append(built)
-        self.blocks = nn.ModuleList(blocks)
+        self.blocks = nn.ModuleList(block.make() for block in config.block)
         self.value_embeds = nn.ModuleDict(
             {
-                str(layer): self._value_table(config, width=width)
+                str(layer): _value_table_config(config, width=width).make()
                 for layer in config.value_embedding_layers
             },
         )
@@ -293,15 +290,6 @@ class NanoChatLM(nn.Module):
         # materialized later, and a table built on meta holds no values.
         self._rotation: tuple[Tensor, Tensor] | None = None
         self._rotation_device: torch.device | None = None
-
-    # Sized and built here rather than injected: there is one per PARTICIPATING layer,
-    # and which layers those are is derived from the stride, so the count is not
-    # something a config can state ahead of the depth. The narrowing follows the token
-    # table's, since both are read as lookups into the same stream.
-    @classmethod
-    def _value_table(cls, config: Config, *, width: int) -> nn.Module:
-        """One value-embedding table, narrowed like the token table."""
-        return _value_table_config(config, width=width).make()
 
     def reset_parameters(self) -> None:
         """Re-initialize everything this model constructed.
@@ -356,13 +344,11 @@ class NanoChatLM(nn.Module):
             # membership is tested before the lookup.
             name = str(layer)
             gated = name in self.value_embeds
-            block_call = cast(_BlockCallable, block)
-            out = block_call(
+            x = cast(_BlockCallable, block)(
                 x,
                 cos_sin=cos_sin,
                 value_embedding=self.value_embeds[name](tokens) if gated else None,
             )
-            x = out
         return self.lm_head(self.norm_out(x))
 
     # Held for ``max_seq_len`` and SLICED, so a short batch reads a prefix of the same
@@ -398,7 +384,9 @@ class NanoChatLM(nn.Module):
           device: Materialized model device.
 
         """
-        self._rotation = self.rope(_positions(self.config.max_seq_len, device=device))
+        self._rotation = self.rope(
+            torch.arange(self.config.max_seq_len, device="cpu").to(device=device),
+        )
         self._rotation_device = device
 
     def _rotation_is_stale(self, device: torch.device) -> bool:
@@ -429,6 +417,10 @@ class NanoChatLM(nn.Module):
         return None if tensor.device.type == "meta" else tensor.device
 
 
+# Sized and built here rather than injected: there is one per PARTICIPATING layer,
+# and which layers those are is derived from the stride, so the count is not
+# something a config can state ahead of the depth. The narrowing follows the token
+# table's, since both are read as lookups into the same stream.
 def _value_table_config(
     config: NanoChatLM.Config,
     *,
@@ -456,11 +448,6 @@ class _BlockCallable(Protocol):
         cos_sin: tuple[Tensor, Tensor],
         value_embedding: Tensor | None,
     ) -> Tensor: ...
-
-
-def _positions(length: int, *, device: torch.device) -> Tensor:
-    """Build integer positions on the requested device."""
-    return torch.arange(length, device="cpu").to(device=device)
 
 
 def _inner_width(block: HasAttention) -> int:
@@ -622,7 +609,7 @@ class SourceReuseTransformerBlock(TransformerBlock):
         if source is None:
             return super()._forward(x, **kwargs)
         if not self.prenorm:
-            raise ValueError("Expected self.prenorm.")
+            raise ValueError("An attention source is read through norm1: prenorm only.")
         assert isinstance(source, Tensor)
         attention = self.attn(self.norm1(source, **kwargs), **kwargs)
         x = x + attention

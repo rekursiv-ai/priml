@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Final, Self, override
 
-from configgle import Fig, InlineConfig
+from configgle import Fig
 
 import pytest
 import torch
@@ -15,7 +15,11 @@ from priml.baselines.motor_imagery.model import (
     MultiScaleEEGNet,
     ShallowConvNet,
 )
-from priml.baselines.motor_imagery.testing import compare_record, model_record
+from priml.baselines.motor_imagery.testing import (
+    compare_record,
+    model_record,
+    small_network,
+)
 from priml.cost import cost
 from priml.model.conv import Conv2d
 from priml.model.linear import Linear
@@ -42,17 +46,6 @@ def _as[T](config: object, kind: type[T]) -> T:
     return config
 
 
-def _small(
-    model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
-) -> MultiScaleEEGNet.Config | ShallowConvNet.Config | AttentionEEGNet.Config:
-    cfg = model_type.Config(3, 2)
-    cfg.num_samples = 100
-    cfg.channels_hidden = 2
-    if isinstance(cfg, (MultiScaleEEGNet.Config, AttentionEEGNet.Config)):
-        cfg.channels_projection = 2
-    return cfg
-
-
 @pytest.mark.parametrize(
     "model_type",
     [MultiScaleEEGNet, ShallowConvNet, AttentionEEGNet],
@@ -60,7 +53,7 @@ def _small(
 def test_state_saved_under_the_source_names_loads_strictly(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
 ) -> None:
-    cfg = _small(model_type)
+    cfg = small_network(model_type)
     saved = cfg.make()
     source = {
         key.replace("norm", "bn").replace("proj_out", "classifier"): value
@@ -82,7 +75,7 @@ def test_state_saved_under_the_source_names_loads_strictly(
 def test_networks_compose_native_priml_parameter_layers(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
 ) -> None:
-    model = _small(model_type).make()
+    model = small_network(model_type).make()
     leaves = [
         part
         for part in model.modules()
@@ -110,7 +103,7 @@ def test_projection_respects_an_explicit_child_initializer(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
     initializer: str,
 ) -> None:
-    cfg = _small(model_type)
+    cfg = small_network(model_type)
     init = torch.nn.init.zeros_ if initializer == "zeros" else torch.nn.init.uniform_
     _as(cfg.proj_out, Linear.Config).init_bias = init
     resolved = cfg.finalized()
@@ -132,7 +125,7 @@ def test_configured_child_parameter_ownership_is_traced(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
     change: str,
 ) -> None:
-    cfg = _small(model_type)
+    cfg = small_network(model_type)
     if change == "conv_bias":
         if isinstance(cfg, MultiScaleEEGNet.Config):
             _as(cfg.conv_t1, Conv2d.Config).bias = True
@@ -181,7 +174,7 @@ def test_injected_pool_geometry_sizes_the_projection(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
     kind: str,
 ) -> None:
-    cfg = _small(model_type)
+    cfg = small_network(model_type)
     if isinstance(cfg, ShallowConvNet.Config):
         cfg.pool = (
             IdentityPool.Config()
@@ -213,7 +206,7 @@ def test_injected_pool_geometry_sizes_the_projection(
 def test_activation_slot_sets_the_nonlinearity(
     model_type: type[MultiScaleEEGNet | AttentionEEGNet],
 ) -> None:
-    cfg = _small(model_type)
+    cfg = small_network(model_type)
     assert isinstance(cfg, (MultiScaleEEGNet.Config, AttentionEEGNet.Config))
     assert cfg.activation is elu
     # MultiScaleEEGNet.__init__ fixes the Conv2d input plane to one.
@@ -224,19 +217,6 @@ def test_activation_slot_sets_the_nonlinearity(
     with host_agnostic_numerics(), PinnedRandom():
         swapped_model = cfg.make().eval()
     assert not torch.equal(baseline_model(media), swapped_model(media))
-
-
-def test_activation_slot_accepts_a_config_building_a_module() -> None:
-    cfg = _small(MultiScaleEEGNet)
-    # MultiScaleEEGNet.__init__ fixes the Conv2d input plane to one.
-    media = torch.randn(4, 1, 3, 100)
-    with host_agnostic_numerics(), PinnedRandom():
-        baseline = cfg.make().eval()
-    assert isinstance(cfg, MultiScaleEEGNet.Config)
-    cfg.activation = InlineConfig(torch.nn.ELU)
-    with host_agnostic_numerics(), PinnedRandom():
-        built = cfg.make().eval()
-    assert torch.equal(baseline(media), built(media))
 
 
 class DerivedGate(torch.nn.Module):
@@ -325,7 +305,7 @@ def test_constructor_warms_the_features_with_exactly_one_window(
             self.shapes.append(tuple(media.shape))
             return media
 
-    cfg = _small(model_type)
+    cfg = small_network(model_type)
     if isinstance(cfg, ShallowConvNet.Config):
         cfg.drop = RecordingDrop.Config()
     else:
@@ -345,7 +325,7 @@ def test_constructor_warms_the_features_with_exactly_one_window(
 def test_constructor_dummy_updates_every_batch_norm_running_buffer(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
 ) -> None:
-    cfg = _small(model_type)
+    cfg = small_network(model_type)
     with host_agnostic_numerics(), PinnedRandom():
         model = cfg.make()
     norms = [part for part in model.modules() if isinstance(part, torch.nn.BatchNorm2d)]
@@ -371,7 +351,7 @@ def test_model_init_and_forward_match_golden(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
 ) -> None:
     with host_agnostic_numerics(), PinnedRandom():
-        model = _small(model_type).make()
+        model = small_network(model_type).make()
         record = model_record(model, prefix="init")
         model.eval()
         # Every network's Conv2d requires a singleton input plane.

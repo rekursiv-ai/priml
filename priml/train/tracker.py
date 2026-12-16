@@ -197,7 +197,7 @@ class TensorBoardTracker:
     ) -> None:
         """Log scalar metrics at ``step``, prepending ``prefix`` to each key."""
         if self.writer is None:
-            raise ValueError("Expected self.writer is not None.")
+            raise ValueError("TensorBoardTracker is closed.")
         for name, value in scalar_metrics(metrics).items():
             self.writer.add_scalar(f"{prefix}{name}", value, step)
 

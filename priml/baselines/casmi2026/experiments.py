@@ -65,21 +65,18 @@ def exp000() -> PublicRecipe.Config:
     cfg.device = "cuda"
     cfg.dreams = "inputs/datasets/hengck23/hengck23-dreams-enveda-casmi26"
 
-    # Fusion: reciprocal-rank votes of the legacy list and both identity policies.
-    policy = cfg.policy
-    policy.legacy.alpha = 0.6
-    policy.legacy.offset = 3.0
-    policy.legacy.window = 40
-    policy.control.alpha = 0.6
-    policy.control.offset = 3.0
-    policy.control.window = 40
-    policy.final.alpha = 0.6
-    policy.final.offset = 3.0
-    policy.final.window = 40
-    fallback = policy.fallback = SimulatorFallback.Config()
+    cfg.policy.legacy.alpha = 0.6
+    cfg.policy.legacy.offset = 3.0
+    cfg.policy.legacy.window = 40
+    cfg.policy.control.alpha = 0.6
+    cfg.policy.control.offset = 3.0
+    cfg.policy.control.window = 40
+    cfg.policy.final.alpha = 0.6
+    cfg.policy.final.offset = 3.0
+    cfg.policy.final.window = 40
+    fallback = cfg.policy.fallback = SimulatorFallback.Config()
     fallback.gap_weight = 0.5
 
-    # Reports cite the source experiments, notebook versions and digests.
     cfg.provenance.control_experiment = "E004"
     cfg.provenance.final_experiment = "E006"
     cfg.provenance.recipe_sha256 = (
@@ -104,7 +101,6 @@ def exp000() -> PublicRecipe.Config:
         "samanyu1808/casmi26-iceberg-where-glacier-is-blind-lb-0-438/1"
     )
 
-    # Main arm: the Full1 bank, then the separate A/B/D views bank.
     main = cfg.main = MainResource.Config()
     main_assets = main.assets = MainAssets.Config()
     full1 = main_assets.bank = MainBank.Config()
@@ -137,7 +133,6 @@ def exp000() -> PublicRecipe.Config:
         checkpoint.dtype_autocast = torch.bfloat16
     views.checkpoints[2].model = DreamsFP.Config()
 
-    # Second arm: the released single and merged checkpoints and twelve rankers.
     second = cfg.second = SecondResource.Config()
     second_assets = second.assets = SecondAssets.Config()
     merged = LocalFile.Config()
@@ -153,7 +148,6 @@ def exp000() -> PublicRecipe.Config:
     rankers.pv.priors, rankers.pv.seeds = [0.30, 0.60], [0, 1, 2, 3]
     rankers.weight_fingerprint = 0.88
 
-    # PubChem: the two V3 checkpoints with first-occurrence merged-adduct ties.
     pubchem = cfg.pubchem = PubChemResource.Config()
     pubchem_assets = pubchem.assets = PubChemAssets.Config()
     pubchem_assets.bank.merged_adduct = first_modal_adduct
@@ -174,7 +168,6 @@ def exp000() -> PublicRecipe.Config:
         checkpoint.sha256 = sha256
         checkpoint.dtype_autocast = torch.bfloat16
 
-    # Simulators: ICE keeps the stage defaults; GLACIER has its own schedule.
     ice = cfg.ice = SimulatorStage.Config()
     ice_backend = ice.backend = IceBackend.Config()
     ice.asset_seals = {

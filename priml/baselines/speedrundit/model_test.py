@@ -21,6 +21,8 @@ from priml.cost import cost
 from priml.math.diffusion.time_shift import time_shift
 from priml.math.position_embedding import image_token_positions, sincos_position_table
 from priml.model.attention.rope import RoPE
+from priml.model.linear import Linear
+from priml.model.norm import RMSNorm
 from priml.optimizers.muon import Muon
 from priml.testing.devices import assert_forward_placed
 from priml.train.parallelism import materialize_meta
@@ -33,9 +35,9 @@ if TYPE_CHECKING:
 def tiny_model() -> SpeedrunDiT:
     config = SpeedrunDiT.Config(
         input_size=4,
-        in_channels=2,
-        hidden_size=32,
-        depth=6,
+        channels_in=2,
+        channels_hidden=32,
+        num_layers=6,
         num_heads=4,
         cls_channels=8,
         projector_hidden=16,
@@ -53,9 +55,9 @@ def test_speedrundit_traces_and_stays_on_its_input_device(reference_rope: bool) 
     config.reference_rope = reference_rope
     config.input_size = 4
     config.patch_size = 2
-    config.in_channels = 2
-    config.hidden_size = 8
-    config.depth = 2
+    config.channels_in = 2
+    config.channels_hidden = 8
+    config.num_layers = 2
     config.num_heads = 2
     config.cls_channels = 4
     config.projector_hidden = 4
@@ -210,7 +212,9 @@ def test_training_routing_alignment_and_backward() -> None:
     assert kept.shape == (3, 8)
     terms.loss.mean().backward()
     assert model.final_layer.linear.weight.grad is not None
-    assert model.projector[0].weight.grad is not None
+    projector_in = model.projector[0]
+    assert isinstance(projector_in, Linear)
+    assert projector_in.weight.grad is not None
 
 
 def test_position_table_promotes_bfloat16_tokens_to_float32(
@@ -226,8 +230,8 @@ def test_position_table_promotes_bfloat16_tokens_to_float32(
         # ``SpeedrunDiT.forward`` takes a square ``input_size`` grid.
         model(
             torch.randn(3, 2, 4, 4),
-            t=torch.full((1,), 0.5),
-            y=torch.tensor([1]),
+            t=torch.full((3,), 0.5),
+            y=torch.tensor([1, 2, 3]),
             cls_token=torch.randn(3, 8),
             route_tokens=False,
         )
@@ -257,7 +261,9 @@ def test_optimizer_partitions_hidden_matrices_from_heads() -> None:
     muon_params = cast("list[Tensor]", muon.param_groups[0]["params"])
     assert any(p is model.final_layer.linear.weight for p in adam_params)
     assert any(p is model.blocks[0].attn.qkv.weight for p in muon_params)
-    assert any(p is model.projector[0].weight for p in muon_params)
+    projector_in = model.projector[0]
+    assert isinstance(projector_in, Linear)
+    assert any(p is projector_in.weight for p in muon_params)
 
 
 def test_shift_and_sampler_return_expected_latent_shapes() -> None:
@@ -280,7 +286,6 @@ def test_shift_and_sampler_return_expected_latent_shapes() -> None:
     assert sampled.shape == latents.shape
     assert sampled_cls.shape == cls.shape
     assert torch.isfinite(sampled).all()
-    # The source model includes a null class when guidance dropout is enabled.
     guided, _ = sample_latents(
         model,
         latents=latents,
@@ -309,15 +314,15 @@ def test_the_layers_are_built_as_the_reference_builds_them(
     assert model.wg_norm.eps == 1e-6
     assert model.wg_norm.weight is not None
     for block in model.blocks:
-        assert [type(m) for m in block.adaLN_modulation] == [nn.SiLU, nn.Linear]
-        assert [type(m) for m in block.mlp] == [nn.Linear, nn.GELU, nn.Linear]
+        assert [type(m) for m in block.adaLN_modulation] == [nn.SiLU, Linear]
+        assert [type(m) for m in block.mlp] == [Linear, nn.GELU, Linear]
         gelu = block.mlp[1]
         assert isinstance(gelu, nn.GELU)
         assert gelu.approximate == "tanh"
         assert block.attn.reference_rope is reference_rope
-        assert isinstance(block.attn.q_norm, nn.RMSNorm) is qk_norm
-    assert [type(m) for m in final.adaLN_modulation] == [nn.SiLU, nn.Linear]
-    assert [type(m) for m in model.projector] == [nn.Linear, nn.SiLU] * 2 + [nn.Linear]
+        assert isinstance(block.attn.q_norm, RMSNorm) is qk_norm
+    assert [type(m) for m in final.adaLN_modulation] == [nn.SiLU, Linear]
+    assert [type(m) for m in model.projector] == [Linear, nn.SiLU] * 2 + [Linear]
     assert model.rope.channels_head == (4, 4)
 
 
@@ -360,7 +365,6 @@ def test_the_position_table_is_saved_and_built_at_its_dtype(
     [
         (4, 0.0, 0.0, False),
         (4, 0.0, 0.25, True),
-        # Positive drops so small that ``1 - drop`` rounds to 1.0: every token stays.
         (4, 1e-18, 0.0, False),
         (4, 2.0**-54, 0.0, False),
         (4, 1.2e-16, 0.0, True),
@@ -424,7 +428,7 @@ def test_reset_parameters_draws_the_reference_initialization() -> None:
     [
         (
             {"encoder_blocks": 4, "decoder_blocks": 3},
-            r"^depth shorter than SPRINT dense prefix and suffix$",
+            r"^num_layers shorter than SPRINT dense prefix and suffix$",
         ),
         (
             {"projection_depths": (3, 2)},
@@ -573,7 +577,7 @@ def _coin(*size: int, value: float, **kwargs: object) -> Tensor:
 
 def _broadcast_from_rank_zero(tensor: Tensor, src: int, *, coin: float) -> None:
     assert src == 0
-    _ = tensor.fill_(coin)
+    tensor.fill_(coin)
 
 
 def test_sampler_requires_two_steps() -> None:
@@ -613,7 +617,6 @@ def test_sampler_restores_training_mode_and_shifts_time() -> None:
     )
     assert model.training
     assert shifted.shape == latents.shape
-    # 2 * 4 * 4 latent dimensions against a 4096 base shift every interior time.
     assert not torch.equal(shifted, plain)
 
 

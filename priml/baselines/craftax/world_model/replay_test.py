@@ -232,7 +232,6 @@ def test_snapshots_lie_on_the_stride(episode: Episode) -> None:
 def test_a_snapshot_is_the_state_then_the_stream_as_the_c_library_lays_them_out() -> (
     None
 ):
-    # The C library's replay_snapshot_size is sizeof(State) + sizeof(unsigned int).
     assert replay.SNAPSHOT_BYTES == 80_248 + 4
     states, rng = replay.reset_world(6)
     rng[0] = 0x0102_0304
@@ -312,8 +311,6 @@ def test_segment_and_snapshot_arguments_are_checked(episode: Episode) -> None:
 
 
 def test_truncated_record_replays_without_a_terminal(episode: Episode) -> None:
-    # A stall cap cuts a training episode after decision _STRIDE - 1, where hash 1 is
-    # the state that follows it.
     cut = dataclasses.replace(
         episode,
         actions=episode.actions[:_STRIDE],
@@ -339,10 +336,8 @@ def test_truncated_record_replays_without_a_terminal(episode: Episode) -> None:
 def test_an_end_the_record_lacks_is_named_and_verify_keeps_the_c_librarys_status(
     short: Episode,
 ) -> None:
-    # Every recorded hash matches; only the record's truncation flag is false.
     lying = dataclasses.replace(short, truncated=True)
     last = len(short.actions) - 1
-    # The C library reports an end mismatch as the first hash after it (replay.h).
     assert replay.verify(lying) == last // _STRIDE + 2
     with pytest.raises(ValueError, match="end differs from its record's"):
         replay.replay(lying)
@@ -400,7 +395,6 @@ def test_origin_of_a_later_decision_steps_from_a_snapshot(episode: Episode) -> N
 
 
 def test_origin_at_a_snapshots_own_decision_checks_its_hash(episode: Episode) -> None:
-    # The start's state presented as the first stride's: no step runs before it.
     wrong = replay.Snapshot(decision=_STRIDE, state=replay.initial(episode).state)
     with pytest.raises(ValueError, match="hash 1 "):
         replay.origin(episode, decision=_STRIDE, snapshot=wrong)
@@ -416,7 +410,6 @@ def test_the_cells_are_the_packed_observations_integers(seed: int) -> None:
 def test_a_fresh_player_has_full_meters_and_attributes_of_one() -> None:
     _, aux, observation = _frame(0)
     meters = replay.CELL_VALUES + 22
-    # Health 9 HP sits on the 0.05-HP grid at token 180; the rest are counts.
     assert aux[22] == round(observation.item(meters) * 10 * 20)
     assert np.equal(aux[28:31], 1).all()
     assert aux[:11].sum() == 0
@@ -431,7 +424,6 @@ def test_rewards_are_integers_from_minus_one_through_234() -> None:
 
 
 def test_the_schema_admits_every_cell_value_the_game_writes() -> None:
-    # A frame's bounds are the schema's; the game's constants must fit them.
     assert replay.CELL_LIMIT.tolist() == [
         NUM_BLOCK_TYPES,
         NUM_ITEM_TYPES + 1,
@@ -442,8 +434,6 @@ def test_the_schema_admits_every_cell_value_the_game_writes() -> None:
 
 
 def test_the_state_hash_uses_the_c_librarys_offset_basis() -> None:
-    # The C library's basis is the standard FNV-1a one without its last digit, so an
-    # empty input hashes to the basis itself.
     assert replay.fnv1a_numba(np.zeros(0, dtype=np.uint8)) == np.uint64(
         1_469_598_103_934_665_603,
     )
@@ -463,13 +453,11 @@ def test_a_frame_outside_the_schema_is_refused_at_its_first_offender() -> None:
     aux = np.zeros(INVENTORY_OBS_SIZE, dtype=np.int16)
     state = env_state(states, 0)
     states["inventory"]["wood"][0] = replay.AUX_HIGH[0] + 1
-    # Status is 1 plus the observation index: aux 0, wood, follows the cells.
     assert replay.token_frame_numba(state, cells, aux) == 1 + replay.CELL_VALUES
     states["inventory"]["wood"][0] = replay.AUX_HIGH[0]
     level = int(state.player_level)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
     row, col = (v for v in state.player_position)
     states["map"][0, level, row, col] = replay.CELL_LIMIT[0]
-    # The player stands at the window's centre, row 4 and column 5 of 9 x 11.
     assert replay.token_frame_numba(state, cells, aux) == 1 + (4 * 11 + 5) * 8
 
 
@@ -542,18 +530,18 @@ def _signed(value: int) -> int:
 
 def test_a_snapshot_of_another_length_is_refused() -> None:
     with pytest.raises(ValueError, match="bytes, not 3"):
-        _ = replay.load(b"abc")
+        replay.load(b"abc")
 
 
 def test_only_equal_lengths_xor() -> None:
     with pytest.raises(ValueError, match="equal lengths"):
-        _ = replay.xor_bytes(b"ab", right=b"abc")
+        replay.xor_bytes(b"ab", right=b"abc")
 
 
 def test_an_episode_without_decisions_is_refused(short: Episode) -> None:
     empty = dataclasses.replace(short, actions=short.actions[:0])
     with pytest.raises(ValueError, match="Invalid replay arguments"):
-        _ = replay.verify(empty)
+        replay.verify(empty)
 
 
 if __name__ == "__main__":

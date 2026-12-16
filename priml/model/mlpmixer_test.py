@@ -54,8 +54,11 @@ def test_mlp_mixer_forward_accepts_messages_and_rejects_positional_extras():
 
 
 def test_mlp_mixer_block_config_pprint() -> None:
-    config = MLPMixerBlock.Config(channels_in=4, seq_len=2)
-    assert_pprint_golden(test_file=__file__, name="mlp_mixer_block", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="mlp_mixer_block",
+        config=MLPMixerBlock.Config(channels_in=4, seq_len=2),
+    )
 
 
 def test_mlp_mixer_block_bfb() -> None:

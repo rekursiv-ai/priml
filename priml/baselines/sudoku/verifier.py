@@ -302,13 +302,9 @@ class VerifierAcceptor(CommitteeLock):
         self.members: list[SudokuVerifier] = []
         for path in config.checkpoint_paths:
             member = config.model.make().to(device)
-            # A ``Path`` is a literal override; a ``str`` is a logical path
-            # resolved beneath the scratch base.
             resolved = (
                 path if isinstance(path, Path) else resolve_working_dir(base, path)
             )
-            # HF model-only files carry {"model": ...} unnested; the
-            # VerifierFit layout nests it under "step".
             member.load_state_dict(checkpoint_payload(resolved, device)["model"])
             member.eval()
             member.requires_grad_(False)

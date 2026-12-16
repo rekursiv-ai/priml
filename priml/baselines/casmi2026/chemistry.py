@@ -35,9 +35,6 @@ else:
     parquet = lazy_import("pyarrow.parquet")
 
 
-# Ordered transfers retain the public table's floating-point grouping.
-
-
 @dataclass(frozen=True, slots=True, kw_only=True, eq=False)
 class ChemicalTable:
     """All generated molecular identities, properties and raw fingerprint bits."""
@@ -1184,8 +1181,10 @@ class _Header(PreparationHeader):
 
 
 def _numeric[S: np.generic](table: Table, name: str, dtype: type[S]) -> NDArray[S]:
-    values = cast(Sequence[float | int | None], table.column(name).to_pylist())
-    return np.asarray(values, dtype=dtype)
+    return np.asarray(
+        cast(Sequence[float | int | None], table.column(name).to_pylist()),
+        dtype=dtype,
+    )
 
 
 def _strings(table: Table, name: str) -> tuple[str, ...]:

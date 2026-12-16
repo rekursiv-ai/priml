@@ -355,7 +355,7 @@ class Run:
         self.settings = {
             key: float(cast(float, group[key])) for key in reference.SGD_SETTINGS
         }
-        _ = optimizer.register_step_post_hook(self.after_step)
+        optimizer.register_step_post_hook(self.after_step)
         return optimizer
 
     def after_step(
@@ -635,9 +635,9 @@ def upstream_sites(script: Script, qsgd: Script) -> dict[str, int]:
 
     """
     with recorded_draws() as counts:
-        _ = upstream_network(script, "exp000")
-        _ = upstream_batches(script, "cifar10", num_workers=0)
-        _ = upstream_compressor(qsgd, "qsgd")
+        upstream_network(script, "exp000")
+        upstream_batches(script, "cifar10", num_workers=0)
+        upstream_compressor(qsgd, "qsgd")
     # The edited script lives in a scratch directory whose name changes every run.
     scratch = Path(qsgd.__file__).parent.name
     return {key.replace(f"@{scratch}/", "@edits/"): n for key, n in counts.items()}

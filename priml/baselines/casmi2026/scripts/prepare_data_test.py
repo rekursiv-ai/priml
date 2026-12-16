@@ -59,12 +59,13 @@ class Molecules:
 
     def standardize(self, smiles: str, *, keep_charged: bool = False) -> str | None:
         self.standardized.append((smiles, keep_charged))
-        return None if smiles == "invalid" else smiles + "-standard"
+        if smiles == "invalid":
+            return None
+        return smiles + ("-charged" if keep_charged else "-standard")
 
 
 def _column(output: Path, name: str) -> list[object]:
-    table = parquet.read_table(output / "structures.parquet")
-    return table.column(name).to_pylist()
+    return parquet.read_table(output / "structures.parquet").column(name).to_pylist()
 
 
 def test_generated_assets_retain_every_input_and_full_fingerprint(
@@ -75,8 +76,8 @@ def test_generated_assets_retain_every_input_and_full_fingerprint(
         Table.from_pydict({"normalized_smiles": ["CCO", "invalid", None, "CCO"]}),
         first,
     )
-    _ = second.write_bytes(pickle.dumps({"keys": ["A", "B"], "smiles": ["OCC", "CCO"]}))
-    output = tmp_path / "generated"
+    second.write_bytes(pickle.dumps({"keys": ["A", "B"], "smiles": ["OCC", "CCO"]}))
+    output = tmp_path / "nested" / "generated"
     prepare_data.prepare([first, second], output=output, chemistry=Molecules())
     assert _column(output, "input_smiles") == ["CCO", "invalid", "OCC"]
     assert _column(output, "smiles") == ["CCO", "", "OCC"]
@@ -100,8 +101,10 @@ def test_generated_assets_retain_every_input_and_full_fingerprint(
         bits[:, [0, 1, 4096, 8192, prepare_data.RAW_BITS - 1]],
         [[1, 0, 1, 1, 1], [0, 0, 0, 0, 0], [1, 0, 1, 1, 1]],
     )
+    np.testing.assert_array_equal(packed[1:2], 0)
     assert (output / "fingerprint_bits.txt").read_text() == f"{prepare_data.RAW_BITS}\n"
     manifest = json_loads((output / "manifest.json").read_text(), dict[str, object])
+    assert manifest["format_version"] == 1
     assert manifest["rows"] == 3
     assert manifest["valid_rows"] == 2
     assert manifest["rdkit"] == IDENTITY_RDKIT
@@ -112,6 +115,8 @@ def test_generated_assets_retain_every_input_and_full_fingerprint(
     assert manifest["inputs"] != {}
     with pytest.raises(FileExistsError):
         prepare_data.prepare([first], output=output, chemistry=Molecules())
+    with pytest.raises(ValueError, match="aliases protected input"):
+        prepare_data.prepare([first], output=first, chemistry=Molecules())
 
 
 def test_standardization_chooses_the_charged_or_uncharged_form(tmp_path: Path) -> None:
@@ -136,8 +141,8 @@ def test_standardization_chooses_the_charged_or_uncharged_form(tmp_path: Path) -
         ("invalid", True),
     ]
     assert _column(output, "standardized_smiles") == ["CCO-standard", None]
-    assert _column(output, "charged_smiles") == ["CCO-standard", None]
-    assert _column(output, "smiles") == ["CCO-standard", ""]
+    assert _column(output, "charged_smiles") == ["CCO-charged", None]
+    assert _column(output, "smiles") == ["CCO-charged", ""]
     plain = tmp_path / "plain"
     prepare_data.prepare(
         [source],
@@ -154,7 +159,10 @@ def test_an_explicit_column_overrides_inference_and_absence_is_rejected(
     tmp_path: Path,
 ) -> None:
     explicit = tmp_path / "explicit.parquet"
-    parquet.write_table(Table.from_pydict({"structure": ["C"]}), explicit)
+    parquet.write_table(
+        Table.from_pydict({"other": ["unused"], "structure": ["C"]}),
+        explicit,
+    )
     prepare_data.prepare(
         [explicit],
         output=tmp_path / "explicit",
@@ -162,7 +170,7 @@ def test_an_explicit_column_overrides_inference_and_absence_is_rejected(
         column="structure",
     )
     assert _column(tmp_path / "explicit", "input_smiles") == ["C"]
-    with pytest.raises(ValueError, match="A SMILES column is required"):
+    with pytest.raises(ValueError, match=r"^A SMILES column is required\.$"):
         prepare_data.prepare(
             [explicit],
             output=tmp_path / "missing",
@@ -183,7 +191,7 @@ def _run(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int:
 
 def _usage_error(monkeypatch: pytest.MonkeyPatch, *argv: str) -> None:
     with pytest.raises(SystemExit) as error:
-        _ = _run(monkeypatch, *argv)
+        _run(monkeypatch, *argv)
     assert error.value.code == 2
 
 
@@ -191,6 +199,7 @@ def test_structures_command_keeps_every_input_and_dispatches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     flags = _parse("structures", "a.parquet", "b.pkl", "--output", "out")
+    assert vars(flags)["command"] == "structures"
     assert flags.inputs == [Path("a.parquet"), Path("b.pkl")]
     assert flags.output == Path("out")
     assert (flags.column, flags.version) == (None, IDENTITY_RDKIT)
@@ -243,6 +252,7 @@ def test_simulator_commands_default_to_the_directories_their_readers_use() -> No
         assert flags.output == Path(DATASET_ROOT) / directory
         assert flags.version == SIMULATOR_RDKIT
         assert flags.batch_rows == prepare_data.BATCH_ROWS
+        assert _parse(command, "in.parquet", "--batch-rows", "7").batch_rows == 7
     for command, directory in (
         ("fragment-gap", FRAGMENT_GAP_DIR),
         ("identity", IDENTITY_DIR),
@@ -254,7 +264,7 @@ def test_simulator_commands_default_to_the_directories_their_readers_use() -> No
         flags = _parse(command, "in.parquet", "--output", "out")
         assert flags.version == IDENTITY_RDKIT
         with pytest.raises(SystemExit):
-            _ = _parse(command, "in.parquet")
+            _parse(command, "in.parquet")
     graphs = _parse("graphs", "in.parquet", "--output", "out")
     assert (graphs.version, graphs.raw, graphs.batch_rows) == (
         SIMULATOR_RDKIT,

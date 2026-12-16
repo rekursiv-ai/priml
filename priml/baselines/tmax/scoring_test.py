@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from torch.utils import checkpoint
 
@@ -38,19 +38,30 @@ def test_scoring_linear_traces_and_places_its_forward() -> None:
     assert_forward_placed(head, hidden)
 
 
-def test_scoring_tied_linear_traces() -> None:
-    """Qwen35's linear-attention layer dispatches a compiled recurrent kernel.
-
-    The fake accelerator cannot run that kernel, so no placement check.
-    """
+def test_scoring_tied_linear_traces_and_places_its_forward() -> None:
+    """The kept layer is full attention: no linear-attention kernel to stub."""
     config = tiny_qwen35_config(tie_word_embeddings=True)
     assert isinstance(config.block, list)
     config.block = [config.block[-1].copy_tree()]
     config.num_layers = 1
     model = config.make()
-    assert cost(config, torch.tensor([[1, 2, 3], [3, 2, 1]])).params == sum(
-        p.numel() for p in model.parameters()
+    tokens = torch.tensor([[1, 2, 3], [3, 2, 1]])
+    assert cost(config, tokens).params == sum(p.numel() for p in model.parameters())
+    assert isinstance(model.proj_out, ScoringTiedLinear)
+    assert_forward_placed(model, tokens, _score_on_the_input_device)
+
+
+def _score_on_the_input_device(
+    model: torch.nn.Module,
+    tokens: torch.Tensor,
+) -> torch.Tensor:
+    scorer = LabelScorer(
+        labels=tokens[:, 1:],
+        temperature=1.5,
+        chunk_size=None,
+        fp32_head=True,
     )
+    return cast(torch.Tensor, model(tokens, label_scorer=scorer))
 
 
 def test_each_packed_segment_is_scored_with_a_fresh_hybrid_state() -> None:

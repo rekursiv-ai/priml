@@ -634,7 +634,7 @@ class EMA:
             return
         pending, self._pending_state = self._pending_state, None
         if self.shadow_model is None:
-            raise ValueError("Expected self.shadow_model is not None.")
+            raise ValueError("Module-shadow checkpoint needs shadow_kind='module'.")
         self.shadow_model.load_state_dict(pending)
 
     def _averaged_buffers(self, model: nn.Module) -> dict[str, tuple[Tensor, Tensor]]:

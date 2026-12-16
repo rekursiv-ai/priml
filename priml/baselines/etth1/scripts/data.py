@@ -43,7 +43,6 @@ def prepare(directory: Path, *, source: Path | None = None) -> Path:
     if source is not None:
         payload = source.read_bytes()
     else:
-        # Only the pinned dataset URL is downloaded.
         with cast(HTTPResponse, request.urlopen(DATASET_URL, timeout=60)) as response:
             payload = response.read()
     _verify(payload)

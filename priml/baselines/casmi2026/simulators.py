@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from itertools import accumulate
+from itertools import accumulate, zip_longest
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -58,12 +59,12 @@ from priml.baselines.casmi2026.model import (
     MolecularGraph,
     pad_atoms,
 )
-from priml.model.ggnn import GraphBatch
+from priml.model.ggnn import GraphBatch, count_edge_types
 from priml.paths import resolve_working_dir
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Mapping
 
     from numpy.typing import NDArray
     from pyarrow import parquet
@@ -192,7 +193,7 @@ class RowGroups[Row]:
                 self._source.read_row_group(group).to_pylist(),
             )
             if len(self._groups) > RESIDENT_GROUPS:
-                _ = self._groups.popitem(last=False)
+                self._groups.popitem(last=False)
         self._groups.move_to_end(group)
         return self._groups[group][index - self._offsets[group]]
 
@@ -832,7 +833,7 @@ class GlacierGraphTable:
         self._indices = {value: index for index, value in enumerate(self.smiles)}
         for index, row in enumerate(identifiers):
             if row["valid"]:
-                _ = self._indices.setdefault(from_plain(row["smiles"], str), index)
+                self._indices.setdefault(from_plain(row["smiles"], str), index)
         self._rows = RowGroups(
             self._source,
             lambda rows: from_plain(rows, list[GlacierRow]),
@@ -954,7 +955,7 @@ class GlacierGraphTable:
             )
             self._prepared[index] = root
             if len(self._prepared) > self._root_cache:
-                _ = self._prepared.popitem(last=False)
+                self._prepared.popitem(last=False)
         self._prepared.move_to_end(index)
         return self._prepared[index]
 
@@ -1008,7 +1009,7 @@ class GlacierBackend:
             spatial_limit=root.spatial.channels_in - 1,
         )
         load_released_checkpoint(self.model, Path(config.checkpoint))
-        _ = self.model.to(self.device).eval().requires_grad_(False)
+        self.model.to(self.device).eval().requires_grad_(False)
         self.feature_failures = 0
 
     def predict_fragments(self, jobs: list[SimulationJob]) -> dict[str, list[Tensor]]:
@@ -1090,25 +1091,40 @@ def take_graphs(
     topology = graph.topology
     counts = topology.node_counts
     device = counts.device
-    segments = torch.repeat_interleave(counts)
-    edge_counts = torch.bincount(segments[topology.source], minlength=len(counts))
+    kinds = len(topology.edge_type_counts)
+    segments = torch.repeat_interleave(counts, output_size=len(graph.features))
+    typed = counts.new_zeros(len(counts) * kinds).index_add_(
+        0,
+        segments[topology.source] * kinds + topology.edge_type,
+        torch.ones_like(topology.edge_type, dtype=counts.dtype),
+    )
+    typed = typed.view(len(counts), kinds)
+    edge_counts = typed.sum(1)
     old_start = counts.cumsum(0) - counts
     old_edge_start = edge_counts.cumsum(0) - edge_counts
     sizes = counts[indices]
     offsets = sizes.cumsum(0) - sizes
     edge_sizes = edge_counts[indices]
     edge_offsets = edge_sizes.cumsum(0) - edge_sizes
+    node_total, *type_counts = cast(
+        Sequence[int],
+        torch.cat([sizes.sum().reshape(1), typed[indices].sum(0)]).tolist(),
+    )
+    edge_total = sum(type_counts)
     nodes = (
-        torch.arange(int(sizes.sum()), device=device)
-        - offsets.repeat_interleave(sizes)
-        + old_start[indices].repeat_interleave(sizes)
+        torch.arange(node_total, device=device)
+        - offsets.repeat_interleave(sizes, output_size=node_total)
+        + old_start[indices].repeat_interleave(sizes, output_size=node_total)
     )
     edges = (
-        torch.arange(int(edge_sizes.sum()), device=device)
-        - edge_offsets.repeat_interleave(edge_sizes)
-        + old_edge_start[indices].repeat_interleave(edge_sizes)
+        torch.arange(edge_total, device=device)
+        - edge_offsets.repeat_interleave(edge_sizes, output_size=edge_total)
+        + old_edge_start[indices].repeat_interleave(edge_sizes, output_size=edge_total)
     )
-    jobs = torch.arange(len(indices), device=device).repeat_interleave(edge_sizes)
+    jobs = torch.arange(len(indices), device=device).repeat_interleave(
+        edge_sizes,
+        output_size=edge_total,
+    )
     shift = offsets[jobs] - old_start[indices[jobs]]
     return (
         FragmentGraph(
@@ -1117,6 +1133,7 @@ def take_graphs(
                 destination=topology.destination[edges] + shift,
                 edge_type=topology.edge_type[edges],
                 node_counts=sizes,
+                edge_type_counts=tuple(type_counts),
             ),
             features=graph.features[nodes],
             node_ids=graph.node_ids[nodes],
@@ -1138,18 +1155,28 @@ def mask_nodes(graph: FragmentGraph, mask: Tensor, counts: Tensor) -> FragmentGr
       retained: Induced topology, features and unchanged root atom identities.
 
     """
-    if int(mask.sum()) != int(counts.sum()):
+    topology = graph.topology
+    retained = mask[topology.source] & mask[topology.destination]
+    typed = counts.new_zeros(len(topology.edge_type_counts)).index_add_(
+        0,
+        topology.edge_type,
+        retained.to(counts.dtype),
+    )
+    kept, declared, *type_counts = cast(
+        Sequence[int],
+        torch.cat([mask.sum().reshape(1), counts.sum().reshape(1), typed]).tolist(),
+    )
+    if kept != declared:
         raise ValueError("The retained nodes do not match their segment counts.")
     ids = mask.nonzero(as_tuple=True)[0]
     positions = mask.cumsum(0) - 1
-    topology = graph.topology
-    retained = mask[topology.source] & mask[topology.destination]
     return FragmentGraph(
         topology=GraphBatch(
             source=positions[topology.source[retained]],
             destination=positions[topology.destination[retained]],
             edge_type=topology.edge_type[retained],
             node_counts=counts,
+            edge_type_counts=tuple(type_counts),
         ),
         features=graph.features[ids],
         node_ids=graph.node_ids[ids],
@@ -1175,21 +1202,18 @@ def remove_atoms(
 
     """
     jobs, sizes, offsets = take_graphs(graph, graph_index)
-    device = jobs.features.device
-    removed = torch.zeros(len(jobs.features), dtype=torch.bool, device=device)
+    removed = torch.zeros_like(jobs.node_ids, dtype=torch.bool)
     removed[offsets + atom_index] = True
     source, destination = jobs.topology.source, jobs.topology.destination
     cuts = removed[source] ^ removed[destination]
     kept_ends = torch.where(removed[source[cuts]], destination[cuts], source[cuts])
     orders = jobs.topology.edge_type[cuts]
-    retained_ids = (~removed).nonzero(as_tuple=True)[0]
-    old_to_new = torch.full_like(removed, -1, dtype=torch.int64)
-    old_to_new[retained_ids] = torch.arange(len(retained_ids), device=device)
+    old_to_new = (~removed).cumsum(0) - 1
     subgraph = mask_nodes(jobs, ~removed, sizes - 1)
     components = _components(subgraph.topology, len(subgraph.features))
     cut_components = components[old_to_new[kept_ends]]
     touched = (components > 0) & torch.isin(components, cut_components)
-    labels = components[touched] - 1
+    labels = components[touched]
     if not len(labels):
         return None, None, None
     values, cut_components = torch.unique(cut_components, return_inverse=True)
@@ -1200,8 +1224,7 @@ def remove_atoms(
     # This temporary one-segment graph is regrouped before the next graph operation.
     subgraph = mask_nodes(subgraph, touched, touched.sum().reshape(1))
     permutation = torch.argsort(labels, stable=True)
-    inverse = torch.empty_like(permutation)
-    inverse[permutation] = torch.arange(len(permutation), device=device)
+    inverse = torch.argsort(permutation)
     source = inverse[subgraph.topology.source]
     destination = inverse[subgraph.topology.destination]
     edge_permutation = torch.argsort(source, stable=True)
@@ -1211,6 +1234,7 @@ def remove_atoms(
             destination=destination[edge_permutation],
             edge_type=subgraph.topology.edge_type[edge_permutation],
             node_counts=group_counts,
+            edge_type_counts=subgraph.topology.edge_type_counts,
         ),
         features=subgraph.features[permutation],
         node_ids=subgraph.node_ids[permutation],
@@ -1219,7 +1243,7 @@ def remove_atoms(
     broken = torch.floor(
         _aggregate(orders, cut_components, len(group_counts), "sum").float() / 2,
     )
-    request = torch.arange(len(graph_index), device=device).repeat_interleave(sizes)
+    request = torch.repeat_interleave(sizes, output_size=len(jobs.features))
     mapped = {
         name: _aggregate(
             value[request[kept_ends]],
@@ -1270,7 +1294,7 @@ def first_unique(values: Tensor, *, dim: int = 0) -> tuple[Tensor, Tensor]:
         device=values.device,
     )
     result = inverse.new_full((unique.size(dim),), int(positions.max()) + 1)
-    _ = result.scatter_reduce_(dim, inverse.flip([dim]), positions.flip([dim]), "amin")
+    result.scatter_reduce_(dim, inverse.flip([dim]), positions.flip([dim]), "amin")
     return unique, result
 
 
@@ -1394,14 +1418,16 @@ class IceGraphTable:
             torch.tensor(row["bonds"], dtype=torch.int64).reshape(-1, 2).unbind(-1)
         )
         orders = torch.tensor(row["bond_orders"], dtype=torch.int64)
+        edge_type = torch.cat([orders, orders])
         return IceRoot(
             smiles=row["smiles"],
             graph=FragmentGraph(
                 topology=GraphBatch(
                     source=torch.cat([left, right]),
                     destination=torch.cat([right, left]),
-                    edge_type=torch.cat([orders, orders]),
+                    edge_type=edge_type,
                     node_counts=torch.tensor([len(features)]),
+                    edge_type_counts=count_edge_types(edge_type),
                 ),
                 features=features,
                 node_ids=torch.arange(len(features)),
@@ -1478,6 +1504,15 @@ def pack_ice_batch(
         ).to(device),
         edge_type=torch.cat([root.topology.edge_type for root in roots]).to(device),
         node_counts=counts.to(device),
+        edge_type_counts=tuple(
+            map(
+                sum,
+                zip_longest(
+                    *(root.topology.edge_type_counts for root in roots),
+                    fillvalue=0,
+                ),
+            ),
+        ),
     )
     adducts, instruments = condition_ids(jobs)
     masses = element_masses.to(device)
@@ -1495,8 +1530,8 @@ def pack_ice_batch(
             device=device,
         ),
         precursor=torch.tensor(precursor, dtype=torch.float32, device=device),
-        adduct=torch.tensor(adducts, dtype=torch.int64, device=device),
-        instrument=torch.tensor(instruments, dtype=torch.int64, device=device),
+        adduct=torch.tensor(adducts, device=device),
+        instrument=torch.tensor(instruments, device=device),
         adduct_mass=adduct_mass - SIMULATOR_ELECTRON_MASS,
         electron_shift=torch.full(
             (len(jobs),),
@@ -1550,7 +1585,9 @@ def predict_spectra(
         snapshot = {key: value.clone() for key, value in generation.items()}
         counts = generation["nfrags"]
         width = int(counts.max())
-        root_index = _ids(len(counts), like=counts).repeat_interleave(counts)
+        root_index = torch.arange(len(counts), device=counts.device).repeat_interleave(
+            counts,
+        )
         repeated, _, _ = take_graphs(batch.roots, root_index)
         valid = _prefix(counts, max_nodes)
         fragment_mask = generation["frags"][valid]
@@ -1565,7 +1602,7 @@ def predict_spectra(
         forms = generation["frag_form_vecs"][:, :width]
         offsets = torch.stack([batch.adduct_mass, batch.electron_shift], dim=1)
         radius = intensity.config.max_hydrogen_shift
-        shifts = _ids(2 * radius + 1, like=counts) - radius
+        shifts = torch.arange(2 * radius + 1, device=counts.device) - radius
         offsets = offsets[:, :, None] + shifts[None, None, :] * float(
             batch.element_masses[HYDROGEN_ROW],
         )
@@ -1844,8 +1881,8 @@ class IceBackend:
         )
         load_released_checkpoint(self.generator, Path(config.generator_checkpoint))
         load_released_checkpoint(self.intensity, Path(config.intensity_checkpoint))
-        _ = self.generator.to(self.device)
-        _ = self.intensity.to(self.device)
+        self.generator.to(self.device)
+        self.intensity.to(self.device)
         self.feature_failures = 0
 
     def predict(self, jobs: list[SimulationJob]) -> list[PredictedPeaks | None]:
@@ -2366,11 +2403,10 @@ def _execute_chunk(
                 logger.exception("Simulator molecule scoring failed.")
                 result.errors.append(f"{mid}: score {repr(error)[:200]}")
         publish(result.scores)
-        elapsed = budget.clock() - started
         logger.info(
             "Published %s complete molecules in %.2fs; elapsed %.2fs.",
             len(chunk),
-            elapsed,
+            budget.clock() - started,
             budget.clock() - origin,
         )
     return complete
@@ -2451,7 +2487,7 @@ def _sum_nodes(graph: FragmentGraph, features: Tensor) -> Tensor:
 
 def _aggregate(values: Tensor, labels: Tensor, count: int, operation: str) -> Tensor:
     result = values.new_full((count + 1,), -1)
-    _ = result.scatter_reduce_(0, labels, values, operation, include_self=False)
+    result.scatter_reduce_(0, labels, values, operation, include_self=False)
     return result[1:]
 
 
@@ -2507,12 +2543,8 @@ def _fragment_masks(
     return result
 
 
-def _ids(count: int, *, like: Tensor) -> Tensor:
-    return torch.arange(count, device=like.device)
-
-
 def _prefix(counts: Tensor, width: int) -> Tensor:
-    return _ids(width, like=counts)[None, :] < counts[:, None]
+    return torch.arange(width, device=counts.device)[None, :] < counts[:, None]
 
 
 def _safe_predictions(

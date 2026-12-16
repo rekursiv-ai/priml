@@ -18,7 +18,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import field
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, cast, override
+from typing import TYPE_CHECKING, cast, override
 
 import math
 
@@ -118,15 +118,11 @@ class Cifar10TrainStep(TrainStep):
         ``pca_power`` there.
         """
 
-        @override
-        def finalize(self) -> Self:
-            if self.warmup_fraction < 0 or self.warmup_fraction >= 1:
-                raise ValueError(
-                    f"warmup_fraction must be in [0, 1); got {self.warmup_fraction}.",
-                )
-            return super().finalize()
-
     def __init__(self, config: Config) -> None:
+        if config.warmup_fraction < 0 or config.warmup_fraction >= 1:
+            raise ValueError(
+                f"warmup_fraction must be in [0, 1); got {config.warmup_fraction}.",
+            )
         if config.total_train_steps <= 0:
             raise ValueError(
                 f"total_train_steps must be positive; got {config.total_train_steps}.",
@@ -138,7 +134,7 @@ class Cifar10TrainStep(TrainStep):
             # some torch releases. Applied after the parallel strategy placed
             # the module, so it is the placed one that gets re-laid-out.
             self.model.to(memory_format=torch.channels_last)
-        self.schedule: Schedule[float] = config.schedule.make()
+        self.schedule = config.schedule.make()
         # A whitening layer is fitted from data, so it cannot be initialized in
         # the constructor -- the first training batch supplies the images.
         self._whitened = not isinstance(self.model, SpeedNet)
@@ -172,7 +168,7 @@ class Cifar10TrainStep(TrainStep):
         # unconditional there and gated here, and the counters advance on the
         # step timer either way.
         if math.isfinite(self.config.gradient_clip_norm):
-            _ = nn.utils.clip_grad_norm_(
+            nn.utils.clip_grad_norm_(
                 self.model.parameters(),
                 self.config.gradient_clip_norm,
             )
@@ -211,7 +207,7 @@ class Cifar10TrainStep(TrainStep):
     def call_eval(self, *args: object, **batch: object) -> object:
         """Return evaluation logits, optionally averaged over augmentations."""
         if args:
-            raise ValueError("Expected not args.")
+            raise ValueError("call_eval takes keyword batches only.")
         media = batch["media"]
         assert isinstance(media, Tensor)
         self.model.eval()
@@ -298,9 +294,6 @@ class Cifar10TrainStep(TrainStep):
             reduction="none",
         )
 
-    # A contract, not a class check: tests substitute counting and constant
-    # fakes, and ``nn.Module.__call__`` carries no signature of its own, so the
-    # cast is the only place the images-to-logits shape can be stated.
     @property
     def _classifier(self) -> TensorFn:
         """The model, typed as a batch of images to logits."""
@@ -343,9 +336,6 @@ class Cifar10TrainStep(TrainStep):
             yield
 
 
-# Six forward passes: the image and two one-pixel-shifted crops, each paired with its
-# horizontal mirror. Shifts come from a reflect-padded copy, so no crop introduces a
-# border the network never saw in training.
 def _tta_logits(model: TensorFn, media: Tensor) -> Tensor:
     """Average logits over the mirror pair of three overlapping crops."""
     size = media.shape[-1]

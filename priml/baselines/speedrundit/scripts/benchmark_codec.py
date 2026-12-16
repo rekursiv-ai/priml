@@ -46,9 +46,8 @@ from priml.baselines.speedrundit.latent_codec import (
 )
 from priml.baselines.speedrundit.scripts.prepare_data import (
     FIT_SAMPLE_SEED,
-    batches,
     dataset_config,
-    encode_latents,
+    encode_records,
     ensure_image_source,
     fit_sample_indices,
     image_source_identity,
@@ -67,7 +66,6 @@ if TYPE_CHECKING:
     import torch
 
     from priml.baselines.speedrundit.latent_codec import LatentCodec
-    from priml.baselines.speedrundit.scripts.prepare_data import Record
     from priml.model.ae.custom_types import Autoencoder
     from priml.model.ae.latent_norm import LatentNormalizer
 else:
@@ -302,9 +300,9 @@ def run(
     eval_records = [listed[i] for i in chosen[num_fit_images:]]
     autoencoder = config.autoencoder.make()
     if isinstance(autoencoder, torch.nn.Module):
-        _ = autoencoder.to(device)
+        autoencoder.to(device)
     fit_sample, eval_sample = (
-        _encode_all(
+        encode_records(
             autoencoder,
             listed=chosen_records,
             root=root,
@@ -390,7 +388,7 @@ def main() -> int:
     if output is None:
         print(text)
     else:
-        _ = output.write_text(text + "\n", encoding="utf-8")
+        output.write_text(text + "\n", encoding="utf-8")
     return 0
 
 
@@ -406,37 +404,6 @@ class Flags(Protocol):
     device: str
     batch_size: int
     decode: bool
-
-
-def _encode_all(
-    autoencoder: Autoencoder,
-    listed: Sequence[Record],
-    *,
-    root: Path,
-    size: int,
-    device: str,
-    batch_size: int,
-    latent_shape: tuple[int, int, int],
-    sample: bool,
-) -> Tensor:
-    """Encode records to one float32 CPU tensor."""
-    return torch.cat(
-        [
-            encode_latents(
-                autoencoder,
-                images=images,
-                device=device,
-                latent_shape=latent_shape,
-                sample=sample,
-            )
-            for _, images in batches(
-                listed,
-                root=root,
-                size=size,
-                batch_size=batch_size,
-            )
-        ],
-    )
 
 
 def _decode(

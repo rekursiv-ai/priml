@@ -118,8 +118,6 @@ def test_terminal_decision_keeps_its_own_after_values_and_score() -> None:
     head = unpack(records, 1, "8BH", 12)
     assert head == (5, 2, 2, 0, 0, 1, 1, 1, 3)
     assert unpack(records, 1, "2f2h", 22) == (8.0, 8.0, 3, 3)
-    # The final frame starts the next episode yet carries the last decision's
-    # score and terminal flag, as an exact replay's final frame does.
     assert unpack(records, 2, "8BH", 12) == (255, 0, 0, 0, 0, 0, 0, 1, 3)
     assert frame_records(two_decisions(), start=1) == records[RECORD:]
 
@@ -153,7 +151,6 @@ def test_annotations_mark_sources_probabilities_and_invalid_cells() -> None:
     stream.cells[0, 7] = torch.tensor([2, 1, 1, 0, 0, 0, 0, 0], dtype=torch.uint8)
     stream.cells[1, 7] = torch.tensor([0, 0, 0, 0, 3, 0, 0, 0], dtype=torch.uint8)
     stream.frame_marks[2] = Mark.DATA
-    # A frame's source is its least mark, so an override of slot 0 leaves it data.
     stream.frame_marks[2, [0, 99 + 22]] = Mark.OVERRIDE
     notes = annotations(stream)
     assert notes.action_marks == ["forced", "data"]
@@ -165,7 +162,6 @@ def test_annotations_mark_sources_probabilities_and_invalid_cells() -> None:
     assert reward_prob[1] is None
     assert done_prob[1] is None
     assert reward_prob[0] == pytest.approx(0.25)
-    # The first decision did not end the episode with probability 0.9.
     assert done_prob[0] == pytest.approx(0.1)
     assert notes.reward == [2, 1]
     assert notes.done == [False, True]

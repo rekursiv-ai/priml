@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from dataclasses import field
 from typing import TYPE_CHECKING, Protocol, Self, cast, override
 
@@ -18,6 +17,7 @@ from priml.baselines.oscillator.train_step import (
     FitReport,
     ForecastGeometry,
     ForecastMethod,
+    fit_with_validation,
 )
 from priml.loss.simple_loss import SimpleLoss, mse
 from priml.model.custom_types import ChannelsIn, ChannelsOut, propagate_attr
@@ -256,7 +256,7 @@ class NeuralForecast:
         @property
         def seq_len(self) -> int:
             """Observed timesteps, owned by the model config."""
-            return int(self.step.model.seq_len)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+            return self.step.model.seq_len
 
         @seq_len.setter
         def seq_len(self, value: int) -> None:
@@ -265,7 +265,7 @@ class NeuralForecast:
         @property
         def pred_len(self) -> int:
             """Future timesteps, owned by the model config."""
-            return int(self.step.model.pred_len)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+            return self.step.model.pred_len
 
         @pred_len.setter
         def pred_len(self, value: int) -> None:
@@ -337,51 +337,32 @@ class NeuralForecast:
                 STATE_CHANNELS,
             ) or windows.label.shape[1:] != (cfg.pred_len, STATE_CHANNELS):
                 raise ValueError("Data does not match the history network geometry.")
-        self.mean, self.scale = train.channel_stats()
-        generator = torch.Generator().manual_seed(cfg.sample_seed)
-        best_loss, best_update, best_attempt = math.inf, 0, 0
-        best_state: TrainStep.StateDict | None = None
-        for _ in range(cfg.updates * cfg.step.accumulate_grad_batches):
-            indices = torch.randint(
-                len(train.media),
-                (cfg.batch_size,),
-                generator=generator,
+        mean, scale = self.mean, self.scale = train.channel_stats()
+        try:
+            chosen = fit_with_validation(
+                self.step,
+                media=train.media,
+                label=train.label,
+                validation=(validation.media, validation.label),
+                normalize=lambda x: (x - mean) / scale,
+                unscale=scale,
+                predict=self.predict,
+                batch_size=cfg.batch_size,
+                sample_seed=cfg.sample_seed,
+                updates=cfg.updates,
+                validation_every=cfg.validation_every,
             )
-            self.step.train_step(
-                **self.step.preprocess_batch(
-                    {
-                        "media": (train.media[indices] - self.mean) / self.scale,
-                        "label": (train.label[indices] - self.mean) / self.scale,
-                    },
-                ),
-            )
-            update = self.step.global_step
-            if not self.step.accumulation_steps and (
-                update % cfg.validation_every == 0 or update == cfg.updates
-            ):
-                loss = float(
-                    ((self.predict(validation.media) - validation.label) / self.scale)
-                    .square()
-                    .mean(),
-                )
-                if math.isfinite(loss) and loss < best_loss:
-                    best_loss = loss
-                    best_update = update - self.step.skipped_steps
-                    best_attempt = update
-                    best_state = deepcopy(self.step.state_dict())
-        if best_state is None:
+        except ValueError:
             self.mean = self.scale = None
-            raise ValueError("No finite validation checkpoint was found.")
-        attempts, skipped = self.step.global_step, self.step.skipped_steps
-        self.step.load_state_dict(best_state)
+            raise
         return {
-            "updates": attempts - skipped,
-            "attempted_updates": attempts,
-            "skipped_updates": skipped,
-            "best_attempt": best_attempt,
-            "best_update": best_update,
+            "updates": chosen.attempts - chosen.skipped,
+            "attempted_updates": chosen.attempts,
+            "skipped_updates": chosen.skipped,
+            "best_attempt": chosen.attempt,
+            "best_update": chosen.update,
             "pretrain_updates": 0,
-            "validation_scaled_mse": best_loss,
+            "validation_scaled_mse": chosen.loss,
         }
 
     def predict(self, media: Tensor) -> Tensor:

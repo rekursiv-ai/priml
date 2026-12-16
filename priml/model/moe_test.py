@@ -13,7 +13,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 from typing import Final, Literal, cast, override
-from unittest import mock
 
 import re
 
@@ -91,15 +90,14 @@ def test_sigmoid_router_rejects_groups_it_cannot_form(
     topk_group: int,
     message: str,
 ) -> None:
-    config = SigmoidRouter.Config(
-        channels_in=4,
-        num_experts=8,
-        top_k=1,
-        n_group=n_group,
-        topk_group=topk_group,
-    )
     with pytest.raises(ValueError, match=message):
-        config.make()
+        SigmoidRouter.Config(
+            channels_in=4,
+            num_experts=8,
+            top_k=1,
+            n_group=n_group,
+            topk_group=topk_group,
+        ).make()
 
 
 def test_sigmoid_router_reset_zeroes_the_correction_bias() -> None:
@@ -200,11 +198,9 @@ def test_moe_dispatch_forwards_expert_kwargs():
     weights = torch.tensor([[0.25, 0.75], [0.5, 0.5], [0.75, 0.25]])
     indices = torch.tensor([[0, 1], [1, 0], [0, 1]])
 
-    with mock.patch.object(torch, "arange", wraps=torch.arange) as arange:
-        result = model._dispatch_routed(x, weights, indices, 3, scale=3)
+    result = model._dispatch_routed(x, weights, indices, 3, scale=3)
 
     assert torch.equal(result, torch.full((3, 2), 3.0))
-    arange.assert_called_once_with(3, device=x.device)
 
 
 def test_moe_aux_loss_is_public_and_clears_on_eval() -> None:
@@ -228,7 +224,7 @@ def test_moe_preserves_explicit_expert_shard(
     expert = SwiGLU.Config()
     expert.shard = shard
     config.expert = expert
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalize()
     assert isinstance(finalized.expert, SwiGLU.Config)
     assert finalized.expert.shard == shard
 
@@ -253,27 +249,23 @@ def test_load_balance_loss_allocates_on_logits_device_and_dtype():
     indices = torch.tensor([[0, 2], [1, 3]])
     default_dtype = torch.get_default_dtype()
     try:
+        # A buffer built at the default dtype would promote the loss to float64.
         torch.set_default_dtype(torch.float64)
-        with (
-            mock.patch.object(torch, "zeros", wraps=torch.zeros) as zeros,
-            mock.patch.object(torch, "ones", wraps=torch.ones) as ones,
-        ):
-            loss = model._load_balance_loss(logits, indices)
+        loss = model._load_balance_loss(logits, indices)
     finally:
         torch.set_default_dtype(default_dtype)
 
     assert loss.dtype == torch.float32
-    zeros.assert_called_once_with(4, device=logits.device, dtype=logits.dtype)
-    ones.assert_any_call(2, device=logits.device, dtype=logits.dtype)
+    on_meta = model._load_balance_loss(logits.to("meta"), indices.to("meta"))
+    assert on_meta.device.type == "meta"
 
 
 def test_load_balance_loss_uses_expert_frequency_and_mean_probability():
-    config = MoE.Config(
+    model = MoE.Config(
         channels_in=3,
         aux_loss_weight=0.25,
         router=SoftmaxRouter.Config(num_experts=4, top_k=2),
-    )
-    model = config.make()
+    ).make()
     logits = torch.tensor(
         [[3.0, 0.0, -1.0, 2.0], [0.0, 2.0, 1.0, -2.0], [1.0, 0.0, 3.0, -1.0]],
     )
@@ -304,8 +296,7 @@ def test_moe_forward_accepts_messages_and_rejects_positional_extras():
 
 
 def test_moe_channels_infer():
-    cfg = MoE.Config(channels_in=64).finalize()
-    assert cfg.channels_out == 64
+    assert MoE.Config(channels_in=64).finalize().channels_out == 64
 
 
 def test_sort_dispatch_matches_mask_reference():
@@ -320,7 +311,6 @@ def test_sort_dispatch_matches_mask_reference():
     with torch.no_grad():
         fast = m(x)
 
-    # Reference: explicit per-expert mask loop.
     x_flat = x.reshape(-1, 32)
     with torch.no_grad():
         weights, indices, _ = m.router(x_flat)
@@ -334,7 +324,7 @@ def test_sort_dispatch_matches_mask_reference():
         with torch.no_grad():
             ref[using] += w_e * m.experts[e](x_flat[using])
     ref = ref.reshape(x.shape)
-    assert torch.allclose(fast, ref, atol=1e-6, rtol=1e-5)
+    assert torch.equal(fast, ref)
 
 
 def test_sigmoid_routing_shared_experts_and_bias():
@@ -344,12 +334,10 @@ def test_sigmoid_routing_shared_experts_and_bias():
         router=SigmoidRouter.Config(num_experts=8, top_k=2, routed_scaling_factor=2.5),
         num_shared_experts=1,
     ).make()
-    # The slot is typed by what MoE needs of a router; this test built the
-    # concrete one, so narrow back to inspect its own fields.
     router = m.router
     assert isinstance(router, SigmoidRouter)
     assert router.scoring_func == "sigmoid"
-    assert router.norm_topk_prob is True  # auto-enabled for sigmoid.
+    assert router.norm_topk_prob is True
     assert router.e_score_correction_bias is not None
     assert len(m.shared_experts) == 1
     x = torch.randn(2, 4, 32)
@@ -448,7 +436,7 @@ def test_group_topk_masks_inactive_groups():
     assert bias is not None
     with torch.no_grad():
         bias.zero_()
-        bias[0] = 1e3  # Pin group 0 (experts 0-3)
+        bias[0] = 1e3
     x = torch.randn(8, 32)
     _, indices, _ = m.router(x)
     assert ((indices >= 0) & (indices < 4)).all()
@@ -480,21 +468,30 @@ def test_group_topk_uses_the_two_largest_scores_per_group():
 
 
 def test_router_config_pprint() -> None:
-    config = SoftmaxRouter.Config(channels_in=4, num_experts=2, top_k=1)
-    assert_pprint_golden(test_file=__file__, name="router", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="router",
+        config=SoftmaxRouter.Config(channels_in=4, num_experts=2, top_k=1),
+    )
 
 
 def test_sigmoid_router_config_pprint() -> None:
-    config = SigmoidRouter.Config(channels_in=4, num_experts=2, top_k=1)
-    assert_pprint_golden(test_file=__file__, name="sigmoid_router", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="sigmoid_router",
+        config=SigmoidRouter.Config(channels_in=4, num_experts=2, top_k=1),
+    )
 
 
 def test_moe_config_pprint() -> None:
-    config = MoE.Config(
-        channels_in=4,
-        router=SoftmaxRouter.Config(num_experts=2, top_k=1),
+    assert_pprint_golden(
+        test_file=__file__,
+        name="moe",
+        config=MoE.Config(
+            channels_in=4,
+            router=SoftmaxRouter.Config(num_experts=2, top_k=1),
+        ),
     )
-    assert_pprint_golden(test_file=__file__, name="moe", config=config)
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
@@ -515,12 +512,6 @@ def test_router_bfb(device: str) -> None:
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
 def test_moe_bfb(device: str) -> None:
-    """Regenerate with ``--regenerate-b4b`` against this canonical sidecar.
-
-    Args:
-      device: Device on which to run the golden comparison.
-
-    """
     assert_bfb_against_golden(
         golden_dir=_CWD / "testdata",
         golden_name="moe",
@@ -551,8 +542,7 @@ def test_moe_bfb(device: str) -> None:
 def test_router_is_placed_and_traces(config: Router.Config) -> None:
     module = config.make()
     inputs = torch.randn(3, 8, requires_grad=True)
-    traced = cost(config, inputs)
-    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(module, inputs, _first_tensor)
 
 
@@ -567,8 +557,7 @@ def test_moe_is_placed_and_traces() -> None:
     expert.round_to = 1
     module = config.make()
     inputs = torch.randn(2, 3, 4, requires_grad=True)
-    traced = cost(config, inputs)
-    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(
         module,
         inputs,
@@ -672,7 +661,7 @@ def test_sigmoid_router_limits_top_k_by_the_groups_it_keeps(
     config.top_k = top_k
     config.n_group = n_group
     with pytest.raises(ValueError, match=message):
-        config.finalize()
+        config.make()
 
 
 def test_sigmoid_router_accepts_top_k_equal_to_the_eligible_experts() -> None:
@@ -680,7 +669,7 @@ def test_sigmoid_router_accepts_top_k_equal_to_the_eligible_experts() -> None:
     config.channels_in = 4
     config.top_k = 4
     config.n_group = 2
-    assert config.finalize().top_k == 4
+    assert config.make().top_k == 4
 
 
 def _with_a_closed_gate(module: torch.nn.Module, value: object) -> Tensor:

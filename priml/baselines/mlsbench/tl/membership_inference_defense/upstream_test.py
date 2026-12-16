@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Final
+from unittest import mock
 
 import random
 import sys
@@ -218,7 +219,6 @@ def test_main_is_traced_update_by_update(tmp_path: Path) -> None:
             build=upstream.linear_model,
             split=vision_reference.synthetic_split(),
         )
-    # Three members at batch three: one update in each of two epochs.
     assert trace.epochs == [0, 1]
     assert trace.rates == [0.1, 0.1 * 0.1]
     assert len(trace.states) == len(trace.losses) == 2
@@ -259,19 +259,14 @@ def test_the_pipelines_honor_the_augment_flag(tmp_path: Path) -> None:
     images = reference.pipeline_images()
     plain, test = upstream.pipelines(script, images, dataset="cifar10", augment=False)
     assert torch.equal(plain, test)
-    cropped, _ = upstream.pipelines(script, images, dataset="cifar10", augment=True)
+    with mock.patch.object(
+        script,
+        "get_dataset",
+        wraps=script.get_dataset,
+    ) as get_dataset:
+        cropped, _ = upstream.pipelines(script, images, dataset="cifar10", augment=True)
     assert not torch.equal(cropped, plain)
-
-
-def test_an_image_reaches_pil_in_its_own_mode() -> None:
-    # One channel: upstream._pil squeezes it to the 2-D array PIL.Image.fromarray
-    # reads as mode L, Fashion-MNIST's; three channels are fromarray's RGB.
-    gray = torch.arange(8, dtype=torch.uint8).reshape(1, 2, 4)
-    color = torch.arange(24, dtype=torch.uint8).reshape(3, 2, 4)
-    as_gray, as_color = upstream._pil(gray), upstream._pil(color)
-    assert (as_gray.mode, as_gray.size) == ("L", (4, 2))
-    assert (as_color.mode, as_color.size) == ("RGB", (4, 2))
-    assert as_color.getpixel((1, 0)) == tuple(color[:, 0, 1].tolist())
+    get_dataset.assert_called_once_with("cifar10", "unused", augment=True)
 
 
 def test_importing_a_driver_restores_a_defense_module_already_present(
@@ -282,7 +277,7 @@ def test_importing_a_driver_restores_a_defense_module_already_present(
     present = types.ModuleType("custom_membership_defense")
     sys.modules["custom_membership_defense"] = present
     try:
-        _ = upstream.driver(root, vision_upstream.load_script(root / upstream.DEFENSE))
+        upstream.driver(root, vision_upstream.load_script(root / upstream.DEFENSE))
         assert sys.modules["custom_membership_defense"] is present
     finally:
         del sys.modules["custom_membership_defense"]

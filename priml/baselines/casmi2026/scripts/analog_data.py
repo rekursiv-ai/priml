@@ -11,8 +11,6 @@ from typing import TYPE_CHECKING, Final, cast
 import hashlib
 import tempfile
 
-from treekle import from_plain
-
 from priml.baselines.casmi2026.isolated import (
     IDENTITY_RDKIT,
     AnalogRecord,
@@ -159,21 +157,23 @@ def prepare_analog(input_path: Path, *, output: Path, version: str) -> None:
         np.save(destination / f"{name}_off.npy", values)
     for values in fixed.values():
         values.flush()
-    manifest: dict[str, object] = {
-        "format_version": 1,
-        "rdkit": version,
-        "numpy": np.__version__,
-        "rows": row_index,
-        "inputs": input_digests([input_path]),
-        "generator": source_digests(
-            (
-                _THIS,
-                _THIS.with_name("rdkit_backend.py"),
-                _THIS.parent.parent / "chemistry.py",
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "rdkit": version,
+            "numpy": np.__version__,
+            "rows": row_index,
+            "inputs": input_digests([input_path]),
+            "generator": source_digests(
+                (
+                    _THIS,
+                    _THIS.with_name("rdkit_backend.py"),
+                    _THIS.parent.parent / "chemistry.py",
+                ),
             ),
-        ),
-    }
-    write_manifest(destination, manifest)
+        },
+    )
 
 
 class AnalogChemistry:
@@ -263,9 +263,9 @@ class AnalogChemistry:
                     canonical_neighbors: list[list[int]] = [
                         [] for _ in range(len(graph.elements))
                     ]
-                    for left, right in from_plain(
-                        cast(object, graph.bonds.tolist()),
-                        list[tuple[int, int]],
+                    for left, right in cast(
+                        Sequence[Sequence[int]],
+                        graph.bonds.tolist(),
                     ):
                         canonical_neighbors[left].append(right)
                         canonical_neighbors[right].append(left)

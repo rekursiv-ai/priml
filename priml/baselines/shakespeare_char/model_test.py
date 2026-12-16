@@ -46,9 +46,7 @@ def tiny_model() -> NanoGpt.Config:
 
 
 def _block() -> Block.Config:
-    config = tiny_model().copy_tree().finalize().block
-    config.attn.num_heads = HEADS
-    return config
+    return tiny_model().copy_tree().finalize().block
 
 
 @pytest.mark.parametrize(
@@ -136,7 +134,7 @@ def test_initialization_and_forward_match_the_golden() -> None:
     nanoGPT.
     """
     with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
-        _ = torch.manual_seed(42)
+        torch.manual_seed(42)
         model = tiny_model().make().eval()
         record = {name: p.detach().clone() for name, p in model.named_parameters()}
         with torch.inference_mode():
@@ -146,7 +144,7 @@ def test_initialization_and_forward_match_the_golden() -> None:
 
 def test_the_golden_detects_a_one_ulp_change() -> None:
     with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
-        _ = torch.manual_seed(42)
+        torch.manual_seed(42)
         model = tiny_model().make().eval()
         record = {name: p.detach().clone() for name, p in model.named_parameters()}
         with torch.inference_mode():
@@ -164,7 +162,7 @@ def test_initialization_is_gpt2_s() -> None:
     config = NanoGpt.Config(max_seq_len=8, channels_in=64)
     config.block.attn.num_heads = 4
     with torch.random.fork_rng(devices=[]):
-        _ = torch.manual_seed(0)
+        torch.manual_seed(0)
         model = config.make()
     projections = [
         p for n, p in model.named_parameters() if n.endswith("proj_out.weight")

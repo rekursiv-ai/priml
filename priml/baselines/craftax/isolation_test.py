@@ -96,16 +96,14 @@ def test_every_public_name_is_read_inside_the_package() -> None:
 # Both tests read them; whichever runs first blanks them.
 @cache
 def _sources() -> dict[Path, str]:
-    """Return every source of the package, as :func:`_code`."""
+    """Return every source with its comments and non-f-strings blanked."""
     return {
-        path: _code(path.read_text(encoding="utf-8"))
+        path: _PROSE.sub(
+            lambda match: match.group("fstring") or " ",
+            path.read_text(encoding="utf-8"),
+        )
         for path in sorted(_CWD.rglob("*.py"))
     }
-
-
-def _code(source: str) -> str:
-    """Blank ``source``'s comments and strings; an f-string stays, for its fields."""
-    return _PROSE.sub(lambda match: match.group("fstring") or " ", source)
 
 
 # Every character ``\w`` does not match becomes a space, which ``split`` drops: the

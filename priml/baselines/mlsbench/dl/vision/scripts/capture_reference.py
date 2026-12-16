@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, cast
 
 import argparse
+import functools
 import io
 import tempfile
 
@@ -88,25 +89,117 @@ def main() -> int:
     """Capture and compare; return the process exit code.
 
     Returns:
-      code: 0 when every comparison is exact and the goldens were written, 1
-        when any comparison differs.
+      code: As :func:`run`.
 
     """
-    parser = argparse.ArgumentParser(
-        description=__doc__.split("\n", 2)[2] if __doc__ else None,
+    flags = cast(Flags, parser(__doc__).parse_args())
+    return run(functools.partial(capture, flags.root), flags.out, write=write_goldens)
+
+
+class Flags(Protocol):
+    """A capture's parsed command-line flags."""
+
+    root: Path
+    out: Path
+
+
+def parser(doc: str | None) -> argparse.ArgumentParser:
+    """Return a capture's parser of ``--root`` and ``--out``.
+
+    Args:
+      doc: The script's docstring; all but its first two lines describe it.
+
+    Returns:
+      parser: Ready for the script's own flags, if any.
+
+    """
+    parsed = argparse.ArgumentParser(
+        description=None if doc is None else doc.split("\n", 2)[2],
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    _add_arguments(parser)
-    flags = cast(_Flags, parser.parse_args())
+    parsed.add_argument(
+        "--root",
+        type=Path,
+        required=True,
+        help="Clone of the benchmark at the pinned commit.",
+    )
+    parsed.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="The testdata directory the goldens are written to.",
+    )
+    return parsed
+
+
+def run(
+    capture: Callable[[Path], reference.Captured],
+    out: Path,
+    *,
+    write: Callable[[Path, reference.Captured], None],
+) -> int:
+    """Capture and compare, and write the goldens if every comparison is exact.
+
+    Args:
+      capture: Runs both sides, given a scratch directory.
+      out: The ``testdata`` directory.
+      write: Writes the captured values under ``out``.
+
+    Returns:
+      code: 0 when the goldens were written; 1 when any comparison differs or
+        a golden exceeds :data:`CEILING`, and nothing was written.
+
+    """
     with tempfile.TemporaryDirectory(prefix="capture-reference-") as scratch:
-        captured = capture(flags.root, Path(scratch))
+        captured = capture(Path(scratch))
     if captured.report:
         print("\n".join(captured.report))
         print(f"{len(captured.report)} mismatches; nothing written.")
         return 1
-    write_goldens(flags.out, captured)
-    print(f"0 mismatches; wrote {len(captured.record)} values to {flags.out}.")
+    try:
+        write(out, captured)
+    except ValueError as error:
+        print(error)
+        return 1
+    print(f"0 mismatches; wrote {len(captured.record)} values to {out}.")
     return 0
+
+
+def write_split(out: Path, captured: reference.Captured) -> None:
+    """Split the values into ``reference.pt`` and ``reference_settings.pt``.
+
+    ``reference_settings.pt`` holds every ``settings/`` key.
+
+    Args:
+      out: The ``testdata`` directory.
+      captured: A task's capture.
+
+    """
+    write_records(
+        out,
+        {
+            "reference.pt": {
+                k: v
+                for k, v in captured.record.items()
+                if not k.startswith("settings/")
+            },
+            "reference_settings.pt": {
+                k: v for k, v in captured.record.items() if k.startswith("settings/")
+            },
+        },
+    )
+
+
+def write_with_sites(out: Path, captured: reference.Captured) -> None:
+    """Write every value to ``reference.pt`` and the draw counts beside it.
+
+    Args:
+      out: The ``testdata`` directory.
+      captured: A task's capture.
+
+    """
+    write_records(out, {"reference.pt": captured.record})
+    write_sites(out, captured.sites)
 
 
 def capture(root: Path, scratch: Path) -> reference.Captured:
@@ -406,24 +499,30 @@ def write_sites(out: Path, sites: Mapping[str, Mapping[str, int]]) -> None:
 def check_sites(
     upstream_sites: dict[str, int],
     port_sites: dict[str, int],
+    *,
+    required: tuple[Sequence[str], Sequence[str]] = (REQUIRED_UPSTREAM, REQUIRED_PORT),
+    prefix: str = "",
 ) -> list[str]:
     """Report every required random call site that a run did not reach.
 
     Args:
       upstream_sites: The reference's draw counts.
       port_sites: The port's draw counts.
+      required: The task's sites each side must reach: the reference's, then
+        the port's.
+      prefix: Put before every line.
 
     Returns:
       report: One line per required site a side never drew from.
 
     """
     return [
-        f"{side}: random call site {site} was never reached"
-        for side, counts, required in (
-            ("reference", upstream_sites, REQUIRED_UPSTREAM),
-            ("port", port_sites, REQUIRED_PORT),
+        f"{prefix}{side}: random call site {site} was never reached"
+        for side, counts, sites in (
+            ("reference", upstream_sites, required[0]),
+            ("port", port_sites, required[1]),
         )
-        for site in required
+        for site in sites
         if not any(key.startswith(site) and count for key, count in counts.items())
     ]
 
@@ -449,14 +548,14 @@ def assert_sites_reached(
     directory: Path,
     *,
     port: Callable[[], dict[str, int]],
-    check: Callable[[dict[str, int], dict[str, int]], list[str]] = check_sites,
+    required: tuple[Sequence[str], Sequence[str]] = (REQUIRED_UPSTREAM, REQUIRED_PORT),
 ) -> None:
     """Require both stored sides to reach every site, and the port to replay its side.
 
     Args:
       directory: The ``testdata`` directory holding ``reference_sites.txt``.
       port: Runs the port and returns its draw counts.
-      check: The task's ``check_sites``, over the reference's and the port's.
+      required: As :func:`check_sites`.
 
     Raises:
       AssertionError: A stored side misses a required site, or the port's
@@ -464,7 +563,7 @@ def assert_sites_reached(
 
     """
     sides = read_sites(directory)
-    report = check(sides["reference"], sides["port"])
+    report = check_sites(sides["reference"], sides["port"], required=required)
     if report:
         raise AssertionError("\n".join(report))
     drawn = port()
@@ -611,7 +710,7 @@ def compare_lockstep(
     report: list[str] = []
     for name, (_, theirs) in lockstep.items():
         ours: list[dict[str, Tensor]] = []
-        _ = run(name, states=ours)
+        run(name, states=ours)
         if len(ours) != len(theirs):
             report.append(f"lockstep/{name}: {len(ours)} updates against {len(theirs)}")
         # Not strict: a count mismatch is reported above, and the updates both
@@ -659,29 +758,6 @@ def _flat(batches: Sequence[dict[str, Tensor]]) -> dict[str, Tensor]:
         for index, batch in enumerate(batches)
         for key, value in batch.items()
     }
-
-
-class _Flags(Protocol):
-    """Parsed command-line flags."""
-
-    root: Path
-    out: Path
-
-
-def _add_arguments(parser: argparse.ArgumentParser) -> None:
-    """Register flags on ``parser``."""
-    parser.add_argument(
-        "--root",
-        type=Path,
-        required=True,
-        help="Clone of the benchmark at the pinned commit.",
-    )
-    parser.add_argument(
-        "--out",
-        type=Path,
-        required=True,
-        help="The testdata directory the goldens are written to.",
-    )
 
 
 if __name__ == "__main__":

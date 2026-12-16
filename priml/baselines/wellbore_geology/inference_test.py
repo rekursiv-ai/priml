@@ -216,7 +216,6 @@ def test_builder_expands_bins_into_physical_rows_sidecars_and_lookups() -> None:
     config.smoothing.blend = 0
     config.diagnostic_names = ("geo_nbr_distance",)
     builder = config.make()
-    # Suffix rows 0 to 5 read bins 2, 2, 3, 3, 4 and 4; row 6 repeats bin 4.
     bins = np.asarray([[9, 9, 1, 2, 3, 9], [9, 9, 4, 5, 6, 9]], dtype=np.float32)
     metadata: list[dict[str, object]] = [
         {
@@ -238,7 +237,6 @@ def test_builder_expands_bins_into_physical_rows_sidecars_and_lookups() -> None:
         )
         for well in ("bravo", "alpha")
     }
-    # Gamma is twice the depth less 1900 on both curves, which stop at 1110.
     curves = {
         well: RawWell(
             well_id=well,
@@ -281,7 +279,6 @@ def test_builder_expands_bins_into_physical_rows_sidecars_and_lookups() -> None:
             "geo_nbr_distance",
             np.concatenate([np.arange(4, 9), np.arange(4, 11)]).astype(np.float32) / 16,
         ),
-        # Depths beyond 1110 lie past the curve and look up nothing.
         ("pred_lookup_GR", np.where(physical <= 1110, 2 * physical - 1900, np.nan)),
         ("PF_lookup_GR", 2 * particle - 1900),
         ("geo_prior_lookup_GR", 2 * (anchor + 2) - 1900),
@@ -321,7 +318,6 @@ def test_repeats_average_each_row_keep_the_first_sidecars_and_look_up_again() ->
         for well in ("bravo", "alpha")
     }
     averaged = _small_builder().make().average_repeats(tables, curves=curves, repeats=3)
-    # Each row's three shifts -1, 0 and 4 average to 1.
     assert averaged.rows.well_ids == ("bravo", "alpha")
     np.testing.assert_array_equal(averaged.rows.submit_indices, [4, 5])
     tvt = np.asarray([1001, 1099], dtype=np.float32)
@@ -359,8 +355,6 @@ def test_distance_summary_repeats_each_wells_tenth_percentile() -> None:
         },
     )
     summary = _small_builder().make().summarize_distance(table)
-    # Well a's tenth percentile lies 0.4 of the way from 0 to 1; b keeps its one
-    # finite distance and c has none.
     np.testing.assert_array_equal(
         summary.diagnostics["geo_nbr_distance_q10"],
         np.asarray([0.4] * 5 + [5] * 2 + [nan], dtype=np.float32),
@@ -594,8 +588,6 @@ def test_gamma_lookup_keeps_tied_depths_in_row_order_and_includes_curve_ends() -
         reference_gamma=np.arange(17, dtype=np.float64) * 10,
     )
     result = _small_builder().make().lookup_gamma(table, curves={"well": curve})
-    # Interpolation at a repeated depth returns the gamma of the last tied row.
-    # The shallowest and deepest curve rows, 4 and 20, read their own gamma.
     assert result.diagnostics["pred_lookup_GR"].tolist() == [60, 160, 0]
 
 
@@ -605,8 +597,6 @@ def test_surface_smoothing_fits_local_lines_and_end_windows(window: int) -> None
     height = np.arange(9, dtype=np.float32) / 4 - 100
     config = SurfaceSmoothing.Config(window=window, blend=0.5)
     frame = config.make()(_well_rows(raw, height=height))
-    # Interior rows average five neighbors; the first and last two rows evaluate the
-    # least-squares line through the five end rows.
     np.testing.assert_array_equal(
         frame.diagnostics["TVT_sg_surface"],
         np.asarray([4, 4, 4, 6, 4, 6, 12, 20, 28], dtype=np.float32) + 1000,
@@ -633,7 +623,6 @@ def test_surface_window_shrinks_to_the_longest_odd_well_prefix(rows: int) -> Non
         _well_rows(raw, height=np.zeros(rows, dtype=np.float32)),
     )
     smoothed = frame.diagnostics["TVT_sg_surface"]
-    # The first nine rows fit one line: mean 80 / 9, slope 8 / 3 per row.
     np.testing.assert_array_equal(
         smoothed[:5],
         np.asarray([(24 * row - 16) / 9 for row in range(5)], dtype=np.float32),
@@ -895,25 +884,18 @@ def test_diagnostic_means_skip_missing_values_and_round_once_in_their_precision(
     np.testing.assert_array_equal(actual, mean, strict=True)
 
 
-def _cast_diagnostics(
-    frame: PredictionTable,
-    dtype: type[np.float32 | np.float64],
-) -> dict[str, NDArray[np.float32] | NDArray[np.float64]]:
-    """Every diagnostic column of ``frame`` cast to ``dtype``."""
-    cast_to: dict[str, NDArray[np.float32] | NDArray[np.float64]] = {}
-    for key, values in frame.diagnostics.items():
-        cast_to[key] = (
-            values.astype(np.float32)
-            if dtype is np.float32
-            else values.astype(np.float64)
-        )
-    return cast_to
-
-
 def test_ensemble_gates_float32_and_float64_diagnostics_at_strict_bounds() -> None:
     for dtype in (np.float32, np.float64):
         frames = {
-            name: replace(frame, diagnostics=_cast_diagnostics(frame, dtype))
+            name: replace(
+                frame,
+                diagnostics={
+                    key: values.astype(np.float32)
+                    if dtype is np.float32
+                    else values.astype(np.float64)
+                    for key, values in frame.diagnostics.items()
+                },
+            )
             for name, frame in tables().items()
         }
         final = TableBlend.Config().make()(frames).final
@@ -953,6 +935,7 @@ def test_blend_keeps_the_complete_template_strings_and_column_order(
     )
     blended = TableBlend.Config().make()(frames)
     assert blended.strings == ordered_table(frames["0801_V2"]).strings
+    assert blended.diagnostics.keys() == template.diagnostics.keys()
     assert blended.column_order == (*columns, "final_pred")
 
 

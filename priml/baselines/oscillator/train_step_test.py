@@ -17,6 +17,8 @@ from priml.baselines.oscillator.train_step import (
     DLinearForecast,
     FitReport,
     RidgeCorrection,
+    Selection,
+    fit_with_validation,
 )
 from priml.train.custom_types import TrainStepOutput
 
@@ -113,6 +115,48 @@ def test_fit_restores_best_weights_and_checks_the_final_update(
             synthetic=synthetic,
             simulator=data.cheap,
         )
+
+
+def test_validation_keeps_the_first_best_checkpoint_and_counts_skips(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = exp_smoke().copy_tree().finalize()
+    assert isinstance(cfg.method, DLinearForecast.Config)
+    train, validation, _, _ = _splits(cfg.data)
+    step = cfg.method.make().step
+    step.timer_step.global_count = 1  # An update taken before the call.
+
+    def scripted_update(**batch: object) -> None:
+        del batch
+        step.timer_step.global_count += 1
+        if step.global_step == 4:
+            step.skipped_steps += 1
+
+    errors = iter([2.0, 1.0, 1.0, 3.0])
+    states: dict[int, int] = {}
+
+    def predict(media: Tensor) -> Tensor:
+        del media
+        states[step.global_step] = step.skipped_steps
+        return validation.label + next(errors)
+
+    monkeypatch.setattr(step, "train_step", scripted_update)
+    chosen = fit_with_validation(
+        step,
+        media=train.media,
+        label=train.label,
+        validation=(validation.media, validation.label),
+        normalize=lambda x: x,
+        unscale=torch.ones(()),
+        predict=predict,
+        batch_size=cfg.method.batch_size,
+        sample_seed=cfg.method.sample_seed,
+        updates=7,
+        validation_every=2,
+    )
+    assert states == {3: 0, 5: 1, 7: 1, 8: 1}
+    assert chosen == Selection(loss=1.0, attempt=5, update=4, attempts=8, skipped=1)
+    assert (step.global_step, step.skipped_steps) == (5, 1)
 
 
 @pytest.mark.parametrize("pretrain_updates", [0, 1])

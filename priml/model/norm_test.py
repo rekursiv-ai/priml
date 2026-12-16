@@ -153,7 +153,6 @@ def test_centered_rmsnorm():
     x = torch.randn(2, 8, 64)
     out = m(x)
     assert out.shape == (2, 8, 64)
-    # Weight starts at zeros → effective scale is (1 + 0) = 1.
     assert torch.allclose(m.weight, torch.zeros(64))
 
 
@@ -165,6 +164,10 @@ def test_centered_rmsnorm_identity_at_init():
     x_f32 = x.float()
     expected = x_f32 * torch.rsqrt(x_f32.pow(2).mean(-1, keepdim=True) + 1e-6)
     assert torch.allclose(out.float(), expected, atol=1e-5)
+
+
+def test_centered_rmsnorm_preserves_the_spatial_grid() -> None:
+    assert CenteredRMSNorm.Config(4).output_grid((2, 3)) == (2, 3)
 
 
 def test_centered_rmsnorm_reset_parameters_restores_zero_scale() -> None:
@@ -252,7 +255,6 @@ def test_after_warmup_the_correction_engages() -> None:
     warm.train()
     cold.train()
     torch.manual_seed(2)
-    # A batch far from the running estimate, so the correction has work to do.
     batch = torch.randn(64, 4) * 4.0 + 2.0
     assert not torch.allclose(warm(batch), cold(batch), atol=1e-3)
 
@@ -299,21 +301,15 @@ def test_warm_correction_clips_both_ratio_bounds_and_signed_drift_exactly() -> N
 
 
 def test_the_correction_is_bounded() -> None:
-    # Unbounded, a single outlying batch would move the normalization
-    # arbitrarily far, which is what the clipping exists to prevent.
     layer = _norm(warmup_steps=0, max_ratio=1.0, max_drift=0.0)
     layer.train()
     torch.manual_seed(3)
     batch = torch.randn(64, 4) * 50.0
-    # With both bounds collapsed the correction is the identity, so this is
-    # plain batch normalization again.
     expected = (batch - batch.mean(0)) / (batch.var(0, unbiased=False) + 1e-3).sqrt()
     assert torch.allclose(layer(batch), expected, atol=1e-5)
 
 
 def test_evaluation_uses_the_running_statistics() -> None:
-    # The mode difference is the whole problem batch renormalization solves:
-    # eval must not depend on whatever else is in the batch.
     layer = _norm()
     layer.train()
     torch.manual_seed(4)
@@ -337,7 +333,6 @@ def test_the_running_statistics_track_the_data() -> None:
 
 
 def test_the_statistics_are_buffers_not_parameters() -> None:
-    # An optimizer stepping a running estimate would be a silent disaster.
     layer = _norm()
     names = {name for name, _ in layer.named_parameters()}
     assert names == {"weight", "bias"}
@@ -485,51 +480,70 @@ def test_norm_infers_the_missing_width_and_rejects_unequal_widths(
     config = config.copy_tree()
     assert isinstance(config, ChannelsInOutConfig)
     config.channels_out = 8
-    finalized = config.copy_tree().finalize()
-    assert finalized.channels_in == 8
+    assert config.finalized().channels_in == 8
     config.channels_in = 4
     with pytest.raises(ValueError, match="channels_in=4 must equal channels_out=8"):
         config.make()
 
 
 def test_rms_norm_config_pprint() -> None:
-    config = RMSNorm.Config(4)
-    assert_pprint_golden(test_file=__file__, name="rms_norm", config=config)
+    assert_pprint_golden(test_file=__file__, name="rms_norm", config=RMSNorm.Config(4))
 
 
 def test_centered_rms_norm_config_pprint() -> None:
-    config = CenteredRMSNorm.Config(4)
-    assert_pprint_golden(test_file=__file__, name="centered_rms_norm", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="centered_rms_norm",
+        config=CenteredRMSNorm.Config(4),
+    )
 
 
 def test_layer_norm_config_pprint() -> None:
-    config = LayerNorm.Config(4)
-    assert_pprint_golden(test_file=__file__, name="layer_norm", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="layer_norm",
+        config=LayerNorm.Config(4),
+    )
 
 
 def test_batch_norm_config_pprint() -> None:
-    config = BatchNorm.Config(4)
-    assert_pprint_golden(test_file=__file__, name="batch_norm", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="batch_norm",
+        config=BatchNorm.Config(4),
+    )
 
 
 def test_batch_renorm_config_pprint() -> None:
-    config = BatchRenorm.Config(channels_in=4)
-    assert_pprint_golden(test_file=__file__, name="batch_renorm", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="batch_renorm",
+        config=BatchRenorm.Config(channels_in=4),
+    )
 
 
 def test_batch_norm2d_config_pprint() -> None:
-    config = BatchNorm2d.Config(4)
-    assert_pprint_golden(test_file=__file__, name="batch_norm2d", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="batch_norm2d",
+        config=BatchNorm2d.Config(4),
+    )
 
 
 def test_group_norm2d_config_pprint() -> None:
-    config = GroupNorm2d.Config(4, num_groups=2)
-    assert_pprint_golden(test_file=__file__, name="group_norm2d", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="group_norm2d",
+        config=GroupNorm2d.Config(4, num_groups=2),
+    )
 
 
 def test_group_norm_config_pprint() -> None:
-    config = GroupNorm.Config(4, num_groups=2)
-    assert_pprint_golden(test_file=__file__, name="group_norm", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="group_norm",
+        config=GroupNorm.Config(4, num_groups=2),
+    )
 
 
 def test_rms_norm_bfb() -> None:
@@ -638,7 +652,7 @@ def test_norm_traces_and_follows_its_input_device(
     config: Makeable[nn.Module],
     build_input: Callable[[], torch.Tensor],
 ) -> None:
-    module = config.copy_tree().finalize().make()
+    module = config.make()
     module.train()
     value = build_input()
     assert cost(config, value).params == sum(p.numel() for p in module.parameters())

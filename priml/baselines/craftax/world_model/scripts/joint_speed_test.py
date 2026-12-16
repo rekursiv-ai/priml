@@ -27,11 +27,7 @@ from priml.baselines.craftax.world_model.context import (
     JointWorldModel,
     plan_replay,
 )
-from priml.baselines.craftax.world_model.model import (
-    DecoderBlock,
-    FrameEncoder,
-    WorldModel,
-)
+from priml.baselines.craftax.world_model.model import FrameEncoder, WorldModel
 from priml.baselines.craftax.world_model.scripts import joint_speed
 from priml.baselines.craftax.world_model.scripts.joint_speed import (
     _rollout,
@@ -40,6 +36,7 @@ from priml.baselines.craftax.world_model.scripts.joint_speed import (
 from priml.baselines.craftax.world_model.scripts.testing import Clock, CpuTorch
 from priml.baselines.craftax.world_model.testing import (
     random_contexts,
+    shrink_local,
     small_schema,
     tiny_model,
 )
@@ -71,7 +68,6 @@ def test_refill_contexts_cycle_from_256_kept_decisions_to_512() -> None:
     assert int(lengths.max()) == 512
     assert float(lengths.float().mean()) == (257 + 512) / 2
     assert not bool(contexts.anchored.any())
-    # Each row restarts once in 256 steps: two passes.
     plan = plan_replay(contexts, bin_tokens=4_096, pass_tokens=16_384)
     assert plan.passes == 2 * 3
 
@@ -86,7 +82,6 @@ def test_sliding_contexts_begin_their_episodes_and_never_fill() -> None:
     assert bool(contexts.anchored.all())
     assert int(contexts.lengths.max()) <= 512
     assert int(contexts.prefix_counts.max()) < 511
-    # Rows 0 and 4 restart their episodes once; the others are one pass each.
     plan = plan_replay(contexts, bin_tokens=4_096, pass_tokens=16_384)
     assert plan.passes == 5 + 2
 
@@ -117,7 +112,6 @@ def test_the_synthetic_rollout_is_in_the_joint_learners_layout() -> None:
         width=36,
         generator=torch.Generator().manual_seed(2),
     )
-    # ``LearnerRollout``'s layout: agent-major, the policy's dtype, 43 actions.
     observations, features = rollout.observations, rollout.features
     assert observations.shape == (2, 3, config.observation_size)
     assert features is not None
@@ -171,8 +165,6 @@ def test_window_stats_count_the_plans_passes_tokens_and_flops() -> None:
         "micro_batches": len(plan.batches),
         "dense_flops": joint_speed._dense_flops(model, plan, layers=2),
     }
-    # The two blocks are alike, so the second adds what the first does: the
-    # one-layer count less the frame encoder's, which is not zero.
     one = joint_speed._dense_flops(model, plan, layers=1)
     encoder = joint_speed._dense_flops(model, plan, layers=0)
     assert 0 < encoder < one
@@ -204,7 +196,6 @@ def test_the_joint_world_model_copies_the_feature_source_for_the_replay(
         flags.frames_per_batch,
     )
     assert isinstance(replay.attention, SdpaVarlen)
-    # The engine put the source in the actor's dtype; the replay trains a copy.
     assert joint.source.start.dtype == torch.bfloat16
     assert joint.model is not joint.source
     options = {"fullgraph": True, "dynamic": False}
@@ -218,7 +209,6 @@ def test_main_times_each_epoch_and_reports_its_windows(
 ) -> None:
     fake = CpuTorch()
     monkeypatch.setattr(joint_speed, "torch", fake)
-    # Epochs of 1.0 s and 0.5 s: the rate is the faster one's.
     monkeypatch.setattr(joint_speed, "time", Clock([0.0, 1.0, 2.0, 2.5]))
     monkeypatch.setattr(joint_speed, "exp003", _tiny_exp003)
     drawn: list[tuple[str, int, int]] = []
@@ -246,12 +236,9 @@ def test_main_times_each_epoch_and_reports_its_windows(
 
     assert joint_speed.main() == 0
 
-    # Two agents of horizon 2 in minibatches of one agent: exp003's replay
-    # ratio of 1.17 makes two windows an epoch.
     assert drawn == [("sliding", 2, 2)]
     [(joint, initial, device)] = built
     assert device == torch.device("cpu")
-    # Two warmup windows, then two epochs of two.
     assert learned == list(range(1, 7))
     assert any(
         not torch.equal(before, after)
@@ -288,8 +275,6 @@ def test_main_times_each_epoch_and_reports_its_windows(
         "warmup_warnings": ["learned window 1", "learned window 2"],
     }
     assert capsys.readouterr().out == output.read_text()
-    # The peak is reset once, after the warmup; each epoch synchronizes before
-    # its clock stops.
     assert fake.cuda.calls == [
         "synchronize",
         "memory_allocated",
@@ -378,26 +363,12 @@ def _wide_joint(
     device: torch.device,
     built: list[tuple[JointWorldModel, list[Tensor], torch.device]],
 ) -> JointWorldModel:
-    """Stand in for ``_joint_world_model``: one narrow block, float32."""
-    replay = ContextReplay.Config()
-    replay.bin_tokens = flags.bin_tokens
-    replay.pass_tokens = flags.pass_tokens
-    replay.frames_per_batch = flags.frames_per_batch
-    joint = JointWorldModel(_wide_model(), layers=1, replay=replay.make())
-    built.append((joint, [p.detach().clone() for p in joint.parameters()], device))
-    return joint
-
-
-def _wide_model() -> WorldModel:
-    """Return the tiny world model with one global block wider than its frames."""
+    """Stand in for ``_joint_world_model``: one global block wider than its frames."""
     config = WorldModel.Config(schema=small_schema())
     config.encoder.channels_in = config.decoder.channels_in = 16
     assert isinstance(config.encoder, FrameEncoder.Config)
     for stack in (config.encoder.stack, config.decoder.stack):
-        stack.num_layers = 1
-        assert isinstance(stack.block, TransformerBlock.Config | DecoderBlock.Config)
-        assert isinstance(stack.block.ffn, SwiGLU.Config)
-        stack.block.ffn.channels_hidden = 32
+        shrink_local(stack, layers=1)
     config.transformer.channels_in = 24
     config.transformer.num_layers = 1
     block = config.transformer.block
@@ -405,7 +376,13 @@ def _wide_model() -> WorldModel:
     assert isinstance(block.ffn, SwiGLU.Config)
     block.ffn.channels_hidden = 48
     torch.manual_seed(0)
-    return config.make().eval()
+    replay = ContextReplay.Config()
+    replay.bin_tokens = flags.bin_tokens
+    replay.pass_tokens = flags.pass_tokens
+    replay.frames_per_batch = flags.frames_per_batch
+    joint = JointWorldModel(config.make().eval(), layers=1, replay=replay.make())
+    built.append((joint, [p.detach().clone() for p in joint.parameters()], device))
+    return joint
 
 
 def _counted_learn(

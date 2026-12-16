@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-from typing import override
+from dataclasses import field
+from typing import Self, override
 
-from configgle import Fig
+from configgle import Fig, Makeable
 from torch import Tensor, nn
 from torch.nn import functional
 
 import torch
 
 from priml.model.attention.rope import RoPE
+from priml.model.custom_types import ChannelsIn, TensorModule, propagate_attr
+from priml.model.linear import Linear
+from priml.model.norm import RMSNorm
 
 
 def blend_values(v: Tensor, first: Tensor, weight: Tensor) -> Tensor:
@@ -22,14 +26,26 @@ class ValueResidualAttention(nn.Module):
     """QK normalized attention with 2D RoPE and a first-block value reference."""
 
     class Config(Fig["ValueResidualAttention"]):
-        channels: int = -1
+        channels_in: int = -1
         """Input and output token width."""
 
-        heads: int = -1
+        num_heads: int = -1
         """Attention heads."""
 
-        qk_norm: bool = True
-        """Apply RMSNorm to query and key heads."""
+        proj_qkv: Linear.Config = field(
+            default_factory=lambda: Linear.Config(bias=True, init_bias=None),
+        )
+        """``channels_in -> 3 * channels_in``; torch's default draws (REG's)."""
+
+        norm_qk: Makeable[TensorModule] | None = field(
+            default_factory=lambda: RMSNorm.Config(eps=None, elementwise_affine=True),
+        )
+        """Query and key head norm, one built for each; None skips it."""
+
+        proj_out: Linear.Config = field(
+            default_factory=lambda: Linear.Config(bias=True, init_bias=None),
+        )
+        """``channels_in -> channels_in``; torch's default draws (REG's)."""
 
         value_residual: bool = True
         """Mix values with a supplied reference value stream."""
@@ -37,17 +53,33 @@ class ValueResidualAttention(nn.Module):
         reference_rope: bool = False
         """Use REG's unfused rotary multiplication order for backward parity."""
 
+        @override
+        def finalize(self) -> Self:
+            self.proj_qkv.channels_in = self.proj_out.channels_in = self.channels_in
+            self.proj_qkv.channels_out = 3 * self.channels_in
+            self.proj_out.channels_out = self.channels_in
+            if self.norm_qk is not None and self.num_heads > 0:
+                propagate_attr(
+                    self.norm_qk,
+                    "channels_in",
+                    self.channels_in // self.num_heads,
+                    protocol=ChannelsIn,
+                )
+            return super().finalize()
+
     def __init__(self, config: Config) -> None:
         super().__init__()
-        if config.channels % config.heads:
-            raise ValueError("channels must be divisible by heads")
-        self.heads = config.heads
-        self.head_dim = config.channels // config.heads
+        if config.channels_in % config.num_heads:
+            raise ValueError("channels_in must be divisible by num_heads")
+        self.heads = config.num_heads
+        self.head_dim = config.channels_in // config.num_heads
         self.reference_rope = config.reference_rope
-        self.qkv = nn.Linear(config.channels, 3 * config.channels)
-        self.q_norm = nn.RMSNorm(self.head_dim) if config.qk_norm else nn.Identity()
-        self.k_norm = nn.RMSNorm(self.head_dim) if config.qk_norm else nn.Identity()
-        self.proj = nn.Linear(config.channels, config.channels)
+        # Registration order is REG's: qkv, the two norms, then the projection.
+        self.qkv = config.proj_qkv.make()
+        norm = config.norm_qk
+        self.q_norm = nn.Identity() if norm is None else norm.make()
+        self.k_norm = nn.Identity() if norm is None else norm.make()
+        self.proj = config.proj_out.make()
         self.v1_lambda = (
             nn.Parameter(torch.tensor(0.5)) if config.value_residual else None
         )

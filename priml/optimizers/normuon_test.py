@@ -67,7 +67,7 @@ def test_by_shape_skips_missing_gradients_and_orders_buckets() -> None:
 
 def test_gradient_helper_rejects_a_missing_gradient_with_exact_message() -> None:
     parameter = torch.nn.Parameter(torch.zeros(2, 3))
-    with pytest.raises(ValueError, match=r"^Expected grad is not None\.$"):
+    with pytest.raises(ValueError, match=r"^NorMuon parameter has no gradient\.$"):
         normuon._gradient(parameter)
 
 

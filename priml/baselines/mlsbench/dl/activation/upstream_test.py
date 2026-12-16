@@ -16,7 +16,10 @@ from typing import TYPE_CHECKING, Final
 import torch
 
 from priml.baselines.mlsbench.dl.activation import reference, upstream
-from priml.baselines.mlsbench.dl.vision import reference as vision_reference
+from priml.baselines.mlsbench.dl.vision import (
+    reference as vision_reference,
+    upstream as vision_upstream,
+)
 from priml.baselines.mlsbench.dl.vision.upstream_test import SETTINGS_SCRIPT
 from priml.testing.golden import read_tensors
 
@@ -156,7 +159,12 @@ def test_the_setting_lockstep_runs_every_activation_at_every_setting(
 ) -> None:
     variants = scripts(tmp_path)
     trace = upstream.trace_setting(variants["relu"])
-    lockstep = upstream.upstream_setting_lockstep(variants, ["vgg16bn-cifar100"], trace)
+    lockstep = vision_upstream.setting_lockstep(
+        upstream.upstream_lockstep,
+        variants,
+        ["vgg16bn-cifar100"],
+        trace,
+    )
     assert set(lockstep) == {f"vgg16bn-cifar100/{name}" for name in variants}
     record, states = lockstep["vgg16bn-cifar100/mish"]
     assert set(record) == {

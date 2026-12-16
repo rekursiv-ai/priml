@@ -23,8 +23,9 @@ def test_the_dataset_lays_out_the_model_pool_and_cardinality_groups() -> None:
     model, pool = final.step.model, final.step.pool
     assert (model.puzzle_grid_shape, model.vocab_size) == ((16,), 6)
     assert (model.pos2d_grid_shape, model.pos2d_box_shape) == ((4, 4), (2, 2))
-    assert (pool.batch_size, model.puzzle_emb_batch_size) == (3, 3)
-    assert (pool.grid_len, pool.seq_len) == (16, 16 + model.puzzle_emb_len)
+    assert model.puzzle_emb is not None
+    assert (pool.batch_size, model.puzzle_emb.batch_size) == (3, 3)
+    assert (pool.grid_len, pool.seq_len) == (16, 16 + model.puzzle_emb.num_tokens)
     assert pool.channels_hidden == model.channels_in
     assert pool.feedback is not None
     assert pool.feedback.givens == (2, 5)

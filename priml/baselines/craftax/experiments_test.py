@@ -73,12 +73,12 @@ from priml.baselines.craftax.testing import (
     config_deltas,
     config_fields,
     digest,
+    fill_portable,
     fp32,
     host_agnostic_pipeline,
     multi_hot_embedding,
     optimizer_state,
     portable_rollout,
-    portable_uniform,
     tiny_board_policy,
 )
 from priml.baselines.craftax.train_step import (
@@ -101,7 +101,6 @@ from priml.train.tracker import AsyncTracker, FileTracker, TrackerList, WandbTra
 
 
 if TYPE_CHECKING:
-    from priml.baselines.craftax.model import Policy
     from priml.testing.experiments import ExperimentFactory
 
 
@@ -641,7 +640,8 @@ def test_exp010s_update_matches_its_golden() -> None:
     step = config.make()
     with host_agnostic_pipeline():
         try:
-            _fill_portable(step.model)
+            assert isinstance(step.model, ActorCritic)
+            fill_portable(step.model, seed=42)
             step.learner.begin_epoch(step, 0)
             losses, _ = step.learner(step, portable_rollout(step))
         finally:
@@ -1346,22 +1346,6 @@ def _tiny_baseline_step(config: CraftaxTrainLoop) -> CraftaxTrainStep.Config:
     step.sampler = TorchPhiloxSampler.Config().update(step.sampler, skip_missing=True)
     step.train_budget_steps = 1
     return step
-
-
-# The towers' orthogonal init draws ``randn``, whose bits differ by host (SLEEF's
-# ``log`` under AVX2 against libm's), so the golden starts from portable draws instead.
-def _fill_portable(model: Policy) -> None:
-    """Overwrite every weight with ``U(+-1/sqrt(fan_in))`` drawn the same on any host."""
-    generator = torch.Generator().manual_seed(42)
-    with torch.no_grad():
-        for _, parameter in model.named_parameters():
-            parameter.copy_(
-                portable_uniform(
-                    *parameter.shape,
-                    bound=cast(float, parameter.shape[-1] ** -0.5),
-                    generator=generator,
-                ),
-            )
 
 
 def _at(config: object, path: str) -> object:

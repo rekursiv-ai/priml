@@ -37,6 +37,8 @@ from priml.testing.golden import assert_tensor_golden, expect_golden_mismatch
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from priml.model.linear import Linear
+
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
@@ -161,7 +163,7 @@ def test_log_sinkhorn_normalizes_rows_first() -> None:
 
 def test_triplet_messages_place_each_term_on_its_axes() -> None:
     node, edge, graph, _ = _features()
-    layers: torch.nn.ModuleList[torch.nn.Linear] = torch.nn.ModuleList(
+    layers: torch.nn.ModuleList[Linear] = torch.nn.ModuleList(
         [haiku_linear(4, 5) for _ in range(7)],
     )
     initial = [layer.weight.detach().clone() for layer in layers]

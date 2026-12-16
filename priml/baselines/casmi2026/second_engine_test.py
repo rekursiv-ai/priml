@@ -106,7 +106,6 @@ def test_peak_preparation_filters_quotas_and_square_root_normalizes() -> None:
         )
         assert mz.shape == it.shape == (0,)
         assert mz.dtype == it.dtype == np.float32
-    # The 1.5 Da margin admits 101.5 Da; the 0.001 floor drops 0.001 of base 3.
     mz, it = peaks().prepare(
         np.array([0.0, -1.0, 100.0, 101.5, 101.6]),
         np.array([1.0, 2.0, 0.001, 3.0, 5.0]),
@@ -118,7 +117,6 @@ def test_peak_preparation_filters_quotas_and_square_root_normalizes() -> None:
         np.float32(cast(float, (1 / 3) ** 0.5)),
         1.0,
     ]
-    # One peak per 50 Da window by intensity, then trimmed or refilled to the cap.
     mass = np.array([10.0, 20.0, 60.0, 70.0, 110.0])
     intensity = np.array([5.0, 4.0, 3.0, 2.0, 1.0])
     for maximum, expected in (
@@ -147,7 +145,6 @@ def test_merge_normalizes_each_spectrum_then_drops_the_weaker_neighbour() -> Non
         [(np.array([10.0, 20.0]), np.array([0.0, -1.0])), (np.zeros(0), np.zeros(0))],
     )
     assert mass.tolist() == [10.0, 20.0]
-    # A nonpositive base peak divides by the 1e-9 floor.
     assert values.tolist() == [0.0, -1.0 / 1e-9]
     mass, values = peaks().merge([])
     assert mass.shape == values.shape == (0,)
@@ -189,7 +186,7 @@ def second_models() -> list[SecondFPNet]:
     models: list[SecondFPNet] = []
     with torch.random.fork_rng(devices=[]):
         for seed in range(2):
-            _ = torch.manual_seed(seed)
+            torch.manual_seed(seed)
             config = tiny_second()
             config.adduct.channels_in = 26
             models.append(config.make().eval())
@@ -273,7 +270,6 @@ def test_bank_arms_average_their_models_and_skip_spectra_without_peaks() -> None
     np.testing.assert_array_equal(both, (single + merged) / 2)
     np.testing.assert_array_equal(single, (first_alone + second_alone) / 2)
     np.testing.assert_array_equal(nonempty, first_alone)
-    # The merged arm takes the median precursor, first metadata and mean polarity.
     mass, intensity = peaks().merge([(item.mass, item.intensity) for item in spectra])
     pooled = QuerySpectrum(
         mass=mass,
@@ -337,7 +333,6 @@ def test_analog_features_hand_derived_for_two_candidates_and_two_analogs() -> No
         fragments=np.array([0.25, 0.75], np.float32),
     )
     assert features.dtype == np.float32
-    # Tanimoto to the analogs is [1, 0] and [1/3, 1/2]; weights clip to [0.5, 0].
     third = float(np.float32(1 / 3))
     weak = third * 0.125
     expected = np.array(
@@ -420,11 +415,9 @@ def test_analog_features_zero_each_absent_evidence_family() -> None:
             logits=logits,
             fragments=fragments,
         )
-        # Zero propagation still ranks its tied candidates in encounter order.
         assert no_analog[:, 6].tolist() == [0.0, 1.0]
         assert not no_analog[:, [5, *range(7, 14)]].any()
         np.testing.assert_array_equal(no_analog[:, :5], complete[:, :5])
-        # Without propagation the analog agreement falls back to zero.
         assert not no_analog[:, 28].any()
     no_fragment = analog_features(
         fingerprints,
@@ -445,13 +438,11 @@ def test_analog_features_zero_each_absent_evidence_family() -> None:
         logits=logits * 0,
         fragments=fragments * 0,
     )
-    # Zero variance and an empty library keep z-scores, agreement and correlation at zero.
     for column in (15, 18, 24, 25, 26, 27, 28, 29, 30):
         np.testing.assert_array_equal(constant[:, column], [0.0, 0.0])
 
 
 def test_model_columns_divide_scores_by_the_root_of_each_bit_count() -> None:
-    # Four, one and one bits score 3, 2 and 4; over roots 2, 1 and 1: 1.5, 2 and 4.
     features = analog_features(
         np.array(
             [[1, 1, 1, 1, 0, 0], [0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 0, 1]],
@@ -465,11 +456,9 @@ def test_model_columns_divide_scores_by_the_root_of_each_bit_count() -> None:
     z, rank, gap, normalized_z, normalized_rank, leader = (
         features[:, column] for column in range(15, 21)
     )
-    # Raw deviations 0, -1 and 1 over sqrt(2/3); float32 deviation is 1 ulp off.
     assert z.tolist() == pytest.approx([0.0, -(1.5**0.5), 1.5**0.5], rel=1e-6)
     assert rank.tolist() == [0.5, 1.0, 0.0]
     assert gap.tolist() == [-1.0, -2.0, 0.0]
-    # Normalized deviations -1, -1/2 and 3/2 over sqrt(7/6).
     assert normalized_z.tolist() == [
         float(np.float32(value / cast(float, (7 / 6) ** 0.5)))
         for value in (-1.0, -0.5, 1.5)
@@ -508,7 +497,6 @@ def test_adduct_carriers_are_exact_for_every_named_and_fallback_adduct() -> None
         )
     for adduct in ("[2M+H]+", "[M+Li]+", "[M]+"):
         assert _adduct_carriers(adduct) == (proton,)
-    # A plus sign only counts within the final two characters.
     for adduct in ("[2M-H]-", "[M+]-", "unknown"):
         assert _adduct_carriers(adduct) == (-proton,)
 
@@ -630,7 +618,6 @@ def test_fragment_panels_mix_polarities_take_adducts_and_average_own_modes() -> 
     rows = np.array([0, 1, 0], dtype=np.int64)
     search = SecondEngine.Config().fragment_search.make()
     result = second_fragments(spectra, rows=rows, fragments=fragments, search=search)
-    # The positive query explains sqrt(0.8) of sqrt(0.8) + sqrt(0.2), two thirds.
     assert result.maximum.tolist() == [1.0, 0.0, 1.0]
     assert result.adduct.tolist() == [1.0, 0.0, 1.0]
     assert result.polarity.tolist() == [1.0, 0.0, 1.0]
@@ -684,7 +671,6 @@ def test_second_features_align_channels_and_stack_the_four_blocks() -> None:
     assert features.shape == (3, 51)
     assert features.dtype == np.float32
     fingerprints = pool.fingerprints(rows).astype(np.float32)
-    # Pool row 4 has no library channel, so its aligned evidence is zero.
     np.testing.assert_array_equal(
         features[:, :31],
         analog_features(
@@ -763,7 +749,6 @@ def test_retrieval_indexes_timstof_first_representatives_per_polarity() -> None:
     config.n_analog = 2
     retrieval = config.make()
     index = retrieval.index(library)
-    # Row 10 has no pool row and row 12 no finite mass; equal masses keep row order.
     assert index.rows.tolist() == [8, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11]
     assert index.mass.tolist() == [
         90.0,
@@ -778,7 +763,6 @@ def test_retrieval_indexes_timstof_first_representatives_per_polarity() -> None:
         110.0,
         300.0,
     ]
-    # Each pool row keeps its timsTOF spectrum, then its longest, then its first.
     for representatives, chosen in (
         (index.all, [0, 3, 6, 7, 9]),
         (index.positive, [0, 3, 6, 9]),
@@ -790,7 +774,6 @@ def test_retrieval_indexes_timstof_first_representatives_per_polarity() -> None:
         assert len(representatives.store.offsets) == len(chosen) + 1
     _, _, spectra = retrieval_inputs()
     channels = retrieval.channels(spectra, library=library, index=index, target=100.0)
-    # The 10 ppm window holds rows 0-4, three of pool row 0 and two of pool row 1.
     assert channels.pool_rows.tolist() == [0, 1]
     assert channels.count.tolist() == [3.0, 2.0]
     assert np.all(channels.mean <= channels.maximum)
@@ -804,7 +787,6 @@ def test_retrieval_indexes_timstof_first_representatives_per_polarity() -> None:
     assert silent.pool_rows.tolist() == [0, 1]
     for values in (silent.maximum, silent.mean, silent.shifted):
         assert values.tolist() == [0.0, 0.0]
-    # Unscored analogs keep their mass order within the 200 Da window.
     assert silent.analogs == (
         Analog(sid=0, similarity=0.0),
         Analog(sid=1, similarity=0.0),
@@ -816,7 +798,6 @@ def test_retrieval_indexes_timstof_first_representatives_per_polarity() -> None:
 
 
 def test_channels_average_query_maxima_and_keep_each_analogs_best_score() -> None:
-    # One structure holds a positive and a negative copy of the peaks 10 and 20.
     library = SecondLibrary(
         store=PeakStore(
             offsets=np.array([0, 2, 4], np.int64),
@@ -829,7 +810,6 @@ def test_channels_average_query_maxima_and_keep_each_analogs_best_score() -> Non
         timstof=np.zeros(2, np.bool_),
         precursor=np.full(2, 101.0),
     )
-    # The positive query copies both peaks; the negative one shares none.
     spectra: list[SpectrumRequest] = [
         {"mz": [10, 20], "it": [1, 1], "mode": 1, "prec": 101.0, "adduct": "[M+H]+"},
         {"mz": [30, 40], "it": [1, 1], "mode": -1, "prec": 101.0, "adduct": "[M-H]-"},
@@ -843,10 +823,8 @@ def test_channels_average_query_maxima_and_keep_each_analogs_best_score() -> Non
     )
     assert channels.maximum.tolist() == [1.0]
     assert channels.mean.tolist() == [0.5]
-    # Equal precursors leave no shift, so the shifted channel keeps the best query.
     assert channels.shifted.tolist() == [1.0]
     assert channels.count.tolist() == [2.0]
-    # The polarity searches score the structure 1 and nearly 0; the better one stands.
     best = (Analog(sid=0, similarity=1.0),)
     assert channels.analogs == channels.polarity_analogs == best
 
@@ -884,7 +862,7 @@ def test_minimal_pool_preserves_first_and_last_tied_rows_and_all_packed_bits(
     # SecondPool.load rejects two packed rows for three molecules.
     np.save(tmp_path / "pool_fp.npy", np.zeros((2, 1), np.uint8))
     with pytest.raises(ValueError, match=r"^Engine2 pool rows must be aligned\.$"):
-        _ = SecondPool.load(tmp_path)
+        SecondPool.load(tmp_path)
     # SecondPool.load packs the eight declared bits into one byte per row.
     np.save(tmp_path / "pool_fp.npy", np.zeros((3, 1), np.uint8))
     # SecondPool.load rejects a column matrix in place of the flat mass array.
@@ -893,13 +871,13 @@ def test_minimal_pool_preserves_first_and_last_tied_rows_and_all_packed_bits(
         ValueError,
         match=r"^Engine2 array pool_mass.npy has an invalid rank\.$",
     ):
-        _ = SecondPool.load(tmp_path)
+        SecondPool.load(tmp_path)
     np.save(tmp_path / "pool_mass.npy", np.zeros(3, np.float32))
     with pytest.raises(
         TypeError,
         match=r"pool_mass.npy: expected float64, got float32",
     ):
-        _ = SecondPool.load(tmp_path)
+        SecondPool.load(tmp_path)
     lower, upper = 100.0 * (1 - 10 / 1e6), 100.0 * (1 + 10 / 1e6)
     bounded = replace(
         pool,
@@ -1002,7 +980,6 @@ def test_second_pipeline_composes_retrieval_fragments_bank_and_rankers(
     assert exact.target == pytest.approx(100.0)
     assert len(exact.rows)
     np.testing.assert_array_equal(exact.rows, pool.window(100.0, ppm=10))
-    # No pool mass lies within 10 ppm of 100.004 Da; the 30 ppm fallback reaches two.
     assert fallback.target is not None
     assert not len(pool.window(fallback.target, ppm=10))
     np.testing.assert_array_equal(fallback.rows, [2, 3])
@@ -1068,7 +1045,7 @@ def test_second_pipeline_composes_retrieval_fragments_bank_and_rankers(
                 blocks=("base", "libx", "anapol", "fragx") if family == 0 else (),
             ),
         )
-    _ = rankers.fit(training[0], pv=training[1])
+    rankers.fit(training[0], pv=training[1])
     for target, base in zip((100.0, 100.004, 900.0, float("nan")), bases, strict=True):
         result = engine.run(
             pipeline_queries(target),
@@ -1114,7 +1091,7 @@ def test_second_pipeline_composes_retrieval_fragments_bank_and_rankers(
         ValueError,
         match=r"^Engine2 formulas require an explicit aligned pool join\.$",
     ):
-        _ = engine.run(
+        engine.run(
             [],
             pool=pool,
             library=raw,
@@ -1130,7 +1107,7 @@ def test_second_pipeline_composes_retrieval_fragments_bank_and_rankers(
             ValueError,
             match=r"^Engine2 own rankers require all four complete feature blocks\.$",
         ):
-            _ = engine.run(
+            engine.run(
                 [],
                 pool=pool,
                 library=raw,
@@ -1255,7 +1232,6 @@ def test_a_newton_stump_splits_where_the_labels_separate() -> None:
     assert state["count"].tolist() == [4, 2, 2]
     assert state["depth"].tolist() == [0, 1, 1]
     assert state["missing_go_to_left"].tolist() == [0, 0, 0]
-    # Gradients are +-0.5 and Hessians 0.25, so each leaf is -+1 / (0.5 + 1).
     assert state["value"].tolist() == pytest.approx([0.0, -0.02, 0.02], abs=1e-12)
     assert state["gain"].tolist() == pytest.approx([4 / 3, -1.0, -1.0])
     query = np.array([[0.0], [3.0], [np.nan]])
@@ -1295,7 +1271,6 @@ def test_growth_stops_at_the_leaf_cap_and_skips_hessianless_bins() -> None:
         np.ones(8),
     )
     assert capped.trees[0].state()["is_leaf"].tolist() == [0, 1, 1]
-    # The 1e-6 weight leaves the first bin below the Hessian floor of 1e-3.
     weights = np.array([1e-6, 1.0, 1.0, 1.0, 1.0, 1.0])
     model = (
         _stump(max_bins=8)
@@ -1324,11 +1299,9 @@ def test_held_out_rows_score_every_round_until_the_patience_window() -> None:
     config.max_depth, config.rounds, config.min_leaf, config.max_bins = 2, 3, 1, 4
     config.seed, config.early_stopping_rows = 0, 7
     model = config.make().fit(data, labels, np.ones(12))
-    # Ten of twelve rows train; the initial and three updated scores are kept.
     assert [tree.state()["count"].item(0) for tree in model.trees] == [10, 10, 10]
     assert model.train_score.shape == model.validation_score.shape == (4,)
     assert np.all(model.train_score <= 0)
-    # The balanced training rows start at logit zero, a loss of log 2 per row.
     assert model.train_score[0] == pytest.approx(-math.log(2))
     config.tolerance, config.patience = 1e9, 1
     stopped = config.make().fit(data, labels, np.ones(12))
@@ -1347,7 +1320,6 @@ def test_held_out_rows_score_every_round_until_the_patience_window() -> None:
 def test_class_allocation_rounds_expected_counts_and_breaks_ties_randomly() -> None:
     random = np.random.RandomState(0)
     allocation = HistogramBoosting.class_allocation(np.array([3, 5]), 3, random)
-    # Expected counts 1.125 and 1.875 round down; the larger remainder takes the rest.
     assert allocation.tolist() == [1, 2]
     tied = HistogramBoosting.class_allocation(np.array([2, 2]), 3, random)
     assert sorted(cast(list[int], tied.tolist())) == [1, 2]
@@ -1364,10 +1336,8 @@ def test_bin_thresholds_take_midpoints_or_weighted_quantiles() -> None:
         np.array([3.0, 1.0, 2.0, np.nan]),
         None,
     ).tolist() == [1.5, 2.5]
-    # With eight values and four bins the 25/50/75 % cuts fall between neighbours.
     assert model.numeric_thresholds(values, None).tolist() == [1.5, 3.5, 5.5]
     assert model.numeric_thresholds(values, np.ones(8)).tolist() == [1.5, 3.5, 5.5]
-    # A zero weight drops 3; the weighted cuts then land on the values 1, 4 and 6.
     weights = np.ones(8)
     weights[3] = 0
     assert model.numeric_thresholds(values, weights).tolist() == [1.0, 4.0, 6.0]
@@ -1383,7 +1353,6 @@ def test_large_inputs_bin_from_a_weighted_resample() -> None:
     config = _stump()
     config.binning_rows = 3
     model = config.make().fit(data, (index % 6 >= 3).astype(np.float64), np.ones(12))
-    # Three resampled rows leave at most two midpoints per feature.
     assert all(len(values) <= 2 for values in model.thresholds)
     assert model.bin_counts.tolist() == [len(values) + 1 for values in model.thresholds]
     assert np.all(model.binned(data) < model.bin_counts)
@@ -1409,7 +1378,6 @@ def test_derivatives_and_loss_take_the_stable_tail_of_each_logit_range() -> None
             HistogramBoosting.loss_score(np.array([logit]), np.array([label]), ones)
             == expected
         )
-    # Above 18 the loss is the logit plus exp(-logit); above 33.3 the logit alone.
     tail = HistogramBoosting.loss_score(np.array([25.0]), ones, ones)
     assert -2e-11 < tail < -1e-11
     weighted = HistogramBoosting.loss_score(
@@ -1431,7 +1399,7 @@ def test_stopping_needs_a_full_window_without_improvement() -> None:
 
 def test_boosting_requires_the_seed_that_its_owner_assigns() -> None:
     with pytest.raises(ValueError, match="requires a nonnegative seed"):
-        _ = HistogramBoosting.Config().make()
+        HistogramBoosting.Config().make()
     config = HistogramBoosting.Config()
     config.seed = 0
     assert config.make().config.seed == 0
@@ -1492,7 +1460,7 @@ def test_a_split_leaving_a_hessianless_complement_ends_the_scan() -> None:
 def test_each_class_needs_two_rows_and_a_place_in_both_splits() -> None:
     model, _ = _small_model()
     with pytest.raises(ValueError, match="two rows"):
-        _ = model.validation_indices(np.array([0.0, 0.0, 0.0, 1.0]))
+        model.validation_indices(np.array([0.0, 0.0, 0.0, 1.0]))
 
 
 def test_scanning_a_node_without_a_histogram_is_an_error() -> None:
@@ -1505,7 +1473,7 @@ def test_scanning_a_node_without_a_histogram_is_an_error() -> None:
         value=0.0,
     )
     with pytest.raises(ValueError, match="histogram"):
-        _ = model.best_split(node, np.zeros(3, dtype=np.bool_))
+        model.best_split(node, np.zeros(3, dtype=np.bool_))
 
 
 def test_growing_rejects_a_queued_node_without_a_split(
@@ -1519,7 +1487,7 @@ def test_growing_rejects_a_queued_node_without_a_split(
 
     monkeypatch.setattr(model, "enqueue", queue_unsplit)
     with pytest.raises(ValueError, match="split"):
-        _ = _grow(model, data)
+        _grow(model, data)
 
 
 def test_growing_rejects_a_split_parent_that_lost_its_histogram(
@@ -1537,8 +1505,8 @@ def test_growing_rejects_a_split_parent_that_lost_its_histogram(
         node.histogram = None
 
     monkeypatch.setattr(model, "enqueue", drop_histogram)
-    with pytest.raises(ValueError, match="parent"):
-        _ = _grow(model, data)
+    with pytest.raises(ValueError, match="lost its histogram"):
+        _grow(model, data)
 
 
 def test_nodes_order_by_descending_gain_for_best_first_growth() -> None:
@@ -1579,7 +1547,7 @@ def test_exporting_an_internal_node_without_a_split_is_an_error() -> None:
         right=leaf,
     )
     with pytest.raises(ValueError, match="split"):
-        _ = model.export(root)
+        model.export(root)
 
 
 def test_ensembles_fit_every_prior_then_seed_and_average_probabilities(
@@ -1610,7 +1578,6 @@ def test_ensembles_fit_every_prior_then_seed_and_average_probabilities(
     config.priors, config.seeds = [0.25, 0.5], [0, 1]
     ensemble = config.make().fit(rows)
     assert [model.config.seed for model in ensemble.models] == [0, 1, 0, 1]
-    # Group-0 rows 0, 3 and 6 carry the prior; rows 2, 3, 6 and 7 are positive.
     for model, positive, total in zip(
         ensemble.models,
         (2.0, 2.0, 2.0, 2.0),
@@ -1639,7 +1606,6 @@ def test_blend_mixes_reversed_ordinal_ranks_with_a_fingerprint_tiebreak() -> Non
     fingerprint = np.array([0.2, 0.4, 0.4])
     own = np.array([0.9, 0.1, 0.5])
     blend = blend_histograms(fingerprint, own=own, weight_fingerprint=0.88)
-    # Fingerprint ties keep encounter order: ranks [1, 0, 0.5]; own ranks [0, 1, 0.5].
     expected = [0.12 + 0.2e-6, 0.88 + 0.4e-6, 0.5 + 0.4e-6]
     assert blend.tolist() == pytest.approx(expected, abs=1e-12)
     assert np.argsort(-blend).tolist() == [1, 2, 0]
@@ -1670,26 +1636,26 @@ def test_simulation_reader_rejects_misaligned_rows(tmp_path: Path) -> None:
         ValueError,
         match=r"^Simulation features, labels and groups need aligned rows\.$",
     ):
-        _ = SimulationRows.load(path, "S")
+        SimulationRows.load(path, "S")
 
 
 def test_simulation_reader_refuses_object_payloads(tmp_path: Path) -> None:
     path = tmp_path / "simulation.npz"
     np.savez(path, X=np.array([[1, 2]], dtype=object), Y=np.zeros(2), S=np.zeros(2))
     with pytest.raises(ValueError, match="Object arrays"):
-        _ = SimulationRows.load(path, "S")
+        SimulationRows.load(path, "S")
 
 
 def test_histogram_ensemble_rejects_prediction_before_fitting() -> None:
     config = HistogramEnsemble.Config()
     config.priors, config.seeds = [0.5], [0]
     with pytest.raises(ValueError, match="fitted"):
-        _ = config.make().predict(np.zeros((3, 2)))
+        config.make().predict(np.zeros((3, 2)))
 
 
 def test_histogram_ensemble_requires_declared_priors_and_seeds() -> None:
     with pytest.raises(ValueError, match="requires priors and seeds"):
-        _ = HistogramEnsemble.Config().make()
+        HistogramEnsemble.Config().make()
 
 
 def engine_keys() -> dict[str, str | None]:
@@ -1810,17 +1776,17 @@ def test_entire_bank_through_complete_checkpoint_assembly(tmp_path: Path) -> Non
     assert bank.predict([silent]) is None
     wrong = "0" * 64
     with pytest.raises(RuntimeError, match="hashes to"):
-        _ = tiny_bank(single=((paths[0], wrong),)).make()
+        tiny_bank(single=((paths[0], wrong),)).make()
     damaged = tmp_path / "damaged.pt"
     bad_state = dict(states[0])
     del bad_state["ins.weight"]
     seal = _checkpoint(damaged, bad_state)
     with pytest.raises(ValueError, match="Checkpoint keys"):
-        _ = tiny_bank(single=((damaged, seal),)).make()
+        tiny_bank(single=((damaged, seal),)).make()
     config = tiny_bank(single=((paths[0], seals[0]),))
     config.model.num_layers = 2
     with pytest.raises(ValueError, match="widths differ from the declared model"):
-        _ = config.make()
+        config.make()
 
 
 def test_checkpoint_is_read_as_cpu_tensors_before_target_device_transfer(
@@ -1886,7 +1852,7 @@ def test_bank_fits_both_families_like_standalone_ensembles() -> None:
 def test_bank_defers_unfitted_prediction_to_the_fitted_ensemble_contract() -> None:
     _, query = _simulation()
     with pytest.raises(ValueError, match="fitted"):
-        _ = _tiny_config().make().score(query, pv_features=query)
+        _tiny_config().make().score(query, pv_features=query)
 
 
 def test_ranker_slots_and_blend_weight_are_injectable() -> None:
@@ -1898,7 +1864,7 @@ def test_ranker_slots_and_blend_weight_are_injectable() -> None:
     config.weight_fingerprint = 0
     bank = config.make()
     rows, query = _simulation()
-    _ = bank.fit(rows, pv=rows)
+    bank.fit(rows, pv=rows)
     scores = bank.score(query, pv_features=query[::-1])
     assert [model.config.seed for model in bank.own.models] == [1]
     assert [model.config.seed for model in bank.pv.models] == [2]

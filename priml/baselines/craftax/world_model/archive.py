@@ -392,7 +392,7 @@ def read_manifest(directory: Path) -> list[ManifestLine]:
     if not path.exists():
         return []
     lines = path.read_text().split("\n")[:-1]
-    return [_manifest_line(json_loads(text, dict[str, object])) for text in lines]
+    return [json_loads(text, ManifestLine) for text in lines]
 
 
 def read_shard(directory: Path, line: ManifestLine) -> list[Episode]:
@@ -410,7 +410,11 @@ def read_shard(directory: Path, line: ManifestLine) -> list[Episode]:
         is a replay shard, which stores no frames.
 
     """
-    _require_frames(directory, line)
+    if line.snapshot_stride:
+        raise ValueError(
+            f"Shard {directory / line.shard} stores no frames; replay regenerates "
+            "them (snapshots.py).",
+        )
     payloads: dict[str, bytes] = {}
     for suffix in line.sha256:
         path = directory / _file_name(line.shard, suffix=suffix)
@@ -593,7 +597,7 @@ def read_corpus(path: Path) -> list[tuple[Path, ManifestLine]]:
     return [
         (
             Path(from_plain(shard["directory"], str)),
-            _manifest_line(from_plain(shard["line"], dict[str, object])),
+            from_plain(shard["line"], ManifestLine),
         )
         for shard in shards
     ]
@@ -606,10 +610,28 @@ def record_frame(episode: Episode | ReplayEpisode | Record) -> bytes:
       episode: The episode; only its receipt, actions, and hashes are read.
 
     Returns:
-      frame: Its header, actions, and hashes, compressed at the default level.
+      frame: Its header, actions, hashes, and any origin, compressed at the
+        default level.
 
     """
-    return zstd_compat.compress(_record_bytes(episode))
+    r = episode.receipt
+    flags = TRUNCATED * episode.truncated | BRANCH * bool(episode.origin)
+    header = _HEADER.pack(
+        b"CXE1",
+        2 if flags else 1,
+        flags,
+        r.world_seed,
+        r.sampling_seed,
+        r.initial_state_hash,
+        len(episode.actions),
+        len(episode.hashes),
+        r.arm,
+        r.split,
+    )
+    parts = (episode.actions, episode.hashes.to(torch.int64))
+    return zstd_compat.compress(
+        header + b"".join(_tensor_bytes(t) for t in parts) + episode.origin,
+    )
 
 
 def token_frame(episode: Episode) -> bytes:
@@ -622,7 +644,13 @@ def token_frame(episode: Episode) -> bytes:
       frame: Its frames column by column, compressed at the default level.
 
     """
-    return zstd_compat.compress(_frame_bytes(episode))
+    columns = (
+        episode.cells.to(torch.uint8),
+        episode.aux.to(torch.int16),
+        episode.reward.to(torch.int16),
+        episode.done.to(torch.uint8),
+    )
+    return zstd_compat.compress(b"".join(_tensor_bytes(column) for column in columns))
 
 
 def _publish(
@@ -637,7 +665,7 @@ def _publish(
 ) -> ManifestLine:
     """Write a shard's files atomically, then append its manifest line."""
     if sys.byteorder != "little":
-        raise ValueError('Expected sys.byteorder == "little".')
+        raise ValueError(f"Shards are little-endian; this host is {sys.byteorder}.")
     shard = f"shard-{index:06d}"
     if not episodes:
         raise ValueError("A shard holds at least one episode.")
@@ -657,37 +685,6 @@ def _publish(
     )
     _append_line(directory / "MANIFEST.jsonl", json_dumps(line, target=ManifestLine))
     return line
-
-
-def _record_bytes(episode: Episode | ReplayEpisode | Record) -> bytes:
-    """Serialize one episode's header, actions, hashes, and any origin."""
-    r = episode.receipt
-    flags = TRUNCATED * episode.truncated | BRANCH * bool(episode.origin)
-    header = _HEADER.pack(
-        b"CXE1",
-        2 if flags else 1,
-        flags,
-        r.world_seed,
-        r.sampling_seed,
-        r.initial_state_hash,
-        len(episode.actions),
-        len(episode.hashes),
-        r.arm,
-        r.split,
-    )
-    parts = (episode.actions, episode.hashes.to(torch.int64))
-    return header + b"".join(_tensor_bytes(t) for t in parts) + episode.origin
-
-
-def _frame_bytes(episode: Episode) -> bytes:
-    """Serialize one episode's token frames column by column."""
-    columns = (
-        episode.cells.to(torch.uint8),
-        episode.aux.to(torch.int16),
-        episode.reward.to(torch.int16),
-        episode.done.to(torch.uint8),
-    )
-    return b"".join(_tensor_bytes(column) for column in columns)
 
 
 def _meta_line(episode: Episode, *, record: Span, frames: Span) -> str:
@@ -711,7 +708,7 @@ def _replay_meta_line(
 ) -> str:
     """Serialize one replay-shard summary line: its snapshots or its frames."""
     if episode.snapshots and episode.frames:
-        raise ValueError("Expected not (episode.snapshots and episode.frames).")
+        raise ValueError(f"Episode {episode.receipt} has both snapshots and frames.")
     line = {
         "receipt": to_plain(episode.receipt, target=Receipt),
         "decisions": len(episode.actions),
@@ -778,19 +775,10 @@ def _spans(parts: Sequence[bytes]) -> list[Span]:
     ]
 
 
-def _require_frames(directory: Path, line: ManifestLine) -> None:
-    """Raise unless the shard is a frame shard."""
-    if line.snapshot_stride:
-        raise ValueError(
-            f"Shard {directory / line.shard} stores no frames; replay regenerates "
-            "them (snapshots.py).",
-        )
-
-
 def _frames_span(summary: EpisodeSummary) -> Span:
     """Return a frame-shard episode's frames span."""
     if summary.frames is None:
-        raise ValueError("Expected summary.frames is not None.")
+        raise ValueError(f"Episode {summary.receipt} stores no frames.")
     return summary.frames
 
 
@@ -811,7 +799,7 @@ def _parse_episode(
     reward, frames = _take(frames, shape=(count,), dtype=torch.int16)
     done, frames = _take(frames, shape=(count,), dtype=torch.uint8)
     if frames:
-        raise ValueError("Expected not frames.")
+        raise ValueError(f"Episode {summary.receipt} frames outrun its decisions.")
     return Episode(
         receipt=parsed.receipt,
         actions=parsed.actions,
@@ -831,7 +819,6 @@ def _parse_record(record: bytes, *, summary: EpisodeSummary) -> Record:
     if zlib.crc32(record) != summary.bin.crc32:
         raise ValueError(f"Damaged episode {summary.receipt}: CRC-32 mismatch.")
     records = memoryview(zstd_compat.decompress(record))
-    # The format fixes the fields' types: four bytes, then nine integers.
     magic, version, flags, world, sampling, initial, count, hash_count, arm, split = (
         cast(
             "tuple[bytes, int, int, int, int, int, int, int, int, int]",
@@ -892,11 +879,6 @@ def _pread(handle: BinaryIO, *, span: Span) -> bytes:
 def _tensor_bytes(tensor: torch.Tensor) -> bytes:
     """Return a tensor's contiguous little-endian bytes."""
     return tensor.contiguous().view(torch.uint8).numpy().tobytes()
-
-
-def _manifest_line(data: Mapping[str, object]) -> ManifestLine:
-    """Decode one manifest line."""
-    return from_plain(data, ManifestLine)
 
 
 def _file_name(shard: str, *, suffix: str) -> str:

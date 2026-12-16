@@ -145,7 +145,7 @@ def prepare_reactions(
                 "plan": list(product.plan),
             }.items():
                 products[name].append(value)
-    destination.mkdir(parents=True, exist_ok=False)
+    destination.mkdir(parents=True)
     parquet.write_table(
         Table.from_pylist([dict(row) for row in headers]),
         destination / "requests.parquet",
@@ -162,23 +162,25 @@ def prepare_reactions(
         ),
         destination / "rules.parquet",
     )
-    manifest: dict[str, object] = {
-        "format_version": 1,
-        "rdkit": chemistry.version,
-        "default_products": default_products,
-        "requests": len(requests),
-        "products": len(products["smiles"]),
-        "input": input_digests([input_path]),
-        "generator": {
-            str(path.relative_to(_THIS.parent, walk_up=True)): sha256_file(path)
-            for path in (
-                _THIS,
-                _THIS.with_name("derivatives.py"),
-                _THIS.parent.parent / "chemistry.py",
-                _THIS.with_name("rdkit_backend.py"),
-                _THIS.parent.parent / "v6_reactions.tsv",
-                _THIS.parent.parent / "main_engine.py",
-            )
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "rdkit": chemistry.version,
+            "default_products": default_products,
+            "requests": len(requests),
+            "products": len(products["smiles"]),
+            "input": input_digests([input_path]),
+            "generator": {
+                str(path.relative_to(_THIS.parent, walk_up=True)): sha256_file(path)
+                for path in (
+                    _THIS,
+                    _THIS.with_name("derivatives.py"),
+                    _THIS.parent.parent / "chemistry.py",
+                    _THIS.with_name("rdkit_backend.py"),
+                    _THIS.parent.parent / "v6_reactions.tsv",
+                    _THIS.parent.parent / "main_engine.py",
+                )
+            },
         },
-    }
-    write_manifest(destination, manifest)
+    )

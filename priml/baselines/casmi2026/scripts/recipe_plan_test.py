@@ -37,13 +37,12 @@ from priml.baselines.casmi2026.testing import retrieval_inputs
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
+_PACKAGE: Final[Path] = _CWD.parent
+
 if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from priml.baselines.casmi2026.custom_types import ReactionRequest
-
-
-_PACKAGE: Final = _CWD.parent
 
 
 def test_complete_tables_vectors_duplicate_windows_and_byte_receipt_without_rdkit(

@@ -152,8 +152,6 @@ def synth_hf_state_dict(cfg: Qwen3.Config) -> dict[str, Tensor]:
     return sd
 
 
-# Accepts a template or a finalized per-layer list, so a caller need not know which side
-# of ``finalize`` it is on.
 def attn(cfg: Qwen3.Config, layer: int = 0) -> Attention.Config:
     """One layer's attention -- where the head geometry lives now."""
     block = cfg.block[layer] if isinstance(cfg.block, list) else cfg.block
@@ -376,7 +374,7 @@ class TestConfig:
 
     def test_make_returns_qwen3_instance(self):
         """Makes[Qwen3] re-narrows .make() to Qwen3, not Transformer."""
-        Qwen3.Config.from_hf(hf_config()).make()
+        assert type(Qwen3.Config.from_hf(hf_config()).make()) is Qwen3
 
     def test_attn_of_broadcasts_a_single_block_to_any_layer(self):
         cfg = Qwen3.Config.from_hf(hf_config())
@@ -411,12 +409,11 @@ class TestSlots:
         template_rope = attn(cfg).rope
         assert isinstance(template_rope, RoPE.Config)
         template_rope.frequencies = GeometricFrequencies.Config(base=12_345.0)
-        cfg = cfg.copy_tree().finalize()
+        cfg.finalize()
         rope = attn(cfg).rope
         assert isinstance(rope, RoPE.Config)
         assert isinstance(rope.frequencies, GeometricFrequencies.Config)
         assert rope.frequencies.base == 12_345.0
-        # The width still comes from the attention it rotates.
         assert rope.channels_head == attn(cfg).channels_head
 
     def test_a_norm_edit_reaches_every_norm(self):
@@ -426,8 +423,7 @@ class TestSlots:
         assert isinstance(template.norm1, RMSNorm.Config)
         template.norm1.eps = 1e-3
         _final_norm(cfg).eps = 1e-3
-        cfg = cfg.copy_tree().finalize()
-        assert isinstance(_block(cfg).norm1, RMSNorm.Config)
+        cfg.finalize()
         norm1 = _block(cfg).norm1
         assert isinstance(norm1, RMSNorm.Config)
         assert norm1.eps == 1e-3
@@ -435,7 +431,7 @@ class TestSlots:
 
     def test_each_norm_is_its_own_object(self):
         """Templates are copied, so one consumer cannot edit another's."""
-        cfg = Qwen3.Config.from_hf(hf_config()).copy_tree().finalize()
+        cfg = Qwen3.Config.from_hf(hf_config()).finalize()
         block = _block(cfg)
         assert block.norm1 is not block.norm2
         assert block.norm1 is not _final_norm(cfg)
@@ -508,7 +504,6 @@ class TestLoad:
 
         model = Qwen3.load(tmp_path, device="cpu", dtype=torch.float32)
 
-        assert isinstance(model.proj_in, Embedding)
         assert isinstance(model.proj_in, Embedding)
         assert model.proj_in.weight.dtype == torch.float32
         assert model.num_layers == 1
@@ -583,9 +578,10 @@ class TestRemap:
     def test_end_to_end_load(self):
         cfg = Qwen3.Config.from_hf(hf_config()).finalize()
         model = cfg.make()
-        hf_sd = synth_hf_state_dict(cfg)
-        loop_sd = remap_hf_state_dict(hf_sd, cfg)
-        model.load_state_dict(loop_sd, strict=True)
+        model.load_state_dict(
+            remap_hf_state_dict(synth_hf_state_dict(cfg), cfg),
+            strict=True,
+        )
 
     def test_forward_after_load(self):
         cfg = Qwen3.Config.from_hf(hf_config()).finalize()

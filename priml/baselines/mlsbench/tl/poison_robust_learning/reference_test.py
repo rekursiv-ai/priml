@@ -62,7 +62,6 @@ def test_the_evaluation_logits_are_signed_halves_with_one_tied_row() -> None:
     assert logits.shape == (vision_reference.LOADER_IMAGES, reference.FLIP_CLASSES)
     assert torch.equal(logits * 2, (logits * 2).round())
     assert (float(logits.min()), float(logits.max())) == (-2.0, 2.0)
-    # Row 2 ties its two largest, so argmax's first-index rule decides it.
     assert logits[2].tolist() == [1.0, 1.0, 0.0, -1.0]
     others = torch.cat([logits[:2], logits[3:]])
     assert bool(
@@ -93,11 +92,8 @@ def test_a_lockstep_run_hands_back_its_states_and_evaluated_images(
     states: list[dict[str, torch.Tensor]] = []
     media: list[torch.Tensor] = []
     record = reference.lockstep_record("pristine", tmp_path, states=states, media=media)
-    # The whole split is one batch: one update in each of two epochs.
     assert len(states) == len(record["lockstep/pristine/loss"]) == 2
     assert not torch.equal(states[0]["stem.weight"], states[-1]["stem.weight"])
-    # Ten logits per image forwarded: the seven test images and every poisoned
-    # batch that holds a flip.
     images = sum(len(m) for m in media)
     assert images * 10 == len(record["lockstep/pristine/eval"])
     assert images > vision_reference.LOADER_IMAGES
@@ -107,7 +103,7 @@ def test_the_port_reaches_the_drivers_random_call_sites(tmp_path: Path) -> None:
     vision_capture_reference.assert_sites_reached(
         _DATA,
         port=functools.partial(capture_reference.port_sites, tmp_path),
-        check=capture_reference.check_sites,
+        required=(capture_reference.REQUIRED_UPSTREAM, capture_reference.REQUIRED_PORT),
     )
 
 
@@ -121,7 +117,10 @@ def test_a_stored_driver_side_missing_a_required_site_fails(tmp_path: Path) -> N
         vision_capture_reference.assert_sites_reached(
             tmp_path,
             port=dict,
-            check=capture_reference.check_sites,
+            required=(
+                capture_reference.REQUIRED_UPSTREAM,
+                capture_reference.REQUIRED_PORT,
+            ),
         )
 
 

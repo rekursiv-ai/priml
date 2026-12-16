@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast, override
@@ -40,6 +41,7 @@ from priml.baselines.motor_imagery.testing import (
     model_record,
     optimizer_record,
     random_record,
+    small_network,
     source_step,
 )
 from priml.baselines.motor_imagery.train_loop import MotorImageryLoop
@@ -56,8 +58,6 @@ from priml.train.ema import EMA
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from priml.math.seed import RngState
 
 
@@ -105,7 +105,6 @@ def test_training_before_the_next_ensemble_constructor_changes_initial_state() -
     expected = captures[0][1][name].flatten()
     actual = captures[1][1][name].flatten()
     assert name == "initial/conv_t.weight"
-    assert int((expected != actual).sum()) > 0
     assert tuple(captures[0][1][name].shape) == (2, 1, 1, 25)
     assert int((expected != actual).sum()) == 50
     assert float(expected[0]).hex() == "-0x1.a8082a0000000p-4"
@@ -360,13 +359,12 @@ def test_campaign_reports_all_folds_members_and_official_artifacts(
     }
     assert (output / "config.txt").is_file()
     assert (output / "submission.csv").read_text().splitlines()[0] == "ID,TARGET"
-    # Four equal people: the first and third fill fold 1, the second and fourth fold 0.
     for fold, people in enumerate(({1, 3}, {0, 2})):
         state = cast(
             "dict[str, Tensor]",
             torch.load(output / f"fold-{fold}.pt", weights_only=True),
         )
-        best_trials = from_plain(state["best_trials"].tolist(), list[int])
+        best_trials = cast(Sequence[int], state["best_trials"].tolist())
         assert Counter(best_trials) == Counter(dict.fromkeys(people, 2))
 
 
@@ -423,9 +421,7 @@ class TiedEpochLoop(MotorImageryLoop):
             tuple[Tensor, Tensor, Tensor],
             data.eval_dataset.tensors,
         )
-        for identifier in dict.fromkeys(
-            from_plain(cast(object, identifiers.tolist()), list[int]),
-        ):
+        for identifier in dict.fromkeys(cast(Sequence[int], identifiers.tolist())):
             selected = identifiers == identifier
             metric.update(
                 torch.zeros(int(selected.sum().item()), 2),
@@ -736,12 +732,7 @@ def test_cpu_construction_preserves_complete_model_and_random_state(
     default: str,
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
 ) -> None:
-    config = model_type.Config(8, 2)
-    config.channels_in = 3
-    config.num_samples = 100
-    config.channels_hidden = 2
-    if isinstance(config, (MultiScaleEEGNet.Config, AttentionEEGNet.Config)):
-        config.channels_projection = 2
+    config = small_network(model_type)
     with torch.device("cpu"), host_agnostic_numerics(), PinnedRandom() as pins:
         expected = model_record(config.make(), prefix="model")
         expected.update(random_record(pins))
@@ -763,12 +754,7 @@ def test_cpu_construction_preserves_complete_model_and_random_state(
 def test_discarded_diagnostics_preserve_every_tensor_and_draw_without_graphs(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
 ) -> None:
-    config = model_type.Config(8, 2)
-    config.channels_in = 3
-    config.num_samples = 100
-    config.channels_hidden = 2
-    if isinstance(config, (MultiScaleEEGNet.Config, AttentionEEGNet.Config)):
-        config.channels_projection = 2
+    config = small_network(model_type)
     before = torch.get_rng_state()
     with torch.enable_grad(), NativeDraws() as source:
         model = config.make()
@@ -830,9 +816,7 @@ def test_discarded_diagnostics_preserve_every_tensor_and_draw_without_graphs(
 
 @pytest.mark.parametrize("default", ["cpu", "meta"])
 def test_diagnostic_inputs_share_the_models_cpu_device(default: str) -> None:
-    cfg = MultiScaleEEGNet.Config(3, 2)
-    cfg.num_samples = 100
-    cfg.channels_hidden = cfg.channels_projection = 2
+    cfg = small_network(MultiScaleEEGNet)
     with torch.device(default):
         _diagnostic_draws([cfg], batch_size=4, channels=3, num_samples=100)
 
@@ -865,9 +849,8 @@ def test_campaign_preserves_caller_owned_runtime_and_settings(
     fail_fit: bool,
 ) -> None:
     cfg = synthetic_campaign(tmp_path)
-    cfg.folds = FixedCohort.Config()
-    assert isinstance(cfg.folds, FixedCohort.Config)
-    cfg.folds.subjects = ["S001"]
+    cohort = cfg.folds = FixedCohort.Config()
+    cohort.subjects = ["S001"]
     assert isinstance(cfg.validation, CountingLoop.Config)
     cfg.validation.fail_fit = fail_fit
     outer_config = cfg.validation.runtime = SingleProcess.Config(device="cpu")
@@ -928,9 +911,8 @@ def test_result_publication_cannot_escape_the_campaign_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = synthetic_campaign(tmp_path)
-    cfg.folds = FixedCohort.Config()
-    assert isinstance(cfg.folds, FixedCohort.Config)
-    cfg.folds.subjects = ["S001"]
+    cohort = cfg.folds = FixedCohort.Config()
+    cohort.subjects = ["S001"]
     # interruptible() arms a real SIGALRM for the budget, so a short one fires on a
     # slow runner before the fake clock moves and the receipt reads 0.0.
     cfg.budget.seconds = 3600.0
@@ -993,13 +975,9 @@ def test_actual_priml_loop_matches_the_step_golden(tmp_path: Path) -> None:
     cfg.ensemble_loop.working_dir = tmp_path
     cfg.ensemble_loop.early_train_log_steps = 0
     cfg.ensemble_loop.dataset.batch_size = 4
-    model_cfg = MultiScaleEEGNet.Config(8, 2)
-    model_cfg.channels_in = 3
-    model_cfg.num_samples = 100
-    model_cfg.channels_hidden = model_cfg.channels_projection = 2
+    model_cfg = small_network(MultiScaleEEGNet)
     with host_agnostic_numerics(), PinnedRandom() as pins:
         model = model_cfg.make()
-        # Every network's Conv2d requires a singleton input plane; labels are binary.
         media = torch.arange(4 * 3 * 100).reshape(4, 3, 100).float() / 100
         trials = [
             Trial(
@@ -1175,12 +1153,7 @@ def test_ensemble_probability_matches_every_golden_model_and_window() -> None:
     expected_logits: dict[str, Tensor] = {}
     for model_type in (MultiScaleEEGNet, ShallowConvNet, AttentionEEGNet):
         record = read_tensors(_CWD / "testdata" / f"{model_type.__name__.lower()}.pt")
-        cfg = model_type.Config(8, 2)
-        cfg.channels_in = 3
-        cfg.num_samples = 100
-        cfg.channels_hidden = 2
-        if isinstance(cfg, (MultiScaleEEGNet.Config, AttentionEEGNet.Config)):
-            cfg.channels_projection = 2
+        cfg = small_network(model_type)
         model = cfg.make()
         model.load_state_dict(
             {
@@ -1240,9 +1213,6 @@ class _ReceiptClock:
 
     def perf_counter(self) -> float:
         return self.elapsed
-
-    def time(self) -> float:
-        return 0.0
 
 
 if __name__ == "__main__":

@@ -212,9 +212,7 @@ class AttentionProjections(nn.Module):
             self.norm_q: TensorModule | None = None
             self.norm_k: TensorModule | None = None
         elif config.share_qk_norm:
-            shared = config.norm_qk.make()
-            self.norm_q = shared
-            self.norm_k = shared
+            self.norm_q = self.norm_k = config.norm_qk.make()
         else:
             self.norm_q = config.norm_qk.make()
             self.norm_k = config.norm_qk.make()
@@ -431,88 +429,6 @@ class Attention(AttentionProjections):
         window: int = -1,
         **kwargs: object,
     ) -> Tensor:
-        return self._forward(
-            x,
-            memory=memory,
-            positions=positions,
-            cos_sin=cos_sin,
-            cache=cache,
-            dropout_p=dropout_p,
-            is_causal=is_causal,
-            attn_mask=attn_mask,
-            window=window,
-            **kwargs,
-        )
-
-    def project_queries(self, x: Tensor) -> Tensor:
-        """Project queries through the first ``num_heads`` heads of ``proj_qkv``.
-
-        Projection only: ``norm_q`` is the caller's to apply.
-
-        Args:
-          x: Tokens ``[..., S, channels_in]``.
-
-        Returns:
-          q: Queries ``[..., S, num_heads, channels_head]``.
-
-        """
-        w = self.proj_qkv.weight.to(x.dtype)[: self.num_heads]
-        if self.proj_qkv.weight.ndim == 2:
-            return self.proj_qkv(x).reshape(
-                *x.shape[:-1],
-                self.num_heads + 2 * self.num_heads_kv,
-                self.channels_head,
-            )[..., : self.num_heads, :]
-        q = torch.matmul(x, w.reshape(-1, w.shape[-1]).T)
-        bias = self.proj_qkv.bias
-        if bias is not None:
-            q = q + bias.to(x.dtype)[: self.num_heads].reshape(-1)
-        return q.reshape(*x.shape[:-1], *w.shape[:-1])
-
-    def project_memory(self, memory: Tensor) -> tuple[Tensor, Tensor]:
-        """Project keys and values through the remaining heads of ``proj_qkv``.
-
-        Projection only: ``norm_k`` is the caller's to apply.
-
-        Args:
-          memory: Memory positions ``[..., M, channels_in]``.
-
-        Returns:
-          k: Keys ``[..., M, num_heads_kv, channels_head]``.
-          v: Values, shaped like ``k``.
-
-        """
-        if self.proj_qkv.weight.ndim == 2:
-            kv = self.proj_qkv(memory).reshape(
-                *memory.shape[:-1],
-                self.num_heads + 2 * self.num_heads_kv,
-                self.channels_head,
-            )[..., self.num_heads :, :]
-            k, v = kv.split([self.num_heads_kv, self.num_heads_kv], dim=-2)
-            return k, v
-        w = self.proj_qkv.weight.to(memory.dtype)[self.num_heads :]
-        kv = torch.matmul(memory, w.reshape(-1, w.shape[-1]).T)
-        bias = self.proj_qkv.bias
-        if bias is not None:
-            kv = kv + bias.to(memory.dtype)[self.num_heads :].reshape(-1)
-        kv = kv.reshape(*memory.shape[:-1], *w.shape[:-1])
-        k, v = kv.split([self.num_heads_kv, self.num_heads_kv], dim=-2)
-        return k, v
-
-    def _forward(
-        self,
-        x: Tensor,
-        *,
-        memory: Tensor | None = None,
-        positions: Tensor | None,
-        cos_sin: tuple[Tensor, Tensor] | None,
-        cache: LayerCache | None,
-        dropout_p: float | None,
-        is_causal: bool | None,
-        attn_mask: Tensor | None,
-        window: int,
-        **kwargs: object,
-    ) -> Tensor:
         S = x.shape[-2]
         kv_cache: KVCache | None = None
         if cache is not None:
@@ -609,10 +525,62 @@ class Attention(AttentionProjections):
             attn_mask=attn_mask,
             window=window,
             **kwargs,
-        )
-
-        # [..., S, H, D] -> [..., S, H*D].
-        out = out.flatten(-2)
+        ).flatten(-2)
         if self.norm_out is not None:
             out = self.norm_out(out)
         return self.proj_out(out)
+
+    def project_queries(self, x: Tensor) -> Tensor:
+        """Project queries through the first ``num_heads`` heads of ``proj_qkv``.
+
+        Projection only: ``norm_q`` is the caller's to apply.
+
+        Args:
+          x: Tokens ``[..., S, channels_in]``.
+
+        Returns:
+          q: Queries ``[..., S, num_heads, channels_head]``.
+
+        """
+        if self.proj_qkv.weight.ndim == 2:
+            return self.proj_qkv(x).reshape(
+                *x.shape[:-1],
+                self.num_heads + 2 * self.num_heads_kv,
+                self.channels_head,
+            )[..., : self.num_heads, :]
+        w = self.proj_qkv.weight.to(x.dtype)[: self.num_heads]
+        q = torch.matmul(x, w.reshape(-1, w.shape[-1]).T)
+        bias = self.proj_qkv.bias
+        if bias is not None:
+            q = q + bias.to(x.dtype)[: self.num_heads].reshape(-1)
+        return q.reshape(*x.shape[:-1], *w.shape[:-1])
+
+    def project_memory(self, memory: Tensor) -> tuple[Tensor, Tensor]:
+        """Project keys and values through the remaining heads of ``proj_qkv``.
+
+        Projection only: ``norm_k`` is the caller's to apply.
+
+        Args:
+          memory: Memory positions ``[..., M, channels_in]``.
+
+        Returns:
+          k: Keys ``[..., M, num_heads_kv, channels_head]``.
+          v: Values, shaped like ``k``.
+
+        """
+        if self.proj_qkv.weight.ndim == 2:
+            kv = self.proj_qkv(memory).reshape(
+                *memory.shape[:-1],
+                self.num_heads + 2 * self.num_heads_kv,
+                self.channels_head,
+            )[..., self.num_heads :, :]
+            k, v = kv.split([self.num_heads_kv, self.num_heads_kv], dim=-2)
+            return k, v
+        w = self.proj_qkv.weight.to(memory.dtype)[self.num_heads :]
+        kv = torch.matmul(memory, w.reshape(-1, w.shape[-1]).T)
+        bias = self.proj_qkv.bias
+        if bias is not None:
+            kv = kv + bias.to(memory.dtype)[self.num_heads :].reshape(-1)
+        kv = kv.reshape(*memory.shape[:-1], *w.shape[:-1])
+        k, v = kv.split([self.num_heads_kv, self.num_heads_kv], dim=-2)
+        return k, v

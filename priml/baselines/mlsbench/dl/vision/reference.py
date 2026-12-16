@@ -16,13 +16,15 @@ without it.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
 
+import functools
 import warnings
 
+from configgle import PartialConfig
 from torch import Tensor, nn
 from treekle import from_plain
 
@@ -58,6 +60,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from configgle import Makeable
+
+    from priml.baselines.mlsbench.dl.vision.train_step import LossContext
+    from priml.loss.custom_types import LossOutput
 
 type VisionLoop = TrainLoop.Config[VisionTrainStep.Config, Cifar100Data.Config]
 """Any loop config holding the vision step and a CIFAR-style dataset.
@@ -139,6 +144,29 @@ class WidthKeyed(Protocol):
     """A block config whose behavior keys on one of the reference's widths."""
 
     reset_width: int
+
+
+class ContextSpy:
+    """Forwards to a loss and keeps what it was told about the run."""
+
+    def __init__(
+        self,
+        loss: Callable[..., LossOutput],
+        contexts: list[LossContext],
+    ) -> None:
+        self.loss = loss
+        self.contexts = contexts
+
+    def __call__(
+        self,
+        logits: Tensor,
+        *,
+        label: Tensor,
+        context: LossContext,
+    ) -> LossOutput:
+        """Record ``context`` and return the wrapped loss."""
+        self.contexts.append(context)
+        return self.loss(logits, label=label, context=context)
 
 
 @contextmanager
@@ -401,6 +429,73 @@ def tiny_step(
     return _built(config)
 
 
+def bound(config: object) -> dict[str, object]:
+    """Return the function and keywords a ``PartialConfig`` binds.
+
+    Args:
+      config: A ``PartialConfig``, as an experiment sets a loss or schedule.
+
+    Returns:
+      bound: ``fn``, the function, and every bound keyword.
+
+    """
+    assert isinstance(config, PartialConfig)
+    made = config.make()
+    assert isinstance(made, functools.partial)
+    return {"fn": made.func, **made.keywords}
+
+
+def train_updates(
+    step: VisionTrainStep,
+    *,
+    media: Sequence[Tensor] = (),
+    states: list[dict[str, Tensor]] | None = None,
+    after_update: Callable[[], object] | None = None,
+) -> dict[str, Tensor]:
+    """Train ``step`` for :data:`STEPS` updates, one per epoch.
+
+    Update ``i`` trains on ``media[i]``, or on ``fixed_media(i)`` when no media
+    is given, against ``fixed_label(i)``. The caller builds the step and holds
+    the numerics and seed it runs under.
+
+    Args:
+      step: A built step, usually :func:`tiny_step`'s.
+      media: One batch per update, replacing :func:`fixed_media`.
+      states: When given, receives a copy of the model's whole state after
+        each update.
+      after_update: Runs at the end of each update.
+
+    Returns:
+      record: ``loss``, ``logits`` and ``probe``: per update the loss, the
+        logits it came from and the logits of a fixed probe in evaluation mode
+        afterwards.
+
+    """
+    losses: list[Tensor] = []
+    logits: list[Tensor] = []
+    probes: list[Tensor] = []
+    for index in range(STEPS):
+        step.timer_epoch.global_count = index
+        result = step.train_step(
+            media=media[index] if media else fixed_media(index),
+            label=fixed_label(index),
+        )
+        losses.append(result["loss"])
+        logits.append(result["model"])
+        probe = step.call_eval(media=fixed_media(STEPS))
+        assert isinstance(probe, Tensor)
+        probes.append(probe)
+        if states is not None:
+            states.append({k: v.clone() for k, v in step.model.state_dict().items()})
+        if after_update is not None:
+            after_update()
+    return {
+        "loss": torch.stack(losses),
+        "logits": torch.stack(logits),
+        "probe": torch.stack(probes),
+    }
+
+
 def tiny_model(
     model: Makeable[nn.Module],
     *,
@@ -531,7 +626,7 @@ def draws_record(factory: Callable[[], VisionLoop] = exp000) -> dict[str, Tensor
     """
     key = f"draws/{factory().experiment_name}"
     with seeded(SEED), host_agnostic_numerics():
-        _ = full_step(factory)
+        full_step(factory)
         return {key: rng_fingerprint()}
 
 
@@ -566,17 +661,11 @@ def best_record() -> dict[str, Tensor]:
 
     """
     metric = BestAccuracy.Config().make()
-    label = torch.zeros(SCRIPTED_TOTAL, dtype=torch.int64)
-    hit, miss = torch.tensor([[1.0, 0.0]]), torch.tensor([[0.0, 1.0]])
     for correct in SCRIPTED_CORRECT:
-        metric.reset()
-        metric.update(
-            torch.cat(
-                [hit.expand(correct, 2), miss.expand(SCRIPTED_TOTAL - correct, 2)],
-            ),
-            label=label,
+        metric.load_state_dict(
+            {"correct": correct, "total": SCRIPTED_TOTAL, "best": metric.best},
         )
-        _ = metric.compute()
+        metric.compute()
     return {
         "best/accuracy": torch.tensor(
             float(f"{metric.compute()['best']:.2f}"),
@@ -839,9 +928,9 @@ def fmnist_draw_sites(
     """
     with recorded_draws() as counts:
         with seeded(SEED):
-            _ = full_step(factory)
-        _ = fmnist_transform_record()
-        _ = setting_loader_record(directory, "mobilenetv2-fmnist")
+            full_step(factory)
+        fmnist_transform_record()
+        setting_loader_record(directory, "mobilenetv2-fmnist")
     return counts
 
 
@@ -891,7 +980,7 @@ def decode_batches(
         for values in found.values():
             values.append([])
         for batch in batches:
-            labels = from_plain(batch["label"].tolist(), list[int])
+            labels = cast(Sequence[int], batch["label"].tolist())
             for image, label in zip(batch["media"], labels, strict=True):
                 crop = _decode(image, padded[label], mean=mean, std=std)
                 for key, value in zip(found, (label, *crop), strict=True):
@@ -910,9 +999,9 @@ def draw_sites(directory: Path) -> dict[str, int]:
 
     """
     with recorded_draws() as counts:
-        _ = network_record()
-        _ = transform_record()
-        _ = loader_record(directory)
+        network_record()
+        transform_record()
+        loader_record(directory)
     return counts
 
 

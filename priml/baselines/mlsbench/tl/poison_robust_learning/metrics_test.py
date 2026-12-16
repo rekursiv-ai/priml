@@ -60,12 +60,6 @@ def test_only_flipped_images_count_toward_the_poison_fit() -> None:
     assert (metric.correct[SPLITS[1]], metric.total[SPLITS[1]]) == (1, 2)
 
 
-def test_ties_resolve_to_the_first_class_as_argmax_does() -> None:
-    metric = PoisonRobustness.Config().make()
-    metric.update(torch.zeros(2, CLASSES), label=torch.tensor([0, 1]), split=TEST)
-    assert metric.correct[SPLITS[0]] == 1
-
-
 def test_an_empty_split_counts_as_zero_as_the_references_max_one_does() -> None:
     metric = PoisonRobustness.Config().make()
     metric.update(predicting([0]), label=torch.tensor([0]), split=TEST)

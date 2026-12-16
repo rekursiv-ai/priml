@@ -96,7 +96,10 @@ def test_a_chunk_off_the_hash_stride_is_refused() -> None:
 
 def test_a_stall_limit_of_zero_is_refused() -> None:
     with pytest.raises(ValueError, match="stall_limit=0"):
-        CaptureEnv.Config(num_envs=2, stall_limit=0).finalize()
+        CaptureEnv(
+            CaptureEnv.Config(num_envs=2, stall_limit=0),
+            schedule=Schedule(budget=1),
+        )
 
 
 def test_rules_that_change_the_game_are_refused() -> None:
@@ -129,12 +132,10 @@ def test_an_action_outside_the_schema_stops_recording(
     env.step_buffer(0)
     assert "outside 0-42" in env.failure
     assert env.receipt(0) is None
-    # The stopped row holds nothing; the other its first decision.
     assert (env.decisions(0), env.returned(0), env.decisions(1)) == (0, 0.0, 1)
     assert env.in_flight() == 1
     _play(env, decisions=_DECISIONS)
     assert env.finished()
-    # Its episode over, the other holds none either, though its count stays.
     assert env.decisions(1) == 0
 
 
@@ -316,8 +317,6 @@ def test_the_stall_cap_truncates_training_episodes_that_replay() -> None:
     assert episode.receipt.split == TRAIN
     assert len(episode.actions) == 2
     assert bool((frames.reward <= 0).all())
-    # The environment ends its next, unrecorded, decision at the timeout, and
-    # records the next world.
     assert float(env.terminals[row]) == 1.0
     assert env.receipt(row) is not None
 
@@ -409,7 +408,6 @@ def test_fixed_worlds_start_every_episode_from_its_worlds_state_and_stream(
     for episode, ordinal in zip(episodes, ordinals, strict=True):
         assert episode.receipt.world_seed == worlds[ordinal % len(worlds)]
         assert replay.verify(episode) == replay.MATCHED
-    # One start, a different action stream per episode: its sampling seed's.
     assert len({e.receipt.sampling_seed for e in episodes}) == len(episodes)
 
 
@@ -494,7 +492,7 @@ def test_an_epsilon_off_zero_to_one_or_no_decisions_is_refused(
     config = CaptureEnv.Config(num_envs=2)
     setattr(config, name, value)
     with pytest.raises(ValueError, match="max_decisions > 0"):
-        config.finalize()
+        CaptureEnv(config, schedule=Schedule(budget=1))
 
 
 def test_a_drain_records_no_episode_after_the_ones_in_flight(short: None) -> None:

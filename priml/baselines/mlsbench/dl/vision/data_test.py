@@ -133,14 +133,14 @@ def test_train_pass_visits_every_image_once_in_shuffled_batches(tmp_path: Path) 
 def test_a_pass_takes_a_stream_seed_then_a_shuffle_seed_from_the_global_generator(
     tmp_path: Path,
 ) -> None:
-    _ = write_split(tmp_path)
+    write_split(tmp_path)
     loader = make_data(tmp_path).train_dataloader()
     seed(0)
-    _ = list(loader)
+    list(loader)
     after_pass = rng_fingerprint()
     seed(0)
-    _ = torch.empty((), dtype=torch.int64).random_()
-    _ = torch.empty((), dtype=torch.int64).random_()
+    torch.empty((), dtype=torch.int64).random_()
+    torch.empty((), dtype=torch.int64).random_()
     assert torch.equal(after_pass, rng_fingerprint())
 
 
@@ -207,7 +207,7 @@ def test_eval_pass_is_sequential_unaugmented_and_draws_one_unused_seed(
     batches = list(loader)
     after_pass = rng_fingerprint()
     seed(0)
-    _ = torch.empty((), dtype=torch.int64).random_()
+    torch.empty((), dtype=torch.int64).random_()
     assert torch.equal(after_pass, rng_fingerprint())
     config = Cifar100Data.Config()
     expected = normalize(
@@ -267,41 +267,41 @@ class _UnshuffledData(Cifar100Data):
 
 
 def test_a_dataset_subclass_supplies_its_own_training_loader(tmp_path: Path) -> None:
-    _ = write_split(tmp_path)
+    write_split(tmp_path)
     config = make_data(tmp_path).config
     data = _UnshuffledData(config.copy_tree().finalize())
     loader = data.train_dataloader()
     assert isinstance(loader, _Unshuffled)
     seed(0)
-    _ = next(iter(loader))
+    next(iter(loader))
     state = data.state_dict()["loader"]
     assert state is not None
     assert state["next_batch"] == 1
 
 
 def test_loaders_know_their_length(tmp_path: Path) -> None:
-    _ = write_split(tmp_path)
+    write_split(tmp_path)
     data = make_data(tmp_path)
     assert len(data.train_dataloader()) == 3
     assert len(data.eval_dataloader()) == 3
 
 
 def test_a_loader_between_passes_has_no_cursor(tmp_path: Path) -> None:
-    _ = write_split(tmp_path)
+    write_split(tmp_path)
     loader = make_data(tmp_path).train_dataloader()
     empty: dict[str, object] = {"order": None, "streams": [], "next_batch": 0}
     assert loader.state_dict() == empty
     seed(0)
-    _ = list(loader)
+    list(loader)
     assert loader.state_dict() == empty
 
 
 def test_a_pass_resumes_from_its_state_exactly(tmp_path: Path) -> None:
-    _ = write_split(tmp_path)
+    write_split(tmp_path)
     first = make_data(tmp_path).train_dataloader()
     seed(0)
     iterator = iter(first)
-    _ = next(iterator)
+    next(iterator)
     state = first.state_dict()
     assert state["next_batch"] == 1
     rest = list(iterator)
@@ -315,13 +315,13 @@ def test_a_pass_resumes_from_its_state_exactly(tmp_path: Path) -> None:
 
 
 def test_dataset_state_holds_the_loader_and_the_pass_count(tmp_path: Path) -> None:
-    _ = write_split(tmp_path)
+    write_split(tmp_path)
     data = make_data(tmp_path)
     assert data.state_dict()["loader"] is None
     data.timer_epoch.global_count = 3
     seed(0)
     iterator = iter(data.train_dataloader())
-    _ = next(iterator)
+    next(iterator)
     state = data.state_dict()
     timer = state.get("timer_epoch")
     assert timer is not None
@@ -333,11 +333,11 @@ def test_dataset_state_holds_the_loader_and_the_pass_count(tmp_path: Path) -> No
 def test_loading_state_before_the_loader_exists_applies_it_to_the_next_one(
     tmp_path: Path,
 ) -> None:
-    _ = write_split(tmp_path)
+    write_split(tmp_path)
     source = make_data(tmp_path)
     seed(0)
     iterator = iter(source.train_dataloader())
-    _ = next(iterator)
+    next(iterator)
     state = source.state_dict()
     target = make_data(tmp_path)
     target.load_state_dict(state)
@@ -351,12 +351,12 @@ def test_loading_state_before_the_loader_exists_applies_it_to_the_next_one(
 def test_loading_a_fresh_state_resets_a_live_loader_to_a_new_pass(
     tmp_path: Path,
 ) -> None:
-    _ = write_split(tmp_path)
+    write_split(tmp_path)
     fresh = make_data(tmp_path).state_dict()
     target = make_data(tmp_path)
     live = target.train_dataloader()
     seed(0)
-    _ = next(iter(live))
+    next(iter(live))
     target.load_state_dict(fresh)
     seed(0)
     labels = torch.cat([b["label"] for b in live])
@@ -364,11 +364,11 @@ def test_loading_a_fresh_state_resets_a_live_loader_to_a_new_pass(
 
 
 def test_loading_state_into_a_live_loader_resumes_it_at_once(tmp_path: Path) -> None:
-    _ = write_split(tmp_path)
+    write_split(tmp_path)
     source = make_data(tmp_path)
     seed(0)
     iterator = iter(source.train_dataloader())
-    _ = next(iterator)
+    next(iterator)
     target = make_data(tmp_path)
     live = target.train_dataloader()
     target.load_state_dict(source.state_dict())
@@ -376,6 +376,14 @@ def test_loading_state_into_a_live_loader_resumes_it_at_once(tmp_path: Path) -> 
     timer = target.state_dict().get("timer_epoch")
     assert timer is not None
     assert timer["global_count"] == 0
+
+
+@pytest.mark.parametrize("name", ["batch_size", "eval_batch_size", "num_streams"])
+def test_a_nonpositive_size_is_refused_before_any_load(name: str) -> None:
+    config = Cifar100Data.Config()
+    setattr(config, name, 0)
+    with pytest.raises(ValueError, match=rf"^{name} must be at least 1; got 0\.$"):
+        Cifar100Data(config)
 
 
 def test_working_dir_resolves_beneath_the_base_dir() -> None:
@@ -452,7 +460,7 @@ def test_a_batch_or_stream_count_below_one_is_refused(
     field: str,
     value: int,
 ) -> None:
-    _ = write_split(tmp_path)
+    write_split(tmp_path)
     config = Cifar100Data.Config()
     config.base_dir = None
     config.working_dir = tmp_path

@@ -19,7 +19,7 @@ from priml.baselines.kvcache.decode_test import (
     PROMPT_LEN,
     VOCAB,
     _prompt,
-    _tiny,
+    tiny_benchmark,
 )
 from priml.baselines.kvcache.int8 import (
     _CODE_MAX,
@@ -58,11 +58,7 @@ def test_int8_cache_counts_its_scales_inside_the_cache_tensors() -> None:
     assert isinstance(first, KVCache)
     channels = first.k.shape[-1]
     rows = len(default) * first.k.shape[0] * first.k.shape[1] * max_seq
-    # exp000's storage at the model's dtype, spelled out so the identity
-    # below does not depend on the model's dtype: two values, two bytes.
     bf16_bytes = rows * 2 * channels * torch.bfloat16.itemsize
-    # Codes replace the two-byte halves; the float32 scales ride in-row and
-    # are counted too, which is what keeps this from being half exactly.
     assert int8_bytes == bf16_bytes // 2 + rows * 2 * SCALE_COLUMNS
     assert int8_bytes < bf16_bytes
     assert int8_bytes < float_bytes
@@ -368,7 +364,7 @@ def test_layer_allocator_honors_the_requested_device(
     model_device: str,
     cache_device: str,
 ) -> None:
-    model = _tiny().model.make().to(device=model_device)
+    model = tiny_benchmark().model.make().to(device=model_device)
 
     caches = int8_layer_cache(model, batch=2, max_seq=4, device=cache_device)
 
@@ -381,7 +377,7 @@ def test_layer_allocator_honors_the_requested_device(
 def test_layer_allocator_allocates_only_the_packed_cache_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    model = _tiny().model.make()
+    model = tiny_benchmark().model.make()
     allocations: list[int] = []
     monkeypatch.setattr(
         torch,
@@ -560,11 +556,11 @@ def test_freeze_is_refused_because_the_frozen_view_serves_raw_codes() -> None:
 
 
 def test_exp001_decodes_on_cpu_with_a_smaller_cache() -> None:
-    cfg = _tiny()
+    cfg = tiny_benchmark()
     cfg.allocate_cache = int8_layer_cache
     first = cfg.make().measure()
     again = cfg.make().measure()
-    control = _tiny().make().measure()
+    control = tiny_benchmark().make().measure()
 
     assert torch.equal(first.tokens, again.tokens)
     assert first.tokens.shape == (len(first.tokens), PROMPT_LEN + NUM_DECODE_STEPS + 1)
@@ -577,7 +573,7 @@ def test_exp001_decodes_on_cpu_with_a_smaller_cache() -> None:
 
 
 def test_the_prompt_the_end_to_end_run_feeds_is_still_exp000s() -> None:
-    cfg = _tiny()
+    cfg = tiny_benchmark()
     cfg.allocate_cache = int8_layer_cache
     report = cfg.make().measure()
 

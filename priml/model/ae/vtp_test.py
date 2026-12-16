@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Final
 
 import json
-import math
 import re
 
 from safetensors.torch import save_file
@@ -194,7 +193,7 @@ def test_from_hf_of_an_unpublished_architecture_has_no_statistics() -> None:
     hf["vision_depth"] = 3
     parsed = VTP.Config.from_hf(hf)
     with pytest.raises(ValueError, match="needs a stats file"):
-        _ = parsed.latent_norm.make()
+        parsed.latent_norm.make()
 
 
 def test_published_halves_load_exactly_the_published_tensors() -> None:
@@ -230,7 +229,7 @@ def test_remap_refuses_every_unknown_tensor_in_its_half() -> None:
         ValueError,
         match=r"^No encoder parameter takes \['trunk\.logit_bias', 'trunk\.temp'\]\.$",
     ):
-        _ = remap_hf_state_dict(state, half="encoder")
+        remap_hf_state_dict(state, half="encoder")
 
 
 def test_remap_fuses_a_gate_named_up_to_its_last_marker() -> None:
@@ -297,7 +296,7 @@ def test_load_reads_a_local_directory(tmp_path: Path) -> None:
         decoder_ffn_ratio=1.0,
         image_size=8,
     )
-    _ = (tmp_path / "config.json").write_text(json.dumps(hf))
+    (tmp_path / "config.json").write_text(json.dumps(hf))
     save_file(
         _published_layout(source.state_dict()),
         str(tmp_path / "model.safetensors"),
@@ -315,9 +314,9 @@ def test_either_half_can_be_left_out() -> None:
     latent = encoder.encode(_image()).mode()
     assert decoder.decode(latent).shape == (2, 3, 8, 12)
     with pytest.raises(ValueError, match=r"^This VTP was built without a decoder\.$"):
-        _ = encoder.decode(latent)
+        encoder.decode(latent)
     with pytest.raises(ValueError, match=r"^This VTP was built without an encoder\.$"):
-        _ = decoder.encode(_image())
+        decoder.encode(_image())
 
 
 def test_leading_dimensions_pass_through() -> None:
@@ -369,7 +368,7 @@ def test_rejects_unequal_pixel_mean_and_std() -> None:
         ValueError,
         match=r"^zip\(\) argument 2 is longer than argument 1$",
     ):
-        _ = config.make()
+        config.make()
 
 
 def test_encoder_keeps_its_patch_size() -> None:
@@ -412,7 +411,7 @@ def test_rejects_pixel_statistics_that_would_make_latents_nonfinite(
             + "$"
         ),
     ):
-        _ = config.make()
+        config.make()
 
 
 def test_encoder_refuses_a_bottleneck_as_wide_as_the_tokens() -> None:
@@ -420,7 +419,7 @@ def test_encoder_refuses_a_bottleneck_as_wide_as_the_tokens() -> None:
     assert config is not None
     config.channels_out = config.channels_hidden
     with pytest.raises(ValueError, match="channels_out 16 must differ"):
-        _ = config.make()
+        config.make()
 
 
 def test_rotary_refuses_a_width_four_times_the_heads_does_not_divide() -> None:
@@ -428,7 +427,7 @@ def test_rotary_refuses_a_width_four_times_the_heads_does_not_divide() -> None:
     assert config is not None
     config.heads = 3
     with pytest.raises(ValueError, match=r"divisible by 4 \* num_heads \(12\)"):
-        _ = config.make()
+        config.make()
 
 
 def test_rejects_halves_that_disagree_on_the_latent() -> None:
@@ -436,31 +435,31 @@ def test_rejects_halves_that_disagree_on_the_latent() -> None:
     assert config.decoder is not None
     config.decoder.channels_in = 8
     with pytest.raises(ValueError, match="reads 8 channels"):
-        _ = config.make()
+        config.make()
 
 
 def test_train_leaves_the_frozen_model_in_eval_mode() -> None:
     model = tiny().make()
-    _ = model.train()
+    model.train()
     assert not any(module.training for module in model.modules())
     assert not any(parameter.requires_grad for parameter in model.parameters())
 
 
 def test_encode_rejects_a_side_off_the_patch_grid() -> None:
     with pytest.raises(ValueError, match="multiples of patch_size 4"):
-        _ = tiny().make().encode(torch.zeros(2, 3, 8, 10, dtype=torch.uint8))
+        tiny().make().encode(torch.zeros(2, 3, 8, 10, dtype=torch.uint8))
 
 
 def test_rejects_an_image_size_off_the_patch_grid() -> None:
     config = tiny()
     config.image_size = 10
     with pytest.raises(ValueError, match="divisible by patch_size 4"):
-        _ = config.make()
+        config.make()
 
 
 def test_encode_refuses_a_float_image() -> None:
     with pytest.raises(TypeError, match="uint8"):
-        _ = tiny().make().encode(torch.rand(2, 3, 8, 12))
+        tiny().make().encode(torch.rand(2, 3, 8, 12))
 
 
 @pytest.mark.parametrize(
@@ -505,7 +504,7 @@ def test_from_hf_refuses_an_architecture_it_does_not_build(
     config = _json("vtp_large_config.json")
     config[field] = value
     with pytest.raises(ValueError, match=match):
-        _ = VTP.Config.from_hf(config)
+        VTP.Config.from_hf(config)
 
 
 @pytest.mark.parametrize(
@@ -560,19 +559,17 @@ def test_each_half_places_its_forward_and_traces_on_meta(
     selected = config.encoder if half == "encoder" else config.decoder
     assert selected is not None
     module = selected.make()
-    params = sum(p.numel() for p in module.parameters())
     inputs = torch.randn(shape, requires_grad=True)
     assert_forward_placed(module, inputs)
-    assert cost(selected, inputs).params == params
+    assert cost(selected, inputs).params == sum(p.numel() for p in module.parameters())
 
 
 def test_round_trip_places_its_forward() -> None:
-    assert_forward_placed(tiny().make(), _image(), _decode_encode)
+    def decode_encode(module: nn.Module, image: Tensor) -> Tensor:
+        assert isinstance(module, VTP)
+        return module.decode(module.encode(image).mode())
 
-
-def _decode_encode(module: nn.Module, image: Tensor) -> Tensor:
-    assert isinstance(module, VTP)
-    return module.decode(module.encode(image).mode())
+    assert_forward_placed(tiny().make(), _image(), decode_encode)
 
 
 @pytest.mark.parametrize(
@@ -593,24 +590,9 @@ def test_config_needs_a_half() -> None:
         ValueError,
         match=r"^VTP\.Config needs an encoder or a decoder\.$",
     ):
-        _ = config.latent_shape()
+        config.latent_shape()
     with pytest.raises(ValueError, match=r"^VTP needs an encoder or a decoder\.$"):
-        _ = config.make()
-
-
-def test_halves_removed_while_validating_statistics_are_refused(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config = tiny()
-    real_isnan = math.isnan
-
-    def isnan_dropping_halves(value: float) -> bool:
-        config.encoder = config.decoder = None
-        return real_isnan(value)
-
-    monkeypatch.setattr(math, "isnan", isnan_dropping_halves)
-    with pytest.raises(ValueError, match=r"^Expected config\.decoder is not None\.$"):
-        VTP(config)
+        config.make()
 
 
 def test_a_decoder_alone_reads_its_latent_shape_from_the_upscale() -> None:

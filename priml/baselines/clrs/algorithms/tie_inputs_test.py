@@ -8,8 +8,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from priml.baselines.clrs.algorithms.sorting_test import TIE_SEEDS
-from priml.baselines.clrs.algorithms.tie_inputs import TIE_INPUTS, tie_inputs
+from priml.baselines.clrs.algorithms.tie_inputs import TIE_INPUTS, TIE_SEEDS, tie_inputs
 from priml.baselines.clrs.specs import CLRS_30_ALGS
 from priml.testing.golden import assert_text_golden
 

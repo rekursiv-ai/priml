@@ -217,7 +217,6 @@ def test_without_a_family_seed_the_fold_streams_stay_unset() -> None:
     assert finalized.dataset.loader.dataset.streams.seed == -1
 
 
-# ``current_epoch`` counts completed epochs, so the truncated pass scores as epoch 1.
 @pytest.mark.parametrize(("truncated", "epochs"), [(False, [1]), (True, [1, 1])])
 def test_a_truncated_last_epoch_is_scored_only_when_asked(
     *,
@@ -225,7 +224,6 @@ def test_a_truncated_last_epoch_is_scored_only_when_asked(
     epochs: list[int],
 ) -> None:
     config = probe_recipe()
-    # Two updates per epoch: the third stops partway through the second epoch.
     config.max_steps = 3
     config.evaluate_truncated = truncated
     loop = config.finalized().make()
@@ -329,7 +327,7 @@ def test_fold_data_without_validation_has_no_held_out_surfaces() -> None:
     loop = config.finalized().make()
     try:
         assert loop.fold_data.state_dict().keys() == {"timer_epoch"}
-        with pytest.raises(ValueError, match="_held_out"):
+        with pytest.raises(ValueError, match="Held-out surfaces need validation"):
             _ = loop.fold_data.held_out_surfaces
     finally:
         loop.close()
@@ -392,7 +390,7 @@ def test_fold_data_builds_independent_training_and_validation_loaders(
     else:
         assert data.validation is None
         assert data.eval_dataloader() == ()
-        with pytest.raises(ValueError, match="_held_out"):
+        with pytest.raises(ValueError, match="Held-out surfaces need validation"):
             _ = data.held_out_surfaces
 
 

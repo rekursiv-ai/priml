@@ -54,7 +54,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import field
-from typing import TYPE_CHECKING, Final, Protocol, Self, override
+from typing import TYPE_CHECKING, Final, Protocol
 
 import dataclasses
 import itertools
@@ -263,31 +263,6 @@ class CaptureEnv:
                 return SYMBOLIC_OBS_SIZE
             return ACTION_OBS_SIZE if self.rules.previous_action else OBS_SIZE
 
-        @override
-        def finalize(self) -> Self:
-            if self.num_buffers <= 0 or self.num_envs % self.num_buffers:
-                raise ValueError(
-                    f"num_envs={self.num_envs} must divide among "
-                    f"num_buffers={self.num_buffers} > 0.",
-                )
-            if self.epsilon < 0 or self.epsilon_high > 1 or self.max_decisions <= 0:
-                raise ValueError(
-                    "Expected 0 <= epsilon, epsilon_high <= 1 and max_decisions > 0.",
-                )
-            if self.chunk_decisions <= 0 or self.chunk_decisions % HASH_STRIDE:
-                raise ValueError(
-                    f"chunk_decisions={self.chunk_decisions} is not a positive "
-                    "multiple of 256.",
-                )
-            # The kernel truncates once a stall reaches the limit, so 0 would
-            # cut every training episode after its first decision.
-            if self.stall_limit is not None and self.stall_limit < 1:
-                raise ValueError(
-                    f"stall_limit={self.stall_limit} is not positive; None "
-                    "truncates no episode.",
-                )
-            return super().finalize()
-
     def __init__(
         self,
         config: Config,
@@ -307,6 +282,27 @@ class CaptureEnv:
           ValueError: The rules change the game, not just its observation.
 
         """
+        if config.num_buffers <= 0 or config.num_envs % config.num_buffers:
+            raise ValueError(
+                f"num_envs={config.num_envs} must divide among "
+                f"num_buffers={config.num_buffers} > 0.",
+            )
+        if config.epsilon < 0 or config.epsilon_high > 1 or config.max_decisions <= 0:
+            raise ValueError(
+                "Expected 0 <= epsilon, epsilon_high <= 1 and max_decisions > 0.",
+            )
+        if config.chunk_decisions <= 0 or config.chunk_decisions % HASH_STRIDE:
+            raise ValueError(
+                f"chunk_decisions={config.chunk_decisions} is not a positive "
+                "multiple of 256.",
+            )
+        # The kernel truncates once a stall reaches the limit, so 0 would
+        # cut every training episode after its first decision.
+        if config.stall_limit is not None and config.stall_limit < 1:
+            raise ValueError(
+                f"stall_limit={config.stall_limit} is not positive; None "
+                "truncates no episode.",
+            )
         config = config.copy_tree().finalize()
         self.rules = config.rules.make()
         game = self.rules._replace(previous_action=None, symbolic_observation=None)

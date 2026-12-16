@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 class _Decisions:
     def __init__(self, version: str, *, directory: Path) -> None:
         assert version == SIMULATOR_RDKIT
-        _ = (directory / "tautomer-transforms.txt").write_text("declared test boundary")
+        (directory / "tautomer-transforms.txt").write_text("declared test boundary")
 
     def row(self, smiles: str) -> SimulatorAdmissionRow:
         accepted = smiles != "invalid"

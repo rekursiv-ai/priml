@@ -9,10 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
-import functools
 import inspect
-
-from configgle import PartialConfig
 
 import pytest
 import torch
@@ -24,6 +21,7 @@ from priml.baselines.mlsbench.dl.vision.experiments_test import (
 )
 from priml.baselines.mlsbench.dl.vision.mobilenet import MobileNetV2
 from priml.baselines.mlsbench.dl.vision.model import ResNet
+from priml.baselines.mlsbench.dl.vision.reference import bound
 from priml.baselines.mlsbench.dl.vision.train_step import (
     cosine_annealing,
     cross_entropy,
@@ -95,14 +93,6 @@ LOSS: Final = {
     "bootstrap": {"step.loss.func", "step.loss.beta"},
 }
 """The fields each baseline's fork changes on its setting's pristine experiment."""
-
-
-def bound(config: object) -> dict[str, object]:
-    """Return the function and keywords a ``PartialConfig`` binds."""
-    assert isinstance(config, PartialConfig)
-    made = config.make()
-    assert isinstance(made, functools.partial)
-    return {"fn": made.func, **made.keywords}
 
 
 def test_exp000_pins_the_reference_recipe() -> None:
@@ -221,7 +211,6 @@ def test_experiment_trains_and_evaluates_at_minimum_size(
     cfg.dataset.poison_fraction = 0.5
     loop = cfg.make()
     loop.train()
-    # Eight training images in two batches of four.
     assert loop.step.global_step == 2
     metric = loop.metrics_eval["poison"]
     assert isinstance(metric, PoisonRobustness)

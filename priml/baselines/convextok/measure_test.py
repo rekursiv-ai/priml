@@ -6,10 +6,11 @@ solver with a known answer pins the objective, the infeasibility, and the
 vocabulary diff.
 """
 
-from collections.abc import Sequence
+from __future__ import annotations
+
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final
 
 import json
 import resource
@@ -20,7 +21,6 @@ from tokenizers import Tokenizer, pre_tokenizers
 from torch import Tensor
 from treekle import json_loads
 
-import numpy as np
 import pytest
 import torch
 
@@ -28,11 +28,15 @@ from priml.baselines.convextok.export import export_tokenizer
 from priml.baselines.convextok.measure import MAXRSS_UNIT_BYTES, MeasuredFit, Metrics
 from priml.baselines.convextok.prepare import ConvexTokPreparation, Fit
 from priml.baselines.convextok.prepare_test import fixture_config
-from priml.baselines.convextok.program import LinearProgram
-from priml.baselines.convextok.testing import TESTDATA, Pretokens, Vocab
+from priml.baselines.convextok.testing import TESTDATA, Pretokens, Vocab, npz
 
 
-_CWD: Final[Path] = Path(__file__).resolve().parent
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    import numpy as np
+
+    from priml.baselines.convextok.program import LinearProgram
 
 
 # The whole fit with presolve and PDLP: 0.3 s with the kernels interpreted, past the
@@ -64,7 +68,7 @@ def test_fixture_fit_saves_upstream_vocabulary_and_measures_it(tmp_path: Path) -
     assert seconds["total"] == sum(
         value for stage, value in seconds.items() if stage != "total"
     )
-    with _npz("program.npz") as program:
+    with npz(TESTDATA / "program.npz") as program:
         vertices, columns = (
             int(size) for size in torch.from_numpy(program["A_eq_shape"])
         )
@@ -133,7 +137,7 @@ def test_run_writes_stage_seconds_memory_and_tokenizer(tmp_path: Path) -> None:
 
     run_dir = tmp_path / "runs/convextok/exp000"
     text = (run_dir / "metrics.json").read_text()
-    metrics = json_loads((run_dir / "metrics.json").read_text(), Metrics)
+    metrics = json_loads(text, Metrics)
     assert text == json.dumps(metrics, indent=2) + "\n"
     seconds = metrics["seconds"]
     assert list(seconds) == [
@@ -167,7 +171,7 @@ def test_solution_is_measured_against_the_program_as_built(tmp_path: Path) -> No
         (tmp_path / "runs/convextok/exp000/metrics.json").read_text(),
         Metrics,
     )
-    with _npz("program.npz") as golden:
+    with npz(TESTDATA / "program.npz") as golden:
         rows_eq = int(torch.from_numpy(golden["A_eq_shape"])[0])
         c, lb, ub, b_eq, b_ub = (
             torch.from_numpy(golden[name]) for name in ("c", "lb", "ub", "b_eq", "b_ub")
@@ -310,12 +314,6 @@ def _measured_config(
     # Logical, as a measured fit's inputs are: it resolves beneath base_dir.
     config.preparation.raw_dir = Path("/raw")
     return config
-
-
-def _npz(name: str) -> np.lib.npyio.NpzFile:
-    loaded = cast(object, np.load(_CWD / "testdata" / name))
-    assert isinstance(loaded, np.lib.npyio.NpzFile)
-    return loaded
 
 
 def _golden_matrix(golden: np.lib.npyio.NpzFile, *, name: str, rows: int) -> Tensor:

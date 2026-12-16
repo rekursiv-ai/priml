@@ -109,7 +109,6 @@ def prepare(
         # ``sha256sum``'s format: 64 hex digits, two spaces, the name.
         digest, name = line[:64], line[66:]
         path = directory / name
-        # A file left truncated or changed is fetched again.
         if path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
             continue
         url = source_url(name)

@@ -109,7 +109,7 @@ def test_atom_projection_retains_every_observed_field(
         ValueError,
         match=r"^Fragnet preparation requires RDKit 2026\.03\.3\.$",
     ):
-        _ = fragnet_data.FragnetChemistry(SIMULATOR_RDKIT)
+        fragnet_data.FragnetChemistry(SIMULATOR_RDKIT)
 
 
 def test_writer_retains_duplicate_invalid_and_unsupported_rows(
@@ -147,8 +147,10 @@ def test_writer_retains_duplicate_invalid_and_unsupported_rows(
     assert rows[2]["symbols"] == []
     assert rows[2]["bonds"] == []
     assert rows[3]["symbols"] == ["Xx"]
-    carbon_monoxide = fragnet_data.FragnetChemistry(IDENTITY_RDKIT).atoms("CO")
-    record = molecular_record(carbon_monoxide, masses=ELEMENT_MASSES)
+    record = molecular_record(
+        fragnet_data.FragnetChemistry(IDENTITY_RDKIT).atoms("CO"),
+        masses=ELEMENT_MASSES,
+    )
     assert record is not None
     sodium = molecular_record(
         fragnet_data.FragnetChemistry(IDENTITY_RDKIT).atoms("[Na+]"),

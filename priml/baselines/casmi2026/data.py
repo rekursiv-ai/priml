@@ -13,7 +13,7 @@ import tempfile
 
 from configgle import Fig
 from torch import Tensor
-from treekle import ReadError, from_plain, json_dumps, json_loads
+from treekle import ReadError, json_dumps, json_loads
 
 import numpy as np
 import torch
@@ -67,9 +67,13 @@ def build_spectral_cache(
     destination = validated_output_path(output, protected=(training, structures))
     destination.mkdir(parents=True, exist_ok=True)
     mapping = parquet.read_table(structures, columns=["inchikey14", "sid"])
-    keys = cast(Sequence[str], mapping.column("inchikey14").to_pylist())
-    sids = cast(Sequence[int], mapping.column("sid").to_pylist())
-    key_to_sid = dict(zip(keys, sids, strict=True))
+    key_to_sid = dict(
+        zip(
+            cast(Sequence[str], mapping.column("inchikey14").to_pylist()),
+            cast(Sequence[int], mapping.column("sid").to_pylist()),
+            strict=True,
+        ),
+    )
     source = parquet.ParquetFile(training)
     offsets: list[NDArray[np.int64]] = [np.zeros(1, np.int64)]
     masses: list[NDArray[np.float32]] = []
@@ -86,11 +90,7 @@ def build_spectral_cache(
         boundaries = np.concatenate(
             [[0], np.cumsum([len(peaks) for peaks in raw_mz])],
         ).astype(np.int64)
-        precursor = np.asarray(
-            cast(Sequence[float], table.column("precursor_mz").to_pylist()),
-            dtype=np.float64,
-        )
-        cleaned = clean_block(
+        boundaries, mass, intensity = clean_block(
             boundaries,
             mz=np.asarray(
                 [mass for peaks in raw_mz for mass in peaks],
@@ -100,18 +100,23 @@ def build_spectral_cache(
                 [value for peaks in raw_it for value in peaks],
                 dtype=np.float64,
             ),
-            precursor=precursor,
+            precursor=np.asarray(
+                cast(Sequence[float], table.column("precursor_mz").to_pylist()),
+                dtype=np.float64,
+            ),
             floor=intensity_floor,
             topk=max_peaks,
             over=precursor_margin,
         )
-        boundaries, mass, intensity = cleaned
         offsets.append(boundaries[1:] + total)
         masses.append(mass)
         intensities.append(intensity)
         total += len(mass)
-        metadata = _metadata(table, counts=np.diff(boundaries), key_to_sid=key_to_sid)
-        for name, values in metadata.items():
+        for name, values in _metadata(
+            table,
+            counts=np.diff(boundaries),
+            key_to_sid=key_to_sid,
+        ).items():
             columns.setdefault(name, []).extend(values)
     typed: dict[str, object] = dict(columns)
     for name, dtype in (
@@ -165,8 +170,10 @@ def _metadata(
             None if math.isnan(value) else value for value in values
         ]
     columns["ce_n"] = [len(energy) if energy is not None else 0 for energy in energies]
-    keys = cast(Sequence[str], table.column("inchikey14").to_pylist())
-    columns["sid"] = [key_to_sid.get(key, -1) for key in keys]
+    columns["sid"] = [
+        key_to_sid.get(key, -1)
+        for key in cast(Sequence[str], table.column("inchikey14").to_pylist())
+    ]
     libraries = (
         "enveda-180",
         "pluskal_ms2",
@@ -190,17 +197,24 @@ def _metadata(
     ]
     adducts = cast(Sequence[str | None], table.column("adduct").to_pylist())
     columns["adduct_ix"] = [adduct_index(name) for name in adducts]
-    modes = cast(Sequence[str | None], table.column("ionization_mode").to_pylist())
-    columns["mode"] = [1 if mode == "positive" else -1 for mode in modes]
-    masses = neutral_mass(
-        np.asarray(columns["precursor_mz"], dtype=np.float64),
-        adducts,
-    )
+    columns["mode"] = [
+        1 if mode == "positive" else -1
+        for mode in cast(
+            Sequence[str | None],
+            table.column("ionization_mode").to_pylist(),
+        )
+    ]
     columns["nm"] = [
         None if math.isnan(value) else value
-        for value in from_plain(cast(object, masses.tolist()), list[float])
+        for value in cast(
+            Sequence[float],
+            neutral_mass(
+                np.asarray(columns["precursor_mz"], dtype=np.float64),
+                adducts,
+            ).tolist(),
+        )
     ]
-    columns["n_clean"] = from_plain(cast(object, counts.tolist()), list[object])
+    columns["n_clean"] = counts.tolist()
     return columns
 
 
@@ -306,7 +320,7 @@ class SpectrumData:
                 == config.validation_bucket
                 if sid >= 0
                 else False
-                for sid in from_plain(cast(object, self.sids.tolist()), list[int])
+                for sid in cast(Sequence[int], self.sids.tolist())
             ],
             dtype=np.bool_,
         )
@@ -408,8 +422,7 @@ def molecule_bucket(key: str, *, modulus: int) -> int:
     return int.from_bytes(hashlib.sha256(key.encode()).digest(), "big") % modulus
 
 
-_THIS: Final[Path] = Path(__file__).resolve()
-_CWD: Final = _THIS.parent
+_CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 _LINKED: Final = (

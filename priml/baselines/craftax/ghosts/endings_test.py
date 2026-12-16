@@ -84,7 +84,6 @@ def test_unlocked_at_searches_only_from_its_first_decision(
 def test_the_state_before_a_decision_holds_what_the_decisions_before_it_unlocked() -> (
     None
 ):
-    # Facing the tree above the start, the second decision cuts it: wood.
     world = partial(tiny_world, timestep=DEFAULT_MAX_TIMESTEPS - 3)
     with eager(world=world):
         record = scripted([Action.NOOP, Action.DO, Action.NOOP], world_seed=7)
@@ -121,8 +120,6 @@ def test_a_claimed_win_is_timed_by_replay_from_the_last_floor(
         episodes=[_episode(2, decisions=30, floors=((0, 0),), win=False)],
     )
     ends = episode_endings(tmp_path, arm=3)
-    # The necromancer lives on the last floor: the search starts where the
-    # episode first stood on it.
     assert searches == [(Achievement.DEFEAT_NECROMANCER, 40)]
     assert ends == [
         Ending(ordinal=0, decisions=90, outcome="win", end=_UNLOCKED),
@@ -146,7 +143,7 @@ def test_a_frame_shard_without_a_floor_trace_is_refused(tmp_path: Path) -> None:
         summary={"episode": 0, "death": 0, "achievements": []},
     )
     write_shard(directory, index=0, episodes=[episode], provenance={})
-    with pytest.raises(ValueError, match=r"summary\.floors"):
+    with pytest.raises(ValueError, match="summary records no floors"):
         episode_endings(tmp_path, arm=3)
 
 

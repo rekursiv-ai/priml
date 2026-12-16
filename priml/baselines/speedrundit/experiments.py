@@ -28,7 +28,7 @@ from priml.baselines.speedrundit.data import SpeedrunImageNetData
 from priml.baselines.speedrundit.latent_codec import FloatCodec, ScalarTableCodec
 from priml.baselines.speedrundit.optimizers import speedrundit_optimizer
 from priml.baselines.speedrundit.train_step import SpeedrunTrainStep
-from priml.model.ae.rae import rae_dinov2_base
+from priml.model.ae.rae import RAE
 from priml.model.ae.vtp import vtp_large
 from priml.runtime import MultiProcess, SingleProcess
 from priml.train.checkpointer import Checkpointer
@@ -60,13 +60,13 @@ class SpeedrunTrainLoop(
             self.step.latent_norm = autoencoder.latent_norm
         channels, height, width = autoencoder.latent_shape()
         model = self.step.model
-        if (model.in_channels, model.input_size, model.input_size) != (
+        if (model.channels_in, model.input_size, model.input_size) != (
             channels,
             height,
             width,
         ):
             raise ValueError(
-                f"step.model reads {model.in_channels}x{model.input_size}x"
+                f"step.model reads {model.channels_in}x{model.input_size}x"
                 f"{model.input_size} latents; dataset.source.autoencoder produces "
                 f"{channels}x{height}x{width}.",
             )
@@ -159,7 +159,7 @@ def exp002() -> SpeedrunTrainLoop:
     source = config.dataset.source
     source.autoencoder = vtp_large()
     source.latent_subdir = "vtp-large"
-    config.step.model.in_channels = source.autoencoder.latent_shape()[0]
+    config.step.model.channels_in = source.autoencoder.latent_shape()[0]
     return config
 
 
@@ -194,10 +194,10 @@ def exp003() -> SpeedrunTrainLoop:
     config = exp000()
     config.experiment_name = "exp003"
     source = config.dataset.source
-    source.autoencoder = rae_dinov2_base()
+    source.autoencoder = RAE.Config()
     source.latent_subdir = "rae-dinov2-base-f16"
     source.codec = FloatCodec.Config(dtype=torch.float16)
-    config.step.model.in_channels = source.autoencoder.latent_shape()[0]
+    config.step.model.channels_in = source.autoencoder.latent_shape()[0]
     return config
 
 
@@ -242,9 +242,9 @@ def exp_smoke() -> SpeedrunTrainLoop:
     config.runtime = SingleProcess.Config()
     config.step.parallelism = NoParallel.Config()
     config.max_steps = config.step.train_budget_steps = 5
-    config.step.model.hidden_size = 32
+    config.step.model.channels_hidden = 32
     config.step.model.num_heads = 4
-    config.step.model.depth = 6
+    config.step.model.num_layers = 6
     config.step.model.projector_hidden = 64
     config.step.model.projection_depths = (2, 3, 6)
     config.dataset.batch_size = 2

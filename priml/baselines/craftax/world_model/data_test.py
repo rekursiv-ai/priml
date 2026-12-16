@@ -135,7 +135,6 @@ def test_stratum_probabilities_follow_square_root_counts() -> None:
 
 
 def test_a_negative_stratum_power_draws_only_present_strata() -> None:
-    # Rarer strata weigh more: the 64 entry decisions against the 36 ordinary.
     sampler = CorpusSampler([build_index([_episode(100, floor=2)])], power=-0.5)
     entry = 2 * len(Event) + Event.ENTRY
     ordinary = 2 * len(Event) + Event.ORDINARY
@@ -185,7 +184,6 @@ def test_window_starts_uniformly_within_w_decisions_before_the_anchor(
     tmp_path: Path,
 ) -> None:
     offsets = collections.Counter(100 - s for s in _window_starts(tmp_path, anchor=100))
-    # W = t_g // 2 = 8: offsets 0 ... 7, each about 400 / 8 = 50 times.
     assert sorted(offsets) == list(range(8))
     assert all(25 <= count <= 75 for count in offsets.values()), offsets
 
@@ -193,7 +191,6 @@ def test_window_starts_uniformly_within_w_decisions_before_the_anchor(
 def test_window_start_is_clipped_at_the_episode_start(tmp_path: Path) -> None:
     starts = _window_starts(tmp_path, anchor=2)
     assert set(starts) == {0, 1, 2}
-    # Offsets 2 ... 7 of the 8 all clip to decision 0.
     assert starts.count(0) / len(starts) == pytest.approx(6 / 8, abs=0.08)
 
 
@@ -233,7 +230,6 @@ def test_episode_cache_evicts_least_recently_used_beyond_its_decisions(
 
 
 def test_episode_cache_drops_each_episodes_capture_summary(tmp_path: Path) -> None:
-    # Packing never reads it, and a long capture's summaries would fill memory.
     episodes = [
         dataclasses.replace(_episode(5, tag=t), summary={"episode": t}) for t in (1, 2)
     ]
@@ -248,7 +244,6 @@ def test_episode_cache_holds_exactly_its_capacity(tmp_path: Path) -> None:
     full.get(0, 2)
     full.get(0, 1)
     assert full.resident == [(0, 2), (0, 1)]
-    # An episode larger than the whole capacity is still kept, alone.
     small = _cache(tmp_path / "small", episodes, capacity=8)
     small.get(0, 1)
     assert small.resident == [(0, 1)]
@@ -469,16 +464,12 @@ def test_counts_pad_to_their_multiple_with_inert_jobs_and_frames(
             assert torch.equal(head, cast("torch.Tensor", getattr(original, name))), (
                 name
             )
-        # A padded job is a start job with no memory and no next frame: nothing
-        # of it is scored.
         assert media.job_is_start[jobs:].all()
         assert (media.job_memory[jobs:] == -1).all()
         assert (media.job_next[jobs:] == -1).all()
 
 
 def test_eval_spans_weigh_every_decision_to_the_natural_mix(tmp_path: Path) -> None:
-    # Two episodes with the same strata, one five times longer: drawn by span,
-    # each weighted by its inverse draw probability, both count by decisions.
     lengths = (200, 1_000)
     episodes = [_episode(n, split=1) for n in lengths]
     index = build_index(episodes)
@@ -499,8 +490,6 @@ def test_eval_spans_weigh_every_decision_to_the_natural_mix(tmp_path: Path) -> N
     total = sum(weighted.values())
     for episode, length in enumerate(lengths):
         assert weighted[episode] / total == pytest.approx(length / 1_200, abs=0.01)
-    # Entry decisions are drawn at square-root rates, so unweighted the short
-    # episode is over-represented.
     assert drawn[0] / sum(drawn.values()) > 0.2
     counts = index.counts().double()
     assert total == pytest.approx(float(counts.sum()), rel=0.02)
@@ -561,8 +550,6 @@ def test_eval_spans_score_only_the_span_after_its_history(tmp_path: Path) -> Non
                 frames = batch.frame_of[row].roll(1)[where].long()
                 decisions = batch.cells[frames, 1, 0].long()
                 scored = weight[row][where] > 0
-                # The history before the span is unscored; the span is a
-                # whole aligned block, up to t_g // 2 decisions after its start.
                 first = int(decisions[scored][0])
                 assert first % 8 == 0
                 assert scored.tolist() == (decisions >= first).tolist()
@@ -595,7 +582,6 @@ def test_eval_spans_score_each_episodes_first_frame_in_its_first_span(
         batch, _, weight = spans.micro_batch(index)
         start = batch.job_is_start
         frames = batch.job_next[start].long()
-        # The start job generates the episode's first frame.
         for frame, value in zip(
             frames,
             weight.flatten()[batch.job_at[start].long()],
@@ -604,7 +590,6 @@ def test_eval_spans_score_each_episodes_first_frame_in_its_first_span(
             assert int(batch.cells[frame, 1, 0]) == 0
             scored[int(batch.cells[frame, 0, 0])] += float(value)
             history += float(value) == 0
-    # A later span packed with its episode's start leaves that frame unscored.
     assert history > 0
     assert {k: v for k, v in scored.items() if v} == pytest.approx(dict(expected))
 
@@ -634,8 +619,6 @@ def test_eval_spans_reject_a_draw_that_cannot_be_scored(
 
 
 def test_every_eval_spans_micro_batch_holds_all_its_windows(tmp_path: Path) -> None:
-    # One span fills one of two windows; the other is padding, weighted 0, so
-    # the last micro-batch compiles to the same shapes as the rest.
     episodes = [_episode(30, split=1)]
     spans = EvalSpans(
         EvalSpans.Config(spans=1, span_decisions=8),
@@ -667,7 +650,6 @@ def test_eval_spans_pack_branches_without_a_start(tmp_path: Path) -> None:
         s_max=4,
         windows=1,
     )
-    # A whole 5-decision branch is 10 positions, with no start: two fill a window.
     assert len(spans) == 1
     batch, _, _ = spans.micro_batch(0)
     assert int(Kind.PAD) not in batch.kind[0].tolist()
@@ -677,7 +659,6 @@ def test_a_window_budgets_no_start_for_a_branch(tmp_path: Path) -> None:
     branch = dataclasses.replace(_episode(3, tag=1), origin=b"\x01" * 16)
     cache = _cache(tmp_path, [branch, _episode(10, tag=2)])
     parts = window(cache, shard=0, episode=0, start=0, t_g=10, s_max=4)
-    # The branch's 6 positions leave 4: the next episode's start and 2 decisions.
     assert [len(s.actions) for s, _ in parts] == [3, 2]
     packed, _ = pack([parts], t_g=10, s_max=4)
     assert int(Kind.PAD) not in packed.kind[0].tolist()
@@ -887,7 +868,6 @@ def test_the_prefetch_thread_retries_a_full_queue_until_there_is_room(
     ready = _FullOnce()
     prefetch._fill(ready, threading.Event(), 0)
     assert ready.refused == 1
-    # The batch, then the end of the stream.
     assert ready.qsize() == 2
 
 
@@ -897,10 +877,9 @@ def test_training_spans_dropped_inside_the_split_are_refused(tmp_path: Path) -> 
     with stream.training_split():
         batches = stream.eval_dataloader()
         stream.train_spans = None
-        with pytest.raises(ValueError, match=r"Expected self\.train_spans"):
+        with pytest.raises(ValueError, match="training split needs train_spans"):
             stream.eval_dataloader()
-        # A loader made before the spans were dropped fails at its first batch.
-        with pytest.raises(ValueError, match=r"Expected self\.train_spans"):
+        with pytest.raises(ValueError, match="training split needs train_spans"):
             next(batches)
 
 

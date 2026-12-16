@@ -21,7 +21,7 @@ def cache_state_dict(cache: Mapping[DepthIndex, object]) -> Qwen35CacheState:
     and restored with ``torch.load(weights_only=True)``.
 
     Args:
-      cache: Live attention caches returned by ``Qwen35.alloc_cache``.
+      cache: Live attention caches returned by ``alloc_layer_cache``.
 
     Returns:
       state: Cache tensors plus primitive progress metadata for safe serialization.
@@ -79,9 +79,8 @@ def cache_from_state_dict(state: object) -> dict[DepthIndex, object]:
     """
     if not _is_object_dict(state):
         raise TypeError("Qwen3.5 cache state must be a dictionary.")
-    state_dict: dict[object, object] = state
     cache: dict[DepthIndex, object] = {}
-    for key, raw_layer in state_dict.items():
+    for key, raw_layer in state.items():
         if not isinstance(key, tuple) or not key:
             raise TypeError("Qwen3.5 cache keys must be nonempty depth indices.")
         layer = _string_keyed_dict(raw_layer)

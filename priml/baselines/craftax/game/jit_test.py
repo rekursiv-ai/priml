@@ -92,12 +92,6 @@ _ADD_ONE: Final = (
 """A kernel module the cache-locator tests write and load from a path."""
 
 
-class _Twice(Protocol):
-    """The module a cache-stamp test writes and loads from a path."""
-
-    twice: Callable[[int], int]
-
-
 class _AddOne(Protocol):
     """The :data:`_ADD_ONE` module, loaded from a path."""
 
@@ -166,7 +160,6 @@ def test_the_source_stamp_covers_game_the_kernels_file_and_the_libm(
     before = source_stamp(kernels), source_stamp(in_test)
     assert before[0].startswith(f"{package_digest(_CWD)}-")
     assert before[0].endswith(f"-{platform_key()}")
-    # A file beside the kernels', which none of them calls, recompiles nothing.
     (tmp_path / "experiments.py").write_text("# edited\n")
     assert (source_stamp(kernels), source_stamp(in_test)) == before
     kernels.write_text("# edited\n")
@@ -183,7 +176,6 @@ def test_a_kernel_outside_game_calls_no_kernel_of_another_file_outside_game() ->
 def test_the_cross_file_check_finds_only_a_kernel_calling_another_files(
     tmp_path: Path,
 ) -> None:
-    # Same-file calls, plain callers, ``game/`` and files without kernels pass.
     for name, text in _CROSS_FILE_TREE.items():
         (tmp_path / name).parent.mkdir(exist_ok=True)
         (tmp_path / name).write_text(text)
@@ -194,23 +186,15 @@ def test_the_cross_file_check_finds_only_a_kernel_calling_another_files(
 
 
 def test_every_kernel_is_cached_under_its_source_stamp(tmp_path: Path) -> None:
-    # A caller's machine code embeds its callees, so a caller's cache must go
-    # stale when any source it may call does, not only its own file.
-    module = tmp_path / "twice.py"
-    module.write_text(
-        "from priml.baselines.craftax.game.jit import jit\n\n\n"
-        "@jit\ndef twice(x: int) -> int:\n    return 2 * x\n",
-    )
-    spec = util.spec_from_file_location("twice", module)
-    assert spec is not None
-    assert spec.loader is not None
-    loaded = util.module_from_spec(spec)
-    spec.loader.exec_module(loaded)
-    twice = cast("_Twice", loaded).twice
-    kernels: list[tuple[object, Path]] = [(_identity, _CWD / "jit_test.py")]
-    kernels += [(_parallel_identity, _CWD / "jit_test.py")]
-    kernels += [(step_range_numba, _CWD / "step.py")]
-    kernels += [(spawn_mobs_numba, _CWD / "mobs.py"), (twice, module)]
+    module = tmp_path / "loaded.py"
+    module.write_text(_ADD_ONE)
+    kernels: list[tuple[object, Path]] = [
+        (_identity, _CWD / "jit_test.py"),
+        (_parallel_identity, _CWD / "jit_test.py"),
+        (step_range_numba, _CWD / "step.py"),
+        (spawn_mobs_numba, _CWD / "mobs.py"),
+        (_load_add_one(module), module),
+    ]
     for kernel, source in kernels:
         assert isinstance(kernel, _Caching)
         stamp = kernel._cache._impl.locator.get_source_stamp()
@@ -221,8 +205,6 @@ def test_a_kernel_in_a_read_only_tree_caches_in_the_user_wide_cache(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Without NUMBA_CACHE_DIR and with an unwritable __pycache__, Numba's own
-    # chain falls back to its user-wide cache; importing the module raised here.
     monkeypatch.setattr(config, "CACHE_DIR", "")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
@@ -282,7 +264,6 @@ def test_clamps_check_low_before_high_like_c() -> None:
     assert clampi_numba(5, 0, 3) == 3
     assert clampi_numba(-1, 0, 3) == 0
     assert clampi_numba(2, 0, 3) == 2
-    # With low > high, C returns low for a value below low, else high.
     assert clampi_numba(1, 4, 2) == 4
     assert clampi_numba(9, 4, 2) == 2
     assert clampf_numba(

@@ -156,7 +156,7 @@ def test_the_comparison_sees_a_change_of_one_ulp() -> None:
 
 def test_a_lockstep_run_hands_back_the_state_after_each_update() -> None:
     states: list[dict[str, torch.Tensor]] = []
-    _ = reference.lockstep_record("cross_entropy", states=states)
+    reference.lockstep_record("cross_entropy", states=states)
     assert len(states) == vision_reference.STEPS
     assert not torch.equal(states[0]["stem.weight"], states[1]["stem.weight"])
 

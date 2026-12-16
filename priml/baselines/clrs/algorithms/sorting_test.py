@@ -7,13 +7,11 @@ inputs so a change to the port shows here without the reference.
 
 from __future__ import annotations
 
-from typing import Final
-
 import numpy as np
 import pytest
 
 from priml.baselines.clrs.algorithms import sorting
-from priml.baselines.clrs.algorithms.tie_inputs import tie_inputs
+from priml.baselines.clrs.algorithms.tie_inputs import TIE_SEEDS, tie_inputs
 from priml.baselines.clrs.samplers import ALGORITHMS, build_sampler
 from priml.testing.golden import assert_text_golden
 
@@ -37,10 +35,6 @@ def render(name: str, lengths: tuple[int, ...], seeds: int) -> str:
                 for dp in stage
             )
     return "\n".join(lines)
-
-
-TIE_SEEDS: Final = 8
-"""Tie-laden inputs per algorithm, as ``clrs_parity.py ties`` draws them."""
 
 
 def render_ties(name: str) -> str:
@@ -88,7 +82,6 @@ def test_sorting_sorts_and_records_the_order() -> None:
     ):
         probes = algorithm(keys.copy())
         _, (pred,), hints = probes.split_stages()
-        # Node 1 is smallest, then 0, then 2: each points to its predecessor.
         assert pred.data.tolist() == [[1, 1, 0]]
         assert all(h.data.shape[1] == 1 for h in hints)
 

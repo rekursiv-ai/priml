@@ -48,7 +48,7 @@ from priml.baselines.craftax.world_model.archive import (
 )
 from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
 from priml.baselines.craftax.world_model.checkpoint import load_world_model
-from priml.baselines.craftax.world_model.dream import Rollout, dream
+from priml.baselines.craftax.world_model.dream import dream
 from priml.baselines.craftax.world_model.engine import Engine
 from priml.baselines.craftax.world_model.episodes import (
     Episodes,
@@ -57,7 +57,6 @@ from priml.baselines.craftax.world_model.episodes import (
     departures,
     first_episodes,
 )
-from priml.baselines.craftax.world_model.experiments import WorldModelLoop
 from priml.baselines.craftax.world_model.snapshots import replay_episodes
 from priml.baselines.craftax.world_model.viewer.bundle import row_stream, write_bundle
 from priml.paths import validated_output_path
@@ -83,7 +82,6 @@ def main() -> int:
         flags.checkpoint,
         overrides=flags.override,
     )
-    assert isinstance(config, WorldModelLoop.Config)
     corpus = flags.corpus or Path(config.dataset.corpus)
     real = sample_real(
         corpus,
@@ -109,12 +107,7 @@ def main() -> int:
     clock = time.monotonic()
     rollout = dream(engine, decisions=flags.decisions)
     seconds = time.monotonic() - clock
-    rollout = Rollout(
-        **{
-            f.name: cast("Tensor", getattr(rollout, f.name)).cpu()
-            for f in dataclasses.fields(rollout)
-        },
-    )
+    rollout = rollout.cpu()
     generated = first_episodes(rollout)
     reference = archived_episodes(real, horizon=flags.decisions)
     report = compare(generated, reference)

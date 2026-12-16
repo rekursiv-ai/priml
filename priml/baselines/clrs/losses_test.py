@@ -249,7 +249,6 @@ def test_a_hint_with_no_live_step_costs_nothing() -> None:
         eps=1e-12,
     )
     assert loss.item() == 0.0
-    # The floor turns the empty mask's 0 / 0 into 0; without it the loss is NaN.
     lengths = torch.tensor([1, 1])
     assert hint_loss(_probe(Type.SCALAR, truth), preds, lengths, NODES, eps=0.0).isnan()
 

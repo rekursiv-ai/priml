@@ -47,9 +47,10 @@ from torch.nn import functional
 
 import torch
 
-from priml.baselines.craftax.policies.actor_critic import ActorCritic
+from priml.baselines.craftax.policies.actor_critic import ActorCritic, refuse_feature
 from priml.model.init import corrected_fan_in_normal
 from priml.model.linear import Linear
+from priml.model.norm import LayerNorm
 
 
 class GTrXLBlock(nn.Module):
@@ -90,14 +91,22 @@ class GTrXLBlock(nn.Module):
             raise ValueError("GTrXL block widths and heads must be positive")
         super().__init__()
         width = config.channels_hidden
-        self.norm_attention = nn.LayerNorm(width, eps=config.eps)
+        self.norm_attention = LayerNorm.Config(
+            width,
+            eps=config.eps,
+            elementwise_affine=True,
+        ).make()
         self.attention = _RelativeAttention(
             channels_hidden=width,
             heads=config.heads,
             channels_head=config.channels_head,
         )
         self.gate_attention = _Gate(channels_hidden=width, bias=config.gating_bias)
-        self.norm_mlp = nn.LayerNorm(width, eps=config.eps)
+        self.norm_mlp = LayerNorm.Config(
+            width,
+            eps=config.eps,
+            elementwise_affine=True,
+        ).make()
         self.mlp_in = _dense(width, width, bias=True)
         self.mlp_out = _dense(width, width, bias=True)
         self.gate_mlp = _Gate(channels_hidden=width, bias=config.gating_bias)
@@ -166,7 +175,10 @@ class GTrXLPolicy(nn.Module):
         """Steps of layer inputs the memory holds, each attended individually."""
 
         proj_in: Linear.Config = field(
-            default_factory=lambda: _fan_in_linear(bias=True),
+            default_factory=lambda: Linear.Config(
+                bias=True,
+                init_weight=corrected_fan_in_normal,
+            ),
         )
         """The encoder, ``observation_size -> channels_hidden``."""
 
@@ -174,9 +186,14 @@ class GTrXLPolicy(nn.Module):
         """Block template, broadcast ``num_layers`` times."""
 
         decoder: ActorCritic.Config = field(
-            default_factory=lambda: _towers(channels_hidden=256, num_layers=2),
+            default_factory=lambda: ActorCritic.Config(
+                channels_hidden=256,
+                num_layers=2,
+                activation=torch.relu,
+            ),
         )
-        """The actor and critic towers over the last block's output."""
+        """The actor and critic towers over the last block's output: ReLU
+        between the layers, as the reference's."""
 
         dtype: torch.dtype = torch.float32
         """Parameter, activation and memory dtype, and so the rollout's stored
@@ -327,7 +344,7 @@ class GTrXLPolicy(nn.Module):
           state: The memory with this step's row appended; ``carry`` if given.
 
         """
-        _refuse_feature(features)
+        refuse_feature(self, features)
         starts = (
             torch.zeros(observations.shape[0], 1, device=state.device)
             if episode_start is None
@@ -364,7 +381,7 @@ class GTrXLPolicy(nn.Module):
 
         """
         del actions
-        _refuse_feature(features)
+        refuse_feature(self, features)
         decoded, final = self(observations, state, episode_start)
         return decoded, final, decoded.new_zeros((), dtype=torch.float32)
 
@@ -380,7 +397,7 @@ class _RelativeAttention(nn.Module):
         self.query = _dense(channels_hidden, width, bias=True)
         self.key = _dense(channels_hidden, width, bias=True)
         self.value = _dense(channels_hidden, width, bias=True)
-        self.relative_position = _dense(channels_hidden, width, bias=False)
+        self.relative_position = _dense(channels_hidden, width)
         self.bias_content = nn.Parameter(torch.zeros(heads, channels_head))
         self.bias_position = nn.Parameter(torch.zeros(heads, channels_head))
         self.out = _dense(width, channels_hidden, bias=True)
@@ -442,12 +459,12 @@ class _Gate(nn.Module):
     def __init__(self, *, channels_hidden: int, bias: float) -> None:
         super().__init__()
         self.gating_bias = nn.Parameter(torch.full((channels_hidden,), bias))
-        self.reset_y = _dense(channels_hidden, channels_hidden, bias=False)
-        self.reset_x = _dense(channels_hidden, channels_hidden, bias=False)
-        self.update_y = _dense(channels_hidden, channels_hidden, bias=False)
-        self.update_x = _dense(channels_hidden, channels_hidden, bias=False)
-        self.candidate_y = _dense(channels_hidden, channels_hidden, bias=False)
-        self.candidate_x = _dense(channels_hidden, channels_hidden, bias=False)
+        self.reset_y = _dense(channels_hidden, channels_hidden)
+        self.reset_x = _dense(channels_hidden, channels_hidden)
+        self.update_y = _dense(channels_hidden, channels_hidden)
+        self.update_x = _dense(channels_hidden, channels_hidden)
+        self.candidate_y = _dense(channels_hidden, channels_hidden)
+        self.candidate_x = _dense(channels_hidden, channels_hidden)
 
     @override
     def forward(self, x: Tensor, y: Tensor) -> Tensor:
@@ -467,38 +484,17 @@ class _Gate(nn.Module):
         return (1.0 - update) * x + update * candidate
 
 
-def _refuse_feature(features: Tensor | None) -> None:
-    """Raise when a feature reaches the policy, which has nothing to read it with."""
-    if features is not None:
-        raise ValueError("GTrXLPolicy reads no feature")
-
-
-# The reference framework's default dense init: a fan-in truncated normal whose
-# realized deviation is 1/sqrt(fan_in), not torch's uniform, which starts training
-# elsewhere.
-def _fan_in_linear(*, bias: bool) -> Linear.Config:
-    """Return a projection drawn as the reference draws its dense layers, biases zero."""
-    config = Linear.Config()
-    config.bias = bias
-    config.init_weight = corrected_fan_in_normal
-    return config
-
-
-def _dense(channels_in: int, channels_out: int, *, bias: bool) -> Linear:
-    """Build one of a block's projections."""
-    config = _fan_in_linear(bias=bias)
-    config.channels_in = channels_in
-    config.channels_out = channels_out
-    return config.make()
-
-
-def _towers(*, channels_hidden: int, num_layers: int) -> ActorCritic.Config:
-    """Return Craftax_Baselines' towers with ReLU between the layers, as the reference's."""
-    config = ActorCritic.Config()
-    config.channels_hidden = channels_hidden
-    config.num_layers = num_layers
-    config.activation = torch.relu
-    return config
+# The reference framework's default dense init, as ``proj_in``'s: a fan-in truncated
+# normal whose realized deviation is 1/sqrt(fan_in), not torch's uniform, which
+# starts training elsewhere.
+def _dense(channels_in: int, channels_out: int, *, bias: bool = False) -> Linear:
+    """Build one of a block's projections, biases zero."""
+    return Linear.Config(
+        channels_in,
+        channels_out,
+        bias=bias,
+        init_weight=corrected_fan_in_normal,
+    ).make()
 
 
 # Slots are numbered from ``length`` down to one, so the encoding of "one step ago"

@@ -67,20 +67,10 @@ def _published() -> INVAE.Config:
     )
 
 
-def _published_keys() -> dict[str, tuple[int, ...]]:
-    """Every tensor in the published safetensors, by name, with its shape."""
-    lines = (_TESTDATA / "e2e_invae_hf_keys.txt").read_text().splitlines()
-    return {
-        name: tuple(int(n) for n in shape.split("x"))
-        for name, shape in (line.split() for line in lines)
-    }
-
-
 # The posterior draw reads the global generator, which the harness reseeds before
 # building the module; an input drawn from it would shift that draw between mint and
 # replay, since replay loads the stored input instead of rebuilding it.
 def _image() -> Tensor:
-    torch.Generator().manual_seed(0)
     return weyl_randint(0, 256, (2, 3, 16, 16), dtype=torch.uint8)
 
 
@@ -145,12 +135,16 @@ def test_from_hf_refuses_each_disabled_architecture_component(field: str) -> Non
     )
     config[field] = False
     with pytest.raises(ValueError, check=lambda error: error.__class__ is ValueError):
-        _ = INVAE.Config.from_hf(config)
+        INVAE.Config.from_hf(config)
 
 
 def test_published_halves_load_exactly_the_published_tensors() -> None:
     """Remapped, the diffusers names and shapes are each half's state, strictly."""
-    published = _published_keys()
+    lines = (_TESTDATA / "e2e_invae_hf_keys.txt").read_text().splitlines()
+    published = {
+        name: tuple(int(n) for n in shape.split("x"))
+        for name, shape in (line.split() for line in lines)
+    }
     with torch.device("meta"):
         model = _published().make()
         state = {name: torch.empty(shape) for name, shape in published.items()}
@@ -270,12 +264,12 @@ def test_either_half_can_be_left_out() -> None:
     assert encoder.decoder is None
     assert decoder.encoder is None
     with pytest.raises(ValueError, match=r"^This INVAE was built without a decoder\.$"):
-        _ = encoder.decode(torch.zeros(3, 2, 8, 6))
+        encoder.decode(torch.zeros(3, 2, 8, 6))
     with pytest.raises(
         ValueError,
         match=r"^This INVAE was built without an encoder\.$",
     ):
-        _ = decoder.encode(_image())
+        decoder.encode(_image())
 
 
 def test_leading_dimensions_pass_through() -> None:
@@ -329,7 +323,7 @@ def test_decode_returns_the_image_in_the_unit_interval() -> None:
 
 def test_encode_refuses_a_float_image() -> None:
     with pytest.raises(TypeError, match="uint8"):
-        _ = tiny().make().encode(torch.rand(2, 3, 16, 12))
+        tiny().make().encode(torch.rand(2, 3, 16, 12))
 
 
 def test_every_norm_takes_its_half_s_epsilon() -> None:
@@ -349,7 +343,7 @@ def test_every_norm_takes_its_half_s_epsilon() -> None:
 
 def test_train_leaves_the_frozen_model_in_eval_mode() -> None:
     model = tiny().make()
-    _ = model.train()
+    model.train()
     assert not model.training
     assert not any(parameter.requires_grad for parameter in model.parameters())
 
@@ -364,7 +358,7 @@ def test_rejects_an_image_size_the_stages_cannot_halve() -> None:
     config = tiny()
     config.image_size = 15
     with pytest.raises(ValueError, match="divisible by 2"):
-        _ = config.make()
+        config.make()
 
 
 def test_rejects_halves_that_disagree_on_the_latent() -> None:
@@ -375,7 +369,7 @@ def test_rejects_halves_that_disagree_on_the_latent() -> None:
         ValueError,
         match=r"^The encoder and decoder disagree on channels_latent\.$",
     ):
-        _ = config.make()
+        config.make()
 
 
 def test_rejects_halves_that_disagree_on_the_grid() -> None:
@@ -391,7 +385,7 @@ def test_rejects_halves_that_disagree_on_the_grid() -> None:
             r"decoder would not return image_size\.$"
         ),
     ):
-        _ = config.make()
+        config.make()
 
 
 @pytest.mark.parametrize("half", ["encoder", "decoder"])
@@ -405,7 +399,7 @@ def test_each_half_refuses_attention_without_one_entry_per_stage(
     assert selected is not None
     selected.attention = attention
     with pytest.raises(ValueError, check=lambda error: error.__class__ is ValueError):
-        _ = selected.make()
+        selected.make()
 
 
 @pytest.mark.parametrize(
@@ -436,7 +430,7 @@ def test_from_hf_refuses_an_architecture_it_does_not_build(
     )
     config[field] = value
     with pytest.raises(ValueError, match=match):
-        _ = INVAE.Config.from_hf(config)
+        INVAE.Config.from_hf(config)
 
 
 def test_load_reads_a_local_diffusers_directory(tmp_path: Path) -> None:
@@ -456,7 +450,7 @@ def test_load_reads_a_local_diffusers_directory(tmp_path: Path) -> None:
         latent_channels=2,
         norm_num_groups=2,
     )
-    _ = (tmp_path / "config.json").write_text(json.dumps(hf))
+    (tmp_path / "config.json").write_text(json.dumps(hf))
     state = {
         **_to_diffusers(source.encoder.state_dict(), half="encoder"),
         **_to_diffusers(source.decoder.state_dict(), half="decoder"),
@@ -486,7 +480,7 @@ def test_load_reads_both_halves_from_a_pinned_hub_repository(
         latent_channels=2,
         norm_num_groups=2,
     )
-    _ = (tmp_path / "config.json").write_text(json.dumps(to_plain(hf)))
+    (tmp_path / "config.json").write_text(json.dumps(to_plain(hf)))
     state = {
         **_to_diffusers(source.encoder.state_dict(), half="encoder"),
         **_to_diffusers(source.decoder.state_dict(), half="decoder"),
@@ -545,19 +539,17 @@ def test_each_half_places_its_forward_and_traces_on_meta(
     selected = config.encoder if half == "encoder" else config.decoder
     assert selected is not None
     module = selected.make()
-    params = sum(p.numel() for p in module.parameters())
     inputs = torch.randn(shape, requires_grad=True)
     assert_forward_placed(module, inputs)
-    assert cost(selected, inputs).params == params
+    assert cost(selected, inputs).params == sum(p.numel() for p in module.parameters())
 
 
 def test_round_trip_places_its_forward() -> None:
-    assert_forward_placed(tiny().make(), _image(), _round_trip_decode)
+    def round_trip(module: nn.Module, image: Tensor) -> Tensor:
+        assert isinstance(module, INVAE)
+        return module.decode(module.encode(image).sample())
 
-
-def _round_trip_decode(module: nn.Module, image: Tensor) -> Tensor:
-    assert isinstance(module, INVAE)
-    return module.decode(module.encode(image).sample())
+    assert_forward_placed(tiny().make(), _image(), round_trip)
 
 
 def test_invae_config_pprint() -> None:
@@ -571,9 +563,9 @@ def test_config_needs_a_half_for_its_latent_shape() -> None:
         ValueError,
         match=r"^INVAE\.Config needs an encoder or a decoder\.$",
     ):
-        _ = config.latent_shape()
+        config.latent_shape()
     with pytest.raises(ValueError, match=r"^INVAE needs an encoder or a decoder\.$"):
-        _ = config.make()
+        config.make()
 
 
 @pytest.mark.parametrize("dropped", ["encoder", "decoder"])

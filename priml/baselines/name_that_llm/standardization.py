@@ -68,7 +68,10 @@ class StandardScaler:
 
         """
         if features.shape[1] != self.n_features_in_:
-            raise ValueError("Expected the fitted number of feature columns.")
+            raise ValueError(
+                f"Got {features.shape[1]} feature columns; "
+                f"fitted on {self.n_features_in_}.",
+            )
         result = features.copy()
         result -= self.mean_.astype(features.dtype)
         result /= self.scale_.astype(features.dtype)

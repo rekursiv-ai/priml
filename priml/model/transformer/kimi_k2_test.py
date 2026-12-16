@@ -175,13 +175,11 @@ def _synth_hf(cfg: KimiK2.Config) -> dict[str, Tensor]:
         if attn.q_lora_rank is None:
             sd[f"{p}.self_attn.q_proj.weight"] = torch.randn(n * (qkn + qkr), h)
         else:
-            sd[f"{p}.self_attn.q_a_proj.weight"] = torch.randn(attn.q_lora_rank or 0, h)
-            sd[f"{p}.self_attn.q_a_layernorm.weight"] = torch.randn(
-                attn.q_lora_rank or 0,
-            )
+            sd[f"{p}.self_attn.q_a_proj.weight"] = torch.randn(attn.q_lora_rank, h)
+            sd[f"{p}.self_attn.q_a_layernorm.weight"] = torch.randn(attn.q_lora_rank)
             sd[f"{p}.self_attn.q_b_proj.weight"] = torch.randn(
                 n * (qkn + qkr),
-                attn.q_lora_rank or 0,
+                attn.q_lora_rank,
             )
         sd[f"{p}.self_attn.kv_a_proj_with_mqa.weight"] = torch.randn(lr + qkr, h)
         sd[f"{p}.self_attn.kv_a_layernorm.weight"] = torch.randn(lr)
@@ -224,8 +222,6 @@ def _synth_hf(cfg: KimiK2.Config) -> dict[str, Tensor]:
     return sd
 
 
-# Accepts a template or a finalized per-layer list, so a caller need not know which side
-# of ``finalize`` it is on.
 def _attn(cfg: KimiK2.Config, layer: int = 0) -> MultiHeadLatentAttention.Config:
     """One layer's attention -- where the head geometry lives now."""
     block = cfg.block[layer] if isinstance(cfg.block, list) else cfg.block
@@ -452,7 +448,7 @@ class TestSlots:
         assert isinstance(template.ffn, MoE.Config)
         assert isinstance(template.ffn.router, SigmoidRouter.Config)
         template.ffn.router.routed_scaling_factor = 2.5
-        cfg = cfg.copy_tree().finalize()
+        cfg.finalize()
         assert isinstance(cfg.block, list)
         last = cfg.block[-1]
         assert isinstance(last, TransformerBlock.Config)
@@ -468,7 +464,7 @@ class TestSlots:
         assert isinstance(template.norm1, RMSNorm.Config)
         template.norm1.eps = 1e-3
         qwen3_test._final_norm(cfg).eps = 1e-3
-        cfg = cfg.copy_tree().finalize()
+        cfg.finalize()
         assert isinstance(cfg.block, list)
         block = cfg.block[0]
         assert isinstance(block, TransformerBlock.Config)
@@ -478,7 +474,7 @@ class TestSlots:
 
     def test_each_layer_gets_its_own_norm_object(self):
         """Templates are copied, so one layer's finalize cannot edit another."""
-        cfg = KimiK2.Config.from_hf(hf_config()).copy_tree().finalize()
+        cfg = KimiK2.Config.from_hf(hf_config()).finalize()
         assert isinstance(cfg.block, list)
         first, second = cfg.block[0], cfg.block[1]
         assert isinstance(first, TransformerBlock.Config)
@@ -493,7 +489,7 @@ class TestSlots:
             )
 
     def test_make_returns_kimik2_instance(self):
-        KimiK2.Config.from_hf(hf_config()).make()
+        assert type(KimiK2.Config.from_hf(hf_config()).make()) is KimiK2
 
     def test_architecture_specific_sizing_skips_other_blocks(self):
         cfg = KimiK2.Config.from_hf(hf_config())
@@ -637,7 +633,6 @@ class TestRemap:
         model = cfg.make()
         remapped = remap_hf_state_dict(_synth_hf(cfg), cfg)
         model.load_state_dict(remapped, strict=True)
-        # Layers 0, 1 are dense (no routing gate); layer 2 is MoE.
         assert "blocks.0.ffn.up_proj.weight" in remapped
         assert "blocks.0.ffn.router.gate.weight" not in remapped
         assert "blocks.2.ffn.router.gate.weight" in remapped
@@ -763,17 +758,12 @@ def test_kimi_k2_matches_hf_deepseek_v3(
             our_rope = rope_config.make()
             reference_freq = reference_rope.get_buffer("inv_freq")
             our_freq = our_rope._inv_freqs[0].squeeze(0)
-            assert torch.equal(reference_freq, our_freq), (
-                f"inv_freq max abs diff: {(reference_freq - our_freq).abs().max().item():.9g}; "
-                f"HF={reference_freq.tolist()}, ours={our_freq.tolist()}"
-            )
+            assert torch.equal(reference_freq, our_freq)
             positions = torch.arange(5)
             cos, sin = our_rope(positions)
             for name, ours in (("cos_cached", cos), ("sin_cached", sin)):
                 reference = reference_rope.get_buffer(name)[:5, :4]
-                assert torch.equal(reference, ours.squeeze(-2)), (
-                    f"{name} max abs diff: {(reference - ours.squeeze(-2)).abs().max().item():.9g}"
-                )
+                assert torch.equal(reference, ours.squeeze(-2))
         tokens = torch.randint(0, config.channels_out, (2, 5))
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FutureWarning)
@@ -789,10 +779,7 @@ def test_kimi_k2_matches_hf_deepseek_v3(
                 hf_out = hf_result.logits
                 assert hf_out is not None
                 loop_out = loop_model(tokens)
-    diff = (hf_out - loop_out).abs().max().item()
-    assert torch.allclose(hf_out, loop_out, atol=5e-5, rtol=1e-4), (
-        f"max abs diff: {diff:.3e}"
-    )
+    assert torch.allclose(hf_out, loop_out, atol=5e-5, rtol=1e-4)
 
 
 @pytest.mark.parametrize("fx_present", [False, True])
@@ -805,8 +792,6 @@ def test_transformers_compat_shims_restore_module_state(
     raise_inside: bool,
 ) -> None:
     """Shims apply inside the block and leave the modules exactly as found."""
-    # The real HF parity test above exercises Transformers itself. Here the
-    # version-dependent owners cover both existing and removed symbols.
     transformers = ModuleType("transformers")
     utils = ModuleType("transformers.utils")
     import_utils = ModuleType("transformers.utils.import_utils")

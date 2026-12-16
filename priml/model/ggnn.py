@@ -8,8 +8,9 @@ References:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Self, override
+from typing import Self, cast, override
 
 from configgle import Fig
 from torch import Tensor, nn
@@ -28,6 +29,13 @@ class GraphBatch:
     destination: Tensor
     edge_type: Tensor
     node_counts: Tensor
+    edge_type_counts: tuple[int, ...]
+    """Edges of each type, indexed by type and summing to the edge count.
+
+    Held on the host so the network groups edges by type without reading
+    ``edge_type`` back from the device. Producers count where the types are
+    already on the host, or fold the count into a read they already make.
+    """
 
     def average(self, features: Tensor) -> Tensor:
         """Average each graph's node states, returning zero for an empty graph.
@@ -39,11 +47,24 @@ class GraphBatch:
           pooled: One feature row per graph, including empty graph segments.
 
         """
-        segment = torch.repeat_interleave(self.node_counts)
+        segment = torch.repeat_interleave(self.node_counts, output_size=len(features))
         summed = features.new_zeros((self.node_counts.numel(), *features.shape[1:]))
-        _ = summed.index_add_(0, segment, features)
+        summed.index_add_(0, segment, features)
         counts = self.node_counts.clamp(min=1)
         return summed / counts.view(-1, *([1] * (features.ndim - 1)))
+
+
+def count_edge_types(edge_type: Tensor) -> tuple[int, ...]:
+    """Count the edges of each type, for ``GraphBatch.edge_type_counts``.
+
+    Args:
+      edge_type: Non-negative edge types on the host; on a device this reads back.
+
+    Returns:
+      counts: Edges of each type, indexed by type, through the largest present.
+
+    """
+    return tuple(cast(Sequence[int], torch.bincount(edge_type).tolist()))
 
 
 class RecurrentCell(nn.GRUCell):
@@ -116,7 +137,7 @@ class GGNN(nn.Module):
                 continue
             call_init(init_edge, linear.weight)
             if linear.bias is not None:
-                _ = nn.init.zeros_(linear.bias)
+                nn.init.zeros_(linear.bias)
 
     @override
     def forward(self, topology: GraphBatch, features: Tensor) -> Tensor:
@@ -139,11 +160,14 @@ class GGNN(nn.Module):
             ],
             dim=-1,
         )
+        by_type = torch.argsort(topology.edge_type, stable=True).split(
+            list(topology.edge_type_counts),
+        )
         groups = [
-            (linear, torch.nonzero(topology.edge_type == index, as_tuple=True)[0])
-            for index, linear in enumerate(self.linears)
+            (linear, edges)
+            for linear, edges in zip(self.linears, by_type, strict=False)
+            if edges.numel() > 0
         ]
-        groups = [(linear, edges) for linear, edges in groups if edges.numel() > 0]
         for _ in range(self.config.num_layers):
             messages = state.new_zeros(
                 (topology.source.numel(), self.config.channels_hidden),

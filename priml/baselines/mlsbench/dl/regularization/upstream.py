@@ -266,8 +266,6 @@ def upstream_lockstep(
     task = upstream.narrowed(script, Script)
     spy = _RegularizationSpy(task.compute_regularization)
     criterion = upstream.CriterionSpy()
-    probes: list[Tensor] = []
-    states: list[dict[str, Tensor]] = []
     with (
         vision_reference.seeded(vision_reference.SEED),
         host_agnostic_numerics(),
@@ -275,46 +273,25 @@ def upstream_lockstep(
     ):
         model = upstream.tiny_model(script, arch, vision_reference.CLASSES)
         task.initialize_weights(model)
-        optimizer = torch.optim.SGD(
-            model.parameters(),
-            lr=trace.settings["lr"],
-            momentum=trace.settings["momentum"],
-            dampening=trace.settings["dampening"],
-            weight_decay=trace.settings["weight_decay"],
-            nesterov=bool(trace.settings["nesterov"]),
-        )
-        config = {
-            "num_classes": vision_reference.CLASSES,
-            "epoch": 0,
-            "total_epochs": vision_reference.EPOCHS,
-        }
-        for index in range(vision_reference.STEPS):
-            config["epoch"] = index
+        optimizer = upstream.sgd(model.parameters(), trace.settings)
+
+        def train(index: int, batch: list[tuple[Tensor, Tensor]]) -> None:
             for group in optimizer.param_groups:
                 group["lr"] = trace.rates[index]
-            batch = [
-                (
-                    vision_reference.fixed_media(index),
-                    vision_reference.fixed_label(index),
-                ),
-            ]
             task.train_epoch(
                 model,
                 batch,
                 criterion,
                 optimizer,
                 torch.device("cpu"),
-                config,
+                {
+                    "num_classes": vision_reference.CLASSES,
+                    "epoch": index,
+                    "total_epochs": vision_reference.EPOCHS,
+                },
             )
-            model.eval()
-            with torch.no_grad():
-                probes.append(
-                    vision_reference.model_logits(
-                        model,
-                        vision_reference.fixed_media(vision_reference.STEPS),
-                    ),
-                )
-            states.append({k: v.clone() for k, v in model.state_dict().items()})
+
+        probes, states = upstream.train_updates(model, train)
         # The script adds the two terms and keeps no sum; this repeats its one
         # addition under the same pins.
         losses = [
@@ -325,7 +302,7 @@ def upstream_lockstep(
         f"{prefix}loss": torch.stack(losses),
         f"{prefix}regularization": torch.stack(spy.values),
         f"{prefix}logits": torch.stack(criterion.logits),
-        f"{prefix}probe": torch.stack(probes),
+        f"{prefix}probe": probes,
         f"{prefix}context": torch.tensor(
             [[c["num_classes"], c["epoch"], c["total_epochs"]] for c in spy.configs],
         ),
@@ -395,14 +372,8 @@ def upstream_setting_recipe(
       record: Keyed as :func:`reference.setting_recipe_record`.
 
     """
-    record = {
-        "schedule/lr": torch.tensor(trace.rates, dtype=torch.float64),
-        "optimizer/settings": torch.tensor(
-            [trace.settings[name] for name in vision_reference.HYPERPARAMETERS],
-            dtype=torch.float64,
-        ),
-        "setting/batch_size": reference.setting_batch_size(argv),
-    }
+    record = upstream.recipe(trace)
+    record["setting/batch_size"] = reference.setting_batch_size(argv)
     return {f"settings/{setting}/{key}": value for key, value in record.items()}
 
 
@@ -422,12 +393,7 @@ def upstream_record(
       record: Keyed as :func:`reference.port_record`.
 
     """
-    record = dict(regularizers)
-    record["schedule/lr"] = torch.tensor(trace.rates, dtype=torch.float64)
-    record["optimizer/settings"] = torch.tensor(
-        [trace.settings[name] for name in vision_reference.HYPERPARAMETERS],
-        dtype=torch.float64,
-    )
+    record = regularizers | upstream.recipe(trace)
     record["draws/exp000"] = trace.draws
     record["best/accuracy"] = torch.tensor(trace.best, dtype=torch.float64)
     for values, _ in lockstep.values():

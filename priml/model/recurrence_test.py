@@ -51,7 +51,6 @@ def test_two_latent_refine_updates_fast_cycles_times_then_the_slow_latent() -> N
         fast_cycles=3,
     )
 
-    # Each fast pass reads z_fast + z_slow + input_emb, then adds one.
     assert torch.equal(new_fast, torch.full((2, 3, 4), 33.0))
     assert torch.equal(new_slow, torch.full((2, 3, 4), 34.0))
 
@@ -139,7 +138,6 @@ def test_deep_recurrence_forward_carries_gradient_through_the_last_cycle_only(
     )
 
     assert core.grad_flags == [False, False, True]
-    # The no-grad cycles see detached inputs; the final one sees the originals.
     assert core.inputs_require_grad[:2] == [(False, False, False)] * 2
     assert core.inputs_require_grad[2] == (True, False, False)
     first, second, last = core.cos_sins
@@ -148,7 +146,6 @@ def test_deep_recurrence_forward_carries_gradient_through_the_last_cycle_only(
     assert not first[0].requires_grad
     assert not second[1].requires_grad
     assert last == (cos, sin)
-    # Two no-grad cycles each add 2 * 1; the last adds another 2 * 1.
     assert torch.equal(out.z_slow, torch.full((2, 3, 4), 6.0))
     assert torch.equal(out.z_fast, torch.full((2, 3, 4), 3.0))
     assert torch.equal(out.logits, out.z_slow * 2)

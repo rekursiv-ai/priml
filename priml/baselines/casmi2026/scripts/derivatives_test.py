@@ -106,17 +106,6 @@ def derive(
     )
 
 
-def apply(
-    generator: DerivativeGenerator,
-    item: Chem.Mol,
-    *,
-    rule: Reaction,
-    max_products: int = 64,
-) -> list[Chem.Mol]:
-    """Apply one rule with the released cap unless a case overrides it."""
-    return generator.apply(item, rule=rule, max_products=max_products)
-
-
 def molecule(name: str) -> Chem.Mol:
     """Stand in for a parsed scientific molecule."""
     return cast("Chem.Mol", Structure(name=name))
@@ -129,7 +118,7 @@ def test_apply_sanitizes_deduplicates_caps_and_reuses_compiled_reactions(
     install(monkeypatch, library)
     generator = DerivativeGenerator()
     rule = reaction_rules()[0]
-    actual = apply(generator, molecule("parent"), rule=rule)
+    actual = generator.apply(molecule("parent"), rule=rule, max_products=64)
     assert [library.to_smiles(item) for item in actual] == [
         "parent",
         "parentA",
@@ -137,10 +126,10 @@ def test_apply_sanitizes_deduplicates_caps_and_reuses_compiled_reactions(
     ]
     assert [
         library.to_smiles(item)
-        for item in apply(generator, molecule("parent"), rule=rule, max_products=0)
+        for item in generator.apply(molecule("parent"), rule=rule, max_products=0)
     ] == ["parent"]
-    assert apply(generator, molecule("error"), rule=rule) == []
-    assert apply(generator, molecule("empty"), rule=rule) == []
+    assert generator.apply(molecule("error"), rule=rule, max_products=64) == []
+    assert generator.apply(molecule("empty"), rule=rule, max_products=64) == []
     assert library.compiled == [rule.smarts]
 
 
@@ -216,7 +205,10 @@ def test_explicit_vocabulary_and_application_provenance_keep_each_actual_attempt
     ]
     assert calls == [("parent", "hydroxyl_arom", 32, 3)]
     for name in ("error", "empty"):
-        assert apply(generator, molecule(name), rule=generator.rules[0]) == []
+        assert (
+            generator.apply(molecule(name), rule=generator.rules[0], max_products=64)
+            == []
+        )
     assert calls[1:] == [
         ("error", "hydroxyl_arom", 64, 0),
         ("empty", "hydroxyl_arom", 64, 0),

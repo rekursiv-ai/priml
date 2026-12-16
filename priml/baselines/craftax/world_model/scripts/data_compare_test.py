@@ -21,9 +21,7 @@ def test_headline_reads_totals_arms_modalities_and_the_reweighted_mix() -> None:
     assert values["bpb/board"] == pytest.approx(0.02)
     assert values["arm0"] == pytest.approx(2.0)
     assert values["arm1"] == pytest.approx(8.0)
-    # Arms 0 and 1 weigh 3:1 whatever their share of the scored decisions.
     assert values["mix"] == pytest.approx((3 * 2.0 + 8.0) / 4)
-    # Board holds half of each class's nats, action the other half.
     assert values["nats/board"] == pytest.approx(2.5)
     assert values["nats/action"] == pytest.approx(2.5)
     assert values["repeated"] == pytest.approx(2.0)

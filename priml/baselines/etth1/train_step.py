@@ -94,9 +94,6 @@ class Etth1TrainStep(TrainStep):
         media = batch["media"]
         assert isinstance(media, Tensor)
 
-        label = batch["label"]
-        assert isinstance(label, Tensor)
-
         self.model.train()
         self.optimizer.zero_grad()
 
@@ -118,9 +115,6 @@ class Etth1TrainStep(TrainStep):
         media = batch["media"]
         assert isinstance(media, Tensor)
 
-        label = batch["label"]
-        assert isinstance(label, Tensor)
-
         self.model.train()
 
         with self.timer_forward, torch.no_grad():
@@ -134,9 +128,6 @@ class Etth1TrainStep(TrainStep):
         """Compute forecasting MSE without updating parameters."""
         media = batch["media"]
         assert isinstance(media, Tensor)
-
-        label = batch["label"]
-        assert isinstance(label, Tensor)
 
         self.model.eval()
 

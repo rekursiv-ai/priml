@@ -24,9 +24,10 @@ the train step's conditional-depth evaluation (per-row release at q >= +2).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, override
+from typing import TYPE_CHECKING, Self, cast, override
 
 import json
 import logging
@@ -36,7 +37,6 @@ import time
 
 from configgle import Fig, Makeable, Makes
 from torch import Tensor
-from treekle import from_plain
 
 import numpy as np
 import torch
@@ -484,7 +484,7 @@ class SieveEval:
         # The sieve evaluates the ordered prefix, so survivor positions ARE
         # global test indices; mask-filtering an ``arange`` keeps them ascending.
         dataset.eval_instance_indices = tuple(
-            from_plain(survivors.to(torch.int64).tolist(), list[int]),
+            cast(Sequence[int], survivors.to(torch.int64).tolist()),
         )
         dataset.eval_num_instances = None
         return dataset

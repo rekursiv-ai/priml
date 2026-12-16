@@ -1,18 +1,11 @@
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Final
-
 from priml.baselines.ruler.data import PHI3_TEMPLATE, Ruler, synthetic
 from priml.baselines.ruler.generation import HfTokenizer, RegexSentences
 from priml.baselines.ruler.niah import EssayHaystack, Niah, Words
 from priml.baselines.ruler.qa import Qa, Squad
+from priml.baselines.ruler.smoke import SMOKE
 from priml.testing.golden import assert_pprint_golden
-
-
-_CWD: Final[Path] = Path(__file__).resolve().parent
-
-SMOKE: Final[Path] = _CWD / "testdata" / "smoke"
 
 
 def test_the_suite_is_their_thirteen_tasks_in_order() -> None:
@@ -92,7 +85,6 @@ def test_samples_are_generated_and_scored_by_the_named_task() -> None:
     assert [s["index"] for s in samples] == [0, 1, 2]
     assert samples[0]["input"].startswith("<|user|>\nAnswer the question")
     preds = [samples[0]["outputs"][0].upper(), "", " \x01no"]
-    # Part match: the first holds an answer; the second is empty, a null.
     assert ruler.score("qa_1", preds, samples) == (round(1 / 3 * 100, 2), "1/3")
 
 

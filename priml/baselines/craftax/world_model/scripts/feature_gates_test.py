@@ -73,7 +73,6 @@ def test_held_history_opens_a_span_per_episode_window_reprefill_and_resume() -> 
     for t in range(3):
         history.hook(t, steps=1)
         history.step(t, resets=[1] if t == 2 else [], windows=[0] if t == 1 else [])
-    # Row 0: an episode, then a window at step 1; row 1: an episode, reset at 2.
     assert [(s.row, s.first, s.starts_episode, s.steps) for s in history.spans] == [
         (0, 0, True, [0]),
         (1, 0, True, [0, 1]),
@@ -81,7 +80,6 @@ def test_held_history_opens_a_span_per_episode_window_reprefill_and_resume() -> 
         (1, 2, True, [2]),
     ]
     assert history._length == [3, 2]
-    # Rows of 3 and 2 positions: a block of 4 more steps overflows 8 in both.
     history.hook(3, steps=4)
     assert [(s.row, s.first) for s in history.spans[4:]] == [(0, 1), (1, 1)]
     assert history._length == [3, 3]
@@ -123,7 +121,6 @@ def test_eager_steps_match_the_reference_of_the_held_history(
         spans=history.spans,
     )
     torch.testing.assert_close(got, want, rtol=0, atol=2e-6)
-    # A row no span covers stays NaN.
     row_zero = [s for s in history.spans if s.row == 0]
     partial_want = reference_features(
         source.model,
@@ -159,7 +156,6 @@ def test_a_graphed_step_replays_the_eager_step_exactly(
             ),
         )
     assert torch.equal(runs[0], runs[1])
-    # One capture of the one plan, replayed once a step.
     assert fake.cuda.replays == steps
     assert len(fake.cuda.graphs) == 1
 
@@ -212,7 +208,6 @@ def test_compare_reports_rms_max_cosine_and_argmax_agreement() -> None:
     head = torch.tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, -1.0]])
     stats = compare(got, want, head)
     assert stats == {
-        # The squared error 32 over 4 entries against 25 / 4.
         "rel_rms": pytest.approx(cast(float, (32 / 25) ** 0.5)),
         "max_abs": 4.0,
         "min_cos": 0.0,
@@ -228,11 +223,9 @@ def test_the_prefixes_are_the_first_long_enough_validation_episodes(
 ) -> None:
     corpus = _corpus(tmp_path)
     cells, aux, actions = validation_prefixes(corpus, rows=2, decisions=9)
-    # Episode 3 (5 decisions) is too short; 8 and 9 qualify; training is skipped.
     assert actions.tolist() == [[8] * 9, [9] * 9]
     assert cells.shape == (2, 9, 99, 8)
     assert aux.shape == (2, 9, 51)
-    # An episode of exactly ``decisions`` decisions, episode 8's 10, is too short.
     (_, _, longer) = validation_prefixes(corpus, rows=1, decisions=10)
     assert longer.tolist() == [[9] * 10]
     with pytest.raises(ValueError, match="fewer than 3 episodes over 9"):
@@ -257,7 +250,6 @@ def test_attention_gap_measures_a_kernel_against_masked_sdpa_per_layer() -> None
     assert masked["kernel_vs_fp32"] == masked["sdpa_vs_fp32"] > 0
     assert masked["max_out"] > 0
     zero = attention_gap(engine, attention=_zero_attention)
-    # Zeros sit max_out from SDPA, so no further from float32 than that plus its gap.
     assert zero["kernel_vs_sdpa"] == masked["max_out"]
     assert zero["kernel_vs_fp32"] > zero["sdpa_vs_fp32"]
     # A kernel wrong in the first layer alone: the maximum over layers keeps it.
@@ -280,7 +272,6 @@ def test_time_step_divides_the_replays_and_shares_the_reprefill(
     )
     frame = decode(*(part[0, 0] for part in _frames(1, 1)[:2]))
     timing = time_step(source, rows=2, frame=frame)
-    # 32 replays timed at 0.25 ms each by the fake events; one capture at the start.
     assert timing == {
         "rows": 2.0,
         "fill_before": 3 * T_MAX // 4,
@@ -290,7 +281,6 @@ def test_time_step_divides_the_replays_and_shares_the_reprefill(
         "reprefill_share_of_a_block": 500 / (500 + HOOK * 0.25),
     }
     assert fake.cuda.replays == 1 + 32
-    # A warmup re-prefill, then the timed one, each of the first row.
     assert reprefills == [1, 1]
 
 
@@ -325,16 +315,13 @@ def test_main_writes_every_gate_and_exits_as_they_pass(
         ],
     )
     status = feature_gates.main()
-    # The reference, then the engine's weights.
     assert loads == [("exp.smoke", checkpoint, ["a=1"])] * 2
     assert fake.compiled == [
         {"fullgraph": True, "dynamic": False, "mode": "max-autotune-no-cudagraphs"},
     ] * len(fake.compiled)
     assert fake.compiled
     report = json_loads(output.read_text(), dict[str, object])
-    # One episode replicated twice.
     assert report["rows"] == 2
-    # Every row re-prefills at the hook of step 8: steps 8.. come after it.
     assert report["reprefill_step"] == 2 * HOOK
     g2a = from_plain(report["g2a"], dict[str, dict[str, float]])
     assert list(g2a) == ["all", "before_reprefill", "after_reprefill"]
@@ -382,7 +369,6 @@ def test_main_exits_1_when_a_gate_fails(
     )
     assert feature_gates.main() == 1
     report = json_loads(output.read_text(), dict[str, object])
-    # Six steps fill 12 of 16 positions: no re-prefill, one G2a block before it.
     assert report["reprefill_step"] == 0
     g2a = from_plain(report["g2a"], dict[str, dict[str, float]])
     assert list(g2a) == ["all", "before_reprefill"]
@@ -450,7 +436,6 @@ def _stub_timing(monkeypatch: pytest.MonkeyPatch) -> list[int]:
         rows: int,
         frame: Tensor,
     ) -> dict[str, float]:
-        # Timed on the source main built from the flags, one observation every row reads.
         assert source.hook_interval == HOOK
         assert frame.ndim == 1
         rows_timed.append(rows)

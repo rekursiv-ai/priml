@@ -35,6 +35,7 @@ from priml.baselines.craftax.world_model.context import Contexts
 from priml.baselines.craftax.world_model.model import (
     DecoderBlock,
     FrameEncoder,
+    GlobalTransformer,
     WorldModel,
 )
 from priml.baselines.craftax.world_model.replay import (
@@ -436,17 +437,25 @@ def context_reference(model: WorldModel, contexts: Contexts, *, layers: int) -> 
     return context_features(model, layers=layers, windows=windows).view(rows, steps, -1)
 
 
-# Building a tiny model takes 15 ms and copying one 3 ms, and the inference tests
-# build the same few dozens of times; each gets its own copy to change.
-@cache
-def _seeded_tiny_model(
+def tiny_config(
     schema: FrameSchema,
     *,
-    global_layers: int,
-    local_layers: int,
-    untied_output: bool,
-) -> tuple[WorldModel, Tensor]:
-    """Return the tiny model built after ``torch.manual_seed(0)``, and the RNG then."""
+    global_layers: int = 1,
+    local_layers: int = 1,
+    untied_output: bool = False,
+) -> WorldModel.Config:
+    """Return the config of :func:`tiny_model`, for tests that vary it.
+
+    Args:
+      schema: The slot layout.
+      global_layers: Blocks of the global stack.
+      local_layers: Blocks of the encoder and of the decoder.
+      untied_output: Score local slots against their own output table.
+
+    Returns:
+      config: Width 16 locally and 36 globally.
+
+    """
     config = WorldModel.Config(schema=schema)
     if untied_output:
         config.output_table = Embedding.Config(
@@ -456,26 +465,61 @@ def _seeded_tiny_model(
     config.decoder.channels_in = 16
     assert isinstance(config.encoder, FrameEncoder.Config)
     for stack in (config.encoder.stack, config.decoder.stack):
-        _shrink_local(stack, layers=local_layers)
-    config.transformer.channels_in = 36
-    config.transformer.num_layers = global_layers
-    block = config.transformer.block
+        shrink_local(stack, layers=local_layers)
+    shrink_global(config.transformer, layers=global_layers)
+    return config
+
+
+def shrink_global(config: GlobalTransformer.Config, *, layers: int) -> None:
+    """Shrink the global stack to width 36: 9 query heads x 4, 3 KV heads.
+
+    Args:
+      config: The global stack, edited in place.
+      layers: Blocks it keeps.
+
+    """
+    config.channels_in = 36
+    config.num_layers = layers
+    block = config.block
     assert isinstance(block, TransformerBlock.Config)
     assert isinstance(block.attn, VarlenAttention.Config)
     assert isinstance(block.ffn, SwiGLU.Config)
     block.attn.channels_head = 4
     block.ffn.channels_hidden = 48
-    torch.manual_seed(0)
-    return config.make().eval(), torch.get_rng_state()
 
 
-def _shrink_local(stack: Transformer.Config, *, layers: int) -> None:
-    """Shrink an encoder or decoder stack to ``layers`` layers with a narrow MLP."""
+def shrink_local(stack: Transformer.Config, *, layers: int) -> None:
+    """Shrink an encoder or decoder stack to ``layers`` layers with a narrow MLP.
+
+    Args:
+      stack: The encoder or decoder stack, edited in place.
+      layers: Blocks it keeps.
+
+    """
     stack.num_layers = layers
     block = stack.block
     assert isinstance(block, TransformerBlock.Config | DecoderBlock.Config)
     assert isinstance(block.ffn, SwiGLU.Config)
     block.ffn.channels_hidden = 32
+
+
+@cache
+def _seeded_tiny_model(
+    schema: FrameSchema,
+    *,
+    global_layers: int,
+    local_layers: int,
+    untied_output: bool,
+) -> tuple[WorldModel, Tensor]:
+    """Return the tiny model built after ``torch.manual_seed(0)``, and the RNG then."""
+    config = tiny_config(
+        schema,
+        global_layers=global_layers,
+        local_layers=local_layers,
+        untied_output=untied_output,
+    )
+    torch.manual_seed(0)
+    return config.make().eval(), torch.get_rng_state()
 
 
 class _TapReachedError(Exception):

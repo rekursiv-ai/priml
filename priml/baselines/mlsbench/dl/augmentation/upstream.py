@@ -166,7 +166,7 @@ def upstream_pipeline(pipeline: _Pipeline, images: Tensor, *, seed: int) -> Tens
 
     """
     with reference.seeded(seed):
-        return torch.stack([pipeline(_pil(image)) for image in images])
+        return torch.stack([pipeline(upstream.pil(image)) for image in images])
 
 
 @contextmanager
@@ -251,8 +251,6 @@ def upstream_lockstep(
     ]
     task = upstream.narrowed(script, Script)
     criterion = upstream.CriterionSpy()
-    probes: list[Tensor] = []
-    states: list[dict[str, Tensor]] = []
     with reference.seeded(reference.SEED), host_agnostic_numerics():
         model = (
             upstream.tiny_model(script, known.arch, known.classes)
@@ -260,35 +258,28 @@ def upstream_lockstep(
             else upstream.tiny_model(script, "resnet56", reference.CLASSES)
         )
         script.initialize_weights(model)
-        optimizer = torch.optim.SGD(
-            model.parameters(),
-            lr=trace.settings["lr"],
-            momentum=trace.settings["momentum"],
-            weight_decay=trace.settings["weight_decay"],
+        optimizer = upstream.sgd(model.parameters(), trace.settings)
+        probes, states = upstream.train_updates(
+            model,
+            lambda _, batch: task.train_epoch(
+                model,
+                batch,
+                criterion,
+                optimizer,
+                torch.device("cpu"),
+            ),
+            scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer,
+                T_max=reference.EPOCHS,
+            ),
+            media=media,
         )
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer,
-            T_max=reference.EPOCHS,
-        )
-        for index, batch in enumerate(media):
-            loader = [(batch, reference.fixed_label(index))]
-            task.train_epoch(model, loader, criterion, optimizer, torch.device("cpu"))
-            model.eval()
-            with torch.no_grad():
-                probes.append(
-                    reference.model_logits(
-                        model,
-                        reference.fixed_media(reference.STEPS),
-                    ),
-                )
-            states.append({k: v.clone() for k, v in model.state_dict().items()})
-            scheduler.step()
     key = key or f"lockstep/{name}"
     record = {
         f"{key}/media": torch.stack(media),
         f"{key}/loss": torch.stack(criterion.losses),
         f"{key}/logits": torch.stack(criterion.logits),
-        f"{key}/probe": torch.stack(probes),
+        f"{key}/probe": probes,
     }
     return record, states
 
@@ -308,11 +299,6 @@ def census_gaps(counts: dict[str, int]) -> list[str]:
 
 
 type _Pipeline = Callable[[Image.Image], Tensor]
-
-
-def _pil(image: Tensor) -> Image.Image:
-    """Return a ``(C, H, W)`` uint8 tensor as a dataset yields it: RGB, or ``L``."""
-    return Image.fromarray(image.permute(1, 2, 0).squeeze(-1).contiguous().numpy())
 
 
 class _ApplyOp(Protocol):

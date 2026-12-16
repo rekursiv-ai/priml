@@ -374,7 +374,10 @@ class LibraryShooting:
             raise RuntimeError("Fit the shooting reference before predicting.")
         cfg = self.config
         if media.ndim != 3 or media.shape[2] != 1 or media.shape[1] < cfg.visible_steps:
-            raise ValueError("Expected position-only histories covering the window.")
+            raise ValueError(
+                f"Histories must be (batch, >= {cfg.visible_steps}, 1) positions "
+                f"covering the window; got {tuple(media.shape)}.",
+            )
         observed = media[:, -cfg.visible_steps :, 0].double()
         batch, restarts = len(observed), cfg.restarts
         target = observed.repeat_interleave(restarts, dim=0)

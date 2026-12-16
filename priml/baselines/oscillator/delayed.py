@@ -261,7 +261,10 @@ class DelayedOscillator(Oscillator):
 
         """
         if state.ndim != 2 or state.shape[-1] != STATE_CHANNELS:
-            raise ValueError("Expected position/velocity pairs.")
+            raise ValueError(
+                "State must be (trajectories, 2) position/velocity pairs; "
+                f"got {tuple(state.shape)}.",
+            )
         length = max(self.delay.lags)
         return self.forecast_history(
             state[:, None].expand(-1, length, -1),
@@ -301,7 +304,10 @@ class DelayedOscillator(Oscillator):
             or not media.is_floating_point()
             or steps <= 0
         ):
-            raise ValueError("Expected floating histories covering all feedback lags.")
+            raise ValueError(
+                "Need nonempty floating histories of at least "
+                f"{max(self.delay.lags)} steps (the longest lag) and positive steps.",
+            )
         substeps = self.config.substeps if substeps is None else substeps
         if substeps <= 0:
             raise ValueError("Integration substeps must be positive.")

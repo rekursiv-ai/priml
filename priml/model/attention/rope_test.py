@@ -160,7 +160,7 @@ def test_rotate_avoids_stack_materialization(
     interleave: bool,
 ) -> None:
     def fail_stack(*args: object, **kwargs: object) -> Tensor:
-        assert args or kwargs
+        del args, kwargs
         raise AssertionError("RoPE._rotate should not call torch.stack")
 
     monkeypatch.setattr(torch, "stack", fail_stack)
@@ -188,7 +188,7 @@ def test_rotate_does_not_use_empty_like(
     """
 
     def fail_empty_like(*args: object, **kwargs: object) -> Tensor:
-        assert args or kwargs
+        del args, kwargs
         raise AssertionError("RoPE._rotate should not call torch.empty_like")
 
     monkeypatch.setattr(torch, "empty_like", fail_empty_like)
@@ -204,7 +204,7 @@ def test_rope_rotate_padding() -> None:
     """cos/sin shorter than seq_len should be padded with identity."""
     q = torch.randn(2, 16, 3, 32)
     k = torch.randn(2, 16, 3, 32)
-    cos = torch.randn(8, 3, 16)  # Shorter than seq_len=16.
+    cos = torch.randn(8, 3, 16)
     sin = torch.randn(8, 3, 16)
     q_rot, k_rot = RoPE.rotate(q, k, cos, sin)
     assert torch.equal(q_rot[:, 8:], q[:, 8:])
@@ -215,7 +215,7 @@ def test_rope_sum_mode():
     m = RoPE.Config([16, 16], reduction_mode="sum").make()
     pos = torch.stack([torch.arange(8), torch.arange(8)], dim=-1)
     cos, _sin = m(pos)
-    assert cos.shape == (8, 1, 8)  # `sum` reduces to single set.
+    assert cos.shape == (8, 1, 8)
 
 
 def test_rope_auto_split_dim():
@@ -274,14 +274,12 @@ def test_rope_mixed_basic():
     m = RoPEMixed.Config(32, num_heads=4).make()
     pos = torch.arange(8)
     cos, _sin = m(pos)
-    assert cos.shape[-2] == 4  # per-head.
+    assert cos.shape[-2] == 4
 
 
 def test_rope_mixed_learnable():
     m = RoPEMixed.Config(32, num_heads=4, learnable=True).make()
-    # Learnable freqs should be parameters.
-    param_count = sum(1 for p in m.parameters() if p.requires_grad)
-    assert param_count > 0
+    assert any(p.requires_grad for p in m.parameters())
 
 
 def test_rope_mixed_single_head():
@@ -305,11 +303,10 @@ def test_rope_mixed_keeps_its_learned_frequencies_across_a_move():
     m = RoPEMixed.Config(32, num_heads=4, learnable=True).make()
     before = [f.detach().clone() for f in m._inv_freqs]
 
-    _ = m.to(torch.device("cpu"))
+    m.to(torch.device("cpu"))
 
     after = [f.detach().clone() for f in m._inv_freqs]
     assert all(torch.equal(a, b) for a, b in zip(before, after, strict=True))
-    # Per-head, not the unscaled base: a rebuild would drop the head axis.
     assert all(f.shape[0] == 4 for f in after if f.numel())
 
 
@@ -339,8 +336,6 @@ def test_yarn_split_interp_extrap():
         device=torch.device("cpu"),
     )
     got = m._inv_freqs[0].squeeze(0)
-    # First channel (highest freq) stays original; last channel (lowest
-    # freq) is interpolated by factor.
     assert torch.isclose(got[0], orig[0], atol=1e-6)
     assert torch.isclose(got[-1], orig[-1] / yarn.factor, atol=1e-6)
 
@@ -350,14 +345,14 @@ def test_yarn_mscale_log_formula():
     yarn = YarnScaling.Config()
     yarn.factor = 40.0
     m = RoPE.Config(channels_head=32, frequencies=yarn).make()
-    expected = 0.1 * math.log(40.0) + 1.0
-    assert math.isclose(m._mscale, expected)
+    assert math.isclose(m._mscale, 0.1 * math.log(40.0) + 1.0)
 
 
 def test_yarn_softmax_scale_uses_all_dim_correction():
     yarn = YarnScaling.Config(factor=32.0, mscale_all_dim=2.0)
-    expected_mscale = _yarn_mscale(32.0, 2.0)
-    assert yarn.softmax_scale(4) == pytest.approx(4**-0.5 * expected_mscale**2)
+    assert yarn.softmax_scale(4) == pytest.approx(
+        4**-0.5 * _yarn_mscale(32.0, 2.0) ** 2,
+    )
     assert YarnScaling.Config(factor=32.0).softmax_scale(4) is None
 
 
@@ -370,12 +365,8 @@ def test_yarn_mscale_applied_to_cos_sin():
     pos = torch.arange(16)
     cos_p, _ = m_plain(pos)
     cos_y, _ = m_yarn(pos)
-    # At position 0 cos is always 1 (plain) -> mscale (yarn).
     assert math.isclose(cos_p[0, 0, 0].item(), 1.0, abs_tol=1e-5)
     assert math.isclose(cos_y[0, 0, 0].item(), m_yarn._mscale, abs_tol=1e-5)
-
-
-# -- frequency-table tests ---------------------------------------------
 
 
 def test_hf_inv_freq_matches_hf_formula():
@@ -435,12 +426,11 @@ def test_hf_inv_freq_cos_sin_exact():
         frequencies=HuggingFaceFrequencies.Config(base=base),
     ).make()
     cos, sin = m(torch.arange(8))
-    # Reproduce HF's computation manually.
     inv_freq = 1.0 / (
         base ** (torch.arange(0, dim, 2, dtype=torch.int64).float() / dim)
     )
     pos = torch.arange(8).float()
-    freqs = torch.outer(pos, inv_freq)  # (8, dim//2)
+    freqs = torch.outer(pos, inv_freq)
     assert torch.equal(cos, freqs.cos().unsqueeze(-2))
     assert torch.equal(sin, freqs.sin().unsqueeze(-2))
 
@@ -449,15 +439,13 @@ def test_rope_rotate_partial():
     """Partial rotation: cos/sin covers fewer channels than q/k."""
     q = torch.randn(2, 8, 3, 32)
     k = torch.randn(2, 8, 3, 32)
-    cos = torch.randn(8, 3, 4)  # half-dim for rot_dim=8 out of D=32.
+    cos = torch.randn(8, 3, 4)
     sin = torch.randn(8, 3, 4)
     q_rot, k_rot = RoPE.rotate(q, k, cos, sin)
     assert q_rot.shape == q.shape
     assert k_rot.shape == k.shape
-    # Unrotated suffix should be unchanged.
     assert torch.equal(q_rot[..., 8:], q[..., 8:])
     assert torch.equal(k_rot[..., 8:], k[..., 8:])
-    # Rotated prefix should differ.
     assert not torch.equal(q_rot[..., :8], q[..., :8])
 
 
@@ -476,10 +464,9 @@ def test_rope_rotate_partial_full_coverage():
     """When cos covers all channels, partial path is not taken."""
     q = torch.randn(2, 8, 3, 32)
     k = torch.randn(2, 8, 3, 32)
-    cos = torch.randn(8, 3, 16)  # half-dim = D/2.
+    cos = torch.randn(8, 3, 16)
     sin = torch.randn(8, 3, 16)
     q_full, _k_full = RoPE.rotate(q, k, cos, sin)
-    # No unrotated suffix -- full rotation.
     assert not torch.equal(q_full, q)
 
 
@@ -496,7 +483,7 @@ def test_rope_rotate_rejects_cos_longer_than_sequence():
     cos = torch.randn(2, 5, 3, 4)
     sin = torch.randn(2, 5, 3, 4)
     with pytest.raises(ValueError, match="positions"):
-        _ = RoPE.rotate(q, k, cos, sin)
+        RoPE.rotate(q, k, cos, sin)
 
 
 def test_rope_rejects_a_base_that_cannot_build_a_table():
@@ -508,12 +495,12 @@ def test_rope_rejects_a_base_that_cannot_build_a_table():
     """
     for bad in (float("nan"), float("inf")):
         with pytest.raises(ValueError, match="base"):
-            _ = HuggingFaceFrequencies.Config(base=bad).make()
+            HuggingFaceFrequencies.Config(base=bad).make()
     yarn = YarnScaling.Config()
     yarn.factor = 32.0
     yarn.inner = HuggingFaceFrequencies.Config(base=1.0)
     with pytest.raises(ValueError, match="base"):
-        _ = RoPE.Config(32, frequencies=yarn).make()
+        RoPE.Config(32, frequencies=yarn).make()
 
 
 def test_yarn_needs_a_table_whose_spacing_has_a_base():
@@ -542,7 +529,7 @@ def test_yarn_needs_a_table_whose_spacing_has_a_base():
     yarn = YarnScaling.Config()
     yarn.inner = _NoBase.Config()
     with pytest.raises(TypeError, match="has none"):
-        _ = RoPE.Config(32, frequencies=yarn).make()
+        RoPE.Config(32, frequencies=yarn).make()
 
 
 def test_rope_rejects_an_integer_factor_dtype():
@@ -552,21 +539,21 @@ def test_rope_rejects_an_integer_factor_dtype():
     rotation stops being a rotation, silently.
     """
     with pytest.raises(ValueError, match="floating point"):
-        _ = RoPE.Config(32, dtype=torch.int64).make()
+        RoPE.Config(32, dtype=torch.int64).make()
 
 
 def test_rope_mixed_rejects_a_non_positive_head_count():
     """``num_heads=0`` built a one-head table rather than failing."""
     for bad in (0, -1):
         with pytest.raises(ValueError, match="num_heads"):
-            _ = RoPEMixed.Config(32, num_heads=bad).make()
+            RoPEMixed.Config(32, num_heads=bad).make()
 
 
 def test_smallest_recommended_base_rejects_unusable_position_counts():
     """``max_positions <= 1`` has no real base: measured complex, or 0.0."""
     for bad in (0, 1, -5):
         with pytest.raises(ValueError, match="max_positions"):
-            _ = RoPE.smallest_recommended_base(64, bad)
+            RoPE.smallest_recommended_base(64, bad)
 
 
 def test_yarn_scaling_rejects_degenerate_parameters():
@@ -576,20 +563,17 @@ def test_yarn_scaling_rejects_degenerate_parameters():
     nothing, dividing the interpolated frequencies to infinity and returning a
     table of NaNs -- a run that trains on garbage rather than one that stops.
     """
-    # NaN and inf fail every comparison, so ``value <= 0`` waved them through
-    # and the table came out all-NaN with no error anywhere. Validation is in
-    # ``__init__``, not ``finalize``, so it fires at ``make()``.
     for bad in (float("nan"), float("inf"), 0.0):
         config = YarnScaling.Config()
         config.factor = bad
         with pytest.raises(ValueError, match="finite and positive"):
-            _ = config.make()
+            config.make()
     for field in ("original_max_position_embeddings", "beta_fast", "beta_slow"):
         config = YarnScaling.Config()
         config.factor = 32.0
         setattr(config, field, 0)
         with pytest.raises(ValueError, match="finite and positive"):
-            _ = config.make()
+            config.make()
 
 
 def test_frequency_scaling_is_an_injection_point_not_a_named_field():
@@ -604,7 +588,6 @@ def test_frequency_scaling_is_an_injection_point_not_a_named_field():
     yarn = config.frequencies = YarnScaling.Config()
     yarn.factor = 32.0
     yarn.original_max_position_embeddings = 4096
-    # Mutating after assignment is the point: no replace(), no rebuild.
     yarn.factor = 16.0
     model = config.make()
     assert math.isclose(model._mscale, 0.1 * math.log(16.0) + 1.0)
@@ -675,8 +658,7 @@ def test_per_axis_tables_must_agree_on_mscale() -> None:
         HuggingFaceFrequencies.Config(),
     ]
     with pytest.raises(ValueError, match="disagree on mscale"):
-        _ = config.make()
-    # Agreeing tables are unaffected, and the correction survives.
+        config.make()
     agreeing = RoPE.Config([32, 32])
     agreeing.frequencies = [
         YarnScaling.Config(factor=32.0),
@@ -703,7 +685,7 @@ def test_rope_smallest_recommended_base_rejects_two_channels():
     value that crashed with a bare ZeroDivisionError.
     """
     with pytest.raises(ValueError, match="at least 4"):
-        _ = RoPE.smallest_recommended_base(2, 16)
+        RoPE.smallest_recommended_base(2, 16)
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
@@ -715,15 +697,13 @@ def test_rope_smallest_recommended_base_rejects_two_channels():
         ("yarn_scaling", YarnScaling.Config()),
     ],
 )
-def test_frequency_table_bfb(device: str, name: str, frequencies: object) -> None:
-    assert isinstance(
-        frequencies,
-        (
-            GeometricFrequencies.Config,
-            HuggingFaceFrequencies.Config,
-            YarnScaling.Config,
-        ),
-    )
+def test_frequency_table_bfb(
+    device: str,
+    name: str,
+    frequencies: GeometricFrequencies.Config
+    | HuggingFaceFrequencies.Config
+    | YarnScaling.Config,
+) -> None:
     assert_bfb_against_golden(
         golden_dir=_CWD / "testdata",
         golden_name=name,
@@ -848,41 +828,32 @@ def test_rope_rotate_padding_preserves_factor_dtype_and_pairing() -> None:
         assert k_rot.dtype == k.dtype
 
 
-def test_rope_padding_factories_preserve_factor_metadata(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    q = torch.ones(5, 3, 2, 8, dtype=torch.float16)
-    # Padding factories preserve the factor metadata required by RoPE.rotate.
-    cos = torch.ones(5, 2, 2, 2, dtype=torch.float16)
-    calls: list[tuple[str, object, object]] = []
-    original_ones = torch.ones
-    original_zeros = torch.zeros
+def test_rope_padding_keeps_the_factor_device_and_dtype() -> None:
+    """Padding built off the factors' device or dtype fails or promotes on meta."""
+    # Two of three positions and six of ten channels: both paddings run.
+    q = torch.ones(5, 3, 4, 10, dtype=torch.float16, device="meta")
+    cos = torch.ones(5, 2, 4, 3, dtype=torch.float16, device="meta")
+    for rotated in RoPE.rotate(q, q, cos, cos):
+        assert rotated.device.type == "meta"
+        assert rotated.dtype == torch.float16
 
-    def ones(
-        size: tuple[int, ...],
-        *,
-        dtype: torch.dtype | None = None,
-        device: torch.device | str | None = None,
-    ) -> Tensor:
-        calls.append(("ones", dtype, device))
-        return original_ones(size, dtype=dtype, device=device)
 
-    def zeros(
-        size: tuple[int, ...],
-        *,
-        dtype: torch.dtype | None = None,
-        device: torch.device | str | None = None,
-    ) -> Tensor:
-        calls.append(("zeros", dtype, device))
-        return original_zeros(size, dtype=dtype, device=device)
-
-    monkeypatch.setattr(torch, "ones", ones)
-    monkeypatch.setattr(torch, "zeros", zeros)
-    RoPE.rotate(q, q, cos, cos)
-    assert calls == [
-        ("ones", torch.float16, torch.device("cpu")),
-        ("zeros", torch.float16, torch.device("cpu")),
-    ]
+def test_rope_padding_keeps_the_factor_precision_under_a_wider_default() -> None:
+    """Identity padding made at the default dtype would widen every product."""
+    torch.manual_seed(0)
+    q = torch.randn(5, 3, 4, 12)
+    cos = torch.randn(5, 2, 4, 6)
+    sin = torch.randn(5, 2, 4, 6)
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        padded = RoPE.rotate(q, q, cos, sin)
+    finally:
+        torch.set_default_dtype(default)
+    unpadded = RoPE.rotate(q[:, :2], q[:, :2], cos, sin)
+    for rotated, reference in zip(padded, unpadded, strict=True):
+        assert torch.equal(rotated[:, :2], reference)
+        assert torch.equal(rotated[:, 2:], q[:, 2:])
 
 
 def test_rotate_does_not_pad_exact_sequence_or_channel_matches(
@@ -1056,13 +1027,13 @@ def test_yarn_errors_name_invalid_fields_and_base() -> None:
             ValueError,
             match=f"^{name} must be finite and positive; got {value}\\.$",
         ):
-            _ = config.make()
+            config.make()
     config = YarnScaling.Config(inner=HuggingFaceFrequencies.Config(base=1.0))
     with pytest.raises(
         ValueError,
         match=r"^base must be finite and greater than 1; got 1\.0\.$",
     ):
-        _ = config.make()
+        config.make()
 
     class _NoBase:
         class Config(Fig["_NoBase"]):
@@ -1085,7 +1056,7 @@ def test_yarn_errors_name_invalid_fields_and_base() -> None:
         TypeError,
         match=r"^YarnScaling needs a base to place its ramp, and _NoBase has none\.$",
     ):
-        _ = config.make()
+        config.make()
 
 
 def test_rope_list_frequencies_expand_a_single_explicit_axis() -> None:
@@ -1099,7 +1070,7 @@ def test_rope_list_frequencies_expand_a_single_explicit_axis() -> None:
 def test_rope_mixed_requires_equal_active_widths_for_sum() -> None:
     config = RoPEMixed.Config([8, 4], num_heads=2, reduction_mode="sum")
     with pytest.raises(ValueError, match=r"^Sum mode requires uniform dims"):
-        _ = config.make()
+        config.make()
 
 
 @pytest.mark.parametrize("num_heads", [4, 8])
@@ -1108,7 +1079,7 @@ def test_rope_mixed_sum_rejects_widths_equal_only_after_head_division(
 ) -> None:
     config = RoPEMixed.Config([16, 20], num_heads=num_heads, reduction_mode="sum")
     with pytest.raises(ValueError, match=r"^Sum mode requires uniform dims"):
-        _ = config.make()
+        config.make()
 
 
 def test_rope_mixed_parameters_keep_empty_axes_and_learning_flags() -> None:
@@ -1156,6 +1127,36 @@ def test_rope_mixed_reset_parameters_scales_every_active_axis() -> None:
     assert index == len(active)
 
 
+def test_rope_mixed_owns_its_base_frequencies_apart_from_its_table() -> None:
+    """A table may return the vector it holds; the module keeps its own copy."""
+
+    class _Lookup:
+        class Config(Fig["_Lookup"]):
+            pass
+
+        def __init__(self, config: Config) -> None:
+            del config
+            self.vector = torch.tensor([1.0, 0.5, 0.25], dtype=torch.float64)
+
+        def __call__(
+            self,
+            *,
+            channels: int,
+            device: torch.device,
+        ) -> tuple[Tensor, float]:
+            del channels, device
+            return self.vector, 1.0
+
+    mixed = RoPEMixed.Config(6, num_heads=2, frequencies=_Lookup.Config()).make()
+    table = mixed._frequencies[0]
+    assert isinstance(table, _Lookup)
+    table.vector.mul_(2)
+    expected = torch.tensor([[1.0, 0.5, 0.25]], dtype=torch.float64)
+    assert torch.equal(mixed._base_inv_freqs[0], expected)
+    assert mixed._inv_freqs[0].shape == (2, 3)
+    assert mixed._inv_freqs[0].dtype == torch.float64
+
+
 def test_rope_mixed_single_head_reset_keeps_base_frequencies() -> None:
     mixed = RoPEMixed.Config([8, 4], num_heads=1, learnable=True).make()
     mixed.reset_parameters()
@@ -1194,7 +1195,7 @@ def test_rope_rejects_mismatched_frequency_axis_count() -> None:
         ValueError,
         match=r"^channels_head names 2 axes but frequencies names 1\.$",
     ):
-        _ = config.make()
+        config.make()
 
 
 def test_rope_rejects_zero_base() -> None:
@@ -1203,7 +1204,7 @@ def test_rope_rejects_zero_base() -> None:
         ValueError,
         match=r"^base must be finite and greater than 1; got 0\.0\.$",
     ):
-        _ = config.make()
+        config.make()
 
 
 def test_rope_rejects_disagreeing_axis_mscales() -> None:
@@ -1217,7 +1218,7 @@ def test_rope_rejects_disagreeing_axis_mscales() -> None:
         match=rf"^frequency tables disagree on mscale \(\[1\.0, {re.escape(str(scaled))}\]\); "
         r"one scalar scales every axis, so they must agree\.$",
     ):
-        _ = config.make()
+        config.make()
 
 
 def test_rope_error_messages_are_complete() -> None:
@@ -1257,7 +1258,7 @@ def test_rope_rejects_all_zero_axes_with_full_message() -> None:
         ValueError,
         match=r"^At least one dim must be nonzero, got \(0, 0\)\.$",
     ) as exc_info:
-        _ = RoPE.Config([0, 0]).make()
+        RoPE.Config([0, 0]).make()
     assert str(exc_info.value) == "At least one dim must be nonzero, got (0, 0)."
 
 

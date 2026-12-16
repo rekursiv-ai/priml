@@ -85,8 +85,7 @@ def main() -> int:
     # under no_grad, so the seeded weights are untouched; they are restored all
     # the same, so the check does not rest on that.
     step.model.load_state_dict(weights)
-    check_batch = _batch(config)
-    ratio = _ratio_mean(step, check_batch)
+    ratio = _ratio_mean(step, _batch(config))
     _check_ratio(ratio)
     print(f"ratio_mean={ratio!r} (verified through the training step)")
     return 0

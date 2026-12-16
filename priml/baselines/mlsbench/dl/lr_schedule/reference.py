@@ -210,9 +210,6 @@ def _lockstep(
 ) -> dict[str, Tensor]:
     """Train ``factory``'s shallowest network for two updates; see :func:`lockstep_record`."""
     rates: list[float] = []
-    losses: list[Tensor] = []
-    logits: list[Tensor] = []
-    probes: list[Tensor] = []
     with reference.seeded(reference.SEED), host_agnostic_numerics():
         step = reference.tiny_step(
             factory,
@@ -220,27 +217,13 @@ def _lockstep(
             classes=reference.CLASSES,
             epochs=reference.EPOCHS,
         )
-        for index in range(reference.STEPS):
-            step.timer_epoch.global_count = index
-            result = step.train_step(
-                media=reference.fixed_media(index),
-                label=reference.fixed_label(index),
-            )
-            rates.append(
+        record = reference.train_updates(
+            step,
+            states=states,
+            after_update=lambda: rates.append(
                 from_plain(cast(object, step.optimizer.param_groups[0]["lr"]), float),
-            )
-            losses.append(result["loss"])
-            logits.append(result["model"])
-            probe = step.call_eval(media=reference.fixed_media(reference.STEPS))
-            assert isinstance(probe, Tensor)
-            probes.append(probe)
-            if states is not None:
-                states.append(
-                    {k: v.clone() for k, v in step.model.state_dict().items()},
-                )
-    return {
-        f"{prefix}/lr": torch.tensor(rates, dtype=torch.float64),
-        f"{prefix}/loss": torch.stack(losses),
-        f"{prefix}/logits": torch.stack(logits),
-        f"{prefix}/probe": torch.stack(probes),
+            ),
+        )
+    return {f"{prefix}/lr": torch.tensor(rates, dtype=torch.float64)} | {
+        f"{prefix}/{k}": v for k, v in record.items()
     }

@@ -31,17 +31,13 @@ def test_pointer_accuracy_and_the_mean_score() -> None:
 
 def test_mask_f1_ignores_masked_entries() -> None:
     truth = _point("m", Type.MASK, [[1.0, 0.0, 1.0, -1.0]])
-    # One true positive, one false positive, one false negative: F1 = 1 / 2.
     pred = _point("m", Type.MASK, [[1.0, 1.0, 0.0, 1.0]])
     assert evaluate((truth,), {"m": pred})["m"] == 0.5
 
 
 @pytest.mark.parametrize(
     ("truth", "pred", "f1"),
-    [
-        ([[0.0, 0.0]], [[0.0, 0.0]], 1.0),  # Nothing to find, nothing found.
-        ([[1.0, 0.0]], [[0.0, 1.0]], 0.0),  # Every guess wrong.
-    ],
+    [([[0.0, 0.0]], [[0.0, 0.0]], 1.0), ([[1.0, 0.0]], [[0.0, 1.0]], 0.0)],
 )
 def test_mask_f1_edges(truth: list[object], pred: list[object], f1: float) -> None:
     assert (
@@ -53,10 +49,8 @@ def test_mask_f1_edges(truth: list[object], pred: list[object], f1: float) -> No
 
 
 def test_mask_f1_counts_neither_side_of_one_half() -> None:
-    # Entries at exactly 0.5 are neither positive nor negative, on either side.
     truth = [1.0, 0.0, 0.5, 0.5, 1.0, 0.0, 1.0, 1.0, -1.0]
     pred = [0.5, 0.5, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0]
-    # Two true positives, one false positive, one false negative.
     scores = evaluate(
         (_point("m", Type.MASK, [truth]),),
         {"m": _point("m", Type.MASK, [pred])},
@@ -67,16 +61,12 @@ def test_mask_f1_counts_neither_side_of_one_half() -> None:
 
 @pytest.mark.parametrize(
     ("truth", "pred"),
-    [
-        ([[0.0, 0.0]], [[1.0, 0.0]]),  # One false positive, nothing to find.
-        ([[1.0, 0.0]], [[0.0, 0.0]]),  # One false negative, nothing guessed.
-    ],
+    [([[0.0, 0.0]], [[1.0, 0.0]]), ([[1.0, 0.0]], [[0.0, 0.0]])],
 )
 def test_mask_f1_an_empty_side_scores_one_not_its_miss(
     truth: list[object],
     pred: list[object],
 ) -> None:
-    # The empty side's ratio defaults to 1; the other side's is 0: F1 = 0.
     scores = evaluate(
         (_point("m", Type.MASK, truth),),
         {"m": _point("m", Type.MASK, pred)},
@@ -92,7 +82,6 @@ def test_one_hot_accuracy_skips_masked_rows(t: Type) -> None:
 
 
 def test_one_hot_accuracy_reads_the_last_axis_of_a_batch() -> None:
-    # [batch 2, nodes 3, classes 4]; one masked node, five scored, three right.
     truth = [
         [[0, 0, 1, 0], [1, 0, 0, 0], [-1, -1, -1, -1]],
         [[0, 1, 0, 0], [0, 0, 0, 1], [1, 0, 0, 0]],
@@ -113,7 +102,6 @@ def _perm(data: list[object]) -> DataPoint:
 
 
 def test_permutations_are_scored_as_pointers() -> None:
-    # Order 1 -> 0 -> 2: the permutation points 0 at 1, 2 at 0, and 1 (first) at 2.
     perm = _perm([[[0, 1, 0], [0, 0, 1], [1, 0, 0]]])
     mask = _point("pred_mask", Type.MASK_ONE, [[0, 1, 0]])
     fused = fuse_perm_and_mask(perm, mask)
@@ -139,7 +127,6 @@ def test_fusing_keeps_every_leading_axis() -> None:
 
 
 def test_every_permutation_pair_is_fused_where_it_sits() -> None:
-    # A pointer, two permutation pairs, then a mask output named like a pair's.
     first = _perm([[[0, 1, 0], [0, 0, 1], [1, 0, 0]]])
     first_mask = _point("pred_mask", Type.MASK_ONE, [[0, 1, 0]])
     second = _point("order", Type.PERMUTATION_POINTER, first.data)

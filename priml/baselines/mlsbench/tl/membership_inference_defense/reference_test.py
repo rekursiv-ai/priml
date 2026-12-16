@@ -73,7 +73,6 @@ def test_scored_preserves_accuracy_for_a_single_member() -> None:
     metric = MembershipInference.Config().make()
     logits = torch.tensor([[3.0, 0.0, -1.0], [0.0, 3.0, -1.0]])
     metric.update(logits, label=torch.tensor([0, 2]), split=torch.tensor(0))
-    # `scored` must retain full accuracy when MembershipInference saw one member.
     metric.update(logits[:1], label=torch.tensor([0]), split=torch.tensor(1))
     metric.update(logits, label=torch.tensor([2, 2]), split=torch.tensor(2))
 
@@ -152,7 +151,7 @@ def test_relaxloss_ascends_flattens_and_descends_in_its_run() -> None:
 
 def test_a_lockstep_run_hands_back_the_state_after_each_update(tmp_path: Path) -> None:
     states: list[dict[str, torch.Tensor]] = []
-    _ = reference.lockstep_record("pristine", tmp_path, states=states)
+    reference.lockstep_record("pristine", tmp_path, states=states)
     assert len(states) == len(
         stored("lockstep/pristine/loss")["lockstep/pristine/loss"],
     )
@@ -196,7 +195,7 @@ def test_the_port_reaches_the_drivers_random_call_sites(tmp_path: Path) -> None:
     vision_capture_reference.assert_sites_reached(
         _DATA,
         port=functools.partial(capture_reference.port_sites, tmp_path),
-        check=capture_reference.check_sites,
+        required=(capture_reference.REQUIRED_UPSTREAM, capture_reference.REQUIRED_PORT),
     )
 
 

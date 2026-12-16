@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, TypedDict, cast
 
 import argparse
+import math
 
 from treekle import from_plain, json_dumps
 
@@ -57,7 +58,6 @@ from priml.paths import validated_output_path
 
 
 _THIS: Final[Path] = Path(__file__).resolve()
-_CWD: Final = _THIS.parent
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -134,7 +134,7 @@ def prepare(
 
     """
     destination = validated_output_path(output, protected=inputs)
-    destination.mkdir(parents=True, exist_ok=False)
+    destination.mkdir(parents=True)
     requested: dict[str, None] = {}
     for path in inputs:
         if path.suffix == ".pkl":
@@ -162,7 +162,7 @@ def prepare(
             destination / "raw_fp.npy",
             mode="w+",
             dtype=np.uint8,
-            shape=(len(requested), (RAW_BITS + 7) // 8),
+            shape=(len(requested), math.ceil(RAW_BITS / 8)),
         ),
     )
     columns: dict[str, list[object]] = {
@@ -195,7 +195,7 @@ def prepare(
             "charged_smiles": charged,
             "valid": record is not None,
             "formula": record.formula if record is not None else "",
-            "mass": record.mass if record is not None else float("nan"),
+            "mass": record.mass if record is not None else math.nan,
             "heavy_atoms": record.heavy_atoms if record is not None else 0,
             "key": record.key if record is not None else "",
             "raw_key": record.raw_key if record is not None else "",
@@ -207,8 +207,7 @@ def prepare(
         packed[index] = record.packed if record is not None else 0
         valid_rows += record is not None
     parquet.write_table(Table.from_pydict(columns), destination / "structures.parquet")
-    _ = (destination / "fingerprint_bits.txt").write_text(f"{RAW_BITS}\n")
-    generators = (_THIS, _THIS.with_name("rdkit_backend.py").resolve())
+    (destination / "fingerprint_bits.txt").write_text(f"{RAW_BITS}\n")
     manifest: Manifest = {
         "format_version": 1,
         "rdkit": chemistry.version,
@@ -219,7 +218,9 @@ def prepare(
         "standardize": standardize,
         "keep_charged": keep_charged,
         "inputs": input_digests(inputs),
-        "generator": source_digests(generators),
+        "generator": source_digests(
+            (_THIS, _THIS.with_name("rdkit_backend.py").resolve()),
+        ),
     }
     write_manifest(destination, manifest)
 
@@ -410,7 +411,7 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         ("main-fragments", _run_main_fragments),
         ("second-fragments", _run_second_fragments),
     ):
-        _ = _source(_command(commands, name, run))
+        _source(_command(commands, name, run))
     derivations = _source(_command(commands, "derivations", _run_derivations))
     derivations.add_argument("--identities", type=Path, required=True)
     graphs = _source(_command(commands, "graphs", _run_graphs, simulator=True))
@@ -432,7 +433,7 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
             output=output,
         )
         batched.add_argument("--batch-rows", type=int, default=BATCH_ROWS)
-        _ = _source(batched)
+        _source(batched)
     library = _source(_command(commands, "second-library", _run_second_library))
     library.add_argument("--pool", type=Path, required=True)
     fingerprints = _source(

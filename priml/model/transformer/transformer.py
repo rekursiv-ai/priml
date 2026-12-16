@@ -178,11 +178,11 @@ class Transformer(nn.Module):
         """Apply the head, or return hidden states when absent.
 
         Args:
-          hidden: Hidden.
-          **kwargs: Kwargs.
+          hidden: ``[..., channels_in]`` final hidden states.
+          **kwargs: Messages forwarded to ``proj_out``.
 
         Returns:
-          result: The Tensor.
+          result: ``proj_out(hidden)``, or ``hidden`` when there is no head.
 
         """
         return hidden if self.proj_out is None else self.proj_out(hidden, **kwargs)

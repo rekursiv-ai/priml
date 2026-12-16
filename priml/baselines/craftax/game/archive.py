@@ -209,11 +209,13 @@ def restore_rows_numba(batch: BatchView, archive: ArchiveView, selected: int) ->
     if selected == 0:
         return 0
     level_weights_numba(archive)
-    per_level = archive.per_level
     total = 0
     for row in range(selected):
         level = draw_level_numba(archive)
-        slot = level * per_level + rand_r_numba(archive.stream) % archive.sizes[level]
+        slot = (
+            level * archive.per_level
+            + rand_r_numba(archive.stream) % archive.sizes[level]
+        )
         restore_numba(batch, row, archive, slot)
         archive.restore_slots[row] = slot
         total += level
@@ -277,12 +279,11 @@ def return_level_numba(episode_return: np.float32, archive: ArchiveView) -> int:
       level: The level.
 
     """
-    level: int = clampi_numba(
+    return clampi_numba(
         int(episode_return / archive.level_width),
         0,
         archive.sizes.shape[0] - 1,
     )
-    return level
 
 
 @jit

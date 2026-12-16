@@ -74,11 +74,13 @@ def prepare_graphs(
         )
     if batch_rows <= 0:
         raise ValueError("batch_rows must be positive.")
-    context = MolecularContext(version)
-    source = parquet.read_table(input_path)
-    values = from_plain(source.column("smiles").to_pylist(), list[str | None])
+    MolecularContext(version)
+    values = from_plain(
+        parquet.read_table(input_path).column("smiles").to_pylist(),
+        list[str | None],
+    )
     destination = validated_output_path(output, protected=[input_path])
-    destination.mkdir(parents=True, exist_ok=False)
+    destination.mkdir(parents=True)
     schema = pa.schema(
         [
             ("input_smiles", pa.string()),
@@ -109,18 +111,20 @@ def prepare_graphs(
             writer.write_table(Table.from_pylist(rows, schema=schema))
     finally:
         writer.close()
-    manifest: dict[str, object] = {
-        "format_version": 1,
-        "rdkit": context.version,
-        "raw": raw,
-        "rows": total,
-        "valid_rows": valid,
-        "node_features": 74,
-        "bond_features": 28,
-        "inputs": input_digests([input_path]),
-        "generator": source_digests((_THIS, _THIS.with_name("rdkit_backend.py"))),
-    }
-    write_manifest(destination, manifest)
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "rdkit": version,
+            "raw": raw,
+            "rows": total,
+            "valid_rows": valid,
+            "node_features": 74,
+            "bond_features": 28,
+            "inputs": input_digests([input_path]),
+            "generator": source_digests((_THIS, _THIS.with_name("rdkit_backend.py"))),
+        },
+    )
 
 
 def _graph_row(smiles: str, *, raw: bool) -> AtomicRow:
@@ -148,7 +152,7 @@ def _graph_row(smiles: str, *, raw: bool) -> AtomicRow:
     if not raw:
         parsed = Chem.MolFromSmiles(canonical)
         if parsed is None:
-            raise ValueError("Expected parsed is not None.")
+            raise ValueError(f"RDKit cannot reparse canonical SMILES {canonical!r}.")
         molecule = Chem.RemoveHs(parsed)
     # Unsupported elements can reject Gasteiger parameterization; missing charges
     # then become zero in the atom feature vector.

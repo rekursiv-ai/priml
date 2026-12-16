@@ -231,7 +231,7 @@ class UrlFile:
 
         """
         target = get_cache_dir() / "url" / self.config.sha256
-        _ = ensure_data(
+        ensure_data(
             DataSpec(
                 target_dir=target,
                 manifest=[FileSpec(rel_path=self.filename, sha256=self.config.sha256)],

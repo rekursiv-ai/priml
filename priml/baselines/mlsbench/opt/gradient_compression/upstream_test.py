@@ -267,7 +267,6 @@ def test_the_trace_sees_the_schedule_cadence_and_best_accuracy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Twelve epochs reach warmup's end, one periodic evaluation and the last.
     monkeypatch.setattr(vision_reference, "PROBE_SHAPE", (2, 3, 2, 3))
     root = tmp_path / "clone"
     write_clone(root)
@@ -286,7 +285,10 @@ def test_the_trace_sees_the_schedule_cadence_and_best_accuracy(
         / vision_reference.SCRIPTED_TOTAL
     )
     assert record["best/accuracy"].item() == float(f"{best:.2f}")
-    assert record["optimizer/exp000"].shape == (len(reference.SGD_SETTINGS),)
+    assert torch.equal(
+        record["optimizer/exp000"],
+        reference.schedule_record("exp000")["optimizer/exp000"],
+    )
 
 
 @pytest.mark.parametrize("warmup", [5, 3])
@@ -354,7 +356,6 @@ def test_batches_come_from_the_scripts_two_worker_loaders(
     monkeypatch.setattr(script, "get_dataloaders", recording)
     train, evaluation = upstream.upstream_batches(script, "cifar10")
     assert requested == [2]
-    # Four training batches of two; the test loader's batch of 256 takes all seven.
     assert [set(batch) for batch in train[0]] == [{"media", "label"}] * 4
     assert [set(batch) for batch in evaluation[0]] == [{"media", "label"}]
 
@@ -362,13 +363,15 @@ def test_batches_come_from_the_scripts_two_worker_loaders(
 def test_the_sites_name_the_edit_not_its_scratch_directory(tmp_path: Path) -> None:
     variants = scripts(tmp_path)
     counts = upstream.upstream_sites(variants["none"], variants["qsgd"])
-    # The stand-in draws for every parameter, the zero one included.
-    draws = len(reference.GRADIENT_SHAPES) * reference.COMPRESSION_STEPS
-    assert counts["rand_like@edits/qsgd.py:compress"] == draws
+    assert (
+        counts["rand_like@edits/qsgd.py:compress"]
+        == len(reference.GRADIENT_SHAPES) * reference.COMPRESSION_STEPS
+    )
     assert (
         counts["randperm@data/sampler.py:__iter__"]
         == 2 * vision_reference.LOADER_PASSES
     )
+    assert any(site.startswith("randint@transforms/transforms.py") for site in counts)
 
 
 if __name__ == "__main__":

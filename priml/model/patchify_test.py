@@ -21,13 +21,19 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 def test_patchify_config_pprint() -> None:
-    config = Patchify.Config(channels_in=2, patch_size=[2, 3])
-    assert_pprint_golden(test_file=__file__, name="patchify", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="patchify",
+        config=Patchify.Config(channels_in=2, patch_size=[2, 3]),
+    )
 
 
 def test_unpatchify_config_pprint() -> None:
-    config = Unpatchify.Config(channels_out=2, patch_size=[2, 3])
-    assert_pprint_golden(test_file=__file__, name="unpatchify", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="unpatchify",
+        config=Unpatchify.Config(channels_out=2, patch_size=[2, 3]),
+    )
 
 
 def test_patchify_bfb() -> None:
@@ -86,8 +92,6 @@ def test_patchify_channels():
     assert ucfg.channels_in == 18
     reverse_unpatch = Unpatchify.Config(channels_in=18, patch_size=[2, 3]).finalize()
     assert reverse_unpatch.channels_out == 3
-    assert isinstance(reverse.channels_in, int)
-    assert isinstance(reverse_unpatch.channels_out, int)
 
 
 @pytest.mark.parametrize("config_type", [Patchify.Config, Unpatchify.Config])
@@ -133,11 +137,11 @@ def test_patchify_rejects_degenerate_patch_size():
     """
     for bad in ([0, 0], [-2, -2], [2, 0], list[int]()):
         with pytest.raises(ValueError, match="patch_size"):
-            _ = Patchify.Config(channels_in=3, patch_size=bad).make()
+            Patchify.Config(channels_in=3, patch_size=bad).make()
         with pytest.raises(ValueError, match="patch_size"):
-            _ = Unpatchify.Config(channels_out=3, patch_size=bad).make()
+            Unpatchify.Config(channels_out=3, patch_size=bad).make()
     with pytest.raises(ValueError, match="at least one axis") as empty:
-        _ = Patchify.Config(channels_in=3, patch_size=list[int]()).make()
+        Patchify.Config(channels_in=3, patch_size=list[int]()).make()
     assert empty.value.args == ("patch_size must name at least one axis.",)
 
 
@@ -155,7 +159,7 @@ def test_patchify_copies_traces_and_follows_its_input_device(
 ) -> None:
     image = torch.randn(*shape, requires_grad=True)
     assert cost(config, image).params == 0
-    assert_forward_placed(config.copy_tree().finalize().make(), image)
+    assert_forward_placed(config.make(), image)
     source = torch.randn(*shape)
     assert config.make()(source).data_ptr() != source.data_ptr()
 

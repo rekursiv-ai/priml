@@ -102,8 +102,6 @@ def test_a_workers_shards_live_under_its_split_arm_and_index() -> None:
 
 
 def test_a_worker_publishes_replayable_shards_of_both_splits(tmp_path: Path) -> None:
-    # Ordinal 18 is published: the worker resumes at 19, every twentieth
-    # episode's, a validation one, and 20, a training one.
     train = shard_directory(tmp_path, split=TRAIN, arm=1, worker=2)
     _publish(train, index=0, ordinals=(18,))
     report = _worker(tmp_path, decisions=_DECISIONS + 1).capture()
@@ -312,7 +310,7 @@ def test_run_logs_what_capture_published_and_refuses_arguments(
 def test_an_episode_of_another_arm_is_refused(tmp_path: Path) -> None:
     worker = _worker(tmp_path, decisions=1_000)
     worker.config.source = _OtherArm.Config()
-    with pytest.raises(ValueError, match=r"receipt\.arm == cfg\.arm"):
+    with pytest.raises(ValueError, match="this worker captures arm"):
         worker.capture()
 
 

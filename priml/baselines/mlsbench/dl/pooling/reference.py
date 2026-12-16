@@ -12,10 +12,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
-from torch import Tensor
-
-import torch
-
 from priml.baselines.mlsbench.dl.pooling.experiments import (
     exp000,
     exp001,
@@ -40,7 +36,7 @@ from priml.testing.golden import rng_fingerprint
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
-    from torch import nn
+    from torch import Tensor, nn
 
     from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop
 
@@ -109,7 +105,7 @@ def draws_record(names: Iterable[str]) -> dict[str, Tensor]:
     for name in names:
         factory = POOLS[name]
         with reference.seeded(reference.SEED), host_agnostic_numerics():
-            _ = reference.full_step(factory)
+            reference.full_step(factory)
             record[f"draws/{name}"] = rng_fingerprint()
     return record
 
@@ -194,9 +190,6 @@ def _lockstep(
     states: list[dict[str, Tensor]] | None,
 ) -> dict[str, Tensor]:
     """Train ``factory``'s shallowest network for two updates; see :func:`lockstep_record`."""
-    losses: list[Tensor] = []
-    logits: list[Tensor] = []
-    probes: list[Tensor] = []
     with reference.seeded(reference.SEED), host_agnostic_numerics():
         step = reference.tiny_step(
             factory,
@@ -204,23 +197,5 @@ def _lockstep(
             classes=reference.CLASSES,
             epochs=reference.EPOCHS,
         )
-        for index in range(reference.STEPS):
-            step.timer_epoch.global_count = index
-            result = step.train_step(
-                media=reference.fixed_media(index),
-                label=reference.fixed_label(index),
-            )
-            losses.append(result["loss"])
-            logits.append(result["model"])
-            probe = step.call_eval(media=reference.fixed_media(reference.STEPS))
-            assert isinstance(probe, Tensor)
-            probes.append(probe)
-            if states is not None:
-                states.append(
-                    {k: v.clone() for k, v in step.model.state_dict().items()},
-                )
-    return {
-        f"{prefix}/loss": torch.stack(losses),
-        f"{prefix}/logits": torch.stack(logits),
-        f"{prefix}/probe": torch.stack(probes),
-    }
+        record = reference.train_updates(step, states=states)
+    return {f"{prefix}/{k}": v for k, v in record.items()}

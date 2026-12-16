@@ -82,6 +82,22 @@ def test_batch_order_and_rng_match_torch_dataloader(shuffle: bool) -> None:
     assert torch.equal(expected_rng, torch.get_rng_state())
 
 
+def test_batches_land_on_the_device_and_a_finished_pass_resets_the_cursor() -> None:
+    batches = _ForecastBatches(
+        torch.arange(17 * 4, dtype=torch.float64).reshape(17, 4),
+        seq_len=5,
+        pred_len=3,
+        batch_size=2,
+        shuffle=True,
+        device="meta",
+    )
+    first = next(iter(batches))
+    assert first["media"].device == first["label"].device == torch.device("meta")
+    assert first["media"].dtype == first["label"].dtype == torch.float32
+    list(batches)
+    assert batches.state_dict() == {"order": None, "position": 0}
+
+
 def test_validation_preserves_reference_test_iterator_draw(tmp_path: Path) -> None:
     dataset = fixture_config(tmp_path).make()
     torch.manual_seed(31)

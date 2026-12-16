@@ -2194,7 +2194,7 @@ def test_video_decoder_rejects_a_process_without_stdout() -> None:
     processor = DecodeVideo(DecodeVideo.Config(ffmpeg_exe="no-pipe-ffmpeg"))
     with (
         patch("priml.data.processors.bytes.subprocess.Popen", return_value=Process()),
-        pytest.raises(ValueError, match=r"^Expected stdout is not None\.$"),
+        pytest.raises(ValueError, match=r"^ffmpeg started without a stdout pipe\.$"),
     ):
         processor._decode(b"video", height=2, width=3, keep_frames=1)
 

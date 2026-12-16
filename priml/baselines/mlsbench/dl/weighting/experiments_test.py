@@ -146,7 +146,6 @@ def test_experiment_trains_at_minimum_size(
     cfg.dataset.batch_size = cfg.dataset.eval_batch_size = 6
     loop = cfg.make()
     loop.train()
-    # 4.0**-33 over 100 classes keeps 6, 3, 2 and 1 of the four held: 12 images.
     assert loop.step.global_step == 2
     assert factory().experiment_name == factory.__name__
 

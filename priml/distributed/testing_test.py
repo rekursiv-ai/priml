@@ -912,16 +912,16 @@ def test_port_selection_sees_a_holder_on_a_non_loopback_address() -> None:
 @pytest.mark.parametrize(
     ("field", "value", "expected"),
     [
-        ("rank", 1, "Expected td.get_rank() == mesh.get_rank()."),
-        ("ndim", 1, "Expected mesh.ndim == 2."),
-        ("shape", (3, 2), "Expected mesh.shape == (2, 3)."),
-        ("size", 5, "Expected mesh.size() == 6."),
+        ("rank", 1, "Mesh rank 0 differs from process rank 1."),
+        ("ndim", 1, "The mesh must be 2D, not 1D."),
+        ("shape", (3, 2), "The mesh shape must be (2, 3), not (3, 2)."),
+        ("size", 5, "The mesh must span 6 ranks, not 5."),
         (
             "mesh_dim_names",
             ("tp", "dp"),
-            'Expected mesh.mesh_dim_names == ("dp", "tp").',
+            "The mesh dims must be (\"dp\", \"tp\"), not ('tp', 'dp').",
         ),
-        ("device_type", "cuda", 'Expected mesh.device_type == "cpu".'),
+        ("device_type", "cuda", "The mesh must be on cpu, not cuda."),
     ],
 )
 def test_do_something_reports_exact_mesh_validation_errors(
@@ -956,11 +956,11 @@ def test_do_something_reports_exact_mesh_validation_errors(
 def test_call_reports_exact_error_when_queue_is_missing() -> None:
     with pytest.raises(
         ValueError,
-        match=re.escape("Expected self.queue is not None."),
+        match=re.escape("Enter the WorkerPool before dispatching to it."),
     ) as error:
         WorkerPool(WorkerPool.Config(mesh_dims={"r": 1}))(do_something)
 
-    assert error.value.args == ("Expected self.queue is not None.",)
+    assert error.value.args == ("Enter the WorkerPool before dispatching to it.",)
 
 
 def test_call_reports_exact_error_when_ack_queue_is_missing() -> None:
@@ -969,11 +969,11 @@ def test_call_reports_exact_error_when_ack_queue_is_missing() -> None:
 
     with pytest.raises(
         ValueError,
-        match=re.escape("Expected self.ack_queue is not None."),
+        match=re.escape("Enter the WorkerPool before dispatching to it."),
     ) as error:
         pool(do_something)
 
-    assert error.value.args == ("Expected self.ack_queue is not None.",)
+    assert error.value.args == ("Enter the WorkerPool before dispatching to it.",)
 
 
 def test_call_reports_exact_error_when_processes_are_missing() -> None:
@@ -983,21 +983,21 @@ def test_call_reports_exact_error_when_processes_are_missing() -> None:
 
     with pytest.raises(
         ValueError,
-        match=re.escape("Expected self.processes is not None."),
+        match=re.escape("Enter the WorkerPool before dispatching to it."),
     ) as error:
         pool(do_something)
 
-    assert error.value.args == ("Expected self.processes is not None.",)
+    assert error.value.args == ("Enter the WorkerPool before dispatching to it.",)
 
 
 def test_await_dispatch_ack_reports_exact_error_when_ack_queue_is_missing() -> None:
     with pytest.raises(
         ValueError,
-        match=re.escape("Expected self.ack_queue is not None."),
+        match=re.escape("Enter the WorkerPool before awaiting a dispatch."),
     ) as error:
         WorkerPool(WorkerPool.Config(mesh_dims={"r": 1}))._await_dispatch_ack([])
 
-    assert error.value.args == ("Expected self.ack_queue is not None.",)
+    assert error.value.args == ("Enter the WorkerPool before awaiting a dispatch.",)
 
 
 def test_exit_after_a_failed_respawn_stops_nothing_and_raises_nothing(

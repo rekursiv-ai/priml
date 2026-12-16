@@ -75,7 +75,6 @@ _CATEGORIES = MappingProxyType(
 
 
 def test_split_stages_checks_each_node_one_hot_and_allows_masked_entries() -> None:
-    # Two steps of three nodes over four classes: each node one-hot, step by step.
     probes = Probes(_CATEGORIES)
     probes.push(Stage.HINT, {"c": np.eye(4)[[0, 1, 3]]})
     probes.push(Stage.HINT, {"c": np.eye(4)[[2, 2, 0]]})
@@ -132,11 +131,8 @@ def test_helpers_refuse_empty_sizes() -> None:
 
 
 def test_order_helpers() -> None:
-    # Order 2, 0, 1: 0 follows 2, 1 follows 0; the first, 2, keeps itself.
     assert probing.array(np.array([2, 0, 1])).tolist() == [2, 0, 2]
-    # Heap of the first two slots: slot 1 (node 0) has parent slot 0 (node 2).
     assert probing.heap(np.array([2, 0, 1]), 2).tolist() == [2, 1, 2]
-    # Slots 3 and 4 (nodes 0, 2) hang under slot 1 (node 3); slots 1, 2 under node 4.
     assert probing.heap(np.array([4, 3, 1, 0, 2]), 5).tolist() == [3, 4, 3, 4, 4]
     assert probing.array_cat(np.array([1, 0]), 3).tolist() == [[0, 1, 0], [1, 0, 0]]
     assert probing.graph(np.array([[0.0, 2.0], [0.0, 0.0]])).tolist() == [
@@ -175,7 +171,6 @@ def test_string_helpers_place_the_pattern_after_the_text() -> None:
 
 
 def test_cyclic_predecessor_closes_the_order_and_marks_the_first() -> None:
-    # Order 2 -> 0 -> 1 -> 3: node 2 points to itself, every other to its predecessor.
     pointers = np.array([[2, 0, 2, 1], [0, 0, 1, 2]])
     permutation, first = probing.predecessor_to_cyclic_predecessor_and_first(pointers)
     assert permutation.dtype == first.dtype == np.float32
@@ -186,7 +181,6 @@ def test_cyclic_predecessor_closes_the_order_and_marks_the_first() -> None:
 
 
 def test_cyclic_predecessor_works_on_every_leading_axis() -> None:
-    # [2, 3, 4]: the two orders above, then 1 -> 0 -> 3 -> 2 and 3 -> 0 -> 2 -> 1.
     pointers = np.array(
         [
             [[2, 0, 2, 1], [0, 0, 1, 2], [1, 1, 3, 0]],

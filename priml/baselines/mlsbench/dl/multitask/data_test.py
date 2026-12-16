@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-from treekle import from_plain
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, cast
 
 import torch
 
@@ -45,7 +44,7 @@ def test_every_batch_carries_the_superclass_of_each_label(tmp_path: Path) -> Non
         batches = list(split)
         assert len(split) == len(batches) == 3
         for batch in batches:
-            labels = from_plain(batch["label"].tolist(), list[int])
+            labels = cast(Sequence[int], batch["label"].tolist())
             expected = [COARSE_OF_FINE[c] for c in labels]
             assert batch["label_coarse"].tolist() == expected
 
@@ -67,7 +66,7 @@ def test_a_checkpoint_resumes_inside_a_pass(tmp_path: Path) -> None:
     torch.manual_seed(5)
     loader = cfg.make()
     passes = iter(loader.train_dataloader())
-    _ = next(passes)
+    next(passes)
     state = loader.state_dict()
     rest = [batch["label"] for batch in passes]
     resumed = cfg.make()

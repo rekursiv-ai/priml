@@ -11,7 +11,7 @@ import numpy as np
 
 from priml.baselines.casmi2026.chemistry import CandidatePool, SpectralLibrary
 from priml.baselines.casmi2026.isolated import IDENTITY_RDKIT
-from priml.baselines.casmi2026.model import DreamAttention, FragmentAttention
+from priml.baselines.casmi2026.model import DreamAttention, PeakAttention
 from priml.model.graphormer import GraphAttention
 
 
@@ -63,13 +63,13 @@ def set_heads(attn: object, heads: int) -> None:
     """Set the query-head count of one of the baseline's attention configurations.
 
     Args:
-      attn: A block's ``attn`` slot holding a graph, fragment or Dream attention.
+      attn: A block's ``attn`` slot holding a graph, peak or Dream attention.
       heads: Query heads of the attention.
 
     """
     assert isinstance(
         attn,
-        (DreamAttention.Config, GraphAttention.Config, FragmentAttention.Config),
+        (DreamAttention.Config, GraphAttention.Config, PeakAttention.Config),
     )
     attn.attention.num_heads = heads
 

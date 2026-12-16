@@ -35,6 +35,7 @@ from priml.baselines.craftax.world_model.context import (
     ContextReplay,
     Contexts,
     JointWorldModel,
+    _RowEnsemble,
     feature_parameter_names,
     plan_replay,
 )
@@ -57,6 +58,7 @@ from priml.model.attention.kernel import SdpaNaive, SdpaVarlen
 from priml.model.attention.rope import RoPE
 from priml.model.linear import EnsembleLinear
 from priml.model.transformer.block import TransformerBlock
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -153,7 +155,6 @@ def test_passes_fill_bins_longest_first_each_into_the_last_bin_while_it_fits() -
         [obs, act, obs, obs, obs],
     ]
     assert batch.positions.tolist() == [[0, 1, 2, 3, 0], [0, 1, 2, 0, 0]]
-    # Equal passes keep their order: row 1's first decision, then its second.
     assert batch.frame.tolist() == [[0, 0, 0, 1, 0], [4, 0, 5, 2, 3]]
 
 
@@ -338,7 +339,6 @@ def test_the_trained_copy_publishes_into_its_source(model: WorldModel) -> None:
     source = copy.deepcopy(model).requires_grad_(requires_grad=False)
     joint = JointWorldModel(source, layers=1, replay=_replay())
     shapes = [tuple(leaf.shape) for leaf in joint.parameters()]
-    # 9 + 3 + 3 heads of 4 channels over the width-36 stream.
     assert (15 * 4, 36) in shapes
     assert all(len(shape) <= 2 for shape in shapes)
     assert all(leaf.requires_grad for leaf in joint.parameters())
@@ -362,6 +362,21 @@ def test_the_trained_copy_publishes_into_its_source(model: WorldModel) -> None:
         assert torch.equal(weight, source.get_parameter(name)), name
     with pytest.raises(ValueError, match="differ by"):
         fresh.load_weights({"start": source.start})
+
+
+def test_a_trained_ensemble_computes_as_its_source_and_is_placed(
+    model: WorldModel,
+) -> None:
+    path = "transformer.blocks.0.attn.proj_qkv"
+    source = model.get_submodule(path)
+    trained = JointWorldModel(model, layers=1, replay=_replay()).model.get_submodule(
+        path,
+    )
+    assert isinstance(trained, _RowEnsemble)
+    x = torch.randn(2, 3, 36, generator=torch.Generator().manual_seed(3))
+    with torch.no_grad():
+        assert torch.equal(trained(x), cast(torch.Tensor, source(x)))
+    assert_forward_placed(trained, x)
 
 
 def test_the_feature_reads_its_encoder_tables_and_blocks_up_to_the_tap(

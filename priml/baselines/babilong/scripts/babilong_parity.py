@@ -76,7 +76,6 @@ from priml.baselines.babilong.generation import (
     MixedSizes,
     NoiseInjector,
     NumpyDraws,
-    NumpyShuffle,
     Record,
     SentenceSampler,
     SentenceSplitter,
@@ -315,11 +314,11 @@ def run_generation(
             tokenizer=tokenizer,
             splitter=splitter,
             draws=NumpyDraws,
-            shuffle=NumpyShuffle(
+            shuffle=(
                 PinnedShuffle(log)
                 if mode == "pinned"
-                else LoggedShuffle(log, babilong_reference.NATIVE_ORDER_SEED),
-            ),
+                else LoggedShuffle(log, babilong_reference.NATIVE_ORDER_SEED)
+            ).shuffle,
             seed_noise=None
             if mode == "pinned"
             else babilong_reference.NATIVE_NOISE_SEED,
@@ -352,8 +351,7 @@ def prove_variants(
 
     """
     theirs = json_loads((out / "variants.json").read_text(), dict[str, _Variant])
-    for name in theirs:
-        record = theirs[name]
+    for name, record in theirs.items():
         splitter = ReplayedSplitter(record["splits"])
         ours = run_variant(data, books, tokenizer, splitter, name=name)
         tag = f"variant {name}"

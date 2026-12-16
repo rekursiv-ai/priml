@@ -319,43 +319,46 @@ def _check_mix(
     sinks: list[Tensor],
 ) -> None:
     if len(gates) < 1 or len(gates) > 2:
-        raise ValueError("Expected 1 <= len(gates) <= 2.")
+        raise ValueError(f"Need one or two gate tensors, got {len(gates)}.")
     if not len(weights) == len(indices) == len(sinks) == 2 * len(gates):
-        raise ValueError(
-            "Expected len(weights) == len(indices) == len(sinks) == 2 * len(gates).",
-        )
+        raise ValueError("Each gate needs two tables, two indices and two sinks.")
     if v.ndim != 4:
-        raise ValueError("Expected v.ndim == 4.")
+        raise ValueError(
+            f"Values must be [batch, tokens, heads, channels], got {v.ndim} dims.",
+        )
     if not v.is_contiguous():
-        raise ValueError("Expected v.is_contiguous().")
+        raise ValueError("Values must be contiguous.")
     b, t, h, d = v.shape
     if weights[0].shape[1] * 2 != h * d:
-        raise ValueError("Expected weights[0].shape[1] * 2 == h * d.")
+        raise ValueError(
+            f"Table width {weights[0].shape[1]} must be half of heads x channels "
+            f"{h * d}.",
+        )
     for w, s in zip(weights, sinks, strict=True):
         if w.shape != s.shape:
-            raise ValueError("Expected w.shape == s.shape.")
+            raise ValueError("Each gradient sink must match its table's shape.")
         if not w.is_contiguous():
-            raise ValueError("Expected w.is_contiguous().")
+            raise ValueError("Tables must be contiguous.")
         if not s.is_contiguous():
-            raise ValueError("Expected s.is_contiguous().")
+            raise ValueError("Gradient sinks must be contiguous.")
         if s.dtype != torch.float32:
-            raise ValueError("Expected s.dtype == torch.float32.")
+            raise ValueError(f"Gradient sinks must be float32, got {s.dtype}.")
         if w.dtype != v.dtype:
-            raise ValueError("Expected w.dtype == v.dtype.")
+            raise ValueError(f"Tables must have dtype {v.dtype}, got {w.dtype}.")
     for index in indices:
         if index.numel() != b * t:
-            raise ValueError("Expected index.numel() == b * t.")
+            raise ValueError(f"Indices need {b * t} entries, got {index.numel()}.")
         if index.dtype != torch.int64:
-            raise ValueError("Expected index.dtype == torch.int64.")
+            raise ValueError(f"Indices must be int64, got {index.dtype}.")
         if not index.is_contiguous():
-            raise ValueError("Expected index.is_contiguous().")
+            raise ValueError("Indices must be contiguous.")
     for gate in gates:
         if gate.shape[-1] != h:
-            raise ValueError("Expected gate.shape[-1] == h.")
+            raise ValueError(f"Gates need {h} heads last, got {gate.shape[-1]}.")
         if gate.numel() != b * t * h:
-            raise ValueError("Expected gate.numel() == b * t * h.")
+            raise ValueError(f"Gates need {b * t * h} entries, got {gate.numel()}.")
         if not gate.is_contiguous():
-            raise ValueError("Expected gate.is_contiguous().")
+            raise ValueError("Gates must be contiguous.")
 
 
 @torch.library.custom_op(

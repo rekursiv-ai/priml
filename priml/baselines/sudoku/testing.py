@@ -46,6 +46,7 @@ from priml.baselines.sudoku.runner import file_sha256, load_eval_weights
 from priml.baselines.sudoku.search import HpsSearch
 from priml.baselines.sudoku.verifier import DenoisingVerifier, SudokuVerifier
 from priml.baselines.sudoku.verifier_fit import VerifierFit, VerifierLoss
+from priml.model.prefix import SparsePuzzleEmbedding
 from priml.model.swiglu import SwiGLU
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.muon import Muon
@@ -221,7 +222,7 @@ def tiny_recursion_config() -> LatentRecursion.Config:
     cfg.num_layers = 1
     cfg.slow_cycles = 1
     cfg.fast_cycles = 1
-    cfg.num_puzzle_identifiers = 0
+    cfg.puzzle_emb = None
     cfg.compile = False
     cfg.dtype = None
     cfg.block = recipe_block()
@@ -321,23 +322,9 @@ class Harness:
           config: The tiny TRM with a two-token puzzle prefix.
 
         """
-        cfg = FilledRecursion.Config()
-        cfg.vocab_size = 11
-        cfg.puzzle_grid_shape = (81,)
-        cfg.pos2d_grid_shape = (9, 9)
-        cfg.pos2d_box_shape = (3, 3)
-        cfg.channels_in = 4
-        cfg.num_heads = 2
-        cfg.num_layers = 1
-        cfg.slow_cycles = 1
-        cfg.fast_cycles = 1
-        cfg.puzzle_emb_len = 2
-        cfg.compile = False
-        cfg.dtype = None
-        cfg.block = recipe_block()
-        assert isinstance(cfg.block.ffn, SwiGLU.Config)
-        cfg.block.ffn.expansion = 1
-        cfg.block.ffn.round_to = 1
+        cfg = FilledRecursion.Config().update(tiny_recursion_config())
+        puzzle_emb = cfg.puzzle_emb = SparsePuzzleEmbedding.Config()
+        puzzle_emb.num_tokens = 2
         return cfg
 
     def hypothesis_model(self) -> HypothesisRecursion.Config:

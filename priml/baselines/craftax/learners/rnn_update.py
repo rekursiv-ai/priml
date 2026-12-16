@@ -132,9 +132,7 @@ class ShuffledTrajectories(ShuffledTransitions):
           metrics: None beyond the terms.
 
         """
-        # ``begin_epoch`` drew this epoch's shuffles before it.
         assert isinstance(self.order, Tensor)
-        # Pass by pass, each pass's shuffle cut in order into its minibatches.
         minibatches = self.order.reshape(-1, self.rows)
         return self.learn(step.model, step.optimizer, rollout, minibatches), {}
 
@@ -161,7 +159,7 @@ class ShuffledTrajectories(ShuffledTransitions):
         advantages, returns = self.trajectory_advantages(rollout)
         total = advantages.new_zeros(len(TorchPPO.Config.LOSS_NAMES))
         for chosen in minibatches:
-            optimizer.zero_grad(set_to_none=True)
+            optimizer.zero_grad()
             loss, losses = self.score_trajectories(
                 policy,
                 rollout,

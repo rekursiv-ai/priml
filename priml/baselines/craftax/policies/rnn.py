@@ -31,7 +31,6 @@ References:
 from __future__ import annotations
 
 from dataclasses import field
-from functools import partial
 from typing import Self, override
 
 from configgle import Fig
@@ -39,6 +38,10 @@ from torch import Tensor, nn
 
 import torch
 
+from priml.baselines.craftax.policies.actor_critic import (
+    orthogonal_linear,
+    refuse_feature,
+)
 from priml.math.custom_types import TensorFn
 from priml.model.linear import Linear
 from priml.model.swiglu import relu
@@ -66,22 +69,22 @@ class ActorCriticRNN(nn.Module):
         """Applied after the embedding and after every hidden head layer."""
 
         proj_in: Linear.Config = field(
-            default_factory=lambda: _orthogonal_linear(gain=2**0.5),
+            default_factory=lambda: orthogonal_linear(gain=2**0.5),
         )
         """The embedding, ``observation_size -> channels_hidden``."""
 
         proj_hidden: Linear.Config = field(
-            default_factory=lambda: _orthogonal_linear(gain=2**0.5),
+            default_factory=lambda: orthogonal_linear(gain=2**0.5),
         )
         """Each head's hidden layers, ``channels_hidden -> channels_hidden``."""
 
         proj_policy: Linear.Config = field(
-            default_factory=lambda: _orthogonal_linear(gain=0.01),
+            default_factory=lambda: orthogonal_linear(gain=0.01),
         )
         """The actor's output, ``channels_hidden -> num_actions``."""
 
         proj_value: Linear.Config = field(
-            default_factory=lambda: _orthogonal_linear(gain=1.0),
+            default_factory=lambda: orthogonal_linear(gain=1.0),
         )
         """The critic's output, ``channels_hidden -> 1``."""
 
@@ -188,7 +191,7 @@ class ActorCriticRNN(nn.Module):
           state: The next carry; ``carry`` if given.
 
         """
-        _refuse_feature(features)
+        refuse_feature(self, features)
         hidden = state[0]
         if episode_start is not None:
             hidden = _reset(hidden, episode_start)
@@ -226,7 +229,7 @@ class ActorCriticRNN(nn.Module):
 
         """
         del actions
-        _refuse_feature(features)
+        refuse_feature(self, features)
         embedded = self._embed(observations)
         hidden = state[0]
         states: list[Tensor] = []
@@ -243,8 +246,13 @@ class ActorCriticRNN(nn.Module):
 
     def _decode(self, state: Tensor) -> Tensor:
         """Return the fused row of logits and value for GRU states in any leading shape."""
-        logits = _run(self.actor, state, self.activation)
-        return torch.cat((logits, _run(self.critic, state, self.activation)), dim=-1)
+        return torch.cat(
+            (
+                _run(self.actor, state, self.activation),
+                _run(self.critic, state, self.activation),
+            ),
+            dim=-1,
+        )
 
 
 def _reset(state: Tensor, episode_start: Tensor) -> Tensor:
@@ -252,34 +260,20 @@ def _reset(state: Tensor, episode_start: Tensor) -> Tensor:
     return torch.where(episode_start[:, None] != 0, 0.0, state)
 
 
-def _refuse_feature(features: Tensor | None) -> None:
-    """Raise when a feature reaches the policy, which has nothing to read it with."""
-    if features is not None:
-        raise ValueError("ActorCriticRNN reads no feature")
-
-
-def _orthogonal_linear(*, gain: float) -> Linear.Config:
-    """Return a biased projection: orthogonal weights of ``gain``, zero biases."""
-    config = Linear.Config()
-    config.bias = True
-    config.init_weight = partial(nn.init.orthogonal_, gain=gain)
-    return config
-
-
-def _head(config: ActorCriticRNN.Config, *, output: Linear.Config) -> nn.ModuleList:
+def _head(
+    config: ActorCriticRNN.Config,
+    *,
+    output: Linear.Config,
+) -> nn.ModuleList[Linear]:
     """Build ``num_layers`` copies of ``proj_hidden``, then ``output``."""
     layers = [config.proj_hidden.copy_tree() for _ in range(config.num_layers)]
     layers.append(output.copy_tree())
     return nn.ModuleList(layer.make() for layer in layers)
 
 
-def _run(head: nn.ModuleList, state: Tensor, activation: TensorFn) -> Tensor:
+def _run(head: nn.ModuleList[Linear], state: Tensor, activation: TensorFn) -> Tensor:
     """Apply a head: ``activation`` after every layer but its output."""
-    layers: list[Linear] = []
-    for layer in head:
-        assert isinstance(layer, Linear)
-        layers.append(layer)
-    *hidden, output = layers
+    *hidden, output = head
     for layer in hidden:
         state = activation(layer(state))
     return output(state)

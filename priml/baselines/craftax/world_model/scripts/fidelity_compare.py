@@ -107,8 +107,8 @@ def compare(
 
     """
     reads: tuple[tuple[str, Callable[[Mapping[str, object]], object]], ...] = (
-        ("settings", _settings),
-        ("spans", _span_keys),
+        ("settings", lambda report: report["settings"]),
+        ("spans", lambda report: _spans(report)[0]),
         ("windows", _windows),
     )
     for other in others:
@@ -191,16 +191,6 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
 def _tag(report: Mapping[str, object]) -> str:
     """Return a report's provenance tag."""
     return str(from_plain(report["provenance"], dict[str, object])["tag"])
-
-
-def _settings(report: Mapping[str, object]) -> object:
-    """Return a report's settings."""
-    return report["settings"]
-
-
-def _span_keys(report: Mapping[str, object]) -> object:
-    """Return each span's episode, first target, and target count."""
-    return _spans(report)[0]
 
 
 def _spans(
@@ -330,14 +320,13 @@ def _dreams(
                 generator=generator,
             )
             diff = from_plain(entry["diff"], dict[str, object])
+            rates = {
+                "base": from_plain(entry["real"], dict[str, object])["value"],
+                "other": from_plain(entry["dream"], dict[str, object])["value"],
+                **{key: diff[key] for key in ("value", "low", "high")},
+            }
             entries[tag] = {
-                "base": _thousand(
-                    from_plain(entry["real"], dict[str, object])["value"],
-                ),
-                "other": _thousand(
-                    from_plain(entry["dream"], dict[str, object])["value"],
-                ),
-                **{key: _thousand(diff[key]) for key in ("value", "low", "high")},
+                **{key: 1_000 * from_plain(rate, float) for key, rate in rates.items()},
                 "p_value": entry["p_value"],
             }
         result[name] = entries
@@ -385,11 +374,6 @@ def _numbers(report: Mapping[str, object]) -> dict[str, float]:
     }
 
 
-def _thousand(value: object) -> float:
-    """Return a per-decision rate per 1,000 decisions."""
-    return 1_000 * from_plain(value, float)
-
-
 def _lines(tree: object, path: str = "") -> list[str]:
     """Return one line per comparison entry, under its slash-joined path."""
     if not isinstance(tree, dict):
@@ -400,7 +384,10 @@ def _lines(tree: object, path: str = "") -> list[str]:
         score = "" if z is None else f" z {from_plain(z, float):+.2f}"
         return [f"{path:<64} delta {from_plain(node['delta'], float):+.4g}{score}"]
     if "value" in node:
-        parts = [_number(node.get(key)) for key in ("value", "low", "high")]
+        parts = [
+            "n/a" if value is None else f"{from_plain(value, float):+.4g}"
+            for value in (node.get(key) for key in ("value", "low", "high"))
+        ]
         line = f"{path:<64} {parts[0]} [{parts[1]}, {parts[2]}]"
         if "lower" in node:
             line += f" lower {node['lower']}/{node['n']}"
@@ -410,11 +397,6 @@ def _lines(tree: object, path: str = "") -> list[str]:
         for key, value in node.items()
         for line in _lines(value, f"{path}/{key}" if path else key)
     ]
-
-
-def _number(value: object) -> str:
-    """Return a number with four significant digits, or n/a."""
-    return "n/a" if value is None else f"{from_plain(value, float):+.4g}"
 
 
 if __name__ == "__main__":

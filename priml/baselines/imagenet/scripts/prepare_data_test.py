@@ -41,7 +41,6 @@ def image_net(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     )
     for index, synset in enumerate(SYNSETS):
         (tmp_path / "train" / synset).mkdir(parents=True)
-        # Two images in the first class and one in each other: four in all.
         for image in range(2 if index == 0 else 1):
             (tmp_path / "train" / synset / f"{synset}_{image}.JPEG").touch()
     val = tmp_path / "val"

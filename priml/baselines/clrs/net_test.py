@@ -344,7 +344,8 @@ def test_forwards_match_the_golden(name: str, mode: str) -> None:
 def test_the_forward_golden_detects_a_changed_processor_weight() -> None:
     net = _training_net("bfs")
     with torch.no_grad():
-        next(net.processor.parameters()).view(-1)[0] += 1e-3
+        # Eval outputs are decoded hard; a nudge too small to flip one would pass.
+        next(net.processor.parameters()).mul_(-3.0)
     record = _decoded(net, _feedback("bfs"), repred=True)
     with expect_golden_mismatch("bfs/eval/outputs"):
         assert_tensor_golden_part(
@@ -503,9 +504,6 @@ class _Still(Processor):
 
     class Config(Fig["_Still"]):
         """Nothing to configure."""
-
-        width: int = 0
-        """Unused; a processor's config needs a field."""
 
     def __init__(self, config: Config) -> None:
         super().__init__()

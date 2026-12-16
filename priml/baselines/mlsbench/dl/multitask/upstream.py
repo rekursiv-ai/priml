@@ -27,7 +27,6 @@ import contextlib
 import io
 import sys
 
-from PIL import Image
 from torch import Tensor, nn
 from torch.utils import data
 from treekle import from_plain
@@ -48,7 +47,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
     from types import ModuleType
 
+    from PIL import Image
     from torch.utils.data import DataLoader
+
+    from priml.baselines.mlsbench.dl.vision.upstream import Lockstep
 
 PRISTINE: Final = Path(
     "harbor/tasks-docker/mls-bench__cv-multitask-loss/tests/meta/pristine"
@@ -61,9 +63,6 @@ EDITS: Final = Path("tasks/cv-multitask-loss/edits")
 
 EDITED: Final = ("uncertainty", "dwa", "pcgrad")
 """The published baselines, each named as its edit file and as its port's variant."""
-
-type Lockstep = tuple[dict[str, Tensor], list[dict[str, Tensor]]]
-"""A lockstep run's record and the model's whole state after each update."""
 
 
 class _Torchvision(Protocol):
@@ -325,11 +324,9 @@ def upstream_lockstep(
             inner,
             before_first=lambda loss_fine: report.extend(pin_shared(inner, loss_fine)),
         )
-        optimizer = torch.optim.SGD(
+        optimizer = upstream.sgd(
             list(model.parameters()) + list(inner.parameters()),
-            lr=trace.settings["lr"],
-            momentum=trace.settings["momentum"],
-            weight_decay=trace.settings["weight_decay"],
+            trace.settings,
         )
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer,
@@ -629,8 +626,7 @@ class _FakeCifar100:
         return len(self.media)
 
     def __getitem__(self, index: int) -> tuple[Tensor, int]:
-        pixels = self.media[index].permute(1, 2, 0).contiguous().numpy()
-        return self.transform(Image.fromarray(pixels)), int(self.label[index])
+        return self.transform(upstream.pil(self.media[index])), int(self.label[index])
 
 
 def _batch(media: Tensor, label: Tensor, label_coarse: Tensor) -> dict[str, Tensor]:

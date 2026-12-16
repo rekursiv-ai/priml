@@ -16,7 +16,7 @@ from priml.baselines.mlsbench.dl.residual.blocks import (
 from priml.baselines.mlsbench.dl.vision.model import BasicBlock, ResNet, sized_blocks
 from priml.baselines.mlsbench.dl.vision.reference import seeded
 from priml.cost import cost
-from priml.testing.devices import Unchecked, assert_forward_placed
+from priml.testing.devices import assert_forward_placed
 
 
 BATCH: Final = 2
@@ -125,7 +125,7 @@ def test_stochastic_depth_rejects_a_position_before_the_first_or_an_empty_schedu
     config = StochasticDepthBlock.Config(channels_in=3, channels_out=3)
     config.depth, config.num_layers = depth, num_layers
     with pytest.raises(ValueError, match=match):
-        config.finalize()
+        config.make()
 
 
 def placed(
@@ -220,8 +220,9 @@ def test_a_block_traces_and_makes_its_tensors_on_the_inputs_device(
 ) -> None:
     x = torch.randn(BATCH, config.channels_in, 4, 6, requires_grad=True)
     block = config.make()
-    assert cost(config, x).params == sum(p.numel() for p in block.parameters())
-    assert cost(config, x).params == params
+    assert (
+        cost(config, x).params == sum(p.numel() for p in block.parameters()) == params
+    )
     assert_forward_placed(block, x)
 
 
@@ -232,14 +233,7 @@ def test_stochastic_depth_traces_and_makes_its_tensors_on_the_inputs_device() ->
     x = torch.randn(BATCH, 3, 4, 6, requires_grad=True)
     owned = sum(p.numel() for p in config.make().parameters())
     assert cost(config, x).params == owned
-    assert_forward_placed(
-        config.make(),
-        x,
-        unchecked=Unchecked(
-            operation="aten::_local_scalar_dense",
-            reason="the survival draw is compared as a Python number",
-        ),
-    )
+    assert_forward_placed(config.make(), x)
 
     def run(module: torch.nn.Module, input: torch.Tensor) -> torch.Tensor:
         """Run the deterministic evaluation forward, which scales the branch."""

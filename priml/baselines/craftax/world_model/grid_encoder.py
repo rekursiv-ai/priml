@@ -152,7 +152,11 @@ def grid_encode(
     lead = slots.shape[:-2]
     x = (slots + params["slot_embedding"]).reshape(-1, *slots.shape[-2:])
     aux = x[:, cells:]
-    aux = aux + _swiglu(_norm(aux, params["aux.norm"], eps), params, "aux")
+    aux = aux + _swiglu(
+        functional.rms_norm(aux, (width,), params["aux.norm"], eps),
+        params,
+        "aux",
+    )
     blocks = len(params["film"]) // (2 * width)
     film = functional.linear(aux.mean(-2), params["film"])
     scale, shift = film.unflatten(-1, (blocks, 2, 1, 1, width)).unbind(2)
@@ -165,10 +169,15 @@ def grid_encode(
             padding=kernel.shape[-1] // 2,
             groups=width,
         ).permute(0, 2, 3, 1)
-        h = _norm(h, params[f"blocks.{index}.norm"], eps)
+        h = functional.rms_norm(h, (width,), params[f"blocks.{index}.norm"], eps)
         h = h * (1 + scale[:, index]) + shift[:, index]
         board = board + _swiglu(h, params, f"blocks.{index}")
-    memory = _norm(torch.cat([board.flatten(1, 2), aux], dim=1), params["final"], eps)
+    memory = functional.rms_norm(
+        torch.cat([board.flatten(1, 2), aux], dim=1),
+        (width,),
+        params["final"],
+        eps,
+    )
     keys = memory.unflatten(-1, (heads, -1))
     query = params["query"].unflatten(-1, (heads, -1))
     weights = torch.einsum("nshd,hd->nhs", keys, query) * cast(
@@ -176,7 +185,7 @@ def grid_encode(
         keys.shape[-1] ** -0.5,
     )
     pooled = torch.einsum("nhs,nshd->nhd", weights.softmax(-1), keys).flatten(-2)
-    pooled = _norm(pooled, params["pooled_norm"], eps)
+    pooled = functional.rms_norm(pooled, (width,), params["pooled_norm"], eps)
     return pooled.reshape(*lead, width), memory.reshape(*lead, -1, width)
 
 
@@ -191,11 +200,6 @@ def _mlp(width: int, hidden: int, *, kernel_size: int = 0) -> nn.ParameterDict:
         shape = (width, 1, kernel_size, kernel_size)
         weights["depthwise"] = nn.Parameter(torch.empty(shape))
     return nn.ParameterDict(weights)
-
-
-def _norm(x: Tensor, weight: Tensor, eps: float) -> Tensor:
-    """Return an affine RMSNorm over the last dimension."""
-    return functional.rms_norm(x, (x.shape[-1],), weight, eps)
 
 
 def _swiglu(x: Tensor, params: Mapping[str, Tensor], prefix: str) -> Tensor:

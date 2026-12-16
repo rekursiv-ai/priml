@@ -38,7 +38,9 @@ def _atom(
         return ring and size == ring_size_filled
 
     def property_value(name: str) -> str:
-        return _property(partial_charge, name)
+        if partial_charge is None or name != "_GasteigerCharge":
+            raise KeyError(name)
+        return partial_charge
 
     return cast(
         "Chem.Atom",
@@ -55,12 +57,6 @@ def _atom(
             GetProp=property_value,
         ),
     )
-
-
-def _property(value: str | None, name: str) -> str:
-    if value is None or name != "_GasteigerCharge":
-        raise KeyError(name)
-    return value
 
 
 @pytest.mark.parametrize(
@@ -464,7 +460,7 @@ def test_actual_graph_admission_and_failed_canonical_reparse(
     )
     monkeypatch.setattr(atomic_data, "Chem", chemistry)
     if case == "reparse":
-        with pytest.raises(ValueError, match="Expected parsed is not None"):
+        with pytest.raises(ValueError, match="reparse canonical SMILES 'canonical'"):
             atomic_data._graph_row("input", raw=False)
     else:
         assert atomic_data._graph_row("input", raw=False) == {

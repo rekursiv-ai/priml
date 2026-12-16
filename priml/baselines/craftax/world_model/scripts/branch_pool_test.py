@@ -79,8 +79,6 @@ def test_pool_holds_every_point_in_each_copy_shuffled_by_its_seed(
         == 0
     )
     a, b, c = (read_pool(tmp_path / f"{n}.jsonl") for n in "abc")
-    # Per episode: Troll entry at 1,000 and times at 1,500-2,500; Fire entry at
-    # 3,000 and time at 3,500. Six episodes, then the second copy.
     assert len(a) == 2 * 6 * 6
     assert a == b
     assert a != c

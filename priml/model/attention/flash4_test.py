@@ -9,8 +9,8 @@ import functools
 import math
 import sys
 
-from torch import Tensor
-from torch.utils.flop_counter import FlopCounterMode
+from torch import Tensor, nn
+from torch.utils.flop_counter import FlopCounterMode, sdpa_backward_flop_count
 
 import pytest
 import torch
@@ -27,7 +27,7 @@ from priml.model.attention.flash4 import (
 )
 from priml.model.attention.kernel import SdpaFused, SdpaVarlen
 from priml.model.attention.window import segment_mask
-from priml.testing.devices import assert_forward_placed
+from priml.testing.devices import MixedDeviceError, assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -75,7 +75,6 @@ def test_fa4_is_imported_when_a_kernel_is_built(
     monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", None)
     flash4._interface.cache_clear()
     assert type(config).__qualname__.split(".")[0] in config.pformat()
-    # The extra that installs FA4 is named, so a wheel install can act on it.
     with pytest.raises(Flash4UnavailableError, match=r"priml\[cuda\]"):
         config.make()
     flash4._interface.cache_clear()
@@ -123,7 +122,6 @@ def test_dense_windows_and_gradients_reach_fa4(
     output.sum().backward()
     for tensor, scale in zip((q, k, v), (1, 2, 3), strict=True):
         torch.testing.assert_close(tensor.grad, torch.full_like(tensor, scale))
-    # A window reaching the whole row is no window.
     history = None if window < 0 or window >= q.shape[1] else window
     assert fake_flash4.windows == [
         (None, None) if history is None else (history, 0),
@@ -277,8 +275,26 @@ def test_varlen_bounds_the_max_logit_by_its_log_normalizer() -> None:
     assert reference.max_logit is not None
     assert kernel.max_logit is not None
     exact, bound = float(reference.max_logit), float(kernel.max_logit)
-    # The longest segment has 4 keys.
     assert exact <= bound <= exact + math.log(4)
+
+    def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
+        *qkv, segments = inputs
+        return _run_varlen_on(module, tuple(qkv), cu_seqlens=segments)
+
+    assert_forward_placed(kernel, (q, k, v, cu_seqlens), run)
+
+
+@pytest.mark.usefixtures("fake_flash4")
+def test_varlen_refuses_segments_left_on_the_host() -> None:
+    """A ``cu_seqlens`` the caller never moved fails placement, as on a GPU."""
+    q, k, v = torch.randn(2, 8, 6, 4), torch.randn(2, 8, 3, 4), torch.randn(2, 8, 3, 4)
+    host_segments = torch.tensor(CU_SEQLENS, dtype=torch.int32)
+    with pytest.raises(MixedDeviceError, match="same device"):
+        assert_forward_placed(
+            Flash4Varlen.Config().make(),
+            (q, k, v),
+            functools.partial(_run_varlen_on, cu_seqlens=host_segments),
+        )
 
 
 @pytest.mark.compute_torch_compile
@@ -330,9 +346,9 @@ def test_a_traced_cost_counts_fa4s_products_both_ways() -> None:
     q, k, v = (torch.randn(2, 5, 3, 4, requires_grad=True) for _ in range(3))
     config = Flash4Attention.Config()
     table = cost(config, q, k, v)
-    products = 2 * (2 * 5 * 3) * 5 * (4 + 4)
-    assert table["flops", "primal", "matmul"].sum() == products
-    assert table["flops", "adjoint", "matmul"].sum() == 2 * products
+    rows = 2 * 5 * 3
+    assert table["flops", "primal", "matmul"].sum() == 2 * rows * 5 * (4 + 4)
+    assert table["flops", "adjoint", "matmul"].sum() == 2 * rows * 5 * (3 * 4 + 2 * 4)
     module = config.make()
     assert table.params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(module, (q, k, v))
@@ -347,7 +363,22 @@ def test_the_dense_flop_formula_counts_the_keys_a_window_reaches(
     q, k, v = (torch.randn(2, 5, 3, 4, requires_grad=True) for _ in range(3))
     with FlopCounterMode(display=False) as counter:
         Flash4Attention.Config().make()(q, k, v, window=window).sum().backward()
-    assert counter.get_total_flops() == 3 * 2 * (2 * 5 * 3) * keys * (4 + 4)
+    rows = 2 * 5 * 3
+    assert counter.get_total_flops() == 2 * rows * keys * ((4 + 4) + (3 * 4 + 2 * 4))
+
+
+@pytest.mark.usefixtures("fake_flash4")
+def test_the_backward_formula_matches_torchs_sdpa_backward_count() -> None:
+    """Unwindowed, FA4's backward is counted exactly as torch counts SDPA's."""
+    q, k, v = (torch.randn(2, 5, 3, 4, requires_grad=True) for _ in range(3))
+    with FlopCounterMode(display=False) as forward_only:
+        Flash4Attention.Config().make()(q, k, v, window=-1)
+    with FlopCounterMode(display=False) as both:
+        Flash4Attention.Config().make()(q, k, v, window=-1).sum().backward()
+    backward = both.get_total_flops() - forward_only.get_total_flops()
+    # SDPA's layout is [batch, heads, sequence, width]; FA4's puts heads third.
+    shape = (2, 3, 5, 4)
+    assert backward == sdpa_backward_flop_count(shape, shape, shape, shape)
 
 
 @pytest.mark.usefixtures("fake_flash4")
@@ -365,7 +396,8 @@ def test_the_varlen_flop_formula_bounds_each_segment_by_the_row(
             cu_seqlens=cu_seqlens,
             window=window,
         ).sum().backward()
-    assert counter.get_total_flops() == 3 * 2 * (2 * 8 * 6) * keys * (4 + 4)
+    rows = 2 * 8 * 6
+    assert counter.get_total_flops() == 2 * rows * keys * ((4 + 4) + (3 * 4 + 2 * 4))
 
 
 @FA4_WARNINGS
@@ -532,6 +564,20 @@ def _output_and_grads(
     return [out.detach(), *torch.autograd.grad(out, leaves, cotangent)]
 
 
+def _run_varlen_on(
+    module: nn.Module,
+    qkv: tuple[Tensor, ...],
+    *,
+    cu_seqlens: Tensor,
+) -> Tensor:
+    """Attend over ``q, k, v`` with the given segments, wherever they live."""
+    return cast(Flash4Varlen, module)(
+        *qkv,
+        cu_seqlens=cu_seqlens,
+        record_max_logit=True,
+    )
+
+
 def _fa4_dense(q: Tensor, k: Tensor, v: Tensor, *, window: int) -> Tensor:
     """Attend through FA4's own autograd; a window reaching the whole row is none."""
     whole = window < 0 or window >= q.shape[1]
@@ -583,7 +629,7 @@ def _assert_within_flash_attention_error(
             2 * (baseline - want).abs().max()
             + 2 * (want + 0.3 - 0.3 - want).abs().max(),
         )
-        assert error <= bound, f"error {error} exceeds {bound}"
+        assert error <= bound
 
 
 def _cuda_interface() -> flash4._Flash4Interface:
@@ -785,7 +831,7 @@ def _opaque_segment_attention(
     )
     mask = segment_mask(cu_seqlens, rows=1, length=len(q), window=window)[0]
     keys = k.repeat_interleave(q.shape[-2] // k.shape[-2], dim=-2)
-    logit_scale = float(cast(float, q.shape[-1] ** -0.5)) if scale is None else scale
+    logit_scale = cast(float, q.shape[-1] ** -0.5) if scale is None else scale
     scores = torch.einsum("qhd,khd->hqk", q, keys) * logit_scale
     lse = scores.masked_fill(~mask, float("-inf")).logsumexp(-1)
     return out[0].detach(), lse.detach()

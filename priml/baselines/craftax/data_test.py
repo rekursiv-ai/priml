@@ -15,24 +15,21 @@ from priml.baselines.craftax.game.state import LOG_DTYPE
 from priml.train.custom_types import TrainStepProtocol
 
 
-def _rollouts() -> CraftaxRollouts:
-    return CraftaxRollouts.Config().make()
-
-
 def test_the_cadence_ticks_once_per_training_step_without_end() -> None:
     """More than experiments.exp010's 15,258 epochs: ``max_steps`` ends a run."""
-    ticks = list(itertools.islice(_rollouts().train_dataloader(), 20_000))
+    ticks = list(
+        itertools.islice(CraftaxRollouts.Config().make().train_dataloader(), 20_000),
+    )
 
     assert len(ticks) == 20_000
     assert all(tick == {"valid_count": 1} for tick in ticks)
-    # Fresh dicts, so a consumer that edits one edits no other tick.
     assert ticks[0] is not ticks[1]
 
 
 def test_a_checkpoint_carries_the_pass_count_alone() -> None:
-    rollouts = _rollouts()
+    rollouts = CraftaxRollouts.Config().make()
     rollouts.timer_epoch.global_count = 3
-    resumed = _rollouts()
+    resumed = CraftaxRollouts.Config().make()
     resumed.load_state_dict(rollouts.state_dict())
 
     assert list(rollouts.state_dict()) == ["timer_epoch"]
@@ -66,7 +63,7 @@ class _Step:
 
 
 def test_an_eval_is_one_fresh_evaluation_played_and_closed() -> None:
-    rollouts = _rollouts()
+    rollouts = CraftaxRollouts.Config().make()
     step = _Step()
     rollouts.bind_step(cast(TrainStepProtocol, step))
 
@@ -81,8 +78,11 @@ def test_an_eval_is_one_fresh_evaluation_played_and_closed() -> None:
 
 
 def test_evaluation_without_a_bound_step_fails_loudly() -> None:
-    with pytest.raises(TypeError, match="make_evaluator"):
-        _rollouts().eval_dataloader()
+    with pytest.raises(
+        TypeError,
+        match=r"^evaluation requires a bound step with make_evaluator\(\)$",
+    ):
+        CraftaxRollouts.Config().make().eval_dataloader()
 
 
 if __name__ == "__main__":

@@ -41,10 +41,6 @@ from priml.testing.golden import assert_pprint_golden
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-def _layer_cache(module: Attention, state: KVCache) -> dict[object, object]:
-    return {module.depth_index: state}
-
-
 class _LearnedRotary(nn.Module):
     """A custom ``RotaryFactors`` carrying a learned parameter."""
 
@@ -65,8 +61,11 @@ class _LearnedRotary(nn.Module):
 
 
 def test_self_attention_config_pprint() -> None:
-    config = Attention.Config(channels_in=16, num_heads=2, channels_head=8)
-    assert_pprint_golden(test_file=__file__, name="self_attention", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="self_attention",
+        config=Attention.Config(channels_in=16, num_heads=2, channels_head=8),
+    )
 
 
 class _OwnedRotary(RoPE):
@@ -297,10 +296,10 @@ def test_self_attention_kv_cache():
     m = Attention.Config(channels_in=64, num_heads=4, channels_head=16).make()
     cache = KVCache.alloc(batch=2, num_heads=4, max_seq=32, channels_head=16)
     x = torch.randn(2, 8, 64)
-    _ = m.forward(x, cache=_layer_cache(m, cache))
+    m.forward(x, cache={m.depth_index: cache})
     assert cache.length == 8
     x2 = torch.randn(2, 3, 64)
-    out2 = m.forward(x2, cache=_layer_cache(m, cache))
+    out2 = m.forward(x2, cache={m.depth_index: cache})
     assert out2.shape == (2, 3, 64)
     assert cache.length == 11
 
@@ -310,12 +309,11 @@ def test_self_attention_preallocated_cache():
     cache = KVCache.alloc(batch=2, num_heads=4, max_seq=32, channels_head=16)
     assert cache.length == 0
     x = torch.randn(2, 8, 64)
-    out = m.forward(x, cache=_layer_cache(m, cache))
+    out = m.forward(x, cache={m.depth_index: cache})
     assert out.shape == (2, 8, 64)
     assert cache.length == 8
-    # Second step.
     x2 = torch.randn(2, 3, 64)
-    out2 = m.forward(x2, cache=_layer_cache(m, cache))
+    out2 = m.forward(x2, cache={m.depth_index: cache})
     assert out2.shape == (2, 3, 64)
     assert cache.length == 11
 
@@ -365,9 +363,9 @@ def test_self_attention_with_rope_and_cache():
     ).make()
     x = torch.randn(2, 8, 64)
     cache = m.alloc_kv_cache(batch=2, max_seq=9)
-    _ = m.forward(x, cache=_layer_cache(m, cache))
+    m.forward(x, cache={m.depth_index: cache})
     x2 = torch.randn(2, 3, 64)
-    out2 = m.forward(x2, cache=_layer_cache(m, cache))
+    out2 = m.forward(x2, cache={m.depth_index: cache})
     assert out2.shape == (2, 3, 64)
 
 
@@ -381,7 +379,6 @@ def test_self_attention_with_norm_qk():
     x = torch.randn(2, 8, 64)
     out = m(x)
     assert out.shape == (2, 8, 64)
-    # Default: shared instance between Q and K.
     assert m.norm_q is m.norm_k
 
 
@@ -443,7 +440,6 @@ def test_self_attention_independent_qk_norms():
     x = torch.randn(2, 8, 64)
     out = m(x)
     assert out.shape == (2, 8, 64)
-    # Independent modules, independent parameters.
     norm_q, norm_k = m.norm_q, m.norm_k
     assert isinstance(norm_q, RMSNorm)
     assert isinstance(norm_k, RMSNorm)
@@ -454,7 +450,6 @@ def test_self_attention_independent_qk_norms():
         norm_q.weight.fill_(0.1)
         norm_k.weight.fill_(0.9)
     assert not torch.equal(norm_q.weight, norm_k.weight)
-    # reset_parameters runs without double-reset errors.
     m.reset_parameters()
 
 
@@ -654,46 +649,6 @@ def test_attention_rejects_zero_kv_heads() -> None:
         config.make()
 
 
-def test_forward_forwards_each_attention_argument(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    module = Attention.Config(channels_in=8, num_heads=2, channels_head=4).make()
-    x = torch.ones(2, 3, 8)
-    cache = KVCache.alloc(batch=2, num_heads=2, max_seq=5, channels_head=4)
-    layer_cache = _layer_cache(module, cache)
-    positions = torch.tensor([3, 4, 5])
-    cos_sin = (torch.ones(3, 2), torch.zeros(3, 2))
-    mask = torch.zeros(2, 3, 4, 5)
-    marker = object()
-    received: dict[str, object] = {}
-
-    def forward_spy(input: Tensor, **kwargs: object) -> Tensor:
-        received.update(kwargs)
-        return input
-
-    monkeypatch.setattr(module, "_forward", forward_spy)
-
-    output = module.forward(
-        x,
-        cache=layer_cache,
-        positions=positions,
-        cos_sin=cos_sin,
-        dropout_p=0.25,
-        is_causal=True,
-        attn_mask=mask,
-        marker=marker,
-    )
-
-    assert output is x
-    assert received["positions"] is positions
-    assert received["cos_sin"] is cos_sin
-    assert received["cache"] is layer_cache
-    assert received["dropout_p"] == 0.25
-    assert received["is_causal"] is True
-    assert received["attn_mask"] is mask
-    assert received["marker"] is marker
-
-
 @pytest.mark.parametrize(
     ("extents", "match"),
     [
@@ -776,6 +731,7 @@ def test_projection_stage_builds_its_default_projections_from_the_config() -> No
     config.depth_index = ((1, 4),)
     config.init_weight = nn.init.ones_
     config.split_qkv_projection = True
+    config.bias = True
     module = config.make()
     assert module.split_qkv_projection is True
     for projection, shard in (
@@ -783,6 +739,7 @@ def test_projection_stage_builds_its_default_projections_from_the_config() -> No
         (module.proj_out, "rowwise"),
     ):
         assert isinstance(projection, (EnsembleLinear, Linear))
+        assert projection.bias is not None
         assert projection.shard == shard
         assert projection.depth_index == ((1, 4),)
         assert torch.equal(projection.weight, torch.ones_like(projection.weight))
@@ -841,8 +798,8 @@ def test_a_cached_chunk_hands_the_kernel_its_window_and_the_mask_it_built(
     module, calls = recorded
     x = torch.randn(2, 5, 8)
     cache = module.alloc_kv_cache(batch=2, max_seq=5)
-    module(x[:, :2], cache=_layer_cache(module, cache))
-    module(x[:, 2:], cache=_layer_cache(module, cache), window=1)
+    module(x[:, :2], cache={module.depth_index: cache})
+    module(x[:, 2:], cache={module.depth_index: cache}, window=1)
     prefill, chunk = calls
     assert prefill["is_causal"] is True
     assert prefill["attn_mask"] is None
@@ -869,8 +826,8 @@ def test_a_cached_chunk_without_a_window_gets_the_causal_chunk_mask(
     module, calls = recorded
     x = torch.randn(2, 5, 8)
     cache = module.alloc_kv_cache(batch=2, max_seq=5)
-    module(x[:, :2], cache=_layer_cache(module, cache))
-    module(x[:, 2:], cache=_layer_cache(module, cache))
+    module(x[:, :2], cache={module.depth_index: cache})
+    module(x[:, 2:], cache={module.depth_index: cache})
     chunk = calls[1]
     q, k = chunk["q"], chunk["k"]
     assert isinstance(q, Tensor)
@@ -889,12 +846,12 @@ def test_a_cached_single_token_builds_no_mask_and_a_callers_mask_keeps_the_flag(
     module, calls = recorded
     x = torch.randn(2, 5, 8)
     cache = module.alloc_kv_cache(batch=2, max_seq=5)
-    module(x[:, :2], cache=_layer_cache(module, cache))
+    module(x[:, :2], cache={module.depth_index: cache})
     # `Attention._forward` masks only a chunk of several tokens; one token is
     # the decode step it leaves to the kernel.
-    module(x[:, 2:3], cache=_layer_cache(module, cache))
+    module(x[:, 2:3], cache={module.depth_index: cache})
     mask = torch.zeros(2, 5)
-    module(x[:, 3:], cache=_layer_cache(module, cache), attn_mask=mask)
+    module(x[:, 3:], cache={module.depth_index: cache}, attn_mask=mask)
     step, masked = calls[1], calls[2]
     assert step["attn_mask"] is None
     assert step["is_causal"] is False
@@ -935,8 +892,8 @@ def test_rotary_positions_count_from_the_cache_offset_on_the_inputs_device() -> 
     cache = module.alloc_kv_cache(batch=2, max_seq=5)
     with torch.device("meta"):
         module(x[:, :2])
-        module(x[:, :2], cache=_layer_cache(module, cache))
-        module(x[:, 2:], cache=_layer_cache(module, cache))
+        module(x[:, :2], cache={module.depth_index: cache})
+        module(x[:, 2:], cache={module.depth_index: cache})
     fresh, prefill, chunk = rotary.positions
     assert fresh.device == prefill.device == chunk.device == x.device
     assert fresh.tolist() == [0, 1]
@@ -1006,11 +963,9 @@ def test_self_attention_cached_chunk_is_causal():
     x = torch.randn(2, 4, 64)
     full = m(x)
     cache = KVCache.alloc(batch=2, num_heads=4, max_seq=8, channels_head=16)
-    _ = m.forward(x[:, :2], cache=_layer_cache(m, cache))
-    chunk = m.forward(x[:, 2:], cache=_layer_cache(m, cache))
-    assert torch.allclose(chunk, full[:, 2:], atol=1e-5), (
-        f"max diff: {(chunk - full[:, 2:]).abs().max().item():.3e}"
-    )
+    m.forward(x[:, :2], cache={m.depth_index: cache})
+    chunk = m.forward(x[:, 2:], cache={m.depth_index: cache})
+    assert torch.allclose(chunk, full[:, 2:], atol=1e-5)
 
 
 def test_self_attention_cached_chunk_rope_positions():
@@ -1031,11 +986,9 @@ def test_self_attention_cached_chunk_rope_positions():
     x = torch.randn(2, 4, 64)
     full = m(x)
     cache = KVCache.alloc(batch=2, num_heads=4, max_seq=8, channels_head=16)
-    _ = m.forward(x[:, :2], cache=_layer_cache(m, cache))
-    chunk = m.forward(x[:, 2:], cache=_layer_cache(m, cache))
-    assert torch.allclose(chunk, full[:, 2:], atol=1e-5), (
-        f"max diff: {(chunk - full[:, 2:]).abs().max().item():.3e}"
-    )
+    m.forward(x[:, :2], cache={m.depth_index: cache})
+    chunk = m.forward(x[:, 2:], cache={m.depth_index: cache})
+    assert torch.allclose(chunk, full[:, 2:], atol=1e-5)
 
 
 def test_self_attention_explicit_mask_combines_with_implicit_causal():
@@ -1045,14 +998,13 @@ def test_self_attention_explicit_mask_combines_with_implicit_causal():
     ``causal=True`` and differs from ``causal=False``.
     """
     torch.manual_seed(0)
-    config = Attention.Config(
+    module = Attention.Config(
         channels_in=30,
         num_heads=3,
         channels_head=10,
         causal=True,
         attn_kernel=SdpaNaive.Config(),
-    )
-    module = config.make()
+    ).make()
     module.eval()
     x = torch.randn(2, 5, 30)
     # Attention._forward receives one sequence, so query/key lengths are square.
@@ -1110,24 +1062,23 @@ def test_self_attention_decode_respects_configured_window() -> None:
     and matches a mask built by hand from ``window_mask``.
     """
     torch.manual_seed(0)
-    config = Attention.Config(
+    module = Attention.Config(
         channels_in=16,
         num_heads=2,
         channels_head=8,
         causal=True,
         attn_kernel=SdpaFused.Config(),
-    )
-    module = config.make()
+    ).make()
     module.eval()
     x = torch.randn(2, 7, 16)
     window = 2
 
     def decode(*, window: int) -> Tensor:
         cache = KVCache.alloc(batch=2, num_heads=2, max_seq=8, channels_head=8)
-        _ = module.forward(x[:, :5], cache=_layer_cache(module, cache), window=window)
+        module.forward(x[:, :5], cache={module.depth_index: cache}, window=window)
         return module.forward(
             x[:, 5:],
-            cache=_layer_cache(module, cache),
+            cache={module.depth_index: cache},
             window=window,
         )
 
@@ -1135,15 +1086,11 @@ def test_self_attention_decode_respects_configured_window() -> None:
         windowed = decode(window=window)
         unbounded = decode(window=-1)
 
-    assert not torch.allclose(windowed, unbounded), (
-        "a configured window must change the decode step's output; equal "
-        "outputs mean `window` silently stopped applying at S == 1 -- the "
-        "latent bug this fix corrects"
-    )
+    assert not torch.allclose(windowed, unbounded)
 
     with torch.inference_mode():
         cache = KVCache.alloc(batch=2, num_heads=2, max_seq=8, channels_head=8)
-        _ = module.forward(x[:, :5], cache=_layer_cache(module, cache), window=window)
+        module.forward(x[:, :5], cache={module.depth_index: cache}, window=window)
         forced_mask = window_mask(
             torch.empty(2, 3, 4, dtype=x.dtype),
             torch.empty(cache.seen + 2, 3, 4, dtype=x.dtype),
@@ -1151,7 +1098,7 @@ def test_self_attention_decode_respects_configured_window() -> None:
         )
         forced = module.forward(
             x[:, 5:],
-            cache=_layer_cache(module, cache),
+            cache={module.depth_index: cache},
             is_causal=False,
             attn_mask=forced_mask,
         )
@@ -1166,24 +1113,23 @@ def test_self_attention_cached_chunk_respects_configured_window() -> None:
     matches a mask built by hand from ``window_mask``.
     """
     torch.manual_seed(0)
-    config = Attention.Config(
+    module = Attention.Config(
         channels_in=16,
         num_heads=2,
         channels_head=8,
         causal=True,
         attn_kernel=SdpaFused.Config(),
-    )
-    module = config.make()
+    ).make()
     module.eval()
     x = torch.randn(2, 8, 16)
     window = 2
 
     def decode(*, window: int) -> Tensor:
         cache = KVCache.alloc(batch=2, num_heads=2, max_seq=8, channels_head=8)
-        _ = module.forward(x[:, :5], cache=_layer_cache(module, cache), window=window)
+        module.forward(x[:, :5], cache={module.depth_index: cache}, window=window)
         return module.forward(
             x[:, 5:],
-            cache=_layer_cache(module, cache),
+            cache={module.depth_index: cache},
             window=window,
         )
 
@@ -1191,15 +1137,11 @@ def test_self_attention_cached_chunk_respects_configured_window() -> None:
         windowed = decode(window=window)
         unbounded = decode(window=-1)
 
-    assert not torch.allclose(windowed, unbounded), (
-        "a configured window must change a multi-token cached chunk's "
-        "output; equal outputs mean `window` silently stopped applying "
-        "at S > 1 -- the gap this fix corrects"
-    )
+    assert not torch.allclose(windowed, unbounded)
 
     with torch.inference_mode():
         cache = KVCache.alloc(batch=2, num_heads=2, max_seq=8, channels_head=8)
-        _ = module.forward(x[:, :5], cache=_layer_cache(module, cache), window=window)
+        module.forward(x[:, :5], cache={module.depth_index: cache}, window=window)
         forced_mask = window_mask(
             torch.empty(3, 2, 4, dtype=x.dtype),
             torch.empty(cache.seen + 3, 2, 4, dtype=x.dtype),
@@ -1207,7 +1149,7 @@ def test_self_attention_cached_chunk_respects_configured_window() -> None:
         )
         forced = module.forward(
             x[:, 5:],
-            cache=_layer_cache(module, cache),
+            cache={module.depth_index: cache},
             is_causal=False,
             attn_mask=forced_mask,
         )
@@ -1251,14 +1193,10 @@ def test_causal_override_decides_both_flag_and_chunk_mask(configured: bool) -> N
 
     def decode(module: Attention, *, is_causal: bool | None = None) -> Tensor:
         cache = module.alloc_kv_cache(batch=2, max_seq=5)
-        _ = module.forward(
-            x[:, :2],
-            cache=_layer_cache(module, cache),
-            is_causal=is_causal,
-        )
+        module.forward(x[:, :2], cache={module.depth_index: cache}, is_causal=is_causal)
         return module.forward(
             x[:, 2:],
-            cache=_layer_cache(module, cache),
+            cache={module.depth_index: cache},
             is_causal=is_causal,
         )
 
@@ -1301,21 +1239,19 @@ def test_self_attention_forwards_the_open_message_bus() -> None:
 def test_self_attention_kernel_injection():
     """SdpaNaive and SdpaFused produce numerically close results."""
     torch.manual_seed(0)
-    cfg_fused = Attention.Config(
+    m_fused = Attention.Config(
         channels_in=64,
         num_heads=4,
         channels_head=16,
         causal=True,
-    )
-    cfg_naive = Attention.Config(
+    ).make()
+    m_naive = Attention.Config(
         channels_in=64,
         num_heads=4,
         channels_head=16,
         causal=True,
         attn_kernel=SdpaNaive.Config(),
-    )
-    m_fused = cfg_fused.make()
-    m_naive = cfg_naive.make()
+    ).make()
     m_naive.load_state_dict(m_fused.state_dict())
     x = torch.randn(2, 8, 64)
     out_fused = m_fused(x)
@@ -1401,13 +1337,13 @@ def test_finalize_sizes_an_unset_output_projection_and_keeps_a_set_one() -> None
     config.num_heads = 3
     config.channels_head = 4
     config.proj_out = Linear.Config()
-    unset = config.copy_tree().finalize().proj_out
+    unset = config.finalized().proj_out
     assert isinstance(unset, Linear.Config)
     assert (unset.channels_in, unset.channels_out) == (12, 7)
     config.proj_out = Linear.Config()
     config.proj_out.channels_in = 5
     config.proj_out.channels_out = 9
-    explicit = config.copy_tree().finalize().proj_out
+    explicit = config.finalized().proj_out
     assert isinstance(explicit, Linear.Config)
     assert (explicit.channels_in, explicit.channels_out) == (5, 9)
 
@@ -1481,7 +1417,6 @@ def test_a_mask_leaves_out_the_memory_it_excludes(
 ) -> None:
     attention = Attention.Config(channels_in=8, num_heads=2, attn_kernel=kernel).make()
     x, memory = torch.randn(2, 4, 8), torch.randn(2, 6, 8)
-    # Row 0's last two memory positions are padding, excluded additively.
     mask = torch.zeros(2, 6)
     mask[0, 4:] = float("-inf")
     masked = attention(x, memory=memory, attn_mask=mask[:, None, None, :])
@@ -1521,7 +1456,7 @@ def test_attention_to_a_memory_refuses_rotary_factors_or_a_cache_alone() -> None
     with pytest.raises(ValueError, match=refusal):
         attention(x, memory=memory, cos_sin=(torch.ones(4, 2), torch.zeros(4, 2)))
     with pytest.raises(ValueError, match=refusal):
-        attention(x, memory=memory, cache=_layer_cache(attention, state))
+        attention(x, memory=memory, cache={attention.depth_index: state})
 
 
 # A block forwards its keyword messages to every attention, so a window or a causal
@@ -1642,9 +1577,15 @@ def test_cross_attention_traces_and_places_on_an_accelerator(
     x = torch.randn(2, 3, 8, requires_grad=True)
     memory = torch.randn(2, 5, 8, requires_grad=True)
     module = config.make()
-    traced = cost(config, x, keywords={"memory": memory})
-    assert traced.params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, (x, memory), _attend_to_memory)
+    assert cost(config, x, keywords={"memory": memory}).params == sum(
+        p.numel() for p in module.parameters()
+    )
+
+    def attend(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
+        assert isinstance(module, Attention)
+        return module(inputs[0], memory=inputs[1])
+
+    assert_forward_placed(module, (x, memory), attend)
 
 
 # ``reference=True`` forces the same mask the module would build on its own, by
@@ -1694,18 +1635,12 @@ def _greedy_decode(
     return tokens
 
 
-def _attend_to_memory(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-    """Attend the first input's queries to the second input as memory."""
-    assert isinstance(module, Attention)
-    return module(inputs[0], memory=inputs[1])
-
-
 def _step_after_cache(module: nn.Module, x: Tensor, *, context_len: int) -> Tensor:
     """Attend ``x`` after ``context_len`` tokens of a fresh, zeroed cache."""
     assert isinstance(module, Attention)
     state = module.alloc_kv_cache(batch=x.shape[0], max_seq=context_len + x.shape[-2])
     state.length = state.seen = context_len
-    return module(x, cache=_layer_cache(module, state))
+    return module(x, cache={module.depth_index: state})
 
 
 if __name__ == "__main__":

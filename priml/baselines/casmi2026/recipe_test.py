@@ -47,12 +47,10 @@ from priml.baselines.casmi2026.fusion import (
 )
 from priml.baselines.casmi2026.isolated import (
     ADMISSION_DIR,
-    DATASET_ROOT,
     ELEMENT_MASSES,
     IDENTITY_RDKIT,
     SIMULATOR_RDKIT,
     ReactionTable,
-    formula_vector,
     normalize_request,
 )
 from priml.baselines.casmi2026.isolated_test import _reaction_data_write
@@ -75,8 +73,6 @@ from priml.baselines.casmi2026.pubchem_test import write_pool
 from priml.baselines.casmi2026.recipe import (
     DEVICE_OWNERS,
     BaseList,
-    GenerationRequest,
-    HasBaseDir,
     ListBudget,
     MainAssets,
     MainResource,
@@ -90,8 +86,6 @@ from priml.baselines.casmi2026.recipe import (
     QueryDataset,
     RankedMain,
     RankedSecond,
-    RecipeInputs,
-    RecipePlan,
     RecipeResults,
     RerankedLists,
     SecondResource,
@@ -116,19 +110,6 @@ from priml.baselines.casmi2026.recipe import (
     tail_target,
     write_results,
 )
-from priml.baselines.casmi2026.scripts.recipe_plan import (
-    write_plan,
-    write_products,
-    write_reaction_inputs,
-)
-from priml.baselines.casmi2026.scripts.recipe_preparation import (
-    PlanningPreparation,
-    ProductPreparation,
-    RawProductPreparation,
-    prepare_product_requests,
-    prepare_raw_products,
-    prepare_requests,
-)
 from priml.baselines.casmi2026.second_engine import SecondAssets, SimulationRows
 from priml.baselines.casmi2026.second_engine_test import (
     engine_keys,
@@ -136,6 +117,7 @@ from priml.baselines.casmi2026.second_engine_test import (
     second_states,
 )
 from priml.baselines.casmi2026.simulators import (
+    DatasetRooted,
     GlacierBackend,
     GlacierScheduling,
     IceScheduling,
@@ -149,15 +131,7 @@ from priml.baselines.casmi2026.simulators_test import (
     _write,
     admission_rows,
 )
-from priml.baselines.casmi2026.testing import (
-    identity_rows,
-    retrieval_inputs,
-    write_identity,
-)
-
-
-if TYPE_CHECKING:
-    from priml.baselines.casmi2026.custom_types import ReactionRequest
+from priml.baselines.casmi2026.testing import retrieval_inputs, write_identity
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -174,13 +148,9 @@ if TYPE_CHECKING:
     )
     from priml.baselines.casmi2026.dreams import ModelViews
     from priml.baselines.casmi2026.fusion import GapGraphs
-    from priml.baselines.casmi2026.pubchem import PubChemGate
     from priml.baselines.casmi2026.recipe import (
-        ListBudget,
         MainRanker,
         PubChemRanker,
-        PublicationProvenance,
-        RecipeResults,
         ResultIdentities,
         SecondRanker,
     )
@@ -248,7 +218,6 @@ def test_main_shortlist_takes_unique_keys_then_permutes_pool_slots_by_popularity
     None
 ):
     popularity = np.array([0.0, 10.0, 20.0])
-    # Equal scores standardize to zero, so popularity alone orders the pool slots.
     flat = rank_main(
         engine_result(
             ("g", "p1", "p2"),
@@ -266,7 +235,6 @@ def test_main_shortlist_takes_unique_keys_then_permutes_pool_slots_by_popularity
     assert flat.smiles == ("g", "p2", "p1")
     assert flat.formulas == ("C0H0|gen", "C2H2", "C1H1")
     assert flat.scores == pytest.approx((0.0, 3.0, 1.5))
-    # Key k0 repeats; the limit of two keeps the best k0 and then k2.
     capped = rank_main(
         engine_result(
             ("a", "b", "c", "d"),
@@ -280,7 +248,6 @@ def test_main_shortlist_takes_unique_keys_then_permutes_pool_slots_by_popularity
     )
     assert capped.keys == ("k2", "k0")
     assert capped.smiles == ("d", "a")
-    # z-scores of 3 and 2 are +-1; the second row adds 0.15 * 20 popularity.
     assert capped.scores == pytest.approx((2.0, 1.0), abs=1e-8)
     for smiles in (("only",), ()):
         unchanged = rank_main(
@@ -302,7 +269,6 @@ def test_second_shortlist_recomputes_keys_retaining_the_first_empty_key() -> Non
     )
     ranked = rank_second(result, key=keys.__getitem__, prescreen=80, limit=40)
     assert ranked is not None
-    # The invalid structure has no key; the repeated methane key is skipped.
     assert ranked.smiles == ("*C", "C", "CC", "CCO")
     assert ranked.keys == ("", keys["C"], keys["CC"], keys["CCO"])
     limited = rank_second(result, key=keys.__getitem__, prescreen=80, limit=2)
@@ -971,7 +937,6 @@ def test_unions_order_molecules_by_library_evidence_and_gate_pubchem(
         budget=released_budget(),
         gate=released_gate(),
     )
-    # Ties at library maximum 0.2 keep encounter order.
     assert inputs.priority == ("bad", "m02", "m03", "m01")
     assert "bad" not in inputs.candidates
     for mid, values in inputs.candidates.items():
@@ -984,7 +949,6 @@ def test_unions_order_molecules_by_library_evidence_and_gate_pubchem(
         assert set(values) <= sources
     assert ("COCC" in inputs.candidates["m02"]) == (missing != "engine")
     assert ("m03" in inputs.candidates) == (missing != "pubchem")
-    # Only molecules below the library gate prepare PubChem formulas.
     for mid, row in inputs.proposals.items():
         if mid == "m01":
             assert "pc_form" not in row
@@ -1199,10 +1163,12 @@ class _Identity(TypedDict):
 
 def _gap_graph(groups: Sequence[tuple[str, int]]) -> GapGraph:
     """Weigh a three-atom chain's heavy atoms with their hydrogens."""
-    masses = ELEMENT_MASSES
     return GapGraph(
         weights=np.array(
-            [masses[symbol] + count * masses["H"] for symbol, count in groups],
+            [
+                ELEMENT_MASSES[symbol] + count * ELEMENT_MASSES["H"]
+                for symbol, count in groups
+            ],
         ),
         bonds=np.array([[0, 1], [1, 2]], np.int64),
         pieces=1,
@@ -1223,7 +1189,6 @@ class Prepared:
                 ("CCO", "LFQSCWFLJHTTHZ", (("C", 2), ("O", 1)), "C2H6O"),
                 ("COC", "LCGLNKUTAGEVQW", (("C", 2), ("O", 1)), "C2H6O"),
                 ("COCC", "XOBKSJJDNFUZPF", (("C", 3), ("O", 1)), "C3H8O"),
-                # Ethanol written backwards shares ethanol's identity.
                 ("OCC", "LFQSCWFLJHTTHZ", (("C", 2), ("O", 1)), "C2H6O"),
             )
         }
@@ -1401,7 +1366,6 @@ def assert_outer_publication(result: RecipeResults, output: Path) -> None:
         mid, listed = row.split(",")
         final = listed.split(";")
         assert final == list(result.submission[mid])
-        # No published list repeats a metric identity.
         identities = [prepared.identity(value) for value in final]
         assert len(set(identities)) == len(identities)
         assert set(final) <= sources[mid]
@@ -1492,7 +1456,7 @@ def test_a_processed_tail_without_audit_cannot_publish(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with pytest.raises(ValueError, match=r"^Expected audit is not None\.$"):
+    with pytest.raises(ValueError, match=r"^Safe tail skipped active molecule .+\.$"):
         replay_outputs(tmp_path, monkeypatch, case="no_tail_audit")
 
 
@@ -1693,7 +1657,7 @@ def test_gap_scores_skip_any_molecule_with_a_published_simulator_score() -> None
 def test_gap_scores_encode_every_spectrum_mode_as_plus_or_minus_one() -> None:
     gap = _Gap()
     gap.config = types.SimpleNamespace(max_spectra=4)
-    _ = _gap_inputs({}, {}, gap)
+    _gap_inputs({}, {}, gap)
     modes = [row["mode"] for row in gap.calls[0][0]]
     assert modes == [1, 1, -1, -1]
 
@@ -1702,7 +1666,7 @@ def test_gap_scores_reject_a_model_that_misses_a_candidate() -> None:
     gap = _Gap()
     gap.short = True
     with pytest.raises(ValueError, match=r"zip\(\) argument 2 is shorter"):
-        _ = _gap_inputs({}, {}, gap)
+        _gap_inputs({}, {}, gap)
 
 
 class _Gate:
@@ -1921,9 +1885,9 @@ class _Dreams:
     def __init__(self) -> None:
         self.targets: list[float] = []
 
-    def candidates(self, target: float) -> tuple[str, ...]:
+    def select(self, target: float) -> types.SimpleNamespace:
         self.targets.append(target)
-        return ("d1", "d2")
+        return types.SimpleNamespace(smiles=("d1", "d2"))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -2039,7 +2003,7 @@ def test_assemble_tail_prefers_overflow_then_main_tail_then_the_second_engine() 
 )
 def test_assemble_rejects_each_invalid_final_list_alone(final: list[str]) -> None:
     with pytest.raises(AssertionError, match=r"^Invalid final metric identities: a$"):
-        _ = _assemble(_Policy({"a": final}), _PAIR)
+        _assemble(_Policy({"a": final}), _PAIR)
 
 
 def test_assemble_accepts_a_final_list_exactly_at_the_published_length() -> None:
@@ -2049,16 +2013,16 @@ def test_assemble_accepts_a_final_list_exactly_at_the_published_length() -> None
 
 def test_assemble_requires_glacier_health_only_for_protonated_queries() -> None:
     with pytest.raises(AssertionError, match=r"^GLACIER stage is not complete: x$"):
-        _ = _assemble(_Policy({}), _PAIR, glacier_status="x")
+        _assemble(_Policy({}), _PAIR, glacier_status="x")
     got = _assemble(_Policy({}), _PAIR, adduct="[M-H]-", glacier_status="x")
     assert got.base_nonempty == 2
 
 
 def test_assemble_rejects_unhealthy_ice_and_base_errors() -> None:
     with pytest.raises(AssertionError, match=r"^ICE stage is not complete: x$"):
-        _ = _assemble(_Policy({}), _PAIR, ice_status="x")
+        _assemble(_Policy({}), _PAIR, ice_status="x")
     with pytest.raises(AssertionError, match=r"^Base inference errors: 1$"):
-        _ = _assemble(_Policy({}), _PAIR, base_errors=1)
+        _assemble(_Policy({}), _PAIR, base_errors=1)
 
 
 def test_main_missing_prepared_pool_is_an_error_at_read(tmp_path: Path) -> None:
@@ -2066,7 +2030,7 @@ def test_main_missing_prepared_pool_is_an_error_at_read(tmp_path: Path) -> None:
     config.pool_dir = tmp_path / "missing-pool"
     assets = config.make()
     with pytest.raises(FileNotFoundError, match="missing-pool"):
-        _ = assets.read()
+        assets.read()
 
 
 def test_complete_main_stage_is_lazy_ranks_and_releases_models(
@@ -2113,15 +2077,14 @@ def test_complete_main_stage_is_lazy_ranks_and_releases_models(
     resource.close()
     assert all(reference() is None for reference in references)
     with pytest.raises(RuntimeError, match=r"^Main resource is closed\.$"):
-        _ = resource.rank("closed", _resources_queries(), 100.0)
+        resource.rank("closed", _resources_queries(), 100.0)
 
 
 def test_main_data_reads_all_positions_and_casts_each_popularity_before_sum(
     main_assets: MainAssets.Config,
 ) -> None:
-    config = main_assets
     with torch.random.fork_rng(devices=[]):
-        inputs = config.make().read()
+        inputs = main_assets.make().read()
     assert inputs.families.pool is inputs.pool
     assert inputs.families.train_smiles == inputs.library.smiles
     assert inputs.train_fingerprints.shape == (3, 1)
@@ -2181,7 +2144,7 @@ def test_second_stage_reaches_native_index_models_and_accepts_empty_raw_key(
         )
         state["head.3.bias"] = torch.cat([state["head.3.bias"], torch.zeros(1)])
         torch.save({"model": state, "nbits": 8, "d": 8, "layers": 1}, path)
-        pin.sha256 = _seal(path)
+        pin.sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
     for path, width, group in (
         (Path(assets.own_training), 51, "S"),
         (Path(assets.pv_training), 31, "M"),
@@ -2212,7 +2175,7 @@ def test_second_stage_reaches_native_index_models_and_accepts_empty_raw_key(
     resource.close()
     assert all(reference() is None for reference in references)
     with pytest.raises(RuntimeError, match=r"^Second resource is closed\.$"):
-        _ = resource.rank("closed", ())
+        resource.rank("closed", ())
 
 
 @pytest.mark.parametrize(("limit", "weight", "count"), [(1, 0.15, 1), (60, 0.0, 2)])
@@ -2253,7 +2216,7 @@ def test_pubchem_stage_uses_both_v3_models_and_releases_them(tmp_path: Path) -> 
     assert resource._open is False
     assert all(reference() is None for reference in references)
     with pytest.raises(RuntimeError, match=r"^PubChem resource is closed\.$"):
-        _ = resource.rank("closed", ())
+        resource.rank("closed", ())
 
 
 def test_all_arm_constructors_are_io_free_and_close_before_first_rank() -> None:
@@ -2274,43 +2237,43 @@ def test_main_rejects_incomplete_sid_popularity_manifest_and_ranker_data(
     manifest = Path(config.manifest.path)
     config.manifest.sha256 = "0" * 64
     with pytest.raises(RuntimeError, match=r"hashes to"):
-        _ = config.make().read()
-    config.manifest.sha256 = _seal(manifest)
+        config.make().read()
+    config.manifest.sha256 = hashlib.sha256(manifest.read_bytes()).hexdigest()
     fingerprints = Path(config.fingerprints)
     # MainAssets.read requires uint8 rows with one byte for seven selected bits.
     np.save(fingerprints, np.zeros((3, 1), np.int8))
     with pytest.raises(TypeError, match=r"expected uint8, got int8\.$"):
-        _ = config.make().read()
+        config.make().read()
     # MainAssets.read pairs one packed row with each of the three training SIDs.
     np.save(fingerprints, np.zeros((2, 1), np.uint8))
     with pytest.raises(
         ValueError,
         match=r"^Main training fingerprints and structures differ from SID order\.$",
     ):
-        _ = config.make().read()
+        config.make().read()
     # MainAssets.read consumes the three-row, seven-bit packed training layout.
     np.save(fingerprints, np.zeros((3, 1), np.uint8))
     popularity = Path(config.popularity_dir)
     np.save(popularity / "pool_lsid.npy", np.zeros(3, np.int16))
     with pytest.raises(TypeError, match=r"expected floating, got int16\.$"):
-        _ = config.make().read()
+        config.make().read()
     np.save(popularity / "pool_lsid.npy", np.zeros(2, np.float16))
     with pytest.raises(
         ValueError,
         match=r"^Main popularity arrays differ from complete pool positions\.$",
     ):
-        _ = config.make().read()
+        config.make().read()
     np.save(popularity / "pool_lsid.npy", np.zeros(3, np.float16))
     text = ranker_texts()[0]
     names = list(RANKER_NAMES)
     rankers = Path(config.rankers.path)
     rankers.write_bytes(pickle.dumps({"features": names, "boosters": [text] * 3}))
-    config.rankers.sha256 = _seal(rankers)
+    config.rankers.sha256 = hashlib.sha256(rankers.read_bytes()).hexdigest()
     with pytest.raises(
         ValueError,
         match=r"^Main inference requires all four rankers\.$",
     ):
-        _ = config.make().read()
+        config.make().read()
 
 
 @pytest.mark.parametrize("second", [True, False])
@@ -2328,7 +2291,7 @@ def test_missing_secondary_inputs_fail_on_first_rank(
     config.assets.pool_dir = tmp_path / "missing"
     resource = config.make()
     with pytest.raises(FileNotFoundError, match="missing"):
-        _ = resource.rank("missing", ())
+        resource.rank("missing", ())
     resource.close()
 
 
@@ -2484,7 +2447,7 @@ def test_main_generation_keeps_fallback_pool_aliases_and_all_support_logs(
     text = "\n".join([*lines, "end of trees"])
     rankers = Path(assets.rankers.path)
     rankers.write_bytes(pickle.dumps({"features": names, "boosters": [text] * 4}))
-    assets.rankers.sha256 = _seal(rankers)
+    assets.rankers.sha256 = hashlib.sha256(rankers.read_bytes()).hexdigest()
     resource = config.make()
     with torch.random.fork_rng(devices=[]):
         ranked = resource.rank("generation", _resources_queries(), 100.0)
@@ -2551,7 +2514,7 @@ def _main_assets(directory: Path, *, banks: bool = True) -> MainAssets.Config:
     manifest = directory / "release.json"
     manifest.write_text(json_dumps({"fixture": "complete tiny resource release"}))
     config.manifest.path = manifest
-    config.manifest.sha256 = _seal(manifest)
+    config.manifest.sha256 = hashlib.sha256(manifest.read_bytes()).hexdigest()
     config.fingerprints = directory / "train_fp_sel.npy"
     config.pool_structures_dir = directory / "pool"
     config.train_structures_dir = directory / "train"
@@ -2701,7 +2664,9 @@ def _main_assets(directory: Path, *, banks: bool = True) -> MainAssets.Config:
     Path(config.priors.path).write_bytes(
         pickle.dumps({"glob": 0.2, "tf": {}, "env": {1: {}, 2: {}, 3: {}}}),
     )
-    config.priors.sha256 = _seal(Path(config.priors.path))
+    config.priors.sha256 = hashlib.sha256(
+        Path(config.priors.path).read_bytes(),
+    ).hexdigest()
     stage_a = pipeline_stage_a()
     arrays: dict[str, NDArray[np.generic]] = {"alpha": np.array(stage_a.alpha)}
     chains: list[NDArray[np.object_]] = []
@@ -2714,23 +2679,25 @@ def _main_assets(directory: Path, *, banks: bool = True) -> MainAssets.Config:
     arrays["chains"] = np.array(chains, dtype=object)
     config.stage_a.path = directory / "stageA.npz"
     np.savez(Path(config.stage_a.path), allow_pickle=True, **arrays)
-    config.stage_a.sha256 = _seal(Path(config.stage_a.path))
+    config.stage_a.sha256 = hashlib.sha256(
+        Path(config.stage_a.path).read_bytes(),
+    ).hexdigest()
     config.stage_b.path = directory / "stageB.txt"
     Path(config.stage_b.path).write_text(pipeline_stage_b())
-    config.stage_b.sha256 = _seal(Path(config.stage_b.path))
+    config.stage_b.sha256 = hashlib.sha256(
+        Path(config.stage_b.path).read_bytes(),
+    ).hexdigest()
     config.rankers.path = directory / "rankers.pkl"
     Path(config.rankers.path).write_bytes(
         pickle.dumps({"features": list(RANKER_NAMES), "boosters": ranker_texts()}),
     )
-    config.rankers.sha256 = _seal(Path(config.rankers.path))
+    config.rankers.sha256 = hashlib.sha256(
+        Path(config.rankers.path).read_bytes(),
+    ).hexdigest()
     if banks:
         config.bank = save_bank(directory, [0])
         config.views_bank = save_bank(directory, [0])
     return config
-
-
-def _seal(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 class _ViewOptions(TypedDict, total=False):
@@ -3126,7 +3093,6 @@ def test_complete_stages_all_publications_caches_order_and_stops(
             config.asset_seals = {asset: hashlib.sha256(asset.read_bytes()).hexdigest()}
             result = config.make().run(_molecules(), publish=boundary.publish)
             results[case] = result
-            # The stage opens with every admitted candidate unscored and ends on its map.
             assert all(
                 value is None
                 for row in boundary.publications[0].values()
@@ -3281,7 +3247,7 @@ def test_declared_root_and_device_reach_every_resource_and_pinned_checkpoint(
         resolved.ice,
         resolved.glacier,
     ):
-        owners = [match.config for match in traverse(resource, HasBaseDir)]
+        owners = [match.config for match in traverse(resource, DatasetRooted)]
         assert owners
         assert all(owner.base_dir == dataset for owner in owners)
         paths = [match.config for match in traverse(resource, Path)]
@@ -3634,590 +3600,6 @@ class _Missing:
     def standardize(self, smiles: str) -> str | None:
         del smiles
         raise KeyError("missing")
-
-
-_SCRIPTS_DIR: Final = _CWD / "scripts"
-
-
-# recipe_plan_test.py.
-def test_complete_tables_vectors_duplicate_windows_and_byte_receipt_without_rdkit(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setitem(sys.modules, "rdkit", None)
-    _, pool, _ = retrieval_inputs()
-    request: ReactionRequest = {"smiles": "parent", "delta": 14.0}
-    header = normalize_request(request)
-    plan = RecipePlan(
-        reactions=(
-            GenerationRequest(
-                molecule_id="q",
-                sid=2,
-                similarity=0.5,
-                target=100.0,
-                header=header,
-            ),
-        ),
-        pubchem=(WindowRequest(molecule_id="q", row=5, smiles=" pc "),) * 2,
-        dreams=(WindowRequest(molecule_id="r", row=4, smiles="dream"),),
-    )
-    original = tmp_path / "provided"
-    original.write_bytes(b"complete input bytes")
-    output = tmp_path / "requests"
-    vectors = np.array([[2, 6, 0, 1, 0, 0, 0, 0, 0, 0], [-1] * 10, [0] * 10], np.int16)
-    write_plan(
-        plan,
-        pool=pool,
-        train_smiles=("train0", "bad", "zero"),
-        train_formula=vectors,
-        output=output,
-        inputs=[original],
-    )
-    assert parquet.read_table(output / "reaction-requests.parquet").to_pylist() == [
-        dict(header),
-    ]
-    assert parquet.read_table(output / "generation.parquet").to_pylist() == [
-        {
-            "molecule_id": "q",
-            "request": 0,
-            "sid": 2,
-            "similarity": 0.5,
-            "target": 100.0,
-        },
-    ]
-    assert parquet.read_table(output / "analog-pool.parquet").to_pylist() == [
-        {"smiles": smiles, "formula": formula}
-        for smiles, formula in zip(pool.smiles, pool.formulas, strict=True)
-    ]
-    training = parquet.read_table(output / "analog-train.parquet")
-    assert training.column("sid").to_pylist() == [0, 1, 2]
-    assert training.column("smiles").to_pylist() == ["train0", "bad", "zero"]
-    formulas = from_plain(training.column("formula").to_pylist(), list[str | None])
-    np.testing.assert_array_equal(
-        np.stack([formula_vector(formula) for formula in formulas]),
-        vectors,
-    )
-    assert (
-        parquet.read_table(output / "pubchem-requests.parquet").to_pylist()
-        == [{"molecule_id": "q", "row": 5, "smiles": " pc "}] * 2
-    )
-    assert parquet.read_table(output / "dreams-requests.parquet").to_pylist() == [
-        {"molecule_id": "r", "row": 4, "smiles": "dream"},
-    ]
-    _receipt(output, source=original, count=6)
-    with pytest.raises(FileExistsError):
-        write_plan(
-            plan,
-            pool=pool,
-            train_smiles=("a", "b", "c"),
-            train_formula=vectors,
-            output=output,
-            inputs=[original],
-        )
-    with pytest.raises(
-        ValueError,
-        match=r"^Training formula vectors differ from complete SID rows\.$",
-    ):
-        write_plan(
-            plan,
-            pool=pool,
-            train_smiles=("a",),
-            train_formula=vectors,
-            output=tmp_path / "bad-shape",
-            inputs=[original],
-        )
-    assert not (tmp_path / "bad-shape").exists()
-    with pytest.raises(
-        ValueError,
-        match=r"^Request output contains a protected input\.$",
-    ):
-        write_plan(
-            plan,
-            pool=pool,
-            train_smiles=("a", "b", "c"),
-            train_formula=vectors,
-            output=tmp_path,
-            inputs=[original],
-        )
-
-
-class _Formulas:
-    def formula(self, smiles: str) -> str:
-        return {"raw": "raw", "standard": "C2H6O", "invalid": "invalid"}[smiles]
-
-
-def test_every_raw_proposal_and_final_request_including_empty_tables(
-    tmp_path: Path,
-) -> None:
-    source = tmp_path / "source"
-    source.mkdir()
-    requests: list[ReactionRequest] = [
-        {"smiles": "parent", "delta": 14.0},
-        {"smiles": "empty", "delta": 0},
-    ]
-    parquet.write_table(
-        Table.from_pylist([normalize_request(row) for row in requests]),
-        source / "requests.parquet",
-    )
-    rows: list[dict[str, object]] = [
-        {
-            "input_smiles": "parent",
-            "products": ["raw", "invalid", "raw"],
-            "plans": [[0], [], [1, 0]],
-            "matches": [],
-            "applications": "all",
-        },
-        {
-            "input_smiles": "empty",
-            "products": [],
-            "plans": [],
-            "matches": [],
-            "applications": "zero",
-        },
-    ]
-    parquet.write_table(Table.from_pylist(rows), source / "results.parquet")
-    parquet.write_table(
-        Table.from_pydict({"name": ["methyl_O", "dehexose2"]}),
-        source / "rules.parquet",
-    )
-    (source / "manifest.json").write_text(
-        json_dumps(
-            {"format_version": 1, "rdkit": IDENTITY_RDKIT, "default_products": 60},
-        ),
-    )
-    inputs = sorted(source.iterdir())
-    reactions = ReactionTable(source)
-    output = tmp_path / "raw"
-    write_reaction_inputs(reactions, output=output, inputs=inputs)
-    assert parquet.read_table(output / "raw-products.parquet").to_pylist() == [
-        {
-            "smiles": "raw",
-            "request": 0,
-            "position": 0,
-            "parent_smiles": "parent",
-            "combo": "methyl_O",
-        },
-        {
-            "smiles": "invalid",
-            "request": 0,
-            "position": 1,
-            "parent_smiles": "parent",
-            "combo": None,
-        },
-        {
-            "smiles": "raw",
-            "request": 0,
-            "position": 2,
-            "parent_smiles": "parent",
-            "combo": "dehexose2+methyl_O",
-        },
-    ]
-    _receipt(output, source=inputs[0], count=1)
-    records = RecipeInputs(
-        generated=("raw", "standard", "invalid", "raw"),
-        candidates=("pool", "parent", " raw ", "raw"),
-        derivations=(
-            PriorRequest(
-                parent_smiles="parent",
-                combo="methyl_O",
-                max_first=32,
-                max_second=16,
-                max_mols=24,
-            ),
-        )
-        * 2,
-    )
-    final = tmp_path / "final"
-    write_products(records, chemistry=_Formulas(), output=final, inputs=inputs)
-    assert parquet.read_table(final / "generated-requests.parquet").to_pylist() == [
-        {"smiles": value, "formula": _Formulas().formula(value)}
-        for value in records.generated
-    ]
-    assert parquet.read_table(final / "candidate-requests.parquet").column(
-        "smiles",
-    ).to_pylist() == list(records.candidates)
-    assert (
-        parquet.read_table(final / "derivation-requests.parquet").to_pylist()
-        == [
-            {
-                "parent_smiles": "parent",
-                "combo": "methyl_O",
-                "max_first": 32,
-                "max_second": 16,
-                "max_mols": 24,
-            },
-        ]
-        * 2
-    )
-    _receipt(final, source=inputs[0], count=3)
-    empty = tmp_path / "empty"
-    write_products(
-        RecipeInputs(generated=(), candidates=(), derivations=()),
-        chemistry=_Formulas(),
-        output=empty,
-        inputs=[],
-    )
-    for name in ("generated", "candidate", "derivation"):
-        assert parquet.read_table(empty / f"{name}-requests.parquet").num_rows == 0
-    with pytest.raises(KeyError, match=r"^'missing'$"):
-        write_products(
-            RecipeInputs(generated=("missing",), candidates=(), derivations=()),
-            chemistry=_Formulas(),
-            output=tmp_path / "missing",
-            inputs=[],
-        )
-    assert not (tmp_path / "missing/manifest.json").exists()
-
-
-def _receipt(directory: Path, *, source: Path, count: int) -> None:
-    manifest = json_loads((directory / "manifest.json").read_text(), dict[str, object])
-    assert manifest["format_version"] == 1
-    assert manifest["implementation"] == "independent Priml preparation requests"
-    inputs = from_plain(manifest["inputs"], dict[str, str])
-    assert (
-        inputs[str(source.resolve())] == hashlib.sha256(source.read_bytes()).hexdigest()
-    )
-    files = from_plain(manifest["files"], dict[str, str])
-    assert len(files) == count
-    for name, digest in files.items():
-        assert digest == hashlib.sha256((directory / name).read_bytes()).hexdigest()
-    generator = from_plain(manifest["generator"], dict[str, str])
-    package = _SCRIPTS_DIR.parent
-    for name, digest in generator.items():
-        assert digest == hashlib.sha256((package / name).read_bytes()).hexdigest()
-    assert "recipe.py" in generator
-    assert "scripts/recipe_plan.py" in generator
-
-
-# recipe_preparation_test.py.
-_RECIPE_PREPARATION_BASELINE: Final = _SCRIPTS_DIR.parent
-
-
-def test_launcher_factories_are_pure_and_preserve_complete_public_budgets() -> None:
-    config = prepare_requests().copy_tree().finalize()
-    assert config.max_spectra == 16
-    assert config.retrieval.n_analog == 100
-    assert config.generator.parents == 6
-    assert config.generator.min_similarity == 0.3
-    assert config.generator.total == 150
-    assert config.generator.per_parent == 60
-    assert config.generator.application_budget == 800
-    assert config.generator.stage_parents == 24
-    assert config.generator.first_products == 32
-    assert config.generator.later_products == 16
-    assert config.generator.max_steps == 2
-    assert isinstance(prepare_raw_products(), RawProductPreparation.Config)
-    assert isinstance(prepare_product_requests(), ProductPreparation.Config)
-
-
-def test_job_directories_resolve_beneath_the_dataset_root_and_agree() -> None:
-    root = Path(DATASET_ROOT)
-    planning = PlanningPreparation.Config().copy_tree().finalize()
-    raw = RawProductPreparation.Config().copy_tree().finalize()
-    product = ProductPreparation.Config().copy_tree().finalize()
-    assert planning.base_dir == raw.base_dir == product.base_dir == DATASET_ROOT
-    assert planning.queries == root / (
-        "inputs/enveda-CASMI26-molecule-id-mass-spectra/test.parquet"
-    )
-    assert planning.library == root / "training/work"
-    assert planning.dreams is None
-    assert planning.output == product.plan
-    assert planning.output == root / "native-chemistry/preparation/requests"
-    assert raw.reactions == product.reactions == root / "native-chemistry/reactions"
-    assert product.identities == root / "native-chemistry/identities"
-    assert product.output == root / "native-chemistry/preparation/products"
-    explicit = PlanningPreparation.Config()
-    explicit.dreams = "inputs/dreams"
-    assert explicit.copy_tree().finalize().dreams == root / "inputs/dreams"
-
-
-def test_planning_job_uses_native_library_and_all_declared_data_without_rdkit(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setitem(sys.modules, "rdkit", None)
-    config = _planning(tmp_path)
-    job = config.make()
-    job.run()
-    headers = parquet.read_table(
-        Path(config.output) / "reaction-requests.parquet",
-    ).to_pylist()
-    assert len(headers) == 1
-    assert headers[0]["max_products"] == 60
-    assert headers[0]["application_budget"] == 800
-    windows = from_plain(
-        parquet.read_table(Path(config.output) / "dreams-requests.parquet").to_pylist(),
-        list[WindowRequest],
-    )
-    assert windows == [WindowRequest(molecule_id="q", row=0, smiles="first-dream")]
-    pc = from_plain(
-        parquet.read_table(Path(config.output) / "pubchem-requests.parquet")
-        .column("smiles")
-        .to_pylist(),
-        list[str],
-    )
-    assert pc == [" CCO ", "CCO"]
-    manifest = json_loads(
-        (Path(config.output) / "manifest.json").read_text(),
-        dict[str, object],
-    )
-    inputs = from_plain(manifest["inputs"], dict[str, str])
-    assert str(Path(config.queries).resolve()) in inputs
-    assert str(Path(config.train_formula).resolve()) in inputs
-    assert config.dreams is not None
-    assert str((Path(config.dreams) / "dreams_np_mass.npy").resolve()) in inputs
-    with pytest.raises(FileExistsError):
-        job.run()
-    with pytest.raises(
-        ValueError,
-        match=r"^PlanningPreparation accepts configuration fields only\.$",
-    ):
-        job.run("--truncate")
-    config.output = tmp_path / "no-optional"
-    config.dreams = None
-    config.make().run()
-    assert (
-        parquet.read_table(Path(config.output) / "dreams-requests.parquet").num_rows
-        == 0
-    )
-
-
-def test_raw_product_job_retains_all_paths_and_refuses_passthrough(
-    tmp_path: Path,
-) -> None:
-    source, _ = _reactions(tmp_path)
-    config = RawProductPreparation.Config()
-    config.base_dir = None
-    config.reactions = source
-    config.output = tmp_path / "raw"
-    job = config.make()
-    job.run()
-    rows = parquet.read_table(Path(config.output) / "raw-products.parquet")
-    assert rows.num_rows == 2
-    assert rows.column("position").to_pylist() == [0, 1]
-    assert rows.column("combo").to_pylist() == ["methyl_O", "methyl_O"]
-    with pytest.raises(FileExistsError):
-        job.run()
-    with pytest.raises(
-        ValueError,
-        match=r"^RawProductPreparation accepts configuration fields only\.$",
-    ):
-        job.run("--truncate")
-
-
-def test_product_job_joins_complete_sid_pool_proposal_and_window_coverage(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setitem(sys.modules, "rdkit", None)
-    source, raw = _reactions(tmp_path)
-    config = ProductPreparation.Config()
-    config.base_dir = None
-    config.reactions = source
-    config.identities = tmp_path / "identity"
-    config.identities.mkdir()
-    write_identity(config.identities)
-    config.pool_metadata = tmp_path / "pool.parquet"
-    config.training = tmp_path / "train.parquet"
-    config.second_metadata = tmp_path / "second.parquet"
-    config.plan = tmp_path / "plan"
-    config.plan.mkdir()
-    config.output = tmp_path / "products"
-    parquet.write_table(
-        Table.from_pydict({"smiles": ["pool", "pool"]}),
-        config.pool_metadata,
-    )
-    parquet.write_table(
-        Table.from_pydict({"sid": [1, 0], "smiles": ["sid1", "sid0"]}),
-        config.training,
-    )
-    parquet.write_table(
-        Table.from_pydict({"smiles": ["second"]}),
-        config.second_metadata,
-    )
-    for name, values in (("pubchem", [" pc ", " pc "]), ("dreams", ["dream"])):
-        parquet.write_table(
-            Table.from_pydict(
-                {
-                    "molecule_id": ["q"] * len(values),
-                    "row": list(range(len(values))),
-                    "smiles": values,
-                },
-            ),
-            config.plan / f"{name}-requests.parquet",
-        )
-    job = config.make()
-    job.run()
-    chemistry = IdentityTable.Config(working_dir=config.identities).make()
-    generated = (raw, chemistry.standardize(raw)) * 2
-    assert None not in generated
-    assert parquet.read_table(
-        Path(config.output) / "generated-requests.parquet",
-    ).column("smiles").to_pylist() == list(generated)
-    requests = (
-        parquet.read_table(Path(config.output) / "candidate-requests.parquet")
-        .column("smiles")
-        .to_pylist()
-    )
-    prefix = [
-        "pool",
-        "pool",
-        "sid0",
-        "sid1",
-        "second",
-        *generated,
-        " pc ",
-        " pc ",
-        "dream",
-        "parent",
-        "CCO",
-    ]
-    assert requests == prefix + [str(value).strip() for value in prefix]
-    assert (
-        parquet.read_table(
-            Path(config.output) / "derivation-requests.parquet",
-        ).to_pylist()
-        == [
-            {
-                "parent_smiles": "parent",
-                "combo": "methyl_O",
-                "max_first": 32,
-                "max_second": 16,
-                "max_mols": 24,
-            },
-        ]
-        * 2
-    )
-    with pytest.raises(FileExistsError):
-        job.run()
-    with pytest.raises(
-        ValueError,
-        match=r"^ProductPreparation accepts configuration fields only\.$",
-    ):
-        job.run("--truncate")
-
-
-def _planning(root: Path) -> PlanningPreparation.Config:
-    config = PlanningPreparation.Config()
-    config.base_dir = None
-    config.queries = root / "test.parquet"
-    config.library = root / "data"
-    config.library.mkdir()
-    config.pool = config.library
-    config.pubchem = root / "pc"
-    config.pubchem.mkdir()
-    config.train_formula = root / "train_fvec.npy"
-    config.output = root / "requests"
-    config.retrieval.n_analog = 2
-    config.generator.parents = 1
-    library, pool, _ = retrieval_inputs()
-    for name, values in (
-        ("spec_off", library.offsets),
-        ("spec_mz", library.mz),
-        ("spec_it", library.intensity),
-        ("pool_fp", pool.packed),
-        ("fp_bits", pool.bits),
-        ("pool_frag_off", pool.fragment_offsets),
-        ("pool_frag_mass", pool.fragment_mass),
-    ):
-        np.save(config.library / f"{name}.npy", values)
-    parquet.write_table(
-        Table.from_pydict(
-            {
-                "sid": list(range(len(library.smiles))),
-                "smiles": library.smiles,
-                "key": library.keys,
-                "mass": library.structure_mass,
-            },
-        ),
-        config.library / "train_structs.parquet",
-    )
-    parquet.write_table(
-        Table.from_pydict(
-            {
-                "sid": library.sid,
-                "lib": library.library,
-                "mode": library.mode,
-                "instr": library.instrument,
-                "adduct_ix": library.adduct,
-                "precursor_mz": library.precursor,
-                "n_clean": library.peak_count,
-            },
-        ),
-        config.library / "spec_meta.parquet",
-    )
-    parquet.write_table(
-        Table.from_pydict(
-            {
-                "mass": pool.mass,
-                "key": pool.keys,
-                "smiles": pool.smiles,
-                "formula": pool.formulas,
-                "n_heavy": pool.heavy_atoms,
-                "src": pool.source,
-                "train_sid": pool.train_sid,
-            },
-        ),
-        config.pool / "pool_meta.parquet",
-    )
-    np.save(config.train_formula, np.ones((len(library.smiles), 10), np.int16))
-    query: QueryRow = {
-        "molecule_id": "q",
-        "spectrum_id": "s",
-        "precursor_mz": 101.00727645217,
-        "adduct": "[M+H]+",
-        "ionization_mode": "positive",
-        "collision_energy_ev": None,
-        "collision_energy_orig_units": None,
-        "collision_energy_orig": None,
-        "instrument_type": None,
-        "ms2_mzs": [20, 30, 40],
-        "ms2_normalized_intensities": [1, 2, 3],
-    }
-    parquet.write_table(Table.from_pylist([query]), config.queries)
-    np.save(config.pubchem / "pc_mass.npy", np.array([100, 100], np.float64))
-    text = [b" CCO ", b"CCO"]
-    np.save(
-        config.pubchem / "pc_off.npy",
-        np.concatenate([[0], np.cumsum([len(value) for value in text])]).astype(
-            np.int64,
-        ),
-    )
-    np.save(config.pubchem / "pc_smiles.npy", np.frombuffer(b"".join(text), np.uint8))
-    config.dreams = root / "optional"
-    config.dreams.mkdir()
-    np.save(config.dreams / "dreams_np_mass.npy", np.array([100], np.float64))
-    np.save(config.dreams / "dreams_np_smiles.npy", np.array(["first-dream"]))
-    return config
-
-
-def _reactions(root: Path) -> tuple[Path, str]:
-    source = root / "reactions"
-    source.mkdir()
-    raw = identity_rows()[0]["smiles"]
-    request: ReactionRequest = {"smiles": "parent", "delta": 14.0}
-    parquet.write_table(
-        Table.from_pylist([normalize_request(request)]),
-        source / "requests.parquet",
-    )
-    row: dict[str, object] = {
-        "input_smiles": "parent",
-        "products": [raw, raw],
-        "plans": [[0], [0]],
-        "matches": [],
-        "applications": "all",
-    }
-    parquet.write_table(Table.from_pylist([row]), source / "results.parquet")
-    parquet.write_table(
-        Table.from_pydict({"name": ["methyl_O"]}),
-        source / "rules.parquet",
-    )
-    (source / "manifest.json").write_text(
-        json_dumps(
-            {"format_version": 1, "rdkit": IDENTITY_RDKIT, "default_products": 60},
-        ),
-    )
-    return source, raw
 
 
 if __name__ == "__main__":

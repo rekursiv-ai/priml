@@ -322,7 +322,6 @@ def test_run_dispatches_bucket_and_chunk_kernels(
 
 
 def test_matches_dense_product_with_an_empty_row() -> None:
-    # [[1, 2], [0, 0], [3, 0]] @ [5, 7].
     matrix = CsrMatrix(
         torch.tensor([0, 2, 2, 3], dtype=torch.int32),
         torch.tensor([0, 1, 0], dtype=torch.int32),

@@ -169,8 +169,11 @@ def test_transpose_zero_output_fan_in_preserves_native_empty_draws() -> None:
 
 
 def test_conv1d_config_pprint() -> None:
-    config = Conv1d.Config(2, channels_out=3)
-    assert_pprint_golden(test_file=__file__, name="conv1d", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="conv1d",
+        config=Conv1d.Config(2, channels_out=3),
+    )
 
 
 def test_conv1d_bfb() -> None:
@@ -184,8 +187,7 @@ def test_conv1d_bfb() -> None:
 
 
 def test_conv2d_config_pprint() -> None:
-    config = Conv2d.Config(2, 3)
-    assert_pprint_golden(test_file=__file__, name="conv2d", config=config)
+    assert_pprint_golden(test_file=__file__, name="conv2d", config=Conv2d.Config(2, 3))
 
 
 def test_conv2d_bfb() -> None:
@@ -199,8 +201,7 @@ def test_conv2d_bfb() -> None:
 
 
 def test_conv3d_config_pprint() -> None:
-    config = Conv3d.Config(2, 3)
-    assert_pprint_golden(test_file=__file__, name="conv3d", config=config)
+    assert_pprint_golden(test_file=__file__, name="conv3d", config=Conv3d.Config(2, 3))
 
 
 def test_conv3d_bfb() -> None:
@@ -297,18 +298,14 @@ def test_transpose_output_grid_defaults_to_zero_output_padding() -> None:
 
 
 def test_conv_output_grid_applies_tuple_geometry_per_axis() -> None:
-    """Apply tuple geometry with floor((size + 2*pad - dil*(kernel-1)-1)/stride)+1.
-
-    These axes yield outputs 3 and 9.
-    """
-    output_grid = conv_output_grid(
+    """Apply tuple geometry with floor((size + 2*pad - dil*(kernel-1)-1)/stride)+1."""
+    assert conv_output_grid(
         (7, 11),
         kernel_size=(2, 3),
         stride=(2, 1),
         padding=(0, 1),
         dilation=(1, 2),
-    )
-    assert output_grid == (3, 9)
+    ) == (3, 9)
 
 
 def test_sequence_conv1d_crops_to_input_sequence_length() -> None:
@@ -327,10 +324,9 @@ def test_sequence_conv1d_crops_to_input_sequence_length() -> None:
 
 
 def test_sequence_conv1d_rejects_a_convolution_shorter_than_the_input() -> None:
-    config = SequenceConv1d.Config(
+    module = SequenceConv1d.Config(
         conv=Conv1d.Config(3, channels_out=4, kernel_size=3, padding="valid"),
-    )
-    module = config.make()
+    ).make()
     inputs = torch.randn(2, 4, 3)
 
     with pytest.raises(
@@ -440,7 +436,7 @@ def test_sequence_conv1d_traces_and_follows_its_input_device() -> None:
     config.conv.kernel_size = 2
     config.conv.padding = 1
     config.conv.bias = True
-    module = config.copy_tree().finalize().make()
+    module = config.make()
     sequence = torch.randn(2, 5, 3, requires_grad=True)
     assert cost(config, sequence).params == 4 * 3 * 2 + 4
     assert_forward_placed(module, sequence)
@@ -477,8 +473,7 @@ def test_sequence_conv1d_treats_only_minus_one_as_an_unset_child_width(
 
 
 def test_conv1d_channels_infer():
-    cfg = Conv1d.Config(channels_in=3).finalize()
-    assert cfg.channels_out == 3
+    assert Conv1d.Config(channels_in=3).finalize().channels_out == 3
 
 
 def test_conv1d_depthwise_group_sentinel_uses_finalized_width() -> None:
@@ -503,8 +498,7 @@ def test_conv2d():
 
 
 def test_conv2d_channels_infer():
-    cfg = Conv2d.Config(channels_out=16).finalize()
-    assert cfg.channels_in == 16
+    assert Conv2d.Config(channels_out=16).finalize().channels_in == 16
 
 
 def test_conv3d():
@@ -514,8 +508,7 @@ def test_conv3d():
 
 
 def test_conv3d_channels_infer():
-    cfg = Conv3d.Config(channels_in=3).finalize()
-    assert cfg.channels_out == 3
+    assert Conv3d.Config(channels_in=3).finalize().channels_out == 3
 
 
 def test_conv_forward_accepts_messages_and_rejects_positional_extras():
@@ -701,7 +694,7 @@ def test_convolution_traces_and_follows_its_input_device(
     config: Conv1d.Config | Conv2d.Config | Conv3d.Config,
     shape: tuple[int, ...],
 ) -> None:
-    module = config.copy_tree().finalize().make()
+    module = config.make()
     image = torch.randn(*shape, requires_grad=True)
     assert cost(config, image).params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(module, image)
@@ -724,8 +717,8 @@ def test_convolution_geometry_traces_and_follows_its_input_device(
     config.channels_out = 6
     config.groups = groups
     config.stride, config.padding, config.dilation = geometry
-    module = config.copy_tree().finalize().make()
-    image = torch.randn(2, 4, *((7,) * ndim), requires_grad=True)
+    module = config.make()
+    image = torch.randn(2, 4, *(5, 7, 9)[:ndim], requires_grad=True)
     assert cost(config, image).params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(module, image)
 

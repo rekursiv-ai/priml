@@ -18,7 +18,6 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.math.custom_types import TensorFn
 from priml.model.passthrough import attribute_target
 
 
@@ -29,7 +28,6 @@ if TYPE_CHECKING:
 
 
 __all__ = [
-    "ActivationFn",
     "AttentionKernel",
     "CachedAttention",
     "ChannelsHead",
@@ -156,14 +154,6 @@ ShardStyle = Literal["colwise", "rowwise", "vocab"]
 The styles themselves; a slot that may decline to shard spells that
 ``ShardStyle | None``, so absence reads where it is declared rather than being
 folded into the name. ``get_args`` therefore yields exactly the real styles.
-"""
-
-type ActivationFn = Makeable[nn.Module | TensorFn] | TensorFn
-"""An activation: a config that builds one, or a plain ``Tensor -> Tensor``.
-
-A bare ``nn.Module`` is deliberately not an arm: ``Module.__call__`` is untyped,
-so a Module is not statically a :data:`TensorFn` and admitting it would make
-every ``self.act(x)`` infer ``Any``. Pass a Module through a ``Makeable``.
 """
 
 

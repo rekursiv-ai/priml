@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import logging
 import sys
 
 import pytest
@@ -19,14 +20,24 @@ if TYPE_CHECKING:
 def test_prepare_command_routes_explicit_paths(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     calls: list[tuple[Path, Path]] = []
+    configured: list[dict[str, object]] = []
 
     def record(source: Path, *, destination: Path) -> StagedData:
         calls.append((source, destination))
-        return StagedData(directory=destination, train_wells=("a",), test_wells=("b",))
+        return StagedData(
+            directory=destination,
+            train_wells=("a", "b"),
+            test_wells=("c", "d", "e"),
+        )
+
+    def configure(**kwargs: object) -> None:
+        configured.append(kwargs)
 
     monkeypatch.setattr(prepare_data, "stage_data", record)
+    monkeypatch.setattr(logging, "basicConfig", configure)
     source = tmp_path / "source"
     destination = tmp_path / "staged"
     monkeypatch.setattr(
@@ -34,19 +45,29 @@ def test_prepare_command_routes_explicit_paths(
         "argv",
         ["prepare_data", "--source", str(source), "--directory", str(destination)],
     )
-    assert prepare_data.main() == 0
+    with caplog.at_level(logging.INFO, logger=prepare_data.__name__):
+        assert prepare_data.main() == 0
     assert calls == [(source, destination)]
+    assert configured == [{"level": logging.INFO, "format": "%(message)s"}]
+    assert caplog.messages == [
+        f"Staged 2 training wells and 3 visible test wells at {destination}.",
+    ]
 
 
+@pytest.mark.parametrize("documented", [False, True])
 def test_prepare_help_contains_description(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    documented: bool,
 ) -> None:
+    if not documented:
+        monkeypatch.setattr(prepare_data, "__doc__", None)
     monkeypatch.setattr(sys, "argv", ["prepare_data", "--help"])
     with pytest.raises(SystemExit, match="0"):
         prepare_data.main()
     text = capsys.readouterr().out
-    assert "Stage the real ROGII CSV release" in text
+    assert ("Stage the real ROGII CSV release" in text) is documented
+    assert ("The destination must not already exist." in text) is documented
     assert "exec uv" not in text
 
 
@@ -80,7 +101,6 @@ def test_staging_copies_each_pair_and_maps_each_training_well(tmp_path: Path) ->
         "train/w2__typewell.csv",
         "train_png_typewell_map.csv",
     ]
-    # Each centroid is the mean of the cells it has: X of 1 and 3, Y of 10 alone.
     assert (staged.directory / "train_png_typewell_map.csv").read_text() == (
         "well_id,horizontal_avg_X,horizontal_avg_Y\n"
         "w1,2.000000,10.000000\n"

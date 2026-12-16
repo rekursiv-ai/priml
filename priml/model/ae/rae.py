@@ -249,7 +249,6 @@ class Encoder(nn.Module):
         grid = math.isqrt(num_positions)
         channels = tokens.shape[-1]
         table = self.position_embeddings[:, 1:].reshape(1, grid, grid, channels)
-        dtype = table.dtype
         # HF resizes in float32 whatever the table's dtype, with antialiasing.
         resized = functional.interpolate(
             table.permute(0, 3, 1, 2).to(torch.float32),
@@ -257,7 +256,7 @@ class Encoder(nn.Module):
             mode="bicubic",
             align_corners=False,
             antialias=True,
-        ).to(dtype)
+        ).to(table.dtype)
         resized = resized.permute(0, 2, 3, 1).view(1, -1, channels)
         return torch.cat((cls_position.unsqueeze(0), resized), dim=1)
 
@@ -578,8 +577,7 @@ class RAE(nn.Module):
                 revision=decoder_revision,
             ),
         )
-        config = cls.Config(encoder=encoder_config, decoder=decoder_config)
-        return config.make()
+        return cls.Config(encoder=encoder_config, decoder=decoder_config).make()
 
     @override
     def train(self, mode: bool = True) -> Self:
@@ -650,19 +648,6 @@ class RAE(nn.Module):
         tokens = flat.flatten(2).transpose(1, 2)
         pixels = self.decoder(tokens) * self.pixel_std + self.pixel_mean
         return pixels.clamp(0, 1).reshape(*z.shape[:-3], *pixels.shape[1:])
-
-
-def rae_dinov2_base() -> RAE.Config:
-    """Return the published DINOv2-B (registers) RAE, the :class:`RAE.Config` defaults.
-
-    References:
-      https://github.com/bytetriper/RAE/blob/a4d18c4db766419cbe7cb8c02cd9f7ceb0ec9041/configs/stage1/pretrained/DINOv2-B.yaml
-
-    Returns:
-      config: Encoder, ``ViTXL_n08`` decoder, and ImageNet latent statistics.
-
-    """
-    return RAE.Config()
 
 
 def remap_encoder_state_dict(state: Mapping[str, Tensor]) -> dict[str, Tensor]:
@@ -812,12 +797,11 @@ class _Attention(nn.Module):
 
     def _heads(self, projected: Tensor) -> Tensor:
         """Split ``[N, T, C]`` into ``[N, heads, T, channels_head]``."""
-        split = projected.view(
+        return projected.view(
             *projected.shape[:-1],
             self.num_heads,
             self.channels_head,
-        )
-        return split.transpose(1, 2)
+        ).transpose(1, 2)
 
 
 class _Block(nn.Module):

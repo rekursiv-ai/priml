@@ -101,7 +101,6 @@ class SampledMinimum:
             explore = torch.rand(n, device=device, generator=generator) < self.prob
             minimum = torch.where(
                 explore,
-                # randint's high is exclusive: this samples [2, max_steps].
                 torch.randint(
                     2,
                     max_steps + 1,

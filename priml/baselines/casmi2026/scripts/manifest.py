@@ -62,5 +62,4 @@ def write_manifest(destination: Path, manifest: Mapping[str, object]) -> None:
       manifest: Plain header fields, including input and generator digests.
 
     """
-    text = json_dumps(manifest, indent=2) + "\n"
-    _ = (destination / "manifest.json").write_text(text)
+    (destination / "manifest.json").write_text(json_dumps(manifest, indent=2) + "\n")

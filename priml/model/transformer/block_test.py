@@ -2,8 +2,7 @@ r"""Tests for ``TransformerBlock``, including bit-for-bit golden coverage.
 
 Regenerate after an intentional numeric change::
 
-    uv --quiet run --frozen pytest \ --regenerate-b4b
-        priml/model/transformer/block_test.py
+    uv --quiet run --frozen pytest priml/model/transformer/block_test.py --regenerate-b4b
 
 Run through ``pytest``: the priml ``conftest.py`` sets ``MKL_CBWR`` and caps
 math threads before torch imports. Minting from bare Python skips that setup.
@@ -192,7 +191,6 @@ def test_an_uncached_call_sends_no_cache_to_a_mixer_without_one(
 
     output = model(x, marker="forwarded")
 
-    # Each marker adds its value; both orders land on the same affine map.
     torch.testing.assert_close(output, 4 * x + 24)
 
 
@@ -391,7 +389,7 @@ def test_transformer_block_preserves_explicit_child_configuration() -> None:
         ffn=SwiGLU.Config(shard="rowwise", depth_index=((1, 2),)),
     )
 
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalized()
 
     assert isinstance(finalized.norm1, RMSNorm.Config)
     assert finalized.norm1.channels_in == 7
@@ -444,7 +442,7 @@ def test_block_checkpoint_wraps_under_grad():
     with patch("priml.model.transformer.block.torch_checkpoint", spy):
         out = m(x)
         out.sum().backward()
-    assert spy.call_count > 0, "checkpoint=True did not checkpoint during training"
+    assert spy.call_count > 0
 
 
 # The harness stores the randomized state_dict, so the golden's size is the parameter

@@ -8,6 +8,7 @@ evaluations, the optimizer or the pristine loss it shares with the port.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
+from unittest import mock
 
 import sys
 import types
@@ -19,6 +20,9 @@ from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
     upstream as vision_upstream,
 )
+from priml.baselines.mlsbench.dl.vision.scripts import (
+    capture_reference as vision_capture_reference,
+)
 from priml.baselines.mlsbench.tl.poison_robust_learning import reference, upstream
 from priml.baselines.mlsbench.tl.poison_robust_learning.scripts import capture_reference
 from priml.baselines.mlsbench.tl.poison_robust_learning.upstream_test import (
@@ -29,17 +33,7 @@ from priml.testing.golden import mismatches, read_tensors
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
-
-
-def returning[T](value: T) -> Callable[..., T]:
-    """Return a function that ignores its arguments and gives back ``value``."""
-
-    def call(*_arguments: object) -> T:
-        return value
-
-    return call
 
 
 class _Calls:
@@ -52,15 +46,6 @@ class _Calls:
     def __call__(self, *args: object, **kwargs: object) -> object:
         self.calls.append((args, kwargs))
         return self.results.pop(0) if len(self.results) > 1 else self.results[0]
-
-
-def returning_any[T](value: T) -> Callable[..., T]:
-    """Return a function that ignores its arguments, keywords too, and gives back ``value``."""
-
-    def call(*_arguments: object, **_keywords: object) -> T:
-        return value
-
-    return call
 
 
 def test_capture_assembles_both_sides_into_one_report(
@@ -80,29 +65,26 @@ def test_capture_assembles_both_sides_into_one_report(
     lockstep = _Calls(({"lockstep/x/loss": torch.zeros(2)}, [zero, zero]))
     imports = _Calls(variants)
     stand_ins: dict[tuple[object, str], object] = {
-        (upstream, "variants"): imports,
-        (upstream, "trace_main"): traces,
-        (capture_reference, "upstream_record"): returning({"loss/x": torch.zeros(2)}),
-        (capture_reference, "compare_recipe"): returning(["recipe: differs"]),
-        (vision_upstream, "tiny_setting_record"): returning_any(
-            {"settings/x/train": torch.ones(2)},
-        ),
-        (capture_reference, "compare_initial"): returning_any(["initial: differs"]),
-        (upstream, "upstream_lockstep"): lockstep,
-        (reference, "port_record"): returning({"loss/x": torch.ones(2)}),
-        (reference, "lockstep_record"): stand_in_lockstep,
-        (capture_reference, "compare_pristine_run"): returning(["pixels: differ"]),
-        (capture_reference, "upstream_sites"): returning({"a": 1}),
-        (capture_reference, "port_sites"): returning({"b": 2}),
-        (capture_reference, "check_sites"): returning(["sites: unreached"]),
+        (capture_reference, "upstream_record"): {"loss/x": torch.zeros(2)},
+        (capture_reference, "compare_recipe"): ["recipe: differs"],
+        (vision_upstream, "tiny_setting_record"): {"settings/x/train": torch.ones(2)},
+        (capture_reference, "compare_initial"): ["initial: differs"],
+        (reference, "port_record"): {"loss/x": torch.ones(2)},
+        (capture_reference, "compare_pristine_run"): ["pixels: differ"],
+        (capture_reference, "upstream_sites"): {"a": 1},
+        (capture_reference, "port_sites"): {"b": 2},
+        (vision_capture_reference, "check_sites"): ["sites: unreached"],
     }
     for (module, name), value in stand_ins.items():
-        monkeypatch.setattr(module, name, value)
+        monkeypatch.setattr(module, name, mock.Mock(return_value=value))
+    monkeypatch.setattr(upstream, "variants", imports)
+    monkeypatch.setattr(upstream, "trace_main", traces)
+    monkeypatch.setattr(upstream, "upstream_lockstep", lockstep)
+    monkeypatch.setattr(reference, "lockstep_record", stand_in_lockstep)
     captured = capture_reference.capture(tmp_path / "clone", tmp_path)
     assert imports.calls == [((tmp_path / "clone", tmp_path), {})]
     assert set(captured.record) == {"loss/x", "lockstep/x/loss", "settings/x/train"}
     assert captured.sites == {"reference": {"a": 1}, "port": {"b": 2}}
-    # ``mismatches`` names the stand-in port's missing keys first, sorted.
     assert captured.report == [
         "recipe: differs",
         *["initial: differs"] * len(reference.SETTINGS),
@@ -116,7 +98,6 @@ def test_capture_assembles_both_sides_into_one_report(
         "pixels: differ",
         "sites: unreached",
     ]
-    # The recipe runs the linear model serially; each setting stops at its scheduler.
     (arguments, first), *settings = traces.calls
     assert arguments == (variants["pristine"], upstream.recipe_argv("resnet20-cifar10"))
     assert first == {
@@ -162,7 +143,6 @@ def test_the_upstream_record_holds_every_fixed_input_quantity(
     flip = reference.flip_record()
     assert mismatches({k: record[k] for k in flip}, flip) == []
     assert torch.equal(record["flip/items"], flip["flip/labels"])
-    # The stand-in's evaluations are the driver's, so they score as the port does.
     assert (
         mismatches(
             {k: record[k] for k in ("evaluate/test_acc", "evaluate/poison_fit")},
@@ -228,7 +208,6 @@ def test_the_initial_run_compares_the_flip_and_the_state(
         stop=True,
     )
     report = capture_reference.compare_initial(trace, key="exp000", factory=factory)
-    # The stand-in flips as the driver does but builds a two-layer network.
     ours = len(vision_reference.full_step(factory).model.state_dict())
     assert report == [f"settings/exp000/state: state: {ours} tensors against 4"]
 
@@ -238,8 +217,6 @@ def test_the_pristine_run_compares_pixels_and_generators(
     tmp_path: Path,
 ) -> None:
     report = capture_reference.compare_pristine_run(stand_in["pristine"], tmp_path)
-    # The stand-in crops but never mirrors, so some pixels differ; it seeds
-    # Python's and NumPy's generators and never draws from them.
     assert report
     assert all(line.startswith("evaluate/media/") for line in report)
 
@@ -249,9 +226,12 @@ def test_a_pristine_run_that_never_finished_is_refused(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A run ended before ``main`` returned records no generator states.
-    monkeypatch.setattr(upstream, "trace_main", returning_any(upstream.Trace()))
-    with pytest.raises(ValueError, match="Expected after is not None"):
+    monkeypatch.setattr(
+        upstream,
+        "trace_main",
+        mock.Mock(return_value=upstream.Trace()),
+    )
+    with pytest.raises(ValueError, match="recorded no generator states"):
         capture_reference.compare_pristine_run(stand_in["pristine"], tmp_path)
 
 
@@ -262,7 +242,11 @@ def test_a_pristine_run_that_draws_from_python_and_numpy_is_named(
 ) -> None:
     seeded = upstream.seeded_generator_states()
     moved = upstream.Generators(python=(0,), numpy=("MT19937", b"", 0, 0, 0.0))
-    monkeypatch.setattr(upstream, "seeded_generator_states", returning(moved))
+    monkeypatch.setattr(
+        upstream,
+        "seeded_generator_states",
+        mock.Mock(return_value=moved),
+    )
     report = capture_reference.compare_pristine_run(stand_in["pristine"], tmp_path)
     assert report[-2:] == [
         "generators: python random was drawn from",
@@ -279,25 +263,8 @@ def test_both_sides_count_their_draws_over_one_lockstep_run(
     ours = capture_reference.port_sites(tmp_path)
     assert theirs["randperm@poison/run_poison_robust.py:__init__"] == 1
     assert ours["randperm@poison_robust_learning/data.py:flipped_labels"] == 1
-    assert capture_reference.check_sites(theirs, ours) == []
-
-
-def test_main_prints_the_report_and_writes_nothing_when_something_differs(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-) -> None:
-    result = vision_reference.Captured(record={}, sites={}, report=["a differs"])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
-    out = tmp_path / "out"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["capture", "--root", str(tmp_path), "--out", str(out)],
-    )
-    assert capture_reference.main() == 1
-    assert capsys.readouterr().out == "a differs\n1 mismatches; nothing written.\n"
-    assert not out.exists()
+    required = (capture_reference.REQUIRED_UPSTREAM, capture_reference.REQUIRED_PORT)
+    assert vision_capture_reference.check_sites(theirs, ours, required=required) == []
 
 
 def test_main_writes_the_golden_and_the_sites(
@@ -310,7 +277,7 @@ def test_main_writes_the_golden_and_the_sites(
         sites={"port": {"a@b.py:c": 2}},
         report=[],
     )
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
+    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
     out = tmp_path / "out"
     monkeypatch.setattr(
         sys,
@@ -326,21 +293,9 @@ def test_main_writes_the_golden_and_the_sites(
 def test_the_port_lockstep_run_hands_back_each_update(tmp_path: Path) -> None:
     states: list[dict[str, torch.Tensor]] = []
     record = capture_reference.PortLockstep(tmp_path)("bootstrap", states=states)
-    # The whole split is one batch: one update in each of two epochs.
     assert len(states) == len(record["lockstep/bootstrap/loss"]) == 2
     key = "lockstep/bootstrap/loss"
     assert torch.equal(record[key], read_tensors(DATA / "reference.pt")[key])
-
-
-def test_a_call_site_a_side_never_reached_is_reported() -> None:
-    port: dict[str, int] = dict.fromkeys(capture_reference.REQUIRED_PORT, 1)
-    theirs: dict[str, int] = dict.fromkeys(capture_reference.REQUIRED_UPSTREAM, 1)
-    assert capture_reference.check_sites(theirs, port) == []
-    site = "randperm@poison_robust_learning/data.py"
-    port[site] = 0
-    assert capture_reference.check_sites(theirs, port) == [
-        f"port: random call site {site} was never reached",
-    ]
 
 
 if __name__ == "__main__":

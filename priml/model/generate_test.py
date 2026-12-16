@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, override
+from typing import TYPE_CHECKING, Final, cast, override
 
 from torch import Tensor, nn
-from treekle import from_plain
 
 import pytest
 import torch
@@ -34,7 +34,7 @@ def test_generate_public_contract() -> None:
         eos_token_id=3,
         max_seq_len=6,
     )
-    tokens = [from_plain(row, list[int]) for row in generated.tolist()]
+    tokens = cast(Sequence[Sequence[int]], generated.tolist())
     assert_text_golden(
         test_file=__file__,
         name="generate",
@@ -71,10 +71,8 @@ def test_sample_top_p_keeps_boundary_token():
     exclusive cumsum is ``[0, .25, .5, .75]``; ``>=`` keeps only 2 tokens
     while the correct ``>`` keeps 3 (mass through the boundary token).
     """
-    logits = torch.zeros(2, 4)  # `softmax` -> uniform 0.25 each.
-    probs = _topp_probs(logits, top_p=0.5)
-    kept = (probs > 0).sum(dim=-1)[0].item()
-    assert kept == 3
+    probs = _topp_probs(torch.zeros(2, 4), top_p=0.5)
+    assert (probs > 0).sum(dim=-1)[0] == 3
 
 
 def test_sample_top_p_restores_vocab_order():
@@ -83,8 +81,7 @@ def test_sample_top_p_restores_vocab_order():
     Regression for GEN-TOPP (Issue#333): the surviving token's probability
     mass must land on its original vocab index, not a sorted position.
     """
-    logits = torch.tensor([[1.0, 0.0, 9.0, 0.5, 0.2]])  # `argmax` at index 2.
-    probs = _topp_probs(logits, top_p=0.5)
+    probs = _topp_probs(torch.tensor([[1.0, 0.0, 9.0, 0.5, 0.2]]), top_p=0.5)
     assert probs.argmax(dim=-1).item() == 2
 
 
@@ -465,10 +462,6 @@ def test_generation_only_runs_for_logits_it_uses(count: int) -> None:
     assert model.project_calls == count
 
 
-# The nucleus filter sets out-of-nucleus logits to ``-inf``, which softmaxes to exactly
-# 0, so the filtered softmax IS the kept distribution -- the same distribution
-# ``_sample`` draws from, but without the 20k-iteration Monte-Carlo loop (or its
-# sampling flakiness).
 def _topp_probs(logits: Tensor, *, top_p: float) -> Tensor:
     """Recover the kept-token distribution under top-p, deterministically."""
     return _topp_filter(logits, top_p=top_p).softmax(dim=-1)

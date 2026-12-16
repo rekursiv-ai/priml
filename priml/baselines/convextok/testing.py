@@ -119,6 +119,36 @@ def input_program(golden: np.lib.npyio.NpzFile) -> LinearProgram:
     )
 
 
+def pdlp_program(presolve: int) -> LinearProgram:
+    """Load the LP cuOpt solved, as built (0) or as PSLP reduces it (2).
+
+    Args:
+      presolve: cuOpt's presolve level the golden was recorded at.
+
+    Returns:
+      program: The ``pdlp_program.npz`` program at that level.
+
+    """
+    prefix = "presolved" if presolve else "original"
+    with npz(TESTDATA / "pdlp_program.npz") as program:
+
+        def tensor(field: str) -> torch.Tensor:
+            return torch.from_numpy(program[f"{prefix}_{field}"])
+
+        return LinearProgram(
+            crow_indices=tensor("crow_indices"),
+            col_indices=tensor("col_indices"),
+            values=tensor("values"),
+            num_columns=len(tensor("objective")),
+            row_lower=tensor("row_lower"),
+            row_upper=tensor("row_upper"),
+            objective=tensor("objective"),
+            lower=tensor("lower"),
+            upper=tensor("upper"),
+            objective_offset=float(tensor("objective_offset")),
+        )
+
+
 def assert_reduced_like(presolved: Presolved, golden: np.lib.npyio.NpzFile) -> None:
     """Raise unless the reduced program equals PSLP's, array for array, bitwise.
 

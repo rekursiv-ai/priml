@@ -250,7 +250,9 @@ def released_state(path: Path, *, key: str | None = None) -> ReleasedState.Confi
 
     """
     config = ReleasedState.Config()
-    config.file.path, config.file.sha256 = path, _digest(path)
+    config.file.path = path
+    with path.open("rb") as handle:
+        config.file.sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
     config.key = key
     return config
 
@@ -607,7 +609,8 @@ def r7_stage_config(root: Path) -> R7Stage.Config:
         config.postprocess.state_file,
         config.postprocess.spec_file,
     ):
-        file.sha256 = _digest(Path(file.path))
+        with Path(file.path).open("rb") as handle:
+            file.sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
     config.model = FrozenR7.Config()
     config.anatomy = FrozenAnatomy.Config()
     config.anatomy.channels_in = 1
@@ -632,11 +635,6 @@ def r7_stage_config(root: Path) -> R7Stage.Config:
     config.side_checkpoint = released_state(side)
     config.anatomy_checkpoint = released_state(anatomy, key="state_dict")
     return config
-
-
-def _digest(path: Path) -> str:
-    with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def _decimals(values: Sequence[float]) -> bytes:
@@ -735,8 +733,7 @@ def _meta(syntax: str) -> bytes:
 
 
 def _fold() -> FrozenR7:
-    config = FrozenR7.Config(state_counts=(2,) * 12, pad_multiple=16)
-    return config.make()
+    return FrozenR7.Config(state_counts=(2,) * 12, pad_multiple=16).make()
 
 
 def test_frozen_fold_starts_with_one_study_readout_schemas() -> None:

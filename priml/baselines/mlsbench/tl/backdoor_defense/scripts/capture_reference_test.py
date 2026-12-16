@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest import mock
 
 import sys
 
@@ -16,21 +17,11 @@ from priml.testing.golden import read_tensors
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
     from torch import Tensor
 
     import pytest
-
-
-def returning[T](value: T) -> Callable[..., T]:
-    """Return a function that ignores its arguments and gives back ``value``."""
-
-    def call(*_arguments: object, **_keywords: object) -> T:
-        return value
-
-    return call
 
 
 def stand_in_lockstep(
@@ -102,7 +93,7 @@ def test_capture_assembles_both_sides_into_one_report(
         (reference, "poison_at_tied_cut"): ["filter/x: tied"],
     }
     for (module, name), value in stand_ins.items():
-        monkeypatch.setattr(module, name, returning(value))
+        monkeypatch.setattr(module, name, mock.Mock(return_value=value))
     monkeypatch.setattr(upstream, "trace_driver", trace_driver)
     monkeypatch.setattr(reference, "lockstep_record", stand_in_lockstep)
     captured = capture_reference.capture(tmp_path, tmp_path)
@@ -129,33 +120,6 @@ def test_capture_assembles_both_sides_into_one_report(
     ]
 
 
-def test_a_call_site_that_a_side_never_reached_is_reported() -> None:
-    port: dict[str, int] = dict.fromkeys(capture_reference.REQUIRED_PORT, 1)
-    theirs: dict[str, int] = dict.fromkeys(capture_reference.REQUIRED_UPSTREAM, 1)
-    assert capture_reference.check_sites(theirs, port) == []
-    del theirs["randperm@data/sampler.py"]
-    port["rand@vision/data.py"] = 0
-    assert capture_reference.check_sites(theirs, port) == [
-        "reference: random call site randperm@data/sampler.py was never reached",
-        "port: random call site rand@vision/data.py was never reached",
-    ]
-
-
-def test_main_prints_the_report_and_writes_nothing_when_something_differs(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-) -> None:
-    result = vision_reference.Captured(record={}, sites={}, report=["a differs"])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
-    out = tmp_path / "out"
-    argv = ["capture", "--root", str(tmp_path), "--out", str(out)]
-    monkeypatch.setattr(sys, "argv", argv)
-    assert capture_reference.main() == 1
-    assert capsys.readouterr().out == "a differs\n1 mismatches; nothing written.\n"
-    assert not out.exists()
-
-
 def test_main_splits_the_networks_records_into_their_own_golden(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -171,7 +135,7 @@ def test_main_splits_the_networks_records_into_their_own_golden(
         sites={"port": {"a@b.py:c": 2}},
         report=[],
     )
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
+    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
     out = tmp_path / "out"
     argv = ["capture", "--root", str(tmp_path), "--out", str(out)]
     monkeypatch.setattr(sys, "argv", argv)

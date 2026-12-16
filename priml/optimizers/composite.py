@@ -32,6 +32,7 @@ from torch.optim import Optimizer
 
 import torch
 
+from priml.custom_types import TakesClosure
 from priml.optimizers.parameter_filter import ParameterFilter, everything
 from priml.optimizers.weight_programming import UpdateOutput, WeightProgramming
 
@@ -182,7 +183,9 @@ class CompositeOptimizer(Optimizer):
     @property
     def requires_closure(self) -> bool:
         """Report whether a member needs the loss-recomputing closure."""
-        return any(getattr(o, "requires_closure", False) for o in self.optimizers)
+        return any(
+            isinstance(o, TakesClosure) and o.requires_closure for o in self.optimizers
+        )
 
     @property
     def has_programming(self) -> bool:
@@ -240,7 +243,11 @@ class CompositeOptimizer(Optimizer):
                     loss = closure()
         has_programming = self.has_programming
         for i, optimizer in enumerate(self.optimizers):
-            if closure is not None and getattr(optimizer, "requires_closure", False):
+            if (
+                closure is not None
+                and isinstance(optimizer, TakesClosure)
+                and optimizer.requires_closure
+            ):
                 loss = optimizer.step(closure)
             else:
                 optimizer.step()

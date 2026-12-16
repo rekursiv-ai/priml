@@ -32,6 +32,7 @@ from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.transformer import Transformer
 from priml.testing.bfb import assert_bfb_against_golden
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import joined
 
 
@@ -61,7 +62,7 @@ PROMPTS: Final = (
 
 
 def test_kv_bytes_equal_the_caches_the_model_allocates() -> None:
-    bench = _tiny().make()
+    bench = tiny_benchmark().make()
     report = bench.measure()
 
     caches = alloc_layer_cache(
@@ -81,7 +82,7 @@ def test_kv_bytes_equal_the_caches_the_model_allocates() -> None:
 
 
 def test_tokens_are_greedy_generation_of_the_frozen_prompts() -> None:
-    bench = _tiny().make()
+    bench = tiny_benchmark().make()
     report = bench.measure()
 
     expected = generate(
@@ -95,7 +96,7 @@ def test_tokens_are_greedy_generation_of_the_frozen_prompts() -> None:
 
 
 def test_an_injected_cache_changes_the_cache_dtype_alone() -> None:
-    cfg = _tiny()
+    cfg = tiny_benchmark()
     full = cfg.make().measure()
     cfg.allocate_cache = _half_caches
     half = cfg.make().measure()
@@ -106,7 +107,7 @@ def test_an_injected_cache_changes_the_cache_dtype_alone() -> None:
 
 
 def test_the_seed_fixes_the_weights() -> None:
-    cfg = _tiny()
+    cfg = tiny_benchmark()
     first = cfg.make().measure()
     again = cfg.make().measure()
     cfg.seed = 1
@@ -118,7 +119,7 @@ def test_the_seed_fixes_the_weights() -> None:
 
 
 def test_every_decode_step_and_prefill_is_timed_once_per_repeat() -> None:
-    cfg = _tiny()
+    cfg = tiny_benchmark()
     cfg.num_warmup = 2
     cfg.num_repeats = 3
     report = cfg.make().measure()
@@ -131,7 +132,7 @@ def test_every_decode_step_and_prefill_is_timed_once_per_repeat() -> None:
 
 def test_decode_cost_traces_each_step_at_its_context() -> None:
     """The report extrapolates two traced contexts; a third traced one matches."""
-    bench = _tiny().make()
+    bench = tiny_benchmark().make()
     report = bench.measure()
     step = DecodeStep.Config(model=bench.config.model, dtype=torch.float32)
     token = report.tokens[:, -1:]
@@ -151,13 +152,13 @@ def test_decode_cost_traces_each_step_at_its_context() -> None:
     ]
     assert report.decode_cost == sum((one.only("primal") for one in traced), Cost())
     assert report.decode_cost["adjoint"].sum() == 0
-    # Each step reads one more cached key than the last.
     assert traced[0]["bytes"].sum() < traced[1]["bytes"].sum()
-    assert traced[0].params == sum(p.numel() for p in step.make().parameters())
+    module = step.make()
+    assert traced[0].params == sum(p.numel() for p in module.parameters())
+    assert_forward_placed(module, token, _decode_at_prompt_context)
 
 
 def test_report_rates_count_decode_steps_only() -> None:
-    # Three repeats of 200 steps; nearest-rank p99 of 600 is the 594th smallest.
     step_sec = [index / 1024 for index in reversed(range(600))]
     report = DecodeReport(
         batch_size=5,
@@ -199,7 +200,7 @@ def test_rejects_an_unmeasurable_config(
     unmeasurable: Callable[[DecodeBenchmark.Config], DecodeBenchmark.Config],
     match: str,
 ) -> None:
-    cfg = unmeasurable(_tiny())
+    cfg = unmeasurable(tiny_benchmark())
 
     with pytest.raises(ValueError, match=match):
         cfg.make()
@@ -218,7 +219,7 @@ def test_synchronize_waits_on_an_accelerator_and_skips_the_cpu(
 
 
 def test_run_logs_the_rates(caplog: pytest.LogCaptureFixture) -> None:
-    cfg = _tiny()
+    cfg = tiny_benchmark()
     cfg.roofline_device = "rtx5090"
 
     with caplog.at_level(logging.INFO, logger="priml.baselines.kvcache.decode"):
@@ -258,7 +259,7 @@ def test_token_agreement_rejects_empty_streams(shape: tuple[int, int]) -> None:
 
 
 def test_greedy_decode_bfb() -> None:
-    cfg = _tiny()
+    cfg = tiny_benchmark()
     # One layer: replay cost is per op under host_agnostic_numerics, and a
     # second layer repeats the first's code path.
     cfg.model.num_layers = 1
@@ -284,7 +285,7 @@ def _decode_tokens(model: nn.Module, prompt: Tensor) -> Tensor:
     return joined(t for state in states for t in (state.k, state.v))
 
 
-def _tiny() -> DecodeBenchmark.Config:
+def tiny_benchmark() -> DecodeBenchmark.Config:
     cfg = DecodeBenchmark.Config()
     cfg.prompts = list(PROMPTS)
     cfg.prompt_len = PROMPT_LEN
@@ -314,6 +315,21 @@ def _tiny() -> DecodeBenchmark.Config:
 
 def _prompt() -> Tensor:
     return torch.tensor([list(p.encode()[:PROMPT_LEN]) for p in PROMPTS])
+
+
+def _decode_at_prompt_context(step: nn.Module, token: Tensor) -> Tensor:
+    """Decode ``token`` over a prompt-long cache on its device, as ``measure`` does."""
+    assert isinstance(step, DecodeStep)
+    return step(
+        token,
+        _cache_at(
+            alloc_layer_cache,
+            step.model,
+            batch=len(PROMPTS),
+            context=PROMPT_LEN,
+            device=token.device,
+        ),
+    )
 
 
 class _HalfKVCache(KVCache):

@@ -25,6 +25,7 @@ class DummyLoss(nn.Module):
 
     class Config(Fig["DummyLoss"]):
         value: float = 1.0
+        """The constant this loss returns."""
 
     def __init__(self, config: Config):
         super().__init__()

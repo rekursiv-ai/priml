@@ -423,10 +423,34 @@ def test_cold_dataset_builds_from_declared_paths_and_keeps_every_study(
         torch.cat([batch["label"] for batch in batches]),
         data.labels[data.validation_index],
     )
+    assert [batch["valid_count"] for batch in batches] == [
+        len(batch["label"]) for batch in batches
+    ]
     data.timer_epoch.global_count = 3
     restored = config.make()
     restored.load_state_dict(data.state_dict())
     assert restored.timer_epoch.global_count == 3
+
+
+def test_training_order_is_drawn_where_the_studies_live(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = ColdStudies.Config()
+    config.preparation = SyntheticPreparation.Config()
+    config.preparation.input_dir = tmp_path / "raw"
+    config.device = "cpu"
+    data = config.make()
+    devices: list[object] = []
+    randperm = torch.randperm
+
+    def recording_randperm(n: int, *, device: torch.device | None = None) -> Tensor:
+        devices.append(device)
+        return randperm(n, device=device)
+
+    monkeypatch.setattr(torch, "randperm", recording_randperm)
+    list(data.train_dataloader())
+    assert devices == [data.media.device]
 
 
 def test_series_selection_prefers_fluid_sensitive_then_lowest_uid() -> None:

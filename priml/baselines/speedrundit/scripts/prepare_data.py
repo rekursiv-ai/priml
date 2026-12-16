@@ -38,6 +38,7 @@ from treekle import from_plain, json_loads
 
 from priml.baselines.speedrundit import experiments
 from priml.baselines.speedrundit.corpus import (
+    CODEC_TABLE,
     LABELS,
     PREPARING,
     RECEIPT,
@@ -46,7 +47,6 @@ from priml.baselines.speedrundit.corpus import (
     mismatches,
     save_stored,
     save_table,
-    table_path,
     verify_receipt,
     write_atomically,
     write_receipt,
@@ -262,7 +262,7 @@ def prepare(
         torch.manual_seed(0 if config.seed is None else config.seed)
         autoencoder = config.autoencoder.make()
     if isinstance(autoencoder, torch.nn.Module):
-        _ = autoencoder.to(device)
+        autoencoder.to(device)
     if config.seed is not None:
         torch.manual_seed(config.seed)
     fit = previous.get("fit")
@@ -285,7 +285,7 @@ def prepare(
     details = {"preparation": preparation, "fit": fit}
     # The loader refuses a PREPARING corpus, so an interrupted run's latents are
     # tied to their producers yet never load as a finished corpus.
-    _ = write_receipt(
+    write_receipt(
         latent_dir,
         autoencoder=config.autoencoder,
         sample=config.sample,
@@ -330,7 +330,7 @@ def prepare(
             path.parent.mkdir(parents=True, exist_ok=True)
             save_stored(path, stored=stored[row : row + 1])
     _write_labels(latent_dir, listed=all_records)
-    _ = write_receipt(
+    write_receipt(
         latent_dir,
         autoencoder=config.autoencoder,
         sample=config.sample,
@@ -469,7 +469,7 @@ def record_receipt(
     )
     count = sum(1 for _ in latent_dir.rglob("*.npy"))
     if (latent_dir / RECEIPT).is_file():
-        _ = verify_receipt(
+        verify_receipt(
             latent_dir,
             autoencoder=config.autoencoder,
             sample=config.sample,
@@ -478,7 +478,7 @@ def record_receipt(
             table_sha256=table_sha256,
         )
         return count
-    _ = write_receipt(
+    write_receipt(
         latent_dir,
         autoencoder=config.autoencoder,
         sample=config.sample,
@@ -635,6 +635,52 @@ def encode_latents(
     return latents
 
 
+def encode_records(
+    autoencoder: Encoder,
+    listed: Sequence[Record],
+    *,
+    root: Path,
+    size: int,
+    device: str,
+    batch_size: int,
+    latent_shape: tuple[int, int, int],
+    sample: bool,
+) -> Tensor:
+    """Crop and encode records, ``batch_size`` at a time.
+
+    Args:
+      autoencoder: The experiment's autoencoder.
+      listed: Records to encode, in order.
+      root: Corpus root holding the shared ``images/`` directory.
+      size: Square crop side.
+      device: Device the autoencoder encodes on.
+      batch_size: Images per forward.
+      latent_shape: The ``(C, H, W)`` the autoencoder's config declares.
+      sample: Take a draw of each latent; else the mode.
+
+    Returns:
+      latents: ``[N, *latent_shape]`` float32 on the CPU.
+
+    """
+    return torch.cat(
+        [
+            encode_latents(
+                autoencoder,
+                images=images,
+                device=device,
+                latent_shape=latent_shape,
+                sample=sample,
+            )
+            for _, images in batches(
+                listed,
+                root=root,
+                size=size,
+                batch_size=batch_size,
+            )
+        ],
+    )
+
+
 def _latent_path(latent_dir: Path, record: Record) -> Path:
     """Return where one record's stored latent goes."""
     return latent_dir / record.stem[:5] / f"img-latents-{record.stem}.npy"
@@ -743,7 +789,7 @@ def _resume(
             )
         # Only a run interrupted between saving its table and pinning it leaves a table
         # without a receipt. No latent was coded against it, so it is refitted.
-        table_path(latent_dir).unlink(missing_ok=True)
+        (latent_dir / CODEC_TABLE).unlink(missing_ok=True)
         return None, {}
     table_sha256 = (
         load_table(latent_dir, codec=codec) if isinstance(codec, FittedCodec) else None
@@ -776,24 +822,18 @@ def _fit(
     chosen = fit_sample_indices(len(listed), num_images=codec.num_fit_images)
     subset = [listed[index] for index in chosen]
     logger.info("Fitting the codec on %d images.", len(subset))
-    latents = torch.cat(
-        [
-            encode_latents(
-                autoencoder,
-                images=images,
-                device=device,
-                latent_shape=latent_shape,
-                sample=sample,
-            )
-            for _, images in batches(
-                subset,
-                root=root,
-                size=size,
-                batch_size=batch_size,
-            )
-        ],
+    codec.fit(
+        encode_records(
+            autoencoder,
+            listed=subset,
+            root=root,
+            size=size,
+            device=device,
+            batch_size=batch_size,
+            latent_shape=latent_shape,
+            sample=sample,
+        ),
     )
-    codec.fit(latents)
     digest = hashlib.sha256(",".join(map(str, chosen)).encode()).hexdigest()
     return save_table(latent_dir, codec=codec), {
         "num_images": len(chosen),

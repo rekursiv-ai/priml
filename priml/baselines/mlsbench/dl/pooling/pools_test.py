@@ -71,13 +71,6 @@ def test_gem_learns_its_exponent_and_only_above_the_floor() -> None:
     assert floored.p.grad.tolist() == [0.0]
 
 
-@pytest.mark.parametrize("config", [GlobalMaxPool.Config(), AvgMaxPool.Config()])
-def test_parameter_free_pools_hold_no_parameters(
-    config: GlobalMaxPool.Config | AvgMaxPool.Config,
-) -> None:
-    assert list(config.make().parameters()) == []
-
-
 @pytest.mark.parametrize(
     ("config", "params"),
     [
@@ -94,8 +87,7 @@ def test_every_pool_traces_and_makes_its_tensors_on_the_inputs_device(
 ) -> None:
     x = torch.rand(SHAPE, requires_grad=True)
     pool = config.make()
-    assert cost(config, x).params == sum(p.numel() for p in pool.parameters())
-    assert cost(config, x).params == params
+    assert cost(config, x).params == sum(p.numel() for p in pool.parameters()) == params
     assert_forward_placed(pool, x)
 
 

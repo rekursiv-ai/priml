@@ -88,8 +88,6 @@ import numba.core.types as nbtypes
 import numpy as np
 
 
-_THIS: Final[Path] = Path(__file__).resolve()
-
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
@@ -231,7 +229,7 @@ class _Caching(Protocol):
     _cache: FunctionCache
 
 
-_ROOT: Final = _THIS.parents[len(__name__.split(".")) - 1]
+_ROOT: Final = _CWD.parents[len(__name__.split(".")) - 2]
 """The directory holding the top-level package: the checkout, or an export's root."""
 
 

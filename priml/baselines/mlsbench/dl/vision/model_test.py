@@ -12,11 +12,9 @@ import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.vision.model import (
-    Activation,
     BasicBlock,
     GlobalAvgPool,
     ResNet,
-    activation_layer,
     init_layers,
     kaiming_normal_fan_in,
     kaiming_normal_fan_out,
@@ -160,19 +158,6 @@ def test_initializer_slots_reach_the_layers_they_name() -> None:
     assert torch.eq(cast(Tensor, model.head.bias), 1).all()
 
 
-def test_a_function_activation_is_wrapped_as_a_layer() -> None:
-    layer = activation_layer(torch.sigmoid)
-    assert isinstance(layer, Activation)
-    x = torch.tensor([-1.0, 0.0, 2.0])
-    assert torch.equal(layer(x), torch.sigmoid(x))
-
-
-def test_a_module_activation_is_its_own_layer() -> None:
-    layer = activation_layer(InlineConfig(nn.PReLU))
-    assert isinstance(layer, nn.PReLU)
-    assert activation_layer(InlineConfig(nn.PReLU)) is not layer
-
-
 def test_init_layers_gives_each_layer_kind_its_own_initializer() -> None:
     conv, head, bare = nn.Conv2d(2, 3, 1), nn.Linear(3, 2), nn.Linear(2, 2, bias=False)
     conv_bias = cast(Tensor, conv.bias).clone()
@@ -206,15 +191,6 @@ def test_the_activation_slot_reaches_the_stem_and_every_block() -> None:
     model = config.make()
     assert model.act is torch.sigmoid
     assert all(b.act is torch.sigmoid for stage in blocks(model) for b in stage)
-
-
-def test_a_stateful_activation_is_built_once_per_use() -> None:
-    config = tiny()
-    config.activation = InlineConfig(nn.PReLU)
-    model = config.make()
-    acts = [model.act, *(b.act for stage in blocks(model) for b in stage)]
-    assert all(isinstance(act, nn.PReLU) for act in acts)
-    assert len({id(act) for act in acts}) == len(acts)
 
 
 def test_the_norm_slot_reaches_the_stem_every_block_and_every_projection() -> None:
@@ -268,6 +244,7 @@ class Numbered(BasicBlock.Config):
             block.position = index
 
     position: int = -1
+    """The copy's zero-based place in the network; -1 on the template."""
 
 
 def test_a_positioned_template_sees_every_sized_copy_in_order() -> None:

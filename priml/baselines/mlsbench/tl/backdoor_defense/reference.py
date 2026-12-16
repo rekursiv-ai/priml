@@ -14,12 +14,11 @@ and the same on every host; every run that computes in torch does so under
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 from torch import Tensor, nn
-from treekle import from_plain
 
 import numpy as np
 import torch
@@ -58,7 +57,7 @@ from priml.testing.golden import rng_fingerprint
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping
     from pathlib import Path
 
     from numpy.typing import NDArray
@@ -364,11 +363,11 @@ def defense_record() -> dict[str, Tensor]:
         defense = factory().defense.make()
         with host_agnostic_numerics():
             defense.fit(features, labels, DEFENSE_FRACTION)
-            record[f"defense/{name}/scores"] = _float64(
+            record[f"defense/{name}/scores"] = float64_scores(
                 defense.score_samples(features, logits),
             )
             if name != "activation_clustering":
-                record[f"defense/{name}/subset"] = _float64(
+                record[f"defense/{name}/subset"] = float64_scores(
                     defense.score_samples(
                         features[:DEFENSE_SUBSET],
                         logits[:DEFENSE_SUBSET],
@@ -709,7 +708,7 @@ def decode_record(setting: str, passes: tuple[Batches, Batches]) -> dict[str, Te
         for values in found.values():
             values.append([])
         for batch in batches:
-            labels = from_plain(batch["label"].tolist(), list[int])
+            labels = cast(Sequence[int], batch["label"].tolist())
             for image, label in zip(batch["media"], labels, strict=True):
                 near = (
                     (centre == image[..., image.shape[-1] // 2]).flatten(1).all(dim=1)
@@ -760,14 +759,14 @@ def draw_sites(directory: Path) -> dict[str, int]:
 
     """
     with recorded_draws() as counts:
-        _ = tiny_record(FIRST, directory)
-        _ = loader_batches(FIRST, directory)
+        tiny_record(FIRST, directory)
+        loader_batches(FIRST, directory)
     return counts
 
 
-def optimizer_group(groups: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
-    """Return an optimizer's first parameter group, each value for the caller to narrow."""
-    return groups[0]
+def float64_scores(scores: NDArray[np.floating]) -> Tensor:
+    """Return scores as the driver takes them: a float64 tensor."""
+    return torch.from_numpy(np.asarray(scores, dtype=np.float64))
 
 
 def _candidates(
@@ -792,8 +791,3 @@ def _candidates(
                     names.append((index, top, left, flip))
     clean = normalize(torch.stack(crops), mean=mean, std=std)
     return torch.cat([clean, trigger(clean, mean=mean, std=std)]), names + names
-
-
-def _float64(scores: NDArray[np.floating]) -> Tensor:
-    """Return scores as the driver takes them: a float64 tensor."""
-    return torch.from_numpy(np.asarray(scores, dtype=np.float64))

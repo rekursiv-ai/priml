@@ -83,6 +83,7 @@ from priml.baselines.recurrent_depth.train_step import (
 )
 from priml.optimizers.composite import CompositeOptimizer
 from priml.runtime import SingleProcess
+from priml.testing.golden import describe_difference
 
 
 if TYPE_CHECKING:
@@ -96,58 +97,6 @@ UPSTREAM_URL: Final = "https://github.com/seal-rg/recurrent-pretraining.git"
 
 UPSTREAM_COMMIT: Final = "1ea7220ec7eb42d13e89db0663df254d0bcdc28e"
 """Revision every comparison is against."""
-
-
-def compare(label: str, theirs: Tensor, ours: Tensor) -> str | None:
-    """Describe how two tensors differ, or None when their bits are identical.
-
-    Args:
-      label: Component and field, reported with a difference.
-      theirs: The reference's tensor.
-      ours: Ours.
-
-    Returns:
-      problem: The count of differing elements, the first one, and the largest
-        distance in ULPs; or a shape or dtype mismatch; or None.
-
-    """
-    if theirs.shape != ours.shape:
-        return f"{label}: SHAPE {tuple(theirs.shape)} vs {tuple(ours.shape)}"
-    if theirs.dtype != ours.dtype:
-        return f"{label}: DTYPE {theirs.dtype} vs {ours.dtype}"
-    a, b = theirs.detach().cpu().contiguous(), ours.detach().cpu().contiguous()
-    # Bits, not values: -0.0 against 0.0, or two NaN payloads, differ too.
-    left, right = a.reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8)
-    if torch.equal(left, right):
-        return None
-    width = a.element_size()
-    differs = (left.view(-1, width) != right.view(-1, width)).any(dim=1)
-    first = int(differs.nonzero()[0])
-    return (
-        f"{label}: DIFFERS in {int(differs.sum())} of {a.numel()}, first at flat "
-        f"{first}: theirs {a.reshape(-1)[first].item()!r} ours "
-        f"{b.reshape(-1)[first].item()!r}, max_ulp={ulps(a, b)}"
-    )
-
-
-def ulps(theirs: Tensor, ours: Tensor) -> int | str:
-    """Largest distance between two float tensors in representable steps.
-
-    Args:
-      theirs: The reference's tensor.
-      ours: Ours, same shape and dtype.
-
-    Returns:
-      steps: The largest gap, or ``"n/a"`` for other dtypes.
-
-    """
-    kind = {torch.float64: torch.int64, torch.float32: torch.int32}.get(theirs.dtype)
-    if kind is None:
-        return "n/a"
-    left, right = (
-        _ordered(t.contiguous().view(kind)).reshape(-1) for t in (theirs, ours)
-    )
-    return int((left - right).abs().max())
 
 
 def name_map(model: RecurrentGpt.Config) -> dict[str, str]:
@@ -214,7 +163,11 @@ def compare_parameters(
         )
     for name, parameter in ours.named_parameters():
         if mapping.get(name) in theirs:
-            found = compare(f"{tag} {name}", theirs[mapping[name]], parameter)
+            found = describe_difference(
+                f"{tag} {name}",
+                theirs[mapping[name]],
+                parameter,
+            )
             if found is not None:
                 problems.append(found)
     return problems
@@ -300,14 +253,14 @@ def prove_loader(reference: Measurements, data: Path) -> list[str]:
         ),
     }
     problems: list[str] = []
-    found = compare(
+    found = describe_difference(
         "rng after three loader iters",
         cast(Tensor, record["rng_iter"]),
         torch.get_rng_state(),
     )
     if found is not None:
         problems.append(found)
-    found = compare(
+    found = describe_difference(
         "eos and pad ids",
         cast(Tensor, record["tokens"])[1:],
         torch.tensor([config.eos_id, config.pad_id]),
@@ -353,7 +306,11 @@ def prove_loader(reference: Measurements, data: Path) -> list[str]:
                 )
     for key, record in ours.items():
         for field_name, value in record.items():
-            found = compare(f"{key} {field_name}", theirs[key][field_name], value)
+            found = describe_difference(
+                f"{key} {field_name}",
+                theirs[key][field_name],
+                value,
+            )
             if found is not None:
                 problems.append(found)
     return problems
@@ -383,7 +340,7 @@ def prove_init(reference: Measurements, model: RecurrentGpt.Config) -> list[str]
     )
     if log.draws != theirs["draws"]:
         problems.append(f"init draws: theirs {theirs['draws']} ours {log.draws}")
-    found = compare(
+    found = describe_difference(
         "init rng after",
         cast(Tensor, theirs["rng"]),
         torch.get_rng_state(),
@@ -428,8 +385,8 @@ def prove_forward(reference: Measurements, model: RecurrentGpt.Config) -> list[s
     return [
         found
         for found in (
-            compare("train loss", theirs["loss"], loss.detach()),
-            compare("eval logits", theirs["logits"], evaluated),
+            describe_difference("train loss", theirs["loss"], loss.detach()),
+            describe_difference("eval logits", theirs["logits"], evaluated),
         )
         if found is not None
     ]
@@ -527,7 +484,7 @@ def prove_updates_and_eval(
                     cast(dict[str, Tensor], their_eval["metrics"]),
                     metrics,
                 )
-                found = compare(
+                found = describe_difference(
                     "rng after eval",
                     cast(Tensor, their_eval["rng"]),
                     torch.get_rng_state(),
@@ -577,7 +534,7 @@ def prove_schedule(reference: Measurements) -> list[str]:
         [rate.learning_rate(initial, step=s) for s in range(len(theirs["lr"]))],
         dtype=torch.float64,
     )
-    found = compare("lr", theirs["lr"], ours)
+    found = describe_difference("lr", theirs["lr"], ours)
     return problems if found is None else [*problems, found]
 
 
@@ -604,7 +561,8 @@ def prove_sampler(reference: Measurements, model: RecurrentGpt.Config) -> list[s
     return [
         found
         for key, value in ours.items()
-        if (found := compare(f"sampler {key}", theirs[key], value)) is not None
+        if (found := describe_difference(f"sampler {key}", theirs[key], value))
+        is not None
     ]
 
 
@@ -623,7 +581,7 @@ def main() -> int:
     flags = cast(Flags, parser.parse_args())
     root = clone_upstream(flags.clone, url=UPSTREAM_URL, commit=UPSTREAM_COMMIT)
     if not flags.reuse:
-        run_reference(flags.python, root, flags, flags.out)
+        run_reference(root, flags)
     reference = Reference(flags.out)
     print(f"reference {root} @ {UPSTREAM_COMMIT}; saved {flags.out}")
     torch.set_num_threads(1)
@@ -660,26 +618,25 @@ def main() -> int:
     return 1 if failures else 0
 
 
-def run_reference(python: Path, clone: Path, flags: Flags, out: Path) -> None:
+def run_reference(clone: Path, flags: Flags) -> None:
     """Run ``recpre_reference.dump`` under their interpreter, on the CPU.
 
     Args:
-      python: The reference environment's interpreter.
       clone: The pinned checkout, put on its ``PYTHONPATH``.
-      flags: The shard and tokenizer directories.
-      out: Where the measurements are saved; made if absent.
+      flags: Their interpreter, the shard and tokenizer directories, and where
+        the measurements are saved (made if absent).
 
     """
-    out.mkdir(parents=True, exist_ok=True)
+    flags.out.mkdir(parents=True, exist_ok=True)
     subprocess.run(  # noqa: S603 -- Fixed argv: the interpreter and paths are this script's own flags.
         [
-            str(python),
+            str(flags.python),
             "-P",
             recpre_reference.__file__,
             str(clone),
             str(flags.data),
             str(flags.tokenizer),
-            str(out),
+            str(flags.out),
         ],
         env={
             **os.environ,
@@ -792,7 +749,7 @@ def _compare_step(
     assert isinstance(optimizer, CompositeOptimizer)
     norm = step.last_grad_norm
     if norm is None:
-        raise ValueError("Expected norm is not None.")
+        raise ValueError(f"{tag}: the train step recorded no gradient norm.")
     pairs = [
         ("loss", cast(Tensor, theirs["loss"]), loss.reshape(())),
         ("n", cast(Tensor, theirs["n"]), depth[0]),
@@ -807,7 +764,7 @@ def _compare_step(
     problems = [
         found
         for label, a, b in pairs
-        if (found := compare(f"{tag} {label}", a, b)) is not None
+        if (found := describe_difference(f"{tag} {label}", a, b)) is not None
     ]
     problems += compare_parameters(
         f"{tag} weight",
@@ -824,7 +781,7 @@ def _compare_step(
     if set(ours) != set(moments):
         problems.append(f"{tag} moments: theirs {sorted(moments)} ours {sorted(ours)}")
     for key in sorted(set(ours) & set(moments)):
-        found = compare(f"{tag} {key}", moments[key], ours[key])
+        found = describe_difference(f"{tag} {key}", moments[key], ours[key])
         if found is not None:
             problems.append(found)
     return problems
@@ -836,16 +793,10 @@ def _compare_eval(theirs: dict[str, Tensor], ours: dict[str, object]) -> list[st
     for key, value in theirs.items():
         mine = torch.tensor(from_plain(ours.get(key), float), dtype=torch.float32)
         print(f"  {key}: theirs {value.item()!r} ours {mine.item()!r}")
-        found = compare(key, value.reshape(()), mine)
+        found = describe_difference(key, value.reshape(()), mine)
         if found is not None:
             problems.append(found)
     return problems
-
-
-def _ordered(bits: Tensor) -> Tensor:
-    """Map float bit patterns to int64s that increase with the float's value."""
-    wide = bits.to(torch.int64)
-    return torch.where(wide < 0, torch.iinfo(bits.dtype).min - wide, wide)
 
 
 if __name__ == "__main__":

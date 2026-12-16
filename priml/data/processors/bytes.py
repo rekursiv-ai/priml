@@ -259,8 +259,8 @@ class GetBytesFromTarHandle:
                 if file_obj is not None:
                     sample["media"] = file_obj.read()
                     # Capture tar offset metadata for O(1) server lookups.
-                    sample["tar_offset"] = int(member.offset_data)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
-                    sample["tar_size"] = int(member.size)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+                    sample["tar_offset"] = member.offset_data
+                    sample["tar_size"] = member.size
                     return True
             except (KeyError, OSError):
                 continue
@@ -937,7 +937,7 @@ class DecodeVideo:
                 return None
             stdout = cast(BinaryIO | None, process.stdout)
             if stdout is None:
-                raise ValueError("Expected stdout is not None.")
+                raise ValueError("ffmpeg started without a stdout pipe.")
             frame_bytes = height * width * 3
             chunks: list[bytes] = []
             try:

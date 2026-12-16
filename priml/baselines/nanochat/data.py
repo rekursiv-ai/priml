@@ -209,7 +209,6 @@ class NanoChatData:
             )
         self.config = config
         self.device = get_device(config.device)
-        self.dataset_dir = Path(config.working_dir)
         self.batch_size = config.batch_size
         self.eval_batch_size = config.eval_batch_size
         self.timer_epoch = CheckpointableStepTimer()
@@ -264,8 +263,9 @@ class NanoChatData:
             raise ValueError("train_shard_indices names a shard twice.")
         if config.val_shard in train_indices:
             raise ValueError("The validation shard must be excluded from training.")
-        self.train_paths = _shard_paths(self.dataset_dir, indices=train_indices)
-        self.val_paths = _shard_paths(self.dataset_dir, indices=[config.val_shard])
+        dataset_dir = Path(config.working_dir)
+        self.train_paths = _shard_paths(dataset_dir, indices=train_indices)
+        self.val_paths = _shard_paths(dataset_dir, indices=[config.val_shard])
         self._tokenizer = Tokenizer.from_directory(Path(config.tokenizer_dir))
         if 0 < config.vocab_size != self.tokenizer.vocab_size:
             raise ValueError(
@@ -499,7 +499,7 @@ class Tokenizer:
     @property
     def vocab_size(self) -> int:
         """Return the vocabulary size, including reserved tokens."""
-        return int(self.encoding.n_vocab)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+        return self.encoding.n_vocab
 
     def encode_batch(
         self,
@@ -695,7 +695,7 @@ class PackedTokenStream:
             )
             return
         if self.tokenizer is None:
-            raise ValueError("Expected self.tokenizer is not None.")
+            raise ValueError("The stream needs a tokenizer or prepared rows.")
         rows = self.max_seq_len + 1
         documents = _document_batches(self.paths)
         buffer: list[list[int]] = []
@@ -850,11 +850,11 @@ class PreparedTokenRows:
     def __init__(self, config: NanoChatData.Config) -> None:
         train_path = Path(config.prepared_train_manifest)
         eval_path = Path(config.prepared_eval_manifest)
-        train = _mapping(json_loads(train_path.read_text()))
-        evaluation = _mapping(json_loads(eval_path.read_text()))
-        self.vocab_size = _integer(train["vocab_size"])
-        self.bos_token_id = _integer(train["bos_id"])
-        geometry = _mapping(train["train"])
+        train = json_loads(train_path.read_text(), dict[str, object])
+        evaluation = json_loads(eval_path.read_text(), dict[str, object])
+        self.vocab_size = from_plain(train["vocab_size"], int)
+        self.bos_token_id = from_plain(train["bos_id"], int)
+        geometry = from_plain(train["train"], dict[str, object])
         if (
             evaluation["protocol"] != "standard-packed-shard7-tokensub-v1"
             or evaluation["vocab_size"] != self.vocab_size
@@ -877,17 +877,18 @@ class PreparedTokenRows:
             )
         self.train_rows = _array(
             train_path.parent / "train_rows.npy",
-            shape=(_integer(geometry["total_rows"]), config.max_seq_len + 1),
+            shape=(from_plain(geometry["total_rows"], int), config.max_seq_len + 1),
             dtype=np.dtype(np.uint16),
         )
         # The same range rule as the evaluation rows below: an id past the table
         # trains an embedding row the model does not have.
         if np.any(self.train_rows >= self.vocab_size):
             raise ValueError("Prepared training contains an out-of-vocabulary token.")
-        shape = (_integer(evaluation["rows"]), config.max_seq_len)
+        shape = (from_plain(evaluation["rows"], int), config.max_seq_len)
         if (
             shape[0] * shape[1] != config.eval_tokens
-            or shape[0] != _integer(evaluation["batches"]) * config.eval_batch_size
+            or shape[0]
+            != from_plain(evaluation["batches"], int) * config.eval_batch_size
             or len(self.train_rows) % config.batch_size
         ):
             raise ValueError("Prepared array geometry does not contain whole batches.")
@@ -901,15 +902,17 @@ class PreparedTokenRows:
             shape=shape,
             dtype=np.dtype(np.uint16),
         )
-        tables = _mapping(evaluation["byte_tables"])
+        tables = from_plain(evaluation["byte_tables"], dict[str, object])
+        primary = from_plain(tables["primary"], dict[str, object])
+        literal_table = from_plain(tables["literal"], dict[str, object])
         self.token_bytes = _byte_table(
             eval_path.parent,
-            metadata=_mapping(tables["primary"]),
+            metadata=primary,
             vocab=self.vocab_size,
         )
         literal = _byte_table(
             eval_path.parent,
-            metadata=_mapping(tables["literal"]),
+            metadata=literal_table,
             vocab=self.vocab_size,
         )
         if (
@@ -935,8 +938,8 @@ class PreparedTokenRows:
             totals[1] += int(literal[labels].sum())
             scored += int(np.count_nonzero(lengths))
         if (
-            totals[0] != _mapping(tables["primary"])["total_on_eval_y"]
-            or totals[1] != _mapping(tables["literal"])["total_on_eval_y"]
+            totals[0] != primary["total_on_eval_y"]
+            or totals[1] != literal_table["total_on_eval_y"]
             or scored != tables["scored_positions"]
         ):
             raise ValueError(
@@ -1100,11 +1103,3 @@ def _byte_table(
     if array.shape != (vocab,) or not np.issubdtype(array.dtype, np.integer):
         raise ValueError("Prepared byte table must contain one integer per token.")
     return np.ascontiguousarray(array, dtype=np.int64)
-
-
-def _mapping(value: object) -> dict[str, object]:
-    return dict(from_plain(value, dict[str, object]))
-
-
-def _integer(value: object) -> int:
-    return from_plain(value, int)

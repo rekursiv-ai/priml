@@ -332,11 +332,14 @@ def report(
     }
     return {
         "increment_decisions": increment_decisions,
-        "reach": {"train": _ints(total.reach[0]), "val": _ints(total.reach[1])},
+        "reach": {
+            "train": ints(total.reach[0].numpy()),
+            "val": ints(total.reach[1].numpy()),
+        },
         "achievements": {
-            "counts": _ints(unlocked),
-            "rare": _ints(rare_achievements),
-            "never": _ints((unlocked == 0).nonzero()[:, 0]),
+            "counts": ints(unlocked.numpy()),
+            "rare": ints(rare_achievements.numpy()),
+            "never": ints((unlocked == 0).nonzero()[:, 0].numpy()),
         },
         "floors": floors,
         "checks": checks,
@@ -364,7 +367,7 @@ def _value_counts(total: Coverage, floor: int) -> list[tuple[str, NDArray[np.int
     return fields
 
 
-# ``None`` on every floor when no part precedes the increment.
+# Every floor's is None when no part precedes the increment.
 def _new_rates(
     parts: Sequence[Coverage],
     *,
@@ -418,8 +421,8 @@ def _count_cells(counts: Tensor, cells: Tensor, floor: Tensor) -> None:
     # itself about 7x faster than one bincount of materialized int64 keys.
     pairs = cells.contiguous().view(torch.int16).permute(2, 0, 1).contiguous()
     bounds = (floor[1:] != floor[:-1]).nonzero()[:, 0] + 1
-    starts = [0, *_ints(bounds)]
-    ends = [*_ints(bounds), len(floor)]
+    starts = [0, *ints(bounds.numpy())]
+    ends = [*ints(bounds.numpy()), len(floor)]
     for start, end in zip(starts, ends, strict=True):
         row = counts[int(floor[start])]
         for pair in range(OBS_TILE_CHANNELS // 2):
@@ -438,8 +441,3 @@ def _unique_rows(rows: Tensor, weights: Tensor) -> tuple[Tensor, Tensor]:
     pair, inverse = (high_id * len(low) + low_id).unique(return_inverse=True)
     sums = torch.zeros(len(pair), dtype=torch.int64).index_add_(0, inverse, weights)
     return torch.stack([high[pair // len(low)], low[pair % len(low)]], dim=1), sums
-
-
-def _ints(tensor: Tensor) -> list[int]:
-    """Return an integer tensor's values as a list of ints."""
-    return ints(tensor.numpy())

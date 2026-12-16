@@ -52,7 +52,8 @@ class SudokuTrainLoop(
         # the sparse table's gradient buffer holds one row per pool slot.
         pool = self.step.pool
         pool.batch_size = self.dataset.batch_size
-        model.puzzle_emb_batch_size = self.dataset.batch_size
+        if model.puzzle_emb is not None:
+            model.puzzle_emb.batch_size = self.dataset.batch_size
         feedback = pool.feedback
         if feedback is not None:
             feedback.givens = (2, spec.vocab_size - 1)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast, override
+from typing import Final, cast, override
 from unittest.mock import Mock
 
 import sys
@@ -19,9 +19,7 @@ from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.attention.attention import Attention, AttentionProjections
 from priml.model.attention.kernel import SdpaFused, SdpaNaive
-from priml.model.attention.kvcache import (
-    KVCache,  # Used in preallocated cache test.
-)
+from priml.model.attention.kvcache import KVCache
 from priml.model.attention.multi_stream import MultiStreamAttention
 from priml.model.attention.rope import RoPE, RoPEMixed
 from priml.model.norm import RMSNorm
@@ -34,31 +32,19 @@ from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-
-
-def _layer_cache(
-    module: MultiStreamAttention,
-    states: Sequence[KVCache | None],
-) -> dict[object, object]:
-    return {module.depth_index: states}
-
-
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 def test_multi_stream_config_pprint() -> None:
-    config = MultiStreamAttention.Config(
-        channels_in=16,
-        num_heads=2,
-        channels_head=8,
-        num_streams=2,
-    )
     assert_pprint_golden(
         test_file=__file__,
         name="multi_stream_attention",
-        config=config,
+        config=MultiStreamAttention.Config(
+            channels_in=16,
+            num_heads=2,
+            channels_head=8,
+            num_streams=2,
+        ),
     )
 
 
@@ -151,36 +137,33 @@ def test_multi_stream_projection_configuration_is_preserved() -> None:
         channels_in=8,
         num_heads=2,
         num_heads_kv=1,
-        channels_head=4,
+        channels_head=3,
         bias=True,
         depth_index=depth_index,
     ).make()
 
     assert attention.depth_index == depth_index
-    assert attention.channels_head == 4
+    assert attention.channels_head == 3
     assert attention.num_heads_kv == 1
     assert attention.kv_groups == 2
     assert isinstance(attention.streams, nn.ModuleList)
-    assert attention.proj_qkvs[0].weight.shape == (4, 4, 8)
+    assert attention.proj_qkvs[0].weight.shape == (4, 3, 8)
     assert attention.proj_qkvs[0].bias is not None
-    assert attention.proj_qkvs[0].bias.shape == (4, 4)
+    assert attention.proj_qkvs[0].bias.shape == (4, 3)
     assert attention.proj_qkvs[0].depth_index == depth_index
     assert attention.proj_qkvs[0].shard == "colwise"
-    assert attention.proj_outs[0].weight.shape == (8, 8)
+    assert attention.proj_outs[0].weight.shape == (8, 6)
     assert attention.proj_outs[0].bias is not None
     assert attention.proj_outs[0].depth_index == depth_index
     assert attention.proj_outs[0].shard == "rowwise"
 
 
 def test_multi_stream_init_weight_reaches_both_projection_groups() -> None:
-    def init_ones(weight: Tensor) -> None:
-        nn.init.ones_(weight)
-
     attention = MultiStreamAttention.Config(
         channels_in=8,
         num_heads=2,
         channels_head=4,
-        init_weight=init_ones,
+        init_weight=nn.init.ones_,
     ).make()
 
     assert torch.all(attention.proj_qkvs[0].weight == 1)
@@ -262,6 +245,7 @@ def test_multi_stream_reset():
         share_qk_norm=False,
     ).make()
     m.reset_parameters()
+    assert isinstance(m.norm_out, RMSNorm)
 
 
 def test_multi_stream_reset_restores_learned_rope_frequencies() -> None:
@@ -352,7 +336,7 @@ def test_multi_stream_cache():
     ]
     x0 = torch.randn(2, 8, 64)
     x1 = torch.randn(2, 12, 64)
-    outputs = m.forward([x0, x1], cache=_layer_cache(m, caches))
+    outputs = m.forward([x0, x1], cache={m.depth_index: caches})
     assert len(outputs) == 2
     y0, y1 = outputs
     assert y0.shape == (2, 8, 64)
@@ -456,7 +440,7 @@ def test_multi_stream_cache_allocates_for_an_uncached_stream() -> None:
     ).make()
 
     caches = m.alloc_kv_cache(batch=4, max_seq=3)
-    outputs = m.forward([torch.randn(4, 3, 8)], cache=_layer_cache(m, caches))
+    outputs = m.forward([torch.randn(4, 3, 8)], cache={m.depth_index: caches})
 
     assert outputs[0].shape == (4, 3, 8)
     assert caches[0].length == 3
@@ -500,7 +484,7 @@ def test_forward_forwards_overrides_and_messages() -> None:
     caches = model.alloc_kv_cache(batch=2, max_seq=5)
     outputs = model.forward(
         xs,
-        cache=_layer_cache(model, caches),
+        cache={model.depth_index: caches},
         positions=[torch.arange(4), torch.arange(3)],
         cos_sin=cos_sin,
         dropout_p=0.25,
@@ -533,7 +517,7 @@ def test_forward_forwards_overrides_and_messages() -> None:
     positions = [torch.tensor([2, 4]), torch.tensor([1, 5, 8])]
     cached_positions = model.forward(
         xs,
-        cache=_layer_cache(model, model.alloc_kv_cache(batch=2, max_seq=5)),
+        cache={model.depth_index: model.alloc_kv_cache(batch=2, max_seq=5)},
         positions=positions,
         message=message,
     )
@@ -746,39 +730,28 @@ def test_explicit_stream_uses_its_fallback_for_external_factors() -> None:
     assert torch.equal(actual, expected)
 
 
-def test_internal_rope_positions_use_input_device(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_internal_rope_positions_use_input_device() -> None:
+    """Positions built off the input's device would meet meta inputs on cpu."""
+
     def identity_kernel(q: Tensor, k: Tensor, v: Tensor, **kwargs: object) -> Tensor:
         del k, v, kwargs
         return q
 
-    attention = MultiStreamAttention.Config(
-        channels_in=8,
-        num_heads=2,
-        channels_head=4,
-        num_streams=2,
-        rope=[RoPE.Config(4), RoPE.Config(4)],
-        attn_kernel=PartialConfig(identity_kernel),
-    ).make()
-    original_arange = torch.arange
-    devices: list[torch.device | None] = []
+    attention = (
+        MultiStreamAttention.Config(
+            channels_in=8,
+            num_heads=2,
+            channels_head=4,
+            num_streams=2,
+            rope=[RoPE.Config(4), RoPE.Config(4)],
+            attn_kernel=PartialConfig(identity_kernel),
+        )
+        .make()
+        .to("meta")
+    )
+    xs = [torch.empty(2, 3, 8, device="meta"), torch.empty(2, 4, 8, device="meta")]
 
-    def record_arange(
-        start: int,
-        end: int,
-        *,
-        device: torch.device | None = None,
-    ) -> Tensor:
-        devices.append(device)
-        return original_arange(start, end, device=device)
-
-    monkeypatch.setattr(torch, "arange", record_arange)
-    xs = [torch.randn(2, 3, 8), torch.randn(2, 4, 8)]
-
-    attention(xs)
-
-    assert devices == [x.device for x in xs]
+    assert [y.device.type for y in attention(xs)] == ["meta", "meta"]
 
 
 def test_cached_internal_rope_uses_each_cache_offset() -> None:
@@ -799,12 +772,11 @@ def test_cached_internal_rope_uses_each_cache_offset() -> None:
         KVCache.alloc(batch=2, num_heads=2, max_seq=12, channels_head=4),
         KVCache.alloc(batch=2, num_heads=2, max_seq=12, channels_head=4),
     ]
-    _ = attention.forward(initial, cache=_layer_cache(attention, caches))
+    attention.forward(initial, cache={attention.depth_index: caches})
     xs = [torch.randn(2, 4, 8), torch.randn(2, 3, 8)]
     positions = [torch.arange(4, 8), torch.arange(3, 6)]
 
-    cached = attention.forward(xs, cache=_layer_cache(attention, caches))
-    updated = caches
+    cached = attention.forward(xs, cache={attention.depth_index: caches})
     cos_sin = [
         attention.ropes[str(index)](position)
         for index, position in enumerate(positions)
@@ -812,7 +784,7 @@ def test_cached_internal_rope_uses_each_cache_offset() -> None:
     positioned = attention(xs, positions=positions)
     externally_rotated = attention(xs, cos_sin=cos_sin)
 
-    assert [cache.length for cache in updated] == [8, 6]
+    assert [cache.length for cache in caches] == [8, 6]
     assert all(
         torch.equal(actual, expected)
         for actual, expected in zip(cached, externally_rotated, strict=True)
@@ -958,14 +930,14 @@ def test_causal_override_decides_both_flag_and_chunk_mask(configured: bool) -> N
         is_causal: bool | None = None,
     ) -> Tensor:
         cache = KVCache.alloc(batch=2, num_heads=2, max_seq=5, channels_head=4)
-        _ = module.forward(
+        module.forward(
             [x[:, :2]],
-            cache=_layer_cache(module, [cache]),
+            cache={module.depth_index: [cache]},
             is_causal=is_causal,
         )
         return module.forward(
             [x[:, 2:]],
-            cache=_layer_cache(module, [cache]),
+            cache={module.depth_index: [cache]},
             is_causal=is_causal,
         )[0]
 
@@ -1184,10 +1156,11 @@ def test_forward_reports_argument_name_for_wrong_stream_count(argument: str) -> 
         invoke = partial(
             attention.forward,
             xs,
-            cache=_layer_cache(
-                attention,
-                [KVCache.alloc(batch=2, num_heads=2, max_seq=3, channels_head=4)],
-            ),
+            cache={
+                attention.depth_index: [
+                    KVCache.alloc(batch=2, num_heads=2, max_seq=3, channels_head=4),
+                ],
+            },
         )
 
     with pytest.raises(
@@ -1243,9 +1216,9 @@ def test_cached_causal_chunk_builds_mask_for_prefix() -> None:
         attn_kernel=PartialConfig(kernel),
     ).make()
     cache = KVCache.alloc(batch=2, num_heads=2, max_seq=8, channels_head=4)
-    attention.forward([torch.randn(2, 3, 8)], cache=_layer_cache(attention, [cache]))
+    attention.forward([torch.randn(2, 3, 8)], cache={attention.depth_index: [cache]})
 
-    attention.forward([torch.randn(2, 3, 8)], cache=_layer_cache(attention, [cache]))
+    attention.forward([torch.randn(2, 3, 8)], cache={attention.depth_index: [cache]})
 
     assert calls[-1]["is_causal"] is False
     mask = calls[-1]["attn_mask"]
@@ -1291,7 +1264,6 @@ def test_explicit_streams_own_norms_and_native_weights() -> None:
     assert model.streams[0].norm_q is not model.streams[0].norm_k
     x = torch.randn(4, 2, 8)
     other = torch.randn(4, 3, 8)
-    # MultiStreamAttention.forward uses each square block for one stream.
     masks = [
         # MultiStreamAttention.forward uses a square self-stream mask block.
         torch.cat((torch.zeros(2, 2), torch.full((2, 3), float("-inf"))), -1),
@@ -1433,11 +1405,6 @@ def test_native_loading_rejects_shape_mismatch_before_copy() -> None:
     assert torch.equal(model.streams[0].get_buffer("checkpoint_state"), before)
 
 
-def _run_streams(module: nn.Module, xs: tuple[Tensor, ...]) -> Tensor:
-    assert isinstance(module, MultiStreamAttention)
-    return torch.stack([y.sum() for y in module(list(xs))]).sum()
-
-
 @pytest.mark.parametrize("explicit", [False, True])
 def test_multi_stream_traces_and_places(explicit: bool) -> None:
     config = MultiStreamAttention.Config(
@@ -1465,7 +1432,12 @@ def test_multi_stream_traces_and_places(explicit: bool) -> None:
     xs = (torch.randn(2, 5, 9), torch.randn(2, 3, 9))
 
     assert cost(config, list(xs)).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, xs, _run_streams)
+
+    def run(module: nn.Module, xs: tuple[Tensor, ...]) -> Tensor:
+        assert isinstance(module, MultiStreamAttention)
+        return torch.stack([y.sum() for y in module(list(xs))]).sum()
+
+    assert_forward_placed(module, xs, run)
 
 
 @pytest.mark.parametrize("seq_len", [1, 8])
@@ -1544,7 +1516,7 @@ def test_input_width_is_inferred_from_the_output_width() -> None:
     config.channels_out = 8
     config.num_heads = 2
 
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalized()
 
     assert (finalized.channels_in, finalized.channels_head) == (8, 4)
     outputs = config.make()([torch.randn(2, 3, 8), torch.randn(2, 5, 8)])
@@ -1566,7 +1538,7 @@ def _step_after_cache(
     )
     for state in states:
         state.length = state.seen = context_len
-    return torch.stack(module(list(xs), cache=_layer_cache(module, states))).sum()
+    return torch.stack(module(list(xs), cache={module.depth_index: states})).sum()
 
 
 if __name__ == "__main__":

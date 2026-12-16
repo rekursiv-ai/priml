@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
 import json
 
@@ -9,55 +8,17 @@ import numpy as np
 import pytest
 
 from priml.baselines.ruler import variable_tracking
+from priml.baselines.ruler.common_words_test import Probes, Returns, tokens
 from priml.baselines.ruler.data import PHI3_TEMPLATE, synthetic
-from priml.baselines.ruler.generation import (
-    HfTokenizer,
-    TokenCounter,
-    first_fitting,
-    stream,
-)
+from priml.baselines.ruler.generation import first_fitting, stream
 from priml.baselines.ruler.metrics import string_match_all
-from priml.baselines.ruler.variable_tracking import NOISE, VariableTracking, _Streams
+from priml.baselines.ruler.niah import NOISE
+from priml.baselines.ruler.variable_tracking import VariableTracking, _Streams
 from priml.testing.golden import assert_text_golden, expect_golden_mismatch
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-
-_CWD: Final[Path] = Path(__file__).resolve().parent
-
-SMOKE: Final[Path] = _CWD / "testdata" / "smoke"
-
-
-def tokens() -> TokenCounter:
-    tokenizer = HfTokenizer.Config()
-    tokenizer.path = SMOKE / "tokenizer" / "tokenizer.json"
-    return tokenizer.make()
-
-
-class Probes:
-    """The smoke tokenizer, recording each count it returns: the searches' path."""
-
-    def __init__(self) -> None:
-        self.tokens = tokens()
-        self.counts: list[int] = []
-
-    def count(self, text: str) -> int:
-        """Count ``text``'s tokens and record the count."""
-        self.counts.append(self.tokens.count(text))
-        return self.counts[-1]
-
-
-class Returns:
-    """A stand-in returning one value, whatever it is called with."""
-
-    def __init__(self, value: object) -> None:
-        self.value = value
-
-    def __call__(self, *args: object, **kwargs: object) -> object:
-        del args, kwargs
-        return self.value
 
 
 def streams(seed: int) -> _Streams:
@@ -137,7 +98,6 @@ def test_both_searches_start_at_the_best_size_or_the_step(
         )
     )
     assert calls == [(first, 5, 500), (first, 5, 1024), (first, 5, 1024)]
-    # The example shows its five-name chain on noise lines; the sample its own.
     assert samples[0]["input"].count(NOISE) == 2 * first
 
 
@@ -153,15 +113,7 @@ class Constant:
         return self.tokens
 
 
-@pytest.mark.parametrize(
-    ("per_text", "uppers"),
-    [
-        # Five noise lines of 15 tokens: (500 / 3) * 3 and (1024 / 3) * 3 lines.
-        (15, [500, 1024]),
-        # Lines too heavy for any budget: the floors, 10 and twice the step.
-        (10**6, [10, 10]),
-    ],
-)
+@pytest.mark.parametrize(("per_text", "uppers"), [(15, [500, 1024]), (10**6, [10, 10])])
 def test_both_searches_are_bounded_and_reserve_their_answer_tokens(
     per_text: int,
     uppers: list[int],

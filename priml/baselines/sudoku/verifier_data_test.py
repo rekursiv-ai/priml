@@ -29,14 +29,13 @@ if TYPE_CHECKING:
 
 def _write_harvest_shard(directory: Path, name: str, *, groups: list[int]) -> str:
     """Write one harvest shard and return its sha256."""
-    rows = len(groups)
-    grid = np.full((rows, 81), 2, dtype=np.uint8)
-    np.savez(
+    grid = np.full((len(groups), 81), 2, dtype=np.uint8)
+    _write_shard(
         directory / name,
-        base_group_id=np.array(groups, dtype=np.int64),
         original=grid,
         candidate=grid,
-        flat_view_id=np.arange(rows, dtype=np.int64),
+        flat_views=list(range(len(groups))),
+        groups=groups,
     )
     return file_sha256(directory / name)
 
@@ -283,7 +282,6 @@ def test_hamming_corruption_changes_only_non_given_cells() -> None:
     solution = (torch.arange(2 * 9).reshape(2, 9) % 9 + 2).long()
     given = torch.zeros(2, 9, dtype=torch.bool)
     given[:, :4] = True
-    # Row 1 asks for more cells than its 5 blanks: the givens must still hold.
     k = torch.tensor([2, 7])
     corrupted = _corrupt_hamming(
         solution,

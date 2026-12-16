@@ -178,11 +178,10 @@ class Evaluation:
             )
         if config.env is not None:
             CraftaxEnv.check(config.env)
-            env = config.env
             if (
-                env.stall_cap is not None
-                or env.practice is not None
-                or env.boss_fight_reward is not None
+                config.env.stall_cap is not None
+                or config.env.practice is not None
+                or config.env.boss_fight_reward is not None
             ):
                 raise ValueError(
                     "an evaluation plays natural, uncapped episodes for the game's "

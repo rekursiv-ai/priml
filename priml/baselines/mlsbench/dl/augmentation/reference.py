@@ -264,9 +264,6 @@ def lockstep_record(
         augmented(name, images, seed=reference.SEED + i, factory=factory)
         for i in range(reference.STEPS)
     ]
-    losses: list[Tensor] = []
-    logits: list[Tensor] = []
-    probes: list[Tensor] = []
     with reference.seeded(reference.SEED), host_agnostic_numerics():
         step = reference.tiny_step(
             factory,
@@ -276,24 +273,10 @@ def lockstep_record(
             else reference.CLASSES,
             epochs=reference.EPOCHS,
         )
-        for index, batch in enumerate(media):
-            step.timer_epoch.global_count = index
-            result = step.train_step(media=batch, label=reference.fixed_label(index))
-            losses.append(result["loss"])
-            logits.append(result["model"])
-            probe = step.call_eval(media=reference.fixed_media(reference.STEPS))
-            assert isinstance(probe, Tensor)
-            probes.append(probe)
-            if states is not None:
-                states.append(
-                    {k: v.clone() for k, v in step.model.state_dict().items()},
-                )
+        record = reference.train_updates(step, media=media, states=states)
     key = lockstep_key(name, setting=setting)
-    return {
-        f"{key}/media": torch.stack(media),
-        f"{key}/loss": torch.stack(losses),
-        f"{key}/logits": torch.stack(logits),
-        f"{key}/probe": torch.stack(probes),
+    return {f"{key}/media": torch.stack(media)} | {
+        f"{key}/{k}": v for k, v in record.items()
     }
 
 

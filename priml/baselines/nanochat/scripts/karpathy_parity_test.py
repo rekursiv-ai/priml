@@ -26,6 +26,7 @@ import torch
 from priml.baselines.nanochat.scripts import karpathy_parity
 from priml.baselines.nanochat.train_step import NanoChatTrainStep
 from priml.optimizers.composite import CompositeOptimizer
+from priml.testing.golden import describe_difference
 from priml.train.parallelism import NoParallel
 
 
@@ -289,7 +290,7 @@ def test_main_runs_the_requested_comparison_and_reports_eval_failures(
         loss_comparisons.append((left, right))
         return "loss issue"
 
-    monkeypatch.setattr(karpathy_parity, "compare", compare)
+    monkeypatch.setattr(karpathy_parity, "describe_difference", compare)
     state_comparisons: list[int] = []
 
     def compare_state(
@@ -395,37 +396,12 @@ def test_main_runs_the_requested_comparison_and_reports_eval_failures(
     ]
 
 
-def test_compare_checks_shape_dtype_and_exact_values() -> None:
-    value = torch.tensor([1.0, 2.0])
-    assert karpathy_parity.compare("x", value, value.clone()) is None
-    assert karpathy_parity.compare("x", value, torch.tensor([1.0])) == (
-        "x: SHAPE (2,) vs (1,)"
-    )
-    assert karpathy_parity.compare("x", value, value.to(torch.float64)) == (
-        "x: DTYPE torch.float32 vs torch.float64"
-    )
-    assert karpathy_parity.compare("x", value, torch.tensor([1.0, 3.0])) == (
-        "x: DIFFERS max_abs=1.000e+00"
-    )
-
-
 def test_progress_tracks_unbilled_prefix_and_caps_at_budget() -> None:
     progress = karpathy_parity._progress_at
     assert progress(1, warmup=2, budget_steps=4) == 0
     assert progress(3, warmup=2, budget_steps=4) == 0
     assert progress(4, warmup=2, budget_steps=4) == 0.25
     assert progress(20, warmup=2, budget_steps=4) == 1
-
-
-class _ParsedArgs(Protocol):
-    clone: Path
-    corpus: Path
-    steps: int
-    warmup: int
-    budget_steps: int
-    rows: int
-    eval_batches: int
-    device: str
 
 
 class _TokenizerStub:
@@ -501,8 +477,7 @@ def test_load_upstream_uses_the_supplied_reference_and_corpus(
     assert sys.path[0] == str(root)
     assert constants.__dict__["TIME_BUDGET"] == 1e-9
     assert isinstance(prepare, _PrepareDirectory)  # pyrefly: ignore[unsafe-overlap] -- pyrefly reads a module's attributes as read-only and a protocol's members as read-write.
-    data_dir = prepare.DATA_DIR
-    assert str(corpus) == data_dir
+    assert str(corpus) == prepare.DATA_DIR
     assert loaded.__name__ == "train"
     assert sys.modules["train"] is loaded
     kernel_module = sys.modules["kernels"]
@@ -698,10 +673,8 @@ def test_prepare_module_rebinds_paths_and_restores_loader(
     corpus = tmp_path / "corpus"
     result = karpathy_parity._prepare_module(corpus, loader)
     assert result is prepare
-    data_dir = result.DATA_DIR
-    tokenizer_dir = result.TOKENIZER_DIR
-    assert data_dir == str(corpus)
-    assert tokenizer_dir == str(corpus / "tokenizer")
+    assert str(corpus) == result.DATA_DIR
+    assert str(corpus / "tokenizer") == result.TOKENIZER_DIR
     assert _TokenizerStub.from_directory.__func__.__defaults__ == (
         str(corpus / "tokenizer"),
     )
@@ -811,7 +784,7 @@ def test_compare_all_reports_missing_and_different_gradients() -> None:
         mapping,
         grads=True,
         tag="grad",
-    ) == ["grad weight: DIFFERS max_abs=1.000e+00"]
+    ) == [describe_difference("grad weight", left.weight.grad, right.weight.grad)]
 
 
 def test_build_theirs_returns_reference_model_optimizer_and_schedules(
@@ -1011,9 +984,16 @@ def test_compare_state_checks_matching_optimizer_moments() -> None:
         step,
         {"weight": "weight"},
     ) == [
-        "state weight[first_moment]: DIFFERS max_abs=1.000e+00",
-        "state weight[second_moment]: DIFFERS max_abs=2.000e+00",
-        "state weight[momentum_buffer]: DIFFERS max_abs=3.000e+00",
+        describe_difference(
+            f"state weight[{name}]",
+            torch.full((3, 2), float(fill)),
+            torch.zeros(3, 2),
+        )
+        for name, fill in (
+            ("first_moment", 1),
+            ("second_moment", 2),
+            ("momentum_buffer", 3),
+        )
     ]
 
 
@@ -1047,7 +1027,13 @@ def test_compare_state_uses_the_reference_momentum_fallback() -> None:
         their_optimizer,
         step,
         {"weight": "weight"},
-    ) == ["state weight[second_moment]: DIFFERS max_abs=4.000e+00"]
+    ) == [
+        describe_difference(
+            "state weight[second_moment]",
+            torch.full((3, 2), 4.0),
+            torch.zeros(3, 2),
+        ),
+    ]
 
 
 def test_compare_state_reports_state_held_on_one_side_only() -> None:
@@ -1115,7 +1101,11 @@ def test_compare_state_reports_a_shape_mismatch_and_continues() -> None:
         {"weight": "weight"},
     ) == [
         "state weight[first_moment]: SHAPE (1,) vs (3, 2)",
-        "state weight[second_moment]: DIFFERS max_abs=2.000e+00",
+        describe_difference(
+            "state weight[second_moment]",
+            torch.full((3, 2), 2.0),
+            torch.zeros(3, 2),
+        ),
     ]
 
 
@@ -1236,7 +1226,7 @@ def test_compare_eval_counts_disagreement_and_restores_after_error(
 def test_argument_defaults_and_overrides() -> None:
     parser = argparse.ArgumentParser()
     karpathy_parity._add_arguments(parser)
-    defaults = cast(_ParsedArgs, parser.parse_args([]))
+    defaults = cast(karpathy_parity._Flags, parser.parse_args([]))
     assert (defaults.steps, defaults.warmup, defaults.budget_steps) == (20, 11, 191)
     assert (defaults.rows, defaults.eval_batches, defaults.device) == (8, 4, "cuda")
     assert defaults.clone == Path("/opt/scratch/karpathy-autoresearch")
@@ -1251,7 +1241,7 @@ def test_argument_defaults_and_overrides() -> None:
     assert "--clone" in help_text
     assert "--corpus" in help_text
     changed = cast(
-        _ParsedArgs,
+        karpathy_parity._Flags,
         parser.parse_args(
             [
                 "--steps",

@@ -61,11 +61,6 @@ def _recorded(ordinal: int) -> Episode:
     )
 
 
-def _episode(ordinal: int) -> Captured:
-    """Return ``_recorded(ordinal)`` as capture hands it over."""
-    return _captured(_recorded(ordinal))
-
-
 def _captured(episode: Episode) -> Captured:
     """Return a recorded episode as capture hands it over."""
     return Captured(
@@ -153,7 +148,7 @@ def test_shards_publish_in_close_order(
 ) -> None:
     gate[0] = threading.Event()
     stream = writer.stream(tmp_path, index=0, threshold=1)
-    first, second = _episode(0), _episode(1)
+    first, second = _captured(_recorded(0)), _captured(_recorded(1))
     stream.add(first)
     stream.add(second)
     # Once only episode 0's decisions wait for an encoder, episode 1 is encoded
@@ -182,7 +177,7 @@ def test_the_raw_buffer_blocks_the_caller_until_encoding_frees_it(
     gate: dict[int, threading.Event],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    first, second = _episode(0), _episode(1)
+    first, second = _captured(_recorded(0)), _captured(_recorded(1))
     writer = ShardWriter(
         provenance={},
         stride=256,
@@ -229,12 +224,12 @@ def test_a_failed_shard_stops_publication_and_is_raised(
     writer: ShardWriter,
 ) -> None:
     stream = writer.stream(tmp_path, index=0, threshold=1)
-    stream.add(dataclasses.replace(_episode(0), summary={"episode": {1}}))
+    stream.add(dataclasses.replace(_captured(_recorded(0)), summary={"episode": {1}}))
     with pytest.raises(TypeError, match="set"):
         writer.finish()
     assert not read_manifest(tmp_path)
     with pytest.raises(TypeError, match="set"):
-        stream.add(_episode(1))
+        stream.add(_captured(_recorded(1)))
 
 
 def test_a_failed_last_shard_is_raised_before_its_callback_runs(
@@ -255,7 +250,9 @@ def test_a_failed_last_shard_is_raised_before_its_callback_runs(
     monkeypatch.setattr(writer, "_published", held)
     stream = writer.stream(tmp_path, index=0, threshold=1)
     try:
-        stream.add(dataclasses.replace(_episode(0), summary={"episode": {1}}))
+        stream.add(
+            dataclasses.replace(_captured(_recorded(0)), summary={"episode": {1}}),
+        )
         with pytest.raises(TypeError, match="set"):
             writer.finish()
     finally:
@@ -269,7 +266,7 @@ def test_an_episode_that_does_not_replay_fails_its_shard(
 ) -> None:
     # Capture takes no frames to store instead: the game and replay are one
     # implementation, so a hash replay misses is a fault, not a corpus quirk.
-    episodes = [_episode(ordinal) for ordinal in range(3)]
+    episodes = [_captured(_recorded(ordinal)) for ordinal in range(3)]
     hashes = episodes[1].hashes.clone()
     hashes[-1] ^= 1
     episodes[1] = dataclasses.replace(episodes[1], hashes=hashes)
@@ -286,7 +283,7 @@ def test_an_episode_whose_floors_replay_does_not_give_fails_its_shard(
     tmp_path: Path,
     writer: ShardWriter,
 ) -> None:
-    episode = _episode(0)
+    episode = _captured(_recorded(0))
     wrong = dataclasses.replace(episode.floors, died=not episode.floors.died)
     stream = writer.stream(tmp_path, index=0, threshold=1)
     stream.add(dataclasses.replace(episode, floors=wrong))
@@ -301,12 +298,12 @@ def test_a_shard_queued_behind_a_failed_one_is_not_written(
     gate: dict[int, threading.Event],
 ) -> None:
     gate[0] = threading.Event()
-    first = _episode(0)
+    first = _captured(_recorded(0))
     hashes = first.hashes.clone()
     hashes[-1] ^= 1
     stream = writer.stream(tmp_path, index=0, threshold=1)
     stream.add(dataclasses.replace(first, hashes=hashes))
-    stream.add(_episode(1))
+    stream.add(_captured(_recorded(1)))
     gate[0].set()
     with pytest.raises(ValueError, match="hash"):
         writer.finish()

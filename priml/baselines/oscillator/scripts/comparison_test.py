@@ -156,14 +156,7 @@ def _split_seed_run(study: ForecastStudy) -> dict[str, object]:
         "experiment": study.config.experiment_name,
         "seed": study.config.seed,
         "split_seeds": [
-            stream.seed
-            for stream in (
-                study.config.data.train,
-                study.config.data.validation,
-                study.config.data.synthetic,
-                study.config.data.test,
-                study.config.data.shifted,
-            )
+            stream.seed for stream in comparison._splits(study.config.data)
         ],
     }
 

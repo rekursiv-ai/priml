@@ -227,11 +227,9 @@ def test_rounds_follow_python_indexing_and_skip_what_the_reference_skips() -> No
     q1 = tiny_instances()[0]
     prompts = builder(("flat-turn", "nl", False, False, 5, False, 10**9))
     prompt = prompts.prompt(q1, ["f_1_0", "noans_a1_3"])
-    # Turn 0 reads the session's last turn, then wraps to its first.
     assert prompt.index("Sunny and warm.") < prompt.index("What is the weather")
     assert "My cat likes tuna." in prompt
     assert "Tuna is a fine treat." in prompt
-    # Turn -1 of a two-turn session is its first; turn 3 is past its end.
     first = prompts.prompt(q1, ["f_1_3", "f_1_-1", "f_2_1"])
     assert first.count("What is the weather today?") == 1
     assert "Suggest dog food brands." in first

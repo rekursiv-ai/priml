@@ -32,7 +32,11 @@ def test_a_step_is_the_global_clip_then_adams_step(
     torch.optim.Adam(plain, lr=0.1, eps=1e-5).step()
     for a, b in zip(clipped, plain, strict=True):
         assert torch.equal(a, b)
-    after = float(torch.nn.utils.get_total_norm(_gradients(clipped)))
+    after = float(
+        torch.nn.utils.get_total_norm(
+            [parameter.grad for parameter in clipped if parameter.grad is not None],
+        ),
+    )
     before = float(torch.nn.utils.get_total_norm(gradients))
     assert after == pytest.approx(before if norm is None else norm, rel=1e-5)
 
@@ -40,7 +44,7 @@ def test_a_step_is_the_global_clip_then_adams_step(
 def test_a_rate_set_as_a_tensor_is_read_at_each_step() -> None:
     """A train step replaces each group's rate with a tensor it refills per epoch."""
     parameter = torch.nn.Parameter(torch.zeros(3))
-    optimizer = ClippedAdam([parameter], lr=0.1, max_grad_norm=1.0)
+    optimizer = ClippedAdam([parameter], lr=0.1, max_grad_norm=1.0, eps=1e-5)
     rate = torch.tensor(0.0)
     optimizer.param_groups[0]["lr"] = rate
     parameter.grad = torch.ones(3)
@@ -51,19 +55,30 @@ def test_a_rate_set_as_a_tensor_is_read_at_each_step() -> None:
     assert parameter.ne(0).all()
 
 
-def test_on_the_cpu_the_step_is_not_capturable() -> None:
+class _ReportsCuda(torch.Tensor):
+    """A CPU tensor that reports itself on CUDA, to reach the capturable branch."""
+
+    is_cuda = True
+
+
+@pytest.mark.parametrize("on_cuda", [False, True])
+def test_the_step_is_capturable_exactly_on_cuda(on_cuda: bool) -> None:
     """Torch's Adam refuses capturable parameters off an accelerator."""
+    parameter = torch.zeros(2)
+    if on_cuda:
+        parameter = parameter.as_subclass(_ReportsCuda)
     optimizer = ClippedAdam(
-        [torch.nn.Parameter(torch.zeros(2))],
+        [parameter.requires_grad_()],
         lr=0.1,
         max_grad_norm=1.0,
+        eps=1e-5,
     )
-    assert not optimizer.param_groups[0]["capturable"]
+    assert optimizer.param_groups[0]["capturable"] is on_cuda
 
 
 def test_a_closure_is_evaluated_before_the_clip() -> None:
     parameter = torch.nn.Parameter(torch.zeros(2))
-    optimizer = ClippedAdam([parameter], lr=0.1, max_grad_norm=1.0)
+    optimizer = ClippedAdam([parameter], lr=0.1, max_grad_norm=1.0, eps=1e-5)
 
     def closure() -> float:
         optimizer.zero_grad()
@@ -79,15 +94,12 @@ def test_a_closure_is_evaluated_before_the_clip() -> None:
 @pytest.mark.parametrize("value", [0.0, -1.0, math.inf, math.nan])
 def test_a_clip_that_is_not_positive_and_finite_is_refused(value: float) -> None:
     with pytest.raises(ValueError, match="max_grad_norm"):
-        ClippedAdam([torch.nn.Parameter(torch.zeros(2))], lr=0.1, max_grad_norm=value)
-
-
-def _gradients(parameters: list[torch.nn.Parameter]) -> list[torch.Tensor]:
-    gradients: list[torch.Tensor] = []
-    for parameter in parameters:
-        assert parameter.grad is not None
-        gradients.append(parameter.grad)
-    return gradients
+        ClippedAdam(
+            [torch.nn.Parameter(torch.zeros(2))],
+            lr=0.1,
+            max_grad_norm=value,
+            eps=1e-5,
+        )
 
 
 if __name__ == "__main__":

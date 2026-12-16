@@ -67,8 +67,6 @@ def test_outcomes_join_both_splits_of_each_world(tmp_path: Path) -> None:
 def test_distance_adds_the_return_error_and_the_deepest_floors_moved() -> None:
     evaluated = Evaluation(mean_return=100.0, reach=(1.0, 0.5, 0.25) + (0.0,) * 6)
     world = _outcomes(mean_return=110.0, reach=(1.0, 0.75) + (0.0,) * 7)
-    # A tenth off in return; floors 1 and 2 differ by a quarter each, over a
-    # mean deepest floor of three quarters.
     assert distance(world, evaluated) == pytest.approx(0.1 + 0.5 / 0.75)
     same = _outcomes(mean_return=100.0, reach=evaluated.reach)
     assert distance(same, evaluated) == 0.0

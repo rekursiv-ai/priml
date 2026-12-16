@@ -24,10 +24,6 @@ from priml.model.norm import CenteredRMSNorm
 from priml.testing.devices import assert_forward_placed
 
 
-def _layer_cache(module: GatedAttention, state: KVCache) -> dict[object, object]:
-    return {module.depth_index: state}
-
-
 if TYPE_CHECKING:
     from priml.model.custom_types import AttentionKernel
 
@@ -45,8 +41,8 @@ def test_gated_attention_cache_continuation() -> None:
     with torch.no_grad():
         expected = model(x)
         cache = model.alloc_kv_cache(batch=2, max_seq=5)
-        prefix = model.forward(x[:, :3], cache=_layer_cache(model, cache))
-        suffix = model.forward(x[:, 3:], cache=_layer_cache(model, cache))
+        prefix = model.forward(x[:, :3], cache={model.depth_index: cache})
+        suffix = model.forward(x[:, 3:], cache={model.depth_index: cache})
     torch.testing.assert_close(torch.cat([prefix, suffix], dim=1), expected)
     assert cache.seen == 5
 
@@ -166,7 +162,7 @@ def test_gated_attention_rejects_cache_overflow_before_mutation() -> None:
     cache = model.alloc_kv_cache(batch=2, max_seq=2)
 
     with pytest.raises(ValueError, match="cache capacity would be exceeded"):
-        model.forward(torch.randn(2, 3, 8), cache=_layer_cache(model, cache))
+        model.forward(torch.randn(2, 3, 8), cache={model.depth_index: cache})
 
     assert cache.seen == 0
 
@@ -216,7 +212,7 @@ def test_gated_attention_rejects_cache_geometry_before_mutation(
     original_k, original_v = cache.k.clone(), cache.v.clone()
 
     with pytest.raises(ValueError, match="cache batch, head, and feature geometry"):
-        model.forward(torch.randn(2, 3, 8), cache=_layer_cache(model, cache))
+        model.forward(torch.randn(2, 3, 8), cache={model.depth_index: cache})
 
     assert cache.length == 0
     assert cache.seen == 0
@@ -330,10 +326,10 @@ def test_gated_attention_cached_decode_window_restricts_attention(
     with torch.no_grad():
         cache_a = model.alloc_kv_cache(batch=2, max_seq=6)
         cache_b = model.alloc_kv_cache(batch=2, max_seq=6)
-        _ = model.forward(x[:, :4], cache=_layer_cache(model, cache_a))
-        _ = model.forward(x[:, :4], cache=_layer_cache(model, cache_b))
-        windowed = model.forward(x[:, 4:], cache=_layer_cache(model, cache_a), window=0)
-        full = model.forward(x[:, 4:], cache=_layer_cache(model, cache_b), window=-1)
+        model.forward(x[:, :4], cache={model.depth_index: cache_a})
+        model.forward(x[:, :4], cache={model.depth_index: cache_b})
+        windowed = model.forward(x[:, 4:], cache={model.depth_index: cache_a}, window=0)
+        full = model.forward(x[:, 4:], cache={model.depth_index: cache_b}, window=-1)
 
     assert not torch.equal(windowed, full)
 
@@ -355,8 +351,8 @@ def test_gated_attention_cached_decode_window_zero_pins_to_value_projection() ->
 
     with torch.no_grad():
         cache = model.alloc_kv_cache(batch=2, max_seq=6)
-        _ = model.forward(x[:, :4], cache=_layer_cache(model, cache))
-        actual = model.forward(decode, cache=_layer_cache(model, cache), window=0)
+        model.forward(x[:, :4], cache={model.depth_index: cache})
+        actual = model.forward(decode, cache={model.depth_index: cache}, window=0)
 
         shape = (*decode.shape[:-1], -1, model.channels_head)
         gate = (
@@ -398,13 +394,13 @@ def test_gated_attention_cached_chunk_keeps_causality_when_window_is_unmasked(
         model.proj_v.weight.fill_(1)
         model.proj_out.weight.fill_(1)
         cache = model.alloc_kv_cache(batch=2, max_seq=4)
-        _ = model.forward(
+        model.forward(
             torch.tensor([[[2.0], [4.0]], [[2.0], [4.0]]]),
-            cache=_layer_cache(model, cache),
+            cache={model.depth_index: cache},
         )
         actual = model.forward(
             torch.tensor([[[6.0], [8.0]], [[6.0], [8.0]]]),
-            cache=_layer_cache(model, cache),
+            cache={model.depth_index: cache},
             window=window,
         )
 
@@ -427,12 +423,12 @@ def test_gated_attention_consumes_caller_causality_message(is_causal: bool) -> N
         cache = model.alloc_kv_cache(batch=2, max_seq=4)
         prefix = model.forward(
             x[:, :2],
-            cache=_layer_cache(model, cache),
+            cache={model.depth_index: cache},
             is_causal=is_causal,
         )
         suffix = model.forward(
             x[:, 2:],
-            cache=_layer_cache(model, cache),
+            cache={model.depth_index: cache},
             is_causal=is_causal,
         )
 
@@ -587,11 +583,11 @@ def test_gated_attention_fills_only_an_unset_norm_width() -> None:
     config.channels_in = 7
     config.channels_head = 5
     assert isinstance(config.norm_qk, CenteredRMSNorm.Config)
-    filled = config.copy_tree().finalize().norm_qk
+    filled = config.finalized().norm_qk
     assert isinstance(filled, CenteredRMSNorm.Config)
     assert filled.channels_in == 5
     config.norm_qk.channels_in = 3
-    kept = config.copy_tree().finalize().norm_qk
+    kept = config.finalized().norm_qk
     assert isinstance(kept, CenteredRMSNorm.Config)
     assert kept.channels_in == 3
 
@@ -705,7 +701,7 @@ def test_gated_attention_forward_forwards_positions_and_mask() -> None:
 
     actual = model.forward(
         x,
-        cache=_layer_cache(model, cache),
+        cache={model.depth_index: cache},
         positions=positions,
         attn_mask=mask,
     )
@@ -779,7 +775,7 @@ def _step_after_cache(module: nn.Module, x: Tensor, *, context_len: int) -> Tens
     assert isinstance(module, GatedAttention)
     state = module.alloc_kv_cache(batch=x.shape[0], max_seq=context_len + x.shape[-2])
     state.length = state.seen = context_len
-    return module(x, cache=_layer_cache(module, state))
+    return module(x, cache={module.depth_index: state})
 
 
 if __name__ == "__main__":

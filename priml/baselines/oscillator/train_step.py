@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import field
-from typing import TYPE_CHECKING, Protocol, TypedDict, runtime_checkable
+from typing import TYPE_CHECKING, NamedTuple, Protocol, TypedDict, runtime_checkable
 
 import math
 
@@ -18,7 +19,10 @@ from priml.baselines.oscillator.data import STATE_CHANNELS
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from priml.baselines.oscillator.data import Oscillator, Windows
+    from priml.train.train_step import TrainStep
 
 
 class _FitCounts(TypedDict):
@@ -31,6 +35,107 @@ class FitReport(_FitCounts, total=False):
     """What a forecasting method reports after fitting."""
 
     validation_scaled_mse: float
+
+
+class Selection(NamedTuple):
+    """The validation-chosen checkpoint of :func:`fit_with_validation`."""
+
+    loss: float
+    """Its validation scaled MSE."""
+
+    attempt: int
+    """The attempted update it was taken after."""
+
+    update: int
+    """Its successful updates: ``attempt`` minus the updates skipped by then."""
+
+    attempts: int
+    """Updates attempted over the whole fit."""
+
+    skipped: int
+    """Updates skipped over the whole fit."""
+
+
+def fit_with_validation(
+    step: TrainStep,
+    *,
+    media: Tensor,
+    label: Tensor,
+    validation: tuple[Tensor, Tensor],
+    normalize: Callable[[Tensor], Tensor],
+    unscale: Tensor,
+    predict: Callable[[Tensor], Tensor],
+    batch_size: int,
+    sample_seed: int,
+    updates: int,
+    validation_every: int,
+) -> Selection:
+    """Train ``step`` on sampled batches and restore its best validation state.
+
+    Validates after every ``validation_every``-th update of this call and the
+    last; keeps the full train-step state at the lowest finite validation loss.
+
+    Args:
+      step: The train step; its state ends at the chosen checkpoint. Updates it
+        already took (pretraining) count toward its attempts, not the schedule.
+      media: Training histories.
+      label: Training targets.
+      validation: Validation histories and targets.
+      normalize: Maps raw windows to the model's inputs.
+      unscale: Per-channel scale dividing validation errors.
+      predict: Forecasts in raw units, as the method serves them.
+      batch_size: Windows drawn per micro-batch.
+      sample_seed: Seeds the batch draws.
+      updates: Optimizer updates; each spans ``accumulate_grad_batches`` draws.
+      validation_every: Updates between validations.
+
+    Returns:
+      selection: The chosen checkpoint and the fit's update counts.
+
+    Raises:
+      ValueError: No validation loss was finite.
+
+    """
+    generator = torch.Generator().manual_seed(sample_seed)
+    best_loss = math.inf
+    best: tuple[int, int, TrainStep.StateDict] | None = None
+    start = step.global_step
+    for _ in range(updates * step.accumulate_grad_batches):
+        indices = torch.randint(len(media), (batch_size,), generator=generator)
+        step.train_step(
+            **step.preprocess_batch(
+                {
+                    "media": normalize(media[indices]),
+                    "label": normalize(label[indices]),
+                },
+            ),
+        )
+        attempt = step.global_step
+        done = attempt - start
+        if not step.accumulation_steps and (
+            done % validation_every == 0 or done == updates
+        ):
+            with torch.no_grad():
+                loss = float(
+                    ((predict(validation[0]) - validation[1]) / unscale)
+                    .square()
+                    .mean(),
+                )
+            if math.isfinite(loss) and loss < best_loss:
+                best_loss = loss
+                best = (
+                    attempt,
+                    attempt - step.skipped_steps,
+                    deepcopy(step.state_dict()),
+                )
+    if best is None:
+        raise ValueError(
+            "No finite validation checkpoint was found.",  # pragma: no mutate[diagnostic-text] -- Callers match only "finite validation checkpoint".
+        )
+    best_attempt, best_update, best_state = best
+    attempts, skipped = step.global_step, step.skipped_steps
+    step.load_state_dict(best_state)
+    return Selection(best_loss, best_attempt, best_update, attempts, skipped)
 
 
 class ForecastMethod(Protocol):
@@ -192,53 +297,43 @@ class DLinearForecast:
             ):
                 raise ValueError("Data dimensions do not match DLinear.")
         # Keep validation and test data out of normalization.
-        self.mean, self.scale = train.channel_stats()
-        train_generator = torch.Generator().manual_seed(cfg.sample_seed)
+        mean, scale = self.mean, self.scale = train.channel_stats()
         cheap_generator = torch.Generator().manual_seed(cfg.sample_seed + 1)
-        best_loss = math.inf
-        best_update = 0
-        best_weights: dict[str, Tensor] = {}
-        for update in range(cfg.updates):
-            pretraining = update < cfg.pretrain_updates
-            source = synthetic if pretraining else train
+        for _ in range(cfg.pretrain_updates * self.step.accumulate_grad_batches):
             indices = torch.randint(
-                len(source.media),
+                len(synthetic.media),
                 (cfg.batch_size,),
-                generator=cheap_generator if pretraining else train_generator,
+                generator=cheap_generator,
             )
             self.step.train_step(
                 **self.step.preprocess_batch(
                     {
-                        "media": (source.media[indices] - self.mean) / self.scale,
-                        "label": (source.label[indices] - self.mean) / self.scale,
+                        "media": (synthetic.media[indices] - mean) / scale,
+                        "label": (synthetic.label[indices] - mean) / scale,
                     },
                 ),
             )
-            reference_updates = update + 1 - cfg.pretrain_updates
-            if reference_updates > 0 and (
-                reference_updates % cfg.validation_every == 0
-                or update + 1 == cfg.updates
-            ):
-                loss = float(
-                    ((self.predict(validation.media) - validation.label) / self.scale)
-                    .square()
-                    .mean(),
-                )
-                if loss < best_loss:
-                    best_loss = loss
-                    best_update = update + 1
-                    best_weights = {
-                        key: value.clone()
-                        for key, value in self.step.model.state_dict().items()
-                    }
-        if not best_weights:
+        try:
+            chosen = fit_with_validation(
+                self.step,
+                media=train.media,
+                label=train.label,
+                validation=(validation.media, validation.label),
+                normalize=lambda x: (x - mean) / scale,
+                unscale=scale,
+                predict=self.predict,
+                batch_size=cfg.batch_size,
+                sample_seed=cfg.sample_seed,
+                updates=cfg.updates - cfg.pretrain_updates,
+                validation_every=cfg.validation_every,
+            )
+        except ValueError:
             self.mean = self.scale = None
-            raise ValueError("No finite validation checkpoint was found.")
-        self.step.model.load_state_dict(best_weights)
+            raise
         return {
-            "updates": self.step.global_step,
-            "best_update": best_update,
-            "validation_scaled_mse": best_loss,
+            "updates": chosen.attempts,
+            "best_update": chosen.attempt,
+            "validation_scaled_mse": chosen.loss,
             "pretrain_updates": cfg.pretrain_updates,
         }
 

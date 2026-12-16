@@ -57,7 +57,7 @@ def test_dwa_weights_equally_in_the_first_epoch_and_by_loss_ratio_after() -> Non
 
 def test_dwa_resets_to_equal_weights_whenever_the_epoch_is_zero() -> None:
     module = DynamicWeightAverage.Config().make()
-    _ = module(torch.tensor(2.0), torch.tensor(4.0), 0, 3)
+    module(torch.tensor(2.0), torch.tensor(4.0), 0, 3)
     assert module(torch.tensor(1.0), torch.tensor(1.0), 0, 3).item() == 2.0
 
 
@@ -71,7 +71,7 @@ def test_dwa_moves_a_restored_history_to_the_losses_device() -> None:
 
 def test_dwa_refuses_a_restored_history_that_is_not_a_tensor() -> None:
     dwa = DynamicWeightAverage.Config().make()
-    with pytest.raises(ValueError, match="state is None or isinstance"):
+    with pytest.raises(ValueError, match="Tensor or None; got list"):
         dwa.set_extra_state([1.0, 2.0])
     assert dwa.prev_losses is None
 
@@ -87,7 +87,6 @@ def test_pcgrad_leaves_agreeing_gradients_summed() -> None:
 def test_pcgrad_projects_conflicting_gradients_off_each_other() -> None:
     w = torch.tensor([1.0, 0.0], requires_grad=True)
     module = PCGrad.Config().make()
-    # Gradients (1, 1) and (-1, 0): the dot product is -1.
     module((w[0] + w[1]) * 1, -w[0], 0, 3).backward()
     g0, g1 = torch.tensor([1.0, 1.0]), torch.tensor([-1.0, 0.0])
     p0 = g0 - (-1 / (1 + module.eps)) * g1

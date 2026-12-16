@@ -60,7 +60,7 @@ class LPIPSLoss(nn.Module):
         """
         del model_output, batch
         if x.ndim != 5:
-            raise ValueError("Expected 5D tensor [B, C, T, H, W]")
+            raise ValueError(f"LPIPSLoss needs a 5D video, got shape {tuple(x.shape)}.")
 
         # Subsample unique random frames (at most max_num_random_frames or total frames)
         num_frames = x.shape[-3]

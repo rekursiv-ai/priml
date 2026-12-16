@@ -164,7 +164,7 @@ def _gradient(parameter: Tensor) -> Tensor:
     """Return a parameter's gradient, which ``_by_shape`` guaranteed exists."""
     grad = parameter.grad
     if grad is None:
-        raise ValueError("Expected grad is not None.")
+        raise ValueError("NorMuon parameter has no gradient.")
     return grad
 
 

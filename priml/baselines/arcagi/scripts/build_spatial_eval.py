@@ -170,16 +170,19 @@ def build_spatial_eval(
     scale_weights = normalize_scale_weights(scale_weights)
     rng = np.random.default_rng(seed)
     src_test = source_dir / "test"
-    inputs = _rows(_load(src_test / "all__inputs.npy"))
-    labels = _rows(_load(src_test / "all__labels.npy"))
+    inputs = _rows(load_array(src_test / "all__inputs.npy", np.integer))
+    labels = _rows(load_array(src_test / "all__labels.npy", np.integer))
     puzzle_indices = cast(
         list[int],
-        _load(src_test / "all__puzzle_indices.npy").tolist(),
+        load_array(src_test / "all__puzzle_indices.npy", np.integer).tolist(),
     )
-    group_indices = cast(list[int], _load(src_test / "all__group_indices.npy").tolist())
+    group_indices = cast(
+        list[int],
+        load_array(src_test / "all__group_indices.npy", np.integer).tolist(),
+    )
     puzzle_ids = cast(
         list[int],
-        _load(src_test / "all__puzzle_identifiers.npy").tolist(),
+        load_array(src_test / "all__puzzle_identifiers.npy", np.integer).tolist(),
     )
     identifiers = json_loads((source_dir / "identifiers.json").read_text(), list[str])
 
@@ -349,10 +352,6 @@ class _SpatialEvalBuild:
             spec=self._spec,
         )
         self._built = True
-
-
-def _load(path: Path) -> NDArray[np.integer]:
-    return load_array(path, np.integer)
 
 
 def _rows(array: NDArray[np.integer]) -> list[NDArray[np.int64]]:

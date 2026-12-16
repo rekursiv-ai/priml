@@ -38,8 +38,6 @@ def test_off_cuda_a_flash4_experiment_scores_in_float32_on_sdpa(tmp_path: Path) 
     assert not model.training
     assert _kernels(model) == {SdpaVarlen}
     assert {p.dtype for p in model.parameters()} == {torch.float32}
-    # Training's bfloat16 autocast is a CUDA one; off CUDA the model scores in
-    # float32.
     assert config.step.dtype_autocast == torch.bfloat16
     assert isinstance(autocast(config, torch.device("cpu")), nullcontext)
 
@@ -68,7 +66,6 @@ def test_the_declared_model_keeps_the_experiments_flash4_kernels(
 @pytest.mark.filterwarnings("ignore:CUDA is not available:UserWarning")
 def test_on_cuda_the_experiments_autocast_is_entered() -> None:
     config = smoke_on_flash4_in_bfloat16()
-    # `torch` caches autocast casts by default; training does not.
     assert torch.is_autocast_cache_enabled()
     assert not config.step.autocast_cache_enabled
     with autocast(config, torch.device("cuda")):
@@ -98,7 +95,6 @@ def test_on_cuda_the_experiments_flash4_kernels_and_autocast_are_kept(
         pytest.skip(str(error))
     checkpoint = _saved(tmp_path)
     device = torch.device("cuda")
-    # Every build initializes its model once; the checkpoint needs only one.
     with patch.object(
         WorldModel,
         "reset_parameters",
@@ -113,11 +109,9 @@ def test_on_cuda_the_experiments_flash4_kernels_and_autocast_are_kept(
     assert initialized.call_count == 1
     assert _kernels(model) == {Flash4Varlen}
     assert {p.device.type for p in model.parameters()} == {"cuda"}
-    state = cast(dict[str, object], torch.load(checkpoint, weights_only=True))
-    step = cast(dict[str, object], state["step"])
-    saved = cast(dict[str, torch.Tensor], step["model"])
+    saved = model_state(checkpoint)
     for name, tensor in model.state_dict().items():
-        assert torch.equal(tensor.cpu(), saved[name]), name
+        assert torch.equal(tensor.cpu(), cast(torch.Tensor, saved[name])), name
     with autocast(config, device):
         assert torch.get_autocast_dtype("cuda") == torch.bfloat16
         assert torch.is_autocast_enabled("cuda")

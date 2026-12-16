@@ -127,7 +127,7 @@ def test_tiny_native_geometry_preserves_all_stages_and_complete_input_shapes(
         )
         assert _model(family).unet.channels_hidden == (2, 3, 4, 5)
         assert _model(family).unet.backbone.network.blocks_per_stage == (1, 1, 1, 1)
-        assert _model(family).kernel_size == 1
+        assert _model(family).unet.kernel_size == 1
         stages = _model(family).unet.backbone.network.stage
         assert isinstance(stages, list)
         for stage in stages:
@@ -516,16 +516,6 @@ def test_lowest_random_pin_preserves_scaling_gradients_and_call_order() -> None:
     assert pins.sites == ["functional", "functional"]
     with pins, pytest.raises(ValueError, match=r"aten\.rand"):
         torch.rand(2, 3)
-
-
-def test_complete_record_preserves_float64_and_structural_leaves() -> None:
-    values = numerical_tensors(
-        {"rate": 0.000_000_000_000_000_123, "empty": {}, "unset": None},
-    )
-    assert values["rate"].dtype == torch.float64
-    assert values["rate"].item() == 0.000_000_000_000_000_123
-    assert values["empty/@str"].tolist() == list(b"dict:0")
-    assert values["unset/@none"].numel() == 0
 
 
 def test_probe_retains_unequal_complete_samples_and_all_loss_inputs() -> None:

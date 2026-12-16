@@ -224,7 +224,7 @@ def _destination(output: Path, *, inputs: Sequence[Path]) -> Path:
     destination = validated_output_path(output, protected=inputs)
     if any(path.resolve().is_relative_to(destination.resolve()) for path in inputs):
         raise ValueError("Request output contains a protected input.")
-    destination.mkdir(parents=True, exist_ok=False)
+    destination.mkdir(parents=True)
     return destination
 
 
@@ -255,15 +255,17 @@ def _formula_text(vector: NDArray[np.int16]) -> str | None:
 
 
 def _finish(destination: Path, *, inputs: Sequence[Path]) -> None:
-    manifest = {
-        "format_version": 1,
-        "implementation": "independent Priml preparation requests",
-        "inputs": input_digests(inputs),
-        "files": source_digests(sorted(destination.glob("*.parquet"))),
-        "generator": {
-            str(path.relative_to(_CWD)): sha256_file(path)
-            for path in sorted(_CWD.rglob("*.py"))
-            if not path.name.endswith("_test.py")
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "implementation": "independent Priml preparation requests",
+            "inputs": input_digests(inputs),
+            "files": source_digests(sorted(destination.glob("*.parquet"))),
+            "generator": {
+                str(path.relative_to(_CWD)): sha256_file(path)
+                for path in sorted(_CWD.rglob("*.py"))
+                if not path.name.endswith("_test.py")
+            },
         },
-    }
-    write_manifest(destination, manifest)
+    )

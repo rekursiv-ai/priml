@@ -268,8 +268,6 @@ class Qwen3(Transformer):
 
         @override
         def finalize(self) -> Self:
-            # Mutate-before-super is library convention -- matches
-            # TransformerBlock/SwiGLU/MoE.
             if not isinstance(self.block, list):
                 # One template, copied per layer: a shared node would have each
                 # block's own finalize push its widths into the others.
@@ -296,12 +294,10 @@ class Qwen3(Transformer):
             attn = block.attn
             if isinstance(attn, Attention.Config):
                 attn.channels_in = self.channels_in
-                rope = attn.rope
-                if isinstance(rope, RoPE.Config):
-                    rope.channels_head = attn.channels_head
-            ffn = block.ffn
-            if isinstance(ffn, SwiGLU.Config):
-                ffn.channels_in = self.channels_in
+                if isinstance(attn.rope, RoPE.Config):
+                    attn.rope.channels_head = attn.channels_head
+            if isinstance(block.ffn, SwiGLU.Config):
+                block.ffn.channels_in = self.channels_in
 
     @classmethod
     def load(

@@ -41,29 +41,26 @@ class _Table:
         return self.mass
 
 
-def _atoms(*atoms: _Atom) -> Sequence[Chem.Atom]:
-    return cast("Sequence[Chem.Atom]", atoms)
-
-
 def test_isotope_formula_hydrogen_and_mass_properties() -> None:
     elements = ("C", "N", "H", "O")
     masses = np.array([12.0, 14.0, 1.0, 16.0])
     table = _Table(13.5)
     actual = atom_properties(
-        _atoms(
-            _Atom("C", isotope=13, implicit=0, explicit=3),
-            _Atom("N", isotope=0, implicit=3, explicit=0),
+        cast(
+            "Sequence[Chem.Atom]",
+            [
+                _Atom("C", isotope=13, implicit=0, explicit=3),
+                _Atom("N", isotope=0, implicit=3, explicit=0),
+            ],
         ),
         formula="CH6N+",
         elements=elements,
         masses=masses,
         periodic_table=cast("Chem.PeriodicTable", table),
     )
-    # The formula omits the count of C and N; H6 is parsed as six.
     np.testing.assert_array_equal(actual.formula, [1.0, 1.0, 6.0, 0.0])
     np.testing.assert_array_equal(actual.elements, [0, 1])
     np.testing.assert_array_equal(actual.hydrogens, [3, 3])
-    # Only the isotopically labelled carbon consults the periodic table.
     np.testing.assert_array_equal(actual.masses, [13.5, 14.0])
     np.testing.assert_array_equal(actual.hydrogenated_masses, [16.5, 17.0])
     np.testing.assert_array_equal(
@@ -78,10 +75,13 @@ def test_isotope_formula_hydrogen_and_mass_properties() -> None:
 
 def test_repeated_elements_accumulate_and_a_bare_hydrogen_atom_counts() -> None:
     actual = atom_properties(
-        _atoms(
-            _Atom("C", isotope=0, implicit=3, explicit=0),
-            _Atom("C", isotope=0, implicit=3, explicit=0),
-            _Atom("H", isotope=0, implicit=0, explicit=0),
+        cast(
+            "Sequence[Chem.Atom]",
+            [
+                _Atom("C", isotope=0, implicit=3, explicit=0),
+                _Atom("C", isotope=0, implicit=3, explicit=0),
+                _Atom("H", isotope=0, implicit=0, explicit=0),
+            ],
         ),
         formula="C2H7",
         elements=("C", "H"),
@@ -99,7 +99,7 @@ def test_repeated_elements_accumulate_and_a_bare_hydrogen_atom_counts() -> None:
 
 def test_zero_atoms_keep_every_element_axis() -> None:
     actual = atom_properties(
-        _atoms(),
+        cast("Sequence[Chem.Atom]", []),
         formula="",
         elements=("C", "H"),
         masses=np.array([12.0, 1.0]),

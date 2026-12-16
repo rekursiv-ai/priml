@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import KW_ONLY
+from dataclasses import KW_ONLY, field
 from typing import Protocol, Self, override, runtime_checkable
 
 import math
 
-from configgle import Fig, Makeable
+from configgle import Fig, InlineConfig, Makeable
 from torch import Tensor, nn
 
 import torch
@@ -37,20 +37,36 @@ class TimestepEmbedder(nn.Module):
         max_period: float = 10_000.0
         """Longest sinusoid period; sets the lowest represented frequency."""
 
-        activation: Makeable[nn.Module] | None = None
-        """Activation between the two projections; ``None`` uses ``SiLU``."""
+        proj_in: Linear.Config = field(
+            default_factory=lambda: Linear.Config(bias=True, init_bias=None),
+        )
+        """``channels_frequency -> channels_out``; torch's default draws."""
+
+        activation: Makeable[nn.Module] = field(
+            default_factory=lambda: InlineConfig(nn.SiLU),
+        )
+        """Activation between the two projections."""
+
+        proj_out: Linear.Config = field(
+            default_factory=lambda: Linear.Config(bias=True, init_bias=None),
+        )
+        """``channels_out -> channels_out``; torch's default draws."""
+
+        @override
+        def finalize(self) -> Self:
+            self.proj_in.channels_in = self.channels_frequency
+            self.proj_in.channels_out = self.channels_out
+            self.proj_out.channels_in = self.proj_out.channels_out = self.channels_out
+            return super().finalize()
 
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.channels_frequency = config.channels_frequency
         self.max_period = config.max_period
-        activation = (
-            nn.SiLU() if config.activation is None else config.activation.make()
-        )
         self.mlp = nn.Sequential(
-            nn.Linear(config.channels_frequency, config.channels_out),
-            activation,
-            nn.Linear(config.channels_out, config.channels_out),
+            config.proj_in.make(),
+            config.activation.make(),
+            config.proj_out.make(),
         )
 
     def frequencies(self, t: Tensor) -> Tensor:
@@ -101,12 +117,6 @@ class LabelEmbedder(nn.Module):
         Zero removes the null row entirely rather than leaving it untrained,
         so a run without classifier-free guidance carries no dead parameters."""
 
-        @override
-        def finalize(self) -> Self:
-            if math.isnan(self.dropout) or self.dropout < 0.0 or self.dropout >= 1.0:
-                raise ValueError(f"dropout must be in [0, 1); got {self.dropout}.")
-            return super().finalize()
-
         @property
         def num_rows(self) -> int:
             """Rows in the embedding table, including any null class.
@@ -118,10 +128,17 @@ class LabelEmbedder(nn.Module):
             return self.channels_in + int(self.dropout > 0)
 
     def __init__(self, config: Config) -> None:
+        if math.isnan(config.dropout) or config.dropout < 0.0 or config.dropout >= 1.0:
+            raise ValueError(f"dropout must be in [0, 1); got {config.dropout}.")
         super().__init__()
         self.num_classes = config.channels_in
         self.dropout = config.dropout
-        self.embedding_table = nn.Embedding(config.num_rows, config.channels_out)
+        # N(0, 1), as ``nn.Embedding`` draws; callers rescale in their own init.
+        self.embedding_table = Embedding.Config(
+            channels_in=config.num_rows,
+            channels_out=config.channels_out,
+            init_weight=nn.init.normal_,
+        ).make()
 
     def token_drop(self, labels: Tensor) -> Tensor:
         """Replace a random fraction of labels with the null class.

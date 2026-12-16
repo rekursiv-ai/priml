@@ -184,7 +184,6 @@ def test_the_archive_holds_the_kernels_dtypes_and_the_envs_slots() -> None:
     assert {name: cast("np.ndarray", getattr(kept, name)).dtype for name in dtypes} == {
         name: np.dtype(dtype) for name, dtype in dtypes.items()
     }
-    # The entries keep a training row's stats: its clocks and branch count.
     assert kept.stats.dtype == TRAINING_STATS_DTYPE
 
 
@@ -192,22 +191,24 @@ def test_the_archive_holds_the_kernels_dtypes_and_the_envs_slots() -> None:
     ("fraction", "controller", "counted", "selected"),
     [
         # (horizon, restores) so far, (steps, branch_steps) now.
-        # Before any restore, a branch lasts the horizon: ceil(10 / 4).
         (0.5, (4, 0), (16, 14), 3),
-        # Then the branch steps over the restores: ceil(6 / 2).
         (0.5, (4, 5), (0, 10), 3),
-        # At most the horizon, 16, not 100: ceil(28 / 16).
         (1.0, (16, 1), (0, 100), 2),
-        # At least one step, not 0.75: ceil(2 / 1).
         (1.0, (4, 40), (0, 30), 2),
-        # Ahead of the target, none.
         (0.5, (4, 5), (0, 20), 0),
-        # Capped at ceil(num_envs * fraction) = 4 ...
         (0.5, (4, 0), (64, 0), 4),
-        # ... and at the rows besides the two donors, 6.
         (1.0, (4, 0), (64, 0), 6),
-        # No rollout counted yet, so no horizon: none.
         (0.5, (0, 0), (16, 0), 0),
+    ],
+    ids=[
+        "branch-lasts-the-horizon",
+        "branch-steps-over-restores",
+        "at-most-the-horizon",
+        "at-least-one-step",
+        "ahead-of-target",
+        "capped-at-fraction",
+        "capped-at-non-donors",
+        "no-horizon-yet",
     ],
 )
 def test_the_controller_restores_the_deficit_over_a_branchs_mean_length(
@@ -345,24 +346,18 @@ def test_prepare_sizes_each_rollout_toward_the_fraction(
     kept = practice.archive
     batch = _batch()
     branch_steps = typed(batch.stats["branch_steps"], np.int64)
-    # Before any step the horizon is unknown, and the archive is empty.
     practice.prepare(batch)
     assert practice.metrics()["practice/selected"] == 0.0
     kept.sizes[:] = [0, 2, 1, 0]
     kept.save_slots[6] = 3
-    # One rollout of 4 steps: duration 4, deficit (32 + 32) / 4 = 16, so
-    # 16 / 4 = 4 rows, capped at min(8 - 2, ceil(8 / 4)) = 2.
     kept.counts[:] = [16, 16]
     practice.prepare(batch)
     assert practice.metrics()["practice/selected"] == 2.0
     assert practice.metrics()["practice/sample_level_mean"] == 1.5
-    # 20 branch steps over 2 restores last 10, clamped to the horizon 4;
-    # the deficit 96 / 4 - 20 = 4 takes one row.
     kept.counts[:] = [32, 32]
     branch_steps[:2] = 10
     practice.prepare(batch)
     assert practice.metrics()["practice/selected"] == 1.0
-    # Past the target, the deficit is negative: no row.
     kept.counts[:] = [48, 48]
     branch_steps[:2] = 20
     practice.prepare(batch)
@@ -374,7 +369,6 @@ def test_prepare_sizes_each_rollout_toward_the_fraction(
         "practice/selected": 0.0,
     }
     assert practice.controller.tolist()[:4] == (3, 96, 40, 4)
-    # All practice: the cap is every row but the donors, min(8 - 2, 8) = 6.
     practice.fraction = 1.0
     kept.counts[:] = [64, 64]
     practice.prepare(batch)

@@ -20,11 +20,6 @@ import pytest
 from priml.baselines.tmax.scripts import prepare_data, upstream
 
 
-def _sha256(path: Path) -> str:
-    """Return the digest the script pins the archive to."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 # The suite runs on the repository's 3.12 floor as well as on 3.14, and only 3.14 can
 # WRITE zstd through tarfile. Compressing a plain tar with pyarrow keeps the fixture
 # available on both.
@@ -267,6 +262,7 @@ def test_task_data_is_extracted_to_upstreams_layout(tmp_path: Path) -> None:
 def test_a_pinned_upstream_checkout_is_left_alone(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A verified checkout must not be cloned again."""
 
@@ -279,7 +275,9 @@ def test_a_pinned_upstream_checkout_is_left_alone(
         raise AssertionError("a staged checkout must not be cloned")
 
     monkeypatch.setattr(subprocess, "run", fail)
-    prepare_data._stage_upstream(tmp_path)
+    with caplog.at_level("INFO", logger=prepare_data.logger.name):
+        prepare_data._stage_upstream(tmp_path)
+    assert caplog.messages == [f"upstream: already staged at {tmp_path}"]
 
 
 def test_an_upstream_checkout_at_the_wrong_commit_is_refused(
@@ -315,7 +313,11 @@ def test_the_pinned_archive_is_verified_then_staged(
         return archive
 
     monkeypatch.setattr(prepare_data, "_archive_path", archive_path)
-    monkeypatch.setattr(prepare_data, "ARCHIVE_SHA256", _sha256(archive))
+    monkeypatch.setattr(
+        prepare_data,
+        "ARCHIVE_SHA256",
+        hashlib.sha256(archive.read_bytes()).hexdigest(),
+    )
     directory = tmp_path / "rollouts"
     prepare_data._stage_rollouts(directory)
     staged = directory / prepare_data.SHARD_NAME
@@ -420,11 +422,15 @@ def test_manifest_records_all_staged_files_and_source_pins(tmp_path: Path) -> No
     assert payload["upstream_tmax_commit"] == "6d3d606"
     assert dataset["revision"] == prepare_data.DATASET_REVISION
     assert payload["files"] == {
-        "checkpoint/config.json": _sha256(checkpoint / "config.json"),
-        "checkpoint/model.safetensors": _sha256(checkpoint / "model.safetensors"),
-        f"rollouts/{prepare_data.SHARD_NAME}": _sha256(
-            rollouts / prepare_data.SHARD_NAME,
-        ),
+        "checkpoint/config.json": hashlib.sha256(
+            (checkpoint / "config.json").read_bytes(),
+        ).hexdigest(),
+        "checkpoint/model.safetensors": hashlib.sha256(
+            (checkpoint / "model.safetensors").read_bytes(),
+        ).hexdigest(),
+        f"rollouts/{prepare_data.SHARD_NAME}": hashlib.sha256(
+            (rollouts / prepare_data.SHARD_NAME).read_bytes(),
+        ).hexdigest(),
     }
 
 
@@ -678,7 +684,11 @@ def test_a_corrupt_cached_archive_is_replaced(
         return archive
 
     monkeypatch.setattr(prepare_data, "_archive_path", archive_path)
-    monkeypatch.setattr(prepare_data, "ARCHIVE_SHA256", _sha256(good))
+    monkeypatch.setattr(
+        prepare_data,
+        "ARCHIVE_SHA256",
+        hashlib.sha256(good.read_bytes()).hexdigest(),
+    )
     monkeypatch.setattr(prepare_data, "_download", download)
     prepare_data._stage_rollouts(tmp_path / "rollouts")
     assert downloads == [prepare_data.ARCHIVE_URL]
@@ -755,7 +765,11 @@ def test_a_verified_partial_download_is_published_without_refetching(
     target = tmp_path / "archive.tar.zst"
     partial = target.with_suffix(target.suffix + ".partial")
     partial.write_bytes(b"payload")
-    monkeypatch.setattr(prepare_data, "ARCHIVE_SHA256", _sha256(partial))
+    monkeypatch.setattr(
+        prepare_data,
+        "ARCHIVE_SHA256",
+        hashlib.sha256(partial.read_bytes()).hexdigest(),
+    )
     monkeypatch.setattr(request, "urlretrieve", _must_not_call)
     prepare_data._download("https://example.invalid/a", target)
     assert target.read_bytes() == b"payload"

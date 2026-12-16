@@ -130,7 +130,6 @@ def test_the_default_carry_is_fp32_over_bf16_weights_and_stays_unrounded() -> No
     rounded = tiny_policy().make()
     rounded.load_state_dict(model.state_dict())
     _, bf16 = rounded.forward_fused(observations, rounded.initial_state(3), None)
-    # From a zero carry the first step is the same fp32 arithmetic, rounded once.
     assert torch.equal(bf16, state.bfloat16())
     assert not torch.equal(state, bf16.float())
 
@@ -180,7 +179,6 @@ def test_a_cuda_decoder_writes_its_wide_sums_from_one_gemm(
     features = torch.randn(3, 5, generator=generator).bfloat16()
     weight = torch.randn(4, 5, generator=generator).bfloat16()
 
-    # A CPU tensor that answers ``is_cuda`` as a CUDA tensor would.
     monkeypatch.setattr(Tensor, "is_cuda", property(_answers_cuda))
     out = _WideLinear.apply(features, weight, torch.float32)
 
@@ -195,9 +193,6 @@ def _answers_cuda(tensor: Tensor) -> bool:
 
 
 def test_parameters_are_every_weight_in_pufferlibs_allocator_order() -> None:
-    # FusedMuon's global norm reduces the gradients in this order, so exp000's
-    # bits depend on it: proj_out comes before the blocks.
-    # Registration and parameter metadata do not require initialized storage.
     with torch.device("meta"):
         model = MinGRUPolicy.Config().make()
     names = [name for name, _ in model.named_parameters()]
@@ -364,7 +359,6 @@ def _assert_gradients_agree_with_float64_autograd(
     )
     decoded.backward(grad)
 
-    # A float64 policy and carry, so its observations round to float64 too.
     double = config.copy_tree()
     double.dtype = double.state_dtype = torch.float64
     reference = double.make()
@@ -534,8 +528,6 @@ def test_the_board_policy_holds_the_references_live_weights() -> None:
         ("injections.3.proj_out.weight", (1024, 128)),
         ("auxiliary.proj_out.weight", (43, 1024)),
     ]
-    # 15,512,256 in the reference, less action_out (32,768) and the action
-    # columns of the FiLM projection (256 x 32).
     assert sum(weight.numel() for weight in model.parameters()) == 15_471_296
 
 
@@ -1106,7 +1098,6 @@ def test_a_policy_without_an_encoder_holds_its_trunk_heads_and_projection_alone(
         ("auxiliary.proj_out.weight", (43, 8)),
         ("proj_feature.weight", (8, FEATURE_WIDTH)),
     ]
-    # Drawn as every projection is, so the trunk does not start from zero input.
     assert model.proj_feature is not None
     assert model.proj_feature.weight.all()
 
@@ -1264,22 +1255,27 @@ def test_the_tiny_sole_feature_policy_matches_its_bfb_golden() -> None:
     "variant",
     ["packed", "dense", "board", "feature", "sole_feature"],
 )
-def test_a_policys_window_is_placed_and_its_step_traces(variant: str) -> None:
+def test_a_policys_window_and_step_are_placed_and_its_step_traces(variant: str) -> None:
     """Each first stage and each optional slot, in fp32 throughout."""
     config = _policy_variant(variant)
     config.dtype = config.state_dtype = config.output_dtype = torch.float32
     observations, actions, *feature = _window_inputs(config)
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
-    traced = cost(
-        config,
+    step = (
         observations[:, 0],
         module.initial_state(3),
         torch.zeros(3),
-        keywords={"features": feature[0][:, 0] if feature else None},
+        *(window[:, 0] for window in feature),
+    )
+    traced = cost(
+        config,
+        *step[:3],
+        keywords={"features": step[3] if feature else None},
     )
     assert traced.params == params
     assert_forward_placed(module, (observations, actions, *feature), _scored_window_sum)
+    assert_forward_placed(config.make(), step, _stepped_logits)
 
 
 def _policy_variant(variant: str) -> MinGRUPolicy.Config:
@@ -1329,6 +1325,15 @@ def _scored_window_sum(model: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
     return decoded.sum() + loss
 
 
+def _stepped_logits(model: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
+    """Step the policy through ``model(...)``: observations, carry, starts, any feature."""
+    observations, state, starts, *feature = inputs
+    return cast(
+        Tensor,
+        model(observations, state, starts, features=feature[0] if feature else None)[0],
+    )
+
+
 def _feature_policy() -> MinGRUPolicy.Config:
     """Return the tiny board policy reading a zero-initialized feature projection."""
     config = tiny_board_policy()
@@ -1336,10 +1341,6 @@ def _feature_policy() -> MinGRUPolicy.Config:
     proj.channels_in = FEATURE_WIDTH
     proj.init_weight = nn.init.zeros_
     return config
-
-
-# No encoder and no injection; it is handed the board policy's observations, whose
-# packed fields the loss compares.
 
 
 def _sole_feature_policy_at_defaults() -> MinGRUPolicy.Config:

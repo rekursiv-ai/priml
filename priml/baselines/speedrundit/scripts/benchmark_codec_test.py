@@ -161,7 +161,11 @@ def test_run_decodes_images_and_scores_them_with_alexnet_lpips(
         "dataset_config",
         partial(_config, _source(tmp_path)),
     )
-    monkeypatch.setattr(benchmark_codec, "candidates", _float32_only)
+    monkeypatch.setattr(
+        benchmark_codec,
+        "candidates",
+        lambda: {"float32": FloatCodec.Config()},
+    )
     monkeypatch.setattr(
         benchmark_codec,
         "lpips",
@@ -180,10 +184,6 @@ def test_run_decodes_images_and_scores_them_with_alexnet_lpips(
     codecs = from_plain(report["codecs"], dict[str, dict[str, float]])
     assert codecs["float32"]["image_psnr_db"] == math.inf
     assert codecs["float32"]["image_lpips"] == 0.0
-
-
-def _float32_only() -> dict[str, FloatCodec.Config]:
-    return {"float32": FloatCodec.Config()}
 
 
 class _FakeLpips(nn.Module):
@@ -287,10 +287,10 @@ def test_the_fit_and_eval_split_ignores_source_order(
     monkeypatch.setattr(benchmark_codec, "candidates", dict)
     monkeypatch.setattr(
         benchmark_codec,
-        "_encode_all",
+        "encode_records",
         partial(_record_stems, encoded=encoded),
     )
-    _ = benchmark_codec.run(
+    benchmark_codec.run(
         "test",
         imagenet=_imagenet(tmp_path, count=8),
         num_fit_images=4,
@@ -414,7 +414,7 @@ def test_output_inside_an_input_is_refused(
         ["benchmark_codec", "--source", str(raw), "--output", str(target)],
     )
     with pytest.raises(SystemExit):
-        _ = benchmark_codec.main()
+        benchmark_codec.main()
     assert not target.exists()
 
 
@@ -468,7 +468,7 @@ def test_every_candidate_builds() -> None:
         "uint8_lloyd_max_shared",
     ]
     for config in names.values():
-        _ = config.make()
+        config.make()
 
 
 def test_candidate_names_state_their_parameters() -> None:

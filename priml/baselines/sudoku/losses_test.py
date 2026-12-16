@@ -65,8 +65,6 @@ def test_cardinality_term_reduces_over_the_slots_that_trained() -> None:
     logits = torch.zeros(3, 81, 11)
     active = torch.tensor([True, False, True])
     reduced = loss(logits, labels, active=active, ignore_index=-100)
-    # Slot 0 contributes 117/1210 (the closed form above); slot 1 is inactive and
-    # slot 2 is all padding, so the sum divides by the two active slots.
     torch.testing.assert_close(reduced, torch.tensor(117 / 1210 / 2))
     assert loss.weight == 1.0
     assert loss.warmup_steps == 0

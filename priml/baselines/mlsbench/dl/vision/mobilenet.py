@@ -19,19 +19,15 @@ from priml.baselines.mlsbench.dl.vision.model import (
     GlobalAvgPool,
     ModelInitFn,
     NormFn,
-    activation_layer,
     init_layers,
     kaiming_normal_fan_in,
     kaiming_normal_fan_out,
     keep_initialization,
 )
-from priml.model.custom_types import (
-    ActivationFn,
-    ChannelsIn,
-    ChannelsOut,
-    propagate_attr,
-)
+from priml.math.custom_types import TensorFn
+from priml.model.custom_types import ChannelsIn, ChannelsOut, propagate_attr
 from priml.model.init import InitFn
+from priml.model.special import Activation
 
 
 def relu6(x: Tensor) -> Tensor:
@@ -74,7 +70,7 @@ class InvertedResidual(nn.Module):
         expand_ratio: int = 1
         """Hidden width over input width; 1 skips the expanding convolution."""
 
-        activation: ActivationFn = relu6
+        activation: TensorFn = relu6
         """Activation after the expansion and after the depthwise convolution."""
 
         norm: NormFn = nn.BatchNorm2d
@@ -97,7 +93,7 @@ class InvertedResidual(nn.Module):
             layers += [
                 nn.Conv2d(config.channels_in, hidden, 1, bias=False),
                 config.norm(hidden),
-                activation_layer(config.activation),
+                Activation.Config(act=config.activation).make(),
             ]
         layers += [
             nn.Conv2d(
@@ -110,7 +106,7 @@ class InvertedResidual(nn.Module):
                 bias=False,
             ),
             config.norm(hidden),
-            activation_layer(config.activation),
+            Activation.Config(act=config.activation).make(),
             nn.Conv2d(hidden, config.channels_out, 1, bias=False),
             config.norm(config.channels_out),
         ]
@@ -157,7 +153,7 @@ class MobileNetV2(nn.Module):
         block: Makeable[nn.Module] = field(default_factory=InvertedResidual.Config)
         """Block template, copied and sized per position."""
 
-        activation: ActivationFn = relu6
+        activation: TensorFn = relu6
         """Activation of the stem, the last convolution and, pushed down, every block."""
 
         norm: NormFn = nn.BatchNorm2d
@@ -178,30 +174,26 @@ class MobileNetV2(nn.Module):
         init: ModelInitFn = keep_initialization
         """Runs on the built network after the per-tensor initializers."""
 
-        @override
-        def finalize(self) -> Self:
-            lengths = {
-                len(self.channels_hidden),
-                len(self.blocks_per_stage),
-                len(self.expand_ratios),
-                len(self.strides),
-            }
-            if len(lengths) != 1:
-                raise ValueError(
-                    "channels_hidden, blocks_per_stage, expand_ratios and strides "
-                    "need one entry per stage.",
-                )
-            if min(self.blocks_per_stage, default=0) < 1:
-                raise ValueError(
-                    f"Every stage needs a block; got {self.blocks_per_stage}.",
-                )
-            return super().finalize()
-
         def head(self, channels_out: int) -> nn.Linear:
             """Build a linear classifier over the pooled features, ``channels_out`` wide."""
             return nn.Linear(self.channels_last, channels_out)
 
     def __init__(self, config: Config) -> None:
+        lengths = {
+            len(config.channels_hidden),
+            len(config.blocks_per_stage),
+            len(config.expand_ratios),
+            len(config.strides),
+        }
+        if len(lengths) != 1:
+            raise ValueError(
+                "channels_hidden, blocks_per_stage, expand_ratios and strides "
+                "need one entry per stage.",
+            )
+        if min(config.blocks_per_stage, default=0) < 1:
+            raise ValueError(
+                f"Every stage needs a block; got {config.blocks_per_stage}.",
+            )
         super().__init__()
         self.stem = nn.Sequential(
             nn.Conv2d(
@@ -212,7 +204,7 @@ class MobileNetV2(nn.Module):
                 bias=False,
             ),
             config.norm(config.channels_stem),
-            activation_layer(config.activation),
+            Activation.Config(act=config.activation).make(),
         )
         self.blocks = nn.Sequential(
             *(block.make() for block, _ in sized_blocks(config)),
@@ -220,7 +212,7 @@ class MobileNetV2(nn.Module):
         self.last = nn.Sequential(
             nn.Conv2d(config.channels_hidden[-1], config.channels_last, 1, bias=False),
             config.norm(config.channels_last),
-            activation_layer(config.activation),
+            Activation.Config(act=config.activation).make(),
         )
         # Between the last convolution and the head, as upstream's ``CustomPool``
         # is: a pool with parameters draws its initialization in this position.

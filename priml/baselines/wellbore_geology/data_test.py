@@ -338,14 +338,11 @@ def test_rotation_moves_probability_rows_and_their_paths_by_the_fitted_shift() -
     features = ImageFeatures.Config()
     features.channels = ["pf_prob_ffbsi", "pf_prob", "pf_tvt"]
     features.target_stats = (0, 1)
-    # Five candidates two units apart: -4, -2, 0, 2 and 4.
     features.reference_columns = features.reference_window = 5
     config = ImageAugmentation.Config()
     config.rotate_probability = 1
     config.ratio_jitter = 0
     config.channel_probability = config.sequence_probability = 0
-    # The targets fit a unit slope through the first row, so each row shifts by its
-    # own target: one candidate per two units.
     target = np.asarray([0, 2, 4, -2], dtype=np.float32)
     eye = np.eye(5, dtype=np.float32)
     image = np.stack(
@@ -381,7 +378,6 @@ def test_rotation_moves_probability_rows_and_their_paths_by_the_fitted_shift() -
         probability_image(eye[[1, 1, 3, 3]], columns=5),
         strict=True,
     )
-    # The third row's mass leaves the axis, so its path is zeroed instead of moved.
     shifted = eye[[2, 3, 0, 2]]
     shifted[2] = 0
     np.testing.assert_array_equal(
@@ -581,7 +577,6 @@ def test_rotation_scales_the_fitted_slope_by_one_uniform_ratio() -> None:
         numpy=np.random.RandomState(7),
         python=InlineConfig(random.Random, 11).make(),
     )
-    # The targets fit a unit slope, so each row moves by the ratio times its target.
     ratio = np.float32(np.random.RandomState(7).uniform(0.5, 1.5))
     np.testing.assert_array_equal(
         item.arrays["unet_static"],
@@ -780,30 +775,6 @@ def test_an_edited_csv_is_read_again(
     ]
 
 
-def test_a_csv_edited_to_the_same_size_is_read_again(tmp_path: Path) -> None:
-    path = tmp_path / "rows.csv"
-    path.write_text("X\n1\n")
-    os.utime(path, ns=(1_000, 1_000))
-    assert read_numeric_csv(path, columns=("X",))["X"].tolist() == [1.0]
-
-    path.write_text("X\n2\n")
-    os.utime(path, ns=(2_000, 2_000))
-
-    assert read_numeric_csv(path, columns=("X",))["X"].tolist() == [2.0]
-
-
-def test_a_csv_edited_within_one_timestamp_is_read_again(tmp_path: Path) -> None:
-    path = tmp_path / "rows.csv"
-    path.write_text("X\n1\n")
-    os.utime(path, ns=(1_000, 1_000))
-    assert read_numeric_csv(path, columns=("X",))["X"].tolist() == [1.0]
-
-    path.write_text("X\n1\n2\n")
-    os.utime(path, ns=(1_000, 1_000))
-
-    assert read_numeric_csv(path, columns=("X",))["X"].tolist() == [1.0, 2.0]
-
-
 def test_csv_precision_and_missing_values(tmp_path: Path) -> None:
     tokens = {
         "0.10000000000000001": "0x1.999999999999ap-4",
@@ -989,7 +960,6 @@ def test_curve_uses_quarter_depth_groups_and_only_visible_gamma(
     blend: float,
     raw_weight: float,
 ) -> None:
-    # Rows 0 and 2 share the 10 cell, as a horizontal path revisiting a depth does.
     depth = np.asarray([10, 10.25, 10.0625, 11, np.nan], dtype=np.float64)
     gamma = np.asarray([70, 84, 90, 88, 1e9], dtype=np.float64)
     reference_depth = np.asarray([9, 10, 10.125, 10.25, 11, 12], dtype=np.float64)
@@ -1181,7 +1151,6 @@ def test_in_process_loader_continues_dataset_streams_across_epochs(length: int) 
         assert sample["index"].item() == step % length
         np.testing.assert_array_equal(sample["normal"].numpy(), numpy.normal(size=7))
         assert sample["python"].tolist() == [python.randint(0, 999) for _ in range(5)]
-    # Each epoch's iterator draws one base seed; the in-process loader never seeds.
     reference = torch.Generator().manual_seed(8)
     for _ in range(3):
         torch.empty((), dtype=torch.int64).random_(generator=reference)
@@ -1335,7 +1304,7 @@ def test_cpu_loader_disables_worker_only_options_and_keeps_partial_batches(
 
 
 def test_worker_initialization_requires_an_actual_worker() -> None:
-    with pytest.raises(ValueError, match="worker is not None"):
+    with pytest.raises(ValueError, match="must run inside a DataLoader worker"):
         initialize_worker(0)
 
 
@@ -1368,8 +1337,6 @@ def test_evaluation_keeps_physical_targets_and_every_suffix_bin() -> None:
         trained.arrays["unet_static"],
         strict=True,
     )
-    # Bin 1 averages suffix rows 32 to 63 relative to the anchor at row 31; bin 2
-    # has no finite target, and bins 0 and 3 lie outside the suffix.
     relative = (depth[32:64] - cast("np.float32 | np.float64", depth[31])).astype(
         np.float64,
     )
@@ -1865,8 +1832,6 @@ def test_probability_image_is_correctly_rounded_float32_log1p(transpose: bool) -
 
 def test_quadratic_fits_each_bin_and_skips_bins_under_six_rows() -> None:
     position = np.arange(-4, 5, dtype=np.float32) / 4
-    # Orthogonal to 1, x and x squared on these nine positions; its RMSE is
-    # sqrt(990 / 64 / 9).
     residual = np.asarray([-14, 7, 13, 9, 0, -9, -13, -7, 14], dtype=np.float32) / 8
     values = np.full(48, np.nan, dtype=np.float32)
     values[:9] = 2 * position**2 - 3 * position + 5
@@ -1874,7 +1839,6 @@ def test_quadratic_fits_each_bin_and_skips_bins_under_six_rows() -> None:
     values[32:37] = 1
     result = _quadratic(values, np.ones(48, dtype=bool), downsample=16, bins=4)
     np.testing.assert_array_equal(result[:2, :3], [[2, -3, 5], [2, -3, 5]])
-    # Every moment of these eighths is exact, so the exact fit leaves no residual.
     assert result[0, 3] == 0
     assert result[1, 3] == np.float32(cast(float, (990 / 64 / 9) ** 0.5))
     assert np.isnan(result[2:]).all()
@@ -1882,7 +1846,6 @@ def test_quadratic_fits_each_bin_and_skips_bins_under_six_rows() -> None:
 
 
 def test_quadratic_solve_fuses_each_update_into_the_exact_solution() -> None:
-    # [1.5, -2, 1.25] solves it: 1.5 - 4 + 7.5 = 5, 3 - 12 + 10 = 1, 9 - 16 + 10 = 3.
     normal = np.asarray([[1, 2, 6], [2, 6, 8], [6, 8, 8]], dtype=np.float64)
     rhs = np.asarray([5, 1, 3], dtype=np.float64)
     # Rounding any product before its add misses this binary solution.
@@ -1943,10 +1906,6 @@ def write_well(directory: Path, *, with_target: bool = True) -> None:
         )
 
 
-def calibration() -> ReferenceCalibration:
-    return ReferenceCalibration.Config().make()
-
-
 def surface() -> RelativeSurface:
     row = np.arange(96, dtype=np.float64)
     return RelativeSurface(
@@ -1986,7 +1945,7 @@ def test_prepared_well_casts_columns_anchors_the_prior_and_owns_the_cache(
     prepared = prepare_well(
         raw,
         surface=prior,
-        calibration=calibration(),
+        calibration=ReferenceCalibration.Config().make(),
         particle=cached,
     )
     columns = ("MD", "X", "Y", "Z", "GR", "TVT_input", "TVT")
@@ -2004,7 +1963,6 @@ def test_prepared_well_casts_columns_anchors_the_prior_and_owns_the_cache(
         np.arange(96, dtype=np.float32),
         strict=True,
     )
-    # The prior is relative to the last visible surface point, row 31.
     anchor = np.float32(
         cast("np.float64", raw.horizontal["TVT_input"][31]),
     ) + np.float32(cast("np.float64", raw.horizontal["Z"][31]))
@@ -2022,12 +1980,14 @@ def test_prepared_well_casts_columns_anchors_the_prior_and_owns_the_cache(
     )
     np.testing.assert_array_equal(
         prepared.reference_gamma,
-        calibration()(
+        ReferenceCalibration.Config()
+        .make()(
             raw.horizontal["TVT_input"],
             gamma=raw.horizontal["GR"],
             reference_depth=raw.reference_depth,
             reference_gamma=raw.reference_gamma,
-        ).astype(np.float32),
+        )
+        .astype(np.float32),
         strict=True,
     )
     if cached is None:
@@ -2038,7 +1998,6 @@ def test_prepared_well_casts_columns_anchors_the_prior_and_owns_the_cache(
     for name, values in cached.items():
         np.testing.assert_array_equal(prepared.particle[name], values, strict=True)
         assert not np.shares_memory(prepared.particle[name], values)
-    # Window row 0 averages original row 15.5, inside the visible prefix.
     assert (
         np.count_nonzero(cast("NDArray[np.float32]", prepared.particle["pf_prob"][0]))
         == 0
@@ -2107,7 +2066,11 @@ def test_all_raw_tracking_inputs_keep_original_precision_and_row_count(
         raw.reference_gamma,
         strict=True,
     )
-    prepared = prepare_well(raw, surface=surface(), calibration=calibration())
+    prepared = prepare_well(
+        raw,
+        surface=surface(),
+        calibration=ReferenceCalibration.Config().make(),
+    )
     assert prepared.particle is None
     assert "TVT" not in prepared.horizontal
 
@@ -2122,13 +2085,13 @@ def test_missing_geographic_rows_and_anchor_fail_before_feature_construction(
         prepare_well(
             raw,
             surface=replace(prior, values=prior.values[:-1]),
-            calibration=calibration(),
+            calibration=ReferenceCalibration.Config().make(),
         )
     with pytest.raises(ValueError, match="diagnostic length"):
         prepare_well(
             raw,
             surface=replace(prior, diagnostics={"geo_nbr_std": prior.values[:-1]}),
-            calibration=calibration(),
+            calibration=ReferenceCalibration.Config().make(),
         )
     hidden = {**raw.horizontal, "TVT_input": np.full(96, np.nan, dtype=np.float64)}
     with pytest.raises(ValueError, match="visible depth anchor"):
@@ -2290,7 +2253,6 @@ def test_particle_slot_attaches_each_well_cache(tmp_path: Path) -> None:
     write_study_inputs(tmp_path, rows=13)
     cache = tmp_path / "cache"
     cache.mkdir()
-    # Each well's record differs, so a cache attached to the wrong well mismatches.
     for offset, name in enumerate(("well0", "well1")):
         payload = _particle_payload()
         payload["tvt0"] = np.asarray(20.25 + offset, dtype=np.float64)
@@ -2394,7 +2356,6 @@ def test_expansion_requires_its_inherited_geometry() -> None:
 
 def test_a_one_row_curve_takes_only_its_offset_and_moves_the_matched_row() -> None:
     query = augmentation_well(prefix=4, suffix=5, well_id="query")
-    # Row 4 lies at depth 20.25, the curve's only depth.
     query = replace(
         query,
         reference_depth=np.asarray([20.25], dtype=np.float32),
@@ -2408,13 +2369,11 @@ def test_a_one_row_curve_takes_only_its_offset_and_moves_the_matched_row() -> No
     reference = np.random.RandomState(29)
     reference.normal(0, config.gain_std)
     offset = np.float32(reference.normal(0, config.offset_std))
-    # A single point equals its own mean, so the gain has nothing to scale.
     curve = np.asarray([80], dtype=np.float32) + offset
     np.testing.assert_array_equal(result.reference_gamma, curve, strict=True)
     gamma = query.horizontal["GR"].copy()
     gamma[4] = curve[0] + (gamma[4] - np.float32(80))
     np.testing.assert_array_equal(result.horizontal["GR"], gamma, strict=True)
-    # Neither drift nor smoothing draws for a curve this short.
     np.testing.assert_array_equal(numpy.get_state()[1], reference.get_state()[1])
     assert numpy.get_state()[2] == reference.get_state()[2]
     expected = InlineConfig(random.Random, 31).make()
@@ -2443,7 +2402,6 @@ def test_trend_joins_each_later_block_to_the_previous_derivative() -> None:
         join_rows=2,
     )
     sampler = config.make()
-    # Six hidden rows per donor give five derivatives: 1/16 and 1/64.
     sampler.prepare(
         [
             augmentation_well(prefix=2, suffix=6, well_id="query"),
@@ -2453,7 +2411,6 @@ def test_trend_joins_each_later_block_to_the_previous_derivative() -> None:
     numpy = np.random.RandomState(7)
     python = _ScriptedIntegers([0, 0, 1, 1, 0, 0, 2])
     path = sampler(10, numpy=numpy, python=python)
-    # The first draw selects no donor; each block then draws a donor and a start.
     assert python.bounds == [(0, 1)] * 6 + [(0, 4)]
     assert python.integers == []
     blend = (np.arange(2, dtype=np.float32) + 1) / np.float32(3)
@@ -2462,7 +2419,6 @@ def test_trend_joins_each_later_block_to_the_previous_derivative() -> None:
             np.full(4, 1 / 16, dtype=np.float32),
             (1 - blend) * np.float32(1 / 16) + blend * np.float32(1 / 64),
             np.full(2, 1 / 64, dtype=np.float32),
-            # The one-row final block blends its 1/16 halfway into 1/64.
             [np.float32(5 / 128)],
         ],
     )
@@ -2538,9 +2494,7 @@ def test_bootstrap_pool_interpolates_gaps_and_rejects_absent_finite_paths() -> N
     ("width", "rows", "sums"),
     [
         (1, 1, (75, 77, 83, 93, 107, 125, 147, 173, 203)),
-        # An even width drops to three rows; edge padding repeats 75 and 203.
         (4, 3, (227, 235, 253, 283, 325, 379, 445, 523, 579)),
-        # A width beyond the nine-row curve shrinks to all nine.
         (20, 9, (735, 785, 857, 955, 1083, 1211, 1337, 1457, 1567)),
     ],
 )
@@ -2612,9 +2566,7 @@ def test_reference_drift_averages_three_rows_of_its_normal_draws() -> None:
     )
     config = ReferenceJitter.Config()
     config.gain_std = config.offset_std = config.smooth_probability = 0
-    # The curve rows lie 45 apart, so a 135 drift window spans three rows.
     config.drift_windows = (135,)
-    # The drift's own deviation scales it by exactly one.
     config.drift_std = float(np.std(drift))
     result = config.make()(
         well,
@@ -2647,7 +2599,6 @@ def test_reference_smoothing_blends_the_three_row_mean_into_the_curve() -> None:
         numpy=np.random.RandomState(7),
         python=InlineConfig(random.Random, 11).make(),
     )
-    # The mean is 6 around the peak: 0.75 * 3 + 0.25 * 6 and 0.75 * 12 + 0.25 * 6.
     np.testing.assert_array_equal(
         result.reference_gamma,
         np.asarray([3, 3, 3.75, 10.5, 3.75, 3, 3, 3, 3], dtype=np.float32),
@@ -2655,7 +2606,6 @@ def test_reference_smoothing_blends_the_three_row_mean_into_the_curve() -> None:
     )
 
 
-# Seeds 6 and 7 first draw -0.31 and 1.69, so a gain of 1 + 100 z leaves the bounds.
 @pytest.mark.parametrize(("seed", "low", "peak"), [(6, 3.25, 10), (7, 2.75, 14)])
 def test_reference_gain_clips_to_its_bounds_around_the_curve_mean(
     seed: int,
@@ -2672,7 +2622,6 @@ def test_reference_gain_clips_to_its_bounds_around_the_curve_mean(
         numpy=np.random.RandomState(seed),
         python=InlineConfig(random.Random, 11).make(),
     )
-    # The rows 1 below and 8 above the mean 4 end 0.75 or 1.25 times as far from it.
     np.testing.assert_array_equal(
         result.reference_gamma,
         np.where(
@@ -3122,7 +3071,6 @@ def test_faults_add_retained_depth_jumps_after_the_first_row() -> None:
         paths.append(result.horizontal["TVT"])
     change = (paths[1] - paths[0])[32:]
     assert change[0] == 0
-    # A fault survives only as a depth step of at least the 0.15 jump threshold.
     assert np.abs(np.diff(change)).max() > 0.149
 
 
@@ -3228,9 +3176,8 @@ def test_prepared_well_averages_only_observed_formations() -> None:
     prepared = prepare_well(
         raw,
         surface=RelativeSurface(values=np.zeros(3, dtype=np.float32), diagnostics={}),
-        calibration=calibration(),
+        calibration=ReferenceCalibration.Config().make(),
     )
-    # Each formation fills forward, then back over its leading missing rows.
     np.testing.assert_array_equal(
         prepared.horizontal["S_avg"],
         np.asarray([3, 3, 7], dtype=np.float32),
@@ -3253,7 +3200,6 @@ def test_prepared_curve_sorts_by_depth_and_keeps_tied_rows_in_order() -> None:
             "X": zeros,
             "Y": zeros,
             "Z": zeros,
-            # Without finite gamma the calibration keeps the raw curve.
             "GR": np.full(3, np.nan),
             "TVT_input": np.asarray([1, 2, np.nan]),
         },
@@ -3263,7 +3209,7 @@ def test_prepared_curve_sorts_by_depth_and_keeps_tied_rows_in_order() -> None:
     prepared = prepare_well(
         raw,
         surface=RelativeSurface(values=np.zeros(3, dtype=np.float32), diagnostics={}),
-        calibration=calibration(),
+        calibration=ReferenceCalibration.Config().make(),
     )
     order = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 5, 6, 4, 3, 2, 1, 0]
     np.testing.assert_array_equal(

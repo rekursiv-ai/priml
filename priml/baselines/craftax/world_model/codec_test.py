@@ -1,6 +1,6 @@
 """Check the observation codec against the game's float32 formulas and its frames."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import cast, override
 
 import dataclasses
@@ -9,7 +9,6 @@ import math
 import struct
 
 from torch.utils._python_dispatch import TorchDispatchMode
-from treekle import from_plain
 
 import pytest
 import torch
@@ -96,8 +95,6 @@ def test_decode_reproduces_the_games_floats_bit_for_bit() -> None:
 
 
 def test_played_observations_encode_to_the_states_token_frames() -> None:
-    # The game's kernels as Python on the tiny world: its sixteen random
-    # decisions show what a frame of play holds, the synthetic frames the rest.
     with eager(world=tiny_world):
         played = played_frames(world_seed=11, decisions=16)
     assert len(played.observations) == 16
@@ -105,7 +102,6 @@ def test_played_observations_encode_to_the_states_token_frames() -> None:
     assert torch.equal(got_cells, played.cells)
     assert torch.equal(got_aux, played.aux)
     decoded = decode(played.cells, played.aux)
-    # Health decodes to its 0.05-HP grid point, light to its 1/255 bin.
     exact = torch.ones(843, dtype=torch.bool)
     exact[792 + 22] = exact[792 + 43] = False
     assert torch.equal(decoded[:, exact], played.observations[:, exact])
@@ -126,7 +122,6 @@ def test_codec_is_rank_agnostic() -> None:
 
 
 def test_health_tolerates_float32_drift_from_the_games_damage() -> None:
-    # 9 HP, two iron-armour hits of 2 * 0.9, then one recover, in float32.
     health = _f32(9.0)
     for delta in (-_f32(2 * 0.9), -_f32(2 * 0.9), 1.0):
         health = _f32(health + delta)
@@ -134,8 +129,6 @@ def test_health_tolerates_float32_drift_from_the_games_damage() -> None:
     assert _encode_aux({22: _f32(health / 10)})[22] == 128
 
 
-# Grid steps off each health token on both sides of the token frame's
-# quarter-step margin and at the half steps.
 @pytest.mark.parametrize(
     "steps",
     [-0.3, -0.26, -0.24, -0.1, 0.1, 0.24, 0.26, 0.3, 0.5, 0.74, 0.76],
@@ -147,7 +140,6 @@ def test_health_matches_the_token_frame(token: int, steps: float) -> None:
 
 
 def test_every_half_step_of_health_takes_the_token_above_as_frames_do() -> None:
-    # A melee hit on a sleeping player on the boss floor moves HP by half steps.
     half = torch.arange(260, dtype=torch.float32).mul(2).add(1).div(40)
     on_grid = torch.arange(261, dtype=torch.float32).mul(0.05)
     obs = _synthetic_frames()[0][:1].repeat(len(half) + len(on_grid), 1)
@@ -155,10 +147,9 @@ def test_every_half_step_of_health_takes_the_token_above_as_frames_do() -> None:
     _, aux = encode(obs)
     expected = [*range(1, 261), *range(261)]
     assert aux[:, 22].tolist() == expected
-    assert [_frame_health(float(hp)) for hp in torch.cat([half, on_grid])] == (expected)
+    assert [_frame_health(float(hp)) for hp in torch.cat([half, on_grid])] == expected
 
 
-# Light levels on both sides of the token frame's acceptance bounds.
 @pytest.mark.parametrize(
     "light",
     [-0.6 / 255, -0.4 / 255, 0.4 / 255, 0.5, 0.760, 1.0, 1 + 0.4 / 255, 1 + 0.6 / 255],
@@ -422,7 +413,6 @@ def test_tables_off_the_cpu_are_the_cpus_moved_float64_included() -> None:
 
 
 def test_an_mps_table_keeps_float64_on_the_cpu() -> None:
-    # MPS holds no float64, so those tables stay put; the rest move.
     mps = torch.device("mps")
     wide = torch.zeros(2, dtype=torch.float64)
     assert _move_table(wide, device=mps) is wide
@@ -496,13 +486,9 @@ def _synthetic_frames() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         [
             [
                 _game_aux(name, v)
-                for name, v in zip(
-                    schema.scalar_names,
-                    from_plain(row, list[int]),
-                    strict=True,
-                )
+                for name, v in zip(schema.scalar_names, row, strict=True)
             ]
-            for row in aux.tolist()
+            for row in cast(Sequence[Sequence[int]], aux.tolist())
         ],
         dtype=torch.float32,
     )
@@ -516,13 +502,13 @@ def _aux_bounds() -> list[tuple[int, int]]:
     return [(low - base, high - base) for low, high in craftax_schema().scalar_ranges]
 
 
-def _encode_aux(values: dict[int, float]) -> list[int]:
+def _encode_aux(values: dict[int, float]) -> Sequence[int]:
     """Encode an otherwise-zero legal frame with ``values`` at aux slots."""
     obs = torch.zeros(843)
     obs[792 + 28 : 792 + 31] = _f32(0.1)
     for slot, value in values.items():
         obs[792 + slot] = value
-    return from_plain(encode(obs)[1].tolist(), list[int])
+    return cast(Sequence[int], encode(obs)[1].tolist())
 
 
 def _encode_or_none(slot: int, value: float) -> int | None:

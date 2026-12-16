@@ -112,17 +112,16 @@ def test_main_prints_each_path(
     monkeypatch.setattr(
         prepare_data,
         "SHA256",
-        {s: _empty_digest(tmp_path) for s in digests},
+        dict.fromkeys(
+            digests,
+            hashlib.sha256((tmp_path / "basic_train.tsv").read_bytes()).hexdigest(),
+        ),
     )
     monkeypatch.setattr(sys, "argv", ["prepare_data", "--directory", str(tmp_path)])
     assert prepare_data.main() == 0
     assert capsys.readouterr().out.splitlines() == [
         str(tmp_path / f"basic_{s}.tsv") for s in ("train", "val", "test")
     ]
-
-
-def _empty_digest(tmp_path: Path) -> str:
-    return hashlib.sha256((tmp_path / "basic_train.tsv").read_bytes()).hexdigest()
 
 
 if __name__ == "__main__":

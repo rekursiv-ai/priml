@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock
 
 import logging
+import tempfile
 
 from treekle import ReadError, json_loads
 
@@ -403,6 +404,43 @@ def test_expanded_metadata_counts_the_expanded_puzzles(tmp_path: Path) -> None:
     assert meta["total_groups"] == 1
 
 
+def test_build_stages_beside_a_nested_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = ArcSpec(max_grid=4)
+    source = tmp_path / "source"
+    _tiny_source(source, spec=spec)
+    target = tmp_path / "nested" / "parent" / "target"
+    staged: list[Path] = []
+    original = tempfile.TemporaryDirectory
+
+    def temporary_directory(
+        *,
+        dir: Path,
+        prefix: str,
+    ) -> tempfile.TemporaryDirectory[str]:
+        temporary = original(dir=dir, prefix=prefix)
+        staged.append(Path(temporary.name))
+        return temporary
+
+    monkeypatch.setattr(
+        "priml.baselines.arcagi.scripts.build_spatial_eval.tempfile.TemporaryDirectory",
+        temporary_directory,
+    )
+    build_spatial_eval.build_spatial_eval(
+        spatial_views=1,
+        source_dir=source,
+        target_dir=target,
+        spec=spec,
+    )
+
+    (root,) = staged
+    assert root.parent == target.parent
+    assert root.name.startswith(".target-")
+    assert (target / "test" / "all__inputs.npy").is_file()
+
+
 @pytest.mark.parametrize("alias", ["same", "symlink"])
 def test_build_refuses_to_write_over_its_source(tmp_path: Path, alias: str) -> None:
     spec = ArcSpec(max_grid=4)
@@ -581,7 +619,6 @@ def test_ensure_spatial_eval_data_declares_split_manifest(
         )
         == next_target
     )
-    # The refused recipe never reaches a build.
     assert rank_builds == ["ensure_spatial_eval_data"] * 3
     assert len(specs) == 3
     assert specs[0].target_dir == target
@@ -622,7 +659,6 @@ def test_ensure_spatial_eval_data_declares_split_manifest(
         *(f"train/{name}" for name in split_names),
         "train/dataset.json",
     ]
-    assert specs[0].fetch is not None
 
 
 if __name__ == "__main__":

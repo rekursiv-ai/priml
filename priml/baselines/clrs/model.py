@@ -17,7 +17,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, cast, override
+from functools import partial
+from typing import TYPE_CHECKING, Final, override
 
 from configgle import Fig
 from torch import Tensor, nn
@@ -26,6 +27,8 @@ import numpy as np
 import torch
 
 from priml.baselines.clrs.specs import Location, Type
+from priml.model.init import truncated_normal
+from priml.model.linear import Linear
 
 
 if TYPE_CHECKING:
@@ -42,8 +45,8 @@ def haiku_linear(
     *,
     stddev: float | None = None,
     bias: float = 0.0,
-) -> nn.Linear:
-    """Return an ``nn.Linear`` initialized by Haiku ``Linear``'s recipe.
+) -> Linear:
+    """Return a ``Linear`` initialized by Haiku ``Linear``'s recipe.
 
     Weights are normal, scale ``stddev`` (``1 / sqrt(channels_in)`` when
     ``None``), truncated at two scales either side; the bias is ``bias``.
@@ -58,11 +61,14 @@ def haiku_linear(
       layer: The layer.
 
     """
-    layer = nn.Linear(channels_in, channels_out)
     scale = channels_in**-0.5 if stddev is None else stddev
-    nn.init.trunc_normal_(layer.weight, std=scale, a=-2 * scale, b=2 * scale)
-    nn.init.constant_(cast(nn.Parameter, layer.bias), bias)
-    return layer
+    return Linear.Config(
+        channels_in,
+        channels_out,
+        bias=True,
+        init_weight=partial(truncated_normal, std=scale),
+        init_bias=partial(nn.init.constant_, val=bias),
+    ).make()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -271,7 +277,7 @@ class Pgn(Processor):
 
 
 def _triplet_msgs(
-    layers: nn.ModuleList[nn.Linear],
+    layers: nn.ModuleList[Linear],
     z: Tensor,
     edge_fts: Tensor,
     graph_fts: Tensor,

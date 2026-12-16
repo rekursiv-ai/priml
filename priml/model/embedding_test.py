@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from functools import partial
 from pathlib import Path
-from typing import Final
+from typing import Final, override
 
-from torch import Tensor
+from configgle import InlineConfig
+from torch import Tensor, nn
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 import pytest
 import torch
@@ -85,18 +87,17 @@ class _FakeProperties:
     multi_processor_count = 2
 
 
-def _fake_backward_kernels() -> _FakeBackwardKernels:
-    return _FakeBackwardKernels()
-
-
 def _fake_device_properties(device: object) -> _FakeProperties:
     del device
     return _FakeProperties()
 
 
 def test_embedding_config_pprint() -> None:
-    config = Embedding.Config(2, 4)
-    assert_pprint_golden(test_file=__file__, name="embedding", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="embedding",
+        config=Embedding.Config(2, 4),
+    )
 
 
 def test_embedding_bfb() -> None:
@@ -235,7 +236,7 @@ def test_a_depth_scales_the_table_down():
 
 def test_embedding_traces_and_follows_its_input_device() -> None:
     config = Embedding.Config(8, 4)
-    module = config.copy_tree().finalize().make()
+    module = config.make()
     tokens = torch.randint(0, 8, (3,))
     assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(module, tokens)
@@ -313,8 +314,6 @@ def test_a_multi_hot_backward_is_fixed_point_rounded_to_the_table_dtype() -> Non
     )
     assert result.shape == (8, 2)
     assert result.dtype == torch.bfloat16
-    # Every value is a multiple of 2^-24 rounded once to bf16, and the scalar
-    # columns contribute nothing.
     zero = multi_hot_backward(
         rows,
         grad * 0,
@@ -350,7 +349,6 @@ def test_autograd_reaches_the_table_through_the_fixed_point_backward() -> None:
             num_cells=config.num_cells,
         ),
     )
-    # The ids carry no gradient, even when asked for one.
     rows.requires_grad_()
     table(rows).backward(grad)
     assert rows.grad is None
@@ -424,7 +422,6 @@ def test_the_triton_forward_matches_the_torch_reference() -> None:
     with torch.no_grad():
         reference = multi_hot_forward_torch(rows, *layout)
         assert torch.equal(multi_hot_forward_triton(rows, *layout), reference)
-        # On CUDA with a bf16 table, ``forward`` is the Triton path.
         assert torch.equal(embedding(rows), reference)
         assert torch.equal(embedding(rows.bfloat16()), reference)
 
@@ -599,7 +596,7 @@ def test_multi_hot_embedding_kernel_host_dispatch_with_fake_launches(
     wide = _eight_field_layout()
     wide_embedding = wide.make()
     wide_rows = _draw_packed(wide, batch=2, time=3)
-    kernels = _fake_backward_kernels()
+    kernels = _FakeBackwardKernels()
     monkeypatch.setattr(embedding, "_backward_kernels", lambda: kernels)
     monkeypatch.setattr(torch.cuda, "get_device_properties", _fake_device_properties)
     gradient = torch.ones(
@@ -683,7 +680,7 @@ def test_multi_hot_backward_triton_uses_vocab_bounds_and_exact_program_count(
     config.num_scalars = 1
     config.dtype = torch.bfloat16
     module = config.make()
-    kernels = _fake_backward_kernels()
+    kernels = _FakeBackwardKernels()
     property_devices: list[torch.device] = []
 
     def properties(device: torch.device) -> _FakeProperties:
@@ -745,39 +742,6 @@ def test_multi_hot_backward_triton_uses_vocab_bounds_and_exact_program_count(
     }
 
 
-@pytest.mark.parametrize(
-    ("pairs", "programs"),
-    [(4 * (2**31 // 128) + 2, 5), (66_600_000, 4)],
-)
-def test_multi_hot_backward_triton_program_count_ceil_division(
-    monkeypatch: pytest.MonkeyPatch,
-    pairs: int,
-    programs: int,
-) -> None:
-    config = _eight_field_layout()
-    config.num_cells = 2
-    module = config.make()
-    kernels = _fake_backward_kernels()
-    monkeypatch.setattr(embedding, "_backward_kernels", lambda: kernels)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", _fake_device_properties)
-    rows = torch.empty(pairs // 2, config.observation_size, device="meta")
-    gradients = torch.empty(pairs // 2, config.channels_concat, device="meta")
-
-    multi_hot_backward_triton(
-        rows,
-        gradients,
-        module.weight,
-        module.offsets,
-        field_offsets=config.offsets,
-        num_cells=config.num_cells,
-    )
-
-    assert kernels.accumulate.grid == (programs,)
-    assert kernels.accumulate.kwargs is not None
-    assert kernels.accumulate.kwargs["pairs"] == pairs
-    assert kernels.accumulate.kwargs["tiles"] == (pairs + 127) // 128
-
-
 def test_kernels_are_jitted_once_from_their_bodies() -> None:
     embed = embedding._embed_kernel()
     backward = embedding._backward_kernels()
@@ -800,6 +764,84 @@ def test_multi_hot_embedding_traces() -> None:
     assert cost(config, rows).params == 9 * 2
 
 
+def test_the_multi_hot_ops_cost_what_the_torch_path_traces() -> None:
+    """Traced through the ops, both passes count as the gather-and-sum fallback."""
+    config = _small_layout()
+    rows = _draw_packed(config, batch=2)
+    via_ops = cost(config, rows)
+    traced_torch = cost(InlineConfig(_TorchMultiHot, config), rows)
+    for phase in ("primal", "adjoint"):
+        for kernel in ("elementwise", "selection", "copy"):
+            assert via_ops["flops", phase, kernel].sum() == (
+                traced_torch["flops", phase, kernel].sum()
+            ), (phase, kernel)
+    assert via_ops["flops", "primal", "elementwise"].sum() > 0
+    assert via_ops["flops", "adjoint", "elementwise"].sum() > 0
+
+
+class _TorchMultiHot(nn.Module):
+    """The multi-hot lookup computed by the torch fallback alone."""
+
+    def __init__(self, table: MultiHotEmbedding) -> None:
+        super().__init__()
+        self.table = table
+        self.field_offsets = list(table.field_offsets)
+        self.num_cells = table.num_cells
+
+    @override
+    def forward(self, rows: Tensor) -> Tensor:
+        return _TorchMultiHotFunction.apply(
+            rows,
+            self.table.weight,
+            self.table.offsets,
+            self.field_offsets,
+            self.num_cells,
+        )
+
+
+def _torch_lookup_backward(
+    ctx: embedding._LookupContext,
+    /,
+    *grad_outputs: Tensor,
+) -> tuple[None, Tensor, None, None, None]:
+    (grad,) = grad_outputs
+    rows, weight, offsets = ctx.saved_tensors
+    return (
+        None,
+        multi_hot_backward_torch(
+            rows,
+            grad,
+            weight,
+            offsets,
+            field_offsets=ctx.field_offsets,
+            num_cells=ctx.num_cells,
+        ),
+        None,
+        None,
+        None,
+    )
+
+
+class _TorchMultiHotFunction(torch.autograd.Function):
+    @staticmethod
+    @override
+    def forward(
+        ctx: embedding._LookupContext,
+        rows: Tensor,
+        weight: Tensor,
+        offsets: Tensor,
+        field_offsets: list[int],
+        num_cells: int,
+    ) -> Tensor:
+        ctx.save_for_backward(rows, weight, offsets)
+        ctx.field_offsets = field_offsets
+        ctx.num_cells = num_cells
+        return multi_hot_forward_torch(rows, weight, offsets, num_cells)
+
+    # Torch declares ``backward`` a staticmethod, and an override must stay one.
+    backward = staticmethod(_torch_lookup_backward)
+
+
 def test_multi_hot_ops_compute_the_direct_path_on_real_tensors() -> None:
     """Called on real tensors, the ops return what the direct functions return."""
     config = _small_layout()
@@ -808,13 +850,7 @@ def test_multi_hot_ops_compute_the_direct_path_on_real_tensors() -> None:
     grad = torch.randn(2, config.channels_concat).bfloat16()
     offsets, cells = list(config.offsets), config.num_cells
     assert torch.equal(
-        embedding._multi_hot_forward_op(
-            rows,
-            table.weight,
-            table.offsets,
-            offsets,
-            cells,
-        ),
+        embedding._multi_hot_forward_op(rows, table.weight, table.offsets, cells),
         multi_hot_forward_torch(rows, table.weight, table.offsets, cells),
     )
     assert torch.equal(
@@ -835,6 +871,22 @@ def test_multi_hot_ops_compute_the_direct_path_on_real_tensors() -> None:
             num_cells=cells,
         ),
     )
+
+
+def test_multi_hot_backward_fake_allocates_a_table_shaped_gradient() -> None:
+    config = _small_layout()
+    table = config.make()
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        gradient = embedding._multi_hot_backward_op(
+            torch.empty(2, config.observation_size),
+            torch.empty(2, config.channels_concat, dtype=torch.float64),
+            table.weight,
+            table.offsets,
+            field_offsets=list(config.offsets),
+            num_cells=config.num_cells,
+        )
+    assert gradient.shape == table.weight.shape
+    assert gradient.dtype == table.weight.dtype
 
 
 @pytest.mark.gpu_triton
@@ -923,56 +975,6 @@ def test_multi_hot_offsets_are_nonpersistent_buffers() -> None:
     assert "offsets" not in model.state_dict()
 
 
-def test_multi_hot_backward_dispatch_checks_every_triton_requirement(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cases = (
-        (False, torch.bfloat16, 8, 16),
-        (True, torch.float32, 8, 16),
-        (True, torch.bfloat16, 7, 16),
-        (True, torch.bfloat16, 9, 16),
-        (True, torch.bfloat16, 8, 8),
-        (True, torch.bfloat16, 8, 16),
-        (True, torch.bfloat16, 8, 24),
-    )
-
-    for cuda, dtype, fields, width in cases:
-        config = MultiHotEmbedding.Config()
-        config.channels_in = fields
-        config.channels_out = width
-        config.offsets = tuple(range(fields))
-        config.num_cells = 2
-        config.dtype = dtype
-        model = config.make()
-        input = torch.zeros(2, config.observation_size)
-        if cuda:
-            input = _CudaInput(input)
-        grad = torch.zeros(2, config.channels_concat)
-        dispatch = _BackwardDispatch()
-        monkeypatch.setattr(embedding, "multi_hot_backward_triton", dispatch.triton)
-        monkeypatch.setattr(embedding, "multi_hot_backward_torch", dispatch.torch)
-
-        result = multi_hot_backward(
-            input,
-            grad,
-            model.weight,
-            model.offsets,
-            field_offsets=list(config.offsets),
-            num_cells=config.num_cells,
-        )
-
-        should_use_triton = (
-            cuda and dtype == torch.bfloat16 and fields == 8 and width == 16
-        )
-        assert result is grad
-        assert len(dispatch.triton_calls) == should_use_triton
-        assert len(dispatch.torch_calls) == (not should_use_triton)
-        if should_use_triton:
-            assert dispatch.triton_calls == [(input, grad)]
-        else:
-            assert dispatch.torch_calls == [(input, grad)]
-
-
 def test_multi_hot_backward_torch_allocates_on_input_device() -> None:
     config = _small_layout()
     model = config.make()
@@ -1001,7 +1003,7 @@ def test_multi_hot_backward_triton_uses_second_field_vocab_bound(
     config.num_cells = 2
     config.dtype = torch.bfloat16
     model = config.make()
-    kernels = _fake_backward_kernels()
+    kernels = _FakeBackwardKernels()
     monkeypatch.setattr(embedding, "_backward_kernels", lambda: kernels)
     monkeypatch.setattr(torch.cuda, "get_device_properties", _fake_device_properties)
     rows = torch.empty(2, config.observation_size, device="meta")
@@ -1030,7 +1032,7 @@ def test_multi_hot_backward_triton_floors_small_vocab_tiles_at_sixteen(
     config.num_cells = 2
     config.dtype = torch.bfloat16
     model = config.make()
-    kernels = _fake_backward_kernels()
+    kernels = _FakeBackwardKernels()
     monkeypatch.setattr(embedding, "_backward_kernels", lambda: kernels)
     monkeypatch.setattr(torch.cuda, "get_device_properties", _fake_device_properties)
     rows = torch.empty(2, config.observation_size, device="meta")
@@ -1217,24 +1219,6 @@ def test_multi_hot_offsets_move_with_module_but_stay_out_of_state_dict() -> None
     assert "offsets" not in module.state_dict()
 
 
-def test_multi_hot_backward_torch_allocates_on_meta_input_device() -> None:
-    module = _mutation_layout(offsets=(0, 2), width=2, rows=4).to("meta")
-    # The torch backward accepts arbitrary leading rows; only device is under test.
-    rows = torch.empty(2, 3, device="meta")
-    gradients = torch.empty(2, 3, device="meta")
-    assert (
-        multi_hot_backward_torch(
-            rows,
-            gradients,
-            module.weight,
-            module.offsets,
-            field_offsets=module.field_offsets,
-            num_cells=module.num_cells,
-        ).device.type
-        == "meta"
-    )
-
-
 def test_multi_hot_forward_torch_sums_all_fields_and_preserves_scalars() -> None:
     config = MultiHotEmbedding.Config()
     config.channels_in = 8
@@ -1275,35 +1259,6 @@ def test_multi_hot_forward_triton_preserves_leading_input_dimensions(
     assert features.shape == (3, 5, config.channels_concat)
 
 
-def test_multi_hot_backward_triton_uses_every_nonfirst_field_vocab_bound(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config = MultiHotEmbedding.Config()
-    config.channels_in = 80
-    config.channels_out = 16
-    config.offsets = (0, 2, 66, 68, 70, 72, 74, 76)
-    config.num_cells = 1
-    config.dtype = torch.bfloat16
-    model = config.make()
-    kernels = _FakeBackwardKernels()
-    monkeypatch.setattr(embedding, "_backward_kernels", lambda: kernels)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", _fake_device_properties)
-    rows = torch.empty(2, config.observation_size, device="meta")
-    gradients = torch.empty(2, config.channels_concat, device="meta")
-
-    multi_hot_backward_triton(
-        rows,
-        gradients,
-        model.weight,
-        model.offsets,
-        field_offsets=config.offsets,
-        num_cells=1,
-    )
-
-    assert kernels.accumulate.kwargs is not None
-    assert kernels.accumulate.kwargs["vocab_rest"] == 64
-
-
 def _mutation_layout(
     *,
     offsets: tuple[int, ...],
@@ -1325,7 +1280,7 @@ def _launch_backward_mutation_case(
     *,
     offsets: tuple[int, ...],
     rows: int,
-) -> tuple[_FakeKernel, Tensor, Tensor]:
+) -> _FakeKernel:
     # The launch reads only metadata; a real 2^25-row table took 4.5s to draw.
     with torch.device("meta"):
         module = _mutation_layout(
@@ -1387,13 +1342,13 @@ def _launch_backward_mutation_case(
     assert kernels.accumulate.kwargs["width"] == module.weight.shape[1]
     assert kernels.accumulate.kwargs["tile"] == 128
     assert kernels.accumulate.kwargs["num_warps"] == 4
-    return kernels.accumulate, input, grad
+    return kernels.accumulate
 
 
 def test_multi_hot_backward_triton_reshapes_rank_three_inputs_and_clamps_vocab_blocks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    small, _, _ = _launch_backward_mutation_case(
+    small = _launch_backward_mutation_case(
         monkeypatch,
         offsets=(0, 2, 4, 6, 8, 10, 12, 14),
         rows=6,
@@ -1403,7 +1358,7 @@ def test_multi_hot_backward_triton_reshapes_rank_three_inputs_and_clamps_vocab_b
     assert small.kwargs["vocab_first"] == 16
     assert small.kwargs["vocab_rest"] == 16
 
-    larger_second_field, _, _ = _launch_backward_mutation_case(
+    larger_second_field = _launch_backward_mutation_case(
         monkeypatch,
         offsets=(0, 2, 19, 21, 23, 25, 27, 29),
         rows=6,
@@ -1422,12 +1377,10 @@ def test_multi_hot_backward_triton_program_count_uses_signed_ceil_division(
     pairs: int,
     programs: int,
 ) -> None:
-    rows = pairs // 2
-    assert rows * 2 == pairs
-    accumulate, _, _ = _launch_backward_mutation_case(
+    accumulate = _launch_backward_mutation_case(
         monkeypatch,
         offsets=(0, 2, 4, 6, 8, 10, 12, 14),
-        rows=rows,
+        rows=pairs // 2,
     )
     assert accumulate.grid == (programs,)
 

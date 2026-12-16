@@ -53,7 +53,7 @@ def tiny_model() -> ZoologyLm.Config:
 def _record() -> dict[str, Tensor]:
     """Parameters after a seeded init, and logits in eval and in train mode."""
     with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
-        _ = torch.manual_seed(42)
+        torch.manual_seed(42)
         model = tiny_model().make()
         record = {name: p.detach().clone() for name, p in model.named_parameters()}
         tokens = weyl_randint(0, VOCAB, (BATCH, LENGTH))
@@ -219,7 +219,7 @@ def test_initialization_scales_the_attention_output_by_depth() -> None:
     config.vocab_size = 64
     config.channels_in = 64
     with torch.random.fork_rng(devices=[]):
-        _ = torch.manual_seed(0)
+        torch.manual_seed(0)
         model = config.make()
     outputs = [p for n, p in model.named_parameters() if n.endswith("proj_out.weight")]
     others = [

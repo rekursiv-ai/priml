@@ -11,9 +11,7 @@ import pytest
 
 from priml.baselines.casmi2026.custom_types import (
     Analog,
-    CandidateSet,
     EngineDiagnostics,
-    EngineResult,
     FragmentMassRow,
     GapGraph,
     GapGraphRow,
@@ -75,37 +73,10 @@ def test_gap_graph_is_frozen_slotted_keyword_only() -> None:
         dataclasses.replace(graph, pieces=2).__setattr__("pieces", 3)
 
 
-def test_candidate_and_engine_result_hold_given_fields() -> None:
-    candidates = CandidateSet(
-        smiles=("C", "CC"),
-        keys=("k1", "k2"),
-        formulas=("CH4", "C2H6"),
-        pool_rows=np.array([0, 3], np.int64),
-        generated=np.array([False, True]),
-        sources=("lib", "gen"),
-    )
-    diagnostics = EngineDiagnostics(n_cand=2, lib_max=0.5, top_sim=0.25, fzmax=2.0)
-    result = EngineResult(
-        candidates=candidates,
-        features=np.zeros((2, 3), np.float32),
-        feature_names=("a", "b", "c"),
-        scores=np.array([0.1, 0.2]),
-        diagnostics=diagnostics,
-    )
-    assert result.candidates is candidates
-    assert result.diagnostics.n_gen == 0
-    assert result.feature_names == ("a", "b", "c")
-    assert diagnostics == EngineDiagnostics(
-        n_cand=2,
-        lib_max=0.5,
-        top_sim=0.25,
-        fzmax=2.0,
-    )
-
-
-def test_analog_defaults() -> None:
+def test_analog_and_diagnostics_defaults() -> None:
     analog = Analog(sid=3, similarity=0.9)
     assert (analog.shift, analog.natural_product) == (0.0, False)
+    assert EngineDiagnostics(n_cand=2, lib_max=0.5, top_sim=0.25, fzmax=2.0).n_gen == 0
 
 
 if __name__ == "__main__":

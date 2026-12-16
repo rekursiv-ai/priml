@@ -982,7 +982,7 @@ def fragment_levels(
     if graph is None:
         return None
     count = len(graph.weights)
-    edges = from_plain(cast(object, graph.bonds.tolist()), list[tuple[int, int]])
+    edges = cast(Sequence[Sequence[int]], graph.bonds.tolist())
     intact = np.array([graph.weights.sum()])
     roots = _parents(count, edges=edges, removed=())
     groups: dict[int, list[int]] = {}
@@ -1002,7 +1002,7 @@ def fragment_levels(
             depth = level - 1
     masses = list(intact)
     cuts = [0] * len(intact)
-    atom_weights = from_plain(cast(object, graph.weights.tolist()), list[float])
+    atom_weights = cast(Sequence[float], graph.weights.tolist())
     for removed in _removals(len(edges), depth=depth):
         parents = _parents(count, edges=edges, removed=removed)
         if sum(parent == atom for atom, parent in enumerate(parents)) < 2:
@@ -1029,7 +1029,7 @@ def fragment_levels(
 def _parents(
     count: int,
     *,
-    edges: list[tuple[int, int]],
+    edges: Sequence[Sequence[int]],
     removed: tuple[int, ...],
 ) -> list[int]:
     parents = list(range(count))

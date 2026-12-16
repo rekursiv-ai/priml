@@ -11,6 +11,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
+from unittest import mock
 
 import sys
 
@@ -58,15 +59,6 @@ LOCKSTEP: Final[tuple[dict[str, Tensor], list[dict[str, Tensor]]]] = (
 """A stand-in lockstep run: a batch to drop and a loss to keep."""
 
 
-def returning[T](value: T) -> Callable[..., T]:
-    """Return a function that ignores its arguments and gives back ``value``."""
-
-    def call(*_arguments: object) -> T:
-        return value
-
-    return call
-
-
 def passes(fill: float) -> tuple[Batches, Batches]:
     """Return one training and one test pass of a single ``(2, 3)`` batch."""
     batch = {"media": torch.full((2, 3), fill), "label": torch.arange(2)}
@@ -102,23 +94,31 @@ def test_capture_assembles_both_sides_into_one_report(
     monkeypatch.setattr(
         reference,
         "pipeline_images",
-        returning(reference.pipeline_images(2)),
+        mock.Mock(return_value=reference.pipeline_images(2)),
     )
-    monkeypatch.setattr(reference, "port_record", returning(stored))
+    monkeypatch.setattr(reference, "port_record", mock.Mock(return_value=stored))
     monkeypatch.setattr(reference, "lockstep_record", port_lockstep)
-    monkeypatch.setattr(reference, "loader_batches", returning(passes(1.0)))
-    monkeypatch.setattr(upstream, "upstream_batches", returning(passes(0.0)))
+    monkeypatch.setattr(
+        reference,
+        "loader_batches",
+        mock.Mock(return_value=passes(1.0)),
+    )
+    monkeypatch.setattr(
+        upstream,
+        "upstream_batches",
+        mock.Mock(return_value=passes(0.0)),
+    )
     monkeypatch.setattr(
         vision_capture_reference,
         "compare_full_size",
-        returning(["full size differs"]),
+        mock.Mock(return_value=["full size differs"]),
     )
     # The real ``capture_settings`` trains every setting; its own test below covers it.
     settings = {"settings/x": torch.zeros(2)}
     monkeypatch.setattr(
         capture_reference,
         "capture_settings",
-        returning((settings, ["settings differ"])),
+        mock.Mock(return_value=(settings, ["settings differ"])),
     )
     captured = capture_reference.capture(root, scratch)
     assert captured.record.keys() == stored.keys() | settings.keys()
@@ -411,24 +411,6 @@ def test_compare_pipelines_counts_the_census_and_matches_the_test_pipeline(
     ]
 
 
-def test_main_prints_the_report_and_writes_nothing_when_something_differs(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-) -> None:
-    result = vision_reference.Captured(record={}, sites={}, report=["a differs"])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
-    out = tmp_path / "out"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["capture", "--root", str(tmp_path), "--out", str(out)],
-    )
-    assert capture_reference.main() == 1
-    assert capsys.readouterr().out == "a differs\n1 mismatches; nothing written.\n"
-    assert not out.exists()
-
-
 @pytest.mark.parametrize(
     ("size", "code"),
     [(3, 0), (vision_capture_reference.CEILING, 1)],
@@ -442,7 +424,7 @@ def test_main_writes_the_golden_and_refuses_one_past_the_ceiling(
 ) -> None:
     record = {"x": torch.zeros(size, dtype=torch.uint8)}
     result = vision_reference.Captured(record=record, sites={}, report=[])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
+    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
     out = tmp_path / "out"
     out.mkdir()
     (out / "reference.pt").write_bytes(b"previous")

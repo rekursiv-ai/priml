@@ -398,7 +398,7 @@ class ValueGatedAttention(nn.Module):
             # model derives both from one layer set, so the absence of one is a
             # wiring error rather than a case to fall back from.
             if self.value_gate is None:
-                raise ValueError("Expected self.value_gate is not None.")
+                raise ValueError("Value embedding reached a layer with gated=False.")
             gate = 2 * torch.sigmoid(self.value_gate(x[..., : config.gate_channels]))
             v = v + gate.unsqueeze(-1) * value_embedding.view(shape)
         cos, sin = cos_sin

@@ -323,7 +323,10 @@ class CaptureWorker:
             episodes = source.poll()
             for episode in episodes:
                 if episode.receipt.arm != cfg.arm:
-                    raise ValueError("Expected episode.receipt.arm == cfg.arm.")
+                    raise ValueError(
+                        f"Source played arm {episode.receipt.arm}; this worker "
+                        f"captures arm {cfg.arm}.",
+                    )
                 streams[episode.receipt.split].add(episode)
             if finished and not episodes:
                 return

@@ -31,12 +31,9 @@ Examples:
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, cast
 
-import argparse
 import functools
-import tempfile
 
 from priml.baselines.mlsbench.dl.residual import reference, upstream
 from priml.baselines.mlsbench.dl.vision import (
@@ -50,6 +47,8 @@ from priml.train.parallelism import NoParallel
 
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from torch import Tensor
 
     import torch
@@ -63,37 +62,18 @@ def main() -> int:
     """Capture and compare; return the process exit code.
 
     Returns:
-      code: 0 when every comparison is exact and the golden was written, 1 when
-        any comparison differs.
+      code: As :func:`capture_reference.run`.
 
     """
-    parser = argparse.ArgumentParser(
-        description=__doc__.split("\n", 2)[2] if __doc__ else None,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+    flags = cast(
+        capture_reference.Flags,
+        capture_reference.parser(__doc__).parse_args(),
     )
-    _add_arguments(parser)
-    flags = cast(_Flags, parser.parse_args())
-    with tempfile.TemporaryDirectory(prefix="capture-reference-") as scratch:
-        captured = capture(flags.root, Path(scratch))
-    if captured.report:
-        print("\n".join(captured.report))
-        print(f"{len(captured.report)} mismatches; nothing written.")
-        return 1
-    capture_reference.write_records(
+    return capture_reference.run(
+        functools.partial(capture, flags.root),
         flags.out,
-        {
-            "reference.pt": {
-                k: v
-                for k, v in captured.record.items()
-                if not k.startswith("settings/")
-            },
-            "reference_settings.pt": {
-                k: v for k, v in captured.record.items() if k.startswith("settings/")
-            },
-        },
+        write=capture_reference.write_split,
     )
-    print(f"0 mismatches; wrote {len(captured.record)} values to {flags.out}.")
-    return 0
 
 
 def capture(root: Path, scratch: Path) -> vision_reference.Captured:
@@ -174,7 +154,7 @@ def capture_settings(
         report += [
             f"settings/{setting}/{line}"
             for line in mismatches(
-                _recipe(trace),
+                vision_upstream.recipe(trace),
                 vision_reference.schedule_record(factory)
                 | vision_reference.optimizer_record(factory),
             )
@@ -245,7 +225,7 @@ def compare_full_network(
     """
     config = reference.VARIANTS[name]().step
     config.parallelism = NoParallel.Config(device="cpu")
-    task = cast(upstream.Script, cast(object, script))
+    task = vision_upstream.narrowed(script, upstream.Script)
     with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():
         step = config.make()
         # Built after the port, so a block that reads a class-wide counter in
@@ -273,40 +253,6 @@ def compare_full_network(
                 )
         report += mismatches(*outputs)
     return [f"full/{name}: {line}" for line in report]
-
-
-class _Flags(Protocol):
-    """Parsed command-line flags."""
-
-    root: Path
-    out: Path
-
-
-def _add_arguments(parser: argparse.ArgumentParser) -> None:
-    """Register flags on ``parser``."""
-    parser.add_argument(
-        "--root",
-        type=Path,
-        required=True,
-        help="Clone of the benchmark at the pinned commit.",
-    )
-    parser.add_argument(
-        "--out",
-        type=Path,
-        required=True,
-        help="The testdata directory the golden is written to.",
-    )
-
-
-def _recipe(trace: vision_upstream.MainTrace) -> dict[str, Tensor]:
-    """Return the rates and optimizer settings ``main`` used, keyed as the port's."""
-    return {
-        "schedule/lr": torch.tensor(trace.rates, dtype=torch.float64),
-        "optimizer/settings": torch.tensor(
-            [trace.settings[name] for name in vision_reference.HYPERPARAMETERS],
-            dtype=torch.float64,
-        ),
-    }
 
 
 if __name__ == "__main__":

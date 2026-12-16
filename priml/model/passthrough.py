@@ -49,8 +49,7 @@ class ReadPassthroughMixin:
     def _passthrough_target(self, attribute: str) -> object:
         """Get the passthrough target object by attribute name."""
         try:
-            value: object = cast(object, object.__getattribute__(self, attribute))
-            return value
+            return cast(object, object.__getattribute__(self, attribute))
         except AttributeError:
             parent_getattr: object = getattr(super(), "__getattr__", None)
             if parent_getattr is None:
@@ -67,8 +66,7 @@ class ReadPassthroughMixin:
                 pass
         try:
             target = self._passthrough_target(self._passthrough)
-            value: object = cast(object, getattr(target, name))
-            return value
+            return cast(object, getattr(target, name))
         except AttributeError:
             raise AttributeError(
                 f"{type(self).__name__!s} has no attribute {name!r}.",

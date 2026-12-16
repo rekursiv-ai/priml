@@ -76,7 +76,7 @@ def family_rollout(
         if t == min(8, max_steps):
             q_halt8 = out["q_halt"]
     if q_halt8 is None:
-        raise ValueError("Expected q_halt8 is not None.")
+        raise ValueError(f"max_steps must be at least 1, got {max_steps}.")
     return out, q_halt8
 
 
@@ -124,17 +124,8 @@ def segmented_rollout_rows(
     z_slow, z_fast = model.init_z(boards.shape[0])
     given = (boards >= 2) & (boards <= 10)
     feedback = boards
-    out = model.act_step(
-        boards,
-        z_slow,
-        z_fast,
-        puzzle_identifiers=puzzle_identifiers,
-        feedback_ids=feedback,
-    )
-    z_slow = out["z_slow"]
-    z_fast = out["z_fast"]
-    feedback = torch.where(given, boards, out["logits"].argmax(dim=-1))
-    for _ in range(1, split):
+    out: dict[str, Tensor] = {}
+    for _ in range(split):
         out = model.act_step(
             boards,
             z_slow,
@@ -152,9 +143,7 @@ def segmented_rollout_rows(
         continued = (scores >= continue_threshold).nonzero(as_tuple=True)[0]
     else:
         continued = torch.arange(boards.shape[0], device=boards.device)
-    if split == max_steps:
-        return logits, scores
-    if not continued.shape[0]:
+    if split == max_steps or not continued.shape[0]:
         return logits, scores
 
     boards_live = boards[continued]
@@ -193,6 +182,7 @@ def learned_checkpoint_rollout_rows(
     rows: Tensor,
     *,
     checkpoints: tuple[int, ...],
+    initial_feedback: Tensor | None = None,
 ) -> LearnedCheckpointRollout:
     """Run full ACT and retain q and decoded grids at fixed checkpoints.
 
@@ -203,6 +193,8 @@ def learned_checkpoint_rollout_rows(
       boards: ``[N, G]`` candidate boards.
       rows: ``[N]`` original root-batch row per candidate board.
       checkpoints: Strictly increasing one-indexed ACT steps to retain.
+      initial_feedback: ``[N, G]`` first-step feedback, given cells overridden
+        by ``boards``; ``None`` feeds ``boards`` back.
 
     Returns:
       rollout: Final logits and checkpoint-aligned q scores and grids.
@@ -222,7 +214,11 @@ def learned_checkpoint_rollout_rows(
         puzzle_identifiers = puzzle_identifiers[rows]
     z_slow, z_fast = model.init_z(boards.shape[0])
     given = (boards >= 2) & (boards <= 10)
-    feedback = boards
+    feedback = (
+        boards
+        if initial_feedback is None
+        else torch.where(given, boards, initial_feedback)
+    )
     q_scores: list[Tensor] = []
     predictions: list[Tensor] = []
     out: dict[str, Tensor] = {}

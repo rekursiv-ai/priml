@@ -62,7 +62,7 @@ from priml.baselines.craftax.game.state import (
     new_stats,
 )
 from priml.baselines.craftax.game.step import Rules, observe_numba, play_numba
-from priml.baselines.craftax.ghosts.build import TierGhosts, write_site
+from priml.baselines.craftax.ghosts.build import TierGhosts, checkout_commit, write_site
 from priml.baselines.craftax.ghosts.extract import extract
 from priml.baselines.craftax.ghosts.layout import (
     STEPS,
@@ -132,20 +132,21 @@ def main() -> int:
     _add_arguments(parser)
     flags = cast(Flags, parser.parse_args())
     flags.out.mkdir(parents=True)
-    write_fixture(flags.out, world_seed=flags.world)
+    write_fixture(flags.out, world_seed=flags.world, git_commit=checkout_commit())
     return 0
 
 
-def write_fixture(out: Path, *, world_seed: int) -> None:
+def write_fixture(out: Path, *, world_seed: int, git_commit: str) -> None:
     """Record, build and decode the fixture into ``out``: ``site/`` and ``expected.json``.
 
     Args:
       out: An existing directory without ``site/``.
       world_seed: The shared world.
+      git_commit: The commit of the code that builds the site, for its manifest.
 
     """
     records = fixture_records(world_seed=world_seed)
-    pools = [
+    lost, won = (
         Pool(
             root="fixture.py",
             capped=False,
@@ -155,18 +156,19 @@ def write_fixture(out: Path, *, world_seed: int) -> None:
             ),
         )
         for win in (Achievement.DEFEAT_NECROMANCER, FIXTURE_WIN)
-    ]
+    )
     write_site(
         out / "site",
         tiers=[
-            TierGhosts(name=name, arm=0, pools=(pool,), unbroken=unbroken)
-            for name, pool, unbroken in zip(
-                ("fixture", "fixture-wins"),
-                pools,
-                (None, FIXTURE_UNBROKEN),
-                strict=True,
-            )
+            TierGhosts(name="fixture", arm=0, pools=(lost,)),
+            TierGhosts(
+                name="fixture-wins",
+                arm=0,
+                pools=(won,),
+                unbroken=FIXTURE_UNBROKEN,
+            ),
         ],
+        git_commit=git_commit,
         counts=(3,),
         short_decisions=160,
         quiet=QuietRule(per_live=1, min_run=16, keep=4),

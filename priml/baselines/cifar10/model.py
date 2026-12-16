@@ -25,7 +25,6 @@ from torch import Tensor, nn
 from priml.math.custom_types import TensorFn
 from priml.math.stats import PcaDecompose, pca_eigh
 from priml.model.custom_types import (
-    ActivationFn,
     ChannelsIn,
     ChannelsOut,
     TensorModule,
@@ -53,7 +52,7 @@ class ResidualBlock(nn.Module):
         stride: int = 1
         """Spatial stride of the first convolution; 2 halves resolution."""
 
-        activation: ActivationFn = relu
+        activation: TensorFn = relu
         """Activation applied after each normalization."""
 
         norm_momentum: float = 0.1
@@ -86,7 +85,7 @@ class ResidualBlock(nn.Module):
             padding=1,
             bias=False,
         )
-        self.act = _activation(config.activation)
+        self.act = config.activation
         self.shortcut = (
             nn.Conv2d(
                 config.channels_in,
@@ -124,7 +123,7 @@ class ConvBlock(nn.Module):
         num_convs: int = 3
         """Convolutions in this block; 3 adds a residual connection."""
 
-        activation: ActivationFn = silu
+        activation: TensorFn = silu
         """Activation applied after each normalization."""
 
         norm_momentum: float = 0.4
@@ -136,14 +135,14 @@ class ConvBlock(nn.Module):
                 self.channels_in = self.channels_out
             if self.channels_out == -1:
                 self.channels_out = self.channels_in
-            if self.num_convs not in (1, 2, 3):
-                raise ValueError(f"num_convs must be 1, 2, or 3; got {self.num_convs}.")
             return super().finalize()
 
     def __init__(self, config: Config) -> None:
+        if config.num_convs not in (1, 2, 3):
+            raise ValueError(f"num_convs must be 1, 2, or 3; got {config.num_convs}.")
         super().__init__()
         self.num_convs = config.num_convs
-        self.act = _activation(config.activation)
+        self.act = config.activation
         self.pool = nn.MaxPool2d(2)
         self.convs = nn.ModuleList(
             [
@@ -236,17 +235,6 @@ class ScaledLinear(nn.Linear):
         return super().forward(input) * self.scale
 
 
-# An ``nn.Module`` activation satisfies ``TensorFn``; naming the callable type rather
-# than the union keeps ``self.act(x)`` inferring ``Tensor``.
-def _activation(activation: ActivationFn) -> TensorFn:
-    """Build an activation from a config, or pass a callable through."""
-    if isinstance(activation, Makeable):
-        # ``Makeable`` is runtime-checkable, so isinstance erases its type
-        # parameter: ``make`` reads as returning ``object`` without the cast.
-        return cast(TensorFn, activation.make())
-    return activation
-
-
 class ResNet(nn.Module):
     """Pre-activation residual network for 32x32 images.
 
@@ -278,12 +266,8 @@ class ResNet(nn.Module):
         blocks_per_stage: int = 2
         """Repeats of the template within each stage. Ignored for a list."""
 
-        activation: ActivationFn = relu
-        """Activation used throughout the network.
-
-        A ``Makeable`` when the activation carries state (``InlineConfig(nn.PReLU)``
-        registers its learnable slope); a bare function otherwise.
-        """
+        activation: TensorFn = relu
+        """Activation used throughout the network."""
 
         norm_momentum: float = 0.1
         """BatchNorm running-statistic momentum."""
@@ -295,10 +279,6 @@ class ResNet(nn.Module):
         def finalize(self) -> Self:
             if not self.channels_hidden:
                 raise ValueError("channels_hidden must name at least one stage.")
-            if self.blocks_per_stage < 1:
-                raise ValueError(
-                    f"blocks_per_stage must be positive; got {self.blocks_per_stage}.",
-                )
             if self.proj_out is not None:
                 propagate_attr(
                     self.proj_out,
@@ -315,6 +295,10 @@ class ResNet(nn.Module):
             return super().finalize()
 
     def __init__(self, config: Config) -> None:
+        if config.blocks_per_stage < 1:
+            raise ValueError(
+                f"blocks_per_stage must be positive; got {config.blocks_per_stage}.",
+            )
         super().__init__()
         self.stem = nn.Conv2d(
             config.channels_in,
@@ -330,7 +314,7 @@ class ResNet(nn.Module):
         self.stages = nn.Sequential(*stages)
         channels = config.channels_hidden[-1]
         self.norm = nn.BatchNorm2d(channels, momentum=config.norm_momentum)
-        self.act = _activation(config.activation)
+        self.act = config.activation
         self.pool = nn.AdaptiveAvgPool2d(1)
         self.head = (
             config.proj_out.make()
@@ -395,12 +379,8 @@ class SpeedNet(nn.Module):
         norm_momentum: float = 0.4
         """BatchNorm momentum; high because runs are only a few epochs long."""
 
-        activation: ActivationFn = silu
-        """Activation used throughout the network.
-
-        A ``Makeable`` when the activation carries state (``InlineConfig(nn.PReLU)``
-        registers its learnable slope); a bare function otherwise.
-        """
+        activation: TensorFn = silu
+        """Activation used throughout the network."""
 
         proj_out: Makeable[TensorModule] = field(default_factory=ScaledLinear.Config)
         """Output projection; owns its own scaling."""
@@ -447,7 +427,7 @@ class SpeedNet(nn.Module):
             config.whiten_kernel,
             bias=False,
         )
-        self.act = _activation(config.activation)
+        self.act = config.activation
         self.blocks = nn.Sequential(
             *(block.make() for block in _speednet_blocks(config)),
         )

@@ -113,32 +113,6 @@ def _theirs(model: RecurrentGpt.Config) -> _Saved:
     )
 
 
-def test_compare_reports_shape_dtype_bits_and_ulps() -> None:
-    a = torch.tensor([1.0, -1.0, 0.0])
-    assert recpre_parity.compare("x", a, a.clone()) is None
-    assert recpre_parity.compare("x", a, a[:2]) == "x: SHAPE (3,) vs (2,)"
-    assert recpre_parity.compare("x", a, a.double()) == (
-        "x: DTYPE torch.float32 vs torch.float64"
-    )
-    b = torch.tensor([1.0, -1.0, -0.0])
-    assert recpre_parity.compare("x", a, b) == (
-        "x: DIFFERS in 1 of 3, first at flat 2: theirs 0.0 ours -0.0, max_ulp=0"
-    )
-    c = torch.nextafter(a, torch.tensor(-2.0))
-    assert recpre_parity.compare("x", a, c) == (
-        "x: DIFFERS in 3 of 3, first at flat 0: theirs 1.0 ours 0.9999999403953552, "
-        "max_ulp=1"
-    )
-    wide = torch.tensor([2.0], dtype=torch.float64)
-    assert recpre_parity.ulps(wide, torch.nextafter(wide, wide + 1)) == 1
-    ids = torch.tensor([3, 4])
-    assert recpre_parity.compare("x", ids, torch.tensor([3, 5])) == (
-        "x: DIFFERS in 1 of 2, first at flat 1: theirs 4 ours 5, max_ulp=n/a"
-    )
-    nan = torch.tensor([float("nan")])
-    assert recpre_parity.compare("x", nan, nan.clone()) is None
-
-
 def test_the_name_map_covers_every_parameter_in_their_order() -> None:
     model = _model()
     ours = model.make()
@@ -206,12 +180,6 @@ def _built(cfg: RecurrentDepthLoop.Config) -> RecurrentDepthLoop:
     loop = cfg.make()
     assert isinstance(loop, RecurrentDepthLoop)
     return loop
-
-
-def _step(loop: RecurrentDepthLoop) -> RecurrentDepthTrainStep:
-    step = loop.step
-    assert isinstance(step, RecurrentDepthTrainStep)
-    return step
 
 
 def _names(step: RecurrentDepthTrainStep, mapping: dict[str, str]) -> list[list[str]]:
@@ -302,7 +270,8 @@ def _updates(cfg: RecurrentDepthLoop.Config, mapping: dict[str, str]) -> _Saved:
     """Our loop's steps and validation, recorded as their runner records theirs."""
     loop = _built(cfg)
     try:
-        step = _step(loop)
+        step = loop.step
+        assert isinstance(step, RecurrentDepthTrainStep)
         rng = torch.get_rng_state()
         with torch.random.fork_rng(devices=[]):
             depths = [step.model.sampler(i + 1, training=True) for i in range(STEPS)]
@@ -492,9 +461,20 @@ def test_run_reference_runs_their_interpreter_on_the_cpu(
         calls.append((argv, env, cwd))
 
     monkeypatch.setattr(subprocess, "run", run)
-    flags = _flags(["--data", str(tmp_path / "d"), "--tokenizer", "tok"])
     out = tmp_path / "out" / "nested"
-    recpre_parity.run_reference(Path("py"), tmp_path, flags, out)
+    flags = _flags(
+        [
+            "--python",
+            "py",
+            "--data",
+            str(tmp_path / "d"),
+            "--tokenizer",
+            "tok",
+            "--out",
+            str(out),
+        ],
+    )
+    recpre_parity.run_reference(tmp_path, flags)
     assert out.is_dir()
     ((argv, env, cwd),) = calls
     assert argv == [
@@ -562,9 +542,9 @@ def test_main_runs_the_eight_proofs_and_reports(
         )
         return root
 
-    def run_reference(python: Path, root: Path, flags: object, out: Path) -> None:
-        del python, root, flags
-        ran.append(out)
+    def run_reference(root: Path, flags: recpre_parity.Flags) -> None:
+        del root
+        ran.append(flags.out)
 
     def experiment(data: Path) -> RecurrentDepthLoop.Config:
         del data

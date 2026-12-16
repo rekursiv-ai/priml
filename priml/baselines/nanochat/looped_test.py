@@ -44,12 +44,12 @@ class PassRecordingKernel(SdpaNaive):
 def _config[C: NanoChatLM.Config](config: C) -> C:
     config.vocab_size = VOCAB
     config.max_seq_len = SEQ
-    config.channels_in = 4
+    config.channels_in = 24
     config.num_layers = LAYERS
     attention = config.template.attn
     assert isinstance(attention, ValueGatedAttention.Config)
     attention.window_pattern = "L"
-    attention.channels_head = 2
+    attention.channels_head = 6
     attention.gate_channels = 2
     return config
 
@@ -174,7 +174,6 @@ def test_each_pass_aware_module_is_told_every_pass_once_in_order() -> None:
     mix = model.mix
     assert isinstance(mix, BlockMix)
     kernels = [m for m in model.modules() if isinstance(m, PassRecordingKernel)]
-    # Two distinct blocks, each with its own kernel, listed once though run twice.
     assert len(kernels) == LAYERS
     assert mix.listeners == kernels
     model(_tokens())

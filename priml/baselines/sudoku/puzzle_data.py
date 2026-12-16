@@ -22,6 +22,7 @@ Batch contract (what the train step consumes) -- every yielded batch is a dict:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import field
 from pathlib import Path
 from typing import TYPE_CHECKING, NotRequired, Self, TypedDict, cast, override
@@ -32,7 +33,7 @@ import math
 
 from configgle import Fig
 from torch import Tensor
-from treekle import from_plain, json_loads
+from treekle import json_loads
 
 import numpy as np
 import torch
@@ -79,9 +80,9 @@ def augment_sudoku(
     """
     n = math.isqrt(inputs.shape[1])
     if inputs.shape[1] != n * n:
-        raise ValueError("Expected inputs.shape[1] == n * n.")
+        raise ValueError(f"Puzzle length {inputs.shape[1]} is not a square grid.")
     if spec.grid_shape != (n, n):
-        raise ValueError("Expected spec.grid_shape == (n, n).")
+        raise ValueError(f"spec.grid_shape {spec.grid_shape} must be ({n}, {n}).")
     B = inputs.shape[0]
     device = inputs.device
 
@@ -585,8 +586,8 @@ class _PuzzleBatchIterator:
         starts = self.instance_bounds[:-1]
         # One host sync for every bound, not two per instance.
         bounds = zip(
-            from_plain(starts.tolist(), list[int]),
-            from_plain((self.instance_bounds[1:] - starts).tolist(), list[int]),
+            cast(Sequence[int], starts.tolist()),
+            cast(Sequence[int], (self.instance_bounds[1:] - starts).tolist()),
             strict=True,
         )
         # Two-level shuffle with a pinned draw order (per-instance randperms,

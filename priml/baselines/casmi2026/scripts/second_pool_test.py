@@ -37,7 +37,6 @@ class _Manifest(TypedDict):
     inputs: dict[str, str]
 
 
-# Four-block layout: Morgan2 4096, Morgan3 4096, RDK6 2048, MACCS 167.
 _BLOCKS = {0: (0, 4096), 1: (4096, 4096), 3: (8192, 2048)}
 _MACCS_START = 10_240
 _SELECTED = np.array([0, 5, 4096, 8193, 10_243], dtype=np.int64)
@@ -70,13 +69,10 @@ def _generator(start: int, size: int) -> SimpleNamespace:
     return SimpleNamespace(GetFingerprintAsNumPy=fingerprint)
 
 
-_CHEM = SimpleNamespace(MolFromSmiles=_MOLECULES.get)
-
-
 class _Chemistry:
     def __init__(self, version: str) -> None:
         assert version == IDENTITY_RDKIT
-        self.chem = _CHEM
+        self.chem = SimpleNamespace(MolFromSmiles=_MOLECULES.get)
         self.generators = {index: _generator(*_BLOCKS[index]) for index in _BLOCKS} | {
             2: _generator(0, 0),
             4: _generator(0, 0),
@@ -211,7 +207,7 @@ def _stage(tmp_path: Path) -> _Staged:
     ):
         directory = tmp_path / name
         directory.mkdir()
-        _ = (directory / f"{name}_meta.pkl").write_bytes(
+        (directory / f"{name}_meta.pkl").write_bytes(
             pickle.dumps({"keys": keys, "smiles": smiles}),
         )
         np.save(directory / f"{name}_mass.npy", np.array(mass))
@@ -233,7 +229,7 @@ def _stage(tmp_path: Path) -> _Staged:
         np.array([[8], [9], [16], [32]], dtype=np.uint8),
     )
     np.save(cache / "fp_bits.npy", _SELECTED)
-    _ = (cache / "manifest.json").write_text(
+    (cache / "manifest.json").write_text(
         json_dumps({"format_version": 1, "rdkit": IDENTITY_RDKIT}),
     )
     return _Staged(
@@ -302,7 +298,7 @@ def test_pool_rejects_a_cache_of_another_format_or_release(
     header: dict[str, object],
 ) -> None:
     staged = _stage(tmp_path)
-    _ = (staged.fingerprints / "manifest.json").write_text(json_dumps(header))
+    (staged.fingerprints / "manifest.json").write_text(json_dumps(header))
     with pytest.raises(ValueError, match=r"^Fingerprint cache requires format 1"):
         _assemble(staged, tmp_path / "out")
 

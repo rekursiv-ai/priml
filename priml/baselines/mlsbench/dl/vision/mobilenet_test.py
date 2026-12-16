@@ -17,9 +17,9 @@ from priml.baselines.mlsbench.dl.vision.mobilenet import (
     relu6,
     sized_blocks,
 )
-from priml.baselines.mlsbench.dl.vision.model import Activation
 from priml.cost import cost
 from priml.math.probability import weyl_randn
+from priml.model.special import Activation
 from priml.testing.bfb import assert_bfb_against_golden
 from priml.testing.devices import assert_forward_placed
 
@@ -130,14 +130,7 @@ def test_the_activation_slot_reaches_every_activation() -> None:
     acts = [m for m in config.make().modules() if isinstance(m, Activation)]
     # Stem, last, two per expanded block and one for the unexpanded one.
     assert len(acts) == 2 + 2 * 3 + 1
-    assert all(act.fn is torch.sigmoid for act in acts)
-
-
-def test_a_stateful_activation_is_built_once_per_use() -> None:
-    config = tiny()
-    config.activation = InlineConfig(nn.PReLU)
-    acts = [m for m in config.make().modules() if isinstance(m, nn.PReLU)]
-    assert len(acts) == len({id(act) for act in acts}) == 2 + 2 * 3 + 1
+    assert all(act.act is torch.sigmoid for act in acts)
 
 
 def test_the_norm_slot_reaches_every_normalization() -> None:

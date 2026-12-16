@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass, fields
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -83,7 +84,7 @@ def test_assert_golden_passes_a_matching_golden_and_fails_a_changed_one(
     tmp_path: Path,
 ) -> None:
     test_file = _golden_dir(tmp_path, minted=True)
-    _set_overwrite(monkeypatch, overwrite=False)
+    regenerate.override(monkeypatch, golden=False)
     testing.assert_golden(test_file=test_file, name="probe", lines=["value 1"])
     with pytest.raises(AssertionError, match="probe changed"):
         testing.assert_golden(test_file=test_file, name="probe", lines=["value 2"])
@@ -94,7 +95,7 @@ def test_assert_golden_fails_without_its_golden_on_any_host(
     tmp_path: Path,
 ) -> None:
     test_file = _golden_dir(tmp_path, minted=False)
-    _set_overwrite(monkeypatch, overwrite=False)
+    regenerate.override(monkeypatch, golden=False)
     with pytest.raises(AssertionError, match="Missing golden regenerated"):
         testing.assert_golden(test_file=test_file, name="probe", lines=["value 1"])
 
@@ -106,8 +107,7 @@ def test_golden_overwrite_writes_the_golden(
     minted: bool,
 ) -> None:
     test_file = _golden_dir(tmp_path, minted=minted)
-    _set_overwrite(monkeypatch, overwrite=True)
-    # A golden minted from nothing fails once, so a reviewer sees it.
+    regenerate.override(monkeypatch, golden=True)
     outcome = (
         nullcontext()
         if minted
@@ -131,7 +131,7 @@ def test_a_changed_golden_fails_with_its_name_and_unified_diff(
     testdata = tmp_path / "testdata"
     testdata.mkdir()
     (testdata / "probe.txt").write_text("value 1\nvalue 2\n", encoding="utf-8")
-    _set_overwrite(monkeypatch, overwrite=False)
+    regenerate.override(monkeypatch, golden=False)
     try:
         testing.assert_golden(
             test_file=str(tmp_path / "probe_test.py"),
@@ -163,7 +163,7 @@ def test_assert_golden_reads_the_golden_as_utf8(
         return real_read_text(self, encoding=encoding)
 
     monkeypatch.setattr(Path, "read_text", spy)
-    _set_overwrite(monkeypatch, overwrite=False)
+    regenerate.override(monkeypatch, golden=False)
     testing.assert_golden(
         test_file=str(tmp_path / "probe_test.py"),
         name="probe",
@@ -256,7 +256,6 @@ def test_smoke_weights_copy_one_build_of_the_smoke_world_model() -> None:
     assert first is not second
     built = {name: value.clone() for name, value in second.state_dict().items()}
     assert built.keys() == first.state_dict().keys()
-    # A copy: training one source leaves the next one's weights as built.
     with torch.no_grad():
         for parameter in first.parameters():
             parameter.add_(1)
@@ -455,7 +454,7 @@ def test_read_golden_returns_the_golden_assert_golden_compares(
     tmp_path: Path,
 ) -> None:
     test_file = _golden_dir(tmp_path, minted=True)
-    _set_overwrite(monkeypatch, overwrite=False)
+    regenerate.override(monkeypatch, golden=False)
     assert testing.read_golden(test_file=test_file, name="probe") == ["value 1"]
 
 
@@ -627,14 +626,14 @@ def _tiny_towers() -> ActorCritic.Config:
     return config
 
 
-def _sole_feature() -> MinGRUPolicy.Config:
-    """Return the sole-feature policy over a 3-wide feature."""
-    return testing.sole_feature_policy(feature_width=3)
-
-
 @pytest.mark.parametrize(
     "policy",
-    [_tiny_rnn, _tiny_towers, _sole_feature, testing.tiny_board_policy],
+    [
+        _tiny_rnn,
+        _tiny_towers,
+        partial(testing.sole_feature_policy, feature_width=3),
+        testing.tiny_board_policy,
+    ],
     ids=["gru", "actor_critic", "sole_feature", "board"],
 )
 def test_fill_portable_overwrites_every_parameter_whatever_the_init(
@@ -699,7 +698,6 @@ def test_a_tiny_step_is_its_recipe_in_torch_forms_at_test_size(
     assert isinstance(windows, AgentWindows.Config)
     assert isinstance(reference_windows, AgentWindows.Config)
     assert windows.minibatch_size == 8
-    # The torch forms take the recipe's coefficients and seed, not their defaults.
     assert type(windows.objective) is TorchPPO.Config
     for name in (f.name for f in fields(TorchPPO.Config)):
         assert getattr(windows.objective, name) == getattr(
@@ -754,11 +752,6 @@ def _golden_dir(tmp_path: Path, *, minted: bool) -> str:
     if minted:
         (testdata / "probe.txt").write_text("value 1\n", encoding="utf-8")
     return str(tmp_path / "probe_test.py")
-
-
-def _set_overwrite(monkeypatch: pytest.MonkeyPatch, *, overwrite: bool) -> None:
-    """Make ``--regenerate-golden`` read as ``overwrite`` for this test."""
-    regenerate.override(monkeypatch, golden=overwrite)
 
 
 if __name__ == "__main__":

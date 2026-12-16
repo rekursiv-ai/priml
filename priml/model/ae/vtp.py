@@ -414,7 +414,11 @@ class VTP(nn.Module):
 
     def __init__(self, config: Config) -> None:
         super().__init__()
-        if config.encoder is None and config.decoder is None:
+        if config.encoder is not None:
+            patch = config.encoder.patch_size
+        elif config.decoder is not None:
+            patch = config.decoder.upscale_factor
+        else:
             raise ValueError("VTP needs an encoder or a decoder.")
         stats = (*config.pixel_mean, *config.pixel_std)
         if any(math.isnan(v) or math.isinf(v) for v in stats) or 0 in config.pixel_std:
@@ -422,12 +426,6 @@ class VTP(nn.Module):
                 "VTP needs finite pixel statistics and a nonzero std; got mean "
                 f"{config.pixel_mean}, std {config.pixel_std}.",
             )
-        if config.encoder is not None:
-            patch = config.encoder.patch_size
-        else:
-            if config.decoder is None:
-                raise ValueError("Expected config.decoder is not None.")
-            patch = config.decoder.upscale_factor
         if config.image_size % patch:
             raise ValueError(
                 f"image_size {config.image_size} must be divisible by patch_size {patch}.",

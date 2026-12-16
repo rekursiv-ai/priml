@@ -58,7 +58,8 @@ import torch
 
 from priml.baselines.craftax.rollout import PhiloxSampler, Sampled, Sampler
 from priml.loss.policy_gradient import TorchPPO
-from priml.model.norm import BatchRenorm
+from priml.model.linear import Linear
+from priml.model.norm import BatchRenorm, LayerNorm
 
 
 if TYPE_CHECKING:
@@ -108,8 +109,16 @@ class RecurrentQNetwork(nn.Module):
 
         self.normalize = BatchRenorm.Config(channels_in=config.observation_size).make()
 
-        self.encoder = nn.Linear(config.observation_size, config.channels_hidden)
-        self.encoder_norm = nn.LayerNorm(config.channels_hidden)
+        self.encoder = Linear.Config(
+            config.observation_size,
+            config.channels_hidden,
+            bias=True,
+            init_bias=None,
+        ).make()
+        self.encoder_norm = LayerNorm.Config(
+            config.channels_hidden,
+            elementwise_affine=True,
+        ).make()
         # The previous action joins the encoding, not the observation: it is
         # one-hot and would otherwise pass through renormalization, whose
         # running statistics have no business tracking an action histogram.
@@ -117,7 +126,12 @@ class RecurrentQNetwork(nn.Module):
             config.channels_hidden + config.num_actions,
             config.channels_hidden,
         )
-        self.head = nn.Linear(config.channels_hidden, config.num_actions)
+        self.head = Linear.Config(
+            config.channels_hidden,
+            config.num_actions,
+            bias=True,
+            init_bias=None,
+        ).make()
 
     @property
     def dtype(self) -> torch.dtype:

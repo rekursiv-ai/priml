@@ -11,10 +11,10 @@ from torch import Tensor, nn
 import pytest
 import torch
 
-from priml.baselines.mlsbench.dl.vision.model import Activation
 from priml.baselines.mlsbench.dl.vision.vgg import VGG16BN
 from priml.cost import cost
 from priml.math.probability import weyl_randn
+from priml.model.special import Activation
 from priml.testing.bfb import assert_bfb_against_golden
 from priml.testing.devices import assert_forward_placed
 
@@ -79,14 +79,7 @@ def test_the_activation_slot_reaches_every_stage_and_the_classifier() -> None:
     model = config.make()
     acts = [m for m in model.modules() if isinstance(m, Activation)]
     assert len(acts) == 4 + 1
-    assert all(act.fn is torch.sigmoid for act in acts)
-
-
-def test_a_stateful_activation_is_built_once_per_use() -> None:
-    config = tiny()
-    config.activation = InlineConfig(nn.PReLU)
-    acts = [m for m in config.make().modules() if isinstance(m, nn.PReLU)]
-    assert len(acts) == len({id(act) for act in acts}) == 5
+    assert all(act.act is torch.sigmoid for act in acts)
 
 
 def test_the_norm_slot_reaches_every_convolution() -> None:

@@ -187,7 +187,6 @@ def test_identical_structures_relate_on_every_channel() -> None:
     values = analog_structure_features(
         [ethanol(), ethanol()],
         analogs=[ethanol(), ethanol(), ethanol()],
-        # Maxima take the top analog's unit weight; weighted means divide by the sum.
         similarities=np.array([1.0, 0.5, 0.25]),
         analog_sid=np.array([4, 9, 12], np.int64),
         parent_sid=np.array([-1, -1], np.int64),
@@ -216,10 +215,8 @@ def test_identical_structures_relate_on_every_channel() -> None:
     for name, array in values.items():
         expected = 1.0 if name in ones else 0.0
         if name == "st_ap":
-            # Four hash relations and both full containments, out of six.
             expected = float(np.float32(5 / 6))
         elif name == "st_rank":
-            # Two tied candidates share the average of ranks 0 and 1.
             expected = (0 + 1) / 2
         assert array.tolist() == [expected, expected], name
 
@@ -231,7 +228,6 @@ def test_structures_exclude_donors_and_cap_invalid_formula_distance() -> None:
         analogs=[ethanol(), replace(blank, graph=None)],
         similarities=np.array([1.0, 0.5]),
         analog_sid=np.array([4, 9], np.int64),
-        # The second candidate comes from analog 4, so only analog 9 counts.
         parent_sid=np.array([-1, 4], np.int64),
         fingerprints=np.ones((2, 6), np.float32),
         analog_fingerprints=np.vstack([np.ones(6), np.zeros(6)]).astype(np.float32),
@@ -243,17 +239,14 @@ def test_structures_exclude_donors_and_cap_invalid_formula_distance() -> None:
         "sc_gen_max": [1.0, 0.0],
         "sc_gen_wsum": [1.0 / weights, 0.0],
         "sc_el_top": [0.0, 0.0],
-        # Ring hashes {11, 17} and {11, 13} share one of three.
         "rs_jac_max": [1 / 3, 0.0],
         "rs_jac_wmean": [1 / 3 / weights, 0.0],
         "rs_cov_max": [0.5, 0.0],
         "rs_big_max": [1.0, 0.0],
-        # Ethanol holds the C-O core and lies inside C-C-C-O.
         "sub_ca_max": [0.0, 0.0],
         "sub_ac_max": [1.0, 0.0],
         "subf_ca_max": [1.0, 0.0],
         "subf_ac_max": [0.0, 0.0],
-        # CH2 separates the formulas; an invalid formula sits 50 away.
         "fd_wmean": [(3.0 + 50.0 * 0.5**4) / weights, 50.0],
         "fd_top": [3.0, 50.0],
         "fd_min": [3.0, 50.0],
@@ -419,8 +412,6 @@ def test_frag2_explains_shared_peaks_coverage_and_water_loss_by_hand() -> None:
     values = _frag2([frag2_spectrum()], scores=(0.5, 0.2))
     assert len(values) == 31
     assert all(array.dtype == np.float32 for array in values.values())
-    # Square-root weights are 1 and 0.5; the leader explains both peaks, the other
-    # explains the first with one hydrogen shift and nothing at depth one.
     base, heavy = math.log(0.1 / 0.5), math.log(0.1 / (5 / 6))
     background = (base + 0.5 * heavy) / 1.5
     mixed = (0.25 + 0.5 * 0.375, 0.5 * 0.25)
@@ -451,7 +442,6 @@ def test_frag2_explains_shared_peaks_coverage_and_water_loss_by_hand() -> None:
         "mix_vs_lead": [0.0, (mixed[1] - mixed[0]) / 1.5],
         "cov_vs_lead": [0.0, -1.0],
         "llr_vs_lead": [0.0, -math.log(9) / 1.5],
-        # Only the first candidate can lose water from the first peak.
         "dl_sup_spec": [0.0, 0.0],
         "dl_unsup_spec": [0.0, 0.0],
         "dl_sup_gen": [1 / 1.5, 0.0],
@@ -465,7 +455,6 @@ def test_frag2_explains_shared_peaks_coverage_and_water_loss_by_hand() -> None:
 
 def test_frag2_caps_candidates_with_ties_and_skips_empty_inputs() -> None:
     capped = _frag2([frag2_spectrum()], scores=(0.5, 0.2), limit=1)
-    # The unscored candidate keeps every top-five peak unexplained.
     assert capped["top5_unexpl"].tolist() == [0.0, 1.0]
     assert capped["disc_max"].tolist() == [0.0, 0.0]
     assert capped["d1_int"].tolist() == pytest.approx([1 / 1.5, 0.0], abs=1e-6)
@@ -489,7 +478,6 @@ def test_diagnostic_losses_bind_singles_and_pairs_to_capabilities() -> None:
     masses, specific, support = diagnostic_losses(capabilities)
     assert masses.shape == specific.shape == (41,)
     assert masses[0] == 18.010565
-    # The first pair doubles the hexose loss, which needs two hexose sites.
     assert masses[27] == 162.052824 + 162.052824
     assert specific.tolist() == [False] * 6 + [True] * 35
     assert support.dtype == np.bool_
@@ -510,14 +498,12 @@ def _views(
         logits[:, :spectra],
         np.tile(logits, (1, len(modes), 1)),
         np.array(modes, np.int64),
-        # Selected bits fall in the ecfp4 and fcfp4 blocks.
         np.array([10, 8200], np.int64),
         pairwise_rank_limit=7,
     )
 
 
 def test_model_views_rank_scores_spectra_polarities_and_blocks_by_hand() -> None:
-    # All three models score bit logits 1 and 3, so the candidates score 1, 3 and 1.
     values = _views([[1, 0], [0, 1], [1, 0]])
     assert len(values) == 36
     assert all(array.dtype == np.float32 for array in values.values())
@@ -540,7 +526,6 @@ def test_model_views_rank_scores_spectra_polarities_and_blocks_by_hand() -> None
         "sp_gap_mean": gaps,
         "pol_pos_rank": ranks,
         "pol_pos_gap": gaps,
-        # No negative item: the polarity defaults to the middle rank.
         "pol_neg_rank": [0.5] * 3,
         "pol_neg_gap": [0.0] * 3,
         "blk_ecfp4_gap": [0.0, -0.01, 0.0],
@@ -568,7 +553,6 @@ def test_model_views_without_spectra_or_spread_fall_back_to_zero() -> None:
         "sp_gap_mean",
     ):
         assert silent[name].tolist() == [0.0] * 3, name
-    # The merged view alone halves the scores; the negative item ranks like the positive.
     assert silent["fzA_gap"].tolist() == pytest.approx([-0.01, 0.0, -0.01], abs=1e-6)
     assert silent["pol_neg_rank"].tolist() == silent["pol_pos_rank"].tolist()
     constant = _views([[1, 0]] * 3)
@@ -577,7 +561,6 @@ def test_model_views_without_spectra_or_spread_fall_back_to_zero() -> None:
 
 
 def test_spectrum_and_block_views_average_only_the_first_two_models() -> None:
-    # Models A and B score the bits 1 and 3; model D scores them 5 and -3.
     logits = np.array([[[1.0, 3.0]], [[1.0, 3.0]], [[5.0, -3.0]]], np.float32)
     values = view_features(
         np.array([[1, 0], [0, 1], [1, 0]], np.float32),
@@ -593,9 +576,7 @@ def test_spectrum_and_block_views_average_only_the_first_two_models() -> None:
         "fzD_gap": [0.0, -0.08, 0.0],
         "fzD_rank": reversed_ranks,
         "rank_spread": [0.5, 1.0, 0.5],
-        # Each candidate's worst rank across the three models.
         "rank_worst": [0.75, 1.0, 0.75],
-        # All three models average to the scores 7/3, 1 and 7/3.
         "fzABD_gap": [0.0, (1 - 7 / 3) / 100, 0.0],
         "fzABD_rank": reversed_ranks,
         "sp_rank_mean": ranks,
@@ -738,7 +719,7 @@ def test_complete_tree_asset_bank_binds_features_and_averages_its_models(
         },
     )
     path = tmp_path / "ranker.pkl"
-    _ = path.write_bytes(payload)
+    path.write_bytes(payload)
     bank = TreeBank.load(path, hashlib.sha256(payload).hexdigest())
     query = np.array([[0.0, 1.0, -1.0], [2.0, 0.0, 3.0], [-1.0, -2.0, 0.0]], np.float32)
     actual = bank.score(query[:, ::-1], ["Column_2", "Column_1", "Column_0"])
@@ -750,19 +731,18 @@ def test_complete_tree_asset_bank_binds_features_and_averages_its_models(
         axis=0,
     )
     np.testing.assert_array_equal(actual, wanted, strict=True)
-    # Row 0 sends column 0 left, column 1 right and column 2 left in every stump.
     first = LightGBMModel.parse(models[0]).predict(query.astype(np.float64))
     assert first.tolist()[0] == -1.0 - 0.5 + 0.25
     assert len(bank.models) == 4
     assert [len(model.trees) for model in bank.models] == [3, 3, 3, 3]
     with pytest.raises(ValueError, match="missing"):
-        _ = bank.score(query, ["Column_0", "other", "Column_2"])
+        bank.score(query, ["Column_0", "other", "Column_2"])
 
 
 def test_stage_b_text_is_read_as_a_complete_numeric_tree_asset(tmp_path: Path) -> None:
     text = ranker_text(0)
     path = tmp_path / "stageB.txt"
-    _ = path.write_text(text)
+    path.write_text(text)
     model = load_tree(path, hashlib.sha256(text.encode()).hexdigest())
     assert len(model.trees) == 3
     assert model.features == ("Column_0", "Column_1", "Column_2")
@@ -770,19 +750,19 @@ def test_stage_b_text_is_read_as_a_complete_numeric_tree_asset(tmp_path: Path) -
 
 def test_tree_asset_digest_is_checked_before_decoding(tmp_path: Path) -> None:
     path = tmp_path / "ranker.pkl"
-    _ = path.write_bytes(b"invalid model")
+    path.write_bytes(b"invalid model")
     with pytest.raises(RuntimeError, match="hashes to"):
-        _ = TreeBank.load(path, "0" * 64)
+        TreeBank.load(path, "0" * 64)
     with pytest.raises(ValueError, match="requires its SHA256"):
-        _ = TreeBank.load(path, "")
+        TreeBank.load(path, "")
 
 
 def test_tree_asset_rejects_pickled_runtime_objects(tmp_path: Path) -> None:
     payload = pickle.dumps(Path("runtime"))
     path = tmp_path / "ranker.pkl"
-    _ = path.write_bytes(payload)
+    path.write_bytes(payload)
     with pytest.raises(pickle.UnpicklingError, match="plain data"):
-        _ = TreeBank.load(path, hashlib.sha256(payload).hexdigest())
+        TreeBank.load(path, hashlib.sha256(payload).hexdigest())
 
 
 def test_each_booster_must_declare_the_complete_ranker_feature_order(
@@ -790,9 +770,9 @@ def test_each_booster_must_declare_the_complete_ranker_feature_order(
 ) -> None:
     payload = pickle.dumps({"features": ["wrong"], "boosters": [ranker_text(0)]})
     path = tmp_path / "ranker.pkl"
-    _ = path.write_bytes(payload)
+    path.write_bytes(payload)
     with pytest.raises(ValueError, match="feature"):
-        _ = TreeBank.load(path, hashlib.sha256(payload).hexdigest())
+        TreeBank.load(path, hashlib.sha256(payload).hexdigest())
 
 
 class PreparedPaths:
@@ -849,7 +829,6 @@ def derivation_priors() -> DerivationPriors:
             "CCCO": ("K1", "S1"),
             "CCOC": ("K2", "S2"),
             "COC": ("K3", "S3"),
-            # Other spellings: one shares CCOC's key and skeleton, one only its skeleton.
             "C(C)OC": ("K2", "S2"),
             "COC(C)": ("K9", "S2"),
         },
@@ -878,7 +857,6 @@ def test_prior_groups_keep_each_products_best_site_and_sibling_rank() -> None:
     priors = derivation_priors()
     assert priors.p_transform("methyl_O") == METHYL
     assert priors.p_transform("unseen") == 0.2
-    # Radius two holds only ten observations, so the backoff stops at radius one.
     assert priors.p_site("methyl_O", (11, 12, 13)) == SITE
     assert priors.p_site("methyl_O", (99, 99, 99)) == METHYL
     group = priors.group("CCO", ("methyl_O",))
@@ -1035,7 +1013,7 @@ def test_support_identity_routes_keep_generated_duplicates_and_known_invalid_key
         [(4, 0.5, ("b",)), a],
     ]
     with pytest.raises(ValueError, match="zip"):
-        _ = supports(replace(context, keys=()), proposals=proposals)
+        supports(replace(context, keys=()), proposals=proposals)
     invalid = DerivationLog(
         parent=0,
         similarity=1.0,
@@ -1044,8 +1022,8 @@ def test_support_identity_routes_keep_generated_duplicates_and_known_invalid_key
         how="smi",
         identity=None,
     )
-    with pytest.raises(ValueError, match=r"^Expected log.identity is not None\.$"):
-        _ = supports(replace(context, logs=(invalid,)), proposals=proposals)
+    with pytest.raises(ValueError, match=r"^A generated SMILES log has no SMILES\.$"):
+        supports(replace(context, logs=(invalid,)), proposals=proposals)
 
 
 def test_group_rejects_invalid_paths_preserves_empty_products_and_evicts_only_after5000() -> (
@@ -1098,10 +1076,10 @@ def test_prior_asset_pin_preserves_all_tables_and_metadata_without_runtime_objec
         2.0 + 2.0 * ((3.0 + 2.0 * 0.2) / (30.0 + 2.0))
     ) / (20.0 + 2.0)
     with pytest.raises(RuntimeError, match="hashes to"):
-        _ = DerivationPriors.load(path, expected_sha256="invalid", proposals=proposals)
+        DerivationPriors.load(path, expected_sha256="invalid", proposals=proposals)
     path.write_bytes(pickle.dumps(Path("forbidden-runtime-object")))
     with pytest.raises(pickle.UnpicklingError, match="plain data"):
-        _ = DerivationPriors.load(
+        DerivationPriors.load(
             path,
             expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
             proposals=proposals,
@@ -1114,7 +1092,7 @@ def test_complete_paths_keep_invalids_multiplicity_zero_pairs_and_missing_errors
 ) -> None:
     monkeypatch.setitem(sys.modules, "rdkit", None)
     header = {"format_version": 1, "rdkit": IDENTITY_RDKIT}
-    _ = (tmp_path / "manifest.json").write_text(json_dumps(header))
+    (tmp_path / "manifest.json").write_text(json_dumps(header))
     requests: list[dict[str, object]] = [
         {
             "parent_smiles": "parent",
@@ -1185,14 +1163,14 @@ def test_complete_paths_keep_invalids_multiplicity_zero_pairs_and_missing_errors
         lambda: table.identity("unstaged"),
     ):
         with pytest.raises(KeyError, match="unstaged"):
-            _ = call()
+            call()
     for altered in ([{**requests[0], "terminal_count": 1}, requests[1]], [requests[1]]):
         parquet.write_table(Table.from_pylist(altered), tmp_path / "requests.parquet")
         with pytest.raises(
             ValueError,
             match=r"^Derivation terminal path layout differs from its headers\.$",
         ):
-            _ = DerivationTable(tmp_path)
+            DerivationTable(tmp_path)
     parquet.write_table(Table.from_pylist(requests), tmp_path / "requests.parquet")
     parquet.write_table(
         Table.from_pylist([*paths, {**paths[0], "request": 99}]),
@@ -1202,7 +1180,7 @@ def test_complete_paths_keep_invalids_multiplicity_zero_pairs_and_missing_errors
         ValueError,
         match=r"^Derivation terminal path layout differs from its headers\.$",
     ):
-        _ = DerivationTable(tmp_path)
+        DerivationTable(tmp_path)
     parquet.write_table(
         Table.from_pylist([{**row, "position": 0} for row in paths]),
         tmp_path / "paths.parquet",
@@ -1211,28 +1189,22 @@ def test_complete_paths_keep_invalids_multiplicity_zero_pairs_and_missing_errors
         ValueError,
         match=r"^Derivation terminal path layout differs from its headers\.$",
     ):
-        _ = DerivationTable(tmp_path)
+        DerivationTable(tmp_path)
     for altered_header in (
         {"format_version": 2, "rdkit": IDENTITY_RDKIT},
         {"format_version": 1, "rdkit": SIMULATOR_RDKIT},
     ):
-        _ = (tmp_path / "manifest.json").write_text(json_dumps(altered_header))
+        (tmp_path / "manifest.json").write_text(json_dumps(altered_header))
         with pytest.raises(
             ValueError,
             match=r"^Derivation data requires format 1 and RDKit 2026\.03\.3\.$",
         ):
-            _ = DerivationTable(tmp_path)
-    _ = (tmp_path / "manifest.json").write_text(
+            DerivationTable(tmp_path)
+    (tmp_path / "manifest.json").write_text(
         json_dumps({"format_version": True, "rdkit": IDENTITY_RDKIT}),
     )
     with pytest.raises(ValueError, match="cannot read True as int"):
-        _ = DerivationTable(tmp_path)
-
-
-def test_complete_main_public_pipeline_all_families_and_four_rankers(
-    tmp_path: Path,
-) -> None:
-    assert_main_pipeline(tmp_path)
+        DerivationTable(tmp_path)
 
 
 def test_selected_features_preserve_duplicates_order_dtype_and_empty_rows() -> None:
@@ -1265,7 +1237,6 @@ def test_representatives_keep_the_richest_spectrum_per_structure_mode_and_librar
     None
 ):
     library, _, _ = retrieval_inputs()
-    # Rows 0 and 1 share structure, mode and library; row 1 has more peaks.
     expected = [8, 10, 2, 1, 12, 4, 3, 5, 6, 7, 9, 11]
     for merge in (PolarityMerge.Config(), None):
         config = MainRetrieval.Config()
@@ -1280,7 +1251,6 @@ def test_representatives_keep_the_richest_spectrum_per_structure_mode_and_librar
         peak_count=(np.arange(count) % 4 + 2).astype(np.int32),
         mass=np.full(count, 100.0, dtype=np.float64),
     )
-    # Every row is its own group; equal masses keep structure order.
     representatives = MainRetrieval.Config().make().representatives(ties)
     assert representatives.tolist() == list(range(count))[::-1]
     empty = replace(
@@ -1306,7 +1276,6 @@ def test_analogs_keep_strict_best_structures_and_every_exclusion() -> None:
         assert len({analog.sid for analog in analogs}) == len(analogs)
         similarity = [analog.similarity for analog in analogs]
         assert similarity == sorted(similarity, reverse=True)
-        # Row 9 (structure 5, library 5, 110 Da) copies the positive query.
         assert analogs[0] == Analog(
             sid=5,
             similarity=1.0,
@@ -1314,7 +1283,6 @@ def test_analogs_keep_strict_best_structures_and_every_exclusion() -> None:
             natural_product=True,
         )
         for analog in analogs:
-            # Shifts move each structure to the target.
             assert analog.shift == 100.0 - library.structure_mass[analog.sid]
         withheld = search.analogs(
             spectra,
@@ -1358,7 +1326,6 @@ def test_analogs_keep_strict_best_structures_and_every_exclusion() -> None:
 
 
 def test_analogs_keep_the_first_equal_row_and_replace_on_a_better_one() -> None:
-    # Structure 0 has two copies of the query; structure 1 a partial match, then one.
     library = SpectralLibrary(
         offsets=np.arange(0, 9, 2, dtype=np.int64),
         mz=np.array([20, 30, 20, 30, 20, 50, 20, 30], np.float32),
@@ -1367,7 +1334,6 @@ def test_analogs_keep_the_first_equal_row_and_replace_on_a_better_one() -> None:
         keys=("first", "second"),
         smiles=("C", "CC"),
         sid=np.array([0, 0, 1, 1], np.int64),
-        # Library 0 is synthetic; libraries 2 and 10 are natural products.
         library=np.array([0, 2, 0, 10], np.int8),
         mode=np.ones(4, np.int8),
         instrument=np.zeros(4, np.int8),
@@ -1446,7 +1412,6 @@ def test_candidates_append_products_to_the_window_or_its_fallback() -> None:
     assert rows.mass.tolist() == [99.999, 100.0, 100.001, 100.0, 100.001]
     assert rows.heavy_atoms.tolist() == [1, 2, 1, 1, 2]
     assert rows.train_sid.tolist() == [0, 1, 2, -1, -1]
-    # Packed rows 17 and 33 unpack to bits 3 and 2 of the first seven.
     assert rows.fingerprints.tolist() == [
         [0, 0, 0, 1, 0, 0, 0],
         [0, 0, 1, 0, 0, 0, 0],
@@ -1463,7 +1428,6 @@ def test_candidates_append_products_to_the_window_or_its_fallback() -> None:
     assert rows.parent_similarity.tolist() == [0, 0, 0, 0.75, 0.5]
     assert rows.steps.tolist() == [0, 0, 0, 1, 2]
     assert rows.parent_tanimoto.tolist() == [0, 0, 0, 0.5, 0.25]
-    # No pool mass lies within 10 ppm of 100.004 Da; 30 ppm reaches rows 2 and 3.
     fallback = candidates(pool, target=100.004, ppm=10.0, fallback_ppm=30.0)
     assert fallback.candidates.pool_rows.tolist() == [2, 3]
     dropped = candidates(pool, target=100.0, ppm=10.0, fallback_ppm=30.0, drop_row=0)
@@ -1561,7 +1525,6 @@ def test_main_base_binds_library_analog_model_and_fragment_columns(
     _, _, spectra = retrieval_inputs()
     names = main_feature_names()
     bank = full_bank(tmp_path)
-    # A product holding both pool bits 2 and 3 scores their summed logits.
     product = replace(
         generated_candidates()[0],
         fingerprint=np.array([0, 0, 1, 1, 0, 0, 0], np.float32),
@@ -1586,7 +1549,6 @@ def test_main_base_binds_library_analog_model_and_fragment_columns(
     assert diagnostics.lib_max == base.features[:, names.index("lib_max")].max()
     assert base.analogs
     assert diagnostics.top_sim == float(np.float32(base.analogs[0].similarity))
-    # Library evidence is a similarity in [0, 1]; its mean divides by every query.
     library = base.features[:, names.index("lib_max")]
     assert np.all((library >= 0) & (library <= 1))
     assert np.all(base.features[:, names.index("lib_mean")] <= library)
@@ -1597,7 +1559,6 @@ def test_main_base_binds_library_analog_model_and_fragment_columns(
     assert (
         base.features[:, names.index("target_mass")].tolist() == [np.float32(0.1)] * 4
     )
-    # Pool rows 0 and 2 and the product share CH4; pool row 1 holds C2H6.
     assert base.features[:, names.index("n_formula")].tolist() == [2.0] * 4
     assert base.features[:, names.index("formula_share")].tolist() == [
         np.float32(3 / 4),
@@ -1605,7 +1566,6 @@ def test_main_base_binds_library_analog_model_and_fragment_columns(
         np.float32(3 / 4),
         np.float32(3 / 4),
     ]
-    # Every pool row holds two fragments; the product brings three.
     assert base.features[:, names.index("fr_n")].tolist() == [
         np.float32(cast(np.float64, np.log1p(2.0))),
         np.float32(cast(np.float64, np.log1p(2.0))),
@@ -1620,7 +1580,6 @@ def test_main_base_binds_library_analog_model_and_fragment_columns(
         library[:3],
     )
     capped = _base(spectra, bank=bank, fragments=2)
-    # Only the two strongest f.z candidates count fragments; ties keep row order.
     counted = capped.features[:, names.index("fr_n")] > 0
     assert np.flatnonzero(~counted).tolist() == [1 if scores[0] > scores[1] else 2]
     disabled = _base(spectra, bank=bank, fragments=None)
@@ -1628,7 +1587,6 @@ def test_main_base_binds_library_analog_model_and_fragment_columns(
         assert not disabled.features[:, names.index(name)].any(), name
     silent = _base([], fragments=None)
     assert silent.features[:, names.index("n_query")].tolist() == [0.0] * 3
-    # Library rows 0-2 are every spectrum of structure 0, the first pool row.
     withheld = _base(spectra, excluded=np.isin(np.arange(13), [0, 1, 2, 5]))
     assert 0 not in {analog.sid for analog in withheld.analogs}
     assert withheld.features[0, names.index("lib_max")] == 0
@@ -1663,7 +1621,6 @@ def test_fragment_channels_count_shifted_and_strict_matches_by_hand() -> None:
         (np.array([10.0, 20.0, 30.0, 40.0]) + proton, np.ones(4), "[M+H]+"),
         (np.array([9000.0, 10.0]) + proton, np.array([1.0, 0.25]), "[M+H]+"),
     ]
-    # Three of four equal peaks match, one only through a two-hydrogen shift.
     features = main_fragment_features(masses, peaks=peaks)
     assert features.dtype == np.float32
     assert features.tolist() == [1.0, 0.875, 1.0, 1.0, 1.0]
@@ -1687,7 +1644,6 @@ def test_subformulas_enumerate_bounded_hydrogens_and_score_their_peaks() -> None
         *(12.0 + h * hydrogen for h in range(1, 5)),
     ]
     assert main_subformula_masses(counts, max_out=2_000_000).tolist() == complete
-    # At the cap the masses keep their enumeration order, unsorted.
     assert main_subformula_masses(counts, max_out=3).tolist() == [
         hydrogen,
         2 * hydrogen,
@@ -1847,10 +1803,10 @@ def test_complete_depth_pair_reader_preserves_duplicates_and_invalid_rows(
     assert all(len(row) == 0 for row in table.for_smiles("invalid"))
     for index in (-1, 3):
         with pytest.raises(IndexError) as caught:
-            _ = table.row(index)
+            table.row(index)
         assert caught.value.args == (index,)
     with pytest.raises(KeyError, match="absent"):
-        _ = table.for_smiles("absent")
+        table.for_smiles("absent")
 
 
 def test_depth_pair_reader_rejects_wrong_types_offsets_and_provenance(
@@ -1871,19 +1827,19 @@ def test_depth_pair_reader_rejects_wrong_types_offsets_and_provenance(
         correct = cast("NDArray[np.generic]", np.load(path, allow_pickle=False))
         np.save(path, malformed, allow_pickle=False)
         with pytest.raises(error, match=r"Main fragment|expected"):
-            _ = MainFragmentTable(tmp_path)
+            MainFragmentTable(tmp_path)
         np.save(path, correct, allow_pickle=False)
     for version, release in ((2, IDENTITY_RDKIT), (1, SIMULATOR_RDKIT)):
-        _ = (tmp_path / "manifest.json").write_text(
+        (tmp_path / "manifest.json").write_text(
             json_dumps({"format_version": version, "rdkit": release}),
         )
         with pytest.raises(ValueError, match="Main fragment"):
-            _ = MainFragmentTable(tmp_path)
-    _ = (tmp_path / "manifest.json").write_text(
+            MainFragmentTable(tmp_path)
+    (tmp_path / "manifest.json").write_text(
         json_dumps({"format_version": True, "rdkit": IDENTITY_RDKIT}),
     )
     with pytest.raises(ReadError):
-        _ = MainFragmentTable(tmp_path)
+        MainFragmentTable(tmp_path)
 
 
 def test_main_base_rows_are_distinct_readonly_float64_and_missing_data_is_an_error(
@@ -1902,17 +1858,17 @@ def test_main_base_rows_are_distinct_readonly_float64_and_missing_data_is_an_err
     assert row[0] != table.for_smiles("same")[0][0]
     assert len(table.base_for_smiles("invalid")) == 0
     with pytest.raises(KeyError, match="absent"):
-        _ = table.base_for_smiles("absent")
+        table.base_for_smiles("absent")
     for wrong, error in (
         (values.astype(np.float32), TypeError),
         (values[:2], ValueError),
     ):
         np.save(tmp_path / "base_mass.npy", wrong, allow_pickle=False)
         with pytest.raises(error, match=r"Main fragment|expected"):
-            _ = MainFragmentTable(tmp_path).base_for_smiles("same")
+            MainFragmentTable(tmp_path).base_for_smiles("same")
     (tmp_path / "base_mass.npy").unlink()
     with pytest.raises(FileNotFoundError):
-        _ = MainFragmentTable(tmp_path).base_for_smiles("same")
+        MainFragmentTable(tmp_path).base_for_smiles("same")
 
 
 def _fragments_write(directory: Path) -> None:
@@ -1927,7 +1883,7 @@ def _fragments_write(directory: Path) -> None:
         ("f1_mass", np.array([3, 1, 4], dtype=np.float32)),
     ):
         np.save(directory / f"{name}.npy", values, allow_pickle=False)
-    _ = (directory / "manifest.json").write_text(
+    (directory / "manifest.json").write_text(
         json_dumps({"format_version": 1, "rdkit": IDENTITY_RDKIT}),
     )
 
@@ -1996,16 +1952,16 @@ def test_unstaged_or_misaligned_family_evidence_is_an_error(tmp_path: Path) -> N
     data, rows = _inputs(tmp_path)
     for sid in (-1, 3):
         with pytest.raises(IndexError) as error:
-            _ = data.select(rows, (Analog(sid=sid, similarity=0.5),))
+            data.select(rows, (Analog(sid=sid, similarity=0.5),))
         assert error.value.args == (sid,)
     with pytest.raises(ValueError, match="training SID"):
-        _ = replace(data, train_smiles=("parent1", "parent0", "parent0"))
+        replace(data, train_smiles=("parent1", "parent0", "parent0"))
     with pytest.raises(ValueError, match="pool positions"):
-        _ = replace(data, pool=replace(data.pool, smiles=("wrong", "C", "CCO")))
+        replace(data, pool=replace(data.pool, smiles=("wrong", "C", "CCO")))
     with pytest.raises(ValueError, match="capability vocabulary"):
-        _ = replace(data, pool_families=replace(data.pool_families, names=("wrong",)))
+        replace(data, pool_families=replace(data.pool_families, names=("wrong",)))
     with pytest.raises(ValueError, match="capability vocabulary"):
-        _ = replace(
+        replace(
             data,
             pool_families=replace(
                 data.pool_families,
@@ -2013,7 +1969,7 @@ def test_unstaged_or_misaligned_family_evidence_is_an_error(tmp_path: Path) -> N
             ),
         )
     with pytest.raises(ValueError, match="pool positions"):
-        _ = replace(
+        replace(
             data,
             pool_families=replace(
                 data.pool_families,
@@ -2030,7 +1986,7 @@ def test_unstaged_or_misaligned_family_evidence_is_an_error(tmp_path: Path) -> N
         ),
     )
     with pytest.raises(ValueError, match="pool identity"):
-        _ = data.select(changed, ())
+        data.select(changed, ())
     changed = replace(
         rows,
         candidates=replace(
@@ -2039,9 +1995,9 @@ def test_unstaged_or_misaligned_family_evidence_is_an_error(tmp_path: Path) -> N
         ),
     )
     with pytest.raises(KeyError, match="missing"):
-        _ = data.select(changed, ())
+        data.select(changed, ())
     with pytest.raises(ValueError, match="generated positions"):
-        _ = data.select(
+        data.select(
             replace(
                 rows,
                 candidates=replace(rows.candidates, generated=np.zeros(5, bool)),
@@ -2049,16 +2005,16 @@ def test_unstaged_or_misaligned_family_evidence_is_an_error(tmp_path: Path) -> N
             (),
         )
     with pytest.raises(IndexError) as error:
-        _ = data.select(replace(rows, parent_sid=np.array([-1, -1, -1, 3, 1])), ())
+        data.select(replace(rows, parent_sid=np.array([-1, -1, -1, 3, 1])), ())
     assert error.value.args == (3,)
     with pytest.raises(KeyError, match="unstaged"):
-        _ = data.select(replace(rows, raw=(*rows.raw[:-1], "unstaged")), ())
+        data.select(replace(rows, raw=(*rows.raw[:-1], "unstaged")), ())
     with pytest.raises(KeyError, match="unstaged"):
-        _ = data.select(replace(rows, combos=(*rows.combos[:-1], ("unstaged",))), ())
+        data.select(replace(rows, combos=(*rows.combos[:-1], ("unstaged",))), ())
     with pytest.raises(ValueError, match="candidate positions"):
-        _ = data.select(replace(rows, raw=()), ())
+        data.select(replace(rows, raw=()), ())
     with pytest.raises(IndexError) as error:
-        _ = data.select(
+        data.select(
             replace(
                 rows,
                 candidates=replace(
@@ -2087,12 +2043,10 @@ def test_training_sid_reader_reorders_rows_and_rejects_gaps_or_duplicates(
         )
         with pytest.raises(
             ValueError,
-            match=r"^Expected one structure per contiguous training SID\.$",
+            match=r"^.+ must hold one structure per SID 0\.\.N-1\.$",
         ) as error:
-            _ = training_smiles(path)
-        assert error.value.args == (
-            "Expected one structure per contiguous training SID.",
-        )
+            training_smiles(path)
+        assert error.value.args == (f"{path} must hold one structure per SID 0..N-1.",)
     parquet.write_table(Table.from_pydict({"sid": [], "smiles": []}), path)
     assert training_smiles(path) == ()
 
@@ -2110,7 +2064,7 @@ def test_provided_pool_family_reader_checks_every_shape_dtype_and_offset(
         ("pool_cap.npy", capabilities),
     ):
         np.save(tmp_path / filename, array)
-    _ = (tmp_path / "caps.txt").write_text("\n".join(names))
+    (tmp_path / "caps.txt").write_text("\n".join(names))
     result = MainPoolFamilies.load(tmp_path, count=3)
     np.testing.assert_array_equal(result.offsets, offsets)
     np.testing.assert_array_equal(result.mass, mass)
@@ -2118,7 +2072,7 @@ def test_provided_pool_family_reader_checks_every_shape_dtype_and_offset(
     assert result.names == names
     assert not result.mass.flags.writeable
     with pytest.raises(ValueError, match="pool family count"):
-        _ = MainPoolFamilies.load(tmp_path, count=2)
+        MainPoolFamilies.load(tmp_path, count=2)
     for filename, wrong, error, message in (
         ("pool_f1_off.npy", np.array([0, 2, 1, 5], np.int64), ValueError, "pool"),
         ("pool_f1_off.npy", offsets.astype(np.int32), TypeError, "expected int64"),
@@ -2133,8 +2087,8 @@ def test_provided_pool_family_reader_checks_every_shape_dtype_and_offset(
         original = (tmp_path / filename).read_bytes()
         np.save(tmp_path / filename, wrong)
         with pytest.raises(error, match=message):
-            _ = MainPoolFamilies.load(tmp_path, count=3)
-        _ = (tmp_path / filename).write_bytes(original)
+            MainPoolFamilies.load(tmp_path, count=3)
+        (tmp_path / filename).write_bytes(original)
 
 
 def _inputs(tmp_path: Path) -> tuple[MainFamilyData, CandidateRows]:
@@ -2179,8 +2133,8 @@ def _inputs(tmp_path: Path) -> tuple[MainFamilyData, CandidateRows]:
         intrinsic_dir / "capabilities.npy",
         np.repeat(np.array([7, 0], np.uint8)[:, None], 22, axis=1),
     )
-    _ = (intrinsic_dir / "record_names.txt").write_text("\n".join(record_fields()))
-    _ = (intrinsic_dir / "capability_names.txt").write_text("\n".join(names))
+    (intrinsic_dir / "record_names.txt").write_text("\n".join(record_fields()))
+    (intrinsic_dir / "capability_names.txt").write_text("\n".join(names))
     data = MainFamilyData(
         pool=pool,
         train_smiles=("parent0", "parent1", "parent0"),
@@ -2315,7 +2269,7 @@ def _fragnet(directory: Path) -> FragnetTable:
 
 
 def _header(directory: Path) -> None:
-    _ = (directory / "manifest.json").write_text(
+    (directory / "manifest.json").write_text(
         json_dumps({"format_version": 1, "rdkit": IDENTITY_RDKIT}),
     )
 
@@ -2367,7 +2321,6 @@ def test_planned_requests_keep_parent_order_and_every_budget(
         assert request == {
             "smiles": f"p{analog.sid}",
             "delta": 100.0 - train_mass.item(analog.sid),
-            # The 10 ppm window at 100 Da is below the 0.004 Da floor.
             "tolerance": 0.004,
             "max_steps": 2,
             "max_products": 60,
@@ -2433,7 +2386,6 @@ def test_generation_admits_each_key_once_logs_repeats_and_stops_at_the_total() -
         chemistry=table,
         fragments=table,
     )
-    # Parent 1 admits CCOC; its repeat and the pooled COC are logged instead.
     assert [candidate.smiles for candidate in result.candidates] == ["CCOC"]
     assert [(log.parent, log.kind, log.identity) for log in result.logs] == [
         (1, "gen", "key-CCOC"),
@@ -2452,7 +2404,6 @@ def test_generation_admits_each_key_once_logs_repeats_and_stops_at_the_total() -
         ("methyl_O",),
         4,
     )
-    # Product bits 0 and 2 against parent 1's bit 1 share nothing.
     assert candidate.fingerprint.tolist() == [1, 0, 1, 0]
     assert candidate.parent_tanimoto == 0.0
     assert candidate.fragments.tolist() == [4.0]
@@ -2641,9 +2592,11 @@ def _fragnet_record(
     bonds: Sequence[tuple[int, int]],
 ) -> FragnetRecord:
     """Weigh heavy atoms with their hydrogens; codes C=0 and O=2."""
-    masses = ELEMENT_MASSES
     amass: NDArray[np.float64] = np.array(
-        [masses[symbol] + count * masses["H"] for symbol, count in groups],
+        [
+            ELEMENT_MASSES[symbol] + count * ELEMENT_MASSES["H"]
+            for symbol, count in groups
+        ],
     )
     codes = np.array([2 if symbol == "O" else 0 for symbol, _ in groups], np.int8)
     return {
@@ -2847,7 +2800,6 @@ def pipeline(directory: Path) -> Pipeline:
         name: value.clone()
         for name, value in from_plain(checkpoint["model"], dict[str, Tensor]).items()
     }
-    # Shift the Full1 heads so the two banks disagree.
     state["head.3.bias"] += 0.125
     state["elem_head.2.bias"] += 0.25
     torch.save({**checkpoint, "model": state}, full)
@@ -2942,8 +2894,9 @@ def _run(
     )
 
 
-def assert_main_pipeline(tmp_path: Path) -> None:
-    """Compose every family into the released ranker schema and four-model mean."""
+def test_complete_main_public_pipeline_all_families_and_four_rankers(
+    tmp_path: Path,
+) -> None:
     inputs = pipeline(tmp_path)
     engine = MainEngine.Config().make()
     base = engine.base(
@@ -2998,17 +2951,18 @@ def assert_main_pipeline(tmp_path: Path) -> None:
     assert sum(name.startswith("analog_struct__") for name in names) == 36
     assert views.single.shape[0] == views.merged.shape[0] == 1
     assert views.modes.tolist() == [1.0, -1.0]
-    # The generated row holds its own derivation support; the pool row holds a log.
     assert values["derivation__dp_hit"].tolist() == [1, 0]
     assert values["derivation__dg_n_par"].tolist() == [0, 1]
     rankers = TreeBank(
         features=RANKER_NAMES,
         models=tuple(LightGBMModel.parse(text) for text in ranker_texts()),
     )
-    combined = {
-        name: base.features[:, i] for i, name in enumerate(main_feature_names())
-    } | values
-    selected = select_features(combined, names=RANKER_NAMES, count=2)
+    selected = select_features(
+        {name: base.features[:, i] for i, name in enumerate(main_feature_names())}
+        | values,
+        names=RANKER_NAMES,
+        count=2,
+    )
     ranked = _run(engine, inputs, rankers)
     np.testing.assert_array_equal(ranked.features, selected)
     np.testing.assert_array_equal(ranked.scores, rankers.score(selected, RANKER_NAMES))
@@ -3079,7 +3033,6 @@ def test_aggregates_fall_back_to_a_product_with_the_same_key_and_skeleton() -> N
         priors=priors,
         evidence=supports(context, proposals=priors.proposals),
     )
-    # The first spelling shares CCOC's key and skeleton; the second only its skeleton.
     assert values["site_logfr"].tolist() == pytest.approx(
         [math.log(SITE), math.log(METHYL)],
     )

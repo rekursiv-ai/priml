@@ -580,22 +580,23 @@ def test_the_overlay_replaces_only_literal_settings() -> None:
     assert ast.unparse(tree) == "a = 10\nb = [20]\nc = f(3)\na, d = (4, 5)"
 
 
-def test_draws_are_counted_per_call_site_outside_our_draw_methods() -> None:
+@pytest.mark.parametrize("method", ["index", "indices", "uniform"])
+def test_draws_are_counted_per_call_site_outside_our_draw_methods(method: str) -> None:
     log = DrawLog()
     code = compile(
         "for _ in range(2): log.record('x', 0, 1, 1)",
         "generation.py",
         "exec",
     )
-    index = compile(
-        "def index(log):\n    log.record('x', 0, 1, 1)\n",
+    draw = compile(
+        f"def {method}(log):\n    log.record('x', 0, 1, 1)\n",
         "generation.py",
         "exec",
     )
     namespace: dict[str, object] = {}
-    exec(index, namespace)  # noqa: S102 -- A frame named like our draw method.
+    exec(draw, namespace)  # noqa: S102 -- A frame named like our draw method.
     exec(code, {"log": log})  # noqa: S102 -- A frame in a file named like ours.
-    cast("Callable[[DrawLog], None]", namespace["index"])(log)
+    cast("Callable[[DrawLog], None]", namespace[method])(log)
     ours, theirs = log.sites.items()
     assert ours == ("generation.py:1", 2)
     assert theirs[0].startswith("babilong_reference_test.py:")
@@ -609,7 +610,7 @@ def test_the_call_site_walk_starts_at_its_own_frame(
     starts: list[FrameType | None] = []
     walk = partial(_walk_noting, starts, traceback.walk_stack)
     monkeypatch.setattr(traceback, "walk_stack", walk)
-    _ = babilong_reference._call_site()
+    babilong_reference._call_site()
     assert [start and start.f_code.co_filename for start in starts] == [
         babilong_reference.__file__,
     ]

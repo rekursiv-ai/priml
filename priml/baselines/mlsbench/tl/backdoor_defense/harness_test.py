@@ -96,7 +96,6 @@ def test_the_filter_removes_the_top_scores_and_keeps_the_rest_in_order() -> None
         poison_fraction=0.25,
         multiplier=1.5,
     )
-    # int(8 * 0.25 * 1.5) = 3 removed, in ascending score.
     assert filtered.removed.tolist() == [5, 3, 1]
     assert filtered.kept.tolist() == [0, 2, 4, 6, 7]
     assert filtered.poison_recall == 1.0
@@ -126,7 +125,6 @@ def test_clean_accuracy_counts_correct_predictions() -> None:
         {"media": media[:4], "label": torch.tensor([1, 1, 0, 0])},
         {"media": media[4:], "label": torch.tensor([0])},
     ]
-    # Images 0 and 1 are right as class 1, image 2 wrong, a tie picks class 0.
     assert clean_accuracy(Corner(), batches, device=CPU) == 4 / 5
 
 

@@ -87,7 +87,7 @@ class CenteredRMSNorm(nn.Module):
     Computation is done in float32 for numerical precision.
     """
 
-    class Config(Fig["CenteredRMSNorm"], kw_only=False):
+    class Config(PreservesGrid, Fig["CenteredRMSNorm"], kw_only=False):
         channels_in: int = -1
         """Number of input channels (normalized shape)."""
 
@@ -111,7 +111,6 @@ class CenteredRMSNorm(nn.Module):
 
     def reset_parameters(self) -> None:
         """Initialize every parameter in place."""
-        # Weight is used as ``1.0 + weight``; zeros makes the init identity.
         nn.init.zeros_(self.weight)
 
     @override
@@ -319,10 +318,6 @@ class BatchRenorm(nn.Module):
         self.bias = nn.Parameter(torch.zeros(config.channels_in))
         # Buffers, not parameters: they are estimates the forward pass
         # maintains, and an optimizer must never step them.
-        #
-        # Annotated as well as registered. ``register_buffer`` types its
-        # result as ``Tensor | Module | None``, so every arithmetic use below
-        # would otherwise infer as ``Any`` and take the shapes with it.
         self.running_mean: Tensor
         self.running_var: Tensor
         self.steps: Tensor
@@ -355,8 +350,7 @@ class BatchRenorm(nn.Module):
         """
         del kwargs
         if not self.training:
-            mean, variance = self.running_mean, self.running_var
-            return self._affine(x, mean=mean, variance=variance)
+            return self._affine(x, mean=self.running_mean, variance=self.running_var)
 
         axes = tuple(range(x.dim() - 1))
         batch_mean = x.mean(dim=axes)

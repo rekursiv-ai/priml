@@ -411,11 +411,10 @@ class RoPE(nn.Module):
 
     def __init__(self, config: Config) -> None:
         super().__init__()
-        c = config.channels_head
         self.reduction_mode = config.reduction_mode
         tables = config.frequencies
         channels = _axis_channels(
-            c,
+            config.channels_head,
             tables=tables,
             reduction_mode=config.reduction_mode,
         )
@@ -437,16 +436,15 @@ class RoPE(nn.Module):
             # The cos/sin factors are rounded to this width, so an integer one
             # quantizes every rotation to {-1, 0, 1}.
             raise ValueError(f"dtype must be floating point; got {config.dtype}.")
-        # YaRN mscale applied as a scalar multiplier on cos/sin outputs.
-        # When YaRN is off, this stays 1.0 and the math is a no-op.
-        self._mscale = 1.0
-        self._inv_freqs: FrequencySequence = []
-        self._build_inv_freqs(torch.device("cpu"))
         if not any(self.channels_head):
             raise ValueError(
                 f"At least one dim must be nonzero, got {self.channels_head}.",
             )
-        self._dtype = nn.Buffer(torch.empty(0, dtype=config.dtype), persistent=False)
+        self._build_inv_freqs(torch.device("cpu"))
+        self._dtype = nn.Buffer(
+            torch.empty(0, dtype=config.dtype),
+            persistent=False,  # pragma: no mutate[truthiness] -- Module.register_buffer reads only the truth value of persistent outside a ScriptModule.
+        )
 
     @property
     def dtype(self) -> torch.dtype:
@@ -475,10 +473,9 @@ class RoPE(nn.Module):
         if positions.ndim == 1:
             positions = positions.unsqueeze(-1)
         pos = positions.to(dtype=torch.float32).split(1, dim=-1)
-        frequencies = self._inv_freqs
         parts = [
             p.unsqueeze(-1) * f.to(dtype=torch.float32, device=p.device)
-            for p, f in zip(pos, frequencies, strict=True)
+            for p, f in zip(pos, self._inv_freqs, strict=True)
             if f.numel()
         ]
         if self.reduction_mode == "cat":
@@ -487,8 +484,8 @@ class RoPE(nn.Module):
             emb = cast(Tensor, sum(parts))
         else:
             raise ValueError(f"Unknown {self.reduction_mode=}.")
-        cos: Tensor = emb.cos() * self._mscale
-        sin: Tensor = emb.sin() * self._mscale
+        cos = emb.cos() * self._mscale
+        sin = emb.sin() * self._mscale
         return (
             cos.to(dtype=self.dtype, device=self.device),
             sin.to(dtype=self.dtype, device=self.device),
@@ -639,38 +636,22 @@ class RoPE(nn.Module):
             bases.append(cast(float, ((m - 1) / (2 * math.pi)) ** (c / (c - 2))))
         return bases[0] if len(bases) == 1 else tuple(bases)
 
-    # Builds the output OUT-OF-PLACE (no ``torch.empty_like`` + strided in-place
-    # writes). The earlier in-place form (``out = empty_like(x); out[..., 0::2] = ...``)
-    # hung a compiled, ``torch.inference_mode`` eval on CUDA: a strided in-place write
-    # into uninitialized ``empty_like`` memory under ``torch.compile`` +
-    # ``inference_mode`` produced a wedged kernel (observed: an eval-only resume froze
-    # mid-pass, GPUs pinned, the next launch stuck at the eager cos/sin build). The out-
-    # of-place ``stack``/``cat`` assembly is numerically bit-identical (guarded by
-    # ``test_rotate_matches_stack_reference_*``) and still avoids the input
-    # ``aten.reshape`` that torchao fp8 axiswise scaling cannot trace -- the reason the
-    # reshape+stack original was replaced.
+    # Never write strided lanes into ``empty_like`` memory: under ``torch.compile``
+    # with ``inference_mode`` on CUDA that wedges the kernel. Never ``reshape`` the
+    # input or ``stack``: torchao fp8 axiswise scaling cannot trace either.
+    # ``test_rotate_matches_stack_reference_*`` pins the bits to the stack form.
     @classmethod
     def _rotate(cls, x: Tensor, cos: Tensor, sin: Tensor, interleave: bool) -> Tensor:
         """Apply 2D rotation to a single tensor using half-dim cos/sin."""
         dtype = x.dtype
         x = x.float()
         if interleave:
-            # Consecutive pairs (2i, 2i+1). Write the rotated even/odd lanes into a
-            # ZEROS-initialized output (not ``empty_like``): the interleaved 0::2 /
-            # 1::2 strides do not concatenate cleanly, so the output is assembled
-            # by strided assignment -- but into initialized memory, so even if a
-            # cell were ever missed it is a defined 0, not the uninitialized
-            # ``empty_like`` garbage that wedged the compiled CUDA eval. No
-            # ``torch.stack`` (the fp8-trace guard) and no input ``reshape``.
             x0 = x[..., 0::2]
             x1 = x[..., 1::2]
             out = torch.zeros_like(x)
             out[..., 0::2] = x0 * cos - x1 * sin
             out[..., 1::2] = x1 * cos + x0 * sin
         else:
-            # Half-split (i, i+D/2), used by most HuggingFace models. The two rotated
-            # halves CONCATENATE to the full output out-of-place: no uninitialized
-            # memory, no strided in-place write, no ``stack``, no ``reshape``.
             half = x.shape[-1] // 2
             x0 = x[..., :half]
             x1 = x[..., half:]
@@ -689,7 +670,9 @@ class RoPE(nn.Module):
     # be matched by moving a CPU-built one.
     def _build_inv_freqs(self, device: torch.device) -> None:
         """Build the inverse frequencies on ``device``."""
-        self._inv_freqs = [torch.empty(0, device=device) for _ in self.channels_head]
+        self._inv_freqs: FrequencySequence = [
+            torch.empty(0, device=device) for _ in self.channels_head
+        ]
         mscales: set[float] = set()
         for i, c in enumerate(self.channels_head):
             if c == 0:
@@ -707,7 +690,7 @@ class RoPE(nn.Module):
                 f"frequency tables disagree on mscale ({sorted(mscales)}); one "
                 "scalar scales every axis, so they must agree.",
             )
-        self._mscale = next(iter(mscales), 1.0)
+        self._mscale = next(iter(mscales))
 
     @classmethod
     def _validate_c(cls, c: int) -> None:
@@ -860,25 +843,30 @@ class RoPEMixed(RoPE):
         self.learnable = config.learnable
         # Capture the base (deterministic) per-axis frequencies; reset_parameters
         # is the sole source of the per-head scaling, so it can rebuild the
-        # learnable _inv_freqs from these without re-deriving them. The scaled
-        # shape is the base broadcast against a per-head column, computed once
-        # here so the empty parameters are allocated at the right shape.
+        # learnable _inv_freqs from these without re-deriving them. The empty
+        # parameters take the shape and promoted dtype of that per-head scaling.
         self._base_names = tuple(
             f"_base_inv_freq_{i}" for i in range(len(self._inv_freqs))
         )
         # ``RoPE`` builds its table on the CPU whatever the default device; these
         # are this module's state, so they live on its device.
-        for name, frequency in zip(self._base_names, self._inv_freqs, strict=True):
+        for i, frequency in enumerate(self._inv_freqs):
             self.register_buffer(
-                name,
+                self._base_names[i],
                 frequency.detach().to(self.device, copy=True),
-                persistent=False,
+                persistent=False,  # pragma: no mutate[truthiness] -- Module.register_buffer reads only the truth value of persistent outside a ScriptModule.
             )
-        head_col = torch.empty(self.num_heads, 1)
         self._inv_freqs = nn.ParameterList(
-            nn.Parameter(torch.empty_like(f * head_col), requires_grad=self.learnable)
+            nn.Parameter(
+                torch.empty(
+                    self.num_heads,
+                    f.shape[1],
+                    dtype=torch.promote_types(f.dtype, torch.get_default_dtype()),
+                ),
+                requires_grad=self.learnable,
+            )
             if f.numel()
-            else nn.Parameter(torch.empty_like(f), requires_grad=False)
+            else nn.Parameter(requires_grad=False)
             for f in self._base_inv_freqs
         )
         self.reset_parameters()
@@ -887,15 +875,13 @@ class RoPEMixed(RoPE):
         """Initialize every parameter in place."""
         # Sole source of the per-head frequency init: draw fresh random
         # directions on the N-sphere and scale the base frequencies by them.
-        for i, (name, channels) in enumerate(
-            zip(self._base_names, self.channels_head, strict=True),
-        ):
+        for i, channels in enumerate(self.channels_head):
             if channels:
                 frequency, _ = self._frequencies[i](
                     channels=channels,
                     device=self.device,
                 )
-                self.get_buffer(name).copy_(frequency.unsqueeze(-2))
+                self.get_buffer(self._base_names[i]).copy_(frequency.unsqueeze(-2))
         directions = None
         active_count = sum(1 for f in self._base_inv_freqs if f.numel())
         if self.num_heads > 1:
@@ -996,17 +982,9 @@ def _yarn_apply(
         high_f = low_f + 1e-3
     ramp = torch.arange(inv_freq.shape[0], dtype=torch.float32, device=inv_freq.device)
     ramp = ((ramp - low_f) / (high_f - low_f)).clamp(0.0, 1.0)
-    # HF's ``inv_freq_mask = 1 - ramp``; so at low index (high freq,
-    # ramp=0, mask=1) we use original (extrapolation), and at high
-    # index (low freq, ramp=1, mask=0) we use ``inv_freq / factor``
-    # (interpolation). inv_freq = extra * mask + inter * (1 - mask).
     inv_freq_mask = 1.0 - ramp
     inv_freq_interp = inv_freq / yarn.factor
     inv_freq_yarn = inv_freq * inv_freq_mask + inv_freq_interp * (1.0 - inv_freq_mask)
-    # DSV3 mscale: if mscale_all_dim is 0, the correction is just
-    # ``0.1 log(factor) * mscale + 1``. If nonzero, DSV3 uses the
-    # ratio of two mscale formulas, one per ``mscale`` and one per
-    # ``mscale_all_dim``. Kimi-K2 sets both to 1.0 → ratio = 1.0.
     if yarn.mscale_all_dim != 0:
         m = _yarn_mscale(yarn.factor, yarn.mscale) / _yarn_mscale(
             yarn.factor,

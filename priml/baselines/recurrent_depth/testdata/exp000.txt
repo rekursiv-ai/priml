@@ -84,7 +84,7 @@ RecurrentDepthLoop.Config(
         │   loss=SimpleLoss.Config(
         │       loss_fn=priml.loss.simple_loss.cross_entropy,
         │       target_key='label',
-        │       kwargs={'reduction': 'mean'}
+        │       kwargs={'reduction': 'none'}
         │   ),
         │   accumulate_grad_batches=1,
         │   drop_partial_accumulation_on_epoch_end=True,
@@ -115,8 +115,9 @@ RecurrentDepthLoop.Config(
         │   loss_eval=SimpleLoss.Config(
         │       loss_fn=priml.loss.simple_loss.cross_entropy,
         │       target_key='label',
-        │       kwargs={'reduction': 'mean', 'ignore_index': 65_509}
-        │   )
+        │       kwargs={'reduction': 'none'}
+        │   ),
+        │   pad_label=65_509
         ),
         dataset=Huginn.Config(
             base_dir='/opt/scratch',

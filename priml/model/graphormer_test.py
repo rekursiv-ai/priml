@@ -35,12 +35,12 @@ from priml.testing.golden import assert_tensor_golden, rng_fingerprint
 _CWD: Final[Path] = Path(__file__).resolve().parent
 BATCH: Final = 2
 NODES: Final = 3
-FEATURES: Final = 5
-EDGE_FEATURES: Final = 6
-HOPS: Final = 7
+FEATURES: Final = 6
+EDGE_FEATURES: Final = 7
+HOPS: Final = 8
 MAX_HOPS: Final = 3
-HEADS: Final = 2
-HIDDEN: Final = 8
+HEADS: Final = 5
+HIDDEN: Final = 10
 LAYERS: Final = 2
 
 
@@ -70,7 +70,7 @@ def _graph() -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
 
 
 def test_defaults_are_the_canonical_graphormer_encoder() -> None:
-    config = Graphormer.Config().copy_tree().finalize()
+    config = Graphormer.Config().finalize()
     assert (config.channels_hidden, config.heads, config.num_layers) == (768, 32, 12)
     assert (config.edge_distances, config.max_hops, config.init_std) == (128, 5, 0.02)
     assert (config.degree.channels_in, config.spatial.channels_in) == (512, 512)
@@ -87,7 +87,7 @@ def test_defaults_are_the_canonical_graphormer_encoder() -> None:
 
 def test_forward_returns_the_graph_token_and_node_states_with_gradients() -> None:
     model = _config().make()
-    _ = model.eval()
+    model.eval()
     features, bias, spatial, degrees, paths = _graph()
     graph, nodes = model(
         features,
@@ -104,7 +104,7 @@ def test_forward_returns_the_graph_token_and_node_states_with_gradients() -> Non
 
 def test_forward_composes_the_encoders_with_the_graph_token_first() -> None:
     model = _config().make()
-    _ = model.eval()
+    model.eval()
     features, bias, spatial, degrees, paths = _graph()
     graph, nodes = model(
         features,
@@ -132,7 +132,7 @@ def test_attention_bias_is_the_closed_form_of_its_three_terms() -> None:
     model = _config().make()
     with torch.no_grad():
         for table in (model.spatial, model.virtual, model.distance):
-            _ = table.weight.copy_(torch.randn(table.weight.shape))
+            table.weight.copy_(torch.randn(table.weight.shape))
     _, bias, spatial, _, paths = _graph()
     actual = model.attention_bias(bias, spatial, paths)
     assert actual.shape == (BATCH, HEADS, NODES + 1, NODES + 1)
@@ -202,7 +202,7 @@ def test_state_dict_layout_is_stable() -> None:
 
 
 def test_initialization_zeroes_padding_rows_and_biases() -> None:
-    _ = torch.manual_seed(0)
+    torch.manual_seed(0)
     model = _config().make()
     state: dict[str, Tensor] = dict(model.state_dict())
     assert state["degree.weight"][0].count_nonzero() == 0
@@ -220,7 +220,7 @@ def test_initialization_zeroes_padding_rows_and_biases() -> None:
 def test_initialization_scale_follows_init_std() -> None:
     config = _config()
     config.init_std = 2.0
-    _ = torch.manual_seed(0)
+    torch.manual_seed(0)
     state: dict[str, Tensor] = dict(config.make().state_dict())
     assert 1.0 < state["degree.weight"][1:].std() < 4.0
     assert 1.0 < state["blocks.0.attn.attention.proj_qkv.weight"].std() < 4.0
@@ -228,7 +228,7 @@ def test_initialization_scale_follows_init_std() -> None:
 
 def test_initialization_draws_match_the_recorded_state_and_generator_position() -> None:
     with host_agnostic_numerics():
-        _ = torch.manual_seed(0)
+        torch.manual_seed(0)
         model = _config().make()
         state: dict[str, Tensor] = dict(model.state_dict())
         record = {**state, "rng": rng_fingerprint()}
@@ -240,12 +240,12 @@ def test_attention_reset_repeats_the_constructor_draws() -> None:
     config.channels_in = HIDDEN
     config.attention.num_heads = HEADS
     with torch.random.fork_rng(devices=[]):
-        _ = torch.manual_seed(1)
+        torch.manual_seed(1)
         attention = config.make()
         initial = {
             name: value.clone() for name, value in attention.state_dict().items()
         }
-        _ = torch.manual_seed(1)
+        torch.manual_seed(1)
         attention.reset_parameters()
         final: dict[str, Tensor] = dict(attention.state_dict())
     assert all(torch.equal(initial[name], final[name]) for name in initial)
@@ -255,19 +255,19 @@ def test_attention_reset_repeats_the_constructor_draws() -> None:
 def test_attention_config_infers_one_residual_width() -> None:
     from_out = GraphAttention.Config()
     from_out.channels_out = HIDDEN
-    from_out = from_out.copy_tree().finalize()
+    from_out.finalize()
     assert from_out.channels_in == from_out.attention.channels_in == HIDDEN
     assert from_out.dropout.channels_in == HIDDEN
     from_kernel = GraphAttention.Config()
     from_kernel.attention.channels_out = HIDDEN
-    from_kernel = from_kernel.copy_tree().finalize()
+    from_kernel.finalize()
     assert from_kernel.channels_in == from_kernel.dropout.channels_in == HIDDEN
     with pytest.raises(ValueError, match="must equal"):
-        _ = GraphAttention.Config(channels_in=2, channels_out=HIDDEN).finalize()
+        GraphAttention.Config(channels_in=2, channels_out=HIDDEN).finalize()
 
 
 def test_graph_kernel_attends_over_sequence_major_heads() -> None:
-    _ = torch.manual_seed(0)
+    torch.manual_seed(0)
     q, k, v = (torch.randn(NODES, BATCH, HEADS, HIDDEN) for _ in range(3))
     mask = torch.randn(BATCH, HEADS, NODES, NODES)
     expected = SdpaFused.Config().make()(
@@ -287,7 +287,7 @@ def test_residual_dropout_acts_on_the_attention_update_only() -> None:
     config.attention.dropout = 0.0
     config.dropout.p = 1.0
     attention = config.make()
-    _ = attention.train()
+    attention.train()
     mask = torch.zeros(BATCH, HEADS, NODES, NODES)
     assert (
         attention(torch.ones(NODES, BATCH, HIDDEN), attn_mask=mask).count_nonzero() == 0
@@ -302,7 +302,7 @@ def test_block_is_post_norm_with_a_two_dropout_feed_forward() -> None:
     config.attn.attention.num_heads = HEADS
     config.attn.attention.dropout = 0.0
     block = config.make()
-    _ = block.eval()
+    block.eval()
     x = torch.randn(NODES, BATCH, HIDDEN)
     mask = torch.zeros(BATCH, HEADS, NODES, NODES)
     attended = block.norm1(x + block.attn(x, attn_mask=mask))
@@ -319,7 +319,7 @@ def test_finalize_leaves_a_foreign_attention_slot_alone() -> None:
     foreign = Attention.Config(proj_qkv=Linear.Config(bias=True))
     foreign.num_heads = 4
     config.block.attn = foreign
-    attn = config.copy_tree().finalize().block.attn
+    attn = config.finalize().block.attn
     assert isinstance(attn, Attention.Config)
     assert attn.num_heads == 4
 
@@ -354,13 +354,11 @@ def test_graph_attention_draws_its_query_projection_at_the_reduced_gain() -> Non
         torch.manual_seed(0)
         weight = config.make().attention.proj_qkv.weight
     fan_out, fan_in = weight.shape
-    # Xavier uniform at gain 1/sqrt(2): the largest of 192 draws nears the bound.
     bound = cast(float, (0.5 * 6 / (fan_in + fan_out)) ** 0.5)
     assert 0.9 * bound < float(weight.detach().abs().max()) <= bound
 
 
 def test_attention_bias_divides_each_path_by_its_retained_edge_count() -> None:
-    """Distances 0, 1 and 2 are one edge; longer ones saturate at ``max_hops``."""
     config = _config()
     config.max_hops = 2
     model = config.make()
@@ -386,7 +384,6 @@ def test_attention_bias_divides_each_path_by_its_retained_edge_count() -> None:
 def test_attention_and_block_trace_and_place_sequence_major_states(
     component: str,
 ) -> None:
-    """Three tokens of two graphs, sequence first, as the encoder feeds them."""
     attention = GraphAttention.Config()
     attention.channels_in = HIDDEN
     attention.attention.num_heads = HEADS

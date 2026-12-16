@@ -12,22 +12,18 @@ the images a defense keeps, and the cut images keep their trigger.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, override
+from collections.abc import Sequence
+from typing import cast, override
 
 import random
 
 from configgle import Makes
 from torch import Tensor
-from treekle import from_plain
 
 import torch
 
 from priml.baselines.mlsbench.dl.vision.data import Cifar100Data, TrainLoader
 from priml.baselines.mlsbench.tl.backdoor_defense.triggers import TriggerFn, badnets
-
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
 
 
 class PoisonedData(Cifar100Data):
@@ -52,7 +48,7 @@ class PoisonedData(Cifar100Data):
         super().__init__(config)
         self.config: PoisonedData.Config = config  # pyrefly: ignore[bad-override-mutable-attribute] -- Narrowed to this class's own config; nothing assigns the base's.
         poisoned = select_poison_indices(
-            from_plain(self.train_label.tolist(), list[int]),
+            cast(Sequence[int], self.train_label.tolist()),
             poison_fraction=config.poison_fraction,
             target_class=config.target_class,
             rng=python_generator(config.poison_seed),

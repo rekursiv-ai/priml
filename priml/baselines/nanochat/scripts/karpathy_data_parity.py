@@ -37,17 +37,16 @@ import argparse
 import importlib
 import sys
 
-from torch import Tensor
-
-import torch
-
 from priml.baselines.nanochat.data import NanoChatBatch, NanoChatData, PackedTokenStream
 from priml.baselines.nanochat.scripts.karpathy_upstream import clone_upstream
 from priml.baselines.nanochat.scripts.prepare_data import prepare
+from priml.testing.golden import describe_difference
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+
+    from torch import Tensor
 
 
 class _Tokenizer(Protocol):
@@ -139,31 +138,6 @@ def build_ours(
     return config.make()
 
 
-def compare(label: str, theirs: Tensor, ours: Tensor) -> str | None:
-    """Describe how two token tensors differ, or None when identical.
-
-    Args:
-      label: Name reported with a difference.
-      theirs: The reference's tensor.
-      ours: This implementation's tensor.
-
-    Returns:
-      problem: A description naming the first differing position, or None.
-
-    """
-    if theirs.shape != ours.shape:
-        return f"{label}: SHAPE {tuple(theirs.shape)} vs {tuple(ours.shape)}"
-    if torch.equal(theirs, ours):
-        return None
-    differing = (theirs != ours).nonzero()
-    first = tuple(int(index) for index in differing[0])
-    return (
-        f"{label}: DIFFERS at {first} "
-        f"({int(theirs[first])} vs {int(ours[first])}), "
-        f"{len(differing)}/{theirs.numel()} positions"
-    )
-
-
 def compare_stream(
     theirs: Iterator[tuple[Tensor, Tensor, int]],
     ours: Iterator[NanoChatBatch],
@@ -195,7 +169,7 @@ def compare_stream(
             ("media", their_media, our_batch["media"]),
             ("label", their_label, our_batch["label"]),
         ):
-            found = compare(f"{tag}[{index}] {name}", a.cpu(), b.cpu())
+            found = describe_difference(f"{tag}[{index}] {name}", a.cpu(), b.cpu())
             if found is not None:
                 problems.append(found)
     return problems

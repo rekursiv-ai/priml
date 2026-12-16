@@ -110,7 +110,7 @@ def test_narrow_embedding_traces_and_follows_its_input_device() -> None:
     config.channels_in = 2
     config.channels_out = 4
     config.dtype = torch.bfloat16
-    module = config.copy_tree().finalize().make()
+    module = config.make()
     tokens = torch.randint(0, config.channels_in, (2, 3))
     assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(module, tokens, _embed_float)

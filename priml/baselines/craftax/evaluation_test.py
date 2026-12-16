@@ -52,7 +52,6 @@ if TYPE_CHECKING:
 _HORIZON = 2
 
 
-# Each environment step runs the game as Python.
 def _env() -> CraftaxEnv.Config:
     """Return :func:`tiny_env` at two environments in one buffer, from two pool worlds."""
     config = tiny_env()
@@ -72,24 +71,10 @@ def _config() -> Evaluation.Config:
     return config
 
 
-def _evaluation(policy: MinGRUPolicy) -> Evaluation:
-    return Evaluation(_config(), policy=policy, device=torch.device("cpu"))
-
-
 @pytest.fixture
 def policy() -> MinGRUPolicy:
     torch.manual_seed(0)
     return tiny_policy().make()
-
-
-@eager(world=tiny_world)
-def test_an_evaluation_is_an_evaluator(
-    policy: MinGRUPolicy,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    evaluation = _evaluation(policy)
-    evaluation.close()
 
 
 @eager(world=tiny_world)
@@ -103,7 +88,7 @@ def test_an_evaluation_leaves_the_training_environment_untouched(
     # between them, so its bytes would differ from the original's.
     states, rngs = training.states.view(np.uint8).copy(), training.rngs.copy()
 
-    evaluation = _evaluation(policy)
+    evaluation = Evaluation(_config(), policy=policy, device=torch.device("cpu"))
     evaluation.reset()
     evaluation.collect()
 
@@ -115,7 +100,10 @@ def test_an_evaluation_leaves_the_training_environment_untouched(
 
 @eager(world=tiny_world)
 def test_fresh_evaluations_replay_identically(policy: MinGRUPolicy) -> None:
-    first, second = _evaluation(policy), _evaluation(policy)
+    first, second = (
+        Evaluation(_config(), policy=policy, device=torch.device("cpu")),
+        Evaluation(_config(), policy=policy, device=torch.device("cpu")),
+    )
     for evaluation in (first, second):
         evaluation.reset()
         evaluation.collect()
@@ -128,7 +116,7 @@ def test_fresh_evaluations_replay_identically(policy: MinGRUPolicy) -> None:
 
 @eager(world=tiny_world)
 def test_collect_steps_every_environment_one_horizon(policy: MinGRUPolicy) -> None:
-    evaluation = _evaluation(policy)
+    evaluation = Evaluation(_config(), policy=policy, device=torch.device("cpu"))
     evaluation.reset()
     evaluation.collect()
 
@@ -139,7 +127,7 @@ def test_collect_steps_every_environment_one_horizon(policy: MinGRUPolicy) -> No
 
 @eager(world=tiny_world)
 def test_reset_wipes_the_logs_and_the_clock(policy: MinGRUPolicy) -> None:
-    evaluation = _evaluation(policy)
+    evaluation = Evaluation(_config(), policy=policy, device=torch.device("cpu"))
     evaluation.collect()
     evaluation.env.stats["log"]["n"] = 5.0
     evaluation.env.stats["log"]["perf"] = 1.0
@@ -154,7 +142,10 @@ def test_reset_wipes_the_logs_and_the_clock(policy: MinGRUPolicy) -> None:
 @eager(world=tiny_world)
 def test_a_reset_evaluation_plays_as_a_fresh_one(policy: MinGRUPolicy) -> None:
     """``reset`` restarts the environments, streams and carry, not only the logs."""
-    reused, fresh = _evaluation(policy), _evaluation(policy)
+    reused, fresh = (
+        Evaluation(_config(), policy=policy, device=torch.device("cpu")),
+        Evaluation(_config(), policy=policy, device=torch.device("cpu")),
+    )
     reused.collect()
     reused.reset()
     assert np.equal(reused.env.stats["steps"], 0).all()
@@ -201,7 +192,6 @@ def test_play_stops_at_the_first_rollout_reaching_the_episode_count(
     assert played.rollouts == 2
     assert int(np.sum(typed(played.logs["n"], np.float32))) == after_two
     assert played.gameplay_seconds > 0
-    # Each play starts afresh, whatever ran before it.
     assert again.rollouts == played.rollouts
     assert again.logs.tobytes() == played.logs.tobytes()
 
@@ -347,7 +337,6 @@ class _RecordingFeature:
         return self.source.history_archive(entries, device=device)
 
 
-# Every metric but the wall time, as fp32; then every environment's log.
 def _score_entries(
     config: Evaluation.Config,
     policy: Policy,

@@ -139,7 +139,7 @@ def test_the_combination_is_told_the_epoch() -> None:
     made.mtl_loss.register_forward_pre_hook(record_epoch)
     for epoch in (0, 1):
         made.timer_epoch.global_count = epoch
-        _ = made.train_step(**batch())
+        made.train_step(**batch())
     assert epochs == [0, 1]
     assert made.mtl_loss is inner
     assert prev_losses(made).shape == (2,)
@@ -156,7 +156,7 @@ def test_eval_scores_the_fine_head_and_returns_both() -> None:
 
 def test_a_checkpoint_restores_the_combinations_state() -> None:
     made = step(DynamicWeightAverage.Config())
-    _ = made.train_step(**batch())
+    made.train_step(**batch())
     state = made.state_dict()
     fresh = step(DynamicWeightAverage.Config())
     fresh.load_state_dict(state)
@@ -178,7 +178,7 @@ def test_pcgrad_leaves_the_coarse_head_unchanged() -> None:
     fine = made.model.trunk.get_submodule("head")
     assert isinstance(fine, nn.Linear)
     trunk = fine.weight.detach().clone()
-    _ = made.train_step(**batch())
+    made.train_step(**batch())
     for name, value in made.model.head.state_dict().items():
         assert torch.equal(value, before[name]), name
     assert not torch.equal(fine.weight, trunk)

@@ -83,7 +83,7 @@ def batch() -> SpectrumData.Batch:
 
 def test_three_steps_match_every_state_tensor() -> None:
     with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
-        _ = torch.manual_seed(42)
+        torch.manual_seed(42)
         step = tiny_step().make()
         model = step.model
         assert isinstance(model, FPNet)
@@ -97,8 +97,7 @@ def test_three_steps_match_every_state_tensor() -> None:
         ).float()
         for name, value in model.state_dict().items():
             actual[f"final/{name}"] = value.detach().clone()
-        optimizer = step.optimizer.state_dict()
-        state = cast(dict[int, dict[str, Tensor]], optimizer["state"])
+        state = cast(dict[int, dict[str, Tensor]], step.optimizer.state_dict()["state"])
         names = [name for name, _ in model.named_parameters()]
         for index, values in state.items():
             for name, value in values.items():
@@ -185,7 +184,7 @@ def test_unsupported_accumulation_is_rejected_before_model_creation() -> None:
         ValueError,
         match=r"^Fingerprint source recipe requires accumulation=1\.$",
     ):
-        _ = config.make()
+        config.make()
 
 
 @pytest.mark.parametrize("fails", [False, True])
@@ -198,9 +197,9 @@ def test_evaluation_restores_every_module_mode(fails: bool) -> None:
         malformed = batch()
         malformed["ad"] = torch.full((3,), 1000, dtype=torch.long)
         with pytest.raises(IndexError):
-            _ = step.call_eval(**malformed)
+            step.call_eval(**malformed)
     else:
-        _ = step.call_eval(**batch())
+        step.call_eval(**batch())
     assert [module.training for module in step.model.modules()] == expected
 
 
@@ -229,7 +228,7 @@ def test_closure_optimizer_is_rejected_before_training(kind: str) -> None:
         ValueError,
         match=r"^Fingerprint mean-backward recipe does not support closure optimizers\.$",
     ):
-        _ = config.make()
+        config.make()
 
 
 def test_native_evaluation_context_is_explicit() -> None:
@@ -351,7 +350,7 @@ def test_resumed_custom_loop_is_not_admitted(tmp_path: Path) -> None:
     config = tiny_job(tmp_path)
     native = config.loop.make()
     assert isinstance(native.step, FingerprintFineTune)
-    _ = native.step.train_step(**batch())
+    native.step.train_step(**batch())
     with (
         patch.object(type(config.loop), "make", return_value=native),
         pytest.raises(
@@ -370,13 +369,11 @@ def test_resumed_custom_loop_is_not_admitted(tmp_path: Path) -> None:
 
 
 def test_relaunch_refuses_to_replace_completed_artifacts(tmp_path: Path) -> None:
-    # The refusal precedes the loop, so the run needs no data or model.
     config = CasmiRun()
     config.loop.working_dir = tmp_path / "native"
     config.loop.base_dir = None
     run = config.make()
     destination = Path(config.loop.working_dir)
-    # A finished run's files, each holding what a relaunch would write differently.
     expected = {
         Path(name): f"completed {name}\n".encode()
         for name in ("config.txt", "budget.json", "fpnet.pt")
@@ -428,7 +425,7 @@ def test_export_reconstructs_nondefault_geometry_and_evaluated_ema(
         hide_default_values=False,
     )
     restored = restored_config.make().eval()
-    _ = restored.load_state_dict(cast(dict[str, torch.Tensor], payload["model"]))
+    restored.load_state_dict(cast(dict[str, torch.Tensor], payload["model"]))
     expected = from_plain(native.step.call_eval(**batch()), tuple[Tensor, Tensor])[0]
     with torch.inference_mode():
         assert torch.equal(restored.forward(*inputs())[0], expected)

@@ -128,8 +128,11 @@ class RegisterTokens(nn.Module):
     def forward(self, batch_size: int, **kwargs: object) -> Tensor:
         """Return ``[B, num_tokens, C]``, the same tokens for every row."""
         del kwargs
-        tokens: Tensor = self.register_tokens.unsqueeze(0).expand(batch_size, -1, -1)
-        return self.embed_scale * tokens
+        return self.embed_scale * self.register_tokens.unsqueeze(0).expand(
+            batch_size,
+            -1,
+            -1,
+        )
 
 
 class SparsePuzzleEmbedding(nn.Module):
@@ -147,7 +150,7 @@ class SparsePuzzleEmbedding(nn.Module):
     """
 
     class Config(Fig["SparsePuzzleEmbedding"], kw_only=False):
-        """Cost size, prefix width, and the per-batch gradient buffer."""
+        """Table size, prefix width, and the per-batch gradient buffer."""
 
         channels_in: int = -1
         """Width of each prefix token; -1 uses ``channels_out``.
@@ -214,10 +217,9 @@ class SparsePuzzleEmbedding(nn.Module):
             if config.embed_scale < 0
             else config.embed_scale
         )
-        table = torch.zeros(config.num_puzzles, config.channels_out)
         # A buffer, not a Parameter: autograd must not build a dense gradient
         # for a table this size. The sparse optimizer writes it directly.
-        self.weights = nn.Buffer(table)
+        self.weights = nn.Buffer(torch.zeros(config.num_puzzles, config.channels_out))
         self.local_weights = nn.Buffer(
             torch.zeros(config.batch_size, config.channels_out, requires_grad=True),
             persistent=False,
@@ -274,11 +276,7 @@ class SparsePuzzleEmbedding(nn.Module):
         width = config.num_tokens * config.channels_token
         if vectors.shape[-1] < width:
             vectors = nn.functional.pad(vectors, (0, width - vectors.shape[-1]))
-        prefix: Tensor = vectors.reshape(
-            batch_size,
-            config.num_tokens,
-            config.channels_token,
-        )
+        prefix = vectors.reshape(batch_size, config.num_tokens, config.channels_token)
         if config.dtype_scale is not None:
             prefix = prefix.to(config.dtype_scale)
         return self.embed_scale * prefix
@@ -350,12 +348,7 @@ class PrefixStack(nn.Module):
 
     def __init__(self, config: Config) -> None:
         super().__init__()
-        built: list[nn.Module] = []
-        for part in config.parts:
-            module = part.make()
-            assert isinstance(module, nn.Module), type(module).__name__
-            built.append(module)
-        self.parts = nn.ModuleList(built)
+        self.parts = nn.ModuleList(part.make() for part in config.parts)
 
     def reset_parameters(self) -> None:
         """Reset every prefix part that owns initialized state."""
@@ -366,8 +359,7 @@ class PrefixStack(nn.Module):
     @override
     def forward(self, batch_size: int, **kwargs: object) -> Tensor:
         """Concatenate every part's tokens along the sequence axis."""
-        pieces = [part(batch_size, **kwargs) for part in self.parts]
-        return torch.cat(pieces, dim=1)
+        return torch.cat([part(batch_size, **kwargs) for part in self.parts], dim=1)
 
 
 class ComposedSparsePrefix(nn.Module):
@@ -410,11 +402,6 @@ class ComposedSparsePrefix(nn.Module):
             default_factory=SigmoidResidualGate.Config,
         )
         """Optional sigmoid gate; ``None`` adds the residual ungated."""
-
-        @property
-        def num_prefix_tokens(self) -> int:
-            """Tokens emitted by this prefix."""
-            return self.num_tokens
 
         @override
         def finalize(self) -> Self:
@@ -478,18 +465,14 @@ class ComposedSparsePrefix(nn.Module):
             applies its hidden-width scale once after concatenating the sequence.
 
         """
-        category_indices = _tensor_arg(kwargs, name="category_indices")
-        augmentation_indices = _tensor_arg(kwargs, name="augmentation_indices")
-        slot_permutation = _tensor_arg(kwargs, name="slot_permutation")
-        puzzle_identifiers = _tensor_arg(kwargs, name="puzzle_identifiers")
         composed = self.composition(
-            category_indices=category_indices,
-            augmentation_indices=augmentation_indices,
-            slot_permutation=slot_permutation,
+            category_indices=_tensor_arg(kwargs, name="category_indices"),
+            augmentation_indices=_tensor_arg(kwargs, name="augmentation_indices"),
+            slot_permutation=_tensor_arg(kwargs, name="slot_permutation"),
         )
         residual = self.residual(
             batch_size,
-            puzzle_identifiers=puzzle_identifiers,
+            puzzle_identifiers=_tensor_arg(kwargs, name="puzzle_identifiers"),
         ).flatten(start_dim=1)
         residual = residual.to(self.residual_projection.weight.dtype)
         residual = self.residual_projection(residual).to(composed.dtype)

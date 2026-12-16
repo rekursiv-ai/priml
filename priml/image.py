@@ -121,7 +121,7 @@ def decode_jpeg_turbojpeg(
 
     """
     try:
-        crop_coords = _parse_crop(crop, int(height), int(width))  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+        crop_coords = _parse_crop(crop, height, width)
         if crop_coords is not None:
             return _decode_jpeg_region(
                 image_bytes,
@@ -210,7 +210,7 @@ def decode_webp_libwebp(
 
     """
     try:
-        crop_coords = _parse_crop(crop, int(height), int(width))  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+        crop_coords = _parse_crop(crop, height, width)
 
         # The cffi bindings expose dynamic struct members, so name only the
         # fields this decoder reads at the boundary.
@@ -224,7 +224,7 @@ def decode_webp_libwebp(
         config.output.colorspace = lib.MODE_RGB
 
         buf = ffi.from_buffer(image_bytes)
-        status = int(lib.WebPDecode(buf, len(image_bytes), config_ptr))  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+        status = lib.WebPDecode(buf, len(image_bytes), config_ptr)
         if status != lib.VP8_STATUS_OK:
             return None
 
@@ -237,7 +237,7 @@ def decode_webp_libwebp(
             # libwebp-owned memory that the ``finally`` releases.
             rgb = (
                 np.frombuffer(ffi.buffer(rgba.rgba, rgba.size), dtype=np.uint8)
-                .reshape((int(height), int(width), 3))  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+                .reshape((height, width, 3))
                 .copy()
             )
         finally:
@@ -649,10 +649,10 @@ def _parse_crop(
             case (y, x, h, w):
                 if x < 0 or y < 0 or x + w > width or y + h > height:
                     return None
-                return (int(x), int(y), int(w), int(h))  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+                return (x, y, w, h)
             case (target_h_raw, target_w_raw):
-                target_h = int(target_h_raw)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
-                target_w = int(target_w_raw)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+                target_h = target_h_raw
+                target_w = target_w_raw
                 if target_w > width and target_h > height:
                     return None
                 target_aspect = target_w / target_h

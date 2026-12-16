@@ -125,8 +125,8 @@ def prepare(directory: Path) -> None:
     _verify_val(directory / "val")
     if not labels.exists():
         staging = labels.with_suffix(".partial")
-        _ = staging.write_text(text)
-        _ = staging.replace(labels)
+        staging.write_text(text)
+        staging.replace(labels)
     logger.info("%s is ready.", directory)
 
 

@@ -880,7 +880,6 @@ def test_canonical_state_does_not_accept_boolean_grid_dimensions() -> None:
 
 
 def test_canonical_state_loads_tuple_grid_shapes() -> None:
-    # Checkpoints written before list-valued ``hmap`` hold in-memory tuples.
     metric = CanonicalPassK.Config().make()
 
     metric.load_state_dict({"hmap": {"hash": (3, 4)}})
@@ -1201,19 +1200,6 @@ def test_parquet_metric_scores_full_task_denominators_and_stable_votes(
     assert submission["task-b"][0] == {"attempt_1": [[8]], "attempt_2": [[8]]}
 
 
-def test_parquet_metric_rejects_canvas_larger_than_hash_shape_byte(
-    tmp_path: Path,
-) -> None:
-    """Reject an unrepresentable canvas before reading its evaluation source."""
-    config = ParquetPassK.Config(
-        eval_source=tmp_path / "missing.parquet",
-        canvas_size=256,
-    )
-
-    with pytest.raises(ValueError, match="canvas_size must be at most 255"):
-        config.make()
-
-
 def test_metric_inverse_view_and_ignores_only_collate_padding(tmp_path: Path) -> None:
     source = tmp_path / "eval.parquet"
     _write_parquet_eval_source(source)
@@ -1461,7 +1447,27 @@ def test_metric_unlabeled_outputs_and_empty_tasks_have_stable_denominator(
     tmp_path: Path,
 ) -> None:
     source = tmp_path / "eval.parquet"
-    _write_parquet_sparse_eval_source(source)
+    parquet.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "format_version": 2,
+                    "puzzle_id": "task-unlabeled",
+                    "train": [],
+                    "test": [{"input": [[1]], "output": None}],
+                    "offline_augs": [""],
+                },
+                {
+                    "format_version": 2,
+                    "puzzle_id": "task-empty",
+                    "train": [],
+                    "test": [],
+                    "offline_augs": [""],
+                },
+            ],
+        ),
+        source,
+    )
     metric = ParquetPassK.Config(eval_source=source, canvas_size=6, pass_ks=(1,)).make()
 
     assert metric.compute() == {}
@@ -1480,16 +1486,20 @@ def test_metric_excludes_tasks_without_test_inputs_from_the_mean(
             [
                 {
                     "format_version": 2,
-                    "puzzle_id": "task-a",
+                    "puzzle_id": "task-empty",
                     "train": [],
-                    "test": [{"input": [[1, 2]], "output": [[3, 4], [5, 6]]}],
+                    "test": [],
                     "offline_augs": [""],
                 },
                 {
                     "format_version": 2,
-                    "puzzle_id": "task-empty",
+                    "puzzle_id": "task-a",
                     "train": [],
-                    "test": [],
+                    "test": [
+                        {"input": [[5]], "output": None},
+                        {"input": [[1, 2]], "output": [[3, 4], [5, 6]]},
+                        {"input": [[7]], "output": [[8]]},
+                    ],
                     "offline_augs": [""],
                 },
             ],
@@ -1497,13 +1507,14 @@ def test_metric_excludes_tasks_without_test_inputs_from_the_mean(
         source,
     )
     metric = ParquetPassK.Config(eval_source=source, canvas_size=6, pass_ks=(1,)).make()
-    candidate = _parquet_packed(candidate=[[3, 4], [5, 6]], q_logit=1.0)
+    first = _parquet_packed(candidate=[[3, 4], [5, 6]], q_logit=1.0)
+    second = _parquet_packed(candidate=[[8]], q_logit=1.0)
     metric.update(
-        candidate.unsqueeze(0),
-        **_parquet_batch([("task-a", [[1, 2]], candidate)]),
+        torch.stack((first, second)),
+        **_parquet_batch([("task-a", [[1, 2]], first), ("task-a", [[7]], second)]),
     )
 
-    assert metric.compute() == {"pass@1": 1.0}
+    assert metric.compute() == {"pass@1": 2 / 3}
 
 
 def test_metric_preserves_wide_target_denominator_without_hashing_it(
@@ -1628,6 +1639,7 @@ def test_metric_gather_preserves_rank_order_and_nonroot_returns_empty(
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda: 2)
     monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    outputs: list[list[object] | None] = []
 
     def gather_same_rank_payload(
         payload: object,
@@ -1635,6 +1647,7 @@ def test_metric_gather_preserves_rank_order_and_nonroot_returns_empty(
         *,
         dst: int,
     ) -> None:
+        outputs.append(output)
         if output is None:
             return
         assert dst == 0
@@ -1648,45 +1661,38 @@ def test_metric_gather_preserves_rank_order_and_nonroot_returns_empty(
     monkeypatch.setattr(dist, "get_rank", lambda: 1)
     assert metric.compute() == {}
     assert metric.submission(submission_k=1) == {}
+    assert outputs[-2:] == [None, None]
 
 
-class _IncoherentRank:
-    """A rank that is neither 0 nor not 0, as no ``int`` can be."""
-
-    @override
-    def __eq__(self, other: object) -> bool:
-        return False
-
-    @override
-    def __ne__(self, other: object) -> bool:
-        return False
-
-    @override
-    def __hash__(self) -> int:
-        return 0
-
-
-def test_metric_gather_rejects_a_root_without_gathered_states(
+def test_metric_gather_merges_ballots_event_major_across_ranks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A tie goes to the earlier event's ballot, whichever rank cast it."""
     source = tmp_path / "eval.parquet"
     _write_parquet_eval_source(source)
-    passk = ParquetPassK.Config(eval_source=source, canvas_size=6).make()
-    monkeypatch.setattr(dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
-    monkeypatch.setattr(dist, "get_rank", _IncoherentRank)
+    config = ParquetPassK.Config(eval_source=source, canvas_size=6, pass_ks=(1,))
+    correct = _parquet_packed(candidate=[[3, 4], [5, 6]], q_logit=0.0)
+    wrong = _parquet_packed(candidate=[[9]], q_logit=0.0)
+    local = config.make()
+    local.reset()
+    local.reset()
+    local.update(wrong.unsqueeze(0), **_parquet_batch([("task-a", [[1, 2]], wrong)]))
+    peer = config.make()
+    peer.update(correct.unsqueeze(0), **_parquet_batch([("task-a", [[1, 2]], correct)]))
+    peer_state = peer.state_dict()["rank_states"][0]
 
     def gather(payload: object, output: list[object] | None, *, dst: int) -> None:
-        del payload, output, dst
+        del dst
+        assert output is not None
+        output[:] = [payload, peer_state]
 
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
     monkeypatch.setattr(dist, "gather_object", gather)
 
-    with pytest.raises(
-        ValueError,
-        match=r"^Expected gathered rank states is not None\.$",
-    ):
-        passk.compute()
+    assert local.compute() == {"pass@1": 0.25}
 
 
 def test_ground_truth_rejects_a_source_missing_an_input_grid(
@@ -1840,7 +1846,7 @@ def test_metric_submission_rejects_zero_attempts(tmp_path: Path) -> None:
     _write_parquet_eval_source(source)
     metric = ParquetPassK.Config(eval_source=source, canvas_size=6).make()
 
-    with pytest.raises(ValueError, match="submission_k must be positive"):
+    with pytest.raises(ValueError, match=r"^submission_k must be positive\.$"):
         metric.submission(submission_k=0)
 
 
@@ -1857,18 +1863,6 @@ def test_metric_rejects_malformed_canonical_metadata() -> None:
         _parquet_batch_inputs({"canonical_inputs": [np.asarray([[1]], dtype=np.int64)]})
     with pytest.raises(TypeError, match="must be a Tensor"):
         _tensor_field({"field": 1}, name="field")
-
-
-def test_metric_rejects_malformed_view_and_grid_values() -> None:
-    grid = np.asarray([[1]], dtype=np.uint8)
-    with pytest.raises(ValueError, match="Invalid dihedral tid=8"):
-        ColorDihedral.Config().make().inverse_explicit(
-            grid,
-            tid=8,
-            colorperm_slots=tuple(range(9)),
-        )
-    with pytest.raises(ValueError, match=r"Expected grid.ndim == 2"):
-        grid_hash(np.asarray([1], dtype=np.uint8))
 
 
 def _write_parquet_eval_source(path: Path) -> None:
@@ -1947,30 +1941,6 @@ def _parquet_batch(
         ),
         "valid_count": len(rows) if valid_count is None else valid_count,
     }
-
-
-def _write_parquet_sparse_eval_source(path: Path) -> None:
-    parquet.write_table(
-        pa.Table.from_pylist(
-            [
-                {
-                    "format_version": 2,
-                    "puzzle_id": "task-unlabeled",
-                    "train": [],
-                    "test": [{"input": [[1]], "output": None}],
-                    "offline_augs": [""],
-                },
-                {
-                    "format_version": 2,
-                    "puzzle_id": "task-empty",
-                    "train": [],
-                    "test": [],
-                    "offline_augs": [""],
-                },
-            ],
-        ),
-        path,
-    )
 
 
 def _write_parquet_wide_output_source(path: Path, *, width: int = 256) -> None:

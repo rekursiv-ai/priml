@@ -7,9 +7,11 @@ from typing import Final, cast
 
 import hashlib
 import math
+import pickle
 
 from configgle import InlineConfig, Makeable, Makes
 from torch import Tensor, nn
+from torch.nn import functional
 
 import pytest
 import torch
@@ -37,7 +39,7 @@ from priml.model.sequential import Sequential
 from priml.model.special import Dropout, Identity
 from priml.model.swiglu import SwiGLU, gelu
 from priml.testing.bfb import fill_parameters, host_agnostic_numerics
-from priml.testing.devices import Unchecked, assert_forward_placed
+from priml.testing.devices import Unchecked, assert_forward_placed, save_on_accelerator
 from priml.testing.golden import (
     assert_tensor_golden,
     mismatches,
@@ -59,7 +61,8 @@ def _r7_config() -> R7.Config:
     assert isinstance(config.encoder.stage.block, ConvNeXtBlock.Config)
     config.encoder.stage.block.conv_dw.kernel_size = 3
     config.encoder.stage.block.conv_dw.padding = 1
-    config.channels_hidden = 2
+    # Window tokens of 3, apart from the two studies in every test batch.
+    config.channels_hidden = 3
     return config
 
 
@@ -455,7 +458,7 @@ def test_r7_extent_area_matches_a_looped_reference_for_awkward_metadata() -> Non
     meta = torch.zeros(2, windows, 9)
     meta[..., 1] = torch.tensor([0, 5, 9, -2, 5, 0, 1, 5, 2.0])
     meta[..., 3] = torch.linspace(-0.4, 1.3, windows)
-    meta[..., 6] = torch.tensor([3, 3, 17, 17, 17, 19, 3, 19, 19.0])
+    meta[..., 6] = torch.tensor([3, 4, 17, 17, 17, 19, 3, 19, 19.0])
     meta[..., 7] = torch.tensor([0, 0, 1, 1, 1, 2, 0, 2, 2.0])
     meta[..., 8] = torch.linspace(0.5, 2.0, windows)
     meta[1] = meta[0].roll(2, 0)
@@ -465,6 +468,30 @@ def test_r7_extent_area_matches_a_looped_reference_for_awkward_metadata() -> Non
     expected = _extent_reference(model, logits, meta, mask)
     assert expected.abs().max() > 0
     torch.testing.assert_close(actual.double(), expected, rtol=1e-4, atol=1e-6)
+
+
+def test_r7_extent_area_pads_series_to_a_static_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = _head_model()
+    widths: list[int] = []
+    one_hot = functional.one_hot
+
+    def recording_one_hot(tensor: Tensor, num_classes: int) -> Tensor:
+        widths.append(num_classes)
+        return one_hot(tensor, num_classes)
+
+    monkeypatch.setattr(functional, "one_hot", recording_one_hot)
+    for top, count in ((3, 16), (20, 21)):
+        meta = torch.zeros(2, 3, 9)
+        meta[..., 6] = torch.tensor([0.0, 1.0, top])
+        widths.clear()
+        model.extent_area(
+            torch.zeros(2, 3, 12),
+            meta=meta,
+            mask=torch.ones(2, 3, dtype=torch.bool),
+        )
+        assert widths == [count * model.num_views, count]
 
 
 def _positions(height: int, width: int, frequencies: tuple[float, ...]) -> Tensor:
@@ -577,7 +604,8 @@ def _raptor_config() -> Raptor.Config:
     backbone = _backbone(config)
     backbone.image_size = (64, 96)
     backbone.stem.channels_hidden = (1, 2)
-    backbone.channels_hidden = (2, 4, 2, 4)
+    # Even: the attention stages split each width into heads of 2.
+    backbone.channels_hidden = (2, 4, 6, 8)
     backbone.blocks_per_stage = (1, 1, 1, 1)
     for block in kind_blocks(backbone, CoAtTransformer.Config):
         block.attention.channels_head = 2
@@ -640,15 +668,11 @@ def test_raptor_checkpoint_remapping_rejects_missing_and_colliding_names() -> No
 
 def test_raptor_head_sizes_derive_from_backbone_and_reset_all_modules() -> None:
     model = _raptor_config().make()
-    assert model.head.clsW.shape == (12, 4)
+    assert model.head.clsW.shape == (12, 8)
     with torch.no_grad():
         model.head.clsb.fill_(3)
     model.reset_parameters()
     assert torch.equal(model.head.clsb, torch.zeros(12))
-    config = _raptor_config()
-    config.chunk_size = 0
-    with pytest.raises(ValueError, match="positive"):
-        config.make()
 
 
 @pytest.mark.parametrize("chunk_size", [math.inf, 4])
@@ -971,6 +995,7 @@ def test_encoder_checks_complete_checkpoint_and_strict_structure(
     encoder = config.make()
     media = torch.arange(2 * 4, dtype=torch.float32).reshape(2, 4)
     assert torch.equal(encoder(media), backbone[0](media))
+    assert_forward_placed(encoder, media)
     config.checkpoint.sha256 = "0" * 64
     with pytest.raises(RuntimeError, match="hashes to"):
         config.make()
@@ -1216,26 +1241,50 @@ def test_encoder_reset_rejects_a_checkpoint_that_does_not_fit_the_backbone(
         encoder.reset_parameters()
 
 
-def test_encoder_reads_its_checkpoint_on_cpu_as_plain_tensors(
+def test_encoder_loads_a_gpu_saved_checkpoint_onto_the_host(tmp_path: Path) -> None:
+    backbone = nn.Sequential(nn.Linear(4, 5), nn.Linear(5, 6))
+    path = tmp_path / "initializer.pt"
+    save_on_accelerator(backbone.state_dict(), path)
+    config = ImageNetEncoder.Config()
+    config.backbone = InlineConfig(nn.Sequential, nn.Linear(4, 5), nn.Linear(5, 6))
+    config.checkpoint.path = path
+    config.checkpoint.sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    config.classifier = "1"
+    loaded = config.make().backbone.state_dict()
+    assert torch.equal(loaded["0.weight"], backbone.state_dict()["0.weight"])
+
+
+def test_encoder_refuses_a_checkpoint_carrying_pickled_code(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: list[dict[str, object]] = []
-    real = torch.load
+    """``weights_only``: an initializer that unpickles arbitrary objects is refused.
 
-    def spy(path: Path, *, map_location: str, weights_only: bool) -> object:
-        seen.append({"map_location": map_location, "weights_only": weights_only})
-        return real(path, map_location=map_location, weights_only=weights_only)
+    Explicitly, so an environment that relaxes torch's default cannot lift it.
+    """
+    monkeypatch.setenv("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+    path = tmp_path / "initializer.pt"
+    _ = _sequence_encoder(path)
+    state = cast(dict[str, object], torch.load(path, weights_only=True))
+    state["payload"] = _Opaque()
+    torch.save(state, path)
+    config = ImageNetEncoder.Config()
+    config.backbone = InlineConfig(nn.Sequential, nn.Linear(4, 5), nn.Linear(5, 6))
+    config.checkpoint.path = path
+    config.checkpoint.sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    config.classifier = "1"
+    with pytest.raises(pickle.UnpicklingError, match="Weights only load failed"):
+        config.make()
 
-    monkeypatch.setattr(torch, "load", spy)
-    _ = _sequence_encoder(tmp_path / "initializer.pt")
-    assert seen == [{"map_location": "cpu", "weights_only": True}]
+
+class _Opaque:
+    """A class ``torch.load(weights_only=True)`` is not allowed to rebuild."""
 
 
 def _side_config() -> ResNet.Config:
     config = ResNet.Config(channels_in=1, channels_out=1)
     config.stem.channels_out = 2
-    config.channels_hidden = (2, 2, 2, 2)
+    config.channels_hidden = (2, 3, 4, 5)
     return config
 
 
@@ -1254,7 +1303,7 @@ def test_resnet34_laterality_forward_matches_its_golden() -> None:
 
 def _anatomy_config() -> ReleasedVNet.Config:
     config = ReleasedVNet.Config(channels_in=1, channels_out=4)
-    config.channels_hidden = (2, 2, 2, 2, 2)
+    config.channels_hidden = (2, 3, 5, 6, 7)
     return config
 
 

@@ -82,6 +82,7 @@ __all__ = [
     "intensity",
     "nbytes",
     "peak",
+    "register_reference",
     "resolve_dtype",
     "utilization",
 ]
@@ -671,6 +672,26 @@ def _convolution_backward_flops(
 _FLOP_OVERRIDES: Final[Mapping[object, Callable[..., int]]] = {
     torch.ops.aten.convolution_backward: shape_wrapper(_convolution_backward_flops),
 }
+
+
+_REFERENCES: Final[dict[str, Callable[..., object]]] = {}
+"""Custom ops counted as the torch ops of their reference implementation."""
+
+
+def register_reference(op: str, reference: Callable[..., object]) -> None:
+    """Count every call of custom op ``op`` as the torch ops ``reference`` runs.
+
+    A custom op hides its kernel from the trace; registering the torch
+    implementation it replaces makes :func:`cost` count, op by op and kernel by
+    kernel, what that implementation would, so a model costs the same whichever
+    path it runs. ``reference`` takes the op's arguments and returns its outputs.
+
+    Args:
+      op: The op's qualified name, ``"namespace::name"``.
+      reference: The torch implementation, called with the op's arguments.
+
+    """
+    _REFERENCES[op] = reference
 
 
 def intensity(execution: Cost) -> Report:
@@ -1434,6 +1455,10 @@ class _Tally(TorchDispatchMode):
     ) -> object:
         del types
         kwargs = kwargs or {}
+        reference = _REFERENCES.get(func.name().split(".")[0])
+        if reference is not None:
+            with self:
+                return reference(*args, **kwargs)
         out = func(*args, **kwargs)
         name = func.name().split("::")[-1].split(".")[0]
         written = [t for t in tree_leaves(out) if isinstance(t, Tensor)]

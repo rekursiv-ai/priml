@@ -67,7 +67,6 @@ def test_selects_both_missing_forces_and_rejects_a_distractor() -> None:
 def test_validation_windows_not_training_fit_choose_the_terms() -> None:
     data = _data_config().make()
     train = data.windows(data.config.train, simulator=data.reference)
-    # The cheap simulator generated these, so no added force can beat it here.
     validation = data.windows(data.config.validation, simulator=data.cheap)
     method = _method_config().make()
     report = method.fit(
@@ -183,7 +182,6 @@ def test_invalid_candidates_fall_back_to_supplied_simulator(failure: str) -> Non
     report = method.fit(train, validation=train, synthetic=train, simulator=data.cheap)
     assert report["candidates_tried"] == 6
     assert report["candidates_converged"] == 0
-    # Each candidate's starting residuals are checked before its one search call.
     assert report["training_evaluations"] == 12
     assert report["validation_evaluations"] == 1
     assert report["fitted_forces"] == []

@@ -76,6 +76,7 @@ from priml.baselines.long_range_arena.train_step import (
     metrics,
 )
 from priml.baselines.nanochat.scripts.karpathy_upstream import clone_upstream
+from priml.testing.golden import describe_difference, max_ulp
 from priml.train.parallelism import NoParallel
 
 
@@ -92,53 +93,6 @@ UPSTREAM_COMMIT: Final = "cd31e5c6b8e5bceabd28de2d2afb23f7ae5d36d8"
 
 SIZES: Final = {"small": lra_reference.SMALL, "full": lra_reference.FULL}
 """Their generator flags of each generation."""
-
-
-def compare(label: str, theirs: Tensor, ours: Tensor) -> str | None:
-    """Describe how two tensors differ, or None when their bits are identical.
-
-    Args:
-      label: Component and field, reported with a difference.
-      theirs: The reference's tensor.
-      ours: Ours.
-
-    Returns:
-      problem: The count of differing elements, the first one, and the largest
-        distance in ULPs; or a shape or dtype mismatch; or None.
-
-    """
-    if theirs.shape != ours.shape:
-        return f"{label}: SHAPE {tuple(theirs.shape)} vs {tuple(ours.shape)}"
-    if theirs.dtype != ours.dtype:
-        return f"{label}: DTYPE {theirs.dtype} vs {ours.dtype}"
-    a, b = theirs.detach().cpu().contiguous(), ours.detach().cpu().contiguous()
-    if torch.equal(a.view(-1).view(torch.uint8), b.view(-1).view(torch.uint8)):
-        return None
-    differs = (a != b) & ~(a.isnan() & b.isnan()) if a.is_floating_point() else a != b
-    first = int(differs.reshape(-1).nonzero()[0])
-    return (
-        f"{label}: DIFFERS in {int(differs.sum())} of {a.numel()}, first at flat "
-        f"{first}: theirs {a.reshape(-1)[first].item()!r} ours "
-        f"{b.reshape(-1)[first].item()!r}, max_ulp={ulps(a, b)}"
-    )
-
-
-def ulps(theirs: Tensor, ours: Tensor) -> int | str:
-    """Largest distance between two float tensors in representable steps.
-
-    Args:
-      theirs: The reference's tensor.
-      ours: Ours, same shape and dtype.
-
-    Returns:
-      steps: The largest gap, or ``"n/a"`` for integer tensors.
-
-    """
-    kind = {torch.float64: torch.int64, torch.float32: torch.int32}.get(theirs.dtype)
-    if kind is None:
-        return "n/a"
-    left, right = (_ordered(t.contiguous().view(kind)) for t in (theirs, ours))
-    return int((left - right).abs().max())
 
 
 def relative(theirs: Tensor, ours: Tensor) -> float:
@@ -376,7 +330,7 @@ def prove_data(out: Path, name: str) -> list[str]:
             "sizes": torch.tensor([len(b["media"]) for b in batches]),
         }
         for field_name, value in ours.items():
-            found = compare(
+            found = describe_difference(
                 f"{name} {split} {field_name}",
                 record.tensor(f"{split}_{field_name}", replicated=False),
                 value,
@@ -408,7 +362,7 @@ def prove_schedule(out: Path) -> list[str]:
         [rate.learning_rate(initial, step=s) for s in range(len(theirs))],
         dtype=torch.float32,
     )
-    found = compare("rate", theirs, ours)
+    found = describe_difference("rate", theirs, ours)
     return [] if found is None else [found]
 
 
@@ -502,12 +456,12 @@ class ModelProofs:
             exact += self._count(step, index)
             found, pairs = self._state(step, model, index, result)
             measured += found
-            spans = [s for _, t, o in pairs if isinstance(s := ulps(t, o), int)]
+            spans = [s for _, t, o in pairs if isinstance(s := max_ulp(t, o), int)]
             largest = max(relative(t, o) for _, t, o in pairs)
             theirs_loss, ours_loss = pairs[0][1], pairs[0][2]
             table.append(
                 f"  update {index}: summed loss theirs {theirs_loss.item():.9g} "
-                f"ours {ours_loss.item():.9g} ({ulps(theirs_loss, ours_loss)} ULP); "
+                f"ours {ours_loss.item():.9g} ({max_ulp(theirs_loss, ours_loss)} ULP); "
                 f"{len(found)} of {len(pairs)} tensors differ, "
                 f"max {max(spans)} ULP, max relative {largest:.3g}",
             )
@@ -527,7 +481,7 @@ class ModelProofs:
         if left:
             exact.append(f"forward: {len(left)} of their masks untaken")
         for mode, ours in (("eval", eval_logits), ("train", train_logits)):
-            found = compare(
+            found = describe_difference(
                 f"forward {mode} logits",
                 self.record.tensor(f"forward/{mode}"),
                 ours,
@@ -545,7 +499,7 @@ class ModelProofs:
     def _count(self, step: ListOpsTrainStep, index: int) -> list[str]:
         """Compare the step count after update ``index``."""
         count = self.record.tensor(f"update{index}/step")
-        found = compare(
+        found = describe_difference(
             f"update {index} step",
             count,
             torch.tensor(step.global_step, dtype=count.dtype),
@@ -608,7 +562,7 @@ class ModelProofs:
         problems = [
             found
             for label, value, ours in pairs
-            if (found := compare(label, value, ours)) is not None
+            if (found := describe_difference(label, value, ours)) is not None
         ]
         return problems, pairs
 
@@ -619,7 +573,7 @@ class ModelProofs:
         while f"eval{index}/batch/inputs" in self.record.arrays:
             _, summed = step.eval_metrics(**self._batch(f"eval{index}/batch/"))
             for key in ("loss", "accuracy", "denominator"):
-                found = compare(
+                found = describe_difference(
                     f"eval{index} {key}",
                     self.record.tensor(f"eval{index}/metrics/{key}"),
                     summed[key],
@@ -660,14 +614,14 @@ def prove_metric(out: Path, name: str) -> tuple[list[str], list[str]]:
         }
         theirs_sums.append(sums)
         for key in ("accuracy", "denominator", "loss"):
-            found = compare(f"batch {index} {key}", sums[key], ours[key])
+            found = describe_difference(f"batch {index} {key}", sums[key], ours[key])
             if found is not None:
                 (measured if key == "loss" else exact).append(found)
         index += 1
     summary = summarize(theirs_sums)
     for key in ("loss", "accuracy", "perplexity"):
         theirs = record.tensor(f"summary/{key}", replicated=False)
-        found = compare(
+        found = describe_difference(
             f"summary {key}",
             theirs,
             torch.tensor(summary[key], dtype=theirs.dtype),
@@ -776,12 +730,6 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Compare against measurements already under --out.",
     )
-
-
-def _ordered(bits: Tensor) -> Tensor:
-    """Map float bit patterns to int64s that increase with the float's value."""
-    wide = bits.to(torch.int64)
-    return torch.where(wide < 0, torch.iinfo(bits.dtype).min - wide, wide)
 
 
 def _copy(theirs: Mapping[str, Tensor], model: nn.Module) -> None:

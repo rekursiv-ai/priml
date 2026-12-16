@@ -319,38 +319,6 @@ def test_the_integration_reports_only_what_differs(
     ]
 
 
-def test_compare_reports_shape_dtype_values_and_ulps() -> None:
-    a = torch.zeros(2, 3)
-    assert zoology_parity.compare("x", a, a.clone()) is None
-    assert (
-        zoology_parity.compare("x", a, torch.zeros(3, 2)) == "x: SHAPE (2, 3) vs (3, 2)"
-    )
-    assert zoology_parity.compare("x", a, a.double()) == (
-        "x: DTYPE torch.float32 vs torch.float64"
-    )
-    b = a.clone()
-    b[1, 2] = torch.nextafter(torch.tensor(0.0), torch.tensor(1.0)) * 3
-    assert zoology_parity.compare("x", a, b) == (
-        "x: DIFFERS in 1 of 6, first at flat 5: theirs 0.0 ours 4.203895392974451e-45, "
-        "max_ulp=3"
-    )
-    assert (
-        zoology_parity.ulps(
-            torch.ones(2, dtype=torch.int64),
-            torch.zeros(2, dtype=torch.int64),
-        )
-        == "n/a"
-    )
-    negative = torch.tensor([-0.0, 1.0], dtype=torch.float64)
-    assert (
-        zoology_parity.ulps(negative, torch.tensor([0.0, 1.0], dtype=torch.float64))
-        == 0
-    )
-    assert zoology_parity.compare("t", torch.tensor([True]), torch.tensor([False])) == (
-        "t: DIFFERS in 1 of 1, first at flat 0: theirs True ours False, max_ulp=n/a"
-    )
-
-
 def test_the_name_map_covers_our_model_in_order() -> None:
     model = tiny_model().make()
     mapping = zoology_parity.name_map(LAYERS)

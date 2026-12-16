@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING, ClassVar, Final, overload, override
+from typing import TYPE_CHECKING, ClassVar, Final, cast, overload, override
 
 import math
 
@@ -14,11 +14,12 @@ import pytest
 import torch
 
 from priml.loss.gan import AdversarialLoss
+from priml.testing.devices import assert_forward_placed
 from priml.timer import CheckpointableStepTimer
 from priml.train.parallelism import NoParallel
 from priml.train.profiler import PhaseTimer
 from priml.train.train_step import TrainStep
-from priml.train.train_step_gan import GANTrainStep, NoiseToMedia
+from priml.train.train_step_gan import GANTrainStep, MediaCritic, NoiseToMedia
 
 
 if TYPE_CHECKING:
@@ -406,6 +407,21 @@ def test_default_generator_shape_mismatch_raises() -> None:
             media=torch.randn(BATCH, 3, HEIGHT, WIDTH),
             noise=torch.randn(BATCH, LATENT),
         )
+
+
+def test_default_models_are_placed() -> None:
+    """Both lazy layers materialize in one host forward, then move with the model."""
+    noise = torch.randn(BATCH, LATENT)
+    generator = NoiseToMedia.Config(media_shape=(3, HEIGHT, WIDTH)).make()
+    media = generator(noise)
+    critic = MediaCritic.Config().make()
+    assert critic(media=media).shape == (BATCH, 1)
+    assert_forward_placed(generator, noise)
+    assert_forward_placed(critic, media.detach(), _critique)
+
+
+def _critique(module: nn.Module, media: Tensor) -> Tensor:
+    return cast(MediaCritic, module)(media=media)
 
 
 def test_sub_steps_on_different_devices_are_rejected() -> None:

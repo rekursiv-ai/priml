@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, Self, cast, override
 
@@ -67,20 +67,13 @@ else:
 logger = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class TrainedFamily:
-    """The averaged out-of-fold artifact; the selected states are in ``checkpoints.json``."""
-
-    oof: Path
-
-
 def train_family(
     family: Family.Config,
     *,
     raw: Mapping[str, RawWell],
     output_directory: Path,
     budget: WallBudget | None = None,
-) -> TrainedFamily:
+) -> Path:
     """Run every declared fold through its reconstructible shared loop tree.
 
     Args:
@@ -90,7 +83,8 @@ def train_family(
       budget: Optional separate experiment's cold wall allowance.
 
     Returns:
-      trained: The averaged original-row OOF file.
+      oof: The averaged original-row OOF file; the selected states are listed in
+        ``checkpoints.json``.
 
     Raises:
       ValueError: A dataset directory or a nonempty validation fold is missing.
@@ -185,7 +179,7 @@ def train_family(
         torch.save(step.model.state_dict(), output_directory / filename)
         checkpoints.append(filename)
         if loop.fold_data.validation is None:
-            raise ValueError("Expected loop.fold_data.validation is not None.")
+            raise ValueError("Native OOF training requires validation observations.")
         # The selected state, not the EMA shadow ``predict`` falls back to.
         prediction, metadata = step.predict(loop.fold_data.validation, model=step.model)
         tables.append(
@@ -215,7 +209,7 @@ def train_family(
     write_table(path, oof)
     (output_directory / "checkpoints.json").write_text(json_dumps(checkpoints))
     (output_directory / "folds.json").write_text(json_dumps(summaries, indent=2))
-    return TrainedFamily(oof=path)
+    return path
 
 
 def fold_settings(
@@ -549,10 +543,10 @@ class NativeFamilyRunner:
         """
         if family.dataset_directory is None:
             raise ValueError("A native family requires its dataset directory.")
-        output_directory.mkdir(parents=True, exist_ok=False)
+        output_directory.mkdir(parents=True)
         configuration = output_directory / "family.json"
         configuration.write_text(json_dumps(family, indent=2))
-        trained = train_family(
+        oof = train_family(
             family,
             raw=load_split(family.dataset_directory / "train"),
             output_directory=output_directory,
@@ -562,7 +556,7 @@ class NativeFamilyRunner:
             configuration=configuration,
             directory=output_directory,
         )
-        return FamilyArtifacts(oof=trained.oof, test=test)
+        return FamilyArtifacts(oof=oof, test=test)
 
 
 class WellboreStudy:

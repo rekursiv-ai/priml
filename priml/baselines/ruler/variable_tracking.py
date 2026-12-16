@@ -19,7 +19,7 @@ Randomness is theirs, draw for draw: one ``random.stream(seed)`` and one
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
 import string
 
@@ -37,18 +37,12 @@ from priml.baselines.ruler.generation import (
     stream,
 )
 from priml.baselines.ruler.metrics import Metric, string_match_all
+from priml.baselines.ruler.niah import NOISE
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from random import Random
-
-
-NOISE: Final = (
-    "The grass is green. The sky is blue. The sun is yellow. Here we go. There "
-    "and back again."
-)
-"""One noise line."""
 
 
 class VariableTracking:

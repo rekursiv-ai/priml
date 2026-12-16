@@ -22,12 +22,7 @@ from torch import Tensor, nn
 from torch.nn import functional
 
 from priml.math.custom_types import TensorFn
-from priml.model.custom_types import (
-    ActivationFn,
-    ChannelsIn,
-    ChannelsOut,
-    propagate_attr,
-)
+from priml.model.custom_types import ChannelsIn, ChannelsOut, propagate_attr
 from priml.model.init import InitFn, call_init
 from priml.model.swiglu import relu
 
@@ -106,7 +101,7 @@ class BasicBlock(nn.Module):
         stride: int = 1
         """Stride of the first convolution and of the projection shortcut."""
 
-        activation: ActivationFn = relu
+        activation: TensorFn = relu
         """Activation after the first normalization and after the sum."""
 
         norm: NormFn = nn.BatchNorm2d
@@ -139,9 +134,7 @@ class BasicBlock(nn.Module):
             bias=False,
         )
         self.norm2 = config.norm(config.channels_out)
-        # Before the shortcut, as upstream registers it: an activation with
-        # parameters draws its initialization in this position.
-        self.act = built_activation(config.activation)
+        self.act = config.activation
         self.shortcut = (
             nn.Sequential(
                 nn.Conv2d(
@@ -190,7 +183,7 @@ class ResNet(nn.Module):
         network order, to set what depends on a block's place in the network
         (stochastic depth's survival)."""
 
-        activation: ActivationFn = relu
+        activation: TensorFn = relu
         """Activation of the stem and, pushed down, of every block."""
 
         norm: NormFn = nn.BatchNorm2d
@@ -211,24 +204,20 @@ class ResNet(nn.Module):
         init: ModelInitFn = keep_initialization
         """Runs on the built network after the per-tensor initializers."""
 
-        @override
-        def finalize(self) -> Self:
-            if len(self.blocks_per_stage) != len(self.channels_hidden):
-                raise ValueError(
-                    f"{len(self.blocks_per_stage)} stage depths for "
-                    f"{len(self.channels_hidden)} stage widths.",
-                )
-            if min(self.blocks_per_stage, default=0) < 1:
-                raise ValueError(
-                    f"Every stage needs a block; got {self.blocks_per_stage}.",
-                )
-            return super().finalize()
-
         def head(self, channels_out: int) -> nn.Linear:
             """Build a linear classifier over the pooled features, ``channels_out`` wide."""
             return nn.Linear(self.channels_hidden[-1], channels_out)
 
     def __init__(self, config: Config) -> None:
+        if len(config.blocks_per_stage) != len(config.channels_hidden):
+            raise ValueError(
+                f"{len(config.blocks_per_stage)} stage depths for "
+                f"{len(config.channels_hidden)} stage widths.",
+            )
+        if min(config.blocks_per_stage, default=0) < 1:
+            raise ValueError(
+                f"Every stage needs a block; got {config.blocks_per_stage}.",
+            )
         super().__init__()
         self.stem = nn.Conv2d(
             config.channels_in,
@@ -238,7 +227,7 @@ class ResNet(nn.Module):
             bias=False,
         )
         self.norm = config.norm(config.channels_hidden[0])
-        self.act = built_activation(config.activation)
+        self.act = config.activation
         self.stages = nn.Sequential(
             *(
                 nn.Sequential(*(block.make() for block, _ in stage))
@@ -277,44 +266,6 @@ class ResNet(nn.Module):
         """Return the pooled ``(B, channels_hidden[-1])`` features the head reads."""
         x = self.stages(self.act(cast(Tensor, self.norm(self.stem(media)))))
         return cast(Tensor, self.pool(x))
-
-
-# An ``nn.Module`` activation satisfies ``TensorFn``; naming the callable type rather
-# than the union keeps ``self.act(x)`` inferring ``Tensor``.
-def built_activation(activation: ActivationFn) -> TensorFn:
-    """Build an activation from a config, or pass a callable through."""
-    if isinstance(activation, Makeable):
-        # ``Makeable`` is runtime-checkable, so isinstance erases its type
-        # parameter: ``make`` reads as returning ``object`` without the cast.
-        return cast(TensorFn, activation.make())
-    return activation
-
-
-class Activation(nn.Module):
-    """A plain activation function as a layer, so it can sit in ``nn.Sequential``."""
-
-    def __init__(self, fn: TensorFn) -> None:
-        super().__init__()
-        self.fn = fn
-
-    @override
-    def forward(self, x: Tensor) -> Tensor:
-        return self.fn(x)
-
-
-def activation_layer(activation: ActivationFn) -> nn.Module:
-    """Build one activation layer: a config's own module, or a function wrapped.
-
-    Args:
-      activation: The slot's value; a config is built afresh on every call, so
-        an activation with parameters gets its own per position.
-
-    Returns:
-      layer: The activation as a module.
-
-    """
-    built = built_activation(activation)
-    return built if isinstance(built, nn.Module) else Activation(built)
 
 
 def init_layers(

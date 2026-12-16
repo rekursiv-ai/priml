@@ -28,11 +28,11 @@ from priml.baselines.craftax.testing import (
     FakeEnv,
     assert_golden,
     digest,
+    fill_portable,
     fp32,
     host_agnostic_pipeline,
     packed_observations,
     portable_rollout,
-    portable_uniform,
     tiny_env,
     tiny_policy,
     tiny_train_step,
@@ -244,7 +244,6 @@ def test_the_learner_replays_what_the_actor_scored() -> None:
                 learner.initial_states,
                 learner.terminals[:, :HORIZON],
             )
-    # The rollout starts mid-episode: its carries are not zero.
     assert bool(learner.initial_states.any())
     assert torch.equal(decoded[..., -1], learner.values[:, :HORIZON])
 
@@ -379,7 +378,6 @@ def test_a_step_learning_from_shuffled_trajectories_resumes_exactly() -> None:
         saved = copy.deepcopy(step.state_dict())
         expected = [step.train_step()["model"]]
         expected += [p.detach().clone() for p in step.model.parameters()]
-        # The rollout keeps its bootstrap row, and the GRU's carry moved on.
         assert step.rollout.slots[0].observations.shape[0] == 3
         assert bool(step.rollout.slots[0].initial_states.any())
         step.load_state_dict(saved)
@@ -463,7 +461,7 @@ def test_exp012s_update_matches_its_golden() -> None:
     assert isinstance(step.model, ActorCriticRNN)
     with host_agnostic_pipeline():
         try:
-            _fill_portable(step.model)
+            fill_portable(step.model, seed=73)
             step.learner.begin_epoch(step, 0)
             losses, _ = step.learner(step, portable_rollout(step))
         finally:
@@ -477,22 +475,6 @@ def test_exp012s_update_matches_its_golden() -> None:
         for name, value in step.model.named_parameters()
     ]
     assert_golden(test_file=__file__, name="train_step_exp012_tiny", lines=lines)
-
-
-# The GRU's cell and heads init from ``randn``, whose bits differ by host (SLEEF's
-# ``log`` under AVX2), so the golden starts from portable draws instead.
-def _fill_portable(model: ActorCriticRNN) -> None:
-    """Overwrite every weight with ``U(+-1/sqrt(fan_in))`` drawn the same on any host."""
-    generator = torch.Generator().manual_seed(73)
-    with torch.no_grad():
-        for parameter in model.parameters():
-            parameter.copy_(
-                portable_uniform(
-                    *parameter.shape,
-                    bound=cast(float, parameter.shape[-1] ** -0.5),
-                    generator=generator,
-                ),
-            )
 
 
 # Returns the ``TorchPPO.Config.LOSS_NAMES`` terms, the total differentiable: the
@@ -550,7 +532,6 @@ def _reference_trajectory_terms(
 ) -> Tensor:
     """Return :func:`_reference_terms` of ``agents``' trajectories, replayed by hand."""
     decoded = _replay_by_hand(policy, rollout, agents)
-    # The sampler's mask, as the learner applies it; an all-legal one changes nothing.
     logits = torch.where(
         rollout.action_mask[agents, :HORIZON].flatten(0, 1) != 0,
         decoded[:, :-1],

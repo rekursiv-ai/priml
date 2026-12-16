@@ -7,14 +7,16 @@ import pytest
 import torch
 
 from priml.baselines.craftax.game.state import OBS_COLS
-from priml.baselines.craftax.world_model.attention import VarlenAttention
-from priml.baselines.craftax.world_model.batch import PackedBatch, Segment, pack_windows
+from priml.baselines.craftax.world_model.batch import pack_windows
 from priml.baselines.craftax.world_model.grid_encoder import GridConvEncoder
-from priml.baselines.craftax.world_model.model import DecoderBlock, WorldModel
-from priml.baselines.craftax.world_model.schema import FrameSchema, craftax_schema
+from priml.baselines.craftax.world_model.model import WorldModel
+from priml.baselines.craftax.world_model.schema import craftax_schema
+from priml.baselines.craftax.world_model.testing import (
+    random_segment,
+    shrink_global,
+    shrink_local,
+)
 from priml.cost import cost
-from priml.model.swiglu import SwiGLU
-from priml.model.transformer.block import TransformerBlock
 from priml.testing.devices import assert_forward_placed
 
 
@@ -28,10 +30,7 @@ def test_encoder_maps_slots_to_pooled_and_per_slot_memory() -> None:
 
 
 def test_board_slot_is_its_observation_grid_cell() -> None:
-    # A frame's cells are the packed observation's (replay_test), which the game
-    # lays out row-major: slot 10 is row 0, column 10.
     row, column = divmod(10, OBS_COLS)
-    # One 3 x 3 block: perturbing a cell moves only its grid neighbours' memory.
     encoder = _encoder(num_blocks=1, kernel_size=3)
     slots = torch.randn(150, 16)
     _, before = encoder(slots)
@@ -129,7 +128,6 @@ def test_the_encoder_computes_its_documented_stages() -> None:
         normed = aux * (aux.square().mean(-1, keepdim=True) + 0.5).rsqrt()
         gate, value = (normed * weights["aux.norm"] @ weights["aux.up"].T).chunk(2, -1)
         aux = aux + (gate * torch.sigmoid(gate) * value) @ weights["aux.down"].T
-        # Per block: 10 scales, then 10 shifts.
         film = (aux.mean(1) @ weights["film"].T).split(10, dim=1)
         board = x[:, :6]
         for index in range(2):
@@ -185,11 +183,17 @@ def test_the_encoder_is_placed_and_traces() -> None:
 
 
 def test_world_model_trains_and_reloads_with_a_grid_encoder() -> None:
-    config = _tiny_world_model_config()
+    config = WorldModel.Config(
+        encoder=GridConvEncoder.Config(channels_in=16, channels_hidden=8, num_heads=4),
+    )
+    config.decoder.channels_in = 16
+    shrink_local(config.decoder.stack, layers=1)
+    shrink_global(config.transformer, layers=1)
     torch.manual_seed(0)
     model = config.make()
     assert isinstance(model.encoder, GridConvEncoder)
-    loss = model(_batch()).loss
+    segment = random_segment(craftax_schema(), 4, seed=0)
+    loss = model(pack_windows([[segment]], t_g=16, s_max=1)).loss
     loss.backward()
     assert loss.isfinite()
     grads = {n: p.grad for n, p in model.named_parameters() if n.startswith("encoder.")}
@@ -216,65 +220,6 @@ def _encoder(*, num_blocks: int = 2, kernel_size: int = 7) -> GridConvEncoder:
         num_heads=4,
     )
     return config.make()
-
-
-def _tiny_world_model_config() -> WorldModel.Config:
-    config = WorldModel.Config(
-        encoder=GridConvEncoder.Config(channels_in=16, channels_hidden=8, num_heads=4),
-    )
-    config.decoder.channels_in = 16
-    config.decoder.stack.num_layers = 1
-    block = config.decoder.stack.block
-    assert isinstance(block, DecoderBlock.Config)
-    assert isinstance(block.ffn, SwiGLU.Config)
-    block.ffn.channels_hidden = 32
-    config.transformer.channels_in = 36
-    config.transformer.num_layers = 1
-    block = config.transformer.block
-    assert isinstance(block, TransformerBlock.Config)
-    assert isinstance(block.attn, VarlenAttention.Config)
-    assert isinstance(block.ffn, SwiGLU.Config)
-    block.attn.channels_head = 4
-    block.ffn.channels_hidden = 48
-    return config
-
-
-def _batch() -> PackedBatch:
-    segment = _random_segment(craftax_schema(), 4, seed=0)
-    return pack_windows([[segment]], t_g=16, s_max=1)
-
-
-def _random_segment(schema: FrameSchema, decisions: int, *, seed: int) -> Segment:
-    """Return valid random tokens: a frame per decision, plus the next."""
-    generator = torch.Generator().manual_seed(seed)
-    frames = decisions + 1
-    cells = torch.stack(
-        [
-            torch.randint(
-                0,
-                field.valid,
-                (frames, schema.cell_slots),
-                generator=generator,
-            )
-            for field in schema.cell_fields
-        ],
-        dim=-1,
-    )
-    aux = torch.stack(
-        [
-            torch.randint(low - 155, high - 154, (frames,), generator=generator)
-            for low, high in schema.scalar_ranges
-        ],
-        dim=-1,
-    )
-    return Segment(
-        cells=cells.to(torch.uint8),
-        aux=aux.to(torch.int16),
-        actions=torch.randint(0, 43, (decisions,), generator=generator).to(torch.uint8),
-        reward=torch.randint(-1, 4, (decisions,), generator=generator).to(torch.int16),
-        done=torch.zeros(decisions, dtype=torch.bool),
-        starts_episode=True,
-    )
 
 
 if __name__ == "__main__":

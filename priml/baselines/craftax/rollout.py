@@ -964,7 +964,7 @@ class StepGraph:
         features = None
         if self.feature is not None:
             if storage.features is None:
-                raise ValueError("Expected storage.features is not None.")
+                raise ValueError("The step has a feature, but its slot stores none.")
             features = self.feature(
                 self.uploaded_observations,
                 self.uploaded_terminals,
@@ -1197,7 +1197,7 @@ class StepGraph:
         if saving is None or saving.histories is None:
             return
         if self.feature is None:
-            raise ValueError("Expected self.feature is not None.")
+            raise ValueError("Saving feature histories needs the step's feature.")
         self.feature.save_history(
             saving.histories,
             torch.where(self.uploaded_saves >= 0, self.uploaded_saves, saving.dumps),

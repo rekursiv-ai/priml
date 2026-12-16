@@ -140,7 +140,6 @@ def light_levels_libm(timesteps: Iterable[int]) -> NDArray[np.float32]:
     """
     libm = _libm()
     values: list[np.float32] = []
-    # One libm call per value (module docstring).
     for timestep in timesteps:
         day = libm.fmodf(np.float32(timestep) / np.float32(DAY_LENGTH), 1.0)
         progress = np.float32(day) + np.float32(0.3)

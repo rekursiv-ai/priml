@@ -26,6 +26,9 @@ type Inputs = tuple[float | np.ndarray, ...]
 NODES: Final = 5
 """Nodes, keys, or points per input."""
 
+TIE_SEEDS: Final = 8
+"""Tie-laden inputs per algorithm in the ties proof."""
+
 
 def _keys(rng: np.random.RandomState) -> np.ndarray:
     return rng.randint(3, size=NODES).astype(np.float64)

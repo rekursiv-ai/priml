@@ -27,7 +27,6 @@ def test_top_k_keeps_the_largest_magnitudes_and_at_least_one() -> None:
         top_k(grad, name="w", ratio=0.34),
         torch.tensor([[0.0, -3.0, 0.0], [2.0, 0.0, 0.0]]),
     )
-    # 6 * 0.01 rounds down to zero, so the floor of one entry applies.
     assert torch.equal(
         top_k(grad, name="w", ratio=0.01),
         torch.tensor([[0.0, -3.0, 0.0], [0.0, 0.0, 0.0]]),
@@ -90,7 +89,7 @@ def test_error_feedback_weights_the_residual_by_beta() -> None:
     config.compressor = PartialConfig(top_k, ratio=0.5)
     config.beta = 0.5
     feedback = config.make()
-    _ = feedback(torch.tensor([3.0, 2.0]), name="w")
+    feedback(torch.tensor([3.0, 2.0]), name="w")
     assert torch.equal(
         feedback(torch.tensor([0.0, 0.0]), name="w"),
         torch.tensor([0.0, 1.0]),

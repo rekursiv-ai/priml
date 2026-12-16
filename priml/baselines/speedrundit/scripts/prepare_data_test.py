@@ -6,9 +6,10 @@ from dataclasses import field
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Final, cast, override
+from typing import Final, override
 from unittest.mock import Mock
 
+import hashlib
 import shutil
 
 from configgle import Fig, Makeable
@@ -21,10 +22,10 @@ import pytest
 import torch
 
 from priml.baselines.speedrundit.corpus import (
+    CODEC_TABLE,
     RECEIPT,
     CorpusMismatchError,
     save_stored,
-    table_path,
 )
 from priml.baselines.speedrundit.data import PairedImageLatentDataset
 from priml.baselines.speedrundit.latent_codec import FloatCodec, ScalarTableCodec
@@ -95,11 +96,7 @@ def test_center_crop_floors_odd_center_offsets(
 
 def test_images_are_center_cropped_to_the_autoencoder_size(tmp_path: Path) -> None:
     config = _source(tmp_path)
-    _ = prepare_data.prepare(
-        config,
-        imagenet=_imagenet(tmp_path, count=1),
-        device="cpu",
-    )
+    prepare_data.prepare(config, imagenet=_imagenet(tmp_path, count=1), device="cpu")
     with Image.open(Path(config.working_dir) / "images/00000/img00000000.png") as image:
         assert image.size == (_SIZE, _SIZE)
 
@@ -107,30 +104,26 @@ def test_images_are_center_cropped_to_the_autoencoder_size(tmp_path: Path) -> No
 def test_a_rerun_keeps_what_is_already_encoded(tmp_path: Path) -> None:
     raw = _imagenet(tmp_path, count=2)
     config = _source(tmp_path)
-    _ = prepare_data.prepare(config, imagenet=raw, device="cpu")
-    _ = prepare_data.prepare(config, imagenet=raw, device="cpu")
+    prepare_data.prepare(config, imagenet=raw, device="cpu")
+    prepare_data.prepare(config, imagenet=raw, device="cpu")
     encoding = from_plain(_receipt(config)["details"], dict[str, object])["encoding"]
     assert from_plain(encoding, dict[str, object])["newly_encoded"] == 0
 
 
 def test_a_second_corpus_reuses_the_shared_images(tmp_path: Path) -> None:
     raw = _imagenet(tmp_path, count=2)
-    _ = prepare_data.prepare(_source(tmp_path), imagenet=raw, device="cpu")
+    prepare_data.prepare(_source(tmp_path), imagenet=raw, device="cpu")
     image = tmp_path / "corpus/images/00000/img00000001.png"
     before = image.stat().st_mtime_ns
     other = _source(tmp_path, latent_subdir="other")
-    _ = prepare_data.prepare(other, imagenet=raw, device="cpu")
+    prepare_data.prepare(other, imagenet=raw, device="cpu")
     assert image.stat().st_mtime_ns == before
     assert len(other.make()) == 2
 
 
 def test_receipt_records_the_producers_and_error(tmp_path: Path) -> None:
     config = _source(tmp_path)
-    _ = prepare_data.prepare(
-        config,
-        imagenet=_imagenet(tmp_path, count=2),
-        device="cpu",
-    )
+    prepare_data.prepare(config, imagenet=_imagenet(tmp_path, count=2), device="cpu")
     receipt = _receipt(config)
     identity = from_plain(receipt["identity"], dict[str, object])
     autoencoder = from_plain(identity["autoencoder"], dict[str, object])
@@ -144,12 +137,8 @@ def test_receipt_records_the_producers_and_error(tmp_path: Path) -> None:
 
 def test_fitted_codec_writes_its_table_before_the_latents(tmp_path: Path) -> None:
     config = _source(tmp_path, codec=ScalarTableCodec.Config(num_fit_images=2))
-    _ = prepare_data.prepare(
-        config,
-        imagenet=_imagenet(tmp_path, count=3),
-        device="cpu",
-    )
-    assert table_path(Path(config.working_dir) / "vae-in").is_file()
+    prepare_data.prepare(config, imagenet=_imagenet(tmp_path, count=3), device="cpu")
+    assert (Path(config.working_dir) / "vae-in" / CODEC_TABLE).is_file()
     latent = config.make()[0]["latent"]
     assert latent.dtype == torch.float32
 
@@ -165,11 +154,11 @@ def test_a_table_left_without_a_receipt_is_refitted_for_its_new_producer(
         scoped.setattr(prepare_data, "write_receipt", _interrupted)
         with pytest.raises(OSError, match="interrupted"):
             prepare_data.prepare(config, imagenet=raw, device="cpu")
-    directory = Path(config.working_dir) / config.latent_subdir
-    orphan = table_path(directory).read_bytes()
+    table = Path(config.working_dir) / config.latent_subdir / CODEC_TABLE
+    orphan = table.read_bytes()
     config.sample = False
-    _ = prepare_data.prepare(config, imagenet=raw, device="cpu")
-    assert table_path(directory).read_bytes() != orphan
+    prepare_data.prepare(config, imagenet=raw, device="cpu")
+    assert table.read_bytes() != orphan
     assert len(config.make()) == 3
 
 
@@ -184,15 +173,15 @@ def test_an_interrupted_preparation_never_loads_as_a_finished_corpus(
 ) -> None:
     raw = _imagenet(tmp_path, count=6)
     config = _source(tmp_path)
-    _ = prepare_data.prepare(config, imagenet=raw, device="cpu", limit=2)
+    prepare_data.prepare(config, imagenet=raw, device="cpu", limit=2)
     saves: list[Path] = []
     with monkeypatch.context() as scoped:
         scoped.setattr(prepare_data, "save_stored", partial(_save_twice, saves=saves))
         with pytest.raises(OSError, match="interrupted"):
             prepare_data.prepare(config, imagenet=raw, device="cpu", batch_size=2)
     with pytest.raises(CorpusMismatchError, match="unfinished"):
-        _ = config.make()
-    _ = prepare_data.prepare(config, imagenet=raw, device="cpu", batch_size=2)
+        config.make()
+    prepare_data.prepare(config, imagenet=raw, device="cpu", batch_size=2)
     assert len(config.make()) == 6
 
 
@@ -235,10 +224,10 @@ def test_a_limited_run_fits_the_table_on_the_whole_source(tmp_path: Path) -> Non
     codec = ScalarTableCodec.Config(num_fit_images=4)
     limited = _source(tmp_path / "limited", codec=codec)
     full = _source(tmp_path / "full", codec=codec.copy_tree())
-    _ = prepare_data.prepare(limited, imagenet=raw, device="cpu", limit=1)
-    _ = prepare_data.prepare(full, imagenet=raw, device="cpu")
+    prepare_data.prepare(limited, imagenet=raw, device="cpu", limit=1)
+    prepare_data.prepare(full, imagenet=raw, device="cpu")
     tables = [
-        table_path(Path(c.working_dir) / c.latent_subdir).read_bytes()
+        (Path(c.working_dir) / c.latent_subdir / CODEC_TABLE).read_bytes()
         for c in (limited, full)
     ]
     assert tables[0] == tables[1]
@@ -247,9 +236,9 @@ def test_a_limited_run_fits_the_table_on_the_whole_source(tmp_path: Path) -> Non
 def test_a_rerun_keeps_the_fit_record(tmp_path: Path) -> None:
     raw = _imagenet(tmp_path, count=3)
     config = _source(tmp_path, codec=ScalarTableCodec.Config(num_fit_images=2))
-    _ = prepare_data.prepare(config, imagenet=raw, device="cpu")
+    prepare_data.prepare(config, imagenet=raw, device="cpu")
     fit = from_plain(_receipt(config)["details"], dict[str, object])["fit"]
-    _ = prepare_data.prepare(config, imagenet=raw, device="cpu")
+    prepare_data.prepare(config, imagenet=raw, device="cpu")
     assert from_plain(_receipt(config)["details"], dict[str, object])["fit"] == fit
     assert from_plain(fit, dict[str, object])["num_images"] == 2
 
@@ -296,10 +285,26 @@ def test_fit_sample_reaches_across_the_synset_sorted_order() -> None:
 def test_receipt_only_admits_an_existing_reg_corpus(tmp_path: Path) -> None:
     raw = _imagenet(tmp_path, count=2)
     config = _source(tmp_path)
-    _ = prepare_data.prepare(config, imagenet=raw, device="cpu")
+    prepare_data.prepare(config, imagenet=raw, device="cpu")
     (Path(config.working_dir) / "vae-in" / RECEIPT).unlink()
     assert prepare_data.record_receipt(config) == 2
     assert len(config.make()) == 2
+
+
+def test_receipt_only_pins_a_fitted_table_and_marks_the_corpus_unverified(
+    tmp_path: Path,
+) -> None:
+    config = _source(tmp_path, codec=ScalarTableCodec.Config(num_fit_images=2))
+    prepare_data.prepare(config, imagenet=_imagenet(tmp_path, count=3), device="cpu")
+    latent_dir = Path(config.working_dir) / config.latent_subdir
+    (latent_dir / RECEIPT).unlink()
+    assert prepare_data.record_receipt(config) == 3
+    receipt = _receipt(config)
+    assert receipt["details"] == {"provenance": "imported, unverified", "latents": 3}
+    identity = from_plain(receipt["identity"], dict[str, dict[str, object]])
+    table = (latent_dir / CODEC_TABLE).read_bytes()
+    assert identity["codec"]["table_sha256"] == hashlib.sha256(table).hexdigest()
+    assert prepare_data.record_receipt(config) == 3
 
 
 def test_rerun_refuses_to_relabel_another_producers_bytes(tmp_path: Path) -> None:
@@ -316,11 +321,7 @@ def test_rerun_refuses_to_relabel_another_producers_bytes(tmp_path: Path) -> Non
 
 def test_receipt_only_never_replaces_a_receipt(tmp_path: Path) -> None:
     config = _source(tmp_path)
-    _ = prepare_data.prepare(
-        config,
-        imagenet=_imagenet(tmp_path, count=2),
-        device="cpu",
-    )
+    prepare_data.prepare(config, imagenet=_imagenet(tmp_path, count=2), device="cpu")
     receipt = Path(config.working_dir) / config.latent_subdir / RECEIPT
     before = receipt.read_bytes()
     config.codec = FloatCodec.Config(dtype=torch.float16)
@@ -343,8 +344,8 @@ def test_rerun_refuses_changed_encoding_seed(tmp_path: Path) -> None:
 def test_resume_ignores_device_and_an_unseeded_batch_size(tmp_path: Path) -> None:
     raw = _imagenet(tmp_path, count=3)
     config = _source(tmp_path)
-    _ = prepare_data.prepare(config, imagenet=raw, device="cpu", batch_size=2, limit=1)
-    _ = prepare_data.prepare(config, imagenet=raw, device="cpu:0", batch_size=3)
+    prepare_data.prepare(config, imagenet=raw, device="cpu", batch_size=2, limit=1)
+    prepare_data.prepare(config, imagenet=raw, device="cpu:0", batch_size=3)
     assert len(config.make()) == 3
 
 
@@ -370,7 +371,7 @@ def test_shared_images_accept_the_same_source_at_another_path(tmp_path: Path) ->
 def test_crops_that_record_no_source_are_refused_until_adopted(tmp_path: Path) -> None:
     raw = _imagenet(tmp_path, count=2)
     config = _source(tmp_path)
-    _ = prepare_data.prepare(config, imagenet=raw, device="cpu")
+    prepare_data.prepare(config, imagenet=raw, device="cpu")
     (Path(config.working_dir) / "images" / prepare_data.IMAGE_SOURCE).unlink()
     other = _source(tmp_path, latent_subdir="other")
     with pytest.raises(CorpusMismatchError, match="record no source"):
@@ -399,7 +400,7 @@ def test_non_finite_encoder_output_is_refused_before_coding(
             imagenet=_imagenet(tmp_path, count=1),
             device="cpu",
         )
-    assert not table_path(Path(config.working_dir) / config.latent_subdir).exists()
+    assert not (Path(config.working_dir) / config.latent_subdir / CODEC_TABLE).exists()
 
 
 def _non_finite_encode(model: nn.Module, images: Tensor) -> PointMass:
@@ -454,7 +455,7 @@ def test_an_unseeded_resume_encodes_with_the_same_random_weights(
     resumed.autoencoder = full.autoencoder.copy_tree()
     prepare_data.prepare(full, imagenet=raw, device="cpu", batch_size=1)
     prepare_data.prepare(resumed, imagenet=raw, device="cpu", batch_size=1, limit=1)
-    _ = torch.rand(1)
+    torch.rand(1)
     prepare_data.prepare(resumed, imagenet=raw, device="cpu", batch_size=1)
     assert torch.equal(full.make()[1]["latent"], resumed.make()[1]["latent"])
 
@@ -465,10 +466,10 @@ def test_resume_keeps_latents_already_saved_in_a_reencoded_window(
     """Every save renames a new file into place, so a rewrite changes the inode."""
     raw = _imagenet(tmp_path, count=2)
     config = _source(tmp_path)
-    _ = prepare_data.prepare(config, imagenet=raw, device="cpu", batch_size=2, limit=1)
+    prepare_data.prepare(config, imagenet=raw, device="cpu", batch_size=2, limit=1)
     latent = Path(config.working_dir) / config.latent_subdir / "00000"
     before = (latent / "img-latents-00000000.npy").stat().st_ino
-    _ = prepare_data.prepare(config, imagenet=raw, device="cpu", batch_size=2)
+    prepare_data.prepare(config, imagenet=raw, device="cpu", batch_size=2)
     assert (latent / "img-latents-00000000.npy").stat().st_ino == before
     assert (latent / "img-latents-00000001.npy").is_file()
 
@@ -484,7 +485,7 @@ def test_main_requires_a_source_unless_recording_a_receipt(
 ) -> None:
     monkeypatch.setattr("sys.argv", ["prepare_data", "--experiment", "exp000"])
     with pytest.raises(SystemExit):
-        _ = prepare_data.main()
+        prepare_data.main()
 
 
 def test_main_hands_the_experiment_corpus_to_the_preparer(
@@ -513,7 +514,6 @@ def test_main_hands_the_experiment_corpus_to_the_preparer(
     config, source = called[0]
     assert source == raw
     assert Path(config.working_dir) == tmp_path / "c"
-    assert cast(object, config.autoencoder) is not None
 
 
 def test_main_refuses_a_partial_imagenet_before_preparing(
@@ -531,7 +531,7 @@ def test_main_refuses_a_partial_imagenet_before_preparing(
     )
 
     with pytest.raises(ValueError, match="1 are missing and 1 are unexpected"):
-        _ = prepare_data.main()
+        prepare_data.main()
     prepare.assert_not_called()
 
 
@@ -549,7 +549,7 @@ def test_main_refuses_a_corpus_directory_over_its_source(
     )
 
     with pytest.raises(ValueError, match="aliases protected input"):
-        _ = prepare_data.main()
+        prepare_data.main()
     prepare.assert_not_called()
     assert list(raw.iterdir()) == []
 
@@ -649,7 +649,7 @@ def test_main_help_keeps_every_description_line(
     monkeypatch.setattr("sys.argv", ["prepare_data", "--help"])
 
     with pytest.raises(SystemExit):
-        _ = prepare_data.main()
+        prepare_data.main()
 
     assert "first line\nsecond line\n" in capsys.readouterr().out
 

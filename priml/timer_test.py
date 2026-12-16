@@ -87,11 +87,11 @@ def test_exiting_a_closed_timer_reports_its_invalid_state() -> None:
 
     with pytest.raises(
         ValueError,
-        match=re.escape("Expected self._started is not None."),
+        match=re.escape("This timer was exited without being entered."),
     ) as error:
         timer.__exit__(None, None, None)
 
-    assert str(error.value) == "Expected self._started is not None."
+    assert str(error.value) == "This timer was exited without being entered."
 
 
 def test_a_timer_is_saved_closed() -> None:

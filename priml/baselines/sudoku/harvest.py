@@ -53,6 +53,7 @@ groups (one 16-view eval batch = 8 groups x 2 views).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 from functools import partial
@@ -67,16 +68,18 @@ import zipfile
 from configgle import Fig
 from torch import Tensor
 from tqdm import tqdm
-from treekle import from_plain
 
 import numpy as np
 import torch
 
 from priml.baselines.sudoku.latent_recursion import LatentRecursion
 from priml.baselines.sudoku.puzzle_data import load_puzzle_dataset
-from priml.baselines.sudoku.rollout import LearnedCheckpointRollout
+from priml.baselines.sudoku.rollout import (
+    LearnedCheckpointRollout,
+    learned_checkpoint_rollout_rows,
+)
 from priml.baselines.sudoku.runner import file_sha256, load_eval_weights, open_npz
-from priml.baselines.sudoku.search import select_pin_candidates
+from priml.baselines.sudoku.search import expand_pin_tree
 from priml.paths import resolve_working_dir
 from priml.runtime import get_device
 
@@ -259,7 +262,7 @@ def select_harvest_views(
             )
         generator = torch.Generator().manual_seed(seed + group * 1_000_003)
         selected = torch.randperm(view_count, generator=generator)[:views_per_group]
-        for view in from_plain(selected.tolist(), list[int]):
+        for view in cast(Sequence[int], selected.tolist()):
             flat_ids.append(group_start + view)
             group_ids.append(group)
             view_ids.append(view)
@@ -372,87 +375,6 @@ def make_random_unstuck_starts(
         start_index=torch.tensor(start_indices, device=device, dtype=torch.int64),
         start_seed=torch.tensor(start_seeds, device=device, dtype=torch.int64),
         corruption_strength=torch.tensor(strengths, device=device, dtype=torch.int64),
-    )
-
-
-def checkpoint_rollout_from_state(  # noqa: PLR0917 -- The public rollout protocol requires these positional state components.
-    model: LatentRecursion,
-    step_kwargs: dict[str, Tensor],
-    max_steps: int,
-    input_ids: Tensor,
-    initial_feedback: Tensor,
-    rows: Tensor,
-    *,
-    checkpoints: tuple[int, ...],
-) -> LearnedCheckpointRollout:
-    """Run fixed ACT checkpoints from an explicit input and feedback state.
-
-    Generalizes
-    :func:`~learned_checkpoint_rollout_rows`
-    with a separate initial feedback grid -- the replay unit of every harvest
-    row: roots and HPS nodes pass their board as both arguments; unstuck
-    starts pass the ORIGINAL board with the corrupted state as feedback.
-    Given cells always override the feedback.
-
-    Args:
-      model: The TRM (eval mode, weights already swapped).
-      step_kwargs: Full-batch model kwargs, gathered here by ``rows``.
-      max_steps: Number of ACT steps to run for every row.
-      input_ids: ``[N, G]`` input token boards.
-      initial_feedback: ``[N, G]`` first-step feedback grids.
-      rows: ``[N]`` original batch row per rollout row.
-      checkpoints: Strictly increasing one-indexed ACT steps to retain.
-
-    Returns:
-      rollout: Final logits and checkpoint-aligned q scores and grids.
-
-    Raises:
-      ValueError: Shapes disagree or checkpoints are invalid.
-
-    """
-    if input_ids.shape != initial_feedback.shape or input_ids.ndim != 2:
-        raise ValueError("input ids and initial feedback must be aligned grids.")
-    if rows.shape != (input_ids.shape[0],):
-        raise ValueError("rows must name one source puzzle per rollout row.")
-    if (
-        not checkpoints
-        or tuple(sorted(set(checkpoints))) != checkpoints
-        or checkpoints[0] < 1
-        or checkpoints[-1] > max_steps
-    ):
-        raise ValueError(f"checkpoints {checkpoints} must lie in 1..{max_steps}.")
-    puzzle_identifiers = step_kwargs.get("puzzle_identifiers")
-    if puzzle_identifiers is not None:
-        puzzle_identifiers = puzzle_identifiers[rows]
-    z_slow, z_fast = model.init_z(input_ids.shape[0])
-    given = (input_ids >= 2) & (input_ids <= 10)
-    feedback = torch.where(given, input_ids, initial_feedback)
-    q_scores: list[Tensor] = []
-    predictions: list[Tensor] = []
-    out: dict[str, Tensor] = {}
-    checkpoint_index = 0
-    for step in range(1, max_steps + 1):
-        out = model.act_step(
-            input_ids,
-            z_slow,
-            z_fast,
-            puzzle_identifiers=puzzle_identifiers,
-            feedback_ids=feedback,
-        )
-        z_slow = out["z_slow"]
-        z_fast = out["z_fast"]
-        decoded = out["logits"].argmax(dim=-1)
-        feedback = torch.where(given, input_ids, decoded)
-        if step == checkpoints[checkpoint_index]:
-            q_scores.append(out["q_halt"].float().clone())
-            predictions.append(decoded.clone())
-            checkpoint_index += 1
-            if checkpoint_index == len(checkpoints):
-                checkpoint_index = -1
-    return LearnedCheckpointRollout(
-        logits=out["logits"],
-        q_scores=torch.stack(q_scores, dim=1),
-        predictions=torch.stack(predictions, dim=1),
     )
 
 
@@ -698,8 +620,8 @@ class Harvest:
                 np.unique(arrays["source_kind"], return_counts=True),
             )
             for kind, count in zip(
-                from_plain(cast("object", kinds.tolist()), list[int]),
-                from_plain(cast("object", counts.tolist()), list[int]),
+                cast(Sequence[int], kinds.tolist()),
+                cast(Sequence[int], counts.tolist()),
                 strict=True,
             ):
                 source_counts[kind] = source_counts.get(kind, 0) + count
@@ -772,15 +694,15 @@ class Harvest:
         )
         with torch.inference_mode(), self._autocast():
             rollout = partial(
-                checkpoint_rollout_from_state,
+                learned_checkpoint_rollout_rows,
                 self.model,
                 step_kwargs,
                 cfg.max_act_steps,
                 checkpoints=cfg.checkpoints,
             )
-            root = rollout(originals, originals, torch.arange(batch, device=device))
+            root = rollout(originals, torch.arange(batch, device=device))
             trace = _exhaustive_pin_trace(
-                partial(_board_rollout, rollout),
+                rollout,
                 media=originals,
                 base_logits=root.logits,
                 active=torch.ones(batch, dtype=torch.bool, device=device),
@@ -803,8 +725,10 @@ class Harvest:
             random_parts = [
                 rollout(
                     originals[starts.puzzle_rows[lo : lo + cfg.search_max_rows]],
-                    starts.current_state[lo : lo + cfg.search_max_rows],
                     starts.puzzle_rows[lo : lo + cfg.search_max_rows],
+                    initial_feedback=starts.current_state[
+                        lo : lo + cfg.search_max_rows
+                    ],
                 )
                 for lo in range(0, starts.puzzle_rows.shape[0], cfg.search_max_rows)
             ]
@@ -931,11 +855,11 @@ class _PinTrace:
     predictions: Tensor
 
 
-# The fixed node census behind ``source_kind`` 1: the same tree the
-# search engine walks (same :func:`~select_pin_candidates` cell and digit choices), but
-# every node within ``budget`` is visited and recorded -- no early acceptance, no
-# learned-score pruning. ``node_index`` counts a puzzle's nodes in visitation order
-# (attempt-major, breadth-first).
+# The fixed node census behind ``source_kind`` 1: the search engines' tree
+# (:func:`~expand_pin_tree`) with no puzzle ever resolved, so every node within
+# ``budget`` is visited and recorded -- no early acceptance, no learned-score pruning.
+# ``node_index`` counts a puzzle's nodes in visitation order (attempt-major,
+# breadth-first).
 def _exhaustive_pin_trace(
     rollout: Callable[[Tensor, Tensor], LearnedCheckpointRollout],
     *,
@@ -950,92 +874,39 @@ def _exhaustive_pin_trace(
     checkpoint_count: int,
 ) -> _PinTrace:
     """Exhaust deterministic HPS nodes without any acceptance pruning."""
-    batch_size, grid_len = media.shape
-    device = media.device
-    cells_root, digits_root = select_pin_candidates(
-        base_logits,
-        media,
-        n_cells=cell_attempts,
-        n_digits=candidates,
-    )
-    nodes = torch.zeros(batch_size, dtype=torch.int64, device=device)
-    puzzle_parts: list[Tensor] = []
-    node_parts: list[Tensor] = []
-    board_parts: list[Tensor] = []
-    q_parts: list[Tensor] = []
-    prediction_parts: list[Tensor] = []
-
-    for attempt in range(cell_attempts):
-        eligible = active & (nodes + candidates <= budget)
-        puzzles = eligible.nonzero(as_tuple=True)[0]
-        if not puzzles.shape[0]:
-            break
-        frontier_puzzle = puzzles.repeat_interleave(candidates)
-        boards = media[puzzles].clone().repeat_interleave(candidates, dim=0)
-        root_cell = cells_root[puzzles, attempt].repeat_interleave(candidates)
-        root_token = digits_root[puzzles, attempt].reshape(-1)
-        local_rows = torch.arange(boards.shape[0], device=device)
-        boards[local_rows, root_cell] = root_token.to(boards.dtype)
-
-        for level in range(1, depth + 1):
-            rollout_parts = [
-                rollout(boards[lo : lo + max_rows], frontier_puzzle[lo : lo + max_rows])
-                for lo in range(0, boards.shape[0], max_rows)
-            ]
-            logits = torch.cat([part.logits for part in rollout_parts])
-            q_scores = torch.cat([part.q_scores for part in rollout_parts])
-            predictions = torch.cat([part.predictions for part in rollout_parts])
-            if q_scores.shape != (boards.shape[0], checkpoint_count):
-                raise ValueError(
-                    "Expected q_scores.shape == (boards.shape[0], checkpoint_count).",
-                )
-
-            # Frontier blocks are contiguous and uniformly sized per puzzle
-            # (expansion is all-or-nothing per puzzle), so the within-level
-            # node offset is a plain remainder.
-            rows_per_puzzle = cast(int, candidates**level)
-            within_level = torch.arange(boards.shape[0], device=device).remainder(
-                rows_per_puzzle,
+    grid_len = media.shape[1]
+    puzzle_parts = [media.new_empty(0, dtype=torch.int64)]
+    node_parts = [media.new_empty(0, dtype=torch.int64)]
+    board_parts = [media.new_empty((0, grid_len))]
+    q_parts = [media.new_empty((0, checkpoint_count), dtype=torch.float32)]
+    prediction_parts = [
+        media.new_empty((0, checkpoint_count, grid_len), dtype=torch.int64),
+    ]
+    for level in expand_pin_tree(
+        rollout,
+        lambda part: part.logits,
+        media=media,
+        base_logits=base_logits,
+        active=active,
+        resolved=torch.zeros_like(active),
+        nodes=torch.zeros_like(active, dtype=torch.int64),
+        depth=depth,
+        candidates=candidates,
+        cell_attempts=cell_attempts,
+        budget=budget,
+        max_rows=max_rows,
+    ):
+        q_scores = torch.cat([part.q_scores for part in level.rollouts])
+        if q_scores.shape != (level.puzzles.shape[0], checkpoint_count):
+            raise ValueError(
+                "Expected q_scores.shape == (boards.shape[0], checkpoint_count).",
             )
-            puzzle_parts.append(frontier_puzzle.clone())
-            node_parts.append(nodes[frontier_puzzle] + within_level)
-            board_parts.append(boards.clone())
-            q_parts.append(q_scores.float())
-            prediction_parts.append(predictions)
-            nodes.scatter_add_(0, frontier_puzzle, torch.ones_like(frontier_puzzle))
-
-            if level == depth:
-                break
-            next_width = cast(int, candidates ** (level + 1))
-            expandable = nodes + next_width <= budget
-            keep = expandable[frontier_puzzle].nonzero(as_tuple=True)[0]
-            if not keep.shape[0]:
-                break
-            parent_boards = boards[keep]
-            child_cell, child_tokens = select_pin_candidates(
-                logits[keep],
-                parent_boards,
-                n_cells=1,
-                n_digits=candidates,
-            )
-            boards = parent_boards.repeat_interleave(candidates, dim=0)
-            frontier_puzzle = frontier_puzzle[keep].repeat_interleave(candidates)
-            pinned_cell = child_cell[:, 0].repeat_interleave(candidates)
-            pinned_token = child_tokens[:, 0].reshape(-1)
-            local_rows = torch.arange(boards.shape[0], device=device)
-            boards[local_rows, pinned_cell] = pinned_token.to(boards.dtype)
-
-    if not puzzle_parts:
-        return _PinTrace(
-            puzzle_rows=torch.empty(0, device=device, dtype=torch.int64),
-            node_index=torch.empty(0, device=device, dtype=torch.int64),
-            boards=torch.empty((0, grid_len), device=device, dtype=media.dtype),
-            q_scores=torch.empty((0, checkpoint_count), device=device),
-            predictions=torch.empty(
-                (0, checkpoint_count, grid_len),
-                device=device,
-                dtype=torch.int64,
-            ),
+        puzzle_parts.append(level.puzzles)
+        node_parts.append(level.node_index)
+        board_parts.append(level.boards)
+        q_parts.append(q_scores.float())
+        prediction_parts.append(
+            torch.cat([part.predictions for part in level.rollouts]),
         )
     return _PinTrace(
         puzzle_rows=torch.cat(puzzle_parts),
@@ -1044,12 +915,3 @@ def _exhaustive_pin_trace(
         q_scores=torch.cat(q_parts),
         predictions=torch.cat(prediction_parts),
     )
-
-
-def _board_rollout(
-    rollout: Callable[[Tensor, Tensor, Tensor], LearnedCheckpointRollout],
-    boards: Tensor,
-    rows: Tensor,
-) -> LearnedCheckpointRollout:
-    """Bind a from-state rollout to boards-as-feedback (roots and HPS nodes)."""
-    return rollout(boards, boards, rows)

@@ -93,7 +93,7 @@ class DecodeReport:
     """Cache bytes allocated for the batch at full context."""
 
     decode_cost: Cost
-    """Analytical forward cost of one repeat's decode steps, each at its context."""
+    """Traced forward cost of one repeat's decode steps, each at its context."""
 
     tokens: Tensor
     """``(batch, prompt_len + num_decode_steps + 1)`` greedy tokens."""
@@ -124,7 +124,7 @@ class DecodeReport:
 
     @property
     def decode_bytes_per_sec(self) -> float:
-        """Analytical decode traffic over measured decode time."""
+        """Traced decode traffic over measured decode time."""
         repeats = len(self.prefill_sec)
         return repeats * self.decode_cost["bytes"].sum() / sum(self.step_sec)
 
@@ -364,7 +364,7 @@ class DecodeBenchmark:
         )
         logger.info(
             "kv cache bytes: %d at full context, %d per token; "
-            "analytical decode traffic %.3g B/s.",
+            "traced decode traffic %.3g B/s.",
             report.kv_bytes,
             report.kv_bytes_per_token,
             report.decode_bytes_per_sec,

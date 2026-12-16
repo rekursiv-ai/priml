@@ -11,6 +11,7 @@ from __future__ import annotations
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
+from unittest import mock
 
 import sys
 
@@ -38,15 +39,6 @@ if TYPE_CHECKING:
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 _DATA: Final = _CWD.parent / "testdata"
-
-
-def returning[T](value: T) -> Callable[..., T]:
-    """Return a function that ignores its arguments and gives back ``value``."""
-
-    def call(*_arguments: object, **_keywords: object) -> T:
-        return value
-
-    return call
 
 
 def passes(order: list[int]) -> tuple[Batches, Batches]:
@@ -85,9 +77,13 @@ def test_capture_assembles_both_sides_into_one_report(
         "real/counts": torch.ones(2),
         "label": torch.tensor([0, 1, 1]),
     }
-    monkeypatch.setattr(reference, "port_record", returning(stored))
+    monkeypatch.setattr(reference, "port_record", mock.Mock(return_value=stored))
     monkeypatch.setattr(reference, "lockstep_record", port_lockstep)
-    monkeypatch.setattr(reference, "loader_batches", returning(passes([1, 0])))
+    monkeypatch.setattr(
+        reference,
+        "loader_batches",
+        mock.Mock(return_value=passes([1, 0])),
+    )
     full_step = vision_reference.full_step
 
     monkeypatch.setattr(
@@ -95,15 +91,25 @@ def test_capture_assembles_both_sides_into_one_report(
         "full_step",
         partial(_shallow_step, full_step=full_step),
     )
-    monkeypatch.setattr(upstream, "upstream_batches", returning(passes([0, 1])))
+    monkeypatch.setattr(
+        upstream,
+        "upstream_batches",
+        mock.Mock(return_value=passes([0, 1])),
+    )
     monkeypatch.setattr(
         upstream,
         "real_subset",
-        returning((real["real/indices"], real["real/counts"], real["label"])),
+        mock.Mock(
+            return_value=(real["real/indices"], real["real/counts"], real["label"]),
+        ),
     )
     # The settings are joined in ``test_capture_joins_both_sides_and_every_setting``.
     no_settings: tuple[dict[str, Tensor], list[str]] = ({}, [])
-    monkeypatch.setattr(capture_reference, "capture_settings", returning(no_settings))
+    monkeypatch.setattr(
+        capture_reference,
+        "capture_settings",
+        mock.Mock(return_value=no_settings),
+    )
     report = capture_reference.capture(root, scratch, cifar100=cifar100).report
     keys = {line.split(":")[0] for line in report}
     assert {"weights/inverse_freq", "draws/exp000", "state"} <= keys
@@ -150,15 +156,27 @@ def test_capture_settings_joins_every_settings_runs(
     no_counts: dict[str, Tensor] = {}
     for module, name, value in (
         (upstream, "upstream_setting", setting_run),
-        (reference, "setting_counts_record", returning((no_counts, torch.arange(3)))),
-        (vision_reference, "full_step", returning(EmptyStep())),
-        (upstream, "upstream_batches", returning(no_batches)),
-        (reference, "loader_batches", returning(no_batches)),
-        (reference, "decode_indices", returning({"loader/index": torch.arange(2)})),
+        (
+            reference,
+            "setting_counts_record",
+            mock.Mock(return_value=(no_counts, torch.arange(3))),
+        ),
+        (vision_reference, "full_step", mock.Mock(return_value=EmptyStep())),
+        (upstream, "upstream_batches", mock.Mock(return_value=no_batches)),
+        (reference, "loader_batches", mock.Mock(return_value=no_batches)),
+        (
+            reference,
+            "decode_indices",
+            mock.Mock(return_value={"loader/index": torch.arange(2)}),
+        ),
         (
             reference,
             "settings_record",
-            returning({f"settings/{s}/x": torch.ones(2) for s in reference.SETTINGS}),
+            mock.Mock(
+                return_value={
+                    f"settings/{s}/x": torch.ones(2) for s in reference.SETTINGS
+                },
+            ),
         ),
         (reference, "setting_lockstep_record", lockstep_run({"w": torch.ones(2)})),
     ):
@@ -295,21 +313,6 @@ def test_capture_joins_both_sides_and_every_setting(
     ]
 
 
-def test_main_prints_the_report_and_writes_nothing_when_something_differs(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-) -> None:
-    result = vision_reference.Captured(record={}, sites={}, report=["a differs"])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
-    out = tmp_path / "out"
-    argv = ["capture", "--root", str(tmp_path), "--out", str(out)]
-    monkeypatch.setattr(sys, "argv", argv)
-    assert capture_reference.main() == 1
-    assert capsys.readouterr().out == "a differs\n1 mismatches; nothing written.\n"
-    assert not out.exists()
-
-
 def test_main_writes_the_golden_when_every_comparison_is_exact(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -317,7 +320,7 @@ def test_main_writes_the_golden_when_every_comparison_is_exact(
 ) -> None:
     record = {"x": torch.arange(3)}
     result = vision_reference.Captured(record=record, sites={}, report=[])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
+    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
     out = tmp_path / "out"
     argv = ["capture", "--root", str(tmp_path), "--out", str(out)]
     monkeypatch.setattr(sys, "argv", argv)

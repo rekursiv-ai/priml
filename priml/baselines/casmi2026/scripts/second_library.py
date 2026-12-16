@@ -59,7 +59,7 @@ def prepare_second_library(input_path: Path, *, pool: Path, output: Path) -> Non
     positions: dict[str | None, int] = {}
     for row, key in enumerate(keys):
         if key is not None:
-            _ = positions.setdefault(key, row)
+            positions.setdefault(key, row)
     peak_count = 0
     for batch in source.iter_batches(
         batch_size=256,
@@ -68,8 +68,7 @@ def prepare_second_library(input_path: Path, *, pool: Path, output: Path) -> Non
         masses = from_plain(batch.column(0).to_pylist(), list[list[float] | None])
         intensities = from_plain(batch.column(1).to_pylist(), list[list[float] | None])
         for row, mz in enumerate(masses):
-            intensity = intensities[row]
-            if len(mz or []) != len(intensity or []):
+            if len(mz or []) != len(intensities[row] or []):
                 raise ValueError("Peak mass and intensity lengths differ.")
             peak_count += len(mz or [])
     count = source.metadata.num_rows
@@ -157,10 +156,9 @@ def prepare_second_library(input_path: Path, *, pool: Path, output: Path) -> Non
                 list[list[float] | None],
             )
             for row, mass in enumerate(masses):
-                weight = weights[row]
                 end = peak_offset + len(mass or [])
                 mz_values[peak_offset:end] = mass or []
-                intensities[peak_offset:end] = weight or []
+                intensities[peak_offset:end] = weights[row] or []
                 row_offset += 1
                 offsets[row_offset] = end
                 peak_offset = end
@@ -175,16 +173,18 @@ def prepare_second_library(input_path: Path, *, pool: Path, output: Path) -> Non
         np.save(destination / f"{name}.npy", array)
     mz_values.flush()
     intensities.flush()
-    manifest: dict[str, object] = {
-        "format_version": 1,
-        "numpy": np.__version__,
-        "rows": count,
-        "peaks": peak_count,
-        "raw_peaks": True,
-        "inputs": input_digests([input_path, pool]),
-        "generator": source_digests([_THIS]),
-    }
-    write_manifest(destination, manifest)
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "numpy": np.__version__,
+            "rows": count,
+            "peaks": peak_count,
+            "raw_peaks": True,
+            "inputs": input_digests([input_path, pool]),
+            "generator": source_digests([_THIS]),
+        },
+    )
 
 
 def formula_mass(value: str | None) -> float:

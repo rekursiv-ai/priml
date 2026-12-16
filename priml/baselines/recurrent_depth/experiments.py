@@ -27,7 +27,7 @@ Prepare the data once, then launch::
 from __future__ import annotations
 
 from dataclasses import field
-from typing import override
+from typing import Self, override
 
 from configgle import Makes, PartialConfig
 from torch.utils import checkpoint
@@ -63,6 +63,12 @@ class RecurrentDepthLoop(TrainLoop):
 
         eval_iters: int = 1
         """Validation batches per depth, per rank (``eval_iters``)."""
+
+        @override
+        def finalize(self) -> Self:
+            if self.step.pad_label == -1:
+                self.step.pad_label = self.dataset.pad_id
+            return super().finalize()
 
     def __init__(self, config: Config) -> None:
         self.partial_depth_eval = list(config.partial_depth_eval)

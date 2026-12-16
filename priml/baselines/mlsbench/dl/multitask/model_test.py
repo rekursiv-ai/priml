@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 CLASSES: Final = 3
-COARSE: Final = 2
+COARSE: Final = 4
 SIDE: Final = 8
 
 
@@ -106,7 +106,6 @@ def test_the_added_head_is_the_trunks_own_at_another_width(
     assert [type(m) for m in fine_head(model).modules()] == [
         type(m) for m in model.head.modules()
     ]
-    # The last layer's weight and bias are the only tensors whose width differs.
     assert own[:-2] == added[:-2]
     assert [shape[0] for _, shape in own[-2:]] == [CLASSES, CLASSES]
     assert [shape[0] for _, shape in added[-2:]] == [COARSE, COARSE]
@@ -177,7 +176,7 @@ def test_keep_default_leaves_a_tensor_alone() -> None:
 def test_the_trunk_config_is_not_mutated_by_the_build() -> None:
     cfg = config()
     before = cfg.trunk.init_conv
-    _ = cfg.make()
+    cfg.make()
     assert cfg.trunk.init_conv is before
 
 

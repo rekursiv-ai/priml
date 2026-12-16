@@ -53,7 +53,7 @@ def test_the_weights_move_to_the_logits_device_once() -> None:
     loss = ClassWeightedCrossEntropy.Config().make()
     loss.bind_class_counts(torch.tensor([4.0, 2.0, 1.0]))
     logits = torch.zeros(2, 3, device="meta")
-    _ = loss(
+    loss(
         logits,
         label=torch.zeros(2, dtype=torch.int64, device="meta"),
         context=CONTEXT,
@@ -61,7 +61,7 @@ def test_the_weights_move_to_the_logits_device_once() -> None:
     moved = loss.weight
     assert moved is not None
     assert moved.device.type == "meta"
-    _ = loss(
+    loss(
         logits,
         label=torch.zeros(2, dtype=torch.int64, device="meta"),
         context=CONTEXT,

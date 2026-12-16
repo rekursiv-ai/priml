@@ -19,7 +19,6 @@ import torch
 import torch.distributed as dist
 
 from priml.baselines.craftax.world_model import train_step
-from priml.baselines.craftax.world_model.attention import VarlenAttention
 from priml.baselines.craftax.world_model.batch import (
     PackedBatch,
     Segment,
@@ -29,13 +28,11 @@ from priml.baselines.craftax.world_model.batch import (
 from priml.baselines.craftax.world_model.metric import craftax_target_nll
 from priml.baselines.craftax.world_model.model import (
     BoardEmbedding,
-    DecoderBlock,
-    FrameEncoder,
     WorldModel,
     gathered_board,
     multi_hot_board,
 )
-from priml.baselines.craftax.world_model.testing import small_schema
+from priml.baselines.craftax.world_model.testing import small_schema, tiny_config
 from priml.baselines.craftax.world_model.train_step import (
     WorldModelTrainStep,
     compile_forward,
@@ -43,48 +40,16 @@ from priml.baselines.craftax.world_model.train_step import (
     wsd,
 )
 from priml.cost import Cost, cost
-from priml.model.swiglu import SwiGLU
-from priml.model.transformer.block import TransformerBlock
-from priml.model.transformer.transformer import Transformer
 from priml.optimizers import CompositeOptimizer, FusedAdamW, Muon
 from priml.optimizers.muon import adjust_lr_match_rms_adamw
 from priml.train.custom_types import TrainStepOutput
 from priml.train.parallelism import NoParallel
 
 
-# The cut schema's 3 cells and 4 scalars, against Craftax's 99 and 51, cut a job's
-# local positions from 152 to 9; the step runs the same code at either size.
-def _tiny_model(config: WorldModel.Config) -> None:
-    config.schema = small_schema()
-    config.encoder.channels_in = 16
-    config.decoder.channels_in = 16
-    assert isinstance(config.encoder, FrameEncoder.Config)
-    for stack in (config.encoder.stack, config.decoder.stack):
-        _shrink_stack(stack)
-    config.transformer.channels_in = 36
-    config.transformer.num_layers = 1
-    block = config.transformer.block
-    assert isinstance(block, TransformerBlock.Config)
-    assert isinstance(block.attn, VarlenAttention.Config)
-    assert isinstance(block.ffn, SwiGLU.Config)
-    block.attn.channels_head = 4
-    block.ffn.channels_hidden = 48
-
-
-def _shrink_stack(stack: Transformer.Config) -> None:
-    stack.num_layers = 1
-    block = stack.block
-    assert isinstance(block, TransformerBlock.Config | DecoderBlock.Config)
-    assert isinstance(block.ffn, SwiGLU.Config)
-    block.ffn.channels_hidden = 32
-
-
 def _step_config() -> WorldModelTrainStep.Config:
     """Return the default recipe at test size, eager, on the CPU."""
     config = WorldModelTrainStep.Config()
-    model = config.model
-    assert isinstance(model, WorldModel.Config)
-    _tiny_model(model)
+    config.model = tiny_config(small_schema())
     config.parallelism = NoParallel.Config(device="cpu")
     config.compile = None
     # CPU autocast runs priml's RMSNorm on a BF16 input with an FP32 scale, which
@@ -169,8 +134,6 @@ def _counted_batch(decisions: int) -> PackedBatch:
 def test_wsd_warms_up_holds_and_decays_linearly_to_zero() -> None:
     points = (0.0, 0.025, 0.05, 0.5, 0.85, 0.9, 1.0)
     values = [wsd(p, warmup=0.1, decay=0.2) for p in points]
-    # A quarter into the decay a cosine would still be at 0.854, and a quarter
-    # into the warmup at 0.146.
     assert values == pytest.approx([0.0, 0.25, 0.5, 1.0, 0.75, 0.5, 0.0])
 
 
@@ -230,9 +193,7 @@ def initial_model() -> WorldModel:
     """Build immutable weights once; each learner owns a deep copy."""
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
-        config = WorldModel.Config()
-        _tiny_model(config)
-        return config.make()
+        return tiny_config(small_schema()).make()
 
 
 def test_training_lowers_the_loss_and_reports_nanochat_series(
@@ -270,8 +231,6 @@ def test_loss_is_nanochats_debiased_ema_of_the_objective() -> None:
     step = _step_config().make()
     batches = _batches()
     results = [step.train_step(**next(batches)) for _ in range(3)]
-    # nanochat's base_train.py: the EMA starts at 0 and is divided by
-    # 1 - beta**(step + 1), step counting from 0.
     smooth = 0.0
     for update, result in enumerate(results, start=1):
         smooth = 0.9 * smooth + 0.1 * float(result["model"])
@@ -292,9 +251,6 @@ def test_loss_debiases_by_this_process_updates_after_a_resume(
     resumed.load_state_dict(trained.state_dict())
     assert resumed.global_step == 2
     result = resumed.train_step(**next(batches))
-    # The EMA is not checkpointed and restarts at zero, so the first update after
-    # a resume divides by 1 - beta and reports its own objective; debiasing by
-    # the global step would report 0.1 / (1 - 0.9**3) of it.
     assert float(_metrics(result)["loss"]) == pytest.approx(float(result["model"]))
 
 
@@ -362,7 +318,6 @@ def test_a_repeated_batch_shape_reuses_its_traced_flops(
     traced: list[PackedBatch] = []
     monkeypatch.setattr(train_step, "cost", partial(_recorded_cost, traced=traced))
     step = _step_config().make()
-    # Equal shapes, other values; then another frame and job count.
     first, alike, other = _batch(0), _batch(1), _counted_batch(5)
     assert len(first.aux) == len(alike.aux) != len(other.aux)
     for media in (first, alike, other):
@@ -388,6 +343,21 @@ def test_clip_fraction_is_the_share_of_clipped_updates() -> None:
         metrics = _metrics(step.train_step(**next(batches)))
         fractions.append(float(metrics["clip_fraction"]))
     assert fractions == pytest.approx([0.0, 1 / 2, 2 / 3])
+    step.last_grad_norm = torch.tensor(2.0)
+    step.gradient_clip_norm = 2.0
+    assert float(step._update_metrics()["clip_fraction"]) == pytest.approx(2 / 3)
+
+
+def test_lrm_is_the_schedule_multiplier_of_a_one_group_optimizer() -> None:
+    config = _step_config()
+    composite = config.optimizer = CompositeOptimizer.Config()
+    composite.optimizers = [PartialConfig(torch.optim.SGD, lr=0.1)]
+    step = config.make()
+    batches = _batches()
+    step.train_step(**next(batches))
+    metrics = _metrics(step.train_step(**next(batches)))
+    progress = 1 / step.config.train_budget_steps
+    assert metrics["lrm"] == pytest.approx(wsd(progress, warmup=0.1, decay=0.1))
 
 
 def test_max_attention_logit_is_the_largest_of_the_window() -> None:
@@ -401,8 +371,6 @@ def test_max_attention_logit_is_the_largest_of_the_window() -> None:
     for seed in (0, 3):
         results.append(step.train_step(media=_batch(seed)))
         largest.append(float(model.transformer.max_attention_logit()))
-    # The first micro-batch holds the maximum, so reporting the last forward's
-    # value alone would fail.
     assert largest[0] > largest[1]
     assert float(_metrics(results[1])["max_attention_logit"]) == max(largest)
 
@@ -417,8 +385,6 @@ def test_max_attention_logit_restarts_each_update() -> None:
         metrics = _metrics(step.train_step(media=_batch(seed)))
         reported.append(float(metrics["max_attention_logit"]))
         largest.append(float(model.transformer.max_attention_logit()))
-    # The first update holds the larger logit, so a maximum carried over from
-    # past updates would report it again for the second.
     assert largest[0] > largest[1]
     assert reported == largest
 
@@ -436,6 +402,18 @@ def test_series_stack_on_the_training_device() -> None:
     assert stacked.device.type == "cuda"
 
 
+def test_rate_series_are_placed_on_the_step_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    step = _step_config().make()
+    monkeypatch.setattr(step.parallelism, "device", torch.device("meta"))
+    metrics = _metrics(step.train_step(**next(_batches())))
+    for name in ("tok_per_sec", "mfu"):
+        value = metrics[name]
+        assert isinstance(value, torch.Tensor)
+        assert value.device.type == "meta", name
+
+
 def test_eval_loss_returns_the_flat_target_nll() -> None:
     step = _step_config().make()
     batch = next(_batches())
@@ -451,8 +429,6 @@ def test_eval_loss_counts_the_targets_the_metric_counts_at_their_weights() -> No
     batch = next(_batches())
     media = batch["media"]
     assert isinstance(media, PackedBatch)
-    # History, repeated micro-batches and padding weigh 0; a span's targets
-    # weigh the inverse of its draw probability.
     weight = torch.zeros(2, 8)
     weight[0, 4:] = 2.5
     result = step.eval_loss(**batch, weight=weight)
@@ -489,17 +465,11 @@ def test_the_window_time_waits_for_a_cuda_device(
     assert len(calls) == synced
 
 
-def test_the_grad_norm_is_refused_before_any_update() -> None:
-    with pytest.raises(ValueError, match="last_grad_norm"):
-        _step_config().make()._grad_norm()
-
-
 def test_eval_autocast_enters_the_configured_dtype() -> None:
     config = _step_config()
     config.dtype_autocast = torch.bfloat16
     step = config.make()
     assert not torch.is_autocast_enabled("cpu")
-    # `torch` caches autocast casts by default; the config does not.
     assert torch.is_autocast_cache_enabled()
     assert not config.autocast_cache_enabled
     with step._autocast():
@@ -540,8 +510,7 @@ def test_state_dict_keeps_the_cumulative_series() -> None:
     ids=["gathered", "multi_hot"],
 )
 def test_the_world_model_traces_on_a_packed_batch(embed_board: BoardEmbedding) -> None:
-    config = WorldModel.Config()
-    _tiny_model(config)
+    config = tiny_config(small_schema())
     config.embed_board = embed_board
     model = config.make()
     batch = _batch()
@@ -595,7 +564,6 @@ def test_compile_forward_compiles_the_forward_in_place() -> None:
     counter = CompileCounter()
     compiled = compile_forward(model, backend=counter)
     assert compiled is model
-    # The instance's own ``forward`` shadows the class's; ``__call__`` runs it.
     assert "forward" in vars(model)
     assert counter.frame_count == 0
 

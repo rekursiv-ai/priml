@@ -14,7 +14,7 @@ prediction back through the inverse transform. A recorded view composes
 Every component is an exact Sudoku symmetry, so a transformed puzzle is a
 legal Sudoku with the transformed unique solution: givens map to givens and
 solutions to solutions. Search runs entirely in transformed space; root and
-final grids are mapped back through :func:`invert_symmetry` before any
+final grids are mapped back through :meth:`View.invert` before any
 metric or vote sees them, so exact flags, dumps, and modal voting all
 operate in original space against the original labels.
 
@@ -67,40 +67,60 @@ class View(NamedTuple):
     col_permutation: tuple[int, ...] = IDENTITY_LINES
 
     def apply(self, grid: Tensor) -> Tensor:
-        """Apply this view's recorded symmetry (see :func:`apply_symmetry`).
+        """Apply this view's recorded symmetry to token grids.
+
+        Position components apply as transpose first, then row/column
+        permutations; digit relabeling is elementwise and commutes with all
+        position components.
 
         Args:
-            grid: Token grid to transform.
+          grid: ``[..., 81]`` token grid (0 pad, 1 blank, 2-10 digits 1-9); any
+            dtype holding integral values, negative ignore ids pass through.
 
         Returns:
-            transformed: Transformed token grid.
+          transformed: Same shape and dtype, transformed tokens.
 
         """
-        return apply_symmetry(
-            grid,
-            digit_permutation=self.digit_permutation,
-            transpose_grid=self.transpose,
-            row_permutation=self.row_permutation,
-            col_permutation=self.col_permutation,
-        )
+        lut = _token_lut(self.digit_permutation, device=grid.device)
+        tokens = grid.long()
+        clamped = tokens.clamp(min=2, max=lut.shape[0] - 1)
+        mapped = torch.where(tokens == clamped, lut[clamped], tokens)
+        if _moves_positions(self.row_permutation, self.col_permutation, self.transpose):
+            index = _position_index(
+                self.row_permutation,
+                self.col_permutation,
+                transpose_grid=self.transpose,
+                device=grid.device,
+            )
+            mapped = mapped[..., index]
+        return mapped.to(grid.dtype)
 
     def invert(self, grid: Tensor) -> Tensor:
-        """Invert this view's recorded symmetry (see :func:`invert_symmetry`).
+        """Invert :meth:`apply` exactly.
 
         Args:
-            grid: Transformed token grid.
+          grid: Transformed token grid.
 
         Returns:
-            original: Original-space token grid.
+          original: Original-space token grid.
 
         """
-        return invert_symmetry(
-            grid,
-            digit_permutation=self.digit_permutation,
-            transpose_grid=self.transpose,
-            row_permutation=self.row_permutation,
-            col_permutation=self.col_permutation,
-        )
+        inverse = [0] * 9
+        for source, target in enumerate(self.digit_permutation):
+            inverse[target - 1] = source + 1
+        lut = _token_lut(tuple(inverse), device=grid.device)
+        positioned = grid.long()
+        if _moves_positions(self.row_permutation, self.col_permutation, self.transpose):
+            index = _position_index(
+                self.row_permutation,
+                self.col_permutation,
+                transpose_grid=self.transpose,
+                device=grid.device,
+            )
+            positioned = positioned[..., torch.argsort(index)]
+        clamped = positioned.clamp(min=2, max=lut.shape[0] - 1)
+        restored = torch.where(positioned == clamped, lut[clamped], positioned)
+        return restored.to(grid.dtype)
 
 
 # The frozen nine-view committee table (tie-break order). "Trained class" =
@@ -152,93 +172,6 @@ NINE_VIEWS: tuple[View, ...] = (
     View("dg_shift3_pure", (4, 5, 6, 7, 8, 9, 1, 2, 3), False),
 )
 """The frozen nine-view agreement-lock / sieve ladder, in tie-break order."""
-
-
-def apply_symmetry(
-    grid: Tensor,
-    *,
-    digit_permutation: tuple[int, ...],
-    transpose_grid: bool,
-    row_permutation: tuple[int, ...] = IDENTITY_LINES,
-    col_permutation: tuple[int, ...] = IDENTITY_LINES,
-) -> Tensor:
-    """Apply a recorded exact Sudoku symmetry to token grids.
-
-    Position components apply as transpose first, then row/column
-    permutations; digit relabeling is elementwise and commutes with all
-    position components.
-
-    Args:
-      grid: ``[..., 81]`` token grid (0 pad, 1 blank, 2-10 digits 1-9); any
-        dtype holding integral values, negative ignore ids pass through.
-      digit_permutation: Relabeled digit for each of 1..9.
-      transpose_grid: Whether to transpose the 9x9 positions.
-      row_permutation: Source row per output row; must map bands onto bands.
-      col_permutation: Source column per output column; must map stacks onto
-        stacks.
-
-    Returns:
-      transformed: Same shape and dtype, transformed tokens.
-
-    """
-    lut = _token_lut(digit_permutation, device=grid.device)
-    tokens = grid.long()
-    mapped = torch.where(
-        (tokens >= 0) & (tokens < lut.shape[0]),
-        lut[tokens.clamp(min=0, max=lut.shape[0] - 1)],
-        tokens,
-    )
-    if _moves_positions(row_permutation, col_permutation, transpose_grid):
-        index = _position_index(
-            row_permutation,
-            col_permutation,
-            transpose_grid=transpose_grid,
-            device=grid.device,
-        )
-        mapped = mapped[..., index]
-    return mapped.to(grid.dtype)
-
-
-def invert_symmetry(
-    grid: Tensor,
-    *,
-    digit_permutation: tuple[int, ...],
-    transpose_grid: bool,
-    row_permutation: tuple[int, ...] = IDENTITY_LINES,
-    col_permutation: tuple[int, ...] = IDENTITY_LINES,
-) -> Tensor:
-    """Invert :func:`apply_symmetry` exactly.
-
-    Args:
-        grid: Transformed token grid.
-        digit_permutation: Digit mapping used for the forward transform.
-        transpose_grid: Whether the forward transform transposed positions.
-        row_permutation: Source row per output row in the forward transform.
-        col_permutation: Source column per output column in the forward transform.
-
-    Returns:
-        original: Original-space token grid.
-
-    """
-    inverse = [0] * 9
-    for source, target in enumerate(digit_permutation):
-        inverse[target - 1] = source + 1
-    lut = _token_lut(tuple(inverse), device=grid.device)
-    positioned = grid.long()
-    if _moves_positions(row_permutation, col_permutation, transpose_grid):
-        index = _position_index(
-            row_permutation,
-            col_permutation,
-            transpose_grid=transpose_grid,
-            device=grid.device,
-        )
-        positioned = positioned[..., torch.argsort(index)]
-    restored = torch.where(
-        (positioned >= 0) & (positioned < lut.shape[0]),
-        lut[positioned.clamp(min=0, max=lut.shape[0] - 1)],
-        positioned,
-    )
-    return restored.to(grid.dtype)
 
 
 def validate_grid_permutation(name: str, permutation: tuple[int, ...]) -> None:

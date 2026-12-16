@@ -46,8 +46,8 @@ def test_blend_mixes_a_fifth_of_a_checkerboard_into_every_pixel() -> None:
 
 def test_triggers_leave_their_input_untouched() -> None:
     media = torch.zeros(2, 3, 5, 6)
-    _ = badnets(media, mean=MEAN, std=STD)
-    _ = blend(media, mean=MEAN, std=STD)
+    badnets(media, mean=MEAN, std=STD)
+    blend(media, mean=MEAN, std=STD)
     assert torch.equal(media, torch.zeros(2, 3, 5, 6))
 
 

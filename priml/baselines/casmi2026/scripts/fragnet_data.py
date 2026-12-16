@@ -61,7 +61,6 @@ def prepare_fragnet(
     if batch_rows <= 0:
         raise ValueError("batch_rows must be positive.")
     chemistry = FragnetChemistry(version)
-    masses = ELEMENT_MASSES
     source = parquet.ParquetFile(input_path)
     destination = validated_output_path(output, protected=[input_path])
     destination.mkdir(parents=True)
@@ -106,11 +105,10 @@ def prepare_fragnet(
             parquet.ParquetWriter(destination / "molecules.parquet", schema),
         )
         for batch in source.iter_batches(batch_size=batch_rows, columns=["smiles"]):
-            values = cast(Sequence[str], batch.column(0).to_pylist())
             metadata: list[dict[str, object]] = []
-            for value in values:
+            for value in cast(Sequence[str], batch.column(0).to_pylist()):
                 atoms = chemistry.atoms(value)
-                record = molecular_record(atoms, masses=masses)
+                record = molecular_record(atoms, masses=ELEMENT_MASSES)
                 mass[row_index] = record["mass"] if record is not None else np.nan
                 atom_offsets[row_index + 1] = atom_offsets[row_index] + (
                     len(record["amass"]) if record is not None else 0
@@ -134,22 +132,24 @@ def prepare_fragnet(
     np.save(destination / "atom_off.npy", atom_offsets)
     np.save(destination / "bond_off.npy", bond_offsets)
     mass.flush()
-    manifest: dict[str, object] = {
-        "format_version": 1,
-        "rdkit": version,
-        "numpy": np.__version__,
-        "rows": row_index,
-        "inputs": input_digests([input_path]),
-        "generator": source_digests(
-            (
-                _THIS,
-                _THIS.with_name("rdkit_backend.py"),
-                _THIS.parent.parent / "chemistry.py",
-                _THIS.parent.parent / "fragnet.py",
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "rdkit": version,
+            "numpy": np.__version__,
+            "rows": row_index,
+            "inputs": input_digests([input_path]),
+            "generator": source_digests(
+                (
+                    _THIS,
+                    _THIS.with_name("rdkit_backend.py"),
+                    _THIS.parent.parent / "chemistry.py",
+                    _THIS.parent.parent / "fragnet.py",
+                ),
             ),
-        ),
-    }
-    write_manifest(destination, manifest)
+        },
+    )
 
 
 class FragnetChemistry:

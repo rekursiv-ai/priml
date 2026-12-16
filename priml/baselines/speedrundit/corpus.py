@@ -111,8 +111,8 @@ def write_atomically(path: Path, write: Callable[[BinaryIO], object]) -> None:
     staged = Path(staging)
     try:
         with os.fdopen(descriptor, "wb") as stream:
-            _ = write(stream)
-        _ = staged.replace(path)
+            write(stream)
+        staged.replace(path)
     finally:
         staged.unlink(missing_ok=True)
 
@@ -217,19 +217,6 @@ def codec_identity(
     }
 
 
-def table_path(directory: Path) -> Path:
-    """Return where a fitted codec's table lives.
-
-    Args:
-      directory: Latent directory.
-
-    Returns:
-      path: ``directory / codec.pt``.
-
-    """
-    return directory / CODEC_TABLE
-
-
 def save_table(directory: Path, codec: FittedCodec) -> str:
     """Write a fitted codec's table atomically and return its digest.
 
@@ -241,10 +228,11 @@ def save_table(directory: Path, codec: FittedCodec) -> str:
       sha256: Hex digest of the written file.
 
     """
-    path = table_path(directory)
+    path = directory / CODEC_TABLE
     table = {name: value.detach().cpu() for name, value in codec.table().items()}
     write_atomically(path, write=lambda stream: torch.save(table, stream))
-    return _sha256(path)
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, hashlib.sha256).hexdigest()
 
 
 def load_table(directory: Path, codec: FittedCodec) -> str:
@@ -261,7 +249,7 @@ def load_table(directory: Path, codec: FittedCodec) -> str:
       FileNotFoundError: The corpus has no table.
 
     """
-    path = table_path(directory)
+    path = directory / CODEC_TABLE
     if not path.is_file():
         raise FileNotFoundError(
             f"{path} is missing: a fitted codec needs its table beside the corpus.",
@@ -271,7 +259,8 @@ def load_table(directory: Path, codec: FittedCodec) -> str:
         torch.load(path, map_location="cpu", weights_only=True),
     )
     codec.load_table(table)
-    return _sha256(path)
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, hashlib.sha256).hexdigest()
 
 
 def write_receipt(
@@ -458,9 +447,3 @@ def _flatten(value: object, prefix: str = "") -> dict[str, object]:
     for key, child in cast("dict[str, object]", value).items():
         flat |= _flatten(child, prefix=f"{prefix}.{key}" if prefix else key)
     return flat
-
-
-def _sha256(path: Path) -> str:
-    """Return a file's hex SHA-256."""
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()

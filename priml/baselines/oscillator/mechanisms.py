@@ -126,7 +126,7 @@ class SystemFamily:
 
     def __init__(self, config: Config) -> None:
         for match in traverse(config.reference, Maker, recurse=True):
-            if getattr(match.config, "_finalized", False):
+            if match.config.is_finalized:
                 raise ValueError("System families require unfinalized templates.")
         low, high = config.coefficient_scale
         if not config.name or config.instances <= 0 or config.seed < 0:

@@ -31,7 +31,10 @@ class Norm(nn.Module):
         """The builder and the channels it normalizes."""
 
         norm: NormFn = nn.BatchNorm2d
+        """Builds the norm from a channel count."""
+
         channels: int = SHAPE[1]
+        """Channels the norm normalizes."""
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -62,9 +65,9 @@ def test_a_saturated_gate_gives_batch_or_instance_norm() -> None:
     x = features()
     layer = BatchInstanceNorm(SHAPE[1])
     with torch.no_grad():
-        _ = layer.rho.fill_(100.0)
+        layer.rho.fill_(100.0)
         batch = layer(x)
-        _ = layer.rho.fill_(-100.0)
+        layer.rho.fill_(-100.0)
         instance = layer(x)
     torch.testing.assert_close(
         batch,
@@ -79,7 +82,7 @@ def test_one_dominant_importance_picks_its_statistics(statistic: int) -> None:
     layer = SwitchableNorm(SHAPE[1])
     with torch.no_grad():
         for weights in (layer.mean_weight, layer.var_weight):
-            _ = weights.fill_(-100.0)
+            weights.fill_(-100.0)
             weights[statistic] = 100.0
         got = layer(x)
     expected = [

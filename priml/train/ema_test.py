@@ -1186,7 +1186,7 @@ def test_ema_param_dict_refuses_a_pending_module_checkpoint() -> None:
     dst = EMA.Config(shadow_kind="param_dict").make()
     dst.load_state_dict(src.state_dict())
 
-    with pytest.raises(ValueError, match="shadow_model"):
+    with pytest.raises(ValueError, match="shadow_kind='module'"):
         dst(nn.Linear(2, 3))
 
 

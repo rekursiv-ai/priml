@@ -158,12 +158,12 @@ class Cifar10Data:
           state: ``"loader"`` (nested loader state) and ``"timer_epoch"``.
 
         """
-        loader_state = (
-            self._live.state_dict()
+        return {
+            "loader": self._live.state_dict()
             if self._live is not None
-            else self._pending_loader_state
-        )
-        return {"loader": loader_state, "timer_epoch": self.timer_epoch.state_dict()}
+            else self._pending_loader_state,
+            "timer_epoch": self.timer_epoch.state_dict(),
+        }
 
     def load_state_dict(self, state_dict: Mapping[str, object]) -> None:
         """Restore the pass count and active permutation position.

@@ -111,7 +111,6 @@ def test_varlen_attention_shares_attention_parameter_names() -> None:
 
 
 def test_varlen_attention_is_attention_with_its_options() -> None:
-    # One segment per row, causal: priml's Attention computes the same thing.
     varlen_config = VarlenAttention.Config(channels_in=16, num_heads=4)
     reference_config = Attention.Config(channels_in=16, num_heads=4, causal=True)
     for config in (varlen_config, reference_config):

@@ -57,7 +57,6 @@ def test_register_tokens_can_be_frozen() -> None:
     config.channels_out = 8
     module = config.make()
     assert not any(p.requires_grad for p in module.parameters())
-    # The basis is drawn once, so a checkpoint must carry it.
     assert module.state_dict().keys() == {"register_tokens"}
     assert module.register_tokens.shape == (2, 8)
     assert module(3).shape == (3, 2, 8)
@@ -129,7 +128,6 @@ def test_sparse_embedding_scales_by_the_configured_or_derived_multiplier(
     module.eval()
     identifiers = torch.tensor([3, 1, 0, 2])
     out = module(4, puzzle_identifiers=identifiers)
-    # Two tokens of eight channels: the derived scale is the token width's root.
     expected = 8**0.5 if embed_scale < 0 else embed_scale
     assert module.embed_scale == expected
     assert torch.equal(out[:, 0], expected * module.weights[identifiers])
@@ -185,9 +183,7 @@ def test_training_reads_through_the_gradient_buffer() -> None:
     out.square().mean().backward()
     assert module.local_weights.grad is not None
     assert module.local_weights.grad.shape == (4, 8)
-    # The master table stays gradient-free: the optimizer scatters into it.
     assert module.weights.grad is None
-    # The ids the optimizer will scatter to were recorded this step.
     assert torch.equal(module.local_ids, identifiers)
 
 
@@ -197,11 +193,8 @@ def test_eval_reads_the_master_table_directly() -> None:
     module.eval()
     identifiers = torch.tensor([2, 2, 2, 2], dtype=torch.int32)
     out = module(4, puzzle_identifiers=identifiers)
-    # The per-puzzle vector is ``channels_out`` wide (8) and the prefix is 2 tokens
-    # of 8, so it occupies the first token and the pad fills the second.
     assert torch.allclose(out[0, 0], module.weights[2] * module.embed_scale)
     assert bool((out[0, 1] == 0).all())
-    # Every row asked for the same puzzle, so every row got the same vector.
     assert torch.equal(out[0], out[3])
 
 
@@ -352,8 +345,9 @@ def _assert_placed_and_traces(config: PrefixConfig) -> None:
     """Trace a prefix fed four puzzles; place its forward on a fake accelerator."""
     module = config.make()
     identifiers = torch.arange(4, dtype=torch.int32)
-    traced = cost(config, 4, keywords={"puzzle_identifiers": identifiers})
-    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert cost(config, 4, keywords={"puzzle_identifiers": identifiers}).params == sum(
+        p.numel() for p in module.parameters()
+    )
     assert_forward_placed(module, identifiers, _run_prefix)
 
 
@@ -421,7 +415,7 @@ def test_prefix_stack_finalizes_child_widths_and_reports_token_count() -> None:
         parts=[RegisterTokens.Config(num_tokens=2)],
         channels_out=4,
     )
-    final = config.copy_tree().finalize()
+    final = config.finalize()
     first_part = final.parts[0]
     assert isinstance(first_part, RegisterTokens.Config)
     assert first_part.channels_out == 4
@@ -636,8 +630,6 @@ def test_composed_sparse_prefix_rejects_invalid_construction() -> None:
         match=r"^residual_projection must expose a weight tensor\.$",
     ):
         config.make()
-
-    assert ComposedSparsePrefix.Config(num_tokens=5).num_prefix_tokens == 5
 
 
 def test_composed_sparse_prefix_accepts_one_channel() -> None:

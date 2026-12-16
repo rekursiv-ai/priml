@@ -190,7 +190,7 @@ def _fallback(kernel: object) -> object:
     if isinstance(kernel, nn.Module):
         kernel = cast(object, inspect.getclosurevars(kernel.forward).nonlocals["func"])
     if not callable(kernel):
-        raise TypeError("Expected callable(kernel).")
+        raise TypeError("An FLA kernel's PyTorch fallback is not callable.")
     return cast(object, inspect.unwrap(kernel))
 
 

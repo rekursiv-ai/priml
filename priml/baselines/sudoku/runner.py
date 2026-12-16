@@ -71,7 +71,7 @@ def load_eval_weights(
     """
     step = checkpoint_payload(Path(path), device)
     weights = dict(step["model"])
-    weights.update(step.get("ema", {}))  # Eval weights are the EMA shadow.
+    weights.update(step.get("ema", {}))
     return weights
 
 

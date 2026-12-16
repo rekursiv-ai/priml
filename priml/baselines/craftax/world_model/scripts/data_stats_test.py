@@ -54,17 +54,14 @@ def test_summaries_count_lengths_timeouts_floors_and_repeated_starts() -> None:
     assert from_plain(floors["0"], dict[str, object])["reach"] == 1
     assert from_plain(floors["1"], dict[str, object])["reach"] == pytest.approx(1 / 3)
     assert stats["repeated_starts"] == 2
-    # The median decision sits in the 70,000-decision episode.
     assert from_plain(stats["length"], dict[str, object])["decision_p50"] == 70_000
 
 
 def test_idle_counts_find_unchanged_repeated_and_long_idle_frames() -> None:
-    # 10 distinct frames, a 200-decision two-frame loop, then 10 distinct frames.
     codes = [*range(10), *[100, 101] * 100, *range(20, 30)]
     episode = _episode(len(codes), codes=codes)
     counts = data_stats.idle_counts(episode)
     assert counts.decisions == 220
-    # Frames 12..209 each repeat the frame two decisions earlier.
     assert counts.repeated == 198
     assert counts.idle == 198
     assert counts.unchanged == 0
@@ -77,7 +74,6 @@ def test_a_frame_differing_only_in_light_is_unchanged() -> None:
     counts = data_stats.idle_counts(episode)
     assert counts.unchanged == 2
     assert counts.repeated == 2
-    # A two-decision repeat is not a long idle stretch.
     assert counts.idle == 0
 
 
@@ -106,7 +102,6 @@ def test_main_reports_each_split_and_arm_of_a_corpus(
         dict[str, object],
     )
     assert from_plain(frames["decisions"], int) == 300
-    # Every frame after the first repeats it, and the run exceeds 128 decisions.
     assert from_plain(frames["idle"], float) == pytest.approx(299 / 300)
     val_frames = from_plain(
         from_plain(groups["val/arm2"], dict[str, object])["frames"],

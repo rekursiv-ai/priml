@@ -165,7 +165,12 @@ class KimiK2(Transformer):
                     causal=True,
                 ),
                 ffn=MoE.Config(
-                    router=SigmoidRouter.Config(num_experts=384),
+                    router=SigmoidRouter.Config(
+                        num_experts=384,
+                        proj_gate=Linear.Config(
+                            init_weight=partial(nn.init.normal_, std=0.02),
+                        ),
+                    ),
                     expert=SwiGLU.Config(
                         init_weight=partial(nn.init.normal_, std=0.02),
                         init_weight_out=partial(nn.init.normal_, std=0.02),
@@ -222,9 +227,8 @@ class KimiK2(Transformer):
             # HF's schema is parsed into the CHILD configs; the parent does
             # not mirror foreign names onto itself. Everything below hangs off
             # the ONE block template, which is where each value lives.
-            eps = from_plain(config.get("rms_norm_eps", 1e-6), float)
             norm = RMSNorm.Config(elementwise_affine=True)
-            norm.eps = eps
+            norm.eps = from_plain(config.get("rms_norm_eps", 1e-6), float)
 
             frequencies = HuggingFaceFrequencies.Config()
             frequencies.base = from_plain(config.get("rope_theta", 10_000.0), float)
@@ -274,6 +278,8 @@ class KimiK2(Transformer):
             )
             router.top_k = from_plain(config.get("num_experts_per_tok", 8), int)
             router.norm_topk_prob = from_plain(config.get("norm_topk_prob", True), bool)
+            # The reference draws its router weight like every other projection.
+            router.proj_gate.init_weight = init_weight
             if isinstance(router, SigmoidRouter.Config):
                 router.routed_scaling_factor = from_plain(
                     config.get("routed_scaling_factor", 1.0),
@@ -367,9 +373,8 @@ class KimiK2(Transformer):
             attn = block.attn
             if isinstance(attn, MultiHeadLatentAttention.Config):
                 attn.channels_in = self.channels_in
-                rope = attn.rope
-                if isinstance(rope, RoPE.Config):
-                    rope.channels_head = attn.channels_qk_rope_head
+                if isinstance(attn.rope, RoPE.Config):
+                    attn.rope.channels_head = attn.channels_qk_rope_head
             if layer < self.first_k_dense_replace:
                 if isinstance(block.ffn, MoE.Config) and isinstance(
                     block.ffn.expert,
@@ -468,7 +473,6 @@ def remap_hf_state_dict(
         out[f"{b}.norm1.weight"] = hf_sd[f"{p}.input_layernorm.weight"]
         out[f"{b}.norm2.weight"] = hf_sd[f"{p}.post_attention_layernorm.weight"]
 
-        # -- MLA --------------------------------------------------------
         attn, ba = f"{p}.self_attn", f"{b}.attn"
         if _layer_attention(config, i).q_lora_rank is None:
             out[f"{ba}.proj_q.weight"] = hf_sd[f"{attn}.q_proj.weight"]
@@ -476,13 +480,11 @@ def remap_hf_state_dict(
             out[f"{ba}.proj_q_a.weight"] = hf_sd[f"{attn}.q_a_proj.weight"]
             out[f"{ba}.q_a_layernorm.weight"] = hf_sd[f"{attn}.q_a_layernorm.weight"]
             out[f"{ba}.proj_q_b.weight"] = hf_sd[f"{attn}.q_b_proj.weight"]
-        # HF's kv_a_proj_with_mqa → loop's kv_a_proj.
         out[f"{ba}.proj_kv_a.weight"] = hf_sd[f"{attn}.kv_a_proj_with_mqa.weight"]
         out[f"{ba}.kv_a_layernorm.weight"] = hf_sd[f"{attn}.kv_a_layernorm.weight"]
         out[f"{ba}.proj_kv_b.weight"] = hf_sd[f"{attn}.kv_b_proj.weight"]
         out[f"{ba}.proj_out.weight"] = hf_sd[f"{attn}.o_proj.weight"]
 
-        # -- FFN --------------------------------------------------------
         bf = f"{b}.ffn"
         if i < config.first_k_dense_replace:
             gate = hf_sd[f"{p}.mlp.gate_proj.weight"]
@@ -490,8 +492,6 @@ def remap_hf_state_dict(
             out[f"{bf}.up_proj.weight"] = torch.cat([gate, up])
             out[f"{bf}.down_proj.weight"] = hf_sd[f"{p}.mlp.down_proj.weight"]
         else:
-            # MoE router lives at ``ffn.router`` (gate + optional
-            # aux-loss-free correction bias).
             out[f"{bf}.router.gate.weight"] = hf_sd[f"{p}.mlp.gate.weight"]
             moe = _layer_moe(config, i)
             router = moe.router

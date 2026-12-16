@@ -243,7 +243,6 @@ def test_a_true_replay_shard_passes(
     (verdict,) = verifier.poll_once()
     assert verdict.episodes == [0, 1, 2]
     assert not verdict.mismatch
-    # Each episode is checked at the shard's own stride.
     assert strides == [256] * 3
 
 

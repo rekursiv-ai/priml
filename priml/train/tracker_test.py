@@ -118,7 +118,7 @@ def test_tensorboard_log_metrics_requires_a_writer() -> None:
     tracker = TensorBoardTracker.__new__(TensorBoardTracker)
     tracker.writer = None
 
-    with pytest.raises(ValueError, match=r"^Expected self\.writer is not None\.$"):
+    with pytest.raises(ValueError, match=r"^TensorBoardTracker is closed\.$"):
         tracker.log_metrics({"loss": 1.0}, step=0)
 
 

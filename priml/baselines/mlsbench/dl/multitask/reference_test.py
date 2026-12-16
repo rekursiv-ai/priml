@@ -6,11 +6,11 @@ edit produced, written by ``scripts/capture_reference.py``. Equality is exact.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, override
+from typing import TYPE_CHECKING, Final, cast, override
 
 from torch import nn
-from treekle import from_plain
 
 import pytest
 import torch
@@ -20,6 +20,7 @@ from priml.baselines.mlsbench.dl.multitask.data import COARSE_OF_FINE
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
 from priml.baselines.mlsbench.dl.vision.upstream_test import assert_port_record_joins
+from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import mismatches, read_tensors
 
 
@@ -71,7 +72,7 @@ def test_two_updates_with_each_combination_match_the_script(name: str) -> None:
 
 def test_lockstep_hands_back_the_state_after_each_update() -> None:
     states: list[dict[str, torch.Tensor]] = []
-    _ = reference.lockstep_record("sum", states=states)
+    reference.lockstep_record("sum", states=states)
     assert len(states) == vision_reference.STEPS
     assert not torch.equal(
         states[0]["trunk.head.weight"],
@@ -83,7 +84,7 @@ def test_the_loader_batches_carry_superclasses(tmp_path: Path) -> None:
     train, evaluation = reference.loader_batches(tmp_path)
     assert len(train) == len(evaluation) == vision_reference.LOADER_PASSES
     for batch in train[0]:
-        labels = from_plain(batch["label"].tolist(), list[int])
+        labels = cast(Sequence[int], batch["label"].tolist())
         expected = [COARSE_OF_FINE[c] for c in labels]
         assert batch["label_coarse"].tolist() == expected
 
@@ -245,6 +246,19 @@ def test_the_spy_runs_before_first_on_the_first_fine_loss_only() -> None:
     assert spy.epochs == [[0, 5], [1, 5]]
 
 
+def test_the_spy_runs_on_its_losses_device() -> None:
+    inner = reference.COMBINATIONS["sum"]().step.mtl_loss.make()
+    assert_forward_placed(
+        reference.CombinationSpy(inner, before_first=None),
+        (torch.tensor(1.0), torch.tensor(2.0)),
+        _spy_call,
+    )
+
+
+def _spy_call(module: nn.Module, losses: tuple[Tensor, ...]) -> Tensor:
+    return cast(torch.Tensor, module(losses[0], losses[1], 0, 5))
+
+
 class _ObservedSum(_Sum):
     """Record the runner's inputs and add a differentiable parameter sum."""
 
@@ -279,7 +293,7 @@ def test_run_combination_forwards_before_first_before_the_first_fine_loss() -> N
     def before_first(loss: Tensor) -> None:
         seen.append((loss, len(module.losses_fine)))
 
-    _ = reference.run_combination(module, "observed", before_first=before_first)
+    reference.run_combination(module, "observed", before_first=before_first)
 
     assert len(seen) == 1
     assert seen[0][0] is module.losses_fine[0]

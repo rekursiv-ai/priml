@@ -78,7 +78,7 @@ def main() -> int:
     flags = cast(_Flags, parser.parse_args())
     cfg = resolve_config(f"{experiments.__name__}.{flags.experiment}")
     if not isinstance(cfg, Etth1TrainLoop.Config):
-        raise TypeError("Expected an ETTh1 experiment configuration.")
+        raise TypeError(f"--experiment {flags.experiment} is not an ETTh1 experiment.")
     cfg = cfg.copy_tree().finalize()
     directory = flags.directory or Path(cfg.dataset.working_dir)
     checkpoint = flags.checkpoint
@@ -88,7 +88,9 @@ def main() -> int:
         protected.append(selector)
         best = json_loads(selector.read_text(), dict[str, object])
         if from_plain(best["metric"], str) != "total_loss":
-            raise ValueError("Expected a validation total_loss best-checkpoint record.")
+            raise ValueError(
+                f"{selector} must select on total_loss, not {best['metric']}.",
+            )
         checkpoint = checkpoint / f"step_{from_plain(best['step'], int):08d}.pt"
     protected.append(checkpoint)
     output_path = (

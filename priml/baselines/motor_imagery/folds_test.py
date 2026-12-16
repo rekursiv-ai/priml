@@ -21,7 +21,6 @@ def test_subject_folds_place_the_largest_people_first() -> None:
         )
         for index, count in enumerate((2, 4, 5, 7))
     ]
-    # Windows 7 and 5 open two folds; 4 then 2 both join the lightest third.
     assert list(cfg.make()(trials)) == [["S004"], ["S003"], ["S001", "S002"]]
 
 

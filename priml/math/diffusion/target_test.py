@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
-from torch import Tensor, exp
+from torch import exp
 
 import pytest
 import torch
@@ -38,13 +38,12 @@ if TYPE_CHECKING:
         (target_rectified_flow, log_sigma_from_log_snr_per_rectified_flow),
     ],
 )
-def test_target_x(target_fn: TargetFn, corrupt_fn: TensorFn) -> None:
+def test_every_output_broadcasts_to_the_noisy_shape(
+    target_fn: TargetFn,
+    corrupt_fn: TensorFn,
+) -> None:
     torch.manual_seed(42)
-    x_shape = 2, 4, 3, 6, 5
-    _xem = torch.randn(size=(3, *x_shape))
-    x_original: Tensor = _xem[0]
-    eps_original: Tensor = _xem[1]
-    model_noise: Tensor = _xem[2]
+    x_original, eps_original, model_noise = torch.randn(3, 2, 4, 7, 6, 5)
     # Broadcast singleton axes are required by diffusion target normalization.
     log_snr = torch.tensor([-5.0, 0.0, 2.0]).view(-1, 1, 1, 1, 1, 1)
 

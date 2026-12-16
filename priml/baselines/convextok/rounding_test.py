@@ -5,13 +5,11 @@ sort, so ties keep candidate order. Given upstream's own solution, each scheme
 must reproduce upstream's vocabulary set exactly.
 """
 
-from pathlib import Path
-from typing import Final, Literal, cast
+from typing import Literal
 
 from tokenizers import pre_tokenizers
 from treekle import json_loads
 
-import numpy as np
 import pytest
 import torch
 
@@ -21,10 +19,7 @@ from priml.baselines.convextok.rounding import (
     deterministic_rounding,
     integral_rounding,
 )
-from priml.baselines.convextok.testing import TESTDATA, Candidates, Corpus, Vocab
-
-
-_CWD: Final[Path] = Path(__file__).resolve().parent
+from priml.baselines.convextok.testing import TESTDATA, Candidates, Corpus, Vocab, npz
 
 
 @pytest.mark.parametrize(
@@ -43,12 +38,12 @@ def test_rounding_matches_upstream_golden(
         "tokens"
     ]
     budget = json_loads((TESTDATA / "corpus.json").read_text(), Corpus)["budget"]
-    with _npz("program.npz") as program:
+    with npz(TESTDATA / "program.npz") as program:
         token_edges, byte_edges, _ = (
             int(size) for size in torch.from_numpy(program["sizes"])
         )
     # cuOpt's solution of the fixture LP on upstream's default path (PSLP presolve).
-    with _npz("cuopt_solution.npz") as solved:
+    with npz(TESTDATA / "cuopt_solution.npz") as solved:
         solution = torch.from_numpy(solved["x"])
     chosen = rounding(solution[token_edges + byte_edges :], candidates, budget=budget)
     vocabulary = {candidates[int(position)] for position in chosen}
@@ -85,12 +80,6 @@ def test_integral_rounding_keeps_values_from_point_nine_nine() -> None:
     indicators = torch.tensor([0.99, 0.989_999, 1.0, 0.0], dtype=torch.float64)
     chosen = integral_rounding(indicators, ["a", "b", "c", "d"], budget=1)
     assert chosen.tolist() == [0, 2]
-
-
-def _npz(name: str) -> np.lib.npyio.NpzFile:
-    loaded = cast(object, np.load(_CWD / "testdata" / name))
-    assert isinstance(loaded, np.lib.npyio.NpzFile)
-    return loaded
 
 
 if __name__ == "__main__":

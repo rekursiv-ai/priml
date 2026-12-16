@@ -104,8 +104,6 @@ def test_short_adds_the_shortest_long_wins_up_to_their_natural_share() -> None:
         _ghost(7, "timeout", 1_000),
     )
     chosen = short_set([main], cap=100, count=10)
-    # Uncapped wins are 3 of 7 ended, so 3 deaths within the cap need
-    # ceil(3 * 3 / 4) = 3 wins: all three, the shortest first.
     assert _picked(chosen.episodes) == [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (0, 5)]
     composition = chosen.composition
     assert composition.added_wins == 3
@@ -119,7 +117,6 @@ def test_short_adds_the_shortest_long_wins_up_to_their_natural_share() -> None:
     assert fewer.composition.added_wins == 3
     main_two = _pool(*(g for g in main.ghosts if g.ordinal != 3))
     two = short_set([main_two], cap=100, count=10)
-    # Now 3 of 6 ended are wins, so 2 deaths need 2 wins: 300 and 400.
     assert _picked(two.episodes) == [(0, 0), (0, 1), (0, 4), (0, 5)]
 
 
@@ -185,12 +182,9 @@ def test_quiet_runs_collapse_to_their_ends_and_short_ones_stay() -> None:
     live = np.full(300, 10, np.int64)
     none = np.zeros(300, np.int64)
     segments = quiet_segments(active, live=live, decisive=none, rule=rule)
-    # Quiet runs: [0, 100) and [131, 250) collapse; [101, 130) and [251, 300)
-    # are shorter than 64 and stay.
     assert segments.tolist() == [[0, 8], [92, 139], [242, 300]]
     crowd = np.full(300, 100, np.int64)
     busy = np.full(300, 1, np.int64)
-    # With 100 live a decision needs 2 active episodes, so every one is quiet.
     assert quiet_segments(busy, live=crowd, decisive=none, rule=rule).tolist() == [
         [0, 8],
         [292, 300],
@@ -212,8 +206,6 @@ def test_a_death_or_win_is_never_skipped_even_in_a_crowd() -> None:
     busy = np.full(300, 1, np.int64)
     decisive = np.zeros(300, np.int64)
     decisive[150] = 1
-    # One death among 100 live breaks the quiet run: the run before it keeps
-    # its last 8 decisions, so the walk into the death plays too.
     assert quiet_segments(busy, live=crowd, decisive=decisive, rule=rule).tolist() == [
         [0, 8],
         [142, 159],
@@ -245,15 +237,11 @@ def test_wins_puts_the_one_win_pinned_by_seed_first() -> None:
 
 
 def test_unbroken_spreads_short_wins_over_their_lengths_after_the_pinned_one() -> None:
-    # Wins of 10, 20, ..., 100 decisions (ordinal = decisions // 10), one too
-    # long, the pinned one (ordinal 50, seed 50) among them, and a death.
     wins = [_ghost(k, "win", 10 * k) for k in range(1, 11)]
     pool = _pool(*wins, _ghost(50, "win", 45), _ghost(60, "death", 5))
     chosen = unbroken_set([pool], pinned=50, count=4, steps=95)
-    # Fitting wins by length: 10 .. 90; ranks 0, 4, 8 of 9: 10, 50, 90.
     assert [g.decisions for _, g in chosen.episodes] == [45, 10, 50, 90]
     assert (chosen.composition.qualified, chosen.composition.added_wins) == (10, 0)
-    # Too few fit: all that do, then the shortest longer ones.
     few = unbroken_set([pool], pinned=50, count=4, steps=25)
     assert [g.decisions for _, g in few.episodes] == [45, 10, 20, 30]
     assert few.composition.added_wins == 1
@@ -279,8 +267,6 @@ def test_a_time_map_keeps_progress_with_context_and_spreads_idle_stretches() -> 
     runs, level = keep_runs(bytes(flags), rule=TimeRule(steps=100, levels=((2, 3),)))
     assert level == 0
     kept = sorted({t for a, b in int_rows(runs) for t in range(a, b)})
-    # Decision 0, progress and the end with 2 decisions each side, and 3
-    # decisions spread over each idle stretch between them.
     assert {0, 1, 3, 5, *range(8, 13), *range(48, 54), 97, 98, 99} <= set(kept)
     assert len(kept) == 1 + 3 + 5 + 3 + 6 + 3 + 3
     assert runs[0, 0] == 0
@@ -298,7 +284,6 @@ def test_a_time_map_tightens_until_it_fits_and_always_keeps_floors_and_the_end()
     assert level == 2
     assert len(kept) <= 250
     assert {0, 505, 999} <= kept
-    # Too much progress for the budget: progress is thinned, the floor change kept.
     runs, level = keep_runs(bytes(flags), rule=TimeRule(steps=40, levels=((0, 0),)))
     kept = {t for a, b in int_rows(runs) for t in range(a, b)}
     assert level == 1

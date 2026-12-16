@@ -28,8 +28,11 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 def test_residual_mix_config_pprint() -> None:
-    config = ResidualMix.Config(num_layers=2, running=0.5, original=0.25)
-    assert_pprint_golden(test_file=__file__, name="residual_mix", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="residual_mix",
+        config=ResidualMix.Config(num_layers=2, running=0.5, original=0.25),
+    )
 
 
 def test_residual_mix_forward_and_open_kwargs() -> None:

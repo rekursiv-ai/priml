@@ -378,7 +378,6 @@ def test_the_default_chrome_falls_back_to_the_installed_one(
         else chrome
     )
     assert result.stdout == expected
-    # The warning names the Chrome it launches and the command that ends the capture.
     assert result.stderr == (
         f"No Chrome for Testing found: launching {chrome}, which takes the links"
         " you open while it runs. Install one: npx playwright install chromium\n"
@@ -433,7 +432,7 @@ def test_the_default_chrome_off_macos(
     downloaded = browsers / "chromium-1217" / "chrome-linux64" / "chrome"
     if download:
         downloaded.parent.mkdir(parents=True)
-        _ = downloaded.write_text("#!/bin/sh\n")
+        downloaded.write_text("#!/bin/sh\n")
     chrome = str(downloaded) if expected == "download" else expected
     script = (
         f"import {{ defaultChrome }} from {json_dumps((_CWD / 'chrome.mjs').as_uri())};"
@@ -489,14 +488,13 @@ def _install(build: Path, *, arch: str, app: str) -> None:
     if not app:
         build.mkdir(parents=True)
         return
-    # Linux keeps a bare ``chrome``; macOS an app bundle.
     folder = (
         build / arch
         if app == "chrome"
         else build / arch / f"{app}.app" / "Contents" / "MacOS"
     )
     folder.mkdir(parents=True, exist_ok=True)
-    _ = (folder / app).write_text("#!/bin/sh\n")
+    (folder / app).write_text("#!/bin/sh\n")
 
 
 def _node(platform: str, *, env: dict[str, str], home: Path, machine: str) -> _Found:

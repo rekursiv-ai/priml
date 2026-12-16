@@ -78,7 +78,6 @@ def test_orthogonal_is_zero_on_orthonormal_rows_and_skips_unselected() -> None:
         select=with_ndim(everything, 4),
     )
     assert value.item() == 0
-    # A (2, 3) weight of ones has W W^T - I = [[2, 3], [3, 2]].
     linear = orthogonal(
         model,
         **inputs(),
@@ -105,8 +104,6 @@ def test_spatial_coactivation_is_off_until_the_delay_then_ramps() -> None:
         )
 
     assert at(0).item() == 0
-    # A 3x3 window of ones zero-padded at the border: corner 4/9, edge 6/9,
-    # centre 1, so the mean over the 3x3 grid is 4 * (4 * 4 + 4 * 6 + 9) / 81.
     energy = 4 * (4 * 4 + 4 * 6 + 9) / 81
     assert at(5).item() == pytest.approx(energy)
     assert at(3).item() == pytest.approx((0.6 - 0.2) / 0.8 * energy)

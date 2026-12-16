@@ -1,22 +1,19 @@
 """Check Craftax bits per byte, its per-target NLL, and the zstd reference."""
 
-from collections.abc import Mapping
-from functools import cache, partial
+from collections.abc import Mapping, Sequence
+from functools import partial
 from pathlib import Path
-from typing import Final, override
+from typing import Final, cast, override
 
-import copy
 import math
 
 from configgle import Fig
 from torch import nn
-from treekle import from_plain
 
 import pytest
 import torch
 import torch.distributed as dist
 
-from priml.baselines.craftax.world_model.attention import VarlenAttention
 from priml.baselines.craftax.world_model.batch import (
     Kind,
     PackedBatch,
@@ -34,17 +31,9 @@ from priml.baselines.craftax.world_model.metric import (
     counted_nll,
     craftax_target_nll,
 )
-from priml.baselines.craftax.world_model.model import (
-    DecoderBlock,
-    FrameEncoder,
-    WorldModel,
-)
 from priml.baselines.craftax.world_model.schema import FrameSchema, craftax_schema
 from priml.baselines.craftax.world_model.testing import small_schema, tiny_model
 from priml.lib import zstd_compat
-from priml.model.swiglu import SwiGLU
-from priml.model.transformer.block import TransformerBlock
-from priml.model.transformer.transformer import Transformer
 from priml.train.tracker import AsyncTracker, FileTracker
 
 
@@ -57,50 +46,6 @@ position, and ``_one_episode`` packs one window of 7."""
 
 _METRIC_DIST: Final = "priml.baselines.craftax.world_model.metric.dist"
 """The collective the metric's sums cross ranks through, as ``monkeypatch`` names it."""
-
-
-def _tiny_model() -> WorldModel:
-    """Return a copy of the tiny model seeded 0."""
-    return copy.deepcopy(_seeded_tiny_model())
-
-
-# Building the model takes 20 ms, copying it 3 ms; each test gets its own copy.
-@cache
-def _seeded_tiny_model() -> WorldModel:
-    config = WorldModel.Config()
-    config.encoder.channels_in = 16
-    config.decoder.channels_in = 16
-    assert isinstance(config.encoder, FrameEncoder.Config)
-    for stack in (config.encoder.stack, config.decoder.stack):
-        _shrink_stack(stack)
-    config.transformer.channels_in = 36
-    config.transformer.num_layers = 1
-    block = config.transformer.block
-    assert isinstance(block, TransformerBlock.Config)
-    assert isinstance(block.attn, VarlenAttention.Config)
-    assert isinstance(block.ffn, SwiGLU.Config)
-    block.attn.channels_head = 4
-    block.ffn.channels_hidden = 48
-    torch.manual_seed(0)
-    return config.make()
-
-
-def _small_model() -> WorldModel:
-    """Return a copy of the tiny model over the cut schema: 9 local slots, not 152."""
-    return copy.deepcopy(_seeded_small_model())
-
-
-@cache
-def _seeded_small_model() -> WorldModel:
-    return tiny_model(small_schema())
-
-
-def _shrink_stack(stack: Transformer.Config) -> None:
-    stack.num_layers = 1
-    block = stack.block
-    assert isinstance(block, TransformerBlock.Config | DecoderBlock.Config)
-    assert isinstance(block.ffn, SwiGLU.Config)
-    block.ffn.channels_hidden = 32
 
 
 def _segment(
@@ -175,7 +120,7 @@ def _ones(batch: PackedBatch) -> torch.Tensor:
 # one's: the action, reward and done, then each cell and scalar.
 def test_craftax_target_nll_is_the_models_scored_terms_per_job() -> None:
     schema = small_schema()
-    model, batch = _small_model(), _batch(schema)
+    model, batch = tiny_model(schema), _batch(schema)
     with torch.no_grad():
         record = craftax_target_nll(model, batch).view(len(batch.job_at), -1)
         loss = model(batch)
@@ -197,13 +142,12 @@ def test_craftax_target_nll_refuses_a_model_that_scores_no_targets() -> None:
 
 
 def test_each_job_records_the_nll_of_its_own_action() -> None:
-    model, batch = _small_model(), _batch(small_schema())
+    model, batch = tiny_model(small_schema()), _batch(small_schema())
     with torch.no_grad():
         record = craftax_target_nll(model, batch).view(len(batch.job_at), -1)
         logits = model.logits(batch).action.flatten(0, 1)
     acts = ~batch.job_is_start
     at = batch.job_at[acts].long()
-    # The act at ``at`` is predicted from the obs position just before it.
     expected = cross_entropy(logits[at - 1], batch.action.flatten()[at].long()).nll
     assert torch.allclose(record[acts, 0], expected)
     assert bool((record[~acts, 0] == 0).all())
@@ -211,7 +155,7 @@ def test_each_job_records_the_nll_of_its_own_action() -> None:
 
 def test_records_are_exactly_the_targets_the_loss_scores() -> None:
     schema = small_schema()
-    model, batch = _small_model(), _batch(schema)
+    model, batch = tiny_model(schema), _batch(schema)
     with torch.no_grad():
         terms = model.target_terms(batch, model.logits(batch))
     acts = ~batch.job_is_start
@@ -231,8 +175,6 @@ def test_a_full_decision_is_898_bytes() -> None:
     batch = _one_episode()
     metric = CraftaxBitsPerByte.Config().make()
     metric.update(_ones(batch), media=batch, stratum=torch.zeros(WINDOW).long())
-    # One nat per scored target, so bits per byte recovers the byte count. The
-    # start job scores one frame; each decision adds action, reward, and done.
     targets = 3 * 3 + 4 * 150
     assert targets / (math.log(2) * metric.compute()["bpb"]) == pytest.approx(
         894 + 3 * 898,
@@ -245,7 +187,6 @@ def test_bits_per_byte_divides_nats_by_canonical_bytes() -> None:
     metric = CraftaxBitsPerByte.Config().make()
     metric.update(_ones(batch), media=batch, stratum=torch.zeros(WINDOW).long())
     result = metric.compute()
-    # One nat per scored target: 3 actions, 3 rewards, 3 dones, 4 frames.
     targets = 3 * 3 + 4 * 150
     bits = math.log(2)
     assert result["bpb"] == pytest.approx(targets / (bits * (894 + 3 * 898)))
@@ -262,7 +203,6 @@ def test_a_terminal_decision_scores_no_next_frame() -> None:
     batch = _one_episode(terminal=True)
     metric = CraftaxBitsPerByte.Config().make()
     metric.update(_ones(batch), media=batch, stratum=torch.zeros(WINDOW).long())
-    # The start frame and two next frames; the terminal decision has none.
     targets = 3 * 3 + 3 * 150
     expected = targets / (math.log(2) * (3 * 894 + 3 * 4))
     assert metric.compute()["bpb"] == pytest.approx(expected)
@@ -274,7 +214,7 @@ def test_canonical_records_hold_action_reward_and_done_bytes() -> None:
     assert len(data) == 3 * 894 + 3 * 4
     acts = (~batch.job_is_start).nonzero().flatten()
     heads = [data[894:898], data[2 * 894 + 4 : 2 * 894 + 8], data[-4:]]
-    for job, head in zip(from_plain(acts.tolist(), list[int]), heads, strict=True):
+    for job, head in zip(cast(Sequence[int], acts.tolist()), heads, strict=True):
         action = int(batch.action.flatten()[batch.job_at[job]])
         reward = int(batch.job_reward[job])
         done = int(batch.job_done[job])
@@ -287,7 +227,7 @@ def test_canonical_records_hold_action_reward_and_done_bytes() -> None:
 def test_canonical_records_hold_each_jobs_head_then_the_frame_it_generates() -> None:
     batch = _batch()
     expected = bytearray()
-    for job, at in enumerate(from_plain(batch.job_at.tolist(), list[int])):
+    for job, at in enumerate(cast(Sequence[int], batch.job_at.tolist())):
         if not batch.job_is_start[job]:
             expected += bytes([int(batch.action.flatten()[at])])
             expected += int(batch.job_reward[job]).to_bytes(2, "little", signed=True)
@@ -333,8 +273,6 @@ def test_each_target_counts_under_its_decisions_stratum() -> None:
 
 def test_a_start_mid_row_counts_under_its_own_episodes_stratum() -> None:
     batch = _batch()
-    # Row 0 packs a terminal episode into positions 0-6, then starts another at
-    # position 7, right after the first episode's last act.
     assert batch.kind[0, 6] == Kind.ACT
     assert batch.kind[0, 7] == Kind.START
     stratum = torch.zeros(2, 16, dtype=torch.long)
@@ -342,8 +280,6 @@ def test_a_start_mid_row_counts_under_its_own_episodes_stratum() -> None:
     metric = CraftaxBitsPerByte.Config().make()
     metric.update(_ones(batch), media=batch, stratum=stratum)
     board = MODALITIES.index("board")
-    # The first episode generates three frames (its start and two acts; the
-    # terminal act has none), the second five (its start and four acts).
     assert metric.bytes[board, [2, 9]].tolist() == [3 * 792.0, 5 * 792.0]
 
 
@@ -358,8 +294,6 @@ def test_strata_reweight_to_natural_counts() -> None:
     metric.natural_decisions = natural.double()
     metric.update(nll.flatten(), media=batch, stratum=stratum)
     result = metric.compute()
-    # Stratum 0 holds the start job and the first decision, stratum 4 the two
-    # later decisions; each is weighted by natural over sampled decisions.
     weights = torch.tensor([1.0 / 1.0, 9.0 / 2.0])
     nats = torch.tensor([150.0 + 152.0, 2 * 152.0])
     size = torch.tensor([894.0 + 898.0, 2 * 898.0])
@@ -384,7 +318,6 @@ def test_each_record_counts_by_its_positions_weight() -> None:
         weight=weight,
     )
     result = metric.compute()
-    # One nat per target: 150 for the start's frame, 153 per decision.
     nats = 1 * 150 + (2 + 3) * 153
     assert result["nats_per_decision"] == pytest.approx(nats / (2 + 3))
     bytes_ = 1 * 894 + (2 + 3) * 898
@@ -401,20 +334,17 @@ def test_unscored_records_stay_out_of_the_zstd_reference() -> None:
         stratum=torch.zeros(WINDOW).long(),
         weight=weight,
     )
-    # Records run in job order: the start's frame, then one per decision.
     scored = canonical_records(batch)[894 + 898 :]
     assert len(scored) == 2 * 898
     assert metric.compute()["zstd19_bpb"] == pytest.approx(_zstd_bpb(scored))
 
 
 def test_counted_nll_is_the_nll_the_metric_counts_padding_included() -> None:
-    # Opened mid-episode, then padded: the padding jobs sit at position 0, an obs
-    # whose action is scored, so craftax_target_nll gives them its NLL.
     segment = _segment(3, frames=4, starts=False, terminal=False)
     batch = _pad_counts(pack_windows([[segment]], t_g=7, s_max=1), 8)
     assert len(batch.job_at) == 8
     with torch.no_grad():
-        nll = craftax_target_nll(_tiny_model(), batch)
+        nll = craftax_target_nll(tiny_model(craftax_schema()), batch)
     weight = torch.full(WINDOW, 2.0)
     metric = CraftaxBitsPerByte.Config().make()
     metric.update(nll, media=batch, stratum=torch.zeros(WINDOW).long(), weight=weight)
@@ -434,12 +364,10 @@ def test_the_zstd_reference_does_not_depend_on_how_ranks_split_micro_batches() -
     together.compute()
     for metric in alone:
         metric.compute()
-    # Two ranks' references are summed; one rank holding both must agree.
     assert torch.equal(together.reference, alone[0].reference + alone[1].reference)
 
 
 def test_a_micro_batch_with_no_counted_record_changes_nothing() -> None:
-    # A rank that ``EvalSpans`` leaves short repeats a micro-batch at weight 0.
     batch, stratum = _one_episode(), torch.zeros(WINDOW).long()
     repeated = CraftaxBitsPerByte.Config().make()
     repeated.update(_ones(batch), media=batch, stratum=stratum)
@@ -482,8 +410,6 @@ def test_state_dict_round_trips() -> None:
 
 
 def test_a_restored_metric_measures_the_reference_of_its_own_records() -> None:
-    # An evaluation-only run restores a training run's metric and scores other
-    # windows; the saved reference describes the training run's records.
     trained, scored = _one_episode(), _one_episode(terminal=True)
     metric = CraftaxBitsPerByte.Config().make()
     metric.update(_ones(trained), media=trained, stratum=torch.zeros(WINDOW).long())
@@ -530,11 +456,6 @@ def test_ranks_sum_before_dividing(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
 
-def _device_two() -> int:
-    """Name CUDA device 2, as a rank's ``set_device`` would."""
-    return 2
-
-
 def test_nccl_ranks_reduce_on_the_current_cuda_device(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -545,7 +466,7 @@ def test_nccl_ranks_reduce_on_the_current_cuda_device(
     collective = _NcclPeerRank(peer=None)
     host = _HostCuda()
     monkeypatch.setattr(_METRIC_DIST, collective)
-    monkeypatch.setattr(torch.cuda, "current_device", _device_two)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
     monkeypatch.setattr(torch.Tensor, "to", host)
 
     result = _scored([batch], [stratum], natural=natural).compute()
@@ -756,7 +677,7 @@ def _zstd_bpb(*micro_batches: bytes) -> float:
 
 def test_series_need_a_tracker() -> None:
     with pytest.raises(ValueError, match="child tracker"):
-        _ = NanochatSeries.Config().make()
+        NanochatSeries.Config().make()
 
 
 def test_series_forward_images_notes_and_close() -> None:

@@ -225,11 +225,11 @@ class TMaxRolloutData:
         while self._position < len(records):
             batch, consumed = self._compose_update(records, self._position)
             self._position = consumed
-            yield self._pack_update(batch)
+            yield self.pack_update(batch)
         self._position = 0
 
     def pack_update(self, records: Sequence[RolloutRecord]) -> dict[str, object]:
-        """Pack one already-built update for the bound data-parallel rank.
+        """Compute advantages and pack one update for the bound data-parallel rank.
 
         Live collection uses the same packing step as replaying files. It
         broadcasts records, not tensors, so every rank runs this deterministic
@@ -242,18 +242,13 @@ class TMaxRolloutData:
           batch: This rank's packed rows and the update's global token count.
 
         """
-        return self._pack_update(records)
-
-    def _pack_update(self, batch: Sequence[RolloutRecord]) -> dict[str, object]:
-        """Compute advantages and pack one accepted rollout update."""
-        rewards = [record.reward for record in batch]
         advantages = group_advantages(
-            rewards,
+            [record.reward for record in records],
             num_samples_per_prompt=self.config.num_samples_per_prompt,
             advantage_fn=self.config.advantage_fn,
         )
         rows = pack_rollouts(
-            batch,
+            records,
             advantages=advantages,
             pack_length=self.config.pack_length,
             pad_token_id=self._pad_token_id(),

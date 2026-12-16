@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, cast
 
 from configgle import Fig
 from torch import Tensor
 from torch.nn import functional
-from treekle import from_plain
 
 import numpy as np
 import torch
@@ -125,7 +125,7 @@ def pooled_accuracy(probabilities: Tensor, *, labels: Tensor, trials: Tensor) ->
       accuracy: Correct trial labels divided by the number of observed cues.
 
     """
-    unique = sorted(set(from_plain(trials.tolist(), list[int])))
+    unique = sorted(set(cast(Sequence[int], trials.tolist())))
     correct = 0
     for identifier in unique:
         mask = trials == identifier

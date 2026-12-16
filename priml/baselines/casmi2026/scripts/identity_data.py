@@ -192,7 +192,7 @@ def prepare_identity(
     if batch_rows <= 0:
         raise ValueError("batch_rows must be positive.")
     destination = validated_output_path(output, protected=[input_path])
-    destination.mkdir(parents=True, exist_ok=False)
+    destination.mkdir(parents=True)
     chemistry = IdentityChemistry(version)
     source = parquet.ParquetFile(input_path)
     fingerprints = np.lib.format.open_memmap(
@@ -229,19 +229,21 @@ def prepare_identity(
                 index += 1
             writer.write_table(Table.from_pylist(rows, schema=schema))
     fingerprints.flush()
-    manifest: dict[str, object] = {
-        "format_version": 1,
-        "rdkit": version,
-        "raw_bits": 16_551,
-        "numpy": np.__version__,
-        "rows": index,
-        "inputs": input_digests([input_path]),
-        "generator": source_digests(
-            (
-                _THIS,
-                _THIS.with_name("pubchem_data.py"),
-                _THIS.with_name("rdkit_backend.py"),
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "rdkit": version,
+            "raw_bits": 16_551,
+            "numpy": np.__version__,
+            "rows": index,
+            "inputs": input_digests([input_path]),
+            "generator": source_digests(
+                (
+                    _THIS,
+                    _THIS.with_name("pubchem_data.py"),
+                    _THIS.with_name("rdkit_backend.py"),
+                ),
             ),
-        ),
-    }
-    write_manifest(destination, manifest)
+        },
+    )

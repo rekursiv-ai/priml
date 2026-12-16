@@ -44,8 +44,10 @@ class DinoV2Teacher(nn.Module):
 
     def __init__(self, config: Config) -> None:
         super().__init__()
-        if config.image_size % 16:
-            raise ValueError("image_size must be divisible by 16")
+        # ``forward`` feeds the ViT-14 ``224 * image_size // 256`` pixels, which is
+        # ``image_size // 16`` patches only when 256 divides ``image_size``.
+        if config.image_size <= 0 or config.image_size % 256:
+            raise ValueError("image_size must be a positive multiple of 256")
         self.config = config
         # The repository has no tags, and torch.hub accepts a commit only while it is
         # a branch head; once main moves past the pin, validation would refuse it.

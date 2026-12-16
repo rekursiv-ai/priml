@@ -138,10 +138,8 @@ def upstream_lockstep(
 
     """
     task = upstream.narrowed(script, Script)
-    criterion = _CriterionSpy()
+    criterion = upstream.CriterionSpy()
     rates: list[float] = []
-    probes: list[Tensor] = []
-    states: list[dict[str, Tensor]] = []
     config = dict(CONFIG)
     prefix = ""
     if setting:
@@ -151,34 +149,26 @@ def upstream_lockstep(
     with reference.seeded(reference.SEED), host_agnostic_numerics():
         model = upstream.tiny_model(script, config["arch"], reference.CLASSES)
         task.initialize_weights(model)
-        base_lr = trace.settings["lr"]
-        optimizer = torch.optim.SGD(
-            model.parameters(),
-            lr=base_lr,
-            momentum=trace.settings["momentum"],
-            weight_decay=trace.settings["weight_decay"],
-        )
-        for index in range(reference.STEPS):
-            rate = task.get_lr(index, reference.EPOCHS, base_lr, dict(config))
+        optimizer = upstream.sgd(model.parameters(), trace.settings)
+
+        def train(index: int, batch: list[tuple[Tensor, Tensor]]) -> None:
+            rate = task.get_lr(
+                index,
+                reference.EPOCHS,
+                trace.settings["lr"],
+                dict(config),
+            )
             for group in optimizer.param_groups:
                 group["lr"] = rate
             rates.append(rate)
-            batch = [(reference.fixed_media(index), reference.fixed_label(index))]
             task.train_epoch(model, batch, criterion, optimizer, torch.device("cpu"))
-            model.eval()
-            with torch.no_grad():
-                probes.append(
-                    reference.model_logits(
-                        model,
-                        reference.fixed_media(reference.STEPS),
-                    ),
-                )
-            states.append({k: v.clone() for k, v in model.state_dict().items()})
+
+        probes, states = upstream.train_updates(model, train)
     record = {
         f"{prefix}lockstep/{name}/lr": torch.tensor(rates, dtype=torch.float64),
         f"{prefix}lockstep/{name}/loss": torch.stack(criterion.losses),
         f"{prefix}lockstep/{name}/logits": torch.stack(criterion.logits),
-        f"{prefix}lockstep/{name}/probe": torch.stack(probes),
+        f"{prefix}lockstep/{name}/probe": probes,
     }
     return record, states
 
@@ -244,19 +234,3 @@ def upstream_record(
     for values, _ in lockstep.values():
         record |= values
     return record
-
-
-class _CriterionSpy:
-    """Cross-entropy, as ``main`` builds it, keeping what it saw."""
-
-    def __init__(self) -> None:
-        self.criterion = torch.nn.CrossEntropyLoss()
-        self.losses: list[Tensor] = []
-        self.logits: list[Tensor] = []
-
-    def __call__(self, logits: Tensor, targets: Tensor) -> Tensor:
-        """Return the batch's loss."""
-        loss = self.criterion(logits, targets)
-        self.losses.append(loss.detach())
-        self.logits.append(logits.detach())
-        return loss

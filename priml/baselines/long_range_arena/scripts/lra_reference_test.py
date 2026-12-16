@@ -652,10 +652,7 @@ def test_a_training_run_records_each_update_its_forward_and_masks(
         assert record[f"{prefix}step"] == i + 1
     assert record["eval0/batch/inputs"].shape == (2, 5)
     assert record["eval0/metrics/denominator"] == 2.0
-    # Calls: the init (1), a lambda (2), each update's eval and train forward
-    # before it (3, 4, only the first), the updates (5-7), the evaluation (8).
     draws = json_loads(str(record["draws"]), list[tuple[list[int], int, int, str, int]])
-    # Three dropouts of one shape per call: ordinals 0-2, restarting each call.
     assert [
         (shape, width, ordinal, call) for shape, width, ordinal, _, call in draws
     ] == [

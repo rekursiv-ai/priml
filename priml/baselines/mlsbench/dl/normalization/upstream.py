@@ -218,74 +218,31 @@ def upstream_lockstep(
     """
     task = upstream.narrowed(script, Script)
     criterion = upstream.CriterionSpy()
-    probes: list[Tensor] = []
-    states: list[dict[str, Tensor]] = []
     with reference.seeded(reference.SEED), host_agnostic_numerics():
         model = upstream.tiny_model(script, arch, reference.CLASSES)
         task.initialize_weights(model)
-        optimizer = torch.optim.SGD(
-            model.parameters(),
-            lr=trace.settings["lr"],
-            momentum=trace.settings["momentum"],
-            dampening=trace.settings["dampening"],
-            weight_decay=trace.settings["weight_decay"],
-            nesterov=bool(trace.settings["nesterov"]),
+        optimizer = upstream.sgd(model.parameters(), trace.settings)
+        probes, states = upstream.train_updates(
+            model,
+            lambda _, batch: task.train_epoch(
+                model,
+                batch,
+                criterion,
+                optimizer,
+                torch.device("cpu"),
+            ),
+            scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer,
+                T_max=reference.EPOCHS,
+            ),
         )
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer,
-            T_max=reference.EPOCHS,
-        )
-        for index in range(reference.STEPS):
-            batch = [(reference.fixed_media(index), reference.fixed_label(index))]
-            task.train_epoch(model, batch, criterion, optimizer, torch.device("cpu"))
-            model.eval()
-            with torch.no_grad():
-                probes.append(
-                    reference.model_logits(
-                        model,
-                        reference.fixed_media(reference.STEPS),
-                    ),
-                )
-            states.append({k: v.clone() for k, v in model.state_dict().items()})
-            scheduler.step()
     prefix = prefix or f"lockstep/{name}/"
     record = {
         f"{prefix}loss": torch.stack(criterion.losses),
         f"{prefix}logits": torch.stack(criterion.logits),
-        f"{prefix}probe": torch.stack(probes),
+        f"{prefix}probe": probes,
     }
     return record, states
-
-
-def upstream_setting_lockstep(
-    scripts: dict[str, Upstream],
-    settings: Iterable[str],
-    trace: MainTrace,
-) -> dict[str, Lockstep]:
-    """Run :func:`upstream_lockstep` per setting and normalization on its tiny network.
-
-    Args:
-      scripts: Each variant's script, keyed as :func:`variants`.
-      settings: Keys of the vision ``reference.SETTINGS``.
-      trace: Source of the optimizer settings; every setting's launch passes
-        the same.
-
-    Returns:
-      lockstep: Keyed ``<setting>/<norm>``, records under
-        ``settings/<setting>/lockstep/<norm>/``.
-
-    """
-    return {
-        f"{setting}/{name}": upstream_lockstep(
-            script,
-            name,
-            trace,
-            arch=reference.SETTINGS[setting].arch,
-            prefix=f"settings/{setting}/lockstep/{name}/",
-        )
-        for setting in settings
-        for name, script in scripts.items()
-    }
 
 
 def upstream_record(
@@ -304,16 +261,11 @@ def upstream_record(
       record: Keyed as :func:`~priml.baselines.mlsbench.dl.normalization.reference.port_record`.
 
     """
-    record: dict[str, Tensor] = {}
+    pristine = traces["batch_norm"]
+    record = upstream.recipe(pristine)
     for name, script in scripts.items():
         record |= upstream_norm(script, name)
     record |= upstream_groups(scripts["group_norm"])
-    pristine = traces["batch_norm"]
-    record["schedule/lr"] = torch.tensor(pristine.rates, dtype=torch.float64)
-    record["optimizer/settings"] = torch.tensor(
-        [pristine.settings[name] for name in reference.HYPERPARAMETERS],
-        dtype=torch.float64,
-    )
     record["best/accuracy"] = torch.tensor(pristine.best, dtype=torch.float64)
     for name, trace in traces.items():
         record[f"draws/{name}"] = trace.draws

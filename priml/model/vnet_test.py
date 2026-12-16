@@ -60,7 +60,7 @@ def test_composites_infer_only_unspecified_widths(config: Fig[object]) -> None:
 
 
 def test_defaults_are_the_canonical_five_width_vnet() -> None:
-    config = VNet.Config(channels_in=1, channels_out=2).copy_tree().finalize()
+    config = VNet.Config(channels_in=1, channels_out=2).finalize()
     assert config.channels_hidden == (16, 32, 64, 128, 256)
     assert [stage.num_layers for stage in config.down] == [1, 2, 3, 2]
     assert [stage.num_layers for stage in config.up] == [2, 2, 1, 1]
@@ -242,13 +242,12 @@ def test_skip_decoder_is_placed_and_traces() -> None:
     skip = torch.randn(2, 7, 6, 10, requires_grad=True)
     traced = cost(config, x, keywords={"skip": skip})
     assert traced.params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, (x, skip), _run_up)
 
+    def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
+        assert isinstance(module, VNetUp)
+        return module.forward(inputs[0], skip=inputs[1])
 
-def _run_up(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-    assert isinstance(module, VNetUp)
-    assert len(inputs) == 2
-    return module.forward(inputs[0], skip=inputs[1])
+    assert_forward_placed(module, (x, skip), run)
 
 
 def test_invalid_input_and_stage_geometry_is_rejected() -> None:
@@ -281,8 +280,7 @@ def test_invalid_input_and_stage_geometry_is_rejected() -> None:
 
 
 def test_input_repeats_the_image_channels_into_the_first_residual() -> None:
-    config = VNetInput.Config(channels_in=2, channels_out=6)
-    layer = config.make()
+    layer = VNetInput.Config(channels_in=2, channels_out=6).make()
     assert layer.repeats == 3
     x = torch.arange(3 * 2 * 4 * 6, dtype=torch.float32).reshape(3, 2, 4, 6)
     expected = elu(layer.layer(x) + x.repeat(1, 3, 1, 1))

@@ -30,8 +30,9 @@ from priml.baselines.casmi2026.dreams import (
     safe_tail,
 )
 from priml.baselines.casmi2026.model import DreamAttention, DreamsFP, FPNet
-from priml.baselines.casmi2026.model_test import set_block_heads, tiny_dreams
+from priml.baselines.casmi2026.model_test import tiny_dreams
 from priml.baselines.casmi2026.peaks import prepare_peaks
+from priml.baselines.casmi2026.testing import set_heads
 from priml.model.transformer.block import TransformerBlock
 
 
@@ -76,7 +77,7 @@ def bank_spectra() -> list[SpectrumRequest]:
 def source_checkpoint(*, index: int) -> dict[str, object]:
     """Wrap a tiny model, seeded by its index, in the released checkpoint envelope."""
     with torch.random.fork_rng(devices=[]):
-        _ = torch.manual_seed(index)
+        torch.manual_seed(index)
         model = (tiny_released_dreams() if index == 2 else tiny_fpnet()).make()
     checkpoint: dict[str, object] = {
         "model": model.released_state(),
@@ -128,7 +129,7 @@ def tiny_fpnet() -> FPNet.Config:
     config.channels_out = 7
     config.channels_hidden = 8
     config.num_layers = 1
-    set_block_heads(config.block, 2)
+    set_heads(config.block.attn, 2)
     config.head.channels_hidden = 3
     config.head_elements.channels_hidden = 2
     return config
@@ -179,7 +180,6 @@ def test_bank_keeps_or_averages_the_model_axis_of_single_and_merged_items(
     spectra = bank_spectra()
     single, merged = bank.items(spectra, merged_counts=[0, 12, 2, 1])
     assert [item.merged_count for item in single] == [1, 8, 2, 1]
-    # One merged item per present polarity, positive first; counts cap at eight.
     assert [(item.mode, item.merged_count) for item in merged] == [(1, 8), (-1, 3)]
     assert [(item.precursor, item.energy) for item in merged] == [(110, 10), (85, 50)]
     mz, _, pad, *_, count, _ = collate_main(single)
@@ -251,7 +251,7 @@ def test_bank_checkpoints_must_share_one_fingerprint_width(tmp_path: Path) -> No
     checkpoint.model.channels_out = 6
     config.checkpoints.append(checkpoint)
     with pytest.raises(ValueError, match="disagree on fingerprint width"):
-        _ = config.make()
+        config.make()
 
 
 def test_checkpoint_pin_geometry_and_architecture_are_verified(tmp_path: Path) -> None:
@@ -262,18 +262,18 @@ def test_checkpoint_pin_geometry_and_architecture_are_verified(tmp_path: Path) -
     wrong = BankCheckpoint.Config()
     wrong.path, wrong.sha256 = path, "wrong"
     with pytest.raises(RuntimeError, match="hashes to"):
-        _ = wrong.make()
+        wrong.make()
     wrong.sha256 = ""
     with pytest.raises(ValueError, match="requires its SHA256 pin"):
-        _ = wrong.make()
+        wrong.make()
     wrong.sha256, wrong.model = pinned.sha256, tiny_fpnet()
     with pytest.raises(ValueError, match="Unknown neural checkpoint architecture"):
-        _ = wrong.make()
+        wrong.make()
     declared = pinned.model
     assert isinstance(declared, DreamsFP.Config)
     declared.max_peaks += 1
     with pytest.raises(ValueError, match="differ from the declared"):
-        _ = pinned.make()
+        pinned.make()
     declared.max_peaks -= 1
     assert pinned.make().model is not None
     for name, value in (
@@ -286,7 +286,7 @@ def test_checkpoint_pin_geometry_and_architecture_are_verified(tmp_path: Path) -
         torch.save(checkpoint, path)
         pinned.sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
         with pytest.raises(ValueError, match=r"Unknown|precursor|faithful"):
-            _ = pinned.make()
+            pinned.make()
         checkpoint[name] = original
     fpnet = source_checkpoint(index=0)
     torch.save(fpnet, path)
@@ -294,7 +294,7 @@ def test_checkpoint_pin_geometry_and_architecture_are_verified(tmp_path: Path) -
     assert isinstance(declared_fpnet.model, FPNet.Config)
     declared_fpnet.model.channels_hidden = 16
     with pytest.raises(ValueError, match="geometry"):
-        _ = declared_fpnet.make()
+        declared_fpnet.make()
 
 
 def test_checkpoint_path_resolves_beneath_its_base_dir(tmp_path: Path) -> None:
@@ -344,7 +344,7 @@ def test_dreams_precision_recipe_preserves_training_only_under_bfloat16(
     assert config.make().model is not None
     attention.precision.dtype = None if expected else torch.float32
     with pytest.raises(ValueError, match="attention precision"):
-        _ = config.make()
+        config.make()
 
 
 def test_neural_items_consume_source_ce_n_without_an_override(tmp_path: Path) -> None:
@@ -378,7 +378,6 @@ def test_store_selects_the_relative_window_in_distance_order(tmp_path: Path) -> 
     assert store.index is not None
     assert store.index.mass.dtype == np.float64
     assert store.index.order.tolist() == [1, 0, 2, 3]
-    # The 10 ppm window around 100 spans [99.999, 100.001].
     assert (selection.low, selection.high) == (0, 2)
     assert selection.rows.tolist() == [1, 0]
     assert selection.smiles == ("b", "a")
@@ -394,7 +393,6 @@ def test_store_selects_the_relative_window_in_distance_order(tmp_path: Path) -> 
     assert result == ["c", "b"]
     assert audit is not None
     assert audit["dreams_added"] == 1
-    # The original keeps its first rank, so nothing counts as promoted.
     assert audit["promoted_original"] == 0
 
 
@@ -501,7 +499,7 @@ def test_missing_store_is_optional_and_present_invalid_store_is_deferred(
         == full
     )
     with pytest.raises(ValueError, match=r"pickle|pickled|magic"):
-        store.candidates(100.0)
+        store.select(100.0)
 
 
 def test_positive_subdalton_targets_use_the_optional_store(tmp_path: Path) -> None:
@@ -553,7 +551,7 @@ def test_numpy_object_versions_use_only_restricted_scientific_reconstruction(
         )
     store = DreamsStore.load(tmp_path)
     assert store is not None
-    assert store.candidates(100.0) == ("C", "O")
+    assert store.select(100.0).smiles == ("C", "O")
     assert store.index is not None
     assert store.index.mass.dtype == np.float64
     with (tmp_path / "dreams_np_smiles.npy").open("wb") as handle:
@@ -561,7 +559,7 @@ def test_numpy_object_versions_use_only_restricted_scientific_reconstruction(
     forbidden = DreamsStore.load(tmp_path)
     assert forbidden is not None
     with pytest.raises(pickle.UnpicklingError, match=r"builtins\.range"):
-        forbidden.candidates(100.0)
+        forbidden.select(100.0)
 
 
 def test_present_array_failures_propagate_and_only_selected_bytes_decode(
@@ -571,19 +569,19 @@ def test_present_array_failures_propagate_and_only_selected_bytes_decode(
     store = DreamsStore.load(tmp_path)
     assert store is not None
     with pytest.raises(FileNotFoundError):
-        store.candidates(100.0)
+        store.select(100.0)
     (tmp_path / "dreams_np_smiles.npy").write_bytes(b"malformed")
     with pytest.raises(ValueError, match=r"pickle|pickled|magic"):
-        store.candidates(100.0)
+        store.select(100.0)
     np.save(tmp_path / "dreams_np_smiles.npy", np.array([b"C", b"\xff"]))
-    assert store.candidates(100.0) == ("C",)
+    assert store.select(100.0).smiles == ("C",)
     with pytest.raises(UnicodeDecodeError):
-        store.candidates(200.0)
+        store.select(200.0)
     np.save(tmp_path / "dreams_np_smiles.npy", np.array(["C", "O", "N"]))
     mismatched = DreamsStore.load(tmp_path)
     assert mismatched is not None
     with pytest.raises(AssertionError):
-        mismatched.candidates(100.0)
+        mismatched.select(100.0)
     with (tmp_path / "dreams_np_smiles.npy").open("wb") as handle:
         np.lib.format.write_array_header_1_0(
             handle,
@@ -593,7 +591,7 @@ def test_present_array_failures_propagate_and_only_selected_bytes_decode(
     malformed = DreamsStore.load(tmp_path)
     assert malformed is not None
     with pytest.raises(TypeError, match="NumPy array"):
-        malformed.candidates(100.0)
+        malformed.select(100.0)
 
 
 if __name__ == "__main__":

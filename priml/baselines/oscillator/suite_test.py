@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from dataclasses import field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Self, override
+from typing import TYPE_CHECKING, Final, Literal, Self, override
 
+import hashlib
+import logging
+import re
 import sys
+import time
 
 from configgle import Fig, LateBound, Makes, Makes2, traverse
 from torch import Tensor
@@ -38,6 +42,21 @@ if TYPE_CHECKING:
     from priml.baselines.oscillator.data import Windows
     from priml.baselines.oscillator.train_step import FitReport
 
+SUITE_LOGGER: Final = BenchmarkSuite.__module__
+LARGEST_SYSTEM_SEED: Final = (2**32 - 1 - 5) // 10
+BUDGET_COUNTS: Final = "Reference budgets need a label and positive split counts."
+RECIPE_SEEDS: Final = "A recipe needs a name and distinct model seeds."
+MODEL_SEED_RANGE: Final = "Model seeds must lie in [0, 2**32)."
+RECIPE_NAMES: Final = "Recipes need distinct names and must include the baseline."
+FAMILY_NAMES: Final = "Development and audit must contain disjoint named families."
+SEED_ROOM: Final = "System seeds must leave room for five distinct data streams."
+INTEGRATION: Final = (
+    "Integration checks need a finer grid and a finite positive tolerance."
+)
+REPEATED_STATES: Final = "A trajectory's initial state appears in more than one split."
+FINITE_DIAGNOSTICS: Final = "Reference diagnostic scores must be finite."
+CHANGED_RUN: Final = "Cannot resume a different protocol, source, or environment."
+
 
 def test_release_holdouts_and_planned_counts_are_explicit() -> None:
     cfg = exp040()
@@ -64,8 +83,8 @@ def test_suite_geometry_reaches_methods_before_their_first_finalization() -> Non
     for recipe in cfg.recipes:
         recipe.seeds = recipe.seeds[:1]
     suite = cfg.make()
-    for _, _, _, planned in suite.plan("audit"):
-        study = planned.finalized()
+    for planned in suite.plan("audit"):
+        study = planned.study.finalized()
         if isinstance(study.method, ForecastGeometry):
             assert (study.method.seq_len, study.method.pred_len) == (8, 3)
         assert (study.data.seq_len, study.data.pred_len) == (8, 3)
@@ -86,18 +105,19 @@ def test_planning_does_not_copy_the_recipe_data_it_replaces(
         return original(data, visited)
 
     monkeypatch.setattr(ForecastData.Config, "copy_tree", copy_data)
-    planned = list(suite.plan("audit"))
+    planned = [run.study for run in suite.plan("audit")]
     assert len(planned) == 18
     assert all(
         data is not recipe.study.data
         for data in copied
         for recipe in suite.config.recipes
     )
-    assert len({id(study.data) for _, _, _, study in planned}) == len(planned)
-    assert len({id(study.method) for _, _, _, study in planned}) == len(planned)
-    tasks = dict(suite.tasks("audit"))
-    for _, system_id, _, study in planned:
-        task = tasks[system_id]
+    assert len({id(study.data) for study in planned}) == len(planned)
+    assert len({id(study.method) for study in planned}) == len(planned)
+    tasks = {system_id: data for _, system_id, data in suite.tasks("audit")}
+    for run in suite.plan("audit"):
+        study = run.study
+        task = tasks[run.system_id]
         for leaf in (
             "cheap",
             "reference",
@@ -111,8 +131,8 @@ def test_planning_does_not_copy_the_recipe_data_it_replaces(
             if leaf not in {"train", "validation"}:
                 assert getattr(study.data, leaf) == getattr(task, leaf), leaf
     assert (
-        len({id(study.data.train) for _, _, _, study in planned})
-        == len({id(study.data.shifted) for _, _, _, study in planned})
+        len({id(study.data.train) for study in planned})
+        == len({id(study.data.shifted) for study in planned})
         == len(planned)
     )
 
@@ -124,15 +144,15 @@ def test_planned_methods_share_no_nested_config_with_their_recipe() -> None:
     cfg.budgets = cfg.budgets[:1]
     for recipe in cfg.recipes:
         recipe.seeds = recipe.seeds[:1]
-    for recipe, _, _, study in cfg.make().plan("audit"):
+    for planned in cfg.make().plan("audit"):
         nested = {
             id(found.config)
-            for found in traverse(recipe.study.method, Fig, recurse=True)
+            for found in traverse(planned.recipe.study.method, Fig, recurse=True)
             if found.fqn
         }
         copied = {
             id(found.config)
-            for found in traverse(study.method, Fig, recurse=True)
+            for found in traverse(planned.study.method, Fig, recurse=True)
             if found.fqn
         }
         assert len(copied) == len(nested)
@@ -184,7 +204,7 @@ def test_template_owners_run_their_own_finalizers(finalized: bool) -> None:
     sampled = family.make()
     assert sampled.draw(0).cubic == 0.4
     assert sampled.bound_root is sampled
-    planned = next(suite.plan("audit"))[3]
+    planned = next(suite.plan("audit")).study
     assert planned.make().config.data.seq_len == cfg.data.seq_len
 
 
@@ -198,10 +218,10 @@ def test_diagnostics_reject_nonfinite_scores_before_aggregating(
         reference.cubic = 0.4
         cfg.audit[0].reference = reference
     suite = cfg.make()
-    system_id, data = next(suite.tasks("audit"))
+    _, system_id, data = next(suite.tasks("audit"))
     if diagnostic == "oracle":
         data.train.amplitude = (1e20, 2e20)
-    with pytest.raises(ValueError, match="finite"):
+    with pytest.raises(ValueError, match=_exactly(FINITE_DIAGNOSTICS)):
         suite.diagnose(system_id, data, budget="small")
 
 
@@ -219,7 +239,7 @@ def test_enclosing_finalization_preserves_recipe_and_task_boundaries() -> None:
     assert resolved.seeds == [11, 12, 17]
     assert isinstance(resolved.study, _BoundStudy.Config)
     assert resolved.study.bindings == []
-    planned = next(owner.suite.plan("audit"))[3].finalized()
+    planned = next(owner.suite.plan("audit")).study.finalized()
     assert isinstance(planned, _BoundStudy.Config)
     assert planned.bindings == [(6, 4, 11)]
     assert recipe.seeds == [11, 12]
@@ -243,7 +263,10 @@ def test_native_launcher_rejects_flags_before_writing_or_fitting(
         "argv",
         ["priml", "priml.baselines.oscillator.experiments.exp040", "--help"],
     )
-    with pytest.raises(TypeError, match="Path"):
+    with pytest.raises(
+        TypeError,
+        match=_exactly("The output directory must be a Path or None."),
+    ):
         launch.main()
 
 
@@ -252,11 +275,11 @@ def test_data_budgets_are_nested_and_every_method_receives_the_same_task() -> No
     before = cfg.copy_tree()
     state = torch.random.get_rng_state()
     plan = list(cfg.make().plan("audit"))
-    first = plan[0][3]
+    first = plan[0].study
     second = next(
-        study
-        for _, system, _, study in plan
-        if system == plan[0][1] and study.data.train.count == 8
+        run.study
+        for run in plan
+        if run.system_id == plan[0].system_id and run.study.data.train.count == 8
     )
     small = first.data.make().windows(
         first.data.train,
@@ -273,9 +296,9 @@ def test_data_budgets_are_nested_and_every_method_receives_the_same_task() -> No
         second.make().score_scale(large),
     )
     same_task = [
-        study.data
-        for _, system, _, study in plan
-        if system == plan[0][1] and study.data.train.count == 4
+        run.study.data
+        for run in plan
+        if run.system_id == plan[0].system_id and run.study.data.train.count == 4
     ]
     assert all(data == same_task[0] for data in same_task)
     assert cfg == before
@@ -300,10 +323,31 @@ def test_extra_reference_data_cannot_change_the_scoring_denominator(
     cfg.recipes[0].seeds = cfg.recipes[0].seeds[:1]
     cfg.recipes[1].seeds = cfg.recipes[1].seeds[:1]
     suite = cfg.make()
-    records, diagnostics = suite.run(tmp_path / "audit", phase="audit")
+    directory = tmp_path / "nested" / "audit"
+    started = time.perf_counter()
+    records, diagnostics = suite.run(directory, phase="audit")
+    elapsed = time.perf_counter() - started
     assert all(record["status"] == "complete" for record in records)
-    assert len(diagnostics) == 2
+    assert all(0 <= record["elapsed_seconds"] <= elapsed for record in records)
+    assert [(row["system_id"], row["budget"]) for row in diagnostics] == [
+        ("cubic-000", "small"),
+        ("cubic-000", "large"),
+    ]
     assert all(row["oracle_scaled_mse"] == 0 for row in diagnostics)
+    for planned in suite.plan("audit"):
+        assert (directory / f"{planned.run_id}.txt").read_text() == (
+            planned.study.pformat(hide_default_values=False) + "\n"
+        )
+        assert (
+            (directory / f"{planned.run_id}.json")
+            .read_text()
+            .startswith('{\n  "run_id": ')
+        )
+    for name, first_key in (
+        ("run-manifest.json", "config_sha256"),
+        ("results.json", "version"),
+    ):
+        assert (directory / name).read_text().startswith(f'{{\n  "{first_key}": ')
     for small in (row for row in records if row["budget"] == "small"):
         large = next(
             row
@@ -319,7 +363,7 @@ def test_extra_reference_data_cannot_change_the_scoring_denominator(
         assert small["result"]["reference_budget"] == 6
         assert large["result"]["reference_budget"] == 11
     with pytest.raises(FileExistsError):
-        suite.run(tmp_path / "audit", phase="audit")
+        suite.run(directory, phase="audit")
 
 
 @pytest.mark.parametrize("phase", ["audit", "development"])
@@ -356,6 +400,10 @@ def test_native_suite_run_uses_config_defaults_and_writes_every_attempt(
         "failed" if failed else "complete",
         "complete",
     ]
+    family = (cfg.development if phase == "development" else cfg.audit)[0].name
+    assert {(run["family"], run["system_id"]) for run in runs} == {
+        (family, f"{family}-000"),
+    }
     for run in runs:
         assert (
             json_loads(
@@ -371,12 +419,19 @@ def test_native_suite_run_uses_config_defaults_and_writes_every_attempt(
     assert len(summary) == 4
     for row in summary:
         expected_failures = int(failed and row["method"] == "dlinear")
+        assert row["baseline"] == cfg.baseline
         assert row["failed_runs"] == expected_failures
         assert (row["scaled_mse"] is None) == bool(expected_failures)
-    assert (cfg.working_dir / "protocol.txt").read_text() == cfg.pformat(
-        hide_default_values=False,
-        mask_memory_addresses=True,
-    ) + "\n"
+    protocol = (cfg.working_dir / "protocol.txt").read_text()
+    assert protocol == cfg.pformat(hide_default_values=False) + "\n"
+    manifest = json_loads(
+        (cfg.working_dir / "run-manifest.json").read_text(),
+        dict[str, object],
+    )
+    assert (
+        manifest["config_sha256"]
+        == hashlib.sha256(protocol.removesuffix("\n").encode()).hexdigest()
+    )
     assert cfg == before
     with pytest.raises(FileExistsError):
         cfg.make().run()
@@ -398,11 +453,12 @@ def test_nonfinite_model_runs_are_retained_as_failures(tmp_path: Path) -> None:
     assert len(records) == 1
     assert records[0]["status"] == "failed"
     assert records[0]["result"] is None
-    assert records[0]["error"] is not None
+    assert records[0]["error"] == "ValueError: A forecast produced a nonfinite metric."
 
 
 def test_adapter_type_errors_are_recorded_and_later_recipes_continue(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     cfg = tiny_suite()
     cfg.audit = cfg.audit[:1]
@@ -410,9 +466,14 @@ def test_adapter_type_errors_are_recorded_and_later_recipes_continue(
     cfg.budgets = cfg.budgets[:1]
     cfg.recipes[0].seeds = [11]
     cfg.recipes[0].study.method = TypeErrorForecast.Config()
+    caplog.set_level(logging.INFO, logger=SUITE_LOGGER)
     records, _ = cfg.make().run(tmp_path / "attempts", phase="audit")
     assert [record["status"] for record in records] == ["failed", "complete"]
     assert records[0]["error"] == "TypeError: Upstream forecast shape changed."
+    assert _suite_logs(caplog)[:2] == [
+        (logging.ERROR, f"Method failed: {records[0]['run_id']}"),
+        (logging.INFO, f"1 failed {records[0]['run_id']}"),
+    ]
     assert records[0]["result"] is None
     saved = json_loads(
         (tmp_path / "attempts" / f"{records[0]['run_id']}.json").read_text(),
@@ -436,14 +497,40 @@ def test_diagnostic_failures_abort_before_attempting_methods(tmp_path: Path) -> 
     cfg = tiny_suite()
     cfg.data.train = RepeatedInitialStates.Config()
     directory = tmp_path / "bad_task"
-    with pytest.raises(ValueError, match="initial state"):
+    with pytest.raises(ValueError, match=_exactly(REPEATED_STATES)):
         cfg.make().run(directory, phase="audit")
     assert not list(directory.glob("*--*.json"))
+
+
+def test_records_are_written_through_a_temporary_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_rename(path: Path, target: Path) -> Path:
+        del path, target
+        raise OSError("rename interrupted")
+
+    cfg = tiny_suite()
+    cfg.recipes = cfg.recipes[:1]
+    suite = cfg.make()
+    run_id = next(suite.plan("audit")).run_id
+    monkeypatch.setattr(Path, "replace", fail_rename)
+    directory = tmp_path / "interrupted"
+    with pytest.raises(OSError, match="rename interrupted"):
+        suite.run(directory, phase="audit")
+    assert (
+        json_loads((directory / f"{run_id}.json.tmp").read_text(), BenchmarkRun)[
+            "run_id"
+        ]
+        == run_id
+    )
+    assert not (directory / f"{run_id}.json").exists()
 
 
 @pytest.mark.parametrize("method", ["pretrained", "sparse"])
 def test_resume_retains_attempts_and_rejects_changed_provenance(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
     method: str,
 ) -> None:
     cfg = tiny_suite()
@@ -469,21 +556,28 @@ def test_resume_retains_attempts_and_rejects_changed_provenance(
     directory = tmp_path / "run"
     records, _ = suite.run(directory, phase="audit", provenance={"source": "first"})
     retained = directory / f"{records[0]['run_id']}.json"
+    assert json_loads(retained.read_text(), BenchmarkRun) == records[0]
     original = retained.read_bytes()
     missing = directory / f"{records[-1]['run_id']}.json"
     missing.unlink()
+    caplog.set_level(logging.INFO, logger=SUITE_LOGGER)
     resumed, _ = suite.run(
         directory,
         phase="audit",
         resume=True,
         provenance={"source": "first"},
     )
+    assert _suite_logs(caplog) == [
+        (logging.INFO, f"1 retained {records[0]['run_id']}"),
+        (logging.INFO, f"2 complete {records[-1]['run_id']}"),
+        (logging.INFO, f"Results: {directory / 'results.json'}"),
+    ]
     assert len(resumed) == len(records)
     assert resumed[0] == records[0]
     assert retained.read_bytes() == original
     assert missing.is_file()
     assert suite.summarize(resumed, phase="audit")
-    with pytest.raises(ValueError, match="resume"):
+    with pytest.raises(ValueError, match=_exactly(CHANGED_RUN)):
         suite.run(
             directory,
             phase="audit",
@@ -491,7 +585,7 @@ def test_resume_retains_attempts_and_rejects_changed_provenance(
             provenance={"source": "changed"},
         )
     cfg.budgets[0].train += 1
-    with pytest.raises(ValueError, match="resume"):
+    with pytest.raises(ValueError, match=_exactly(CHANGED_RUN)):
         cfg.make().run(
             directory,
             phase="audit",
@@ -499,7 +593,10 @@ def test_resume_retains_attempts_and_rejects_changed_provenance(
             provenance={"source": "first"},
         )
     (directory / "foreign--run.json").write_text(json_dumps(records[0]))
-    with pytest.raises(ValueError, match="unplanned"):
+    with pytest.raises(
+        ValueError,
+        match=_exactly("The output contains an unplanned run."),
+    ):
         suite.run(directory, phase="audit", resume=True, provenance={"source": "first"})
 
 
@@ -542,22 +639,34 @@ def test_direct_resume_rejects_an_ambient_default_dtype_change(
         del phase
         return ()
 
-    suite = tiny_suite().make()
+    cfg = tiny_suite()
+    suite = cfg.make()
     monkeypatch.setattr(suite, "plan", no_runs)
     directory = tmp_path / "dtype"
-    suite.run(directory, phase="audit")
+    provenance: dict[str, object] = {"source": ("first", "clean")}
+    suite.run(directory, phase="development", provenance=provenance)
     original = torch.get_default_dtype()
-    manifest = json_loads(
+    assert json_loads(
         (directory / "run-manifest.json").read_text(),
         dict[str, object],
-    )
-    assert manifest["torch_default_dtype"] == str(original)
+    ) == {
+        "config_sha256": suite_digest(cfg),
+        "torch_default_dtype": str(original),
+        "phase": "development",
+        "provenance": provenance,
+    }
+    suite.run(directory, phase="development", resume=True, provenance=provenance)
     try:
         torch.set_default_dtype(
             torch.float64 if original == torch.float32 else torch.float32,
         )
-        with pytest.raises(ValueError, match="environment"):
-            suite.run(directory, phase="audit", resume=True)
+        with pytest.raises(ValueError, match=_exactly(CHANGED_RUN)):
+            suite.run(
+                directory,
+                phase="development",
+                resume=True,
+                provenance=provenance,
+            )
     finally:
         torch.set_default_dtype(original)
 
@@ -567,7 +676,10 @@ def test_crossing_reference_budgets_are_rejected(counts: list[tuple[int, int]]) 
     cfg = tiny_suite()
     for budget, (train, validation) in zip(cfg.budgets, counts, strict=True):
         budget.train, budget.validation = train, validation
-    with pytest.raises(ValueError, match="nested"):
+    with pytest.raises(
+        ValueError,
+        match=_exactly("Reference budgets must be nested in both splits."),
+    ):
         cfg.make()
 
 
@@ -599,14 +711,13 @@ def test_task_templates_finalize_once_after_every_task_input_is_assigned() -> No
     stored = suite.config.recipes[0].study
     assert isinstance(stored, _BoundStudy.Config)
     assert stored.bindings == []
-    _, _, _, planned = next(suite.plan("audit"))
-    finalized = planned.finalized()
+    finalized = next(suite.plan("audit")).study.finalized()
     assert isinstance(finalized, _BoundStudy.Config)
     assert finalized.bindings == [(6, 4, 11)]
     assert isinstance(finalized.data, _BoundData.Config)
     assert finalized.data.binding == (4, finalized.data.train.seed)
     assert finalized.data.finalizations == 1
-    task_id, task = next(suite.tasks("audit"))
+    _, task_id, task = next(suite.tasks("audit"))
     assert isinstance(task.reference, _BoundReference.Config)
     drawn = task.reference.finalized()
     assert drawn.bound_cubic == drawn.cubic
@@ -633,35 +744,55 @@ def test_diagnostics_use_parent_finalized_dynamics_splits_and_geometry(
     assert data == before
 
 
-@pytest.mark.parametrize("template", ["study", "data", "family"])
-def test_finalized_template_inputs_are_rejected(template: str) -> None:
+@pytest.mark.parametrize(
+    ("template", "message"),
+    [
+        ("study", "Benchmark recipes require unfinalized templates."),
+        ("study_data", "Benchmark recipes require unfinalized templates."),
+        ("data", "Benchmark suites require unfinalized templates."),
+        ("data_stream", "Benchmark suites require unfinalized templates."),
+        ("family", "System families require unfinalized templates."),
+    ],
+)
+def test_finalized_template_inputs_are_rejected(template: str, message: str) -> None:
     cfg = tiny_suite()
     if template == "study":
         cfg.recipes[0].study.finalize()
+    elif template == "study_data":
+        cfg.recipes[0].study.data.train.finalize()
     elif template == "data":
         cfg.data.finalize()
+    elif template == "data_stream":
+        cfg.data.train.finalize()
     else:
         cfg.audit[0].reference.finalize()
-    with pytest.raises(ValueError, match="unfinalized"):
+    with pytest.raises(ValueError, match=_exactly(message)):
         cfg.make()
 
 
 @pytest.mark.parametrize(
-    "bad",
+    ("bad", "message"),
     [
-        "name",
-        "duplicate_recipe",
-        "baseline",
-        "budget",
-        "holdout_name",
-        "holdout_law",
-        "system_seed",
-        "seed_range",
-        "grid",
-        "tolerance",
+        ("name", "Benchmark labels must be lowercase names without path separators."),
+        ("duplicate_recipe", RECIPE_NAMES),
+        ("baseline", RECIPE_NAMES),
+        ("budget", "Budget labels must be distinct."),
+        ("no_development", FAMILY_NAMES),
+        ("holdout_name", FAMILY_NAMES),
+        (
+            "holdout_law",
+            "An audit equation prototype was already used for development.",
+        ),
+        ("system_seed", "Every system needs an independent seed."),
+        ("offset_seed", "Every system needs an independent seed."),
+        ("negative_seed", SEED_ROOM),
+        ("seed_range", SEED_ROOM),
+        ("grid", INTEGRATION),
+        ("zero_tolerance", INTEGRATION),
+        ("tolerance", INTEGRATION),
     ],
 )
-def test_invalid_suite_protocols_fail_before_running(bad: str) -> None:
+def test_invalid_suite_protocols_fail_before_running(bad: str, message: str) -> None:
     cfg = tiny_suite()
     if bad == "name":
         cfg.audit[0].name = "../bad"
@@ -671,38 +802,80 @@ def test_invalid_suite_protocols_fail_before_running(bad: str) -> None:
         cfg.baseline = "missing"
     elif bad == "budget":
         cfg.budgets[1].name = cfg.budgets[0].name
+    elif bad == "no_development":
+        cfg.development = []
     elif bad == "holdout_name":
         cfg.audit[0].name = cfg.development[0].name
     elif bad == "holdout_law":
         cfg.audit[0].reference = cfg.development[0].reference.copy_tree()
     elif bad == "system_seed":
         cfg.audit[0].seed = cfg.development[0].seed
+    elif bad == "offset_seed":
+        cfg.audit[0].seed = cfg.development[0].seed - 1
+    elif bad == "negative_seed":
+        cfg.development[0].seed = -1
     elif bad == "seed_range":
-        cfg.audit[0].seed = 2**32
+        cfg.audit[1].seed = LARGEST_SYSTEM_SEED + 1
     elif bad == "grid":
         cfg.integration_refinement = 1
+    elif bad == "zero_tolerance":
+        cfg.integration_error_limit = 0.0
     else:
         cfg.integration_error_limit = float("inf")
-    with pytest.raises(
-        ValueError,
-        match=r"labels|Recipes|Budget|families|prototype|seed|Integration",
-    ):
+    with pytest.raises(ValueError, match=_exactly(message)):
         cfg.make()
 
 
-def test_invalid_budget_recipe_and_scoring_prefix_are_rejected() -> None:
-    for cfg in (
-        ReferenceBudget.Config(train=0),
-        BenchmarkRecipe.Config(seeds=[]),
-        BenchmarkRecipe.Config(seeds=[1, 1]),
-        BenchmarkRecipe.Config(seeds=[-1]),
-    ):
-        with pytest.raises(ValueError, match=r"budget|recipe|Recipe|Model"):
-            cfg.make()
-    cfg = BudgetStudy.Config()
-    cfg.scoring_trajectories = 0
-    with pytest.raises(ValueError, match="prefix"):
+@pytest.mark.parametrize("edge", ["grid", "zero_seed", "offset_seed", "largest_seed"])
+def test_suite_protocols_at_each_bound_are_accepted(edge: str) -> None:
+    cfg = tiny_suite()
+    if edge == "grid":
+        cfg.integration_refinement = 2
+    elif edge == "zero_seed":
+        cfg.development[0].seed = 0
+    elif edge == "offset_seed":
+        cfg.audit[0].seed = cfg.development[0].seed + 1
+    else:
+        cfg.audit[1].seed = LARGEST_SYSTEM_SEED
+    for phase in ("development", "audit"):
+        for _, _, data in cfg.make().tasks(phase):
+            for stream in (
+                data.train,
+                data.validation,
+                data.synthetic,
+                data.test,
+                data.shifted,
+            ):
+                stream.make()
+
+
+@pytest.mark.parametrize(
+    ("cfg", "message"),
+    [
+        (ReferenceBudget.Config(train=0), BUDGET_COUNTS),
+        (ReferenceBudget.Config(validation=0), BUDGET_COUNTS),
+        (BenchmarkRecipe.Config(seeds=[]), RECIPE_SEEDS),
+        (BenchmarkRecipe.Config(seeds=[1, 1]), RECIPE_SEEDS),
+        (BenchmarkRecipe.Config(seeds=[-1]), MODEL_SEED_RANGE),
+        (BenchmarkRecipe.Config(seeds=[2**32]), MODEL_SEED_RANGE),
+        (
+            BudgetStudy.Config(scoring_trajectories=0),
+            "The scoring prefix must fit inside the reference training budget.",
+        ),
+    ],
+)
+def test_invalid_budget_recipe_and_scoring_prefix_are_rejected(
+    cfg: ReferenceBudget.Config | BenchmarkRecipe.Config | BudgetStudy.Config,
+    message: str,
+) -> None:
+    with pytest.raises(ValueError, match=_exactly(message)):
         cfg.make()
+
+
+def test_smallest_budget_recipe_and_scoring_prefix_are_accepted() -> None:
+    ReferenceBudget.Config(train=1, validation=1).make()
+    BenchmarkRecipe.Config(seeds=[0, 2**32 - 1]).make()
+    assert BudgetStudy.Config(scoring_trajectories=1).make().scoring_trajectories == 1
 
 
 def test_protocol_digest_covers_recipes_budgets_and_holdout_equations() -> None:
@@ -719,12 +892,51 @@ def test_protocol_digest_covers_recipes_budgets_and_holdout_equations() -> None:
 
 
 def test_unknown_phase_is_rejected_before_drawing_tasks() -> None:
-    with pytest.raises(ValueError, match="phase"):
+    with pytest.raises(ValueError, match=_exactly("Unknown benchmark phase.")):
         list(tiny_suite().make().tasks("unknown"))
 
 
-@pytest.mark.parametrize("bad", ["duplicate_states", "continuation", "integration"])
-def test_diagnostics_reject_invalid_task_generation(bad: str) -> None:
+def test_tasks_name_their_family_and_seed_every_stream_apart() -> None:
+    cfg = tiny_suite()
+    suite = cfg.make()
+    tasks = list(suite.tasks("audit"))
+    assert [(family, system_id) for family, system_id, _ in tasks] == [
+        ("cubic", "cubic-000"),
+        ("cubic", "cubic-001"),
+        ("sine", "sine-000"),
+    ]
+    data = tasks[1][2]
+    assert [
+        stream.seed
+        for stream in (
+            data.train,
+            data.validation,
+            data.synthetic,
+            data.test,
+            data.shifted,
+        )
+    ] == [1011, 1012, 1013, 1014, 1015]
+    family = cfg.development[0].name
+    assert [(name, system_id) for name, system_id, _ in suite.tasks("development")] == [
+        (family, f"{family}-000"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("bad", "message"),
+    [
+        ("duplicate_states", REPEATED_STATES),
+        (
+            "continuation",
+            "The target does not continue the observed reference trajectory.",
+        ),
+        (
+            "integration",
+            "The reference integration discrepancy exceeds the declared tolerance.",
+        ),
+    ],
+)
+def test_diagnostics_reject_invalid_task_generation(bad: str, message: str) -> None:
     cfg = tiny_suite()
     if bad == "duplicate_states":
         cfg.data.train = RepeatedInitialStates.Config()
@@ -733,14 +945,50 @@ def test_diagnostics_reject_invalid_task_generation(bad: str) -> None:
     else:
         cfg.integration_error_limit = 1e-20
     suite = cfg.make()
-    system_id, data = next(suite.tasks("audit"))
-    message = {
-        "duplicate_states": "initial state",
-        "continuation": "continue",
-        "integration": "discrepancy",
-    }[bad]
-    with pytest.raises(ValueError, match=message):
+    _, system_id, data = next(suite.tasks("audit"))
+    with pytest.raises(ValueError, match=_exactly(message)):
         suite.diagnose(system_id, data, budget="small")
+
+
+def test_diagnostics_judge_isolation_by_initial_states_alone() -> None:
+    cfg = tiny_suite()
+    cfg.data.reference = _SettlingOscillator.Config()
+    data = cfg.data.copy_tree()
+    diagnostics = cfg.make().diagnose("settling", data, budget="small")
+    assert diagnostics == {
+        "system_id": "settling",
+        "budget": "small",
+        "oracle_scaled_mse": 0.0,
+        "finer_grid_scaled_mse": 0.0,
+        "unique_initial_states": sum(
+            stream.count
+            for stream in (data.train, data.validation, data.test, data.shifted)
+        ),
+    }
+
+
+def test_diagnostics_scale_by_the_common_prefix_and_check_every_split() -> None:
+    cfg = tiny_suite()
+    cfg.integration_error_limit = 1.0
+    suite = cfg.make()
+    _, system_id, data = next(suite.tasks("audit"))
+    data.train.count = min(budget.train for budget in cfg.budgets)
+    data.test.amplitude = data.shifted.amplitude = (0.2, 0.3)
+    wide = data.copy_tree()
+    wide.train.count += 1
+    far = data.copy_tree()
+    far.test.amplitude = (2.0, 2.5)
+    base = suite.diagnose(system_id, data, budget="large")
+    assert (base["system_id"], base["budget"]) == (system_id, "large")
+    finer = base["finer_grid_scaled_mse"]
+    assert suite.diagnose(system_id, wide, budget="large")["finer_grid_scaled_mse"] == (
+        finer
+    )
+    assert suite.diagnose(system_id, far, budget="large")["finer_grid_scaled_mse"] > (
+        finer
+    )
+    cfg.integration_error_limit = finer
+    assert cfg.make().diagnose(system_id, data, budget="large") == base
 
 
 def tiny_suite() -> BenchmarkSuite.Config:
@@ -981,6 +1229,34 @@ class _NonfiniteRefinement(CorrectedOscillator):
     ) -> Tensor:
         values = super().forecast_history(media, steps=steps, substeps=substeps)
         return values if substeps is None else torch.full_like(values, float("nan"))
+
+
+class _SettlingOscillator(CorrectedOscillator):
+    class Config(Makes2["_SettlingOscillator"], CorrectedOscillator.Config):
+        """Bring every trajectory to rest after its initial state."""
+
+    @override
+    def forecast(
+        self,
+        state: Tensor,
+        *,
+        steps: int,
+        substeps: int | None = None,
+    ) -> Tensor:
+        del substeps
+        return torch.zeros(len(state), steps, state.shape[-1])
+
+
+def _exactly(message: str) -> str:
+    return f"^{re.escape(message)}$"
+
+
+def _suite_logs(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    return [
+        (level, message)
+        for name, level, message in caplog.record_tuples
+        if name == SUITE_LOGGER
+    ]
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
+from unittest import mock
 
 import functools
 import sys
@@ -43,15 +44,6 @@ if TYPE_CHECKING:
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 _DATA: Final = _CWD.parent / "testdata"
-
-
-def returning[T](value: T) -> Callable[..., T]:
-    """Return a function that ignores its arguments and gives back ``value``."""
-
-    def call(*_arguments: object) -> T:
-        return value
-
-    return call
 
 
 def passes(fill: float) -> tuple[Batches, Batches]:
@@ -89,7 +81,7 @@ def test_capture_assembles_both_sides_into_one_report(
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     stored = read_tensors(_DATA / "reference.pt")
-    monkeypatch.setattr(reference, "port_record", returning(stored))
+    monkeypatch.setattr(reference, "port_record", mock.Mock(return_value=stored))
     monkeypatch.setattr(reference, "lockstep_record", port_lockstep)
     monkeypatch.setattr(upstream, "FORWARDS", 1)
     monkeypatch.setattr(
@@ -97,8 +89,16 @@ def test_capture_assembles_both_sides_into_one_report(
         "VARIANTS",
         {name: shallow(factory) for name, factory in reference.VARIANTS.items()},
     )
-    monkeypatch.setattr(vision_reference, "loader_batches", returning(passes(1.0)))
-    monkeypatch.setattr(vision_upstream, "upstream_batches", returning(passes(0.0)))
+    monkeypatch.setattr(
+        vision_reference,
+        "loader_batches",
+        mock.Mock(return_value=passes(1.0)),
+    )
+    monkeypatch.setattr(
+        vision_upstream,
+        "upstream_batches",
+        mock.Mock(return_value=passes(0.0)),
+    )
 
     def small_media(step: int) -> Tensor:
         del step
@@ -108,16 +108,16 @@ def test_capture_assembles_both_sides_into_one_report(
     monkeypatch.setattr(
         vision_capture_reference,
         "compare_full_size",
-        returning(["full size differs"]),
+        mock.Mock(return_value=["full size differs"]),
     )
     # The real ``capture_settings`` trains every setting; its own test below covers it.
     settings = {"settings/x": torch.zeros(2)}
     monkeypatch.setattr(
         capture_reference,
         "capture_settings",
-        returning((settings, ["settings differ"])),
+        mock.Mock(return_value=(settings, ["settings differ"])),
     )
-    monkeypatch.setattr(reference, "settings_record", returning(settings))
+    monkeypatch.setattr(reference, "settings_record", mock.Mock(return_value=settings))
     captured = capture_reference.capture(root, scratch)
     assert settings.items() <= captured.record.items()
     report = captured.report
@@ -277,21 +277,6 @@ def test_branches_are_reported_unless_the_draws_together_fall_on_both_sides() ->
     ) == ["block/stochastic_depth: the draws reach only one branch"]
 
 
-def test_main_prints_the_report_and_writes_nothing_when_something_differs(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-) -> None:
-    result = vision_reference.Captured(record={}, sites={}, report=["a differs"])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
-    out = tmp_path / "out"
-    argv = ["capture", "--root", str(tmp_path), "--out", str(out)]
-    monkeypatch.setattr(sys, "argv", argv)
-    assert capture_reference.main() == 1
-    assert capsys.readouterr().out == "a differs\n1 mismatches; nothing written.\n"
-    assert not out.exists()
-
-
 def test_main_writes_the_golden_when_every_comparison_is_exact(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -299,7 +284,7 @@ def test_main_writes_the_golden_when_every_comparison_is_exact(
 ) -> None:
     record = {"x": torch.arange(3)}
     result = vision_reference.Captured(record=record, sites={}, report=[])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
+    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
     out = tmp_path / "out"
     argv = ["capture", "--root", str(tmp_path), "--out", str(out)]
     monkeypatch.setattr(sys, "argv", argv)

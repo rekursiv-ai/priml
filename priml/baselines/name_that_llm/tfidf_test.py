@@ -19,8 +19,6 @@ from priml.baselines.name_that_llm.tfidf import (
 def test_word_features_keep_case_pairs_and_terms_in_every_document() -> None:
     model = DocumentFeatures.Config().word.make()
     fitted = model.fit_transform(["Ab cd ef", "Ab cd EF"])
-    # Terms in one document are pruned; each kept term occurs once in both, so its
-    # weight is log(3 / 3) + 1 = 1 and every three-term row is 1 / sqrt(3).
     assert model.vocabulary == ["Ab", "Ab cd", "cd"]
     assert model.idf.tolist() == [1, 1, 1]
     assert fitted.shape == (2, 3)
@@ -81,10 +79,7 @@ def test_vectorizer_feature_cap_breaks_ties_by_term_order() -> None:
 
 @pytest.mark.parametrize(
     ("config", "noun"),
-    argvalues=[
-        (CharacterNgrams.Config(), "character substring"),
-        (WordNgrams.Config(), "word group"),
-    ],
+    argvalues=[(CharacterNgrams.Config(), "Character"), (WordNgrams.Config(), "Word")],
 )
 @pytest.mark.parametrize(("minimum", "maximum"), argvalues=[(0, 5), (3, 2)])
 def test_analyzers_reject_invalid_lengths(
@@ -97,7 +92,7 @@ def test_analyzers_reject_invalid_lengths(
     config.minimum, config.maximum = minimum, maximum
     with pytest.raises(
         ValueError,
-        match=rf"^Expected positive, ordered {noun} lengths\.$",
+        match=rf"^{noun} n-gram lengths need 1 <= minimum <= maximum\.$",
     ):
         config.make()
 
@@ -119,7 +114,10 @@ def test_character_ngrams_keep_lone_whitespace_and_collapse_mixed_runs() -> None
 
 @pytest.mark.parametrize(
     ("minimum", "maximum", "message"),
-    argvalues=[(0, None, "minimum document count"), (1, 0, "maximum feature count")],
+    argvalues=[
+        (0, None, "min_documents must be at least 1, got 0"),
+        (1, 0, "max_features must be at least 1, got 0"),
+    ],
 )
 def test_vectorizer_rejects_invalid_feature_limits(
     minimum: int,
@@ -128,7 +126,7 @@ def test_vectorizer_rejects_invalid_feature_limits(
 ) -> None:
     config = TfidfVectorizer.Config()
     config.min_documents, config.max_features = minimum, maximum
-    with pytest.raises(ValueError, match=rf"^Expected a positive {message}\.$"):
+    with pytest.raises(ValueError, match=rf"^{message}\.$"):
         config.make()
 
 
@@ -144,9 +142,12 @@ def test_vectorizer_rejects_unfitted_empty_and_fully_pruned_vocabularies() -> No
     config = TfidfVectorizer.Config()
     model = config.make()
     assert model.vocabulary == []
-    with pytest.raises(ValueError, match=r"^Expected a fitted lexical vocabulary\.$"):
+    with pytest.raises(ValueError, match=r"^Call fit_transform before transform\.$"):
         model.transform(["word"])
-    with pytest.raises(ValueError, match=r"^Expected a nonempty lexical vocabulary\.$"):
+    with pytest.raises(
+        ValueError,
+        match=r"^The training texts yield no lexical features\.$",
+    ):
         model.fit_transform(["", "a"])
     config.min_documents = 2
     with pytest.raises(
@@ -170,10 +171,7 @@ def test_transformer_rejects_feature_width_mismatch() -> None:
     model = TfidfVectorizer.Config().make()
     counts = model.fit_transform(["two words", "three distinct words"])
     transformer = TfidfTransformer.Config().make().fit(counts)
-    with pytest.raises(
-        ValueError,
-        match=r"^Expected the fitted number of lexical features\.$",
-    ):
+    with pytest.raises(ValueError, match=r"^Got 2 lexical features; fitted on \d+\.$"):
         transformer.transform(counts.take_columns(np.arange(2)))
 
 

@@ -17,6 +17,7 @@ import pytest
 
 from priml.baselines.casmi2026.custom_types import ReactionHeader, ReactionRequest
 from priml.baselines.casmi2026.isolated import (
+    ADDUCT_NAMES,
     ELEMENT_MASSES,
     HYDROGEN_MASS,
     IDENTITY_RDKIT,
@@ -31,7 +32,6 @@ from priml.baselines.casmi2026.isolated import (
     _latin1,
     _properties,
     adduct_index,
-    adduct_names,
     adduct_parameters,
     formula_vector,
     main_ion_deltas,
@@ -65,7 +65,7 @@ def test_element_masses_are_monoisotopic_and_lead_with_the_organic_elements() ->
 
 
 def test_adduct_parameters_decode_every_vocabulary_name_in_token_order() -> None:
-    assert [(name, adduct_parameters(name)) for name in adduct_names()] == [
+    assert [(name, adduct_parameters(name)) for name in ADDUCT_NAMES] == [
         ("[M+H]+", (1, 1, 1.00727645217, 1)),
         ("[M+NH4]+", (1, 1, 18.03382555318, 1)),
         ("[M-H2O+H]+", (1, 1, -17.00328823157, 1)),
@@ -266,14 +266,14 @@ def test_complete_reader_and_malformed_graph_boundaries(
     assert table.row(0).core is None
     np.testing.assert_array_equal(table.for_smiles("same").hashes, np.arange(8))
     with pytest.raises(KeyError, match="absent"):
-        _ = table.for_smiles("absent")
+        table.for_smiles("absent")
     with pytest.raises(IndexError):
-        _ = table.row(2)
+        table.row(2)
     path = directory / "numbers.npy"
     correct = cast("NDArray[np.generic]", np.load(path))
     np.save(path, np.zeros((2, 8), dtype=np.int32))
     with pytest.raises(TypeError, match=r"expected int16, got int32\.$"):
-        _ = AnalogTable(directory)
+        AnalogTable(directory)
     np.save(path, correct)
     for name, malformed, message in (
         ("hashes", np.zeros((2, 7), dtype=np.int64), "fixed arrays"),
@@ -319,14 +319,14 @@ def test_complete_reader_and_malformed_graph_boundaries(
         correct = cast("NDArray[np.generic]", np.load(path))
         np.save(path, malformed)
         with pytest.raises(ValueError, match=message):
-            _ = AnalogTable(directory)
+            AnalogTable(directory)
         np.save(path, correct)
     for version, release in ((2, IDENTITY_RDKIT), (1, SIMULATOR_RDKIT)):
-        _ = (directory / "manifest.json").write_text(
+        (directory / "manifest.json").write_text(
             json_dumps({"format_version": version, "rdkit": release}),
         )
         with pytest.raises(ValueError, match="Analog data requires format 1"):
-            _ = AnalogTable(directory)
+            AnalogTable(directory)
 
 
 def _write_graphs(directory: Path) -> None:
@@ -358,7 +358,7 @@ def _write_graphs(directory: Path) -> None:
         ("core_mask", np.array([False, False, True])),
     ):
         np.save(directory / f"{name}.npy", values)
-    _ = (directory / "manifest.json").write_text(
+    (directory / "manifest.json").write_text(
         json_dumps({"format_version": 1, "rdkit": IDENTITY_RDKIT}),
     )
 
@@ -373,7 +373,6 @@ def test_both_vocabularies_keep_their_order_and_list_single_plans_first() -> Non
         delta=(("O", 1),),
     )
     assert v6[3].delta == v4[3].delta == (("C", 1), ("H", 2))
-    # The two dehexose rules are distinct duplicates of one mass.
     assert (v4[37].name, v4[38].name) == ("dehexose", "dehexose2")
     assert v4[37].mass == v4[38].mass
     for rules in (v4, v6):
@@ -430,7 +429,7 @@ def test_complete_candidate_metadata_preserves_duplicates_and_order(
         "smiles": np.array(["CCO", "C", "O"], dtype="U3"),
         "mass": np.array([46.0, 16.0, 18.0], dtype=np.float64),
     }
-    _ = path.write_bytes(pickle.dumps(metadata, protocol=protocol))
+    path.write_bytes(pickle.dumps(metadata, protocol=protocol))
     assert read_pool_metadata(path) == {
         "keys": ["third", "first", "third"],
         "smiles": ["CCO", "C", "O"],
@@ -439,7 +438,7 @@ def test_complete_candidate_metadata_preserves_duplicates_and_order(
 
 def test_primitive_empty_metadata_is_valid(tmp_path: Path) -> None:
     path = tmp_path / "empty.pkl"
-    _ = path.write_bytes(pickle.dumps({"keys": [], "smiles": []}))
+    path.write_bytes(pickle.dumps({"keys": [], "smiles": []}))
     assert read_pool_metadata(path) == {"keys": [], "smiles": []}
 
 
@@ -447,11 +446,9 @@ def test_every_non_numpy_global_is_rejected_even_in_unused_fields(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "forbidden.pkl"
-    _ = path.write_bytes(
-        pickle.dumps({"keys": ["A"], "smiles": ["C"], "unused": range(3)}),
-    )
+    path.write_bytes(pickle.dumps({"keys": ["A"], "smiles": ["C"], "unused": range(3)}))
     with pytest.raises(pickle.UnpicklingError, match=r"builtins\.range"):
-        _ = read_pool_metadata(path)
+        read_pool_metadata(path)
 
 
 @pytest.mark.parametrize(
@@ -467,19 +464,19 @@ def test_invalid_column_schema_is_rejected(
     metadata: dict[str, object],
 ) -> None:
     path = tmp_path / "invalid.pkl"
-    _ = path.write_bytes(pickle.dumps(metadata))
+    path.write_bytes(pickle.dumps(metadata))
     with pytest.raises((ValueError, KeyError)):
-        _ = read_pool_metadata(path)
+        read_pool_metadata(path)
 
 
 def test_mismatched_column_lengths_identify_the_schema_error(tmp_path: Path) -> None:
     path = tmp_path / "different.pkl"
-    _ = path.write_bytes(pickle.dumps({"keys": ["A", "B"], "smiles": ["C"]}))
+    path.write_bytes(pickle.dumps({"keys": ["A", "B"], "smiles": ["C"]}))
     with pytest.raises(
         ValueError,
         match=r"^Candidate metadata columns have different lengths\.$",
     ):
-        _ = read_pool_metadata(path)
+        read_pool_metadata(path)
 
 
 def test_legacy_array_bytes_cannot_select_an_arbitrary_codec() -> None:
@@ -487,7 +484,7 @@ def test_legacy_array_bytes_cannot_select_an_arbitrary_codec() -> None:
         pickle.UnpicklingError,
         match=r"^Legacy NumPy bytes require latin1 encoding\.$",
     ):
-        _ = _latin1("value", "utf8")
+        _latin1("value", "utf8")
 
 
 def test_intrinsic_reader_keeps_named_rows_and_duplicate_selection(
@@ -501,8 +498,8 @@ def test_intrinsic_reader_keeps_named_rows_and_duplicate_selection(
     capabilities = np.arange(3 * 22, dtype=np.uint8).reshape(3, 22)
     np.save(tmp_path / "records.npy", records)
     np.save(tmp_path / "capabilities.npy", capabilities)
-    _ = (tmp_path / "record_names.txt").write_text("\n".join(record_fields()) + "\n")
-    _ = (tmp_path / "capability_names.txt").write_text(
+    (tmp_path / "record_names.txt").write_text("\n".join(record_fields()) + "\n")
+    (tmp_path / "capability_names.txt").write_text(
         "\n".join(str(i) for i in range(22)) + "\n",
     )
     table = IntrinsicTable.load(tmp_path)
@@ -518,35 +515,35 @@ def test_intrinsic_reader_keeps_named_rows_and_duplicate_selection(
         np.array([(2 << 24) | 3, (36 << 24) | 37, (70 << 24) | 71]),
     )
     with pytest.raises(KeyError):
-        _ = table.select(["missing"])
+        table.select(["missing"])
     empty, empty_caps = table.select([])
     assert empty.shape == (0, 34)
     assert empty_caps.shape == (0, 22)
     np.save(tmp_path / "records.npy", records[:, :-1])
     with pytest.raises(ValueError, match="Intrinsic record layout"):
-        _ = IntrinsicTable.load(tmp_path)
+        IntrinsicTable.load(tmp_path)
     np.save(tmp_path / "records.npy", records)
-    _ = (tmp_path / "record_names.txt").write_text("wrong\n")
+    (tmp_path / "record_names.txt").write_text("wrong\n")
     with pytest.raises(ValueError, match="Intrinsic record layout"):
-        _ = IntrinsicTable.load(tmp_path)
-    _ = (tmp_path / "record_names.txt").write_text("\n".join(record_fields()) + "\n")
+        IntrinsicTable.load(tmp_path)
+    (tmp_path / "record_names.txt").write_text("\n".join(record_fields()) + "\n")
     np.save(tmp_path / "capabilities.npy", capabilities[:, :-1])
     with pytest.raises(ValueError, match="Capability layout"):
-        _ = IntrinsicTable.load(tmp_path)
+        IntrinsicTable.load(tmp_path)
     np.save(tmp_path / "capabilities.npy", capabilities)
-    _ = (tmp_path / "capability_names.txt").write_text("wrong\n")
+    (tmp_path / "capability_names.txt").write_text("wrong\n")
     with pytest.raises(ValueError, match="Capability layout"):
-        _ = IntrinsicTable.load(tmp_path)
-    _ = (tmp_path / "capability_names.txt").write_text(
+        IntrinsicTable.load(tmp_path)
+    (tmp_path / "capability_names.txt").write_text(
         "\n".join(str(i) for i in range(22)) + "\n",
     )
     np.save(tmp_path / "records.npy", records.astype(np.float64))
     with pytest.raises(ValueError, match="Intrinsic data types"):
-        _ = IntrinsicTable.load(tmp_path)
+        IntrinsicTable.load(tmp_path)
     np.save(tmp_path / "records.npy", records)
     np.save(tmp_path / "capabilities.npy", capabilities.astype(np.int32))
     with pytest.raises(ValueError, match="Intrinsic data types"):
-        _ = IntrinsicTable.load(tmp_path)
+        IntrinsicTable.load(tmp_path)
 
 
 def test_raw_molecular_data_exposes_real_runtime_annotation_types() -> None:
@@ -578,7 +575,6 @@ def atoms(
 
 
 def test_mobile_hydrogens_move_within_each_tautomer_group() -> None:
-    masses = ELEMENT_MASSES
     # Acetic acid: the acid H moves to the first symmetric oxygen of C1.
     acid = molecular_record(
         atoms(
@@ -586,14 +582,14 @@ def test_mobile_hydrogens_move_within_each_tautomer_group() -> None:
             hydrogens=[3, 0, 0, 1],
             bonds=[[0, 1], [1, 2], [1, 3]],
         ),
-        masses=masses,
+        masses=ELEMENT_MASSES,
     )
     assert acid is not None
     assert acid["nh"].tolist() == [3, 0, 1, 0]
     # C1 bears the hydrogen-free terminal oxygen, kind 4.
     assert acid["kind"].tolist() == [0, 4, 9, 9]
     assert acid["el"].tolist() == [0, 0, 2, 2]
-    assert acid["amass"].tolist()[2] == masses["O"] + masses["H"]
+    assert acid["amass"].tolist()[2] == ELEMENT_MASSES["O"] + ELEMENT_MASSES["H"]
     # The enol O-C=C-C=O links both oxygens through the conjugated path.
     enol = molecular_record(
         atoms(
@@ -601,7 +597,7 @@ def test_mobile_hydrogens_move_within_each_tautomer_group() -> None:
             hydrogens=[1, 1, 1, 1, 0],
             bonds=[[0, 1], [1, 2], [2, 3], [3, 4]],
         ),
-        masses=masses,
+        masses=ELEMENT_MASSES,
     )
     assert enol is not None
     assert enol["nh"].tolist() == [1, 1, 1, 1, 0]
@@ -614,20 +610,19 @@ def test_mobile_hydrogens_move_within_each_tautomer_group() -> None:
             bonds=[[0, 1], [1, 2], [2, 3], [3, 4], [4, 0]],
             aromatic=True,
         ),
-        masses=masses,
+        masses=ELEMENT_MASSES,
     )
     assert ring is not None
     assert ring["nh"].tolist() == [1, 1, 1, 0, 1]
     assert ring["kind"].tolist() == [3, 5, 3, 5, 3]
     assert ring["bring"].tolist() == [2] * 5
-    # Four hydrogens exceed the group's three free valences, so none move.
     crowded = molecular_record(
         atoms(
             ("C", "C", "O", "N"),
             hydrogens=[3, 0, 0, 4],
             bonds=[[0, 1], [1, 2], [1, 3]],
         ),
-        masses=masses,
+        masses=ELEMENT_MASSES,
     )
     assert crowded is not None
     assert crowded["nh"].tolist() == [3, 0, 0, 4]

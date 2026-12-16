@@ -97,7 +97,10 @@ def prepare(
 
     """
     paths = {split: directory / f"{task_name}_{split}.tsv" for split in digests}
-    if all(p.exists() and _digest(p) == digests[s] for s, p in paths.items()):
+    if all(
+        p.exists() and hashlib.sha256(p.read_bytes()).hexdigest() == digests[s]
+        for s, p in paths.items()
+    ):
         return list(paths.values())
     splits = generator.generate(generator.seeded(SEED), **flags)
     directory.mkdir(parents=True, exist_ok=True)
@@ -106,7 +109,7 @@ def prepare(
         # a truncated file that the check above would later read.
         staging = path.with_suffix(".tsv.partial")
         generator.write_tsv(staging, splits[split])
-        digest = _digest(staging)
+        digest = hashlib.sha256(staging.read_bytes()).hexdigest()
         if digest != digests[split]:
             raise ValueError(f"{split} has digest {digest}; expected {digests[split]}.")
         staging.replace(path)
@@ -127,11 +130,6 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         default=Path("/opt/scratch/datasets/long_range_arena/listops"),
         help="Where the three files are written.",
     )
-
-
-def _digest(path: Path) -> str:
-    """SHA-256 of a file."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 if __name__ == "__main__":

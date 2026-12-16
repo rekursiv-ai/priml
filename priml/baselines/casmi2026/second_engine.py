@@ -20,15 +20,12 @@ import torch
 from priml.baselines.casmi2026.chemistry import IdentityTable, PeakStore, SecondSearch
 from priml.baselines.casmi2026.custom_types import (
     Analog,
-    CandidateMatrix,
     CandidateSet,
     EngineDiagnostics,
     EngineIdentityRow,
     EngineResult,
     FloatArray,
-    PoolIndices,
     PreparationHeader,
-    RankingScores,
     SpectrumRequest,
 )
 from priml.baselines.casmi2026.isolated import (
@@ -923,13 +920,13 @@ class SecondBase:
     """Retain all controller evidence even when the finite target has no candidates."""
 
     target: float | None
-    rows: PoolIndices
+    rows: NDArray[np.int64]
     spectra: tuple[SpectrumRequest, ...]
     channels: SecondChannels | None
     fragments: SecondFragments | None
     logits: NDArray[np.float32] | None
-    own_features: CandidateMatrix
-    pv_features: CandidateMatrix
+    own_features: NDArray[np.float32]
+    pv_features: NDArray[np.float32]
 
 
 class SecondEngine:
@@ -1734,7 +1731,7 @@ class HistogramBoosting:
         """
         histogram = node.histogram
         if histogram is None:
-            raise ValueError("Expected histogram is not None.")
+            raise ValueError("A node is scanned for a split before its histogram.")
         best: Split | None = None
         for feature in range(len(self.bin_counts)):
             bin_count = self.bin_counts.item(feature)
@@ -1835,7 +1832,7 @@ class HistogramBoosting:
             node = heapq.heappop(pending)
             split = node.split
             if split is None:
-                raise ValueError("Expected split is not None.")
+                raise ValueError("A queued tree node has no split.")
             bins = data[node.samples][:, split.feature]
             left_mask = (bins <= split.threshold) | (
                 np.equal(bins, self.config.max_bins) & split.missing_left
@@ -1873,7 +1870,7 @@ class HistogramBoosting:
                 small.histogram = self.histogram(data, small.samples, gradient, hessian)
                 parent = node.histogram
                 if parent is None:
-                    raise ValueError("Expected parent is not None.")
+                    raise ValueError("A split tree node lost its histogram.")
                 large.histogram = Histogram(
                     gradient=parent.gradient - small.histogram.gradient,
                     hessian=parent.hessian - small.histogram.hessian,
@@ -1961,7 +1958,7 @@ class HistogramBoosting:
             else:
                 if split is None or node.left is None or node.right is None:
                     raise ValueError(
-                        "Expected split is not None and node.left is not None and node.right is not None.",
+                        "An interior tree node lacks its split or a child.",
                     )
                 records["feature_idx"].append(split.feature)
                 threshold = (
@@ -2147,7 +2144,7 @@ class HistogramEnsemble:
             weights = np.where(np.equal(rows.groups, 0), prior, 1.0 - prior)
             for seed in self.config.seeds:
                 config = HistogramBoosting.Config()
-                _ = config.update(self.config.tree)
+                config.update(self.config.tree)
                 config.seed = seed
                 self.models.append(config.make().fit(rows.data, rows.labels, weights))
         return self
@@ -2313,9 +2310,9 @@ class SecondRankerBank:
     class RankerScores:
         """Complete own, fingerprint and blended scores in candidate row order."""
 
-        own: RankingScores
-        fingerprint: RankingScores
-        blend: RankingScores
+        own: NDArray[np.float64]
+        fingerprint: NDArray[np.float64]
+        blend: NDArray[np.float64]
 
     class Config(Fig["SecondRankerBank"]):
         """Configure both fitted ensembles and their final ordinal mixture."""
@@ -2346,8 +2343,8 @@ class SecondRankerBank:
             bank: This fitted bank with the own table's complete block order.
 
         """
-        _ = self.own.fit(own)
-        _ = self.pv.fit(pv)
+        self.own.fit(own)
+        self.pv.fit(pv)
         self.blocks = own.blocks
         return self
 
@@ -2475,7 +2472,7 @@ class SecondAssets:
         identities = EngineIdentityTable(Path(config.identities_dir))
         formulas = tuple(chemistry.formula(value) for value in pool.smiles)
         for value in pool.smiles:
-            _ = identities.key(value)
+            identities.key(value)
         return SecondInputs(
             pool=pool,
             library=library,

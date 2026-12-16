@@ -11,7 +11,7 @@ initialization consumes the generator.
 from __future__ import annotations
 
 from dataclasses import KW_ONLY, field
-from typing import Self, cast, override
+from typing import cast, override
 
 from configgle import Fig, Makeable
 from torch import Tensor, nn
@@ -20,14 +20,14 @@ from priml.baselines.mlsbench.dl.vision.model import (
     GlobalAvgPool,
     ModelInitFn,
     NormFn,
-    activation_layer,
     init_layers,
     kaiming_normal_fan_in,
     kaiming_normal_fan_out,
     keep_initialization,
 )
-from priml.model.custom_types import ActivationFn
+from priml.math.custom_types import TensorFn
 from priml.model.init import InitFn
+from priml.model.special import Activation
 from priml.model.swiglu import relu
 
 
@@ -60,7 +60,7 @@ class VGG16BN(nn.Module):
         dropout: float = 0.5
         """Drop probability before the classifier's last layer."""
 
-        activation: ActivationFn = relu
+        activation: TensorFn = relu
         """Activation after every normalization and in the classifier."""
 
         norm: NormFn = nn.BatchNorm2d
@@ -81,14 +81,6 @@ class VGG16BN(nn.Module):
         init: ModelInitFn = keep_initialization
         """Runs on the built network after the per-tensor initializers."""
 
-        @override
-        def finalize(self) -> Self:
-            if not self.channels_hidden or min(map(len, self.channels_hidden)) < 1:
-                raise ValueError(
-                    f"Every stage needs a convolution; got {self.channels_hidden}.",
-                )
-            return super().finalize()
-
         def head(self, channels_out: int) -> nn.Sequential:
             """Build the classifier over the pooled features, ``channels_out`` wide.
 
@@ -104,12 +96,16 @@ class VGG16BN(nn.Module):
             """
             return nn.Sequential(
                 nn.Linear(self.channels_hidden[-1][-1], self.channels_hidden_head),
-                activation_layer(self.activation),
+                Activation.Config(act=self.activation).make(),
                 nn.Dropout(self.dropout),
                 nn.Linear(self.channels_hidden_head, channels_out),
             )
 
     def __init__(self, config: Config) -> None:
+        if not config.channels_hidden or min(map(len, config.channels_hidden)) < 1:
+            raise ValueError(
+                f"Every stage needs a convolution; got {config.channels_hidden}.",
+            )
         super().__init__()
         layers: list[nn.Module] = []
         channels = config.channels_in
@@ -118,7 +114,7 @@ class VGG16BN(nn.Module):
                 layers += [
                     nn.Conv2d(channels, width, 3, padding=1),
                     config.norm(width),
-                    activation_layer(config.activation),
+                    Activation.Config(act=config.activation).make(),
                 ]
                 channels = width
             layers.append(nn.MaxPool2d(2, 2))

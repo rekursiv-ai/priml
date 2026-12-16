@@ -52,8 +52,8 @@ def test_launcher_factories_are_pure_and_preserve_complete_public_budgets() -> N
     assert config.generator.first_products == 32
     assert config.generator.later_products == 16
     assert config.generator.max_steps == 2
-    assert isinstance(prepare_raw_products(), RawProductPreparation.Config)
-    assert isinstance(prepare_product_requests(), ProductPreparation.Config)
+    assert prepare_raw_products() == RawProductPreparation.Config()
+    assert prepare_product_requests() == ProductPreparation.Config()
 
 
 def test_job_directories_resolve_beneath_the_dataset_root_and_agree() -> None:

@@ -255,7 +255,6 @@ def _original_rules_env() -> CraftaxEnv:
     cfg = CraftaxEnv.Config()
     cfg.num_envs = 4
     cfg.num_buffers = 2
-    # One thread and no spin budget to measure: these tests are about the rules.
     cfg.threads_per_buffer = 1
     cfg.spin_seconds = 0.0
     cfg.restart = FreshWorlds.Config()
@@ -290,7 +289,6 @@ def test_the_original_rules_reset_into_the_unmasked_symbolic_view_and_step() -> 
     env = _original_rules_env()
     env.reset()
     assert env.action_mask.all()
-    # Every lit tile is one-hot in block, item and the visible flag.
     tiles = env.observations[:, : 99 * SYMBOLIC_TILE_CHANNELS].reshape(4, 99, -1)
     lit = tiles[:, :, -1] == 1
     assert lit.any()
@@ -908,9 +906,6 @@ def _options_env(threads: int = 1, *, fresh_worlds: bool = False) -> CraftaxEnv:
     return env
 
 
-# Each rollout is one step, every row striking the tree a small world puts before its
-# player: the donor's first achievement saves its world, and the next rollout's
-# practice row is restored from that save and plays its branch's first step.
 def _practise(env: CraftaxEnv, *, rollouts: int) -> list[str]:
     """Play ``rollouts`` of one step, preparing before each; digest every array after it."""
     lines: list[str] = []
@@ -957,8 +952,6 @@ def test_the_escape_streams_are_seeded_once_and_draw_once_per_reset() -> None:
     env = _options_env()
     try:
         assert env.stats.dtype == TRAINING_STATS_DTYPE
-        # The row that can save: the one donor, the last buffer's row, which a
-        # helper steps at two threads.
         assert env.save_rows == slice(1, 2)
         assert env.carry_slots == 8
         drawn = np.arange(2, dtype=np.uint32) ^ np.uint32(0x9E37_79B9)
@@ -1098,9 +1091,6 @@ def _step_digest(env: CraftaxEnv) -> str:
     return hasher.hexdigest()[:16]
 
 
-# Each surface floor has its spawn block under the player and its ladders on their
-# items, each dungeon floor is lit and has its ladders on paths, and the spawn bitsets
-# describe every floor's map.
 def _assert_well_formed(worlds: NDArray[np.void]) -> None:
     """Assert what every generated world must be, on worlds the compiled kernels built."""
     centre = MAP_SIZE // 2

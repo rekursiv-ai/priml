@@ -81,7 +81,7 @@ def test_a_shuffled_pass_draws_the_stream_seed_then_the_shuffle_seed() -> None:
 
 def test_an_unshuffled_pass_draws_only_the_stream_seed() -> None:
     torch.manual_seed(5)
-    _ = torch.empty((), dtype=torch.int64).random_()
+    torch.empty((), dtype=torch.int64).random_()
     after = torch.get_rng_state()
     torch.manual_seed(5)
     labels = torch.cat([label for _, label in batches(shuffle=False)])
@@ -138,11 +138,10 @@ def test_the_dataset_cuts_both_splits_and_scores_forget_training_images_augmente
     torch.manual_seed(0)
     ((_, forgotten),) = list(data.forget_loader())
     assert forgotten.tolist() == [0, 0]
-    # A shuffled pass draws the stream seed, then the shuffle seed.
     after = torch.get_rng_state()
     torch.manual_seed(0)
     for _ in range(2):
-        _ = torch.empty((), dtype=torch.int64).random_()
+        torch.empty((), dtype=torch.int64).random_()
     assert torch.equal(torch.get_rng_state(), after)
     ((_, retain_label),) = list(data.retain_test_loader())
     assert retain_label.tolist() == [1, 2]

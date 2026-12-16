@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Final, cast
 
 import inspect
 
-from configgle import InlineConfig
+from configgle import InlineConfig, Maker
 
 import pytest
 import torch
@@ -42,7 +42,6 @@ if TYPE_CHECKING:
 
     import functools
 
-    from priml.baselines.mlsbench.dl.vision.reference import VisionLoop
     from priml.testing.experiments import ExperimentFactory
 
 ALL_EXPERIMENTS: Final[list[ExperimentFactory[VisionTrainLoop]]] = [exp000]
@@ -154,7 +153,7 @@ def test_construction_reads_no_files(
         raise AssertionError("experiment construction must not load tensors")
 
     monkeypatch.setattr(torch, "load", boom)
-    _ = factory().copy_tree().finalize()
+    factory().copy_tree().finalize()
 
 
 @pytest.mark.parametrize(
@@ -233,7 +232,7 @@ def test_exp000_reports_the_best_and_the_final_test_accuracy() -> None:
     assert isinstance(exp000().metrics_eval["test_acc"], BestAccuracy.Config)
 
 
-def changed_fields(parent: VisionLoop, child: VisionLoop) -> set[str]:
+def changed_fields(parent: Maker[object], child: Maker[object]) -> set[str]:
     """Return the field paths ``udiff`` reports between two unfinalized configs."""
     table = parent.udiff(child, mode="fields", finalize=False)
     return {line.split("│")[0].strip() for line in table.splitlines()[1:]}

@@ -52,7 +52,6 @@ def test_dcg(relevances: list[int], k: int, expected: str) -> None:
 
 
 def test_ndcg_cuts_the_ideal_ranking_at_k() -> None:
-    # Two relevant items, one retrieved first: perfect at k=1, half-discounted at 2.
     assert metric.ndcg([1, 0, 2, 3], CORRECT, IDS, 1) == 1.0
     assert metric.ndcg([1, 0, 2, 3], CORRECT, IDS, 2) == 1 / 2
 

@@ -163,7 +163,12 @@ def test_the_setting_lockstep_runs_every_initialization_at_every_setting(
 ) -> None:
     variants = scripts(tmp_path)
     trace = vision_upstream.trace_main(variants["normal"])
-    lockstep = upstream.upstream_setting_lockstep(variants, ["vgg16bn-cifar100"], trace)
+    lockstep = vision_upstream.setting_lockstep(
+        upstream.upstream_lockstep,
+        variants,
+        ["vgg16bn-cifar100"],
+        trace,
+    )
     assert set(lockstep) == {f"vgg16bn-cifar100/{name}" for name in variants}
     record, states = lockstep["vgg16bn-cifar100/fixup"]
     assert set(record) == {

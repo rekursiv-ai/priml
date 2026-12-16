@@ -344,7 +344,6 @@ class MMDiTBlock(nn.Module):
             LayerNorm.Config(channels_in=D).make() for _ in range(N)
         )
 
-        # Per-stream FFNs (dims propagated in finalize).
         ffns: list[nn.Module] = []
         for _ in range(N):
             ffn = config.ffn.make()
@@ -352,7 +351,6 @@ class MMDiTBlock(nn.Module):
             ffns.append(ffn)
         self.ffns = nn.ModuleList(ffns)
 
-        # Optional per-stream adaLN-Zero.
         if config.cond_dim > 0:
             self.adalns = nn.ModuleDict(
                 {

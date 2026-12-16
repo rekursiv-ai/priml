@@ -72,8 +72,6 @@ def test_a_bundle_keeps_every_frame_up_to_its_map_and_its_facings(
     raw = gzip.decompress(packed)
     fields = frame_dtype().fields
     assert fields is not None
-    # policy_view.js and hud.js read a cut frame at the exact frame's offsets,
-    # then its 99 facings.
     assert fields["map"][1] == 885
     assert manifest.record_bytes == 885 + 99
     assert manifest.schema_name == "craftax-policy-view/v2"
@@ -85,7 +83,7 @@ def test_a_bundle_keeps_every_frame_up_to_its_map_and_its_facings(
         hashlib.sha256(raw).hexdigest(),
         hashlib.sha256(packed).hexdigest(),
     )
-    assert read_manifest((output / "manifest.json").read_text(), Manifest) == (manifest)
+    assert read_manifest((output / "manifest.json").read_text(), Manifest) == manifest
     with pytest.raises(FileExistsError):
         write_bundle(prefix, output, record=record, archive=tmp_path, episode="")
 
@@ -121,7 +119,6 @@ def test_a_bundle_with_sleep_frames_cuts_them_alike_and_indexes_them(
         hashlib.sha256(raw).hexdigest(),
         hashlib.sha256(packed).hexdigest(),
     )
-    # Without sleep frames the bundle is as before.
     plain = write_bundle(
         prefix,
         tmp_path / "plain",
@@ -169,7 +166,6 @@ def test_the_manifest_names_the_record_the_build_and_the_end(
     assert final.action == 255
     assert manifest.end == (final.floor_before, final.row, final.col, final.direction)
     assert (manifest.tick, manifest.score) == (final.tick_before, final.score)
-    # A 64-bit seed stays exact as a decimal string in JSON.
     text = (tmp_path / "view" / "manifest.json").read_text()
     assert f'"initialStateHash": "{receipt.initial_state_hash}"' in text
 

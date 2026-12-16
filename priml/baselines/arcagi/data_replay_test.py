@@ -12,7 +12,7 @@ every case retaining its own exact key and value.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import (
     dataclass,
     field as dataclass_field,
@@ -51,7 +51,7 @@ from priml.testing.golden import read_tensors, stored, write_tensors
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator
 
     from numpy.lib.npyio import NpzFile
     from numpy.typing import NDArray
@@ -137,7 +137,7 @@ class Backend(Protocol):
     def dihedral(self, arr: Grid, tid: int) -> Grid: ...
     def scale_grid(self, grid: Grid, scale: int) -> Grid: ...
     def grid_hash(self, grid: Grid) -> str: ...
-    def to_np(self, grid: list[list[int]]) -> Grid: ...
+    def to_np(self, grid: Sequence[Sequence[int]]) -> Grid: ...
     def crop(self, flat: Grid) -> Grid: ...
     def untranslate(self, flat: Grid, scale: int, pad_r: int, pad_c: int) -> Grid: ...
     def inverse_aug(self, name: str) -> tuple[str, Callable[[Grid], Grid]]: ...
@@ -224,7 +224,7 @@ class PortBackend:
     def grid_hash(self, grid: Grid) -> str:
         return augmentation.grid_hash(grid)
 
-    def to_np(self, grid: list[list[int]]) -> Grid:
+    def to_np(self, grid: Sequence[Sequence[int]]) -> Grid:
         return augmentation.arc_grid_to_np(grid, max_grid=self.spec.max_grid)
 
     def crop(self, flat: Grid) -> Grid:
@@ -583,8 +583,7 @@ def capture_grid_ops(b: Backend, tmp: Path) -> Capture:
         for k in (1, 2, 3):
             put(out, f"scale/{i}/{k}", b.scale_grid(grid, k))
         out[f"hash/{i}"] = b.grid_hash(grid)
-        rows = [from_plain(row, list[int]) for row in cast(list[object], grid.tolist())]
-        put(out, f"to_np/{i}", b.to_np(rows))
+        put(out, f"to_np/{i}", b.to_np(cast(Sequence[Sequence[int]], grid.tolist())))
     rng = np.random.default_rng(3)
     for i, flat in enumerate(random_tokens(1, 2, side=b.spec.max_grid)):
         put(out, f"crop/{i}", b.crop(flat))
@@ -623,7 +622,9 @@ def capture_grid_ops(b: Backend, tmp: Path) -> Capture:
         "to_np_neg": lambda: b.to_np([[-1]]),
         "to_np_wide": lambda: b.to_np([[0] * 31]),
         "to_np_tall": lambda: b.to_np([[0]] * 31),
-        "to_np_ndim": lambda: b.to_np(cast("list[list[int]]", cast(object, [1, 2]))),
+        "to_np_ndim": lambda: b.to_np(
+            cast(Sequence[Sequence[int]], cast(object, [1, 2])),
+        ),
     }
     out.update({f"error/{k}": outcome(fn) for k, fn in errors.items()})
     return out
@@ -677,27 +678,26 @@ def capture_pack(b: Backend, tmp: Path) -> Capture:
     del tmp
     out: Capture = {}
     grids = random_grids(21, 2, max_side=2)
-    for seed in (0,):
-        for prob in PROBS:
-            for w, weights in enumerate(WEIGHTS):
-                for max_grid in (b.spec.max_grid,):
-                    for training in (True, False):
-                        rng = np.random.default_rng(seed)
-                        rows = [
-                            row
-                            for inp, target in pairs(grids)
-                            for row in b.pack(
-                                inp,
-                                target,
-                                training=training,
-                                rng=rng,
-                                max_grid=max_grid,
-                                prob=prob,
-                                weights=weights,
-                            )
-                        ]
-                        key = f"{seed}/{prob}/{w}/{max_grid}/{training}"
-                        put(out, key, *rows, rng_state(rng))
+    max_grid = b.spec.max_grid
+    for prob in PROBS:
+        for w, weights in enumerate(WEIGHTS):
+            for training in (True, False):
+                rng = np.random.default_rng(0)
+                rows = [
+                    row
+                    for inp, target in pairs(grids)
+                    for row in b.pack(
+                        inp,
+                        target,
+                        training=training,
+                        rng=rng,
+                        max_grid=max_grid,
+                        prob=prob,
+                        weights=weights,
+                    )
+                ]
+                key = f"0/{prob}/{w}/{max_grid}/{training}"
+                put(out, key, *rows, rng_state(rng))
     out["error/oversized"] = outcome(
         lambda: b.pack(
             # pytest.raises input.
@@ -719,11 +719,10 @@ def capture_color_dihedral(b: Backend, tmp: Path) -> Capture:
     del tmp
     out: Capture = {}
     grid = random_grids(31, 1)[0]
-    for seed in (0,):
-        rng = np.random.default_rng(seed)
-        for i in range(3):
-            name, forward = b.color_sample("puzzle", rng)
-            put(out, f"{seed}/{i}", name, forward(grid), rng_state(rng))
+    rng = np.random.default_rng(0)
+    for i in range(3):
+        name, forward = b.color_sample("puzzle", rng)
+        put(out, f"0/{i}", name, forward(grid), rng_state(rng))
     return out
 
 
@@ -943,8 +942,7 @@ def capture_loader(b: Backend, tmp: Path) -> Capture:
             data = b.data({**fields})
             loader = data.train_dataloader()
             out[f"{key}/len"] = str(len(loader))
-            for p in range(1):
-                put_stream(out, f"{key}/train{p}", loader)
+            put_stream(out, f"{key}/train0", loader)
             put(out, f"{key}/state", data.state_dict()["train_iters"])
             put_stream(out, f"{key}/recreated", data.train_dataloader())
             resumed = b.data({**fields})
@@ -1368,7 +1366,7 @@ def load_golden() -> dict[str, Capture]:
     rows = record.pop("rows")
     text = record.pop("text")
     text_lengths = record.pop("text_lengths")
-    chunks = text.split(from_plain(text_lengths.tolist(), list[int]))
+    chunks = text.split(cast(Sequence[int], text_lengths.tolist()))
     table: dict[str, Capture] = {}
     for stored_key, value in record.items():
         key, _, dtype = stored_key.partition("@rows.")

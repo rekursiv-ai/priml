@@ -177,7 +177,7 @@ def test_a_step_stores_row_t_and_advances_the_index() -> None:
 
 
 def test_a_terminal_resets_the_carry_and_step_0_snapshots_it() -> None:
-    rollout, env, policy = _rollout(horizon=3)
+    rollout, env, _ = _rollout(horizon=3)
     graph = rollout.graphs[0][1]
     rows = env.buffer_slice(1)
     graph.state.copy_(torch.randn_like(graph.state))
@@ -198,7 +198,6 @@ def test_a_terminal_resets_the_carry_and_step_0_snapshots_it() -> None:
     graph.replay()
     assert torch.equal(storage.initial_states[:, rows], snapshot)
     assert int(graph.step) == 2
-    del policy
     rollout.close()
 
 
@@ -280,14 +279,13 @@ def test_an_fp32_carry_advances_unrounded_through_the_rollout() -> None:
 
 
 def test_replay_without_a_stream_runs_eagerly_each_time() -> None:
-    rollout, env, _ = _rollout(horizon=2)
+    rollout, _, _ = _rollout(horizon=2)
     graph = rollout.graphs[0][0]
     assert graph.stream is None
     graph.replay()
     graph.replay()
     assert int(graph.step) == 2
     assert not graph.graphs
-    del env
     rollout.close()
 
 
@@ -396,7 +394,7 @@ def test_a_featured_step_refuses_storage_without_a_feature_store() -> None:
             stream=None,
             feature=_CountingStep(rows=4, device=torch.device("cpu")),
         )
-        with pytest.raises(ValueError, match=r"storage\.features is not None"):
+        with pytest.raises(ValueError, match="its slot stores none"):
             graph.replay()
     finally:
         rollout.close()
@@ -421,7 +419,7 @@ def test_a_saving_step_with_histories_refuses_to_run_without_a_feature() -> None
                 histories={},
             ),
         )
-        with pytest.raises(ValueError, match=r"self\.feature is not None"):
+        with pytest.raises(ValueError, match="histories needs the step's feature"):
             graph.replay()
     finally:
         rollout.close()
@@ -460,11 +458,7 @@ def _bound(
     name: str,
 ) -> jit.JITFunction[..., object]:
     """Return the jitted helper ``kernel`` binds under ``name``."""
-    return _jit_global(kernel.fn.__globals__, name)
-
-
-def _jit_global(scope: Mapping[str, object], name: str) -> jit.JITFunction[..., object]:
-    helper = scope[name]
+    helper = cast(object, kernel.fn.__globals__[name])
     assert is_jit(helper)
     return helper
 
@@ -1882,7 +1876,7 @@ def test_the_vectorized_stream_matches_the_scalar_reference() -> None:
     draws = np.array([0, 3, 9, 1], dtype=np.uint64)
     seed = 2**32 + 73
     expected = [
-        philox_uniforms(seed, int(a), int(d) + 1)[-1]  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+        philox_uniforms(seed, a, d + 1)[-1]
         for a, d in zip(ints(agents), ints(draws), strict=True)
     ]
     assert np.array_equal(

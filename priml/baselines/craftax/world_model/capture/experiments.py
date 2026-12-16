@@ -183,7 +183,6 @@ def arm0_branch() -> CaptureWorker.Config:
     record the pool commands as a step of the chain, or drop the v2 branch
     arms.
     """
-    # The pools' arguments are unrecorded, so the input has no producer.
     msg = "TODO: arm0_branch needs its recorded branch pools; see its docstring."
     raise NotImplementedError(msg)
 
@@ -196,7 +195,6 @@ def arm1_branch() -> CaptureWorker.Config:
     record the pool commands as a step of the chain, or drop the v2 branch
     arms.
     """
-    # The pools' arguments are unrecorded, so the input has no producer.
     msg = "TODO: arm1_branch needs its recorded branch pools; see its docstring."
     raise NotImplementedError(msg)
 
@@ -209,7 +207,6 @@ def arm2_branch() -> CaptureWorker.Config:
     record the pool commands as a step of the chain, or drop the v2 branch
     arms.
     """
-    # The pools' arguments are unrecorded, so the input has no producer.
     msg = "TODO: arm2_branch needs its recorded branch pools; see its docstring."
     raise NotImplementedError(msg)
 
@@ -222,7 +219,6 @@ def arm3_branch() -> CaptureWorker.Config:
     record the pool commands as a step of the chain, or drop the v2 branch
     arms.
     """
-    # The pools' arguments are unrecorded, so the input has no producer.
     msg = "TODO: arm3_branch needs its recorded branch pools; see its docstring."
     raise NotImplementedError(msg)
 

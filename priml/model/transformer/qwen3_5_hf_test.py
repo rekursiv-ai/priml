@@ -7,6 +7,8 @@ from torch import Tensor
 import pytest
 import torch
 
+from priml.model.attention.kvcache import alloc_layer_cache
+from priml.model.transformer.qwen3_5_test import _prepared_causal_mask
 from priml.model.transformer.qwen3_5_weights import remap_hf_state_dict
 from priml.testing.bfb import portable_half_precision
 from priml.testing.qwen3_5 import (
@@ -35,19 +37,6 @@ else:
     Qwen3_5ForCausalLM = lazy_import(
         "transformers.models.qwen3_5.modeling_qwen3_5",
         "Qwen3_5ForCausalLM",
-    )
-
-
-def _prepared_causal_mask(*, batch: int, queries: int, keys: int) -> Tensor:
-    """Return a text-only additive mask, one per attention head, hiding future keys."""
-    causal = torch.arange(keys) <= (
-        torch.arange(queries).unsqueeze(-1) + keys - queries
-    )
-    heads = hf_config()["num_attention_heads"]
-    assert isinstance(heads, int)
-    return torch.zeros(batch, heads, queries, keys).masked_fill(
-        ~causal,
-        torch.finfo(torch.float32).min,
     )
 
 
@@ -112,7 +101,7 @@ def test_padding_mask_and_positions_match_reference_cached_continuation() -> Non
     native = config.make()
     native.load_state_dict(remap_hf_state_dict(reference.state_dict(), config))
     reference_cache: object = DynamicCache(config=reference.config)
-    native_cache = native.alloc_cache(batch=3, max_seq=5)
+    native_cache = alloc_layer_cache(native, batch=3, max_seq=5)
     steps = (
         (
             torch.tensor([[0, 0, 1, 3], [0, 1, 3, 5], [1, 3, 5, 7]]),
@@ -163,7 +152,7 @@ def test_prepared_causal_mask_matches_reference_prefill_and_cached_continuation(
     assert torch.equal(actual, expected)
 
     reference_cache: object = DynamicCache(config=reference.config)
-    native_cache = native.alloc_cache(batch=3, max_seq=5)
+    native_cache = alloc_layer_cache(native, batch=3, max_seq=5)
     for chunk, mask in (
         (tokens[:, :4], _prepared_causal_mask(batch=3, queries=4, keys=4)),
         (tokens[:, 4:], _prepared_causal_mask(batch=3, queries=1, keys=5)),
@@ -202,7 +191,7 @@ def test_boolean_prepared_masks_are_rejected_before_prefill_and_cache(
     )
 
     if cached:
-        cache = native.alloc_cache(batch=3, max_seq=5)
+        cache = alloc_layer_cache(native, batch=3, max_seq=5)
         with pytest.raises(TypeError, match="floating additive"):
             native.forward(tokens, cache=cache, attention_mask=boolean)
     else:

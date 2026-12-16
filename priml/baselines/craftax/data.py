@@ -73,10 +73,9 @@ class CraftaxRollouts:
           TypeError: No bound step can build an evaluator.
 
         """
-        step = self._step
-        if not isinstance(step, MakesEvaluator):
+        if not isinstance(self._step, MakesEvaluator):
             raise TypeError("evaluation requires a bound step with make_evaluator()")
-        return _evaluation(step)
+        return _evaluation(self._step)
 
     class StateDict(TypedDict):
         """The pass count."""

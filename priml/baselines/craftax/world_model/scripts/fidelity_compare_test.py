@@ -31,8 +31,6 @@ TARGETS = (2, 4)
 
 def test_compare_pairs_spans_and_pools_their_targets() -> None:
     base = _report("base")
-    # Per span, action scores 1 vs 0.5 nats over 2 decisions and 1 vs 1.5 over
-    # 4; every other modality 1 vs 1 over 2 and 1 vs 1.25 over 4.
     other = _report("other", action=(0.5, 1.5), rest=(1.0, 1.25))
     result = _compare(base, [other])
     action = _entry(result, "teacher_forced", "action", "other")
@@ -57,7 +55,6 @@ def test_compare_pairs_windows_the_reference_holds() -> None:
     eight = _entry(result, "continuations", "board_mismatch", "8", "other")
     assert eight["value"] == pytest.approx(-0.2)
     assert eight["n"] == 1
-    # Each report's model against its own frozen frame, on the same windows.
     still = _entry(result, "model_minus_frozen", "other", "board_mismatch", "1")
     assert still["value"] == pytest.approx((-0.2 + 0.1) / 2)
     assert still["n"] == 2
@@ -84,16 +81,13 @@ def test_compare_averages_seeds_and_scores_them_against_seed_noise() -> None:
     ]
     result = _compare(base, seeds)
     mean = _entry(result, "teacher_forced", "action", "mean")
-    # Per span, the seeds' mean differs by -0.25 over 2 decisions and -0.25 over 4.
     assert mean["value"] == pytest.approx((-0.5 - 1.0) / 6)
     assert mean["n"] == 2
-    # The seeds' four dream rows pooled: 4 per 1,000 decisions against 2.
     pooled = _entry(result, "dreams", "over_maximum", "mean")
     assert pooled["value"] == pytest.approx(2.0)
     assert pooled["other"] == pytest.approx(4.0)
     nll = _entry(result, "seeds", "nll/nats_per_decision")
     assert nll["delta"] == pytest.approx(-0.9)
-    # One degree of freedom: sd 0.1414 over sqrt(1/2 + 1/1).
     assert nll["z"] == pytest.approx(-0.9 / cast(float, (0.02 * 1.5) ** 0.5))
     seeds = result["seeds"]
     assert isinstance(seeds, Mapping)

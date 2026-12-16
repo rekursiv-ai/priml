@@ -181,36 +181,32 @@ def test_every_component_places_its_forward_and_traces_on_meta(component: str) -
         config = _config()
         config.image_size = grid
         config.blocks_per_stage = (1, 1, 1, 1)
-    module = config.copy_tree().finalize().make()
-    params = sum(p.numel() for p in module.parameters())
+    module = config.make()
     image = torch.randn(2, channels, *grid, requires_grad=True)
     assert_forward_placed(module, image)
-    assert cost(config, image).params == params
+    assert cost(config, image).params == sum(p.numel() for p in module.parameters())
 
 
 def test_coordinate_mlp_places_its_forward_and_traces_on_meta() -> None:
     config = CoAtLinearMLP.Config(channels_hidden=7, channels_out=11)
-    module = config.copy_tree().finalize().make()
-    params = sum(p.numel() for p in module.parameters())
+    module = config.make()
     coordinates = torch.randn(3, 5, 2, requires_grad=True)
     assert_forward_placed(module, coordinates)
-    assert cost(config, coordinates).params == params
+    assert cost(config, coordinates).params == sum(
+        p.numel() for p in module.parameters()
+    )
 
 
 def test_relative_bias_places_its_table() -> None:
     config = CoAtRelativeBias.Config(feature_size=(3, 5), num_heads=7)
     config.mlp.channels_hidden = 11
-    assert_forward_placed(
-        config.copy_tree().finalize().make(),
-        torch.zeros(()),
-        _bias_forward,
-    )
 
+    def bias(module: torch.nn.Module, inputs: torch.Tensor) -> torch.Tensor:
+        del inputs
+        assert isinstance(module, CoAtRelativeBias)
+        return module.get_bias()
 
-def _bias_forward(module: torch.nn.Module, inputs: torch.Tensor) -> torch.Tensor:
-    del inputs
-    assert isinstance(module, CoAtRelativeBias)
-    return module.get_bias()
+    assert_forward_placed(config.make(), torch.zeros(()), bias)
 
 
 def _config() -> CoAtNet.Config:
@@ -277,7 +273,7 @@ def test_coatnet_checkpoint_validation_is_atomic() -> None:
 
 
 def test_defaults_are_the_canonical_coatnet_2_layout() -> None:
-    config = CoAtNet.Config().copy_tree().finalize()
+    config = CoAtNet.Config().finalize()
     assert config.channels_hidden == (128, 256, 512, 1024)
     assert config.blocks_per_stage == (2, 6, 14, 2)
     assert config.image_size == (224, 224)
@@ -299,7 +295,7 @@ def test_configured_stem_stride_derives_every_stage_and_relative_grid() -> None:
     config = _config()
     config.blocks_per_stage = (1, 1, 1, 1)
     config.stem.conv1.stride = 1
-    resolved = config.copy_tree().finalize()
+    resolved = config.finalized()
     assert isinstance(resolved.stage, list)
     assert [stage.feature_size for stage in resolved.stage] == [
         (32, 48),
@@ -339,7 +335,7 @@ def test_stride_one_blocks_reject_unequal_widths_before_parameter_draws(
 def test_network_rejects_stride_one_width_mismatch_before_stem_allocation(
     stage_index: int,
 ) -> None:
-    config = _config().copy_tree().finalize()
+    config = _config().finalize()
     assert isinstance(config.stage, list)
     stage = config.stage[stage_index]
     assert isinstance(stage.block, list)
@@ -416,7 +412,7 @@ def test_grid_validation_uses_configured_component_geometry(component: str) -> N
 
 
 def test_explicit_relative_bias_grid_fails_before_stem_allocation() -> None:
-    config = _config().copy_tree().finalize()
+    config = _config().finalize()
     assert isinstance(config.stage, list)
     block = config.stage[2].transition
     assert isinstance(block, CoAtTransformer.Config)
@@ -464,7 +460,7 @@ def test_compatible_and_nondivisible_grids_forward(image_size: tuple[int, int]) 
 
 
 def test_stage_configs_factor_identical_blocks_without_sharing_parameters() -> None:
-    config = _config().copy_tree().finalize()
+    config = _config().finalize()
     assert isinstance(config.stage, list)
     assert [1 + len(cast(list[object], stage.block)) for stage in config.stage] == [
         2,
@@ -541,10 +537,7 @@ def test_mbconv_rounds_the_expansion_to_a_multiple_of_eight_within_a_tenth(
     middle: int,
     hidden: int,
 ) -> None:
-    """Round to the nearest eight, then add eight if that lost over a tenth.
-
-    ``4 * 20 / 3`` rounds to 24, exactly nine tenths of it, so it stays.
-    """
+    """Round to the nearest eight, then add eight if that lost over a tenth."""
     config = CoAtMBConv.Config()
     config.channels_in = config.channels_out = channels_in
     config.expansion = expansion
@@ -582,7 +575,7 @@ def test_residual_grid_mismatch_in_a_transformer_block_is_named(component: str) 
 
 
 def test_unused_shortcut_projection_geometry_is_ignored_when_widths_match() -> None:
-    config = _config().copy_tree().finalize()
+    config = _config().finalize()
     assert isinstance(config.stage, list)
     block = config.stage[0].transition
     assert isinstance(block, CoAtMBConv.Config)
@@ -614,7 +607,7 @@ class _Probe(nn.Module):
 
 
 def test_a_norm_without_an_output_grid_keeps_the_input_grid() -> None:
-    config = _config().copy_tree().finalize()
+    config = _config().finalize()
     assert isinstance(config.stage, list)
     block = config.stage[2].block
     assert isinstance(block, list)
@@ -710,7 +703,6 @@ def test_stem_finalize_sizes_both_convolutions_and_the_norm() -> None:
 
 
 def test_network_finalize_sizes_every_stage_from_the_stem_and_halved_grids() -> None:
-    """A 13 x 9 image: the stride-two stem gives 7 x 5, then each stage halves it."""
     config = CoAtNet.Config()
     config.image_size = (13, 9)
     config.stem.channels_hidden = (4, 6)

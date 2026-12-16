@@ -84,7 +84,7 @@ class ReleasedModel(nn.Module, ABC):
         current = self.state_dict()
         mapped = {native: state[name] for name, native in names.items()}
         validate_state_dict(mapped, expected=current)
-        _ = self.load_state_dict(mapped)
+        self.load_state_dict(mapped)
 
 
 def feed_forward() -> Sequential.Config:
@@ -773,10 +773,10 @@ class DreamAttention(nn.Module):
         """Draw every projection value in one source-ordered packed matrix."""
         width = self.attention.proj_qkv.weight.shape[1]
         packed = torch.empty(4 * width, width)
-        _ = WidthNormal(width=width)(packed)
+        WidthNormal(width=width)(packed)
         with torch.no_grad():
-            _ = self.attention.proj_qkv.weight.copy_(packed[: 3 * width])
-            _ = self.attention.proj_out.weight.copy_(packed[3 * width :])
+            self.attention.proj_qkv.weight.copy_(packed[: 3 * width])
+            self.attention.proj_out.weight.copy_(packed[3 * width :])
 
     @override
     def forward(self, input: Tensor, *, bias: Tensor, query_mask: Tensor) -> Tensor:
@@ -1001,11 +1001,11 @@ class DreamBackbone(nn.Module):
             return self.fourier.forward(self.basis(mass))
 
 
-def condition_mlp() -> Sequential.Config:
-    """Return the released collision-energy context: affine, GELU, affine.
+def gelu_mlp() -> Sequential.Config:
+    """Return the released condition and element MLP: affine, GELU, affine.
 
     Returns:
-      config: Elements sized by the owner's context and residual widths.
+      config: Elements sized by the owner's input and output widths.
 
     """
     return Sequential.Config(
@@ -1029,22 +1029,6 @@ def fingerprint_mlp() -> Sequential.Config:
             Linear.Config(channels_out=2_048, bias=True, init_bias=None),
             Activation.Config(act=gelu),
             Dropout.Config(p=0.1),
-            Linear.Config(bias=True, init_bias=None),
-        ],
-    )
-
-
-def element_mlp() -> Sequential.Config:
-    """Return the released element head: affine, GELU, affine.
-
-    Returns:
-      config: Elements sized by the owner's pooled width and element count.
-
-    """
-    return Sequential.Config(
-        elements=[
-            Linear.Config(channels_out=256, bias=True, init_bias=None),
-            Activation.Config(act=gelu),
             Linear.Config(bias=True, init_bias=None),
         ],
     )
@@ -1087,13 +1071,13 @@ class DreamsFP(ReleasedModel):
         )
         """Collision-energy sinusoidal features."""
 
-        condition: Sequential.Config = field(default_factory=condition_mlp)
+        condition: Sequential.Config = field(default_factory=gelu_mlp)
         """Conditioning MLP with a zeroed final projection."""
 
         head: Sequential.Config = field(default_factory=fingerprint_mlp)
         """Fingerprint head with GELU and dropout."""
 
-        elements: Sequential.Config = field(default_factory=element_mlp)
+        elements: Sequential.Config = field(default_factory=gelu_mlp)
         """Element head with GELU."""
 
         @override
@@ -1123,14 +1107,16 @@ class DreamsFP(ReleasedModel):
         self.ce = config.ce.make()
         self.condition = config.condition.make()
         # Source draw order: each context is initialized, then zeroed.
-        _ = nn.init.zeros_(self.adduct.weight)
-        _ = nn.init.zeros_(self.polarity.weight)
+        nn.init.zeros_(self.adduct.weight)
+        nn.init.zeros_(self.polarity.weight)
         output = self.condition[-1]
         assert isinstance(output, Linear)
-        _ = nn.init.zeros_(output.weight)
+        nn.init.zeros_(output.weight)
         if output.bias is None:
-            raise ValueError("Expected output.bias is not None.")
-        _ = nn.init.zeros_(output.bias)
+            raise ValueError(
+                "DreamsFP zeroes its condition projection's bias; add one.",
+            )
+        nn.init.zeros_(output.bias)
         self.head = config.head.make()
         self.elements = config.elements.make()
 
@@ -1603,20 +1589,15 @@ class FormulaEncoding(nn.Module):
           encoded: Formula axes with their element and frequency axes flattened.
 
         """
-        oversized = counts >= self.config.max_count
-        counts[oversized] = counts[oversized].clamp(
-            min=self.config.max_count,
-            max=self.config.max_count,
-        )
+        limit = self.config.max_count
+        oversized = counts >= limit
+        counts.clamp_(max=limit)
         indices = counts.long()
-        output = torch.empty(
-            (*counts.shape, self.config.channels_out),
-            device=counts.device,
+        output = torch.where(
+            oversized[..., None],
+            self.extra.weight[indices.clamp(min=limit) - limit].to(self.table.dtype),
+            self.table[indices.clamp(max=limit - 1)],
         )
-        output[~oversized] = self.table[indices[~oversized]]
-        output[oversized] = self.extra.weight[
-            indices[oversized] - self.config.max_count
-        ].to(output.dtype)
         return output.reshape(*counts.shape[:-1], -1)
 
 
@@ -1751,11 +1732,11 @@ class PackedAttention(nn.MultiheadAttention):
         self.out_proj = output
         self.bias_k = self.bias_v = None
         self.add_zero_attn = False
-        _ = nn.init.xavier_uniform_(self.in_proj_weight)
+        nn.init.xavier_uniform_(self.in_proj_weight)
         if self.in_proj_bias is not None:
-            _ = nn.init.zeros_(self.in_proj_bias)
+            nn.init.zeros_(self.in_proj_bias)
         if self.out_proj.bias is not None:
-            _ = nn.init.zeros_(self.out_proj.bias)
+            nn.init.zeros_(self.out_proj.bias)
 
 
 class LayerSettings:
@@ -1916,23 +1897,19 @@ class Breakpoints:
         atoms = logits.shape[-1]
         padding = torch.arange(atoms, device=logits.device)[None, :] >= counts[:, None]
         masked = logits.masked_fill(padding[:, None, :], -1e9).reshape(-1, atoms)
-        coefficient = masked.new_ones(atoms).log()
         ranked: list[Tensor] = []
         for cardinality in (1, 2, 3):
-            # Separate division nodes preserve the released adjoint accumulation.
+            # A division node, not a reciprocal product, keeps the released bits.
             pair = torch.stack(
-                [
-                    masked / self.config.tau,
-                    torch.full_like(masked, 0.0 / self.config.tau),
-                ],
+                [masked / self.config.tau, torch.zeros_like(masked)],
                 dim=-2,
             )
             target = masked.new_tensor([cardinality, atoms - cardinality]).clamp(min=0)
-            pair = pair - torch.logsumexp(pair + coefficient, dim=-1, keepdim=True)
-            pair = pair + target.log().view(1, 2, 1)
+            pair = pair - torch.logsumexp(pair, dim=-1, keepdim=True)
+            pair = pair + target.log().view(2, 1)
             pair = pair - torch.logsumexp(pair, dim=-2, keepdim=True)
             ranked.append(pair[:, 0, :].exp().reshape(logits.shape))
-        return torch.stack([torch.zeros_like(ranked[0]), *ranked], dim=-1)
+        return torch.stack([torch.zeros_like(logits), *ranked], dim=-1)
 
     def select(self, logits: Tensor, cards: Tensor, counts: Tensor) -> Tensor:
         """Choose the predicted number of atoms, preserving torch top-k ties.
@@ -1948,24 +1925,17 @@ class Breakpoints:
         """
         ranks = self.rank(logits, counts)
         chosen = cards.argmax(dim=-1)
-        projected = ranks.gather(
-            -1,
-            chosen[:, :, None, None].expand(*logits.shape, 1),
-        ).squeeze(-1)
+        projected = ranks.gather(-1, chosen[:, :, None, None].expand(*logits.shape, 1))
         flat = projected.reshape(-1, logits.shape[-1])
         cardinality = chosen.reshape(-1)
         removed = torch.zeros_like(flat, dtype=torch.bool)
         largest = int(cardinality.max())
-        if largest > 0:
-            indices = flat.topk(largest, dim=-1).indices
-            active = (
-                torch.arange(largest, device=flat.device)[None, :]
-                < cardinality[:, None]
-            )
-            rows = torch.arange(len(flat), device=flat.device)[:, None].expand_as(
-                indices,
-            )
-            removed[rows[active], indices[active]] = True
+        indices = flat.topk(largest).indices
+        active = (
+            torch.arange(largest, device=flat.device)[None, :] < cardinality[:, None]
+        )
+        rows = torch.arange(len(flat), device=flat.device)[:, None].expand_as(indices)
+        removed[rows[active], indices[active]] = True
         return removed.view(logits.shape)
 
     def patterns(
@@ -1993,11 +1963,12 @@ class Breakpoints:
             removed=removed.reshape(-1, atoms),
             counts=counts,
         )
-        molecule = torch.arange(batch, device=adjacency.device).repeat_interleave(slots)
-        molecule = molecule[:, None].expand(-1, atoms).reshape(-1, 1)
-        rows = torch.cat([molecule, reachable.long().reshape(-1, atoms)], dim=-1)
+        molecule = torch.arange(batch, device=adjacency.device).repeat_interleave(
+            slots * atoms,
+        )
+        rows = torch.column_stack([molecule, reachable.long().reshape(-1, atoms)])
         unique = torch.unique(rows, dim=0)
-        unique = unique[unique[:, 1:].sum(dim=-1) != 0]
+        unique = unique[unique[:, 1:].sum(dim=1) != 0]
         sizes = torch.bincount(unique[:, 0], minlength=batch)
         patterns = pad_atoms(unique[:, 1:], sizes)
         full_root = (
@@ -2025,17 +1996,17 @@ class Breakpoints:
           reachable: Reachability without adding self-loops for isolated atoms.
 
         """
+        _, _, atoms = adjacency.shape
         reachable = adjacency > 0
         if removed is not None:
             reachable = reachable & ~removed[..., None] & ~removed[:, None, :]
-        for atom in range(adjacency.shape[-1]):
+        for atom in range(atoms):
             reachable = reachable | (
                 reachable[:, :, atom : atom + 1] & reachable[:, atom : atom + 1, :]
             )
         if counts is not None:
             valid = (
-                torch.arange(adjacency.shape[-1], device=adjacency.device)[None, :]
-                < counts[:, None]
+                torch.arange(atoms, device=adjacency.device)[None, :] < counts[:, None]
             )
             valid = (valid[:, :, None] & valid[:, None, :]).repeat_interleave(
                 len(adjacency) // len(counts),
@@ -2149,10 +2120,10 @@ def pad_atoms(features: Tensor, counts: Tensor) -> Tensor:
       padded: Feature rows with zeros after each segment's final real position.
 
     """
-    width = int(counts.max())
-    segment = torch.repeat_interleave(counts)
+    segment = torch.repeat_interleave(counts, output_size=len(features))
     first = counts.cumsum(0) - counts
     index = torch.arange(len(features), device=features.device)
+    width = int(counts.max())
     positions = index - first[segment] + width * segment
     padded = features.new_zeros((len(counts) * width, *features.shape[1:]))
     padded[positions] = features
@@ -2365,18 +2336,10 @@ class Glacier(ReleasedModel):
             batch.instrument,
         )
         features = batch.graph.features
-        # Keep the three concatenation nodes and their released adjoint order.
-        adduct_width = self.conditions.adduct.shape[-1]
-        collision_width = self.conditions.collision_missing.numel()
-        for part in (
-            context[:, :adduct_width],
-            context[:, adduct_width : adduct_width + collision_width],
-            context[:, adduct_width + collision_width :],
-        ):
-            features = torch.cat(
-                [features, part[:, None, :].expand(-1, features.shape[1], -1)],
-                dim=-1,
-            )
+        features = torch.cat(
+            [features, context[:, None, :].expand(-1, features.shape[1], -1)],
+            dim=-1,
+        )
         root, atoms = self.root(
             features,
             bias=batch.graph.bias,
@@ -2392,13 +2355,9 @@ class Glacier(ReleasedModel):
         query_root = self.formula_mapper(
             torch.cat([root, self.formula(batch.root_forms)[:, None, :]], dim=-1),
         )
-        slot_states = self.queries(
-            query_root,
-            atoms,
-            torch.nn.functional.pad(padding, (1, 0), value=False),
-        )
+        slot_states = self.queries(query_root, atoms, functional.pad(padding, (1, 0)))
         cards = self.cardinality(slot_states)
-        logits = torch.einsum("nbij,bkj->nbik", slot_states, atoms)
+        logits = torch.einsum(slot_states, [0, 1, 2, 3], atoms, [1, 4, 3], [0, 1, 2, 4])
         with torch.no_grad():
             removed = self.breakpoints.select(logits[-1], cards[-1], batch.atom_counts)
             patterns, counts = self.breakpoints.patterns(
@@ -2517,20 +2476,19 @@ class Glacier(ReleasedModel):
             torch.arange(-radius, radius + 1, device=root.device)
             * SIMULATOR_HYDROGEN_MASS
         )
-        mass = pad_atoms((masses[molecule] * masks.float()).sum(-1), counts)
+        mass = pad_atoms((masses[molecule] * masks.float()).sum(1), counts)
         mass = (
             mass[:, :, None, None]
             + shift[None, None, None, :]
             + adduct_shifts[:, None, :, None]
-        )
-        mass = torch.where(mass > 0, mass, torch.zeros_like(mass))
+        ).clamp(min=0)
         positions = torch.arange(2 * radius + 1, device=root.device)[None, None, :]
         valid = (positions <= pad_atoms(add, counts)[:, :, None] + radius) & (
             positions >= -pad_atoms(remove, counts)[:, :, None] + radius
         )
         valid = (
             (valid & ~padding[:, :, None])
-            .unsqueeze(-2)
+            .unsqueeze(2)
             .expand(-1, -1, 2, -1)
             .reshape(len(root), width, -1)
         )
@@ -2571,7 +2529,7 @@ class FragmentKernel(nn.Module):
         mask = padding.view(batch, 1, 1, length).expand(-1, heads, -1, -1)
         mask = mask.reshape(batch * heads, 1, length)
         bias = torch.zeros_like(mask, dtype=query.dtype)
-        _ = bias.masked_fill_(mask, float("-inf"))
+        bias.masked_fill_(mask, float("-inf"))
         probabilities = functional.dropout(
             (scores + bias).softmax(dim=-1),
             p=dropout_p,
@@ -2601,19 +2559,19 @@ class FragmentAttention(PeakAttention):
 
     def __init__(self, config: Config) -> None:
         super().__init__(config)
-        _ = nn.init.xavier_uniform_(self.attention.proj_qkv.weight)
+        nn.init.xavier_uniform_(self.attention.proj_qkv.weight)
         if self.attention.proj_out.bias is not None:
-            _ = nn.init.zeros_(self.attention.proj_out.bias)
+            nn.init.zeros_(self.attention.proj_out.bias)
 
     @override
     def reset_parameters(self) -> None:
         """Retain output draws before packed Xavier initialization."""
         self.attention.proj_out.reset_parameters()
-        _ = nn.init.xavier_uniform_(self.attention.proj_qkv.weight)
+        nn.init.xavier_uniform_(self.attention.proj_qkv.weight)
         if self.attention.proj_qkv.bias is not None:
-            _ = nn.init.zeros_(self.attention.proj_qkv.bias)
+            nn.init.zeros_(self.attention.proj_qkv.bias)
         if self.attention.proj_out.bias is not None:
-            _ = nn.init.zeros_(self.attention.proj_out.bias)
+            nn.init.zeros_(self.attention.proj_out.bias)
 
     @override
     def forward(self, input: Tensor, **kwargs: object) -> Tensor:
@@ -2765,7 +2723,7 @@ class MoleculeMLP(nn.Module):
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.hidden: Sequential = config.hidden.make()
-        _ = config.discarded.make()
+        config.discarded.make()
         self.output: Linear = config.output.make()
 
     @override
@@ -2962,27 +2920,35 @@ class GraphGenerator(SharedRootModel):
             batch.adduct,
             batch.instrument,
         )
-        root_context = context.repeat_interleave(batch.roots.topology.node_counts, 0)
+        root_context = context.repeat_interleave(
+            batch.roots.topology.node_counts,
+            0,
+            output_size=len(batch.roots.features),
+        )
         root_states = self.root_encoder(
             batch.roots.topology,
             torch.cat([batch.roots.features, root_context], dim=-1),
         )
         roots = batch.roots.topology.average(root_states)[batch.root_index]
         counts = batch.fragments.topology.node_counts
-        root_atoms = roots.repeat_interleave(counts, 0)
-        fragment_context = context[batch.root_index].repeat_interleave(counts, 0)
+        per_atom = partial(
+            torch.repeat_interleave,
+            repeats=counts,
+            dim=0,
+            output_size=len(batch.fragments.features),
+        )
+        root_atoms = per_atom(roots)
+        fragment_context = per_atom(context[batch.root_index])
         fragment_states = self.encoder(
             batch.fragments.topology,
             torch.cat([batch.fragments.features, fragment_context], dim=-1).float(),
         )
-        fragment_atoms = batch.fragments.topology.average(
-            fragment_states,
-        ).repeat_interleave(counts, 0)
+        fragment_atoms = per_atom(batch.fragments.topology.average(fragment_states))
         broken = batch.broken.clamp(max=self.config.max_broken)
-        broken_atoms = self.broken[broken.repeat_interleave(counts, 0).long()]
+        broken_atoms = self.broken[per_atom(broken).long()]
         difference = batch.root_forms[batch.root_index] - batch.fragment_forms
-        formula = self.formula(batch.fragment_forms).repeat_interleave(counts, 0)
-        difference = self.formula(difference).repeat_interleave(counts, 0)
+        formula = per_atom(self.formula(batch.fragment_forms))
+        difference = per_atom(self.formula(difference))
         features = torch.cat(
             [
                 root_atoms,
@@ -3015,9 +2981,8 @@ def fragment_head() -> MoleculeMLP.Config:
 
     """
     head = MoleculeMLP.Config()
-    dropout = (
-        head.hidden.elements[2] if isinstance(head.hidden.elements, list) else None
-    )
+    assert isinstance(head.hidden.elements, list)
+    dropout = head.hidden.elements[2]
     assert isinstance(dropout, Dropout.Config)
     dropout.p = 0.1
     return head
@@ -3188,7 +3153,11 @@ class GraphIntensity(SharedRootModel):
             torch.cat(
                 [
                     batch.roots.features,
-                    context.repeat_interleave(batch.roots.topology.node_counts, 0),
+                    context.repeat_interleave(
+                        batch.roots.topology.node_counts,
+                        0,
+                        output_size=len(batch.roots.features),
+                    ),
                 ],
                 dim=-1,
             ),
@@ -3200,7 +3169,11 @@ class GraphIntensity(SharedRootModel):
             torch.cat(
                 [
                     batch.fragments.features,
-                    context[batch.root_index].repeat_interleave(counts, 0),
+                    context[batch.root_index].repeat_interleave(
+                        counts,
+                        0,
+                        output_size=len(batch.fragments.features),
+                    ),
                 ],
                 dim=-1,
             ).float(),
@@ -3246,7 +3219,7 @@ class GraphIntensity(SharedRootModel):
         geometry = valid_shifts.shape
         output = self.output(hidden).reshape(geometry).transpose(1, 2)
         attention = self.isomer(hidden).reshape(geometry)
-        _ = attention.masked_fill_(~valid_shifts, -99_999)
+        attention.masked_fill_(~valid_shifts, -99_999)
         attention = attention.transpose(1, 2)
         inverse = torch.bucketize(batch.masses, self.boundaries, right=False).clamp(
             max=len(self.boundaries) - 1,
@@ -3287,26 +3260,22 @@ def attribute_bins(
     attention = attention.reshape(batch, outputs, -1)
     inverse = inverse.reshape(batch, outputs, -1)
     valid = valid.reshape(batch, outputs, -1)
-    extent = (batch, outputs, int(inverse.max()) + 1)
-    maximum = attention.new_full(extent, -float("inf")).scatter_reduce(
+    extent = (batch, outputs, num_buckets)
+    maximum = attention.new_zeros(extent).scatter_reduce(
         -1,
         inverse,
         attention,
         "amax",
-        include_self=True,
+        include_self=False,
     )
     exponent = (attention - maximum.gather(-1, inverse)).exp()
     denominator = attention.new_zeros(extent).scatter_add_(-1, inverse, exponent)
     weights = exponent / denominator.gather(-1, inverse)
-    binned = logits.new_zeros((batch, outputs, num_buckets)).scatter_add_(
-        -1,
-        inverse,
-        weights * logits,
-    )
+    binned = logits.new_zeros(extent).scatter_add_(-1, inverse, weights * logits)
     admitted = (
         valid.long()
-        .new_zeros((batch, outputs, num_buckets))
-        .scatter_reduce(-1, inverse, valid.long(), "amax", include_self=False)
+        .new_zeros(extent)
+        .scatter_reduce(-1, inverse, valid.long(), "amax")
         .bool()
     )
     binned = binned.sigmoid().masked_fill(~admitted, 0)

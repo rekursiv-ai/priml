@@ -7,7 +7,6 @@ exact; there is no tolerance.
 
 from __future__ import annotations
 
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
@@ -100,7 +99,6 @@ def test_activation_clusterings_cut_falls_among_tied_clean_scores() -> None:
 
 
 def test_a_cut_through_a_tie_of_poisoned_and_clean_images_is_reported() -> None:
-    # Images 1 and 2 tie at 2.0; the cut removes one of them.
     scores = torch.tensor([0.0, 2.0, 2.0, 1.0], dtype=torch.float64)
     record = {
         f"filter/{name}/{key}": value
@@ -115,7 +113,6 @@ def test_a_cut_through_a_tie_of_poisoned_and_clean_images_is_reported() -> None:
     for poison in ([0, 1, 0, 0], [0, 0, 1, 0]):
         record[key] = torch.tensor(poison, dtype=torch.uint8)
         assert reference.poison_at_tied_cut(record) == reported
-    # Both tied images poisoned, or neither: either order gives one recall.
     for poison in ([0, 1, 1, 0], [0, 0, 0, 1]):
         record[key] = torch.tensor(poison, dtype=torch.uint8)
         assert reference.poison_at_tied_cut(record) == []
@@ -136,8 +133,6 @@ def test_main_poisons_evaluates_and_schedules_as_the_driver(setting: str) -> Non
 
 
 def test_main_evaluates_after_the_first_every_tenth_and_the_last_epoch() -> None:
-    # 19 epochs: a range one past the end would add epoch 20, a tenth; the
-    # last, 19, is evaluated only because it ends the run.
     record = reference.main_record(reference.FIRST, epochs=19)
     evaluated = record[f"main/{reference.FIRST}/evaluated"]
     assert evaluated.tolist() == [1, 10, 19]
@@ -146,7 +141,7 @@ def test_main_evaluates_after_the_first_every_tenth_and_the_last_epoch() -> None
 
 def test_the_lockstep_hands_back_the_state_after_each_update() -> None:
     states: list[dict[str, torch.Tensor]] = []
-    _ = reference.lockstep_record(states=states)
+    reference.lockstep_record(states=states)
     assert len(states) == vision_reference.STEPS
     first, second = (state["head.weight"] for state in states)
     assert not torch.equal(first, second)
@@ -170,11 +165,6 @@ def test_the_main_split_has_the_datasets_shape_and_distinct_images(
     assert media[1].flatten()[:3].tolist() == [101, 138, 175]
 
 
-def test_an_optimizers_first_group_is_the_one_whose_settings_are_read() -> None:
-    first, second = {"lr": 0.1}, {"lr": 0.2}
-    assert reference.optimizer_group([first, second]) is first
-
-
 def test_decoding_rejects_an_image_that_is_no_crop_of_any_source() -> None:
     batch = {
         # One 32x32 color image, the size every crop has.
@@ -191,7 +181,11 @@ def two_source_split(
 ) -> Callable[[str], tuple[torch.Tensor, torch.Tensor]]:
     """Limit decoder witnesses to two real-shaped synthetic sources."""
     original = reference.synthetic
-    first_two = partial(_first_two_synthetic, original)
+
+    def first_two(dataset: str) -> tuple[torch.Tensor, torch.Tensor]:
+        media, labels = original(dataset)
+        return media[:2], labels[:2]
+
     monkeypatch.setattr(reference, "synthetic", first_two)
     return first_two
 
@@ -223,7 +217,6 @@ def test_decoding_matches_clean_and_triggered_crops(
 ) -> None:
     source, source_labels = two_source_split(reference.SETTINGS[setting].dataset)
     config = reference.SETTINGS[setting].factory().dataset
-    # Target-class source 0 is not selected for poisoning, but remains decodable.
     assert int(source_labels[0]) == config.target_class
 
     pad = config.translate_pad
@@ -328,7 +321,60 @@ def test_the_poisoned_loaders_shuffle_augment_and_trigger_as_the_driver(
     setting: str,
     tmp_path: Path,
 ) -> None:
-    expected = _captured_loader_output(setting)
+    prefix = f"loader/{setting}/"
+    captured = stored(prefix)
+    captured_labels = captured[f"{prefix}label"]
+    source, source_labels = reference.synthetic(reference.SETTINGS[setting].dataset)
+    config = reference.SETTINGS[setting].factory().dataset
+    pad = config.translate_pad
+    height, width = source.shape[-2:]
+    padded = torch.nn.functional.pad(source, (pad,) * 4)
+    mean, std = torch.tensor(config.mean), torch.tensor(config.std)
+    expected_passes: list[torch.Tensor] = []
+    for source_row, top_row, left_row, flip_row, label_row in zip(
+        captured[f"{prefix}source"],
+        captured[f"{prefix}top"],
+        captured[f"{prefix}left"],
+        captured[f"{prefix}flip"],
+        captured_labels,
+        strict=True,
+    ):
+        crops: list[torch.Tensor] = []
+        triggered_rows: list[int] = []
+        for source_id, top, left, flip, label in zip(
+            source_row,
+            top_row,
+            left_row,
+            flip_row,
+            label_row,
+            strict=True,
+        ):
+            source_index = int(source_id)
+            crop_top, crop_left = int(top), int(left)
+            crop = padded[
+                source_index,
+                :,
+                crop_top : crop_top + height,
+                crop_left : crop_left + width,
+            ]
+            if int(flip):
+                crop = crop.flip(-1)
+            crops.append(crop)
+            # The captured record has no poison flag: a changed label marks a
+            # source image relabeled to this setting's target class.
+            if int(label) != int(source_labels[source_index]):
+                assert int(label) == config.target_class
+                triggered_rows.append(len(crops) - 1)
+        media = normalize(torch.stack(crops), mean=mean, std=std)
+        if triggered_rows:
+            media[triggered_rows] = config.trigger(
+                media[triggered_rows],
+                mean=mean,
+                std=std,
+            )
+        expected_passes.append(media)
+    expected = {"media": torch.stack(expected_passes), "label": captured_labels}
+
     captured_passes = reference.loader_batches(setting, tmp_path)
     actual_passes = (*captured_passes[0], *captured_passes[1])
     assert len(actual_passes) == len(expected["label"])
@@ -378,80 +424,6 @@ def test_the_golden_bites_on_one_ulp() -> None:
     assert mismatches({"defense/spectral_signature/scores": value}, port) == [
         "defense/spectral_signature/scores: 1/13 differ",
     ]
-
-
-def _first_two_synthetic(
-    original: Callable[[str], tuple[torch.Tensor, torch.Tensor]],
-    dataset: str,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return the first two source images and labels from the original split."""
-    media, labels = original(dataset)
-    return media[:2], labels[:2]
-
-
-def _captured_loader_output(setting: str) -> dict[str, torch.Tensor]:
-    """Rebuild loader pixels from frozen decoder-inferred crop metadata."""
-    prefix = f"loader/{setting}/"
-    captured = stored(prefix)
-    sources = captured[f"{prefix}source"]
-    tops = captured[f"{prefix}top"]
-    lefts = captured[f"{prefix}left"]
-    flips = captured[f"{prefix}flip"]
-    labels = captured[f"{prefix}label"]
-    source, source_labels = reference.synthetic(reference.SETTINGS[setting].dataset)
-    config = reference.SETTINGS[setting].factory().dataset
-    pad = config.translate_pad
-    height, width = source.shape[-2:]
-    padded = torch.nn.functional.pad(source, (pad,) * 4)
-    mean, std = torch.tensor(config.mean), torch.tensor(config.std)
-
-    expected_passes: list[torch.Tensor] = []
-    for source_row, top_row, left_row, flip_row, label_row in zip(
-        sources,
-        tops,
-        lefts,
-        flips,
-        labels,
-        strict=True,
-    ):
-        crops: list[torch.Tensor] = []
-        triggered_rows: list[int] = []
-        for source_id, top, left, flip, label in zip(
-            source_row,
-            top_row,
-            left_row,
-            flip_row,
-            label_row,
-            strict=True,
-        ):
-            source_index = int(source_id)
-            crop_top, crop_left = int(top), int(left)
-            crop = padded[
-                source_index,
-                :,
-                crop_top : crop_top + height,
-                crop_left : crop_left + width,
-            ]
-            if int(flip):
-                crop = crop.flip(-1)
-            crops.append(crop)
-
-            # The captured record has no poison flag: a changed label marks a
-            # source image relabeled to this setting's target class.
-            if int(label) != int(source_labels[source_index]):
-                assert int(label) == config.target_class
-                triggered_rows.append(len(crops) - 1)
-
-        media = normalize(torch.stack(crops), mean=mean, std=std)
-        if triggered_rows:
-            media[triggered_rows] = config.trigger(
-                media[triggered_rows],
-                mean=mean,
-                std=std,
-            )
-        expected_passes.append(media)
-
-    return {"media": torch.stack(expected_passes), "label": labels}
 
 
 if __name__ == "__main__":

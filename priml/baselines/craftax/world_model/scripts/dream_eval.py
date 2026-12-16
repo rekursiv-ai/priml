@@ -70,7 +70,6 @@ from priml.baselines.craftax.world_model.engine import (
     Prefix,
     StartResult,
 )
-from priml.baselines.craftax.world_model.experiments import WorldModelLoop
 from priml.baselines.craftax.world_model.index import FLOOR_AUX, FLOORS
 from priml.baselines.craftax.world_model.model import WorldModel
 from priml.baselines.craftax.world_model.rules import legal_actions
@@ -89,9 +88,6 @@ SCHEMA: Final = "craftax-dream-eval/v1"
 
 FIELDS: Final = craftax_schema().scalar_names
 """Auxiliary field names in frame order."""
-
-ACTIONS: Final = ATN_DIM
-"""The game's actions."""
 
 AUX_VALUES: Final = 261
 """Auxiliary token values 0..260 counted per field."""
@@ -258,7 +254,6 @@ def main() -> int:
         "host": socket.gethostname(),
         "load_seconds": time.monotonic() - clock,
     }
-    assert isinstance(config, WorldModelLoop.Config)
     stats = evaluate(
         model,
         archive=flags.archive,
@@ -522,7 +517,7 @@ def choose_windows(
         (deaths, "pre_death", count // 4),
         (long, "uniform", count - count // 4),
     ):
-        taken = _names(chosen)
+        taken = {w.name.rsplit("@", 1)[0] for w in chosen}
         picked = [s for s in _shuffled(pool, generator) if s.name not in taken]
         for source in picked[:wanted]:
             length = source.summary.decisions
@@ -615,10 +610,10 @@ def episode_features(segment: Segment, *, horizons: Sequence[int]) -> Features:
         floor_first=torch.where(shown >= 0, (shown - 1).clamp(min=0), -1),
         returns=torch.stack([reward[:h].sum() for h in horizons]).double(),
         actions=torch.bincount(
-            floor[:decisions] * ACTIONS + actions,
-            minlength=FLOORS * ACTIONS,
+            floor[:decisions] * ATN_DIM + actions,
+            minlength=FLOORS * ATN_DIM,
         )
-        .view(FLOORS, ACTIONS)
+        .view(FLOORS, ATN_DIM)
         .double(),
         aux=torch.bincount(
             (torch.arange(len(FIELDS)) * AUX_VALUES + aux).flatten(),
@@ -835,9 +830,9 @@ def ratio_interval(
         }, torch.full((resamples,), math.nan, dtype=torch.float64)
     weights = _resample(len(num), resamples, generator)
     draws = (weights @ num) / (weights @ den)
-    low, high = from_plain(
+    low, high = cast(
+        Sequence[float],
         draws.nanquantile(torch.tensor([0.025, 0.975], dtype=torch.float64)).tolist(),
-        list[float],
     )
     return {
         "value": float(num.sum() / den.sum()),
@@ -902,9 +897,9 @@ def compare_ratio(
     draws = draws[~draws.isnan()]
     value = float(dream_num.sum() / dream_den.sum() - real_num.sum() / real_den.sum())
     spread = float(draws.std()) if len(draws) > 1 else 0.0
-    low, high = from_plain(
+    low, high = cast(
+        Sequence[float],
         draws.quantile(torch.tensor([0.025, 0.975], dtype=torch.float64)).tolist(),
-        list[float],
     )
     entry["diff"] = {"value": value, "low": low, "high": high}
     if value == 0:
@@ -1025,14 +1020,14 @@ def divergence(
         for k in checkpoints
     }
     result["hud_field_mismatch"] = {
-        str(k): from_plain(torch.stack(rows).double().mean(0).tolist(), list[float])
+        str(k): list(cast(Sequence[float], torch.stack(rows).double().mean(0).tolist()))
         if rows
         else None
         for k in checkpoints
         for rows in [[p["hud_diff"][k - 1] for p in pairs if len(p["frame_diff"]) >= k]]
     }
     result["board_field_mismatch"] = {
-        str(k): from_plain(torch.stack(rows).mean(0).tolist(), list[float])
+        str(k): list(cast(Sequence[float], torch.stack(rows).mean(0).tolist()))
         if rows
         else None
         for k in checkpoints
@@ -1187,10 +1182,10 @@ def episode_record(
             ).decode()
             for i in keep
         ],
-        "aux": [from_plain(segment.aux[i].tolist(), list[int]) for i in keep],
-        "action": from_plain(segment.actions.tolist(), list[int]),
-        "reward": from_plain(segment.reward.tolist(), list[int]),
-        "done": from_plain(segment.done.tolist(), list[bool]),
+        "aux": [list(cast(Sequence[int], segment.aux[i].tolist())) for i in keep],
+        "action": list(cast(Sequence[int], segment.actions.tolist())),
+        "reward": list(cast(Sequence[int], segment.reward.tolist())),
+        "done": list(cast(Sequence[bool], segment.done.tolist())),
     }
 
 
@@ -1259,7 +1254,7 @@ def evaluate(
     engine, step = sampling_engine(model, rows=rows, t_max=t_max, seed=seed)
     seconds: dict[str, PlainTree] = {}
     clock = time.monotonic()
-    free = _cpu(rollout(engine, step, decisions=decisions))
+    free = rollout(engine, step, decisions=decisions).cpu()
     seconds["free_running"] = time.monotonic() - clock
     real = [truncate(read_source(s), decisions=decisions) for s in chosen]
     dreams = row_episodes(free)
@@ -1536,15 +1531,13 @@ def _continuations(
         frames[row] = w.real.cells[following]
         scalars[row] = w.real.aux[following]
     sampled = torch.full((half, decisions), -1)
-    first = _cpu(
-        rollout(
-            engine,
-            step,
-            decisions=decisions,
-            prefixes=prefixes,
-            actions=torch.cat([sampled, recorded]),
-        ),
-    )
+    first = rollout(
+        engine,
+        step,
+        decisions=decisions,
+        prefixes=prefixes,
+        actions=torch.cat([sampled, recorded]),
+    ).cpu()
     both = {name: torch.cat([value, value]) for name, value in outcome.items()}
     teacher = Teacher(
         rows=torch.arange(2 * half) < half,
@@ -1555,27 +1548,15 @@ def _continuations(
             aux=torch.cat([scalars, scalars]),
         ),
     )
-    second = _cpu(
-        rollout(
-            engine,
-            step,
-            decisions=decisions,
-            prefixes=prefixes,
-            actions=torch.cat([recorded, recorded]),
-            teacher=teacher,
-        ),
-    )
+    second = rollout(
+        engine,
+        step,
+        decisions=decisions,
+        prefixes=prefixes,
+        actions=torch.cat([recorded, recorded]),
+        teacher=teacher,
+    ).cpu()
     return first, second
-
-
-def _cpu(rollout: Rollout) -> Rollout:
-    """Return ``rollout`` with every tensor on the CPU."""
-    return Rollout(
-        **{
-            f.name: cast("Tensor", getattr(rollout, f.name)).cpu()
-            for f in dataclasses.fields(rollout)
-        },
-    )
 
 
 def _rows(rollout: Rollout, rows: Sequence[int]) -> Rollout:
@@ -1606,11 +1587,6 @@ def _slice(rollout: Rollout, *, row: int, stop: int) -> Rollout:
 def _shuffled[T](items: Sequence[T], generator: torch.Generator) -> list[T]:
     """Return ``items`` in a random order."""
     return [items[int(i)] for i in torch.randperm(len(items), generator=generator)]
-
-
-def _names(windows: Sequence[Window]) -> set[str]:
-    """Return the episode names of ``windows``."""
-    return {w.name.rsplit("@", 1)[0] for w in windows}
 
 
 def _uniform(low: int, high: int, generator: torch.Generator) -> int:
@@ -1745,8 +1721,8 @@ def _checks(
     )
 
 
-# A change needs an action of the game that makes it: floors change only by ladder,
-# XP only from entering a floor, tools, armour, attributes, and spells only from their
+# A change needs an action of the game that makes it: floors change only by ladder, XP
+# only from entering a floor, tools, armour, attributes, and spells only from their
 # crafting, level-up, or reading action, potions go only by drinking that potion,
 # materials come only from ``do``, and noop and moves never change the inventory.
 # Chests, opened by ``do``, also hold diamond tools: 29 of 1,576 tool upgrades in 160
@@ -2012,7 +1988,7 @@ def _holm(
         ),
         key=lambda item: item[0],
     )
-    adjusted = from_plain(holm([p for p, _, _ in ranked]).tolist(), list[float])
+    adjusted = cast(Sequence[float], holm([p for p, _, _ in ranked]).tolist())
     names: list[PlainTree] = []
     for (_, name, entry), p_holm in zip(ranked, adjusted, strict=True):
         entry["p_holm"] = p_holm
@@ -2172,11 +2148,6 @@ def _write_bundles(
     return written
 
 
-def _later(first: int | None) -> float:
-    """Rank a first divergence, never diverging last."""
-    return math.inf if first is None else first
-
-
 def _free_choices(features: Sequence[Features]) -> dict[str, int]:
     """Return rows of typical, longest, deepest, and a dying first episode."""
     lengths = torch.tensor([f.length for f in features], dtype=torch.float64)
@@ -2206,7 +2177,10 @@ def _continuation_choices(
     half: int,
 ) -> list[tuple[str, int, int, Mark]]:
     """Return continuations to bundle: name, window, row offset, and action mark."""
-    order = sorted(range(len(firsts)), key=lambda i: _later(firsts[i]))
+    order = sorted(
+        range(len(firsts)),
+        key=lambda i: math.inf if (first := firsts[i]) is None else first,
+    )
     median, longest = order[len(order) // 2], order[-1]
     chosen = [
         ("recorded_median", median, half, Mark.FORCED),
@@ -2244,9 +2218,9 @@ def _showcase(
             chosen.append((f"{name}-real", "real", windows[index].real))
     spare = [
         r
-        for r in from_plain(
+        for r in cast(
+            Sequence[int],
             torch.randperm(len(dreams), generator=generator).tolist(),
-            list[int],
         )
         if r not in rows
     ]

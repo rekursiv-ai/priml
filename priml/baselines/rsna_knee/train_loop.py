@@ -546,18 +546,17 @@ class ColdStudies:
         )
 
     def _train_batches(self) -> Iterator[Batch]:
-        order = self.train_index[
-            torch.randperm(len(self.train_index), device=self.media.device)
-        ]
-        for index in order.split(self.config.batch_size):
-            yield {
-                "media": self.media[index],
-                "label": self.labels[index],
-                "valid_count": len(index),
-            }
+        yield from self._batches(
+            self.train_index[
+                torch.randperm(len(self.train_index), device=self.media.device)
+            ],
+        )
 
     def _eval_batches(self) -> Iterator[Batch]:
-        for index in self.validation_index.split(self.config.batch_size):
+        yield from self._batches(self.validation_index)
+
+    def _batches(self, order: Tensor) -> Iterator[Batch]:
+        for index in order.split(self.config.batch_size):
             yield {
                 "media": self.media[index],
                 "label": self.labels[index],
@@ -606,10 +605,6 @@ class KneeTrainLoop(TrainLoop):
             return super().finalize()
 
 
-def _cold_loop() -> TrainLoop.Config:
-    return KneeTrainLoop.Config()
-
-
 class ColdExport:
     """Publish the trained weights, holdout probabilities and split."""
 
@@ -647,7 +642,7 @@ class ColdRun(BudgetedRun):
     """Measure a separate native recipe against the full five-minute wall budget."""
 
     class Config(Makes["ColdRun"], BudgetedRun.Config):
-        loop: TrainLoop.Config = field(default_factory=_cold_loop)
+        loop: TrainLoop.Config = field(default_factory=KneeTrainLoop.Config)
         """The complete declared data, model, optimization and evaluation tree."""
 
         budget: WallBudget.Config = field(

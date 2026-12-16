@@ -494,14 +494,16 @@ def validation_prefixes(
     raise ValueError(f"{corpus} has fewer than {rows} episodes over {decisions}.")
 
 
-# Both kernels run on the same bf16 queries, keys and values; the float32 masked
-# attention of those same inputs is the reference each is measured against.
 def attention_gap(
     engine: FeatureEngine,
     *,
     attention: CacheAttention,
 ) -> dict[str, float]:
     """Compare a cache attention with masked SDPA per layer over the engine's own cache.
+
+    Both kernels run on the same bf16 queries, keys and values; the float32
+    masked attention of those same inputs is the reference each is measured
+    against.
 
     Args:
       engine: An engine whose cache a run has filled.

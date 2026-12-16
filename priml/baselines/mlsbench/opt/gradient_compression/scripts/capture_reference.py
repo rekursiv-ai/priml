@@ -28,11 +28,9 @@ Examples:
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Final, cast
 
-import argparse
-import tempfile
+import functools
 
 from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
@@ -45,6 +43,8 @@ from priml.testing.golden import mismatches
 
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from torch import Tensor
 
 
@@ -73,26 +73,18 @@ def main() -> int:
     """Capture and compare; return the process exit code.
 
     Returns:
-      code: 0 when every comparison is exact and the goldens were written, 1
-        when any comparison differs.
+      code: As :func:`capture_reference.run`.
 
     """
-    parser = argparse.ArgumentParser(
-        description=__doc__.split("\n", 2)[2] if __doc__ else None,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+    flags = cast(
+        capture_reference.Flags,
+        capture_reference.parser(__doc__).parse_args(),
     )
-    _add_arguments(parser)
-    flags = cast(_Flags, parser.parse_args())
-    with tempfile.TemporaryDirectory(prefix="capture-reference-") as scratch:
-        captured = capture(flags.root, Path(scratch))
-    if captured.report:
-        print("\n".join(captured.report))
-        print(f"{len(captured.report)} mismatches; nothing written.")
-        return 1
-    capture_reference.write_records(flags.out, {"reference.pt": captured.record})
-    capture_reference.write_sites(flags.out, captured.sites)
-    print(f"0 mismatches; wrote {len(captured.record)} values to {flags.out}.")
-    return 0
+    return capture_reference.run(
+        functools.partial(capture, flags.root),
+        flags.out,
+        write=capture_reference.write_with_sites,
+    )
 
 
 def capture(root: Path, scratch: Path) -> vision_reference.Captured:
@@ -151,7 +143,11 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
             )
         ]
     port_sites = reference.draw_sites(scratch)
-    report += check_sites(sites, port_sites)
+    report += capture_reference.check_sites(
+        sites,
+        port_sites,
+        required=(REQUIRED_UPSTREAM, REQUIRED_PORT),
+    )
     return vision_reference.Captured(
         record=record,
         sites={"reference": sites, "port": port_sites},
@@ -173,54 +169,6 @@ def compare_full_size(name: str, theirs: dict[str, Tensor]) -> list[str]:
     with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():
         ours = reference.full_step(reference.SETTINGS[name]).model.state_dict()
     return [f"{name}/{line}" for line in capture_reference.compare_states(theirs, ours)]
-
-
-def check_sites(
-    upstream_sites: dict[str, int],
-    port_sites: dict[str, int],
-) -> list[str]:
-    """Report every required random call site that a run did not reach.
-
-    Args:
-      upstream_sites: The script's draw counts.
-      port_sites: The port's draw counts.
-
-    Returns:
-      report: One line per required site a side never drew from.
-
-    """
-    return [
-        f"{side}: random call site {site} was never reached"
-        for side, counts, required in (
-            ("reference", upstream_sites, REQUIRED_UPSTREAM),
-            ("port", port_sites, REQUIRED_PORT),
-        )
-        for site in required
-        if not any(key.startswith(site) and count for key, count in counts.items())
-    ]
-
-
-class _Flags(Protocol):
-    """Parsed command-line flags."""
-
-    root: Path
-    out: Path
-
-
-def _add_arguments(parser: argparse.ArgumentParser) -> None:
-    """Register flags on ``parser``."""
-    parser.add_argument(
-        "--root",
-        type=Path,
-        required=True,
-        help="Clone of the benchmark at the pinned commit.",
-    )
-    parser.add_argument(
-        "--out",
-        type=Path,
-        required=True,
-        help="The testdata directory the goldens are written to.",
-    )
 
 
 if __name__ == "__main__":

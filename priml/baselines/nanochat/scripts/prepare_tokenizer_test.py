@@ -4,7 +4,7 @@ from collections.abc import Callable, Iterable
 from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 from unittest.mock import Mock
 
 import logging
@@ -13,7 +13,6 @@ import tempfile
 
 from pyarrow import Table, parquet
 from tokenizers import AddedToken, Tokenizer, normalizers, processors
-from treekle import PlainTree, ReadError
 
 import numpy as np
 import pytest
@@ -30,11 +29,14 @@ from priml.baselines.nanochat.scripts.prepare_tokenizer import (
     document_rows,
     frequency_model,
     load_sample,
-    read_mapping,
     sample_window,
     usage_scores,
     write_mapping,
 )
+
+
+if TYPE_CHECKING:
+    from treekle import PlainTree
 
 
 def test_mapping_stages_in_destination_directory(
@@ -59,23 +61,16 @@ def test_mapping_io_and_usage_scores(tmp_path: Path) -> None:
     write_mapping(path, value=value)
     write_mapping(path, value=value)
     assert path.read_text() == '{\n  "a": [\n    true,\n    null\n  ],\n  "z": 1\n}\n'
-    assert read_mapping(path) == {"a": [True, None], "z": 1}
-    path.write_text("[]")
-    with pytest.raises(ReadError):
-        read_mapping(path)
     scores = usage_scores([b"a", b"b"], [0, 4])
     assert scores == [0.0, 4.0]
     assert all(type(score) is float for score in scores)
-    with pytest.raises(
-        ValueError,
-        match=r"^Expected len\(pieces\) == len\(counts\)\.$",
-    ):
+    with pytest.raises(ValueError, match=r"^Got 1 pieces but 0 counts\.$"):
         usage_scores([b"a"], [])
     path.write_text("{}")
     for invalid_number in (float("nan"), float("inf")):
         with pytest.raises(ValueError, match=r"^Out of range float values"):
             write_mapping(path, value={"invalid": [invalid_number]})
-    assert read_mapping(path) == {}
+    assert path.read_text() == "{}"
 
     # The message is compared exactly with ``str``: ``match`` also reads the "when
     # serializing ..." notes Python 3.14's encoder adds, and 3.12, where the public
@@ -281,11 +276,6 @@ def test_byte_level_tokenizer_rejects_missing_piece_with_exact_error(
         SimpleNamespace(Tokenizer=SimpleNamespace(from_file=from_file)),
     )
 
-    def read_mapping(_: Path) -> dict[str, object]:
-        return {}
-
-    monkeypatch.setattr(prepare_tokenizer, "read_mapping", read_mapping)
-
     def zeros(size: int, *, dtype: str) -> list[int]:
         assert size == 17
         assert dtype == "int32"
@@ -294,8 +284,9 @@ def test_byte_level_tokenizer_rejects_missing_piece_with_exact_error(
     monkeypatch.setattr(prepare_tokenizer, "zeros", zeros)
     config = ByteLevelTokenizer.Config()
     config.path = tmp_path / "tokenizer.json"
+    config.path.write_text("{}")
 
-    with pytest.raises(ValueError, match=r"^Expected piece is not None\.$"):
+    with pytest.raises(ValueError, match=r"^The tokenizer has no piece for ID 0\.$"):
         config.make()
 
     assert calls == [str(config.path)]
@@ -312,7 +303,7 @@ def test_byte_level_tokenizer_rejects_normalization(tmp_path: Path) -> None:
 
     with pytest.raises(
         ValueError,
-        match=r"^Expected ordinary byte pieces without normalization or added tokens\.$",
+        match=r"^The tokenizer must have no normalizer, post-processor or added tokens\.$",
     ):
         config.make()
 
@@ -327,7 +318,7 @@ def test_byte_level_tokenizer_rejects_postprocessing(tmp_path: Path) -> None:
 
     with pytest.raises(
         ValueError,
-        match=r"^Expected ordinary byte pieces without normalization or added tokens\.$",
+        match=r"^The tokenizer must have no normalizer, post-processor or added tokens\.$",
     ):
         config.make()
 
@@ -346,7 +337,7 @@ def test_byte_level_tokenizer_rejects_added_tokens(tmp_path: Path) -> None:
 
     with pytest.raises(
         ValueError,
-        match=r"^Expected ordinary byte pieces without normalization or added tokens\.$",
+        match=r"^The tokenizer must have no normalizer, post-processor or added tokens\.$",
     ):
         config.make()
 
@@ -479,7 +470,6 @@ def test_unigram_build_refuses_a_short_seed(tmp_path: Path) -> None:
     config = UnigramPreparation.Config()
     config.sample_dir = sample_dir
     config.working_dir = tmp_path / "unigram"
-    # Forty-two learned pieces asked for; this corpus yields only four merges.
     config.vocab_size = 300
     config.reserved_count = 2
     config.num_passes = 1

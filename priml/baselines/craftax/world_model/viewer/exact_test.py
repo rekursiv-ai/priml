@@ -208,15 +208,12 @@ def test_every_decision_has_a_frame_and_the_last_board_follows(
     assert frames["action"].tolist() == [*testing.SCRIPT, 255]
     assert frames["terminal"].tolist() == [0] * (_DECISIONS - 1) + [1, 1]
     assert played.ended
-    # A decision's after-values are the next frame's before-values.
     for name in ("tick", "floor", "health", "mana"):
         after, before = frames[f"{name}_after"], frames[f"{name}_before"]
         assert np.array_equal(after[:-1], before[1:])
         assert after[-1] == before[-1]
-    # The sleep's step plays every tick of it.
     ticks = ints(np.diff(typed(frames["tick_before"], np.uint32)))
     assert ticks == [1, testing.SLEEP_TICKS, 1, 1]
-    # The rewards are the achievements unlocked: waking up is one.
     unlocked = episode.reward.clamp(min=0).cumsum(0).tolist()
     assert frames["score"].tolist() == [*unlocked, unlocked[-1]]
     assert int(episode.reward.clamp(min=0).sum()) > 0
@@ -254,7 +251,6 @@ def test_a_sleep_gives_a_frame_every_stride_ticks_it_sleeps_through(
     played: Replayed,
 ) -> None:
     slept = replay_episode(episode, sleep_stride=4)
-    # The decision frames do not change, and only a sleep's step adds frames.
     assert slept.frames.tobytes() == played.frames.tobytes()
     assert (len(played.sleeps), len(played.sleep_frames)) == (0, 0)
     decision = testing.SCRIPT.index(Action.SLEEP)
@@ -265,11 +261,9 @@ def test_a_sleep_gives_a_frame_every_stride_ticks_it_sleeps_through(
     frames = slept.sleep_frames
     assert frames["sleeping"].all()
     before = read_frame(slept.frames, decision).tick_before
-    # A frame after the 4th tick, the 8th: the world's tick counts them.
     assert frames["tick_before"].tolist() == [before + 4 * k for k in (1, 2)]
     assert np.equal(frames["step"], decision).all()
     assert np.equal(frames["row"], read_frame(slept.frames, decision).row).all()
-    # The penned cow is among the creatures each sleep frame lists.
     for frame in range(count):
         listed = int_rows(
             typed(frames["mobs"], np.uint8)[frame, : 4 * frames["mob_count"][frame]]
@@ -282,7 +276,6 @@ def test_a_sleep_gives_a_frame_every_stride_ticks_it_sleeps_through(
 def test_a_sleep_whose_ticks_end_elsewhere_is_refused(episode: Episode) -> None:
     states, rng = replay.load(replay.initial(episode).state)
     stats = new_stats(1)
-    # The world before the sleep is not where its ticks end.
     with pytest.raises(ValueError, match="ends off its collapsed step"):
         exact._sleep_frames(
             states.copy(),
@@ -322,7 +315,6 @@ def test_a_rest_plays_its_ticks_but_takes_no_sleep_frames() -> None:
             truncated=True,
         )
         rested = replay_episode(rest, sleep_stride=4)
-    # The rest's step played several ticks, as a sleep's does.
     assert ints(np.diff(typed(rested.frames["tick_before"], np.uint32)))[0] > 4
     assert (len(rested.sleeps), len(rested.sleep_frames)) == (0, 0)
 

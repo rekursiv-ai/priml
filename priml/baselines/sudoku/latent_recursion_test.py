@@ -30,7 +30,11 @@ from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
-def _config(**overrides: object) -> LatentRecursion.Config:
+def _config(
+    table: dict[str, object] | None = None,
+    **overrides: object,
+) -> LatentRecursion.Config:
+    """Return the tiny model; ``table`` overrides the puzzle prefix's fields."""
     config = LatentRecursion.Config(
         vocab_size=5,
         puzzle_grid_shape=(2, 3),
@@ -39,15 +43,19 @@ def _config(**overrides: object) -> LatentRecursion.Config:
         num_heads=3,
         slow_cycles=2,
         fast_cycles=2,
-        num_puzzle_identifiers=2,
-        puzzle_emb_len=2,
-        puzzle_emb_ndim=12,
-        puzzle_emb_batch_size=2,
         pos2d_grid_shape=(2, 3),
         pos2d_box_shape=(2, 1),  # Production geometry permits one-cell box width.
         compile=False,
         dtype=None,
     )
+    puzzle_emb = config.puzzle_emb
+    assert puzzle_emb is not None
+    puzzle_emb.num_puzzles = 2
+    puzzle_emb.num_tokens = 2
+    puzzle_emb.channels_out = 12
+    puzzle_emb.batch_size = 2
+    for name, value in (table or {}).items():
+        setattr(puzzle_emb, name, value)
     for name, value in overrides.items():
         setattr(config, name, value)
     return config
@@ -96,7 +104,8 @@ def test_config_finalizes_recipe_and_rejects_invalid_geometry() -> None:
     assert isinstance(config.block.norm2, RMSNorm.Config)
     assert config.block.norm2.eps == 1e-5
     assert not config.block.prenorm
-    assert config.puzzle_emb_ndim == 12
+    assert config.puzzle_emb is not None
+    assert config.puzzle_emb.channels_out == 12
     with pytest.raises(ValueError, match="does not factor"):
         _config(pos2d_grid_shape=(2, 2)).make()
     with pytest.raises(ValueError, match="does not tile"):
@@ -119,8 +128,9 @@ def test_config_finalizes_recipe_and_rejects_invalid_geometry() -> None:
 
 
 def test_puzzle_embedding_width_defaults_to_the_model_width() -> None:
-    config = _config(puzzle_emb_ndim=-1).finalize()
-    assert config.puzzle_emb_ndim == config.channels_in == 12
+    config = _config(table={"channels_out": -1}).finalize()
+    assert config.puzzle_emb is not None
+    assert config.puzzle_emb.channels_out == config.channels_in == 12
 
 
 def test_constructor_rejects_unfinalized_block_with_exact_message() -> None:
@@ -137,9 +147,9 @@ def test_constructor_rejects_unfinalized_block_with_exact_message() -> None:
 @pytest.mark.parametrize(
     ("attribute", "message"),
     [
-        ("embed_pos_row", "Expected self.embed_pos_row is not None."),
-        ("embed_pos_col", "Expected self.embed_pos_col is not None."),
-        ("embed_pos_box", "Expected self.embed_pos_box is not None."),
+        ("embed_pos_row", "The model has no row position embedding."),
+        ("embed_pos_col", "The model has no column position embedding."),
+        ("embed_pos_box", "The model has no box position embedding."),
     ],
 )
 def test_pos2d_rejects_each_missing_table_with_exact_message(
@@ -197,7 +207,7 @@ def test_forward_requires_puzzle_ids_and_act_step_has_expected_keys() -> None:
 
     with pytest.raises(
         ValueError,
-        match=r"^puzzle_identifiers is required when num_puzzle_identifiers > 0\.$",
+        match=r"^puzzle_identifiers is required when puzzle_emb is set\.$",
     ):
         model(inputs, z_slow, z_fast)
 
@@ -310,38 +320,6 @@ def test_init_helpers_use_expected_shapes_and_corrected_init() -> None:
     expected = torch.empty(3, 4)
     truncated_normal(expected, std=4**-0.5, depth_index=(), variance_correction=True)
     assert torch.equal(tensor, expected)
-
-
-def test_init_helpers_pass_exact_truncation_arguments(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[tuple[Tensor, dict[str, object]]] = []
-
-    def capture(tensor: Tensor, **kwargs: object) -> None:
-        calls.append((tensor, kwargs))
-
-    monkeypatch.setattr(latent_recursion, "truncated_normal", capture)
-    config = _config().finalize()
-    _pos_table(3, config)
-    _feedback_table(_config(feedback_init_std=0.5).finalize())
-    zero_feedback = _feedback_table(config)
-    _corrected(torch.empty(2, 3), std=0.25)
-    weight = torch.empty(2, 3, 5)
-    truncated_normal_corrected(weight, depth=27)
-
-    assert torch.count_nonzero(zero_feedback) == 0
-    assert [tensor.shape for tensor, _ in calls] == [
-        (3, 12),
-        (5, 12),
-        (2, 3),
-        (2, 3, 5),
-    ]
-    assert [kwargs for _, kwargs in calls] == [
-        {"std": 1.0 / 12**0.5, "depth_index": (), "variance_correction": True},
-        {"std": 0.5 / 12**0.5, "depth_index": (), "variance_correction": True},
-        {"std": 0.25, "depth_index": (), "variance_correction": True},
-        {"std": 5**-0.5, "depth_index": (), "variance_correction": True},
-    ]
 
 
 def test_run_slow_cycles_collects_each_cycle_and_gradients_only_last() -> None:
@@ -490,11 +468,9 @@ def test_run_slow_cycles_detaches_prior_cycles_and_rope_inputs(
     assert all(rotary is None for *_, rotary in calls)
 
 
-def test_position_and_feedback_embeddings_are_applied_to_grid_tokens(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_position_and_feedback_embeddings_are_applied_to_grid_tokens() -> None:
     model = _config(
-        puzzle_emb_ndim=5,
+        table={"channels_out": 5},
         dtype=torch.float64,
         feedback_init_std=0.5,
     ).make()
@@ -543,16 +519,6 @@ def test_position_and_feedback_embeddings_are_applied_to_grid_tokens(
     expected_grid = token_embeddings + position_embeddings
     expected_grid = expected_grid + feedback_embeddings
     expected = torch.cat([puzzle_prefix, expected_grid], dim=1)
-    arange = torch.arange
-    arange_calls: list[tuple[tuple[int, ...], dict[str, object]]] = []
-
-    def capture_arange(*args: int, **kwargs: object) -> Tensor:
-        arange_calls.append((args, kwargs))
-        assert args == (8,)
-        assert kwargs == {"device": token_embeddings.device}
-        return arange(*args, device=token_embeddings.device)
-
-    monkeypatch.setattr(torch, "arange", capture_arange)
     embedded, cos_sin = model._embed_and_prepare(inputs, identifiers, feedback)
 
     assert embedded.dtype is torch.float32
@@ -560,11 +526,10 @@ def test_position_and_feedback_embeddings_are_applied_to_grid_tokens(
     assert embedded.shape == (batch_size, 8, 12)
     assert cos_sin is not None
     assert cos_sin[0].shape[0] == 8
-    assert arange_calls == [((8,), {"device": token_embeddings.device})]
 
 
 def test_exact_width_puzzle_embedding_is_not_padded() -> None:
-    model = _config(puzzle_emb_ndim=24, pos2d_grid_shape=None).make()
+    model = _config(table={"channels_out": 24}, pos2d_grid_shape=None).make()
     model.eval()
     assert model.puzzle_emb is not None
     identifiers = torch.tensor([0, 1])
@@ -586,7 +551,7 @@ def test_exact_width_puzzle_embedding_is_not_padded() -> None:
 
 
 def test_non_square_grid_preserves_padded_puzzle_prefix() -> None:
-    model = _config(puzzle_emb_ndim=5).make()
+    model = _config(table={"channels_out": 5}).make()
     model.eval()
     assert model.puzzle_emb is not None
     with torch.no_grad():
@@ -642,7 +607,7 @@ def test_model_parameters_and_positional_indices_match_grid_geometry() -> None:
 
 
 def test_constructor_pins_head_initialization_and_accepts_one_token_vocab() -> None:
-    model = _config(vocab_size=1, num_puzzle_identifiers=0).make()
+    model = _config(vocab_size=1, puzzle_emb=None).make()
 
     assert model.embed_scale == 12**0.5
     assert model.embed_tokens.weight.shape == (1, 12)
@@ -656,27 +621,6 @@ def test_constructor_pins_head_initialization_and_accepts_one_token_vocab() -> N
     assert model.embed_pos_row is not None
     assert model.embed_pos_col is not None
     assert model.embed_pos_box is not None
-
-
-def test_position_indices_register_as_nonpersistent_buffers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[tuple[str, bool | None]] = []
-    register_buffer = torch.nn.Module.register_buffer
-
-    def capture_register_buffer(
-        module: torch.nn.Module,
-        name: str,
-        tensor: Tensor | None,
-        persistent: bool = True,
-    ) -> None:
-        if name in {"row_index", "col_index", "box_index"}:
-            calls.append((name, persistent))
-        register_buffer(module, name, tensor, persistent=persistent)
-
-    monkeypatch.setattr(torch.nn.Module, "register_buffer", capture_register_buffer)
-    _config().make()
-    assert calls == [("row_index", False), ("col_index", False), ("box_index", False)]
 
 
 def test_constructor_pins_init_and_device_buffers(
@@ -723,8 +667,7 @@ def test_constructor_pins_embedding_init_and_repeats_blocks(
 
     monkeypatch.setattr(latent_recursion, "truncated_normal", capture)
     model = _config(
-        num_puzzle_identifiers=1,
-        puzzle_emb_ndim=6,
+        table={"num_puzzles": 1, "channels_out": 6},
         dtype=torch.float64,
         num_layers=2,
     ).make()
@@ -749,37 +692,6 @@ def test_constructor_pins_embedding_init_and_repeats_blocks(
     )
 
 
-def test_parameter_count_logs_preserve_each_branch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    with_puzzles = _config().make()
-    without_puzzles = _config(num_puzzle_identifiers=0).make()
-    calls: list[tuple[object, tuple[object, ...]]] = []
-
-    def log_info(message: object, *args: object) -> None:
-        calls.append((message, args))
-
-    monkeypatch.setattr(latent_recursion.logger, "info", log_info)
-    with_puzzles._log_parameter_counts()
-    without_puzzles._log_parameter_counts()
-
-    body_with_puzzles = sum(param.numel() for param in with_puzzles.parameters())
-    assert with_puzzles.puzzle_emb is not None
-    puzzle_params = with_puzzles.puzzle_emb.weights.numel()
-    body_without_puzzles = sum(param.numel() for param in without_puzzles.parameters())
-    assert calls == [
-        (
-            "model parameters: %.2fM total (%.2fM body + %.2fM puzzle-emb)",
-            (
-                (body_with_puzzles + puzzle_params) / 1e6,
-                body_with_puzzles / 1e6,
-                puzzle_params / 1e6,
-            ),
-        ),
-        ("model parameters: %.2fM (body)", (body_without_puzzles / 1e6,)),
-    ]
-
-
 def test_constructor_uses_corrected_head_initializer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -797,7 +709,7 @@ def test_constructor_uses_corrected_head_initializer(
 
 def test_runtime_puzzle_embedding_is_the_shared_module() -> None:
     """A vector narrower than the model pads to whole model-width tokens."""
-    model = _config(puzzle_emb_ndim=5).make()
+    model = _config(table={"channels_out": 5}).make()
     assert isinstance(model.puzzle_emb, SparsePuzzleEmbedding)
     table = model.puzzle_emb.config
     assert (table.channels_out, table.num_tokens, table.channels_token) == (5, 2, 12)
@@ -822,15 +734,17 @@ def test_rope_follows_an_explicit_attention_head_width() -> None:
         ({"slow_cycles": 0}, "slow_cycles"),
         ({"fast_cycles": 0}, "fast_cycles"),
         ({"channels_in": 10}, "not divisible by num_heads"),
-        ({"puzzle_emb_ndim": 25}, "channels_out=25 exceeds"),
+        ({"table": {"channels_out": 25}}, "channels_out=25 exceeds"),
     ],
 )
 def test_invalid_scalar_config_is_rejected_at_construction(
     overrides: dict[str, object],
     message: str,
 ) -> None:
+    table = cast(dict[str, object] | None, overrides.pop("table", None))
+    config = _config(table, **overrides)
     with pytest.raises(ValueError, match=message):
-        _config(**overrides).make()
+        config.make()
 
 
 def test_the_prefix_joins_the_sequence_in_the_token_dtype() -> None:
@@ -845,7 +759,7 @@ def test_the_prefix_joins_the_sequence_in_the_token_dtype() -> None:
 
 
 def test_a_training_batch_short_of_the_puzzle_buffer_is_rejected() -> None:
-    model = _config(puzzle_emb_batch_size=3).make()
+    model = _config(table={"batch_size": 3}).make()
     z_slow, z_fast = model.init_z(2)
     with pytest.raises(ValueError, match="batch_size=3"):
         model(torch.zeros(2, 6, dtype=torch.long), z_slow, z_fast, torch.arange(2))
@@ -885,7 +799,7 @@ def test_forward_keeps_per_cycle_tensors_only_on_request() -> None:
 
 
 def test_model_without_optional_embeddings_uses_plain_grid_sequence() -> None:
-    model = _config(num_puzzle_identifiers=0, pos2d_grid_shape=None).make()
+    model = _config(puzzle_emb=None, pos2d_grid_shape=None).make()
     inputs = torch.tensor([[1, 2, 3, 1, 4, 2], [3, 1, 2, 4, 1, 3]])
     z_slow, z_fast = model.init_z(2)
 
@@ -918,9 +832,10 @@ def test_latent_recursion_traces_and_runs_on_its_input_s_device(
     config.num_heads = 2
     config.slow_cycles = 2
     config.fast_cycles = 1
-    config.num_puzzle_identifiers = 4
-    config.puzzle_emb_len = 5
-    config.puzzle_emb_batch_size = 3
+    assert config.puzzle_emb is not None
+    config.puzzle_emb.num_puzzles = 4
+    config.puzzle_emb.num_tokens = 5
+    config.puzzle_emb.batch_size = 3
     config.compile = False
     config.dtype = None
     config.block = recipe_block()

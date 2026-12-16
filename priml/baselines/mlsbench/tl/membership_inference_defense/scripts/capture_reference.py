@@ -28,11 +28,9 @@ Examples:
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Final, cast
 
-import argparse
-import tempfile
+import functools
 
 from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
@@ -49,6 +47,7 @@ from priml.testing.golden import mismatches
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from torch import Tensor
 
@@ -89,26 +88,18 @@ def main() -> int:
     """Capture and compare; return the process exit code.
 
     Returns:
-      code: 0 when every comparison is exact and the golden was written, 1 when
-        any comparison differs.
+      code: As :func:`capture_reference.run`.
 
     """
-    parser = argparse.ArgumentParser(
-        description=__doc__.split("\n", 2)[2] if __doc__ else None,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+    flags = cast(
+        capture_reference.Flags,
+        capture_reference.parser(__doc__).parse_args(),
     )
-    _add_arguments(parser)
-    flags = cast(_Flags, parser.parse_args())
-    with tempfile.TemporaryDirectory(prefix="capture-reference-") as scratch:
-        captured = capture(flags.root, Path(scratch))
-    if captured.report:
-        print("\n".join(captured.report))
-        print(f"{len(captured.report)} mismatches; nothing written.")
-        return 1
-    capture_reference.write_records(flags.out, {"reference.pt": captured.record})
-    capture_reference.write_sites(flags.out, captured.sites)
-    print(f"0 mismatches; wrote {len(captured.record)} values to {flags.out}.")
-    return 0
+    return capture_reference.run(
+        functools.partial(capture, flags.root),
+        flags.out,
+        write=capture_reference.write_with_sites,
+    )
 
 
 def capture(root: Path, scratch: Path) -> vision_reference.Captured:
@@ -156,7 +147,11 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
     report += mismatches(record, reference.port_record(scratch))
     report += capture_reference.compare_lockstep(lockstep, run=_PortLockstep(scratch))
     sites = {"reference": upstream_sites(pristine), "port": port_sites(scratch)}
-    report += check_sites(sites["reference"], sites["port"])
+    report += capture_reference.check_sites(
+        sites["reference"],
+        sites["port"],
+        required=(REQUIRED_UPSTREAM, REQUIRED_PORT),
+    )
     report += capture_reference.shared_scores(
         record,
         pairs={
@@ -335,7 +330,7 @@ def upstream_sites(script: upstream.Script) -> dict[str, int]:
 
     """
     with recorded_draws() as counts:
-        _ = upstream.upstream_lockstep(script, "pristine")
+        upstream.upstream_lockstep(script, "pristine")
     return counts
 
 
@@ -350,33 +345,8 @@ def port_sites(scratch: Path) -> dict[str, int]:
 
     """
     with recorded_draws() as counts:
-        _ = reference.lockstep_record("pristine", scratch)
+        reference.lockstep_record("pristine", scratch)
     return counts
-
-
-def check_sites(
-    upstream_sites: dict[str, int],
-    port_sites: dict[str, int],
-) -> list[str]:
-    """Report every required random call site a lockstep run did not reach.
-
-    Args:
-      upstream_sites: The driver's draw counts.
-      port_sites: The port's draw counts.
-
-    Returns:
-      report: One line per required site a side never drew from.
-
-    """
-    return [
-        f"{side}: random call site {site} was never reached"
-        for side, counts, required in (
-            ("reference", upstream_sites, REQUIRED_UPSTREAM),
-            ("port", port_sites, REQUIRED_PORT),
-        )
-        for site in required
-        if not any(key.startswith(site) and count for key, count in counts.items())
-    ]
 
 
 class _PortLockstep:
@@ -393,29 +363,6 @@ class _PortLockstep:
     ) -> dict[str, Tensor]:
         """Run variant ``name``, appending its states."""
         return reference.lockstep_record(name, self.scratch, states=states)
-
-
-class _Flags(Protocol):
-    """Parsed command-line flags."""
-
-    root: Path
-    out: Path
-
-
-def _add_arguments(parser: argparse.ArgumentParser) -> None:
-    """Register flags on ``parser``."""
-    parser.add_argument(
-        "--root",
-        type=Path,
-        required=True,
-        help="Clone of the benchmark at the pinned commit.",
-    )
-    parser.add_argument(
-        "--out",
-        type=Path,
-        required=True,
-        help="The testdata directory the golden is written to.",
-    )
 
 
 if __name__ == "__main__":

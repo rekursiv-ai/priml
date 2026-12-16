@@ -61,7 +61,7 @@ def test_flipped_labels_poison_the_floor_of_the_fraction() -> None:
 
 def test_flipped_labels_leave_the_global_generator_alone() -> None:
     state = torch.get_rng_state()
-    _ = flipped_labels(torch.arange(5), num_classes=5, fraction=0.4, seed=3)
+    flipped_labels(torch.arange(5), num_classes=5, fraction=0.4, seed=3)
     assert torch.equal(torch.get_rng_state(), state)
 
 
@@ -118,8 +118,7 @@ def test_the_poisoned_pass_takes_one_seed_and_draws_each_batch_from_its_stream(
     state = torch.get_rng_state()
     poison = [b for b in data.eval_dataloader() if int(b["split"]) == 1]
     torch.set_rng_state(state)
-    # The test pass takes a seed of its own first; the poisoned pass the next.
-    _ = torch.empty((), dtype=torch.int64).random_()
+    torch.empty((), dtype=torch.int64).random_()
     seed = int(torch.empty((), dtype=torch.int64).random_())
     streams = [torch.Generator().manual_seed(seed + w) for w in range(cfg.num_streams)]
     augment = cfg.augment.make()

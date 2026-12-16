@@ -79,7 +79,6 @@ def test_sampler_shifts_times_by_the_latent_dimension_ratio() -> None:
         )
     unshifted = torch.stack(plain.seen_times)
     assert unshifted.shape == (2,)
-    # Shift = sqrt(12 / 3) = 2, so a grid time t becomes 2t / (1 + t).
     torch.testing.assert_close(
         torch.stack(shifted.seen_times),
         2 * unshifted / (1 + unshifted),

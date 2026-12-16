@@ -76,7 +76,7 @@ def main() -> int:
     _add_arguments(parser)
     flags = cast(_Flags, parser.parse_args())
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    _ = stage(
+    stage(
         flags.directory,
         source=flags.source,
         num_images=flags.num_images,

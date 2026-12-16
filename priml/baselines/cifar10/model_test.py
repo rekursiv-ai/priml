@@ -6,7 +6,6 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
-from configgle import InlineConfig, Makeable
 from torch import Tensor, nn
 
 import pytest
@@ -18,11 +17,9 @@ from priml.baselines.cifar10.model import (
     ResNet,
     ScaledLinear,
     SpeedNet,
-    _activation,
 )
 from priml.cost import cost
 from priml.math.probability import weyl_randint, weyl_randn
-from priml.model.init import dirac
 from priml.model.swiglu import relu, silu
 from priml.testing.bfb import assert_bfb_against_golden
 from priml.testing.devices import assert_forward_placed
@@ -31,13 +28,15 @@ from priml.testing.devices import assert_forward_placed
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from configgle import Makeable
+
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 def tiny_resnet() -> ResNet.Config:
     """Return the smallest ResNet that still exercises every code path."""
-    config = ResNet.Config(channels_in=3, channels_out=2)
+    config = ResNet.Config(channels_in=3, channels_out=5)
     config.channels_hidden = (2, 4)
     config.blocks_per_stage = 1
     return config
@@ -45,25 +44,16 @@ def tiny_resnet() -> ResNet.Config:
 
 def tiny_speednet() -> SpeedNet.Config:
     """Return the smallest SpeedNet that still exercises every code path."""
-    config = SpeedNet.Config(channels_in=3, channels_out=2)
+    config = SpeedNet.Config(channels_in=3, channels_out=5)
     config.channels_hidden = (4,)
     block = config.block = ConvBlock.Config()
     block.num_convs = 1
     return config
 
 
-def test_activation_builds_makeable_config() -> None:
-    activation = _activation(InlineConfig(torch.nn.PReLU))
-    assert isinstance(activation, torch.nn.PReLU)
-
-
-def test_activation_returns_plain_callable_by_identity() -> None:
-    assert _activation(torch.relu) is torch.relu
-
-
 def test_resnet_forward_shape() -> None:
     model = tiny_resnet().make()
-    assert model(torch.randn(2, 3, 4, 5)).shape == (2, 2)
+    assert model(torch.randn(2, 3, 4, 5)).shape == (2, 5)
 
 
 def test_resnet_downsamples_once_per_stage_after_the_first() -> None:
@@ -102,7 +92,7 @@ def test_resnet_rejects_zero_blocks() -> None:
 def test_speednet_forward_shape() -> None:
     model = tiny_speednet().make()
     model.init_whiten(torch.randn(6, 3, 7, 8))
-    assert model(torch.randn(2, 3, 7, 8)).shape == (2, 2)
+    assert model(torch.randn(2, 3, 7, 8)).shape == (2, 5)
 
 
 def test_speednet_whitening_weights_are_frozen() -> None:
@@ -164,7 +154,7 @@ def test_speednet_three_convs_add_a_residual() -> None:
     block.num_convs = 3
     model = config.make()
     model.init_whiten(torch.randn(6, 3, 7, 8))
-    assert model(torch.randn(2, 3, 7, 8)).shape == (2, 2)
+    assert model(torch.randn(2, 3, 7, 8)).shape == (2, 5)
 
 
 def test_speednet_two_convs_omit_the_residual() -> None:
@@ -173,7 +163,7 @@ def test_speednet_two_convs_omit_the_residual() -> None:
     block.num_convs = 2
     model = config.make()
     model.init_whiten(torch.randn(6, 3, 7, 8))
-    assert model(torch.randn(2, 3, 7, 8)).shape == (2, 2)
+    assert model(torch.randn(2, 3, 7, 8)).shape == (2, 5)
 
 
 def test_speednet_rejects_invalid_num_convs() -> None:
@@ -187,7 +177,7 @@ def test_speednet_rejects_invalid_num_convs() -> None:
 def test_speednet_dirac_init_passes_input_through_each_block() -> None:
     config = tiny_speednet()
     config.channels_hidden = (2, 2, 2)
-    config.init_conv = dirac
+    config.init_conv = nn.init.dirac_
     model = config.make()
     block = model.blocks[1]
     assert isinstance(block, ConvBlock)
@@ -318,7 +308,7 @@ def test_scaled_linear_keeps_an_explicit_scale_and_bias() -> None:
 def test_dirac_init_writes_only_the_square_slice_of_a_widening_conv() -> None:
     config = tiny_speednet()
     config.channels_hidden = (2, 4)
-    config.init_conv = dirac
+    config.init_conv = nn.init.dirac_
     block = config.make().blocks[1]
     assert isinstance(block, ConvBlock)
     weight = block.convs[0].weight.data
@@ -358,7 +348,7 @@ def test_resnet_takes_one_config_per_block_from_a_list() -> None:
     stages, per_stage = len(config.channels_hidden), config.blocks_per_stage
     config.block = [ResidualBlock.Config() for _ in range(stages * per_stage)]
     model = config.make()
-    assert model(torch.randn(2, 3, 8, 10)).shape == (2, 2)
+    assert model(torch.randn(2, 3, 8, 10)).shape == (2, 5)
 
 
 if __name__ == "__main__":

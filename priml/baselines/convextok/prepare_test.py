@@ -8,7 +8,6 @@ strings.
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
 
 import time
 
@@ -32,9 +31,6 @@ from priml.baselines.convextok.testing import TESTDATA, Corpus, HeldoutTokens, V
 from priml.baselines.nanochat.scripts.prepare_data import donor_unigram16k
 from priml.baselines.nanochat.scripts.prepare_tokenizer import document_rows
 from priml.paths import validated_output_path
-
-
-_CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 # The whole preparation, parquet to tokenizer.json: 0.3 s even with the kernels

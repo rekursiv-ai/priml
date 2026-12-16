@@ -58,15 +58,15 @@ def archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         tmp_path / "rollouts.tar",
         {"r/shard.jsonl": b"\n".join(_lines(_records())) + b"\n"},
     )
-    monkeypatch.setattr(regenerate_recorded_fixtures, "ARCHIVE_SHA256", _sha256(path))
+    monkeypatch.setattr(
+        regenerate_recorded_fixtures,
+        "ARCHIVE_SHA256",
+        hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
     monkeypatch.setattr(regenerate_recorded_fixtures, "SHARD_RECORDS", 4)
     monkeypatch.setattr(regenerate_recorded_fixtures, "GROUP_SIZE", 2)
     monkeypatch.setattr(regenerate_recorded_fixtures, "RECORDED_KEY", (1, 1, 0))
     return path
-
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _run(

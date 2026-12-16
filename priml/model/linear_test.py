@@ -28,8 +28,7 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 def test_linear_config_pprint() -> None:
-    config = Linear.Config(4, 3)
-    assert_pprint_golden(test_file=__file__, name="linear", config=config)
+    assert_pprint_golden(test_file=__file__, name="linear", config=Linear.Config(4, 3))
 
 
 def test_linear_bfb() -> None:
@@ -64,8 +63,11 @@ def test_linear_injected_kernel_receives_parameters_and_input() -> None:
 
 
 def test_ensemble_linear_config_pprint() -> None:
-    config = EnsembleLinear.Config(4, channels_out=3, num_ensemble=2)
-    assert_pprint_golden(test_file=__file__, name="ensemble_linear", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="ensemble_linear",
+        config=EnsembleLinear.Config(4, channels_out=3, num_ensemble=2),
+    )
 
 
 def test_ensemble_linear_bfb() -> None:
@@ -151,7 +153,6 @@ def test_linear_none_bias_initializer_uses_torch_fan_in_uniform(
         channels_out=5,
         bias=True,
         dtype=dtype,
-        init_weight=kaiming_uniform,
         init_bias=None,
     ).make()
 
@@ -381,7 +382,7 @@ def test_ensemble_parallel_input_is_replicated(monkeypatch: pytest.MonkeyPatch) 
 def test_linear_traces_and_follows_its_input_device(
     config: Linear.Config | EnsembleLinear.Config,
 ) -> None:
-    module = config.copy_tree().finalize().make()
+    module = config.make()
     inputs = torch.randn(2, 4, requires_grad=True)
     assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(module, inputs)

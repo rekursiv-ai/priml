@@ -57,8 +57,7 @@ def tiny_config() -> HypothesisRecursion.Config:
     cfg.num_layers = 1
     cfg.slow_cycles = 2
     cfg.fast_cycles = 1
-    cfg.num_puzzle_identifiers = 0
-    cfg.puzzle_emb_len = 2
+    cfg.puzzle_emb = None
     cfg.compile = False
     cfg.dtype = None
     cfg.block = recipe_block()
@@ -108,8 +107,6 @@ def test_truncated_normal_is_seeded_bounded_and_unit_variance() -> None:
     assert torch.equal(rng_fingerprint(), before)
     assert torch.equal(first, again)
     assert not torch.equal(first, other)
-    # Rescaled to unit variance, the [-2, 2] truncation bound grows by the
-    # same factor, so the largest magnitude exceeds 2 but stays below 2.5.
     assert 2.0 < float(first.abs().max()) < 2.5
     assert abs(float(first.var()) - 1.0) < 0.1
 
@@ -117,7 +114,6 @@ def test_truncated_normal_is_seeded_bounded_and_unit_variance() -> None:
 def test_equalize_alignment_matches_every_row_to_row_zero() -> None:
     generator = torch.Generator().manual_seed(0)
     rows = torch.randn(3, 12, generator=generator, dtype=torch.float64)
-    # Four distinct coordinate axes: an orthonormal basis of a 4-D subspace.
     basis = torch.eye(12, dtype=torch.float64)[:, [1, 4, 7, 10]]
     norms = rows.norm(dim=-1)
     equalize_alignment(rows, basis)

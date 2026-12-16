@@ -41,7 +41,7 @@ _REVISION: Final = "0123456789abcdef0123456789abcdef01234567"
 
 def _file(tmp_path: Path, payload: bytes = b"weights") -> tuple[Path, str]:
     path = tmp_path / "weights.pt"
-    _ = path.write_bytes(payload)
+    path.write_bytes(payload)
     return path, hashlib.sha256(payload).hexdigest()
 
 
@@ -62,7 +62,7 @@ def test_local_file_verifies_its_digest(tmp_path: Path) -> None:
     path, digest = _file(tmp_path)
     assert LocalFile.Config(path=path, sha256=digest).make().path() == path
     with pytest.raises(RuntimeError, match="hashes to"):
-        _ = LocalFile.Config(path=path, sha256="0" * 64).make().path()
+        LocalFile.Config(path=path, sha256="0" * 64).make().path()
 
 
 def test_local_file_identity_is_its_digest(tmp_path: Path) -> None:
@@ -72,25 +72,24 @@ def test_local_file_identity_is_its_digest(tmp_path: Path) -> None:
 
 def test_a_missing_local_file_is_named(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="does not exist"):
-        _ = LocalFile.Config(path=tmp_path / "absent.pt").make().path()
+        LocalFile.Config(path=tmp_path / "absent.pt").make().path()
 
 
 def test_local_file_needs_a_path() -> None:
     with pytest.raises(ValueError, match="needs a path"):
-        _ = LocalFile.Config().make()
+        LocalFile.Config().make()
 
 
 def test_hub_file_needs_a_repository_and_a_file() -> None:
     with pytest.raises(ValueError, match="repo_id and filename"):
-        _ = HubFile.Config(repo_id="o/r", revision=_REVISION).make()
+        HubFile.Config(repo_id="o/r", revision=_REVISION).make()
 
 
 def test_url_file_identity_is_its_url_and_digest() -> None:
-    source = UrlFile.Config(url="https://example.com/a.pt", sha256="0" * 64)
-    assert source.make().identity() == {
-        "url": "https://example.com/a.pt",
-        "sha256": "0" * 64,
-    }
+    assert UrlFile.Config(
+        url="https://example.com/a.pt",
+        sha256="0" * 64,
+    ).make().identity() == {"url": "https://example.com/a.pt", "sha256": "0" * 64}
 
 
 def test_hub_file_identity_preserves_the_complete_receipt() -> None:
@@ -112,7 +111,7 @@ def test_hub_file_identity_preserves_the_complete_receipt() -> None:
 def test_hub_file_needs_a_pinned_revision(revision: str) -> None:
     """A branch or a short SHA can resolve to other bytes later."""
     with pytest.raises(ValueError, match="pinned revision"):
-        _ = HubFile.Config(repo_id="o/r", filename="f", revision=revision).make()
+        HubFile.Config(repo_id="o/r", filename="f", revision=revision).make()
 
 
 def _hub(digest: str) -> HubFile.Config:
@@ -140,7 +139,7 @@ def test_sources_refuse_a_malformed_digest(
 ) -> None:
     """Refused at construction, before a full hash or a cache path uses it."""
     with pytest.raises(ValueError, match="64 lowercase hex digits"):
-        _ = source(digest).make()
+        source(digest).make()
 
 
 def test_hub_file_downloads_the_pinned_revision_and_verifies_it(
@@ -171,14 +170,14 @@ def test_hub_file_downloads_the_pinned_revision_and_verifies_it(
     assert source.make().identity()["revision"] == _REVISION
     source.sha256 = "0" * 64
     with pytest.raises(RuntimeError, match="hashes to"):
-        _ = source.make().path()
+        source.make().path()
 
 
 def test_url_file_needs_https_and_a_digest() -> None:
     with pytest.raises(ValueError, match="https"):
-        _ = UrlFile.Config(url="http://example.com/a.pt", sha256="0" * 64).make()
+        UrlFile.Config(url="http://example.com/a.pt", sha256="0" * 64).make()
     with pytest.raises(ValueError, match="sha256"):
-        _ = UrlFile.Config(url="https://example.com/a.pt").make()
+        UrlFile.Config(url="https://example.com/a.pt").make()
 
 
 def test_url_file_reuses_a_cached_copy_keyed_by_digest(
@@ -191,7 +190,7 @@ def test_url_file_reuses_a_cached_copy_keyed_by_digest(
     digest = hashlib.sha256(payload).hexdigest()
     cached = tmp_path / "cache" / "url" / digest / "stats.pt"
     cached.parent.mkdir(parents=True)
-    _ = cached.write_bytes(payload)
+    cached.write_bytes(payload)
 
     def refuse(*args: object) -> object:
         raise AssertionError(f"downloaded {args}")
@@ -211,7 +210,7 @@ def test_url_file_names_its_copy_by_the_url_path_alone(
     digest = hashlib.sha256(payload).hexdigest()
     cached = tmp_path / "cache" / "url" / digest / "stats.pt"
     cached.parent.mkdir(parents=True)
-    _ = cached.write_bytes(payload)
+    cached.write_bytes(payload)
     url = f"https://example.com/x/stats.pt?token={'t' * 300}"
     assert UrlFile.Config(url=url, sha256=digest).make().path() == cached
 
@@ -219,7 +218,7 @@ def test_url_file_names_its_copy_by_the_url_path_alone(
 @pytest.mark.parametrize("tail", ["", ".", ".."])
 def test_url_file_refuses_a_url_naming_no_file(tail: str) -> None:
     with pytest.raises(ValueError, match="naming a file"):
-        _ = UrlFile.Config(url=f"https://example.com/x/{tail}", sha256="0" * 64).make()
+        UrlFile.Config(url=f"https://example.com/x/{tail}", sha256="0" * 64).make()
 
 
 def test_url_file_downloads_once_and_refuses_the_wrong_bytes(
@@ -243,7 +242,7 @@ def test_url_file_downloads_once_and_refuses_the_wrong_bytes(
     assert urls == ["https://example.com/x/stats.pt"]
     wrong = UrlFile.Config(url="https://example.com/y/stats.pt", sha256="0" * 64)
     with pytest.raises(RuntimeError, match="unsatisfied"):
-        _ = wrong.make().path()
+        wrong.make().path()
 
 
 class _Response(io.BytesIO):
@@ -268,11 +267,11 @@ def test_a_verified_file_is_hashed_once_until_it_changes(
     monkeypatch.setattr("priml.model.ae.checkpoint.sha256_file", counting_sha256)
     source = LocalFile.Config(path=path, sha256=digest)
     for _ in range(2):
-        _ = source.make().path()
+        source.make().path()
     assert len(hashed) == 1
-    _ = path.write_bytes(b"other weights")
+    path.write_bytes(b"other weights")
     with pytest.raises(RuntimeError, match="hashes to"):
-        _ = source.make().path()
+        source.make().path()
     assert len(hashed) == 2
 
 
@@ -320,7 +319,7 @@ def test_hub_or_local_names_a_hub_file_when_no_directory_exists(tmp_path: Path) 
 
 def test_read_json_parses_the_object_a_source_names(tmp_path: Path) -> None:
     path = tmp_path / "config.json"
-    _ = path.write_text('{"hidden": 8, "name": "ae"}')
+    path.write_text('{"hidden": 8, "name": "ae"}')
     assert read_json(LocalFile.Config(path=path)) == {"hidden": 8, "name": "ae"}
 
 
@@ -365,9 +364,9 @@ def test_checkpoint_weights_replace_the_built_initialization(
 
 def test_checkpoint_weights_reject_a_partial_state(tmp_path: Path) -> None:
     parent = Linear.Config(3, 2).make().state_dict()
-    _ = parent.popitem()
+    parent.popitem()
     with pytest.raises(RuntimeError, match="Missing key"):
-        _ = _weights_config(tmp_path, parent).make()
+        _weights_config(tmp_path, parent).make()
 
 
 class _Opaque:
@@ -376,7 +375,7 @@ class _Opaque:
 
 def test_checkpoint_weights_refuse_arbitrary_pickles(tmp_path: Path) -> None:
     with pytest.raises(pickle.UnpicklingError, match=r"^Weights only load failed"):
-        _ = _weights_config(tmp_path, {"weight": _Opaque()}).make()
+        _weights_config(tmp_path, {"weight": _Opaque()}).make()
 
 
 def test_checkpoint_weights_reject_meta_construction(tmp_path: Path) -> None:
@@ -385,7 +384,7 @@ def test_checkpoint_weights_reject_meta_construction(tmp_path: Path) -> None:
         r"^CheckpointWeights cannot load into meta tensors; build the model eagerly\.$"
     )
     with torch.device("meta"), pytest.raises(ValueError, match=message):
-        _ = config.make()
+        config.make()
 
 
 if __name__ == "__main__":

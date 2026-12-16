@@ -17,6 +17,7 @@ from priml.baselines.wellbore_geology.folds import (
     SupportPoints,
     WellTrajectory,
     _nearest,
+    greedy_centers,
     kmeans,
     lloyd,
     stratified_folds,
@@ -46,7 +47,6 @@ def test_kmeans_recovers_separated_groups_and_each_repeat_stratifies_them(
 ) -> None:
     values, group = _separated_groups(clusters=clusters, folds=folds)
     model = _kmeans(values, clusters=clusters)
-    # One label per whole group: the labels repeat with the group period.
     np.testing.assert_array_equal(model.labels, model.labels[group])
     assert sorted(cast(list[int], model.labels[:clusters].tolist())) == list(
         range(clusters),
@@ -112,6 +112,34 @@ def _separated_groups(
     return values, group
 
 
+@pytest.mark.parametrize("seed", [3, 11])
+def test_the_seed_alone_picks_the_first_center(seed: int) -> None:
+    points = np.arange(40, dtype=np.float64).reshape(20, 2)
+    first = np.random.RandomState(seed).choice(20, p=np.full(20, 1 / 20))
+    centers = greedy_centers(points, clusters=1, seed=seed, extra_trials=1)
+    np.testing.assert_array_equal(centers, points[[first]])
+
+
+def test_trial_mass_beyond_the_cumulative_mass_draws_the_last_point() -> None:
+    half_ulp = 2.0**485
+    points = np.asarray(
+        [
+            [0, 0],
+            [np.finfo(np.float64).max ** 0.5, 0],
+            [half_ulp, 0],
+            [0, half_ulp],
+            [-half_ulp, 0],
+            [0, -half_ulp],
+            [half_ulp, 0],
+            [0, half_ulp],
+        ],
+        dtype=np.float64,
+    )
+    with pytest.warns(RuntimeWarning, match="overflow"):
+        centers = greedy_centers(points, clusters=2, seed=7, extra_trials=1)
+    np.testing.assert_array_equal(centers, points[[0, 7]])
+
+
 def test_geographic_population_requirements_and_single_well() -> None:
     values = np.arange(6, dtype=np.float64).reshape(2, 3)
     with pytest.raises(ValueError, match="at least two clusters"):
@@ -146,7 +174,6 @@ def test_lloyd_rescues_empty_centers_and_preserves_input() -> None:
 
 def test_rescue_gives_tied_farthest_points_to_empty_centers_in_row_order() -> None:
     points = np.asarray([[0, 0], [1, 0], [4, 0], [-4, 0]], dtype=np.float64)
-    # Three equal centers leave two empty; rows 2 and 3 tie as the farthest.
     result = lloyd(points, centers=np.zeros((3, 2)), tolerance=0, max_iterations=1)
     np.testing.assert_array_equal(result.centers, [[0.5, 0], [4, 0], [-4, 0]])
     np.testing.assert_array_equal(result.labels, [0, 0, 1, 2])
@@ -181,8 +208,6 @@ def test_prior_integrates_a_shared_along_track_slope_exactly() -> None:
         queries=_sloped_wells()[:1],
         leave_one_out=False,
     )["well0"]
-    # Every support point has the tangent slope 1/8 along x, and a single point
-    # cannot fit a plane, so the suffix integrates 1/8 of each half-unit step.
     np.testing.assert_array_equal(
         result.values,
         (np.arange(15, dtype=np.float32) - 3) / 16,
@@ -208,14 +233,11 @@ def test_support_cap_keeps_the_points_nearest_any_query_bin() -> None:
         points={well.well_id: prior._support(well, prefix=False) for well in support},
         xy=np.column_stack((np.arange(2, 8), np.zeros(6))).astype(np.float32),
     )
-    # The query's two visible-prefix points and well1's six suffix points, at y 0
-    # and 10, are nearer than well2's six at y 20.
     np.testing.assert_array_equal(selected.is_prefix, [True] * 2 + [False] * 6)
     np.testing.assert_array_equal(selected.values[:, 1], [0] * 2 + [10] * 6)
 
 
 def test_nearest_points_sort_by_distance_and_keep_ties_in_row_order() -> None:
-    # Four copies of five points: every distance ties across rows i, i + 5, ...
     # Twenty rows reach NumPy's unstable default sort.
     pattern = np.asarray([[1, 0], [0, 1], [-1, 0], [0, -1], [2, 0]], dtype=np.float64)
     distance, indices = _nearest(
@@ -257,7 +279,6 @@ def test_non_finite_coordinates_fail_the_neighbor_search() -> None:
 def test_inverse_square_weights_set_the_gradient_and_every_diagnostic() -> None:
     config = GeographicPrior.Config(point_neighbors=3)
     config.metric = AnisotropicMetric.Config(angle_degrees=0, ratio=1)
-    # Columns: x, y, step direction, normalized step, tangent gradient, path direction.
     support = SupportPoints(
         values=np.asarray(
             [
@@ -275,9 +296,6 @@ def test_inverse_square_weights_set_the_gradient_and_every_diagnostic() -> None:
         xy=np.asarray([[0, 0], [4, 0]], dtype=np.float32),
         dxy=np.asarray([[-1, 0], [2, 0]], dtype=np.float32),
     )
-    # Both queries have neighbors at squared distances 4, 8 and 8, so the weights
-    # are 1/2, 1/4 and 1/4 around the weighted center (2, 0). One step direction
-    # leaves no plane, and the fallback averages the tangent gradients.
     np.testing.assert_array_equal(
         gradient,
         np.asarray([[0.0625, 0.375]] * 2, dtype=np.float32),
@@ -286,10 +304,8 @@ def test_inverse_square_weights_set_the_gradient_and_every_diagnostic() -> None:
     expected = {
         "geo_nbr_std": [2**0.5] * 2,
         "geo_nbr_dS_std": [0.1875, 0.375],
-        # Each query lies 2 from the center, over a deviation of sqrt(2).
         "geo_radial_extrap_score": [2 / 2**0.5] * 2,
         "geo_nbr_distance": [6**0.5] * 2,
-        # The first query runs against the first neighbor's path and aligns fully.
         "geo_nbr_path_alignment": [0.5] * 2,
         "geo_prefix_weight_ratio": [0.75] * 2,
     }
@@ -333,22 +349,13 @@ def test_metric_promotes_before_rotation_without_mutating_coordinates() -> None:
 
 @pytest.mark.parametrize(
     ("rise", "iterations", "gradient"),
-    [
-        # With ridge 1/4, [[3/4, 1/4], [1/4, 3/4]] maps (5/32, 1/32) to (1/8, 1/16).
-        (1, 0, (5 / 32, 1 / 32)),
-        # Twice the rise fits 5/16, past the 1/4 bound; the tangent mean replaces it.
-        (2, 0, (1 / 4, 1 / 8)),
-        # Residuals 3/32, 1/32, 2/32, 0 over 1/16 keep 9/16 of row 1, all of row 3.
-        (1, 1, (9 / 25, 9 / 50)),
-    ],
+    [(1, 0, (5 / 32, 1 / 32)), (2, 0, (1 / 4, 1 / 8)), (1, 1, (9 / 25, 9 / 50))],
 )
 def test_ridged_plane_solves_bounds_and_reweights_the_normal_equations(
     rise: int,
     iterations: int,
     gradient: tuple[float, float],
 ) -> None:
-    # Unit steps along x, y and the diagonal form the design [[1/2, 1/4], [1/4, 1/2]].
-    # Two queries share the design, so each must solve to the same gradient.
     equations = np.asarray(
         [[[1, 0, 0.25, 0, 0], [0, 1, 0, 1, 0.5], [1, 1, 0.25, 0, 0], [0, 0, 0, 0, 0]]]
         * 2,
@@ -376,12 +383,9 @@ def test_support_points_skip_surface_jumps_and_keep_only_the_prefix_tail() -> No
     depth = well.depth.copy()
     depth[8:] += np.float32(0.5)
     suffix = prior._support(replace(well, depth=depth), prefix=False)
-    # Row 8 jumps 0.5 and leaves bin 4 with row 9 alone, at x 4.5.
     np.testing.assert_array_equal(suffix.values[:, 0], [2.25, 3.25, 4.5, 5.25, 6.25, 7])
-    # Each kept half-unit step rises 1/16: a normalized step of 1/8.
     np.testing.assert_array_equal(suffix.values[:, 4], np.full(6, 0.125))
     prefix = prior._support(well, prefix=True)
-    # Only visible rows 2 and 3 support the query, as one point at x 1.25.
     np.testing.assert_array_equal(prefix.values[:, 0], [1.25])
     np.testing.assert_array_equal(prefix.is_prefix, [True])
 
@@ -397,7 +401,6 @@ def test_query_interpolates_bin_gradients_onto_rows_and_integrates_them(
         queries=[replace(query, suffix_start=3)],
         leave_one_out=False,
     )["well0"]
-    # Bins of rows 3-4 to 13-14 center on 3.5 to 13.5, so row r reads (r - 3.5) / 2.
     gradient = np.clip((np.arange(15) - 3.5) / 2, 0, 5)
     gradient[:3] = 0
     np.testing.assert_array_equal(
@@ -405,7 +408,6 @@ def test_query_interpolates_bin_gradients_onto_rows_and_integrates_them(
         gradient.astype(np.float32),
         strict=True,
     )
-    # Visible rows sit relative to row 2; each half-unit step adds half its gradient.
     expected = np.concatenate([[-0.125, -0.0625], np.cumsum(gradient[2:] / 2)])
     np.testing.assert_array_equal(
         result.values,
@@ -450,7 +452,7 @@ def test_complete_visible_well_needs_no_support() -> None:
 def test_missing_target_and_missing_support_fail_before_prediction() -> None:
     well = geographical_wells()[0]
     prior = GeographicPrior.Config().make()
-    with pytest.raises(ValueError, match=r"well\.depth"):
+    with pytest.raises(ValueError, match="has no target depth"):
         prior.build([replace(well, depth=None)], queries=[well], leave_one_out=False)
     with pytest.raises(ValueError, match="requires a support well"):
         prior.build([well], queries=[well], leave_one_out=True)

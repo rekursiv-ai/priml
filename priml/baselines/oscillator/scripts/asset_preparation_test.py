@@ -20,8 +20,7 @@ from priml.baselines.oscillator.pretrained_test import _assets
 from priml.baselines.oscillator.scripts import asset_preparation
 
 
-_THIS: Final[Path] = Path(__file__).resolve()
-_CWD: Final = _THIS.parent
+_CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 def test_existing_assets_are_verified_without_a_download(tmp_path: Path) -> None:

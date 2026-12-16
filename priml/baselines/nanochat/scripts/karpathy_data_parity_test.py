@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, cast
 
 import argparse
 import importlib
@@ -16,10 +16,7 @@ import pytest
 import torch
 
 from priml.baselines.nanochat.scripts import karpathy_data_parity
-from priml.baselines.nanochat.scripts.karpathy_data_parity import (
-    compare,
-    compare_stream,
-)
+from priml.baselines.nanochat.scripts.karpathy_data_parity import compare_stream
 from priml.lib.testing.checks import assert_help_without_docstring
 
 
@@ -104,15 +101,6 @@ class _PackedStub:
 
     def __len__(self) -> int:
         return 2
-
-
-class _ParsedArgs(Protocol):
-    clone: Path
-    corpus: Path
-    batches: int
-    rows: int
-    num_train_shards: int
-    device: str
 
 
 class _Arguments:
@@ -261,7 +249,7 @@ def test_main_help_works_without_a_module_docstring(
 
 def test_parse_args_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "argv", ["karpathy_data_parity.py"])
-    defaults = cast(_ParsedArgs, karpathy_data_parity._parse_args())
+    defaults = cast(karpathy_data_parity._Flags, karpathy_data_parity._parse_args())
     assert defaults.clone == Path("/opt/scratch/karpathy-autoresearch")
     assert defaults.corpus == Path("/opt/scratch/datasets/nanochat")
     assert (defaults.batches, defaults.rows, defaults.num_train_shards) == (8, 4, 7)
@@ -285,22 +273,11 @@ def test_parse_args_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> N
             "cpu",
         ],
     )
-    changed = cast(_ParsedArgs, karpathy_data_parity._parse_args())
+    changed = cast(karpathy_data_parity._Flags, karpathy_data_parity._parse_args())
     assert changed.clone == Path("reference")
     assert changed.corpus == Path("corpus")
     assert (changed.batches, changed.rows, changed.num_train_shards) == (2, 3, 5)
     assert changed.device == "cpu"
-
-
-def test_compare_requires_exact_shapes_and_tokens() -> None:
-    tokens = torch.tensor([[1, 2], [3, 4]])
-    assert compare("train", tokens, tokens.clone()) is None
-    assert compare("train", tokens, torch.tensor([[1, 2]])) == (
-        "train: SHAPE (2, 2) vs (1, 2)"
-    )
-    assert compare("train", tokens, torch.tensor([[1, 2], [3, 5]])) == (
-        "train: DIFFERS at (1, 1) (4 vs 5), 1/4 positions"
-    )
 
 
 def test_compare_stream_reports_media_mismatch_by_name() -> None:
@@ -314,7 +291,10 @@ def test_compare_stream_reports_media_mismatch_by_name() -> None:
         },
     ]
     assert compare_stream(theirs, iter(ours), batches=1, tag="train") == [
-        "train[1] media: DIFFERS at (0, 0) (1 vs 2), 2/2 positions",
+        (
+            "train[1] media: DIFFERS in 2 of 2, first at flat 0: theirs 1 ours 2, "
+            "max_ulp=n/a"
+        ),
     ]
 
 
@@ -367,19 +347,15 @@ def test_main_reports_identical_streams_without_network_or_disk(
     tokenizer = _TokenizerStub()
     loader_calls: list[tuple[object, ...]] = []
     upstream = _UpstreamPrepareStub(tokenizer, loader_calls, eval_tokens=6)
-    packed = _PackedStub
     data = types.SimpleNamespace(
         tokenizer=types.SimpleNamespace(vocab_size=8, bos_token_id=1),
         config=types.SimpleNamespace(max_seq_len=3),
         train_dataloader=lambda: iter(()),
-        eval_dataloader=packed,
+        eval_dataloader=_PackedStub,
     )
     compared: list[tuple[str, int]] = []
     val_problems = [f"val mismatch {index}" for index in range(1, 10)]
     built_kwargs: dict[str, object] = {}
-
-    def parse_args() -> _Arguments:
-        return _Arguments()
 
     def identity(root: Path) -> Path:
         return root
@@ -418,7 +394,7 @@ def test_main_reports_identical_streams_without_network_or_disk(
         compared.append((tag, batches))
         return ["train mismatch"] if tag == "train" else val_problems
 
-    monkeypatch.setattr(karpathy_data_parity, "_parse_args", parse_args)
+    monkeypatch.setattr(karpathy_data_parity, "_parse_args", _Arguments)
     monkeypatch.setattr(karpathy_data_parity, "clone_upstream", identity)
     monkeypatch.setattr(karpathy_data_parity, "load_upstream", load_upstream)
     monkeypatch.setattr(karpathy_data_parity, "build_ours", build_ours)
@@ -427,7 +403,7 @@ def test_main_reports_identical_streams_without_network_or_disk(
         "compare_stream",
         compare_with_differences,
     )
-    monkeypatch.setattr(karpathy_data_parity, "PackedTokenStream", packed)
+    monkeypatch.setattr(karpathy_data_parity, "PackedTokenStream", _PackedStub)
     assert karpathy_data_parity.main() == 1
     assert built_kwargs == {
         "corpus": Path("corpus"),
@@ -505,7 +481,10 @@ def test_compare_stream_checks_media_and_labels_for_each_batch() -> None:
     ]
     ours = iter(ours_batches)
     assert compare_stream(theirs, ours, batches=2, tag="train") == [
-        "train[2] label: DIFFERS at (0, 1) (4 vs 5), 1/2 positions",
+        (
+            "train[2] label: DIFFERS in 1 of 2, first at flat 1: theirs 4 ours 5, "
+            "max_ulp=n/a"
+        ),
     ]
 
 

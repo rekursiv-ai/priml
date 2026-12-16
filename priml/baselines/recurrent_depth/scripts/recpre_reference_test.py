@@ -514,7 +514,6 @@ def _check_model(measured: dict[str, object]) -> None:
     torch.manual_seed(5)
     embed, head = nn.Embedding(7, 3), nn.Linear(3, 7, bias=False)
     with torch.no_grad():
-        # The fake adds its depths: step 1 draws n = 1, k = 1; eval runs [3, 0].
         torch.manual_seed(1)
         torch.rand((1,))
         classes = torch.arange(7)

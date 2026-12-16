@@ -74,7 +74,7 @@ def test_chemistry_preserves_atom_order_and_rejects_unknown_symbols(
     oxygen.GetSymbol = lambda: "unknown"
     assert chemistry.graph("unknown") is None
     with pytest.raises(ValueError, match="requires RDKit"):
-        _ = main_fragments.FragmentChemistry(SIMULATOR_RDKIT)
+        main_fragments.FragmentChemistry(SIMULATOR_RDKIT)
 
 
 def test_writer_retains_all_rows_bounded_batches_and_empty_arrays(
@@ -147,7 +147,6 @@ def test_writer_retains_all_rows_bounded_batches_and_empty_arrays(
 
 
 def test_rounded_fragment_rows_and_cap_encounter_order() -> None:
-    # 1 + 2**-10 is exact in binary and rounds up to 1.001 Da.
     weights = np.array([1.0009765625, 2.0, 4.0])
     chain = np.array([[0, 1], [1, 2]], dtype=np.int32)
     deep = [1.001, 2.0, 3.001, 4.0, 6.0, 7.001]

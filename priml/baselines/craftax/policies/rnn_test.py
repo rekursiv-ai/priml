@@ -87,7 +87,6 @@ def test_a_float64_policy_reads_and_carries_in_float64() -> None:
     model = _tiny().make().double()
     state = model.initial_state(BATCH)
     assert model.dtype == state.dtype == torch.float64
-    # fp32 observations, as the env writes them.
     window, final, auxiliary = model.forward_sequence(
         torch.randn(BATCH, TIME, OBSERVATION),
         state,
@@ -114,7 +113,6 @@ def test_a_step_resets_the_carry_where_an_episode_starts_and_nowhere_else() -> N
     assert torch.equal(carry[0, 0], fresh_carry[0, 0])
     assert torch.equal(decoded[1], carried[1])
     assert torch.equal(carry[0, 1], carried_carry[0, 1])
-    # What the carry remembers changes the prediction.
     assert not torch.equal(fresh[1], carried[1])
 
 
@@ -254,7 +252,7 @@ def test_a_feature_is_refused() -> None:
         )
 
 
-def test_the_window_is_placed_and_the_step_traces() -> None:
+def test_the_window_and_the_step_are_placed_and_the_step_traces() -> None:
     config = _tiny()
     inputs = (
         torch.randn(BATCH, TIME, OBSERVATION),
@@ -267,6 +265,10 @@ def test_the_window_is_placed_and_the_step_traces() -> None:
     traced = cost(config, torch.randn(BATCH, OBSERVATION), torch.randn(BATCH, WIDTH))
     assert traced.params == params
     assert_forward_placed(module, inputs, _window_sum)
+    assert_forward_placed(
+        config.make(),
+        (torch.randn(BATCH, OBSERVATION), torch.randn(BATCH, WIDTH)),
+    )
 
 
 def _window_sum(model: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:

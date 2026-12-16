@@ -135,8 +135,10 @@ class Encoder(nn.Module):
         self.conv_out = Conv2d.Config(width_in, moments, bias=True).make()
         self.quant_conv = Conv2d.Config(moments, kernel_size=1, bias=True).make()
         if config.checkpoint is not None:
-            path = config.checkpoint.make().path()
-            state = read_state(path, prefixes=("encoder.", "quant_conv."))
+            state = read_state(
+                config.checkpoint.make().path(),
+                prefixes=("encoder.", "quant_conv."),
+            )
             self.load_state_dict(remap_hf_state_dict(state, half="encoder"))
 
     @override
@@ -217,8 +219,10 @@ class Decoder(nn.Module):
         ).make()
         self.conv_out = Conv2d.Config(width_in, config.channels_out, bias=True).make()
         if config.checkpoint is not None:
-            path = config.checkpoint.make().path()
-            state = read_state(path, prefixes=("decoder.", "post_quant_conv."))
+            state = read_state(
+                config.checkpoint.make().path(),
+                prefixes=("decoder.", "post_quant_conv."),
+            )
             self.load_state_dict(remap_hf_state_dict(state, half="decoder"))
 
     @override
@@ -352,15 +356,14 @@ class INVAE(nn.Module):
           model: Frozen INVAE.
 
         """
-        config = cls.Config.from_hf(
+        return cls.Config.from_hf(
             read_json(hub_or_local(path_or_repo, "config.json", revision=revision)),
             checkpoint=hub_or_local(
                 path_or_repo,
                 "diffusion_pytorch_model.safetensors",
                 revision=revision,
             ),
-        )
-        return config.make()
+        ).make()
 
     @override
     def train(self, mode: bool = True) -> Self:

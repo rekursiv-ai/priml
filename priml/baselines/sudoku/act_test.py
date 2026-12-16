@@ -358,7 +358,6 @@ def test_streaming_holds_surplus_until_a_slot_frees() -> None:
     assert len(subject.pending_inputs) == SLOTS
     subject.steps = torch.tensor([0, 2, 0])
     advance(subject, active, halt=torch.zeros(SLOTS))
-    # Slot 1 reached the cap and took the oldest queued puzzle, fresh.
     assert torch.equal(subject.inputs[1], second[0])
     assert subject.steps.tolist() == [1, 0, 1]
     assert bool((subject.z_slow[1] == 7.0).all())
@@ -396,7 +395,6 @@ def test_streaming_marks_only_the_slots_that_halted_this_step() -> None:
     )
     subject.steps = torch.tensor([2, 0, 2])
     advance(subject, active, halt=torch.zeros(SLOTS))
-    # Slot 2 is at the cap but empty, so it did not halt.
     assert subject.halted.tolist() == [True, False, False]
 
 
@@ -1060,7 +1058,7 @@ def _halt_sequence(*, disturb: bool) -> list[bool]:
     out: list[bool] = []
     for _ in range(3):
         if disturb:
-            torch.rand(17)  # Ambient draws that must not matter.
+            torch.rand(17)
         active = subject.refill(
             init,
             media=media,

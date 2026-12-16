@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import KW_ONLY, field
-from typing import TYPE_CHECKING, Final, Self, cast, override
+from typing import TYPE_CHECKING, Final, Self, override
 
 import math
 
@@ -21,7 +21,6 @@ from priml.baselines.motor_imagery.custom_types import (
 from priml.math.custom_types import TensorFn
 from priml.model.conv import Conv2d
 from priml.model.custom_types import (
-    ActivationFn,
     ChannelsIn,
     ChannelsOut,
     TensorModule,
@@ -74,7 +73,7 @@ class MultiScaleEEGNet(nn.Module):
         channels_projection: int = 16
         """Half the separable projection width; upstream F2."""
 
-        activation: ActivationFn = elu
+        activation: TensorFn = elu
         """Nonlinearity after the spatial and separable normalizations."""
 
         conv_t1: SpatialConfig = field(
@@ -189,7 +188,7 @@ class MultiScaleEEGNet(nn.Module):
     def __init__(self, config: Config) -> None:
         super().__init__()
         absorb_legacy_keys(self, SOURCE_NAMES)
-        self.activation = _activation(config.activation)
+        self.activation = config.activation
         self.conv_t1 = config.conv_t1.make()
         self.conv_t2 = config.conv_t2.make()
         self.conv_t3 = config.conv_t3.make()
@@ -377,7 +376,7 @@ class AttentionEEGNet(nn.Module):
         reduction: int = 4
         """Integer bottleneck reduction of each gate; the public implementation's."""
 
-        activation: ActivationFn = elu
+        activation: TensorFn = elu
         """Nonlinearity after the spatial and separable normalizations."""
 
         conv_t: SpatialConfig = field(
@@ -519,7 +518,7 @@ class AttentionEEGNet(nn.Module):
     def __init__(self, config: Config) -> None:
         super().__init__()
         absorb_legacy_keys(self, SOURCE_NAMES)
-        self.activation = _activation(config.activation)
+        self.activation = config.activation
         self.conv_t = config.conv_t.make()
         self.norm_t = config.norm_t.make()
         self.conv_s = config.conv_s.make()
@@ -552,13 +551,6 @@ class AttentionEEGNet(nn.Module):
         x = self.activation(self.norm_sep(x))
         x = self.se2(x)
         return self.drop2(self.pool2(x))
-
-
-def _activation(activation: ActivationFn) -> TensorFn:
-    """Build an activation from a config, or pass a callable through."""
-    if isinstance(activation, Makeable):
-        return cast(TensorFn, activation.make())
-    return activation
 
 
 def _size(config: object, *, channels_in: int, channels_out: int | None = None) -> None:
