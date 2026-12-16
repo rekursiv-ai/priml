@@ -22,7 +22,7 @@ from priml.baselines.mqar.model import (
 from priml.cost import cost
 from priml.math.probability import weyl_randint, weyl_randn
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.devices import assert_forward_placed, fake_accelerator
+from priml.testing.devices import fake_accelerator
 from priml.testing.golden import assert_tensor_golden, expect_golden_mismatch
 
 
@@ -103,20 +103,12 @@ def _block(depth: int) -> Block.Config:
 def test_each_piece_traces_and_stays_on_its_input_device(
     config: Mha.Config | Block.Config,
 ) -> None:
-    def run(module: nn.Module, x: Tensor) -> Tensor:
-        if isinstance(module, Mha):
-            return module(x)
-        assert isinstance(module, Block)
-        out, residual = module(x, x * 2)
-        return out + residual
-
     # Inside the model every piece's input carries a gradient.
     x = weyl_randn(BATCH, LENGTH, WIDTH).requires_grad_()
     residual = (x.detach() * 2).requires_grad_()
     inputs = (x,) if isinstance(config, Mha.Config) else (x, residual)
     module = config.make()
     assert cost(config, *inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, x, run)
 
 
 def test_the_kernel_traces_and_stays_on_its_input_device() -> None:
@@ -124,7 +116,6 @@ def test_the_kernel_traces_and_stays_on_its_input_device() -> None:
     qkv = weyl_randn(BATCH, LENGTH, 3, HEADS, WIDTH // HEADS).requires_grad_()
     module = config.make()
     assert cost(config, qkv).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, qkv)
 
 
 @pytest.mark.parametrize("positions", [LENGTH, 0], ids=["placed", "unplaced"])
@@ -135,7 +126,6 @@ def test_the_model_traces_and_stays_placed_with_its_head_tied(positions: int) ->
     module = config.make()
     # The table is the head's: owned once, by the head.
     assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, tokens)
 
 
 @pytest.mark.parametrize("positions", [LENGTH, 0], ids=["placed", "unplaced"])

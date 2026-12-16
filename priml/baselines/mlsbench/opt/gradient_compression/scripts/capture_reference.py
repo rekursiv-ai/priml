@@ -37,12 +37,14 @@ from priml.baselines.mlsbench.dl.vision import (
     upstream as vision_upstream,
 )
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
+from priml.baselines.mlsbench.dl.vision.sides import CaptureSides, RunSides
 from priml.baselines.mlsbench.opt.gradient_compression import reference, upstream
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import mismatches
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from torch import Tensor
@@ -69,8 +71,12 @@ REQUIRED_PORT: Final = (
 """Random call sites of the port that a capture run must reach."""
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None, *, sides: CaptureSides) -> int:
     """Capture and compare; return the process exit code.
+
+    Args:
+      argv: The command-line arguments; the process's by default.
+      sides: Runs the capture and each of its steps; :class:`RunSides` for real.
 
     Returns:
       code: As :func:`capture_reference.run`.
@@ -78,71 +84,77 @@ def main() -> int:
     """
     flags = cast(
         capture_reference.Flags,
-        capture_reference.parser(__doc__).parse_args(),
+        capture_reference.parser(__doc__).parse_args(argv),
     )
     return capture_reference.run(
-        functools.partial(capture, flags.root),
+        lambda scratch: sides(capture, flags.root, scratch, sides=sides),
         flags.out,
         write=capture_reference.write_with_sites,
     )
 
 
-def capture(root: Path, scratch: Path) -> vision_reference.Captured:
+def capture(
+    root: Path,
+    scratch: Path,
+    *,
+    sides: CaptureSides,
+) -> vision_reference.Captured:
     """Run both sides and compare them.
 
     Args:
       root: Clone of the benchmark.
       scratch: Directory the edited scripts and the loader splits go to.
+      sides: Runs each step of either side.
 
     Returns:
       captured: The script's values, keyed as the port's are.
 
     """
-    scripts = upstream.variants(root, scratch)
+    scripts = sides(upstream.variants, root, scratch)
     pristine = scripts["none"]
     record: dict[str, Tensor] = {}
     report: list[str] = []
     with vision_upstream.hidden_accelerators():
         for name in reference.COMPRESSORS:
-            record |= upstream.upstream_compressor(scripts[name], name)
+            record |= sides(upstream.upstream_compressor, scripts[name], name)
         for name in reference.SETTINGS:
-            network, state = upstream.upstream_network(pristine, name)
+            network, state = sides(upstream.upstream_network, pristine, name)
             record |= network
-            report += compare_full_size(name, state)
+            report += sides(compare_full_size, name, state, sides=sides)
         lockstep = {
-            name: upstream.upstream_lockstep(script, name)
+            name: sides(upstream.upstream_lockstep, script, name)
             for name, script in scripts.items()
         }
         for values, _ in lockstep.values():
             record |= values
-        record |= upstream.upstream_trace(pristine)
-        record |= upstream.upstream_metrics(pristine)
-        record |= upstream.upstream_transforms(pristine)
+        record |= sides(upstream.upstream_trace, pristine)
+        record |= sides(upstream.upstream_metrics, pristine)
+        record |= sides(upstream.upstream_transforms, pristine)
         batches = {
-            name: upstream.upstream_batches(pristine, upstream.SETTINGS[name][1])
+            name: sides(upstream.upstream_batches, pristine, upstream.SETTINGS[name][1])
             for name in ("exp000", "exp004")
         }
-        record |= vision_reference.decode_batches(
+        record |= sides(
+            vision_reference.decode_batches,
             batches["exp004"][0],
             config=reference.SETTINGS["exp004"]().dataset,
             source=vision_reference.synthetic_split()[0],
         )
-        sites = upstream.upstream_sites(pristine, scripts["qsgd"])
-    port = reference.port_record(scratch)
-    report += mismatches(record, port)
+        sites = sides(upstream.upstream_sites, pristine, scripts["qsgd"])
+    report += mismatches(record, sides(reference.port_record, scratch, sides=sides))
     report += capture_reference.compare_lockstep(
         lockstep,
-        run=reference.lockstep_record,
+        run=functools.partial(sides, reference.lockstep_record),
     )
     for name, theirs in batches.items():
         report += [
             f"{name}/{line}"
             for line in capture_reference.compare_loaders(
                 theirs,
-                reference.loader_batches(name, scratch),
+                sides(reference.loader_batches, name, scratch),
             )
         ]
-    port_sites = reference.draw_sites(scratch)
+    port_sites = sides(reference.draw_sites, scratch)
     report += capture_reference.check_sites(
         sites,
         port_sites,
@@ -155,22 +167,28 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
     )
 
 
-def compare_full_size(name: str, theirs: dict[str, Tensor]) -> list[str]:
+def compare_full_size(
+    name: str,
+    theirs: dict[str, Tensor],
+    *,
+    sides: CaptureSides,
+) -> list[str]:
     """Compare one setting's whole initial state with the script's.
 
     Args:
       name: A key of :data:`~priml.baselines.mlsbench.opt.gradient_compression.reference.SETTINGS`.
       theirs: The script's network state after its seeded build.
+      sides: Runs each step of either side.
 
     Returns:
       report: One line per tensor that differs.
 
     """
     with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():
-        ours = reference.full_step(reference.SETTINGS[name]).model.state_dict()
+        ours = sides(reference.full_step, reference.SETTINGS[name]).model.state_dict()
     return [f"{name}/{line}" for line in capture_reference.compare_states(theirs, ours)]
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sides=RunSides()))
 # vim: ft=python

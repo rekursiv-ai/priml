@@ -13,7 +13,6 @@ from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.patchify import Patchify, Unpatchify
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -159,7 +158,6 @@ def test_patchify_copies_traces_and_follows_its_input_device(
 ) -> None:
     image = torch.randn(*shape, requires_grad=True)
     assert cost(config, image).params == 0
-    assert_forward_placed(config.make(), image)
     source = torch.randn(*shape)
     assert config.make()(source).data_ptr() != source.data_ptr()
 

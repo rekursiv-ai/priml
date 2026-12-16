@@ -355,66 +355,51 @@ class HpsSearch:
             else cfg.root_acceptance_threshold
         )
         accepted = (root_scores >= root_threshold) & scored
-        final_predictions = root_predictions.clone()
-        final_scores = root_scores.clone()
-        depth = torch.where(accepted, 0, -1)
-        nodes = torch.zeros_like(depth)
-        active = ~accepted & scored
-        visited_predictions: list[Tensor] = []
-        visited_puzzles: list[Tensor] = []
-        if bool(active.any()):
-            if cfg.acceptance_checkpoints:
-                candidate_rollout: SearchRollout = partial(
-                    learned_persistent_rollout_rows,
-                    model,
-                    step_kwargs,
-                    cfg.max_act_steps,
-                    checkpoints=cfg.acceptance_checkpoints,
-                    require_prediction_stability=cfg.require_prediction_stability,
-                )
-            else:
-                candidate_rollout = partial(
-                    segmented_rollout_rows,
-                    model,
-                    step_kwargs,
-                    cfg.max_act_steps,
-                    continue_threshold=cfg.continue_threshold,
-                    early_exit_at_q8=cfg.early_exit_at_q8,
-                )
-            search = run_learned_pin_search_fast(
-                candidate_rollout,
-                media=media,
-                base_logits=root_logits,
-                active=active,
-                acceptance_threshold=cfg.acceptance_threshold,
-                depth=cfg.search_depth,
-                candidates=cfg.search_candidates,
-                cell_attempts=cfg.search_cell_attempts,
-                budget=cfg.search_budget,
-                max_rows=cfg.search_max_rows,
+        if cfg.acceptance_checkpoints:
+            candidate_rollout: SearchRollout = partial(
+                learned_persistent_rollout_rows,
+                model,
+                step_kwargs,
+                cfg.max_act_steps,
+                checkpoints=cfg.acceptance_checkpoints,
+                require_prediction_stability=cfg.require_prediction_stability,
             )
-            final_predictions = torch.where(
+        else:
+            candidate_rollout = partial(
+                segmented_rollout_rows,
+                model,
+                step_kwargs,
+                cfg.max_act_steps,
+                continue_threshold=cfg.continue_threshold,
+                early_exit_at_q8=cfg.early_exit_at_q8,
+            )
+        search = run_learned_pin_search_fast(
+            candidate_rollout,
+            media=media,
+            base_logits=root_logits,
+            active=~accepted & scored,
+            acceptance_threshold=cfg.acceptance_threshold,
+            depth=cfg.search_depth,
+            candidates=cfg.search_candidates,
+            cell_attempts=cfg.search_cell_attempts,
+            budget=cfg.search_budget,
+            max_rows=cfg.search_max_rows,
+        )
+        return SearchResult(
+            accepted=accepted | search.accepted,
+            root_predictions=root_predictions,
+            final_predictions=torch.where(
                 search.accepted[:, None],
                 search.grids,
-                final_predictions,
-            )
-            final_scores = torch.where(search.accepted, search.scores, final_scores)
-            accepted = accepted | search.accepted
-            nodes = search.nodes
-            depth = torch.where(search.accepted, search.depth, depth)
-            visited_predictions = search.visited_predictions
-            visited_puzzles = search.visited_puzzles
-        return SearchResult(
-            accepted=accepted,
-            root_predictions=root_predictions,
-            final_predictions=final_predictions,
-            scores=final_scores,
+                root_predictions,
+            ),
+            scores=torch.where(search.accepted, search.scores, root_scores),
             root_scores=root_scores,
-            nodes=nodes,
-            depth=depth,
+            nodes=search.nodes,
+            depth=torch.where(accepted, 0, search.depth),
             scored=scored,
-            visited_predictions=visited_predictions,
-            visited_puzzles=visited_puzzles,
+            visited_predictions=search.visited_predictions,
+            visited_puzzles=search.visited_puzzles,
         )
 
     def _run_predicate(
@@ -440,50 +425,41 @@ class HpsSearch:
         root_predictions = root_logits.argmax(dim=-1)
         scored = torch.arange(batch_size, device=device) < valid_count
         accepted = accept_fn(root_predictions, media) & scored
-        final_predictions = root_predictions.clone()
-        nodes = torch.zeros(batch_size, dtype=torch.int64, device=device)
-        depth = torch.full((batch_size,), -1, dtype=torch.int64, device=device)
-        depth[accepted] = 0
-        active = ~accepted & scored
-        if bool(active.any()):
-            # The predicate engine's q-halt@8 early exit is part of its
-            # definition (false branches cost ~8 steps): hardwired here,
-            # independent of the learned-path early_exit_at_q8 knob.
-            found, grids, nodes, depth_search = run_pin_search_fast(
-                partial(
-                    segmented_rollout_rows,
-                    model,
-                    step_kwargs,
-                    cfg.max_act_steps,
-                    continue_threshold=0.0,
-                    early_exit_at_q8=True,
-                ),
-                media=media,
-                base_logits=root_logits,
-                active=active,
-                groups=sudoku_group_indices(SudokuSpec()).to(device),
-                depth=cfg.search_depth,
-                candidates=cfg.search_candidates,
-                cell_attempts=cfg.search_cell_attempts,
-                budget=cfg.search_budget,
-                max_rows=cfg.search_max_rows,
-                accept_fn=accept_fn,
-            )
-            final_predictions = torch.where(
-                found.unsqueeze(-1),
-                grids.to(final_predictions.dtype),
-                final_predictions,
-            )
-            accepted = accepted | found
-            depth = torch.where(found, depth_search, depth)
+        # The predicate engine's q-halt@8 early exit is part of its
+        # definition (false branches cost ~8 steps): hardwired here,
+        # independent of the learned-path early_exit_at_q8 knob.
+        found, grids, nodes, depth = run_pin_search_fast(
+            partial(
+                segmented_rollout_rows,
+                model,
+                step_kwargs,
+                cfg.max_act_steps,
+                continue_threshold=0.0,
+                early_exit_at_q8=True,
+            ),
+            media=media,
+            base_logits=root_logits,
+            active=~accepted & scored,
+            groups=sudoku_group_indices(SudokuSpec()).to(device),
+            depth=cfg.search_depth,
+            candidates=cfg.search_candidates,
+            cell_attempts=cfg.search_cell_attempts,
+            budget=cfg.search_budget,
+            max_rows=cfg.search_max_rows,
+            accept_fn=accept_fn,
+        )
         return SearchResult(
-            accepted=accepted,
+            accepted=accepted | found,
             root_predictions=root_predictions,
-            final_predictions=final_predictions,
+            final_predictions=torch.where(
+                found.unsqueeze(-1),
+                grids.to(root_predictions.dtype),
+                root_predictions,
+            ),
             scores=root_scores.clone(),
             root_scores=root_scores,
             nodes=nodes,
-            depth=depth,
+            depth=torch.where(accepted, 0, depth),
             scored=scored,
             visited_predictions=[],
             visited_puzzles=[],

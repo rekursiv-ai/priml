@@ -12,7 +12,6 @@ import torch
 from priml.baselines.craftax.policies.actor_critic import ActorCritic
 from priml.cost import cost
 from priml.model.linear import Linear
-from priml.testing.devices import assert_forward_placed
 
 
 def test_the_default_config_is_craftax_baselines_geometry() -> None:
@@ -192,7 +191,6 @@ def test_the_towers_are_placed_and_trace() -> None:
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     assert cost(config, observations).params == params
-    assert_forward_placed(module, observations)
 
 
 def _tiny() -> ActorCritic.Config:

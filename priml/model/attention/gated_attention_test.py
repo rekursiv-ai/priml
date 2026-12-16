@@ -557,7 +557,6 @@ def test_gated_attention_traces_and_places(bias: bool) -> None:
     x = torch.randn(2, 8, 16)
 
     assert cost(config, x).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, x)
 
 
 @pytest.mark.parametrize("seq_len", [1, 6])
@@ -711,7 +710,12 @@ def test_gated_attention_forward_forwards_positions_and_mask() -> None:
 
 
 def test_gated_attention_accepts_valid_cache_with_multiple_batch_axes() -> None:
-    cache = KVCache(torch.zeros(3, 4, 2, 6, 5), torch.zeros(3, 4, 2, 6, 5), length=0)
+    cache = KVCache(
+        k=torch.zeros(3, 4, 2, 6, 5),
+        v=torch.zeros(3, 4, 2, 6, 5),
+        length=0,
+        seen=0,
+    )
 
     _validate_cache_geometry(
         cache,
@@ -726,8 +730,18 @@ def test_gated_attention_rejects_cached_sequence_length_mismatch_with_batch_axes
 ):
     # _validate_cache_geometry intentionally rejects mismatched cache sequence lengths.
     caches = [
-        KVCache(torch.zeros(3, 4, 2, 3, 5), torch.zeros(3, 4, 2, 2, 5), length=0),
-        KVCache(torch.zeros(3, 4, 2, 2, 5), torch.zeros(3, 4, 2, 3, 5), length=0),
+        KVCache(
+            k=torch.zeros(3, 4, 2, 3, 5),
+            v=torch.zeros(3, 4, 2, 2, 5),
+            length=0,
+            seen=0,
+        ),
+        KVCache(
+            k=torch.zeros(3, 4, 2, 2, 5),
+            v=torch.zeros(3, 4, 2, 3, 5),
+            length=0,
+            seen=0,
+        ),
     ]
     for cache in caches:
         with pytest.raises(ValueError, match="cache batch, head, and feature geometry"):
@@ -754,7 +768,12 @@ def test_gated_attention_rejects_each_cache_geometry_mismatch(
     key_shape: tuple[int, ...],
     value_shape: tuple[int, ...],
 ) -> None:
-    cache = KVCache(torch.zeros(key_shape), torch.zeros(value_shape), length=0)
+    cache = KVCache(
+        k=torch.zeros(key_shape),
+        v=torch.zeros(value_shape),
+        length=0,
+        seen=0,
+    )
     with pytest.raises(
         ValueError,
         match=(

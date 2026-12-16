@@ -392,7 +392,6 @@ def test_value_gated_attention_traces_and_places() -> None:
     assert cost(config, x, keywords=keywords).params == sum(
         p.numel() for p in module.parameters()
     )
-    assert_forward_placed(module, x, _run_gated)
 
 
 @pytest.mark.parametrize("window", [-1, 1])

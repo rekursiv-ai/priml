@@ -18,7 +18,6 @@ from priml.model.conditioning import (
     TimestepEmbedder,
 )
 from priml.model.linear import Linear
-from priml.testing.devices import assert_forward_placed
 
 
 def test_timestep_embedder_features_and_forward() -> None:
@@ -38,7 +37,6 @@ def test_timestep_embedder_traces_and_places_its_forward() -> None:
     times = torch.tensor([0.2, 0.4, 0.6], requires_grad=True)
     module = config.make()
     assert cost(config, times).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, times)
 
 
 def test_timestep_embedder_accepts_custom_activation() -> None:
@@ -115,7 +113,6 @@ def test_label_embedder_traces_and_places_its_forward(dropout: float) -> None:
     labels = torch.tensor([1, 3, 4])
     module = config.make()
     assert cost(config, labels).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, labels)
 
 
 @pytest.mark.parametrize(
@@ -294,7 +291,6 @@ def test_category_slot_film_traces_and_places_its_forward() -> None:
     )
     module = config.make()
     assert cost(config, *inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs)
 
 
 def test_sigmoid_residual_gate_resets_with_bias_two_and_open_probability() -> None:
@@ -314,7 +310,6 @@ def test_sigmoid_residual_gate_traces_and_places_its_forward() -> None:
     task = torch.randn(3, 4, requires_grad=True)
     module = config.make()
     assert cost(config, task).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, task)
 
 
 if __name__ == "__main__":

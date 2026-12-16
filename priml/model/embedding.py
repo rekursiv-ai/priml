@@ -297,9 +297,30 @@ def multi_hot_forward(
       features: ``[..., num_cells * width + scalars]`` in the table's dtype.
 
     """
-    if input.is_cuda and weight.dtype == torch.bfloat16:
+    if _forward_runs_triton(input, weight):
         return multi_hot_forward_triton(input, weight, offsets, num_cells)
     return multi_hot_forward_torch(input, weight, offsets, num_cells)
+
+
+def _forward_runs_triton(input: Tensor, weight: Tensor) -> bool:
+    """Whether the forward launches Triton: a CUDA input and a bf16 table."""
+    return input.is_cuda and weight.dtype == torch.bfloat16
+
+
+# The kernels unroll eight fields over rows a power of two of at least 16 lanes.
+def _backward_runs_triton(
+    input: Tensor,
+    weight: Tensor,
+    field_offsets: Sequence[int],
+) -> bool:
+    """Whether the backward launches Triton: the forward's case, in its kernels' layout."""
+    width = weight.shape[1]
+    return (
+        _forward_runs_triton(input, weight)
+        and len(field_offsets) == 8
+        and width >= 16
+        and _power_of_two(width) == width
+    )
 
 
 def multi_hot_forward_torch(
@@ -422,14 +443,7 @@ def multi_hot_backward(
       grad_weight: The table's, ``[rows, width]`` in its dtype.
 
     """
-    width = weight.shape[1]
-    if (
-        input.is_cuda
-        and weight.dtype == torch.bfloat16
-        and len(field_offsets) == 8
-        and width >= 16
-        and _power_of_two(width) == width
-    ):
+    if _backward_runs_triton(input, weight, field_offsets):
         return multi_hot_backward_triton(
             input,
             grad_output,
@@ -498,7 +512,10 @@ def multi_hot_backward_triton(
 ) -> Tensor:
     """Return the table's gradient as exact int8 tensor-core products.
 
-    Every program owns a share of the ``(row, cell)`` pairs. Per tile of
+    A CUDA device runs two programs per multiprocessor; any other device, such
+    as Triton's interpreter on the host, runs two. Either way a program holds
+    fewer than ``2^31 / 128`` pairs. Every program owns a share of the
+    ``(row, cell)`` pairs. Per tile of
     pairs and per field, ``hits[value, pair]`` is 1 where the pair's id is
     ``value``, and each pair's fixed-point contributions are split into a
     balanced low digit in ``[-128, 127]`` and the rest; ``hits @ digit`` is
@@ -540,11 +557,8 @@ def multi_hot_backward_triton(
     grad = grad_output.reshape(-1, grad_output.shape[-1]).contiguous()
     pairs = observations.shape[0] * num_cells
     tile = 128
-    # A program's int32 low-digit sums stay exact below 2^31 / 128 pairs.
-    programs = max(
-        2 * torch.cuda.get_device_properties(grad.device).multi_processor_count,
-        -(-pairs // (2**31 // 128)),
-    )
+    programs = _backward_programs(pairs, grad.device)
+    vocab_first, vocab_rest = _vocab_blocks(sizes)
     partials = torch.zeros(
         programs,
         rows * width,
@@ -562,8 +576,8 @@ def multi_hot_backward_triton(
         num_cells=num_cells,
         width=width,
         tile=tile,
-        vocab_first=_power_of_two(max(sizes[0], 16)),
-        vocab_rest=_power_of_two(max(*sizes[1:], 16)),
+        vocab_first=vocab_first,
+        vocab_rest=vocab_rest,
         num_warps=4,
     )
     output = torch.empty(weight.shape, dtype=weight.dtype, device=grad.device)
@@ -589,6 +603,22 @@ class _LookupContext(Protocol):
     saved_tensors: tuple[Tensor, ...]
 
     def save_for_backward(self, *tensors: Tensor) -> None: ...
+
+
+def _backward_programs(pairs: int, device: torch.device) -> int:
+    """Return the backward's program count: two per multiprocessor, or more if needed."""
+    processors = (
+        torch.cuda.get_device_properties(device).multi_processor_count
+        if device.type == "cuda"
+        else 1
+    )
+    # A program's int32 low-digit sums stay exact below 2^31 / 128 pairs.
+    return max(2 * processors, -(-pairs // (2**31 // 128)))
+
+
+def _vocab_blocks(sizes: Sequence[int]) -> tuple[int, int]:
+    """Return the first field's and the other fields' vocabulary blocks, each 16+."""
+    return _power_of_two(max(sizes[0], 16)), _power_of_two(max(*sizes[1:], 16))
 
 
 def _power_of_two(n: int) -> int:

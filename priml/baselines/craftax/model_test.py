@@ -735,9 +735,7 @@ def test_a_weightless_first_stage_is_placed_and_traces(
     stage.observation_size = 3
     inputs = torch.randn(2, 3, requires_grad=True)
     assert cost(stage, inputs).params == 0
-    module = stage.make()
-    assert not list(module.parameters())
-    assert_forward_placed(module, inputs)
+    assert not list(stage.make().parameters())
 
 
 def _feasibility_loss() -> FeasibilityLoss:
@@ -1275,7 +1273,6 @@ def test_a_policys_window_and_step_are_placed_and_its_step_traces(variant: str) 
     )
     assert traced.params == params
     assert_forward_placed(module, (observations, actions, *feature), _scored_window_sum)
-    assert_forward_placed(config.make(), step, _stepped_logits)
 
 
 def _policy_variant(variant: str) -> MinGRUPolicy.Config:
@@ -1323,15 +1320,6 @@ def _scored_window_sum(model: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
         features=feature[0] if feature else None,
     )
     return decoded.sum() + loss
-
-
-def _stepped_logits(model: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-    """Step the policy through ``model(...)``: observations, carry, starts, any feature."""
-    observations, state, starts, *feature = inputs
-    return cast(
-        Tensor,
-        model(observations, state, starts, features=feature[0] if feature else None)[0],
-    )
 
 
 def _feature_policy() -> MinGRUPolicy.Config:

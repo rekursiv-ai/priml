@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import math
+import operator
 import re
 import time
 
@@ -30,6 +31,7 @@ from priml.baselines.oscillator.benchmark import (
 from priml.baselines.oscillator.data import ForecastData, Windows
 from priml.baselines.oscillator.mechanisms import SystemFamily
 from priml.baselines.oscillator.summary import BenchmarkSummary, RunSpec
+from priml.lib.files.atomic import write_atomically
 from priml.paths import validated_output_path
 
 
@@ -557,11 +559,11 @@ class BenchmarkSuite:
                 "error": error,
                 "result": result,
             }
-            temporary = destination.with_suffix(".json.tmp")
-            temporary.write_text(
-                json.dumps(to_plain(record, target=BenchmarkRun), indent=2) + "\n",
+            text = json.dumps(to_plain(record, target=BenchmarkRun), indent=2) + "\n"
+            write_atomically(
+                destination,
+                write=operator.methodcaller("write", text.encode()),
             )
-            temporary.replace(destination)
             records.append(record)
             logging.getLogger(__name__).info(
                 "%s %s %s",

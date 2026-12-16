@@ -35,7 +35,6 @@ from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3 import Qwen3, remap_hf_state_dict
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_tensor_golden_part, mismatches
 
 
@@ -212,7 +211,6 @@ def test_qwen_rms_norm_traces_and_stays_on_its_input_device() -> None:
     inputs = torch.randn(2, 4, 3, requires_grad=True)
     module = config.make()
     assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs)
 
 
 def test_unweighted_qwen_norm_keeps_dtype_and_dtype_default_epsilon() -> None:

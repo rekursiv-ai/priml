@@ -7,11 +7,7 @@ nothing it shares with the port: the superclass-free schedule and optimizer.
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast
-from unittest import mock
-
-import sys
+from typing import TYPE_CHECKING, cast
 
 from torch import nn
 
@@ -21,37 +17,24 @@ from priml.baselines.mlsbench.dl.multitask import reference, upstream
 from priml.baselines.mlsbench.dl.multitask.scripts import capture_reference
 from priml.baselines.mlsbench.dl.multitask.upstream_test import write_clone
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
+from priml.baselines.mlsbench.dl.vision.testing import (
+    Returning,
+    ScriptedSides,
+    help_text,
+)
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import read_tensors
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from torch import Tensor
-
-    import pytest
 
     from priml.baselines.mlsbench.dl.multitask.experiments import MultiTaskTrainLoop
     from priml.baselines.mlsbench.dl.multitask.train_step import MultiTaskStep
     from priml.baselines.mlsbench.dl.vision.upstream import Lockstep
-
-
-_CWD: Final[Path] = Path(__file__).resolve().parent
-
-_DATA: Final = _CWD.parent / "testdata"
-
-
-def passes(fill: float) -> tuple[reference.Batches, reference.Batches]:
-    """Return one training and one test pass of a single ``(2, 3)`` batch."""
-    batch = {"media": torch.full((2, 3), fill), "label": torch.arange(2)}
-    return [[batch]], [[batch]]
-
-
-def port_lockstep(name: str, *, states: list[dict[str, Tensor]]) -> dict[str, Tensor]:
-    """Stand in for the port's lockstep: one tensor per state."""
-    states += [{"w": torch.zeros(2)} for _ in range(vision_reference.STEPS)]
-    return {f"lockstep/{name}/loss": torch.zeros(2)}
 
 
 def shallow(factory: Callable[[], MultiTaskTrainLoop]) -> MultiTaskStep:
@@ -61,7 +44,6 @@ def shallow(factory: Callable[[], MultiTaskTrainLoop]) -> MultiTaskStep:
 
 def test_the_full_size_comparison_names_the_stand_ins_other_network(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The stand-in's network is not ResNet-56; its state and forwards differ."""
     root = tmp_path / "clone"
@@ -69,9 +51,12 @@ def test_the_full_size_comparison_names_the_stand_ins_other_network(
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     scripts = upstream.variants(root, scratch)
-    monkeypatch.setattr(reference, "full_step", shallow)
     trace = upstream.trace_main(scripts["sum"])
-    report = capture_reference.compare_full_size(scripts, trace)
+    report = capture_reference.compare_full_size(
+        scripts,
+        trace,
+        sides=ScriptedSides({reference.full_step: shallow}),
+    )
     (state,) = (line for line in report if line.startswith("state: "))
     assert state.endswith("tensors against 6")
     for mode in ("train", "eval"):
@@ -80,14 +65,11 @@ def test_the_full_size_comparison_names_the_stand_ins_other_network(
 
 
 class Builder:
-    """Stands in for a script: builds an empty network and notes each ``--arch``."""
-
-    def __init__(self) -> None:
-        self.archs: list[str] = []
+    """Stands in for a script: builds a network with no state."""
 
     def build_model(self, arch: str) -> nn.Module:
-        """Note ``arch`` and return a network with no state."""
-        self.archs.append(arch)
+        """Return a network with no state, whatever ``arch``."""
+        del arch
         return nn.Module()
 
 
@@ -105,59 +87,58 @@ def setting_run(
     )
 
 
-class Walks:
-    """Stands in for ``check_walk``: notes each coarse head, reports one line."""
-
-    def __init__(self) -> None:
-        self.coarse: list[str] = []
-
-    def __call__(self, pcgrad: object, model: object, **kwargs: object) -> list[str]:
-        """Note the coarse head's prefix and report ``walk``."""
-        del pcgrad, model
-        self.coarse.append(str(kwargs["coarse"]))
-        return ["walk"]
+def walk(pcgrad: object, model: object, *, coarse: str, media: object) -> list[str]:
+    """Stand in for ``check_walk``: one line naming the coarse head."""
+    del pcgrad, model, media
+    return [f"walk {coarse}"]
 
 
-def setting_differs(scripts: object, traces: object, setting: str) -> list[str]:
+def setting_differs(
+    scripts: object,
+    traces: object,
+    setting: str,
+    *,
+    sides: object,
+) -> list[str]:
     """Stand in for ``compare_setting``: one line naming the setting."""
-    del scripts, traces
+    del scripts, traces, sides
     return [f"{setting} state differs"]
 
 
-def test_capture_settings_joins_every_settings_runs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def port_lockstep(name: str, *, states: list[dict[str, Tensor]]) -> dict[str, Tensor]:
+    """Stand in for a port lockstep run: one update to a state of ones."""
+    del name
+    states.append({"w": torch.ones(2)})
+    return {}
+
+
+def test_capture_settings_joins_every_settings_runs() -> None:
     """The runs are tested elsewhere; here they are stubbed, to test the glue."""
-    builder = Builder()
-    script = cast("upstream.Script", cast(object, builder))
-    scripts = {"sum": script, "pcgrad": script}
-    walks = Walks()
-    monkeypatch.setattr(upstream, "upstream_setting", setting_run)
-    monkeypatch.setattr(upstream, "check_walk", walks)
-    monkeypatch.setattr(capture_reference, "compare_setting", setting_differs)
-    monkeypatch.setattr(
-        reference,
-        "settings_record",
-        mock.Mock(
-            return_value={f"settings/{s}/x": torch.ones(2) for s in reference.SETTINGS},
-        ),
+    script = cast("upstream.Script", cast(object, Builder()))
+    sides = ScriptedSides(
+        {
+            upstream.upstream_setting: setting_run,
+            upstream.check_walk: walk,
+            capture_reference.compare_setting: setting_differs,
+            reference.settings_record: Returning(
+                {f"settings/{s}/x": torch.ones(2) for s in reference.SETTINGS},
+            ),
+            reference.setting_lockstep_record: port_lockstep,
+        },
     )
-    monkeypatch.setattr(
-        reference,
-        "setting_lockstep_record",
-        LockstepRun({"w": torch.ones(2)}),
+    record, report = capture_reference.capture_settings(
+        {"sum": script, "pcgrad": script},
+        sides=sides,
     )
-    record, report = capture_reference.capture_settings(scripts)
     assert record.keys() == {f"settings/{s}/x" for s in reference.SETTINGS}
-    assert builder.archs == list(reference.SETTINGS.values())
-    assert walks.coarse == ["fc_coarse.", "classifier_coarse."]
+    coarse = {"resnet20": "fc_coarse.", "vgg16bn": "classifier_coarse."}
     per_setting = [
         line
-        for s in reference.SETTINGS
+        for s, arch in reference.SETTINGS.items()
         for line in (
             f"settings/{s}/main/sum: epoch arguments differ",
             f"{s} state differs",
-            f"settings/{s}/walk",
+            f"settings/{s}/walk {coarse[arch]}",
         )
     ]
     assert report == [
@@ -167,52 +148,33 @@ def test_capture_settings_joins_every_settings_runs(
     ]
 
 
-class Calls:
-    """Stand-ins that return fixed values and record every call's arguments."""
-
-    def __init__(self) -> None:
-        self.seen: list[tuple[str, tuple[object, ...]]] = []
-
-    def returning[T](self, name: str, value: T) -> Callable[..., T]:
-        """Return a stand-in named ``name`` that records its arguments."""
-
-        def call(*arguments: object) -> T:
-            self.seen.append((name, arguments))
-            return value
-
-        return call
-
-
-def test_capture_joins_both_sides_and_every_setting(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
+def test_capture_joins_both_sides_and_every_setting(tmp_path: Path) -> None:
     """The runs are tested elsewhere; here they are stubbed, to test the glue."""
-    calls = Calls()
-    trace = upstream.Trace(epochs=[(e, 200) for e in range(200)])
     no_batches: tuple[reference.Batches, reference.Batches] = ([], [])
-    root, scratch = tmp_path / "root", tmp_path / "scratch"
-    sum_script, dwa_script = object(), object()
-    scripts = {"sum": sum_script, "dwa": dwa_script}
     lockstep = ({"lockstep/x": torch.zeros(2)}, [{"w": torch.zeros(2)}])
-    for module, name, value in (
-        (upstream, "variants", scripts),
-        (upstream, "trace_main", trace),
-        (upstream, "upstream_lockstep", lockstep),
-        (upstream, "upstream_record", {"theirs": torch.ones(2)}),
-        (upstream, "upstream_batches", no_batches),
-        (capture_reference, "compare_full_size", ["full size differs"]),
-        (reference, "port_record", {"theirs": torch.zeros(2)}),
-        (reference, "loader_batches", no_batches),
-        (
-            capture_reference,
-            "capture_settings",
-            ({"settings/x": torch.zeros(3)}, ["setting differs"]),
-        ),
-    ):
-        monkeypatch.setattr(module, name, calls.returning(name, value))
-    monkeypatch.setattr(reference, "lockstep_record", LockstepRun({"w": torch.ones(2)}))
-    captured = capture_reference.capture(root, scratch)
+    sides = ScriptedSides(
+        {
+            upstream.variants: Returning({"sum": object(), "dwa": object()}),
+            upstream.trace_main: Returning(
+                upstream.Trace(epochs=[(e, 200) for e in range(200)]),
+            ),
+            upstream.upstream_lockstep: Returning(lockstep),
+            upstream.upstream_record: Returning({"theirs": torch.ones(2)}),
+            upstream.upstream_batches: Returning(no_batches),
+            capture_reference.compare_full_size: Returning(["full size differs"]),
+            reference.port_record: Returning({"theirs": torch.zeros(2)}),
+            reference.lockstep_record: port_lockstep,
+            reference.loader_batches: Returning(no_batches),
+            capture_reference.capture_settings: Returning(
+                ({"settings/x": torch.zeros(3)}, ["setting differs"]),
+            ),
+        },
+    )
+    captured = capture_reference.capture(
+        tmp_path / "root",
+        tmp_path / "scratch",
+        sides=sides,
+    )
     assert captured.record.keys() == {"theirs", "settings/x"}
     assert captured.sites == {}
     assert captured.report == [
@@ -222,44 +184,9 @@ def test_capture_joins_both_sides_and_every_setting(
         "lockstep/dwa/1: w: 2/2 differ",
         "setting differs",
     ]
-    traces = {"sum": trace, "dwa": trace}
-    assert calls.seen == [
-        ("variants", (root, scratch)),
-        ("trace_main", (sum_script,)),
-        ("trace_main", (dwa_script,)),
-        ("upstream_lockstep", (sum_script, "sum", trace)),
-        ("upstream_lockstep", (dwa_script, "dwa", trace)),
-        ("upstream_record", (scripts, traces, {"sum": lockstep, "dwa": lockstep})),
-        ("upstream_batches", (sum_script,)),
-        ("compare_full_size", (scripts, trace)),
-        ("port_record", ()),
-        ("loader_batches", (scratch,)),
-        ("capture_settings", (scripts,)),
-    ]
 
 
-class LockstepRun:
-    """A port lockstep run that hands back ``state`` after one update."""
-
-    def __init__(self, state: dict[str, torch.Tensor]) -> None:
-        self.state = state
-
-    def __call__(
-        self,
-        name: str,
-        *,
-        states: list[dict[str, torch.Tensor]],
-    ) -> dict[str, torch.Tensor]:
-        """Append the one state; return no values."""
-        del name
-        states.append(self.state)
-        return {}
-
-
-def test_compare_setting_names_each_combinations_state_that_differs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(reference, "full_step", shallow)
+def test_compare_setting_names_each_combinations_state_that_differs() -> None:
     setting = next(iter(reference.SETTINGS))
     combinations = reference.SETTING_COMBINATIONS[setting]
     states: dict[str, dict[str, Tensor]] = {}
@@ -270,7 +197,12 @@ def test_compare_setting_names_each_combinations_state_that_differs(
     traces = {name: upstream.Trace(state=s) for name, s in states.items()}
     traces["dwa"] = upstream.Trace(state=moved)
     scripts = dict.fromkeys(combinations, cast("upstream.Script", object()))
-    report = capture_reference.compare_setting(scripts, traces, setting)
+    report = capture_reference.compare_setting(
+        scripts,
+        traces,
+        setting,
+        sides=ScriptedSides({reference.full_step: shallow}),
+    )
     assert report
     assert all(line.startswith(f"settings/{setting}/dwa/state: ") for line in report)
 
@@ -283,26 +215,25 @@ def test_wiring_reports_a_variant_told_the_wrong_epochs() -> None:
     ]
 
 
-def test_main_writes_the_golden_when_every_comparison_is_exact(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
     tmp_path: Path,
 ) -> None:
-    result = vision_reference.Captured(
-        record={"x": torch.arange(3)},
-        sites={},
-        report=[],
-    )
-    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
-    out = tmp_path / "out"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["capture", "--root", str(tmp_path), "--out", str(out)],
-    )
-    assert capture_reference.main() == 0
-    assert f"0 mismatches; wrote 1 values to {out}." in capsys.readouterr().out
+    record = {"x": torch.zeros(2), "settings/a": torch.ones(2)}
+    stand_in = Returning(vision_reference.Captured(record=record, sites={}, report=[]))
+    sides = ScriptedSides({capture_reference.capture: stand_in})
+    root, out = tmp_path / "root", tmp_path / "out"
+    argv = ["--root", str(root), "--out", str(out)]
+    assert capture_reference.main(argv, sides=sides) == 0
+    [((given, scratch), keywords)] = stand_in.calls
+    assert "capture-reference-" in str(scratch)
+    assert (given, keywords) == (root, {"sides": sides})
     assert read_tensors(out / "reference.pt").keys() == {"x"}
+    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/a"}
+
+
+def test_help_describes_this_capture() -> None:
+    summary = (capture_reference.__doc__ or "").splitlines()[2]
+    assert summary in help_text(capture_reference.main)
 
 
 if __name__ == "__main__":

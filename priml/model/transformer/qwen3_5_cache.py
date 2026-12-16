@@ -95,13 +95,12 @@ def cache_from_state_dict(state: object) -> dict[DepthIndex, object]:
             length = _integer(layer, name="length")
             seen = _integer(layer, name="seen")
             _validate_kv_cache(k=k, v=v, length=length, seen=seen)
-            restored = KVCache(
+            cache[key] = KVCache(
                 k=k.detach().clone(),
                 v=v.detach().clone(),
                 length=length,
+                seen=seen,
             )
-            restored.seen = seen
-            cache[key] = restored
         elif kind == "linear_attention":
             tensors: dict[str, Tensor] = {}
             for name, value in layer.items():

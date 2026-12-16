@@ -95,22 +95,13 @@ def test_batchnorm_parameters_escape_weight_decay() -> None:
     )
 
 
-def test_init_builds_the_loss_scaler_and_goes_channels_last(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    built: list[tuple[str, float, bool]] = []
-    scaler_type = torch.amp.GradScaler
-
-    def scaler(device: str, *, init_scale: float, enabled: bool) -> object:
-        built.append((device, init_scale, enabled))
-        return scaler_type(device, init_scale=init_scale, enabled=enabled)
-
-    monkeypatch.setattr(torch.amp, "GradScaler", scaler)
+def test_init_builds_the_loss_scaler_and_goes_channels_last() -> None:
     config = tiny_step()
     config.dtype_autocast = torch.float16
     config.loss_scale_init = 8.0
     step = config.make()
-    assert built == [("cpu", 8.0, True)]
+    assert step.scaler.is_enabled()
+    assert step.scaler.get_scale() == 8.0
     model = step.model
     assert isinstance(model, TorchvisionResNet)
     weight = model.net.get_submodule("conv1").get_parameter("weight")

@@ -27,7 +27,6 @@ from priml.model.norm import (
     RMSNorm,
 )
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -76,7 +75,6 @@ def test_channel_norm_preserves_exact_nchw_permutation_and_complete_gradients(
     assert cost(config, value.clone().requires_grad_()).params == (
         3 + 3 if affine else 0
     )
-    assert_forward_placed(config.make(), value.clone().requires_grad_())
 
 
 def test_rmsnorm():
@@ -656,7 +654,6 @@ def test_norm_traces_and_follows_its_input_device(
     module.train()
     value = build_input()
     assert cost(config, value).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, value)
 
 
 def test_batch_renorm_runs_in_the_batch_dtype() -> None:

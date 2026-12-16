@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from unittest.mock import Mock
 
 from torch import Tensor
 
 import pytest
 import torch
 
-from priml.baselines.sudoku import views
 from priml.baselines.sudoku.views import (
     IDENTITY_DIGITS,
     NINE_VIEWS,
@@ -50,7 +48,6 @@ def test_a_view_relabels_digits_and_passes_other_tokens_through(
 
 @pytest.mark.parametrize("method", [View.apply, View.invert])
 def test_a_transpose_only_view_moves_positions_on_the_grid_device(
-    monkeypatch: pytest.MonkeyPatch,
     method: Callable[[View, Tensor], Tensor],
 ) -> None:
     transpose = View("transpose", IDENTITY_DIGITS, True)
@@ -58,11 +55,8 @@ def test_a_transpose_only_view_moves_positions_on_the_grid_device(
     out = method(transpose, grid)
     # The 9x9 board is square: `_position_index` transposes it in place.
     assert torch.equal(out, grid.reshape(2, 9, 9).transpose(1, 2).reshape(2, 81))
-    position_index = Mock(wraps=views._position_index)
-    monkeypatch.setattr(views, "_position_index", position_index)
     meta = grid.to("meta")
     assert method(transpose, meta).device == meta.device
-    assert position_index.call_args.kwargs["device"] == meta.device
 
 
 def test_view_validation_rejects_a_non_permutation() -> None:

@@ -1433,12 +1433,6 @@ def test_multi_stream_traces_and_places(explicit: bool) -> None:
 
     assert cost(config, list(xs)).params == sum(p.numel() for p in module.parameters())
 
-    def run(module: nn.Module, xs: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(module, MultiStreamAttention)
-        return torch.stack([y.sum() for y in module(list(xs))]).sum()
-
-    assert_forward_placed(module, xs, run)
-
 
 @pytest.mark.parametrize("seq_len", [1, 8])
 def test_multi_stream_cached_step_is_placed(seq_len: int) -> None:

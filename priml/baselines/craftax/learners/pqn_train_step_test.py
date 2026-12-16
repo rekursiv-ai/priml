@@ -248,24 +248,15 @@ def test_each_pass_visits_every_minibatch() -> None:
         assert stepped.call_count == 2 * 2
 
 
-def test_the_minibatches_index_on_the_steps_device(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    with _step() as step:
-        rollout = step.collect()
-        seen: list[torch.device] = []
-        last = (torch.tensor(1.0), torch.zeros(2, 3, ACTIONS), torch.tensor(2.0))
-
-        def learn(rollout: QRollout, trajectories: Tensor) -> tuple[Tensor, ...]:
-            del rollout
-            seen.append(trajectories.device)
-            return last
-
-        monkeypatch.setattr(step, "_learn", learn)
-        step.device = torch.device("meta")
-        loss, q_values, metrics = step._optimize(rollout)
-    assert seen == [torch.device("meta")] * (2 * 2)
-    assert (loss, q_values, metrics["grad_norm"]) == last
+def test_the_minibatches_index_on_the_steps_device() -> None:
+    config = _config()
+    config.parallelism.device = "meta"
+    with _step(config) as step:
+        minibatches = step._minibatches()
+    assert (minibatches.device, minibatches.shape) == (
+        torch.device("meta"),
+        (2 * 2, ENVS // 2),
+    )
 
 
 def test_a_step_changes_the_network() -> None:

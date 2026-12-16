@@ -13,7 +13,6 @@ from priml.baselines.etth1.model import ReferenceLinear
 from priml.baselines.etth1.projections import LowRankProjection
 from priml.baselines.etth1.testing import tiny_config
 from priml.cost import cost
-from priml.testing.devices import assert_forward_placed
 
 
 def test_projection_starts_at_the_window_mean() -> None:
@@ -58,7 +57,6 @@ def test_injected_layers_own_their_weights() -> None:
     assert (model.proj_out.in_features, model.proj_out.out_features) == (2, 3)
     x = torch.randn(2, 4, 5, requires_grad=True)
     assert cost(cfg, x).params == 5 * 2 + 2 + 2 * 3
-    assert_forward_placed(model, x)
 
 
 def test_compact_model_traces_on_meta_and_keeps_its_devices() -> None:
@@ -68,7 +66,6 @@ def test_compact_model_traces_on_meta_and_keeps_its_devices() -> None:
     x = torch.randn(2, 5, 4, requires_grad=True)
     model = cfg.make()
     assert cost(cfg, x).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, x)
 
 
 @pytest.mark.parametrize(

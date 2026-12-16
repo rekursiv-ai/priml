@@ -20,7 +20,6 @@ from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.residual_mix import ResidualMix
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -61,15 +60,10 @@ def test_residual_mix_bfb() -> None:
 
 
 def test_residual_mix_is_placed_and_traces() -> None:
-    def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(module, ResidualMix)
-        return module(inputs[0], original=inputs[1], layer=1)
-
     config = ResidualMix.Config(num_layers=5)
     module = config.make()
     x = torch.randn(2, 3, 4, requires_grad=True)
     original = torch.randn(2, 3, 4, requires_grad=True)
-    assert_forward_placed(module, (x, original), run)
     traced = cost(config, x, keywords={"original": original, "layer": 1})
     assert traced.params == sum(p.numel() for p in module.parameters())
 

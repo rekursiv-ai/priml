@@ -19,13 +19,10 @@ included: a new field changes the identity even when it changes no byte, and
 from __future__ import annotations
 
 from dataclasses import fields, is_dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, cast
 
 import hashlib
 import json
-import os
-import tempfile
 import types
 
 from configgle import Makeable
@@ -35,13 +32,14 @@ from treekle import from_plain, json_loads
 import numpy as np
 import torch
 
+from priml.lib.files.atomic import write_atomically
 from priml.model.ae.checkpoint import CheckpointFile
 from priml.model.ae.custom_types import Autoencoder
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
-    from typing import BinaryIO
+    from collections.abc import Mapping
+    from pathlib import Path
 
     from numpy.typing import NDArray
     from torch import Tensor
@@ -90,31 +88,6 @@ class AutoencoderConfig(Makeable[Autoencoder], Protocol):
 
 class CorpusMismatchError(ValueError):
     """A corpus on disk does not match what the experiment or preparer declares."""
-
-
-def write_atomically(path: Path, write: Callable[[BinaryIO], object]) -> None:
-    """Write a file through a private sibling renamed into place.
-
-    An interrupted write leaves the old file or none, never a partial one, and
-    two processes writing one path never share a staging file.
-
-    Args:
-      path: Destination; its directory must exist.
-      write: Writes the content to the open binary stream it is given.
-
-    """
-    descriptor, staging = tempfile.mkstemp(
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        suffix=".partial",
-    )
-    staged = Path(staging)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            write(stream)
-        staged.replace(path)
-    finally:
-        staged.unlink(missing_ok=True)
 
 
 def save_stored(path: Path, stored: Tensor) -> None:

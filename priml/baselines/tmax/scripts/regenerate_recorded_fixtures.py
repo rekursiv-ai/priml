@@ -42,6 +42,7 @@ read zstd archives. The repository environment uses Python 3.14.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Protocol, cast
 from urllib import request
@@ -63,15 +64,34 @@ ARCHIVE_URL: Final = (
     "rollouts/archives/swerl_qwen35_9b_fp32lm_dppo_g32__42__1779685677/"
     "rollouts/rollouts.tar.zst.part-000"
 )
-ARCHIVE_SHA256: Final = (
-    "597f4f36ab78ff13d6917445eb1cd2f5ad4c219ff7b987de2110a59ac86b8632"
-)
-SHARD_RECORDS: Final = 1024
-GROUP_SIZE: Final = 32
-RECORDED_KEY: Final = (91, 216, 6)
 SOURCE_NOTE: Final = (
     "https://huggingface.co/allenai/tmax-9b "
     "rollouts/archives/swerl_qwen35_9b_fp32lm_dppo_g32__42__1779685677"
+)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Pin:
+    """The archive the fixtures come from, and the shape its shard must have."""
+
+    archive_sha256: str
+    """SHA-256 of the whole archive."""
+
+    shard_records: int
+    """Records in the archive's one JSONL shard."""
+
+    group_size: int
+    """Samples per prompt in each training update."""
+
+    recorded_key: tuple[int, int, int]
+    """``(step, sample_idx, prompt_idx)`` of the record kept whole."""
+
+
+PIN: Final = Pin(
+    archive_sha256="597f4f36ab78ff13d6917445eb1cd2f5ad4c219ff7b987de2110a59ac86b8632",
+    shard_records=1024,
+    group_size=32,
+    recorded_key=(91, 216, 6),
 )
 
 
@@ -87,23 +107,40 @@ def main() -> int:
     )
     _add_arguments(parser)
     flags = cast("_Flags", parser.parse_args())
-    archive = _archive(flags.archive)
+    return regenerate(_archive(flags.archive), flags.fixtures, write=flags.write)
 
-    _verify_sha256(archive)
+
+def regenerate(archive: Path, fixtures: Path, *, write: bool, pin: Pin = PIN) -> int:
+    """Rebuild both recorded fixtures from ``archive`` and compare or rewrite them.
+
+    Args:
+      archive: The rollout archive ``pin`` names.
+      fixtures: Directory holding the two recorded fixtures.
+      write: Rewrite a fixture that differs instead of failing.
+      pin: The archive's digest and its shard's shape.
+
+    Returns:
+      exit_code: Zero when both fixtures match or were rewritten.
+
+    Raises:
+      SystemExit: A fixture differs and ``write`` is off.
+
+    """
+    _verify_sha256(archive, sha256=pin.archive_sha256)
     lines = _shard_lines(archive)
-    if len(lines) != SHARD_RECORDS:
-        raise ValueError(f"Expected {SHARD_RECORDS} records, found {len(lines)}.")
+    if len(lines) != pin.shard_records:
+        raise ValueError(f"Expected {pin.shard_records} records, found {len(lines)}.")
     records = [_record(line) for line in lines]
 
     ok_line = _check_or_write(
-        flags.fixtures / "recorded_rollout.jsonl.gz",
-        _recorded_line(lines, records) + b"\n",
-        write=flags.write,
+        fixtures / "recorded_rollout.jsonl.gz",
+        _recorded_line(lines, records, key=pin.recorded_key) + b"\n",
+        write=write,
     )
     ok_advantages = _check_or_write(
-        flags.fixtures / "recorded_advantages.json",
-        _advantages_bytes(records),
-        write=flags.write,
+        fixtures / "recorded_advantages.json",
+        _advantages_bytes(records, pin=pin),
+        write=write,
     )
     if not (ok_line and ok_advantages):
         raise SystemExit(1)
@@ -149,11 +186,11 @@ def _archive(explicit: Path | None) -> Path:
     return cache
 
 
-def _verify_sha256(archive: Path) -> None:
+def _verify_sha256(archive: Path, *, sha256: str) -> None:
     """Fail unless the archive matches the pinned sha256."""
     with archive.open("rb") as stream:
         digest = hashlib.file_digest(stream, hashlib.sha256).hexdigest()
-    if digest != ARCHIVE_SHA256:
+    if digest != sha256:
         raise ValueError(f"{archive} is not the pinned archive: {digest}")
 
 
@@ -186,7 +223,12 @@ def _int(record: dict[str, object], key: str) -> int:
     return value
 
 
-def _recorded_line(lines: list[bytes], records: list[dict[str, object]]) -> bytes:
+def _recorded_line(
+    lines: list[bytes],
+    records: list[dict[str, object]],
+    *,
+    key: tuple[int, int, int],
+) -> bytes:
     """Return the raw line of the pinned (step, sample_idx, prompt_idx) record."""
     indexes = [
         index
@@ -196,16 +238,16 @@ def _recorded_line(lines: list[bytes], records: list[dict[str, object]]) -> byte
             _int(record, "sample_idx"),
             _int(record, "prompt_idx"),
         )
-        == RECORDED_KEY
+        == key
     ]
     if len(indexes) != 1:
         raise LookupError(
-            f"Expected exactly one record at {RECORDED_KEY}, found {len(indexes)}.",
+            f"Expected exactly one record at {key}, found {len(indexes)}.",
         )
     return lines[indexes[0]]
 
 
-def _advantages_bytes(records: list[dict[str, object]]) -> bytes:
+def _advantages_bytes(records: list[dict[str, object]], *, pin: Pin) -> bytes:
     """Rebuild the grouped published rewards and advantages, compact JSON."""
     groups: dict[tuple[int, int], list[dict[str, object]]] = {}
     for record in records:
@@ -218,9 +260,9 @@ def _advantages_bytes(records: list[dict[str, object]]) -> bytes:
     for key in sorted(groups):
         members = groups[key]
         sample_ids = [_int(member, "sample_idx") for member in members]
-        if len(members) != GROUP_SIZE or sample_ids != sorted(sample_ids):
+        if len(members) != pin.group_size or sample_ids != sorted(sample_ids):
             raise ValueError(
-                f"Group {key} is not {GROUP_SIZE} records in ascending file order.",
+                f"Group {key} is not {pin.group_size} records in ascending file order.",
             )
         ordered.append(
             {
@@ -232,14 +274,13 @@ def _advantages_bytes(records: list[dict[str, object]]) -> bytes:
             },
         )
 
-    if len(ordered) != SHARD_RECORDS // GROUP_SIZE:
-        raise ValueError(
-            f"Expected {SHARD_RECORDS // GROUP_SIZE} groups, built {len(ordered)}.",
-        )
+    groups_expected = pin.shard_records // pin.group_size
+    if len(ordered) != groups_expected:
+        raise ValueError(f"Expected {groups_expected} groups, built {len(ordered)}.")
     payload: dict[str, object] = {
         "source": SOURCE_NOTE,
-        "archive_sha256": ARCHIVE_SHA256,
-        "num_samples_per_prompt_rollout": GROUP_SIZE,
+        "archive_sha256": pin.archive_sha256,
+        "num_samples_per_prompt_rollout": pin.group_size,
         "advantage_normalization_type": "centered",
         "groups": ordered,
     }

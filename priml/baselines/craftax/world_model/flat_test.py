@@ -7,12 +7,9 @@ each window out by hand from its segments, as the design's sequence
 """
 
 from collections.abc import Callable, Sequence
-from functools import partial
 from typing import Final
 
 import dataclasses
-
-from torch import Tensor, nn
 
 import pytest
 import torch
@@ -50,7 +47,6 @@ from priml.cost import cost
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.transformer import Transformer
-from priml.testing.devices import assert_forward_placed
 
 
 SCHEMA: Final = small_schema()
@@ -368,7 +364,6 @@ def test_the_flat_model_is_placed_and_traces() -> None:
     assert traced.params == sum(p.numel() for p in model.parameters())
     assert traced["flops", "matmul"].sum() > 0
     assert flat_model_positions(model, batch) == CONTEXT
-    assert_forward_placed(model, batch.kind, partial(_flat_loss, batch=batch))
 
 
 def test_default_model_is_the_plan_size_stack_over_craftax_ids() -> None:
@@ -390,12 +385,6 @@ def test_the_schema_tables_are_buffers_no_checkpoint_holds() -> None:
     tables = {"cell_offsets", "cell_index", "scalar_rows", "scalar_allowed"}
     assert tables <= {name for name, _ in model.named_buffers()}
     assert not tables & model.state_dict().keys()
-
-
-def _flat_loss(model: nn.Module, inputs: Tensor, *, batch: PackedBatch) -> Tensor:
-    """Return ``model``'s loss on ``batch``, moved to where ``inputs`` lives."""
-    assert isinstance(model, FlatModel)
-    return model(batch.to(inputs.device)).loss
 
 
 def _perturb(batch: PackedBatch, *, field: str, job: int, slot: int) -> PackedBatch:

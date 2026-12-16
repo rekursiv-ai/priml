@@ -26,7 +26,6 @@ from priml.model.sequential import Sequential
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -252,7 +251,6 @@ def test_patch_sequence_traces_and_stays_on_its_input_device() -> None:
     inputs = torch.randn(3, 12, requires_grad=True)
     module = config.make()
     assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs)
 
 
 def test_patch_sequence_with_an_attention_mixer_traces_and_stays_placed() -> None:
@@ -270,7 +268,6 @@ def test_patch_sequence_with_an_attention_mixer_traces_and_stays_placed() -> Non
     inputs = torch.randn(5 * 2, 18, requires_grad=True)
     module = config.make()
     assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs)
 
 
 def test_patch_sequence_finalize_gives_the_mixer_the_patch_width_on_both_sides() -> (
@@ -341,7 +338,6 @@ def test_recurrent_sequence_traces_and_stays_on_its_input_device() -> None:
     inputs = torch.randn(2, 3, 4, requires_grad=True)
     module = config.make()
     assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs)
 
 
 def test_patch_sequence_nexus_is_fully_printable() -> None:

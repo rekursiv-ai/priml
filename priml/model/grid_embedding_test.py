@@ -533,7 +533,6 @@ def test_factored_positions_trace_and_place_their_forward() -> None:
     inputs = (torch.zeros(2, 16, dtype=torch.long), torch.zeros(2, 16, 8))
     module = config.make()
     assert cost(config, *inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs)
 
 
 def test_prediction_feedback_traces_and_places_its_forward() -> None:

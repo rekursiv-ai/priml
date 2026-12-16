@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from dataclasses import replace
+from typing import TYPE_CHECKING, Final
 from urllib import request
 
 import gzip
@@ -18,6 +19,7 @@ from treekle import json_loads
 import pytest
 
 from priml.baselines.tmax.scripts import regenerate_recorded_fixtures
+from priml.baselines.tmax.scripts.regenerate_recorded_fixtures import PIN, Pin
 
 
 if TYPE_CHECKING:
@@ -51,46 +53,64 @@ def _tar(path: Path, members: dict[str, bytes]) -> Path:
     return path
 
 
+_TINY: Final = Pin(
+    archive_sha256="",
+    shard_records=4,
+    group_size=2,
+    recorded_key=(1, 1, 0),
+)
+"""Two groups of two samples, keeping step 1's sample 1 of prompt 0 whole."""
+
+
 @pytest.fixture
-def archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Pin a tiny archive holding two groups of two samples."""
-    path = _tar(
+def archive(tmp_path: Path) -> Path:
+    """Write a tiny archive holding two groups of two samples."""
+    return _tar(
         tmp_path / "rollouts.tar",
         {"r/shard.jsonl": b"\n".join(_lines(_records())) + b"\n"},
     )
-    monkeypatch.setattr(
-        regenerate_recorded_fixtures,
-        "ARCHIVE_SHA256",
-        hashlib.sha256(path.read_bytes()).hexdigest(),
-    )
-    monkeypatch.setattr(regenerate_recorded_fixtures, "SHARD_RECORDS", 4)
-    monkeypatch.setattr(regenerate_recorded_fixtures, "GROUP_SIZE", 2)
-    monkeypatch.setattr(regenerate_recorded_fixtures, "RECORDED_KEY", (1, 1, 0))
-    return path
 
 
 def _run(
-    monkeypatch: pytest.MonkeyPatch,
     archive: Path,
     fixtures: Path,
-    *extra: str,
+    *,
+    write: bool = False,
+    records: int = 4,
 ) -> int:
+    return regenerate_recorded_fixtures.regenerate(
+        archive,
+        fixtures,
+        write=write,
+        pin=replace(
+            _TINY,
+            archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+            shard_records=records,
+        ),
+    )
+
+
+def test_main_refuses_an_archive_other_than_the_pinned_one(
+    archive: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(
         "sys.argv",
-        ["regen", "--archive", str(archive), "--fixtures", str(fixtures), *extra],
+        ["regen", "--archive", str(archive), "--fixtures", str(tmp_path)],
     )
-    return regenerate_recorded_fixtures.main()
+    with pytest.raises(ValueError, match="is not the pinned archive"):
+        regenerate_recorded_fixtures.main()
 
 
 def test_write_then_verify_round_trips(
     archive: Path,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     fixtures = tmp_path / "fixtures"
     fixtures.mkdir()
-    assert _run(monkeypatch, archive, fixtures, "--write") == 0
+    assert _run(archive, fixtures, write=True) == 0
     assert "rewrote" in capsys.readouterr().out
     line = gzip.decompress((fixtures / "recorded_rollout.jsonl.gz").read_bytes())
     assert json.loads(line) == _records()[1]
@@ -109,20 +129,19 @@ def test_write_then_verify_round_trips(
         for prompt in (0, 1)
     ]
 
-    assert _run(monkeypatch, archive, fixtures) == 0
+    assert _run(archive, fixtures) == 0
     assert capsys.readouterr().out.count("identical") == 2
 
 
 def test_verify_fails_on_missing_or_drifted_fixtures(
     archive: Path,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     stale = gzip.compress(b"stale\n")
     (tmp_path / "recorded_rollout.jsonl.gz").write_bytes(stale)
     with pytest.raises(SystemExit) as exit_info:
-        _run(monkeypatch, archive, tmp_path)
+        _run(archive, tmp_path)
     assert exit_info.value.code == 1
     out = capsys.readouterr().out
     assert "recorded_rollout.jsonl.gz: differs from the committed fixture" in out
@@ -133,11 +152,10 @@ def test_verify_fails_on_missing_or_drifted_fixtures(
 def test_verify_compares_the_gzipped_record_by_content(
     archive: Path,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Accept a gzip that holds the same record under different compression."""
-    assert _run(monkeypatch, archive, tmp_path, "--write") == 0
+    assert _run(archive, tmp_path, write=True) == 0
     fixture = tmp_path / "recorded_rollout.jsonl.gz"
     content = gzip.decompress(fixture.read_bytes())
     recompressed = gzip.compress(content, compresslevel=1, mtime=1)
@@ -145,7 +163,7 @@ def test_verify_compares_the_gzipped_record_by_content(
     fixture.write_bytes(recompressed)
     capsys.readouterr()
 
-    assert _run(monkeypatch, archive, tmp_path) == 0
+    assert _run(archive, tmp_path) == 0
     assert "recorded_rollout.jsonl.gz: identical" in capsys.readouterr().out
 
 
@@ -158,22 +176,20 @@ def test_write_is_reproducible(
     fixture = tmp_path / "recorded_rollout.jsonl.gz"
     # Two writes in the same second would match even with a timestamped header.
     monkeypatch.setattr(time, "time", lambda: 1.0)
-    assert _run(monkeypatch, archive, tmp_path, "--write") == 0
+    assert _run(archive, tmp_path, write=True) == 0
     first = fixture.read_bytes()
     fixture.unlink()
     monkeypatch.setattr(time, "time", lambda: 2.0)
-    assert _run(monkeypatch, archive, tmp_path, "--write") == 0
+    assert _run(archive, tmp_path, write=True) == 0
     assert fixture.read_bytes() == first
 
 
-def test_main_refuses_a_shard_with_the_wrong_record_count(
+def test_a_shard_with_the_wrong_record_count_is_refused(
     archive: Path,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(regenerate_recorded_fixtures, "SHARD_RECORDS", 5)
     with pytest.raises(ValueError, match="Expected 5 records, found 4"):
-        _run(monkeypatch, archive, tmp_path)
+        _run(archive, tmp_path, records=5)
 
 
 def test_archive_prefers_an_explicit_path(tmp_path: Path) -> None:
@@ -204,7 +220,7 @@ def test_verify_sha256_rejects_an_unpinned_archive(tmp_path: Path) -> None:
     path = tmp_path / "other.tar"
     path.write_bytes(b"not it")
     with pytest.raises(ValueError, match="is not the pinned archive"):
-        regenerate_recorded_fixtures._verify_sha256(path)
+        regenerate_recorded_fixtures._verify_sha256(path, sha256=PIN.archive_sha256)
 
 
 @pytest.mark.parametrize("count", [0, 2])
@@ -223,13 +239,14 @@ def test_int_refuses_a_non_int_field() -> None:
         regenerate_recorded_fixtures._int({"step": "1"}, "step")
 
 
-def test_recorded_line_requires_exactly_one_match(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_recorded_line_requires_exactly_one_match() -> None:
     records = _records()
-    monkeypatch.setattr(regenerate_recorded_fixtures, "RECORDED_KEY", (9, 9, 9))
     with pytest.raises(LookupError, match="found 0"):
-        regenerate_recorded_fixtures._recorded_line(_lines(records), records)
+        regenerate_recorded_fixtures._recorded_line(
+            _lines(records),
+            records,
+            key=(9, 9, 9),
+        )
 
 
 @pytest.mark.parametrize(
@@ -237,19 +254,14 @@ def test_recorded_line_requires_exactly_one_match(
     [_records()[:3], [_records()[1], _records()[0], *_records()[2:]]],
     ids=["short-group", "out-of-order"],
 )
-def test_advantages_refuse_a_malformed_group(
-    archive: Path,
-    records: list[dict[str, object]],
-) -> None:
-    del archive
+def test_advantages_refuse_a_malformed_group(records: list[dict[str, object]]) -> None:
     with pytest.raises(ValueError, match="ascending file order"):
-        regenerate_recorded_fixtures._advantages_bytes(records)
+        regenerate_recorded_fixtures._advantages_bytes(records, pin=_TINY)
 
 
-def test_advantages_refuse_the_wrong_group_count(archive: Path) -> None:
-    del archive
+def test_advantages_refuse_the_wrong_group_count() -> None:
     with pytest.raises(ValueError, match="Expected 2 groups, built 1"):
-        regenerate_recorded_fixtures._advantages_bytes(_records()[:2])
+        regenerate_recorded_fixtures._advantages_bytes(_records()[:2], pin=_TINY)
 
 
 if __name__ == "__main__":

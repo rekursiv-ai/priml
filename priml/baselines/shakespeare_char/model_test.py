@@ -20,7 +20,6 @@ from priml.baselines.shakespeare_char.model import (
 from priml.cost import cost
 from priml.math.probability import weyl_randint, weyl_randn
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_tensor_golden, expect_golden_mismatch
 
 
@@ -68,7 +67,6 @@ def test_each_piece_traces_and_runs_on_its_input_s_device(
     # Inside the model every piece's input carries a gradient.
     x = torch.randn(BATCH, LENGTH, WIDTH).requires_grad_()
     assert cost(final, x).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, x)
 
 
 def test_the_model_traces_owning_its_tied_table_once() -> None:
@@ -76,7 +74,6 @@ def test_the_model_traces_owning_its_tied_table_once() -> None:
     model = final.make()
     tokens = torch.randint(VOCAB, (BATCH, LENGTH))
     assert cost(final, tokens).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, tokens)
 
 
 def test_the_baseline_shape_counts_nanogpt_s_weights() -> None:

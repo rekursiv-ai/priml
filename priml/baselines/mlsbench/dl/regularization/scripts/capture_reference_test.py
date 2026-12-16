@@ -8,9 +8,6 @@ capture of it must name those and nothing it shares with the port.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from unittest import mock
-
-import sys
 
 from torch import Tensor
 
@@ -25,13 +22,16 @@ from priml.baselines.mlsbench.dl.vision import (
 from priml.baselines.mlsbench.dl.vision.scripts import (
     capture_reference as vision_capture_reference,
 )
+from priml.baselines.mlsbench.dl.vision.testing import (
+    Returning,
+    ScriptedSides,
+    help_text,
+)
 from priml.testing.golden import read_tensors
 
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pytest
 
 
 def stand_in_forward(script: object, arch: str, setting: str) -> dict[str, Tensor]:
@@ -52,48 +52,52 @@ def stand_in_lockstep(
 
 def test_capture_assembles_both_sides_and_every_setting_into_one_report(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Every run is a stand-in; the runs themselves are tested elsewhere."""
-    scripts = dict.fromkeys(reference.REGULARIZERS, object())
     zero = {"w": torch.zeros(2)}
     lockstep: vision_upstream.Lockstep = ({}, [zero] * vision_reference.STEPS)
     batch = {"media": torch.zeros(2), "label": torch.arange(2)}
     moved = {"media": torch.ones(2), "label": torch.arange(2)}
     tiny = torch.nn.Linear(2, 3)
-    stand_ins = {
-        (upstream, "pristine_raises"): False,
-        (upstream, "variants"): scripts,
-        (upstream, "setting_argv"): ["script.py", "--epochs", "200"],
-        (upstream, "trace_setting"): vision_upstream.MainTrace(),
-        (upstream, "upstream_lockstep"): lockstep,
-        (upstream, "upstream_regularizers"): dict[str, Tensor](),
-        (upstream, "upstream_record"): {"regularizer/x": torch.zeros(2)},
-        (reference, "setting_batch_size"): torch.ones(2),
-        (vision_upstream, "upstream_batches"): ([[batch]], [[batch]]),
-        (vision_capture_reference, "compare_wiring"): ["wiring: differs"],
-        (vision_capture_reference, "compare_full_size"): ["state: 1 tensors against 2"],
-        (reference, "port_record"): {
-            "regularizer/x": torch.ones(2),
-            "setting/batch_size": torch.ones(2),
+    sides = ScriptedSides(
+        {
+            upstream.pristine_raises: Returning(False),
+            upstream.variants: Returning(
+                dict.fromkeys(reference.REGULARIZERS, object()),
+            ),
+            upstream.setting_argv: Returning(["script.py", "--epochs", "200"]),
+            upstream.trace_setting: Returning(vision_upstream.MainTrace()),
+            upstream.upstream_lockstep: Returning(lockstep),
+            upstream.upstream_regularizers: Returning(dict[str, Tensor]()),
+            upstream.upstream_record: Returning({"regularizer/x": torch.zeros(2)}),
+            reference.setting_batch_size: Returning(torch.ones(2)),
+            vision_upstream.upstream_batches: Returning(([[batch]], [[batch]])),
+            vision_capture_reference.compare_full_size: Returning(
+                ["state: 1 tensors against 2"],
+            ),
+            reference.port_record: Returning(
+                {"regularizer/x": torch.ones(2), "setting/batch_size": torch.ones(2)},
+            ),
+            reference.lockstep_record: stand_in_lockstep,
+            vision_reference.loader_batches: Returning(([[moved]], [[batch]])),
+            upstream.upstream_setting_recipe: Returning(
+                {"settings/s/recipe": torch.zeros(2)},
+            ),
+            vision_upstream.tiny_setting_record: stand_in_forward,
+            vision_capture_reference.compare_setting: Returning(list[str]()),
+            upstream.tiny_network: Returning(tiny),
+            reference.tiny_network: Returning(tiny),
+            upstream.upstream_setting_regularizers: Returning(dict[str, Tensor]()),
+            vision_reference.decode_batches: Returning(
+                {"loader/index": torch.zeros(2)},
+            ),
+            vision_reference.setting_batches: Returning(([[batch]], [[batch]])),
+            reference.settings_record: Returning(dict[str, Tensor]()),
+            vision_reference.task_settings_record: Returning(dict[str, Tensor]()),
+            reference.setting_lockstep_record: stand_in_lockstep,
         },
-        (vision_reference, "loader_batches"): ([[moved]], [[batch]]),
-        (upstream, "upstream_setting_recipe"): {"settings/s/recipe": torch.zeros(2)},
-        (vision_capture_reference, "compare_setting"): list[str](),
-        (upstream, "tiny_network"): tiny,
-        (reference, "tiny_network"): tiny,
-        (upstream, "upstream_setting_regularizers"): dict[str, Tensor](),
-        (vision_reference, "decode_batches"): {"loader/index": torch.zeros(2)},
-        (vision_reference, "setting_batches"): ([[batch]], [[batch]]),
-        (reference, "settings_record"): dict[str, Tensor](),
-        (vision_reference, "task_settings_record"): dict[str, Tensor](),
-    }
-    for (module, name), value in stand_ins.items():
-        monkeypatch.setattr(module, name, mock.Mock(return_value=value))
-    monkeypatch.setattr(vision_upstream, "tiny_setting_record", stand_in_forward)
-    monkeypatch.setattr(reference, "lockstep_record", stand_in_lockstep)
-    monkeypatch.setattr(reference, "setting_lockstep_record", stand_in_lockstep)
-    captured = capture_reference.capture(tmp_path, tmp_path)
+    )
+    captured = capture_reference.capture(tmp_path, tmp_path, sides=sides)
     settings = list(reference.SETTING_REGULARIZERS)
     fmnist = [s for s in settings if vision_reference.SETTINGS[s].dataset != "cifar100"]
     assert set(captured.record) == {
@@ -109,7 +113,7 @@ def test_capture_assembles_both_sides_and_every_setting_into_one_report(
     }
     assert captured.report == [
         "pristine: does not raise",
-        "wiring: differs",
+        "main: loss configuration differs",
         "state: 1 tensors against 2",
         "regularizer/x: 2/2 differ",
         *(
@@ -118,7 +122,7 @@ def test_capture_assembles_both_sides_and_every_setting_into_one_report(
             for step in range(1, vision_reference.STEPS + 1)
         ),
         "loader/train/0: 0/media: 2/2 differ",
-        *(f"settings/{s}/wiring: differs" for s in settings),
+        *(f"settings/{s}/main: loss configuration differs" for s in settings),
         *(f"missing {k}" for k in sorted(captured.record) if k.startswith("settings/")),
         *(
             f"lockstep/{s}/{name}/{step}: w: 2/2 differ"
@@ -134,9 +138,7 @@ def test_the_batch_size_is_the_settings_for_both_loaders() -> None:
     assert torch.equal(reference.setting_batch_size(argv), reference.port_batch_size())
 
 
-def test_main_writes_every_golden_but_the_settings_parameter_gradients(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+def test_the_goldens_hold_every_value_but_the_settings_parameter_gradients(
     tmp_path: Path,
 ) -> None:
     record = {
@@ -144,15 +146,33 @@ def test_main_writes_every_golden_but_the_settings_parameter_gradients(
         "settings/s/x": torch.arange(2),
         "settings/s/x/parameters_grad": torch.arange(4),
     }
-    result = vision_reference.Captured(record=record, sites={}, report=[])
-    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
-    out = tmp_path / "out"
-    argv = ["capture", "--root", str(tmp_path), "--out", str(out)]
-    monkeypatch.setattr(sys, "argv", argv)
-    assert capture_reference.main() == 0
-    assert f"0 mismatches; wrote 3 values to {out}." in capsys.readouterr().out
-    assert read_tensors(out / "reference.pt").keys() == {"x/parameters_grad"}
-    assert read_tensors(out / "reference_settings.pt").keys() == {"settings/s/x"}
+    capture_reference.write_goldens(
+        tmp_path,
+        vision_reference.Captured(record=record, sites={}, report=[]),
+    )
+    assert read_tensors(tmp_path / "reference.pt").keys() == {"x/parameters_grad"}
+    assert read_tensors(tmp_path / "reference_settings.pt").keys() == {"settings/s/x"}
+
+
+def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
+    tmp_path: Path,
+) -> None:
+    record = {"x": torch.zeros(2), "settings/a/parameters_grad": torch.ones(2)}
+    stand_in = Returning(vision_reference.Captured(record=record, sites={}, report=[]))
+    sides = ScriptedSides({capture_reference.capture: stand_in})
+    root, out = tmp_path / "root", tmp_path / "out"
+    argv = ["--root", str(root), "--out", str(out)]
+    assert capture_reference.main(argv, sides=sides) == 0
+    [((given, scratch), keywords)] = stand_in.calls
+    assert "capture-reference-" in str(scratch)
+    assert (given, keywords) == (root, {"sides": sides})
+    assert read_tensors(out / "reference.pt").keys() == {"x"}
+    assert read_tensors(out / "reference_settings.pt").keys() == set()
+
+
+def test_help_describes_this_capture() -> None:
+    summary = (capture_reference.__doc__ or "").splitlines()[2]
+    assert summary in help_text(capture_reference.main)
 
 
 if __name__ == "__main__":

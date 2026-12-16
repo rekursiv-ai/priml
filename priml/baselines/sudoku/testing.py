@@ -467,6 +467,33 @@ class Harness:
           checkpoint: The final checkpoint path.
 
         """
+        cfg = self.verifier_fit(seed, model=model, loss=loss)
+        if model is not None or loss is not None:
+            # Custom architectures and objectives cannot use the default fixture.
+            return cfg.make().run()
+        path = self.scratch / "runs" / cfg.experiment_name / "checkpoints"
+        path /= "step_00000003.pt"
+        self._checkpoint(cfg.experiment_name, path, recipe=cfg)
+        return path
+
+    def verifier_fit(
+        self,
+        seed: int,
+        *,
+        model: SudokuVerifier.Config | None = None,
+        loss: VerifierLoss.Config | None = None,
+    ) -> VerifierFit.Config:
+        """Return the three-step fit of :meth:`verifier`, on the harvest's first group.
+
+        Args:
+          seed: Member seed.
+          model: Verifier architecture; None is :meth:`verifier_model`.
+          loss: Verifier objective; None keeps the fit's default.
+
+        Returns:
+          config: The fit, its run rooted at ``scratch``.
+
+        """
         cfg = VerifierFit.Config()
         cfg.experiment_name = f"verifier_s{seed}"
         cfg.seed = seed
@@ -482,13 +509,7 @@ class Harness:
         cfg.device = "cpu"
         cfg.dtype_autocast = None
         cfg.max_steps = 3
-        if model is not None or loss is not None:
-            # Custom architectures and objectives cannot use the default fixture.
-            return cfg.make().run()
-        path = self.scratch / "runs" / cfg.experiment_name / "checkpoints"
-        path /= "step_00000003.pt"
-        self._checkpoint(cfg.experiment_name, path, recipe=cfg)
-        return path
+        return cfg
 
     def dumps(self, name: str) -> dict[str, Tensor]:
         """Every array in every npz under a run.

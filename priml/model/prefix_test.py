@@ -26,7 +26,6 @@ from priml.model.prefix import (
     SparsePuzzleEmbedding,
 )
 from priml.model.special import Identity
-from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -342,13 +341,12 @@ def test_stack_is_placed_and_traces() -> None:
 
 
 def _assert_placed_and_traces(config: PrefixConfig) -> None:
-    """Trace a prefix fed four puzzles; place its forward on a fake accelerator."""
+    """Trace a prefix fed four puzzles, its forward and backward placed with them."""
     module = config.make()
     identifiers = torch.arange(4, dtype=torch.int32)
     assert cost(config, 4, keywords={"puzzle_identifiers": identifiers}).params == sum(
         p.numel() for p in module.parameters()
     )
-    assert_forward_placed(module, identifiers, _run_prefix)
 
 
 def test_a_stack_counts_its_tokens_from_its_parts() -> None:
@@ -366,13 +364,6 @@ def test_a_stack_counts_its_tokens_from_its_parts() -> None:
     ]
     assert inner.num_tokens == 3
     assert outer.num_tokens == 5
-
-
-def _run_prefix(module: nn.Module, identifiers: Tensor) -> Tensor:
-    """Call a prefix module as the model does: the row count plus the batch's ids."""
-    out = cast(object, module(identifiers.shape[0], puzzle_identifiers=identifiers))
-    assert isinstance(out, Tensor)
-    return out
 
 
 def test_register_tokens_reset_replays_the_constructor_initializer() -> None:
@@ -692,7 +683,6 @@ def test_composed_sparse_prefix_is_placed_and_traces(
         },
     )
     assert traced.params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, identifiers, _run_composed)
 
 
 def test_composed_sparse_prefix_gives_an_unsized_composition_its_width() -> None:

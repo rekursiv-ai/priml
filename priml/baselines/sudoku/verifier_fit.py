@@ -14,8 +14,9 @@ Checkpoint layout (written by :meth:`VerifierFit.run`, consumed by
 from __future__ import annotations
 
 from dataclasses import field
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, override
+from typing import Self, override
 
 import json
 import logging
@@ -29,12 +30,9 @@ import torch
 
 from priml.baselines.sudoku.verifier import SudokuVerifier
 from priml.baselines.sudoku.verifier_data import VerifierData
+from priml.lib.files.atomic import write_atomically
 from priml.paths import resolve_working_dir
 from priml.runtime import get_device
-
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
 
 
 logger = logging.getLogger(__name__)
@@ -294,15 +292,15 @@ class VerifierFit:
         progress.close()
         step, first_loss, last_loss = len(losses), losses[0], losses[-1]
         self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.checkpoint_path.with_suffix(".pt.tmp")
-        torch.save(
-            {"step": {"model": self.model.state_dict(), "global_step": step}},
-            temporary,
-        )
-        temporary.replace(self.checkpoint_path)
-        _atomic_write_json(
-            self.run_dir / "metrics.json",
+        state = {"step": {"model": self.model.state_dict(), "global_step": step}}
+        write_atomically(self.checkpoint_path, write=partial(torch.save, state))
+        text = json.dumps(
             {"step": step, "train/loss_first": first_loss, "train/loss": last_loss},
+            indent=2,
+        )
+        write_atomically(
+            self.run_dir / "metrics.json",
+            write=lambda stream: stream.write(text.encode()),
         )
         logger.info(
             "verifier fit %s: %d steps, loss %.4f -> %.4f, checkpoint %s",
@@ -351,11 +349,3 @@ class VerifierFit:
         self.optimizer.zero_grad(set_to_none=True)
         self.scheduler.step()
         return float(loss.detach().mean())
-
-
-def _atomic_write_json(path: Path, payload: Mapping[str, object]) -> None:
-    """Write JSON via tmp + rename (crash-safe)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2))
-    tmp.replace(path)

@@ -682,6 +682,10 @@ for 3 steps exercises the same paths as the real one -- wiring, shapes,
 optimizer arithmetic -- because the recipe is unchanged. A test needing 100 steps
 to watch a schedule is testing a pure function the hard way: sample it.
 
+A `cost()` test checks placement too: host inputs trace on `cpu:1`, so a host
+tensor in forward or backward raises `MixedDeviceError`; add no
+`assert_forward_placed` for the forward it traces.
+
 Shrink by mutating the config. It is configgle; there is no framework to build:
 
 ```python

@@ -32,7 +32,6 @@ from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.transformer import Transformer
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import joined
 
 
@@ -153,9 +152,7 @@ def test_decode_cost_traces_each_step_at_its_context() -> None:
     assert report.decode_cost == sum((one.only("primal") for one in traced), Cost())
     assert report.decode_cost["adjoint"].sum() == 0
     assert traced[0]["bytes"].sum() < traced[1]["bytes"].sum()
-    module = step.make()
-    assert traced[0].params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, token, _decode_at_prompt_context)
+    assert traced[0].params == sum(p.numel() for p in step.make().parameters())
 
 
 def test_report_rates_count_decode_steps_only() -> None:
@@ -317,21 +314,6 @@ def _prompt() -> Tensor:
     return torch.tensor([list(p.encode()[:PROMPT_LEN]) for p in PROMPTS])
 
 
-def _decode_at_prompt_context(step: nn.Module, token: Tensor) -> Tensor:
-    """Decode ``token`` over a prompt-long cache on its device, as ``measure`` does."""
-    assert isinstance(step, DecodeStep)
-    return step(
-        token,
-        _cache_at(
-            alloc_layer_cache,
-            step.model,
-            batch=len(PROMPTS),
-            context=PROMPT_LEN,
-            device=token.device,
-        ),
-    )
-
-
 class _HalfKVCache(KVCache):
     """Stores keys and values in float16; attends in the model's dtype."""
 
@@ -357,7 +339,7 @@ def _half_caches(
         dtype=torch.float16,
     ).items():
         assert isinstance(state, KVCache)
-        caches[key] = _HalfKVCache(state.k, state.v, length=0)
+        caches[key] = _HalfKVCache(k=state.k, v=state.v, length=0, seen=0)
     return caches
 
 

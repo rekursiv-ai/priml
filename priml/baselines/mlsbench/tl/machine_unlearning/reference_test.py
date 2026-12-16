@@ -7,10 +7,9 @@ is exact.
 
 from __future__ import annotations
 
-from functools import cache, partial
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
-from unittest import mock
 
 import itertools
 
@@ -21,11 +20,11 @@ import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.vision import reference as vision_reference
-from priml.baselines.mlsbench.dl.vision.model import ResNet
 from priml.baselines.mlsbench.dl.vision.scripts.capture_reference import (
     CEILING,
     shared_scores,
 )
+from priml.baselines.mlsbench.dl.vision.testing import Keyed, ScriptedSides
 from priml.baselines.mlsbench.tl.machine_unlearning import reference, upstream
 from priml.baselines.mlsbench.tl.machine_unlearning.experiments import exp000
 from priml.baselines.mlsbench.tl.machine_unlearning.scripts.capture_reference import (
@@ -189,72 +188,30 @@ def test_a_whole_run_of_each_variant_matches_the_harness(
     assert_exact(stored(f"main/{name}/"), reference.main_record(name, trace))
 
 
-def fake_lockstep(name: str) -> tuple[dict[str, Tensor], list[dict[str, Tensor]]]:
-    """Stand in for :func:`reference.method_lockstep`: one key per variant."""
-    return {f"methods/{name}": torch.zeros(1)}, []
+def full_size(key: str) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
+    """Stand in for :func:`reference.full_size_record`: one value and state per setting."""
+    return {f"full/{key}": torch.zeros(1)}, {"w": torch.full((2,), len(key))}
 
 
-def fake_full_size(key: str) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
-    """Stand in for :func:`reference.full_size_record`: one key per setting."""
-    return {key: torch.zeros(1)}, {"w": torch.ones(1)}
-
-
-class CaptureInputs:
-    """Observe the variant, directory and trace passed between capture components."""
-
-    def __init__(self, directory: Path) -> None:
-        self.directory = directory
-        self.traces = {name: reference.MainTrace() for name in reference.VARIANTS}
-        self.captured: list[str] = []
-        self.reduced: list[str] = []
-
-    def port_main(self, name: str, directory: Path) -> reference.MainTrace:
-        """Return a distinct trace after checking the capture inputs."""
-        assert directory == self.directory
-        self.captured.append(name)
-        return self.traces[name]
-
-    def main_record(self, name: str, trace: reference.MainTrace) -> dict[str, Tensor]:
-        """Check that the reducer receives this variant's captured trace."""
-        assert trace is self.traces[name]
-        self.reduced.append(name)
-        return {name: trace.draws}
-
-
-def test_the_method_record_joins_every_variant(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(reference, "method_lockstep", fake_lockstep)
-    assert set(reference.method_record()) == {
-        f"methods/{name}" for name in reference.VARIANTS
-    }
-
-
-def test_the_port_record_joins_every_component(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    for name in ("recipe_record", "split_record", "evaluation_record", "method_record"):
-        monkeypatch.setattr(
-            reference,
-            name,
-            mock.Mock(return_value={name: torch.zeros(1)}),
-        )
-    monkeypatch.setattr(reference, "full_size_record", fake_full_size)
-    capture = CaptureInputs(tmp_path)
-    monkeypatch.setattr(reference, "port_main", capture.port_main)
-    monkeypatch.setattr(reference, "main_record", capture.main_record)
-    record, states = reference.port_record(tmp_path)
-    assert capture.captured == list(reference.VARIANTS)
-    assert capture.reduced == list(reference.VARIANTS)
-    assert all(record[name] is trace.draws for name, trace in capture.traces.items())
+def test_the_port_record_joins_every_component() -> None:
+    sides = ScriptedSides(
+        {
+            reference.recipe_record: Keyed("recipe"),
+            reference.split_record: Keyed("split"),
+            reference.evaluation_record: Keyed("evaluation"),
+            reference.full_size_record: full_size,
+        },
+    )
+    record, states = reference.port_record(sides=sides)
     assert set(record) == {
-        "recipe_record",
-        "split_record",
-        "evaluation_record",
-        "method_record",
-        *reference.SETTINGS,
-        *reference.VARIANTS,
+        "recipe",
+        "split",
+        "evaluation",
+        *(f"full/{key}" for key in reference.SETTINGS),
     }
-    assert set(states) == set(reference.SETTINGS)
+    assert {key: state["w"].tolist() for key, state in states.items()} == {
+        key: [float(len(key))] * 2 for key in reference.SETTINGS
+    }
 
 
 class StepDependent:
@@ -304,10 +261,6 @@ class StepDependent:
 def step_dependent_experiment() -> MachineUnlearning.Config:
     """Inject a valid updating method without changing the experiment's recipe."""
     cfg = exp000()
-    model = cfg.pretrain.model
-    assert isinstance(model, ResNet.Config)
-    model.channels_hidden = (16, 32)
-    model.blocks_per_stage = (1, 1)
     cfg.method = InlineConfig(StepDependent)
     return cfg
 
@@ -352,19 +305,11 @@ def test_the_recorder_passes_step_to_a_real_update_and_copies_the_post_state() -
     assert mismatches(dict(model.state_dict()), steps[-1].state)
 
 
-def test_lockstep_runs_an_injected_step_dependent_method(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setitem(reference.VARIANTS, "step_dependent", step_dependent_experiment)
-    monkeypatch.setattr(
-        vision_reference,
-        "tiny_model",
-        partial(vision_reference.tiny_model, blocks=(1, 1)),
+def test_lockstep_runs_an_injected_step_dependent_method() -> None:
+    record, states = reference.method_lockstep(
+        "step_dependent",
+        variants={"step_dependent": step_dependent_experiment},
     )
-    monkeypatch.setattr(vision_reference, "PROBE_SHAPE", (2, 3, 4, 5))
-    for width, tiny_width in zip((16, 32, 64), (2, 3, 4), strict=True):
-        monkeypatch.setitem(vision_reference.TINY_WIDTHS, width, tiny_width)
-    record, states = reference.method_lockstep("step_dependent")
     expected_states: list[dict[str, Tensor]] = []
     expected_losses: list[float] = []
     with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():

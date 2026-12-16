@@ -5,7 +5,6 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, SupportsIndex, cast, override
 
 import json
@@ -25,10 +24,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from priml.baselines.arcagi import (
-    data as arc_data,
-    metric,
-)
+from priml.baselines.arcagi import data, metric
 from priml.baselines.arcagi.augmentation import ArcSpec, SpatialAugmentation, grid_hash
 from priml.baselines.arcagi.data import ArcParquetData, PairSource, ParquetSourceData
 from priml.baselines.arcagi.metric import (
@@ -56,6 +52,7 @@ from priml.baselines.arcagi.metric import (
 )
 from priml.baselines.arcagi.signal_dump import SignalDumpPayload
 from priml.data.color_dihedral import ColorDihedral
+from priml.testing.devices import UncheckedPlacementError, fake_accelerator
 from priml.train.checkpointer import SyncLocalStateDictStorer
 
 
@@ -487,71 +484,32 @@ def test_global_prediction_gather_merges_every_rank(
     }
 
 
-def test_nccl_gather_places_buffers_on_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nccl_gather_places_the_payload_sizes_on_the_current_cuda_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fake accelerator follows the gather up to reading the gathered sizes."""
     candidate = CanonicalPassK.Config().make()
     digest = "a" * 64
     candidate._preds = {"task": {digest: [(digest, 0.5)]}}
-    devices: list[tuple[str, int | None]] = []
-    factory_devices: list[tuple[object, torch.dtype | None]] = []
-    original_tensor = torch.tensor
-    original_zeros = torch.zeros
-    transfer_devices: list[object] = []
+    gathered: list[torch.device] = []
 
-    def capture_to(self: Tensor, *args: object, **kwargs: object) -> Tensor:
-        device = kwargs.get("device", args[0] if args else None)
-        transfer_devices.append(device)
-        return self
+    def all_gather(output: list[Tensor], value: Tensor) -> None:
+        gathered.append(value.device)
+        output[0].copy_(value)
 
-    def tensor_factory(
-        data: list[int],
-        *,
-        dtype: torch.dtype | None = None,
-        device: str | None = None,
-    ) -> Tensor:
-        factory_devices.append((device, dtype))
-        return original_tensor(data, dtype=dtype, device=device)
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_backend", lambda: "nccl")
+    monkeypatch.setattr(dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(dist, "all_gather", all_gather)
+    with (
+        pytest.raises(UncheckedPlacementError) as caught,
+        fake_accelerator("the prediction gather"),
+    ):
+        candidate._global_preds()
 
-    def zeros_factory(size: int, *, dtype: torch.dtype, device: str | None) -> Tensor:
-        factory_devices.append((device, dtype))
-        return original_zeros(size, dtype=dtype, device=device)
-
-    def fake_device(kind: str, index: int | None = None) -> str:
-        devices.append((kind, index))
-        return "cpu"
-
-    with monkeypatch.context() as scoped:
-        scoped.setattr(torch.distributed, "is_available", lambda: True)
-        scoped.setattr(torch.distributed, "is_initialized", lambda: True)
-        scoped.setattr(torch.distributed, "get_backend", lambda: "nccl")
-        scoped.setattr(torch.distributed, "get_world_size", lambda: 1)
-
-        def all_gather(output: list[Tensor], value: Tensor) -> None:
-            output[0].copy_(value)
-
-        scoped.setattr(torch.distributed, "all_gather", all_gather)
-        scoped.setattr(torch.cuda, "current_device", lambda: 4)
-        scoped.setattr(
-            metric,
-            "torch",
-            SimpleNamespace(
-                device=fake_device,
-                tensor=tensor_factory,
-                cuda=torch.cuda,
-                uint8=torch.uint8,
-                zeros=zeros_factory,
-                frombuffer=torch.frombuffer,
-                empty_like=torch.empty_like,
-            ),
-        )
-        scoped.setattr(Tensor, "to", capture_to)
-        scoped.setattr(torch, "tensor", tensor_factory)
-        scoped.setattr(torch, "zeros", zeros_factory)
-
-        assert candidate._global_preds() == candidate._preds
-
-    assert devices == [("cpu", None), ("cuda", 4)]
-    assert factory_devices == [("cpu", None), ("cpu", torch.uint8)]
-    assert transfer_devices == ["cpu"]
+    assert caught.value.operation == "aten::_local_scalar_dense"
+    assert gathered == [torch.device("cuda", 0)]
 
 
 def test_prediction_wire_format_round_trips_multiple_values() -> None:
@@ -1703,7 +1661,7 @@ def test_ground_truth_rejects_a_source_missing_an_input_grid(
     _write_parquet_eval_source(source)
 
     def without_first_input(path: Path, *, max_grid_size: int) -> ParquetSourceData:
-        parsed = arc_data.read_parquet_source(path, max_grid_size=max_grid_size)
+        parsed = data.read_parquet_source(path, max_grid_size=max_grid_size)
         shapes = parsed.test_inputs.shapes.copy()
         shapes[0] = 0
         return replace(parsed, test_inputs=replace(parsed.test_inputs, shapes=shapes))

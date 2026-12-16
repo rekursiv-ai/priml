@@ -10,9 +10,9 @@ from urllib import request
 
 import argparse
 import hashlib
-import tempfile
 
 from priml.baselines.etth1.experiments import exp000
+from priml.lib.files.atomic import write_atomically
 
 
 DATASET_COMMIT: Final = "1d16c8f4f943005d613b5bc962e9eeb06058cf07"
@@ -47,10 +47,7 @@ def prepare(directory: Path, *, source: Path | None = None) -> Path:
             payload = response.read()
     _verify(payload)
     directory.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="data-", dir=directory) as staging:
-        temporary = Path(staging) / "ETTh1.csv"
-        temporary.write_bytes(payload)
-        temporary.replace(path)
+    write_atomically(path, write=lambda stream: stream.write(payload))
     return path
 
 

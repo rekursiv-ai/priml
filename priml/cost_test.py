@@ -3,23 +3,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-from typing import Final, assert_type, cast, override
+from typing import TYPE_CHECKING, Final, Self, assert_type, cast, override
 
 import math
 
 from configgle import Fig
 from torch import Tensor, nn
+from torch._subclasses.fake_tensor import FakeTensorDeviceMismatchError, FakeTensorMode
+from torch.nn import functional
 from torch.utils.checkpoint import checkpoint
 from torch.utils.flop_counter import register_flop_formula
 
 import pytest
 import torch
 
-from priml import cost as cost_module
 from priml.cost import (
     MEASURES,
     Cost,
     Index,
+    MixedDeviceError,
     Report,
     _column_order,
     _div,
@@ -28,6 +30,8 @@ from priml.cost import (
     _si,
     cost,
     intensity,
+    location,
+    mixed_devices,
     nbytes,
     peak,
     register_reference,
@@ -36,6 +40,10 @@ from priml.cost import (
 )
 from priml.model.linear import Linear
 from priml.testing.bfb import host_agnostic_numerics
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 # -- Cost ------------------------------------------------------------------
@@ -1128,16 +1136,293 @@ def _tripled_by_adding(x: Tensor) -> Tensor:
     return x + x + x
 
 
-def test_a_custom_op_with_a_registered_reference_costs_what_the_reference_traces(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(cost_module, "_REFERENCES", {})
+def _tripled_by_adding_a_zero(x: Tensor) -> Tensor:
+    return x + x + x + x * 0
+
+
+def _elementwise_flops(inputs: Tensor) -> int:
+    return cost(_Tripled.Config(), inputs)["flops", "primal", "elementwise"].sum()
+
+
+def test_a_custom_op_with_a_registered_reference_costs_what_the_reference_traces() -> (
+    None
+):
     inputs = torch.randn(ROWS, WIDTH_IN)
-    opaque = cost(_Tripled.Config(), inputs)
-    assert opaque["flops", "primal", "elementwise"].sum() == ROWS * WIDTH_IN
-    register_reference("priml_cost_test::tripled", _tripled_by_adding)
-    table = cost(_Tripled.Config(), inputs)
+    assert _elementwise_flops(inputs) == ROWS * WIDTH_IN
+    unregister = register_reference("priml_cost_test::tripled", _tripled_by_adding)
+    try:
+        assert _elementwise_flops(inputs) == 2 * ROWS * WIDTH_IN
+    finally:
+        unregister()
+    assert _elementwise_flops(inputs) == ROWS * WIDTH_IN
+
+
+def test_unregistering_a_reference_restores_the_one_it_replaced() -> None:
+    inputs = torch.randn(ROWS, WIDTH_IN)
+    op = "priml_cost_test::tripled"
+    unregister_first = register_reference(op, _tripled_by_adding)
+    try:
+        register_reference(op, _tripled_by_adding_a_zero)()
+        assert _elementwise_flops(inputs) == 2 * ROWS * WIDTH_IN
+    finally:
+        unregister_first()
+
+
+# -- placement -----------------------------------------------------------------
+
+
+class _HostOffset(nn.Module):
+    """Adds an offset it makes on the host, whatever device its input is on."""
+
+    class Config(Fig["_HostOffset"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(WIDTH_IN))
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        return x * self.scale + torch.zeros(WIDTH_IN)
+
+
+def test_a_tensor_the_forward_leaves_on_the_host_fails_naming_the_line() -> None:
+    with pytest.raises(MixedDeviceError) as caught:
+        cost(_HostOffset.Config(), torch.randn(ROWS, WIDTH_IN))
+
+    code = _HostOffset.forward.__code__
+    assert str(caught.value).startswith(
+        "_HostOffset mixes devices in aten::add.Tensor at "
+        f"{code.co_filename}:{code.co_firstlineno + 2} in _HostOffset.forward: ",
+    )
+
+
+class _HostGradient(torch.autograd.Function):
+    """Doubles its input; its gradient is made on the host."""
+
+    @staticmethod
+    @override
+    def forward(ctx: torch.autograd.function.FunctionCtx, x: Tensor) -> Tensor:
+        del ctx
+        return x * 2
+
+    @staticmethod
+    @override
+    def backward(ctx: torch.autograd.function.FunctionCtx, *grads: Tensor) -> Tensor:
+        del ctx
+        return grads[0] * torch.full((WIDTH_IN,), 2.0)
+
+
+class _Doubled(nn.Module):
+    class Config(Fig["_Doubled"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(WIDTH_IN))
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        return _HostGradient.apply(x * self.scale)
+
+
+def test_a_tensor_the_backward_leaves_on_the_host_fails_naming_the_line() -> None:
+    with pytest.raises(MixedDeviceError) as caught:
+        cost(_Doubled.Config(), torch.randn(ROWS, WIDTH_IN))
+
+    code = _HostGradient.backward.__code__
+    assert str(caught.value).startswith(
+        "_Doubled mixes devices in aten::mul.Tensor at "
+        f"{code.co_filename}:{code.co_firstlineno + 4} in _HostGradient.backward: ",
+    )
+
+
+class _Constants(nn.Module):
+    """Scales by a host scalar and offsets by a constant made on the input's device."""
+
+    class Config(Fig["_Constants"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(WIDTH_IN))
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        offset = torch.tensor([1.0, 2.0, 3.0], device=x.device) * self.scale
+        return x * torch.tensor(2.0) + offset
+
+
+def test_constants_a_real_accelerator_accepts_pass() -> None:
+    table = cost(_Constants.Config(), torch.randn(ROWS, WIDTH_IN))
+    elements = ROWS * WIDTH_IN
+    assert table["flops", "primal", "elementwise"].sum() == WIDTH_IN + 2 * elements
+
+
+class _Rebuilt(nn.Module):
+    """Holds a plain tensor that moving the module rebuilds, as a rotary table is."""
+
+    class Config(Fig["_Rebuilt"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(WIDTH_IN))
+        self.table = torch.arange(float(WIDTH_IN))
+
+    @override
+    def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
+        super()._apply(fn, recurse)
+        self.table = torch.arange(float(WIDTH_IN), device=self.scale.device)
+        return self
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        return x * self.scale + self.table
+
+
+def test_state_a_module_rebuilds_when_moved_is_on_the_inputs_device() -> None:
+    table = cost(_Rebuilt.Config(), torch.randn(ROWS, WIDTH_IN))
     assert table["flops", "primal", "elementwise"].sum() == 2 * ROWS * WIDTH_IN
+
+
+class _Projections(nn.Module):
+    """Two projections sharing one weight."""
+
+    class Config(Fig["_Projections"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+        self.first = nn.Linear(WIDTH_IN, WIDTH_IN, bias=False)
+        self.second = nn.Linear(WIDTH_IN, WIDTH_IN, bias=False)
+        self.second.weight = self.first.weight
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        return self.second(self.first(x))
+
+
+def test_a_shared_weight_stays_shared() -> None:
+    table = cost(_Projections.Config(), torch.randn(ROWS, WIDTH_IN))
+    assert table.params == table.params_active == WIDTH_IN * WIDTH_IN
+
+
+class _Paired(nn.Module):
+    """Squares one input passed twice; multiplies two distinct ones by a third."""
+
+    class Config(Fig["_Paired"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+
+    @override
+    def forward(self, x: Tensor, y: Tensor) -> Tensor:
+        return x * x if x is y else x * y * 3
+
+
+def test_an_input_passed_twice_stays_one_tensor() -> None:
+    x = torch.randn(ROWS, WIDTH_IN)
+    table = cost(_Paired.Config(), x, x)
+    assert table["flops", "primal", "elementwise"].sum() == ROWS * WIDTH_IN
+
+
+@dataclass(kw_only=True, slots=True)
+class _Held:
+    offset: Tensor
+    count: int
+
+
+class _HeldOffset(nn.Module):
+    """Adds an offset held in a dataclass, as a cache holds its keys."""
+
+    class Config(Fig["_HeldOffset"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(WIDTH_IN))
+
+    @override
+    def forward(self, x: Tensor, *, held: _Held) -> Tensor:
+        return x * self.scale + held.offset * held.count
+
+
+def test_a_tensor_inside_a_dataclass_is_moved_with_the_inputs() -> None:
+    held = _Held(offset=torch.zeros(WIDTH_IN), count=2)
+    table = cost(
+        _HeldOffset.Config(),
+        torch.randn(ROWS, WIDTH_IN),
+        keywords={"held": held},
+    )
+    assert (
+        table["flops", "primal", "elementwise"].sum() == WIDTH_IN + 2 * ROWS * WIDTH_IN
+    )
+    assert held.offset.device == torch.device("cpu")
+
+
+def _mix() -> None:
+    with FakeTensorMode():
+        _ = torch.ones(3, device="cpu:1") + torch.ones(3)
+
+
+def _checked_kernel() -> None:
+    with FakeTensorMode():
+        _ = functional.scaled_dot_product_attention(
+            torch.ones(4, 3, device="cpu:1"),
+            torch.ones(4, 3),
+            torch.ones(4, 3),
+        )
+
+
+def test_a_fake_device_mix_names_the_operation_and_the_line() -> None:
+    with pytest.raises(MixedDeviceError) as caught, mixed_devices("a sum", skip=()):
+        _mix()
+
+    code = _mix.__code__
+    assert str(caught.value).startswith(
+        f"a sum mixes devices in aten::add.Tensor at {code.co_filename}:"
+        f"{code.co_firstlineno + 2} in _mix: ",
+    )
+    assert isinstance(caught.value.__cause__, FakeTensorDeviceMismatchError)
+
+
+def test_a_kernels_own_device_check_is_a_mix_too() -> None:
+    with pytest.raises(MixedDeviceError) as caught, mixed_devices("a product", skip=()):
+        _checked_kernel()
+
+    code = _checked_kernel.__code__
+    assert str(caught.value).startswith(
+        f"a product mixes devices at {code.co_filename}:{code.co_firstlineno + 2} "
+        "in _checked_kernel: ",
+    )
+    assert type(caught.value.__cause__) is RuntimeError
+
+
+def test_any_other_error_passes_unchanged() -> None:
+    refusal = RuntimeError("No product is defined here.")
+    with pytest.raises(RuntimeError) as caught, mixed_devices("a product", skip=()):
+        raise refusal
+
+    assert caught.value is refusal
+
+
+def test_location_names_the_innermost_frame_outside_torch_and_the_harness() -> None:
+    with pytest.raises(FakeTensorDeviceMismatchError) as caught:
+        _mix()
+
+    code = _mix.__code__
+    assert location(caught.value, skip=()) == (
+        f"{code.co_filename}:{code.co_firstlineno + 2} in _mix"
+    )
 
 
 if __name__ == "__main__":

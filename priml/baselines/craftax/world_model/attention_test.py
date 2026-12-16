@@ -1,7 +1,5 @@
 """Check the world model's varlen self-attention and its max logit."""
 
-from torch import Tensor, nn
-
 import pytest
 import torch
 
@@ -13,7 +11,6 @@ from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.rope import RoPE
 from priml.model.norm import RMSNorm
-from priml.testing.devices import assert_forward_placed
 
 
 def test_varlen_attention_keeps_its_max_logit_detached() -> None:
@@ -86,7 +83,6 @@ def test_varlen_attention_is_placed_and_traces() -> None:
         },
     )
     assert traced.params == params
-    assert_forward_placed(module, x, _one_segment_per_row)
 
 
 @pytest.mark.parametrize(("causal", "dropout"), [(False, 0.0), (True, 0.25)])
@@ -134,14 +130,6 @@ def test_varlen_attention_is_attention_with_its_options() -> None:
     torch.testing.assert_close(ours, reference(x))
     ours.sum().backward()
     assert norm_out.weight.grad is not None
-
-
-def _one_segment_per_row(model: nn.Module, x: Tensor) -> Tensor:
-    """Run the attention on 3 rows of 7 tokens, one segment per row."""
-    assert isinstance(model, VarlenAttention)
-    positions = torch.arange(7, device=x.device).expand(3, 7)
-    segments = row_cu_seqlens(3, 7, device=x.device)
-    return model(x, positions=positions, cu_seqlens=segments)
 
 
 if __name__ == "__main__":

@@ -16,7 +16,6 @@ from priml.model.norm import BatchNorm2d
 from priml.model.special import Dropout2d
 from priml.model.swiglu import elu
 from priml.model.vnet import ConvNorm, VNet, VNetDown, VNetInput, VNetOutput, VNetUp
-from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -228,7 +227,6 @@ def test_components_are_placed_and_trace(component: str) -> None:
     module = config.make()
     inputs = torch.randn(2, channels, *grid, requires_grad=True)
     assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs)
 
 
 def test_skip_decoder_is_placed_and_traces() -> None:
@@ -242,12 +240,6 @@ def test_skip_decoder_is_placed_and_traces() -> None:
     skip = torch.randn(2, 7, 6, 10, requires_grad=True)
     traced = cost(config, x, keywords={"skip": skip})
     assert traced.params == sum(p.numel() for p in module.parameters())
-
-    def run(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(module, VNetUp)
-        return module.forward(inputs[0], skip=inputs[1])
-
-    assert_forward_placed(module, (x, skip), run)
 
 
 def test_invalid_input_and_stage_geometry_is_rejected() -> None:

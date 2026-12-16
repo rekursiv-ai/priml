@@ -215,7 +215,6 @@ def test_a_repeat_costs_its_work_but_owns_no_new_weights() -> None:
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     tokens = _tokens()
-    assert_forward_placed(module, tokens)
     measured = cost(config, tokens)
     assert measured.params == params
     once = _looped(None)

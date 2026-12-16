@@ -15,7 +15,6 @@ from priml.model.attention import qwen3_5_delta
 from priml.model.attention.qwen3_5_delta import Qwen35GatedDeltaNet, Qwen35RMSNormGated
 from priml.model.norm import CenteredRMSNorm
 from priml.testing.bfb import portable_half_precision
-from priml.testing.devices import assert_forward_placed
 from priml.testing.qwen3_5 import hf_tensor, torch_reference
 
 
@@ -505,14 +504,6 @@ def test_delta_norm_traces_and_places() -> None:
     x, gate = torch.randn(3, 8), torch.randn(3, 8)
     assert cost(config, x, keywords={"gate": gate}).params == sum(
         p.numel() for p in module.parameters()
-    )
-    assert_forward_placed(
-        module,
-        (x, gate),
-        lambda module, inputs: cast(Qwen35RMSNormGated, module)(
-            inputs[0],
-            gate=inputs[1],
-        ),
     )
 
 

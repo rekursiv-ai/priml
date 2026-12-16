@@ -18,7 +18,6 @@ from priml.model.attention.rope import RoPE
 from priml.model.embedding import Embedding
 from priml.model.norm import RMSNorm
 from priml.testing.bfb import assert_bfb_against_golden, bfb_devices
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -174,7 +173,6 @@ def test_output_gate_around_attention_traces_and_places() -> None:
     x = torch.randn(2, 3, 16)
 
     assert cost(config, x).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, x)
 
 
 @pytest.mark.parametrize("bias", [False, True])
@@ -187,7 +185,6 @@ def test_output_gate_around_a_norm_traces_and_places(bias: bool) -> None:
     x = torch.randn(2, 3, 4)
 
     assert cost(config, x).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, x)
 
 
 def test_output_gate_allocates_one_logical_cache_slot() -> None:

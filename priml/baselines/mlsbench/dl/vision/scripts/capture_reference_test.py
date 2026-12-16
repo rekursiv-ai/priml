@@ -10,10 +10,8 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
-from unittest import mock
 
 import re
-import sys
 
 import pytest
 import torch
@@ -21,6 +19,8 @@ import torch
 from priml.baselines.mlsbench.dl.vision import reference, upstream
 from priml.baselines.mlsbench.dl.vision.experiments import exp000
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
+from priml.baselines.mlsbench.dl.vision.sides import RunSides
+from priml.baselines.mlsbench.dl.vision.testing import Returning, ScriptedSides
 from priml.baselines.mlsbench.dl.vision.upstream_test import write_clone
 from priml.testing.golden import mismatches, read_tensors
 
@@ -34,9 +34,6 @@ if TYPE_CHECKING:
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 _DATA: Final = _CWD.parent / "testdata"
-
-NO_PASSES: Final[tuple[upstream.Batches, upstream.Batches]] = ([], [])
-"""A loader run of no passes, as a stubbed loader returns it."""
 
 
 @pytest.fixture
@@ -100,33 +97,26 @@ def test_the_stand_in_loader_draws_other_streams_than_the_ports(
 def test_capture_assembles_both_sides_into_one_report(
     clone: Path,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The port-side runs are tested above; here they are stored values, to test the glue."""
     stored = read_tensors(_DATA / "reference.pt")
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     sites = {"uniform_@nn/init.py:f": 1}
-    monkeypatch.setattr(reference, "port_record", mock.Mock(return_value=stored))
-    monkeypatch.setattr(reference, "draw_sites", mock.Mock(return_value=sites))
-    monkeypatch.setattr(reference, "fmnist_draw_sites", mock.Mock(return_value=sites))
-    monkeypatch.setattr(
-        capture_reference,
-        "compare_full_size",
-        mock.Mock(return_value=["full size differs"]),
-    )
-    monkeypatch.setattr(
-        capture_reference,
-        "compare_tiny_settings",
-        mock.Mock(return_value=["tiny differs"]),
-    )
     settings = {"settings/x": torch.zeros(2)}
-    monkeypatch.setattr(
-        capture_reference,
-        "capture_settings",
-        mock.Mock(return_value=(settings, ["setting differs"])),
+    sides = ScriptedSides(
+        {
+            reference.port_record: Returning(stored),
+            reference.draw_sites: Returning(sites),
+            reference.fmnist_draw_sites: Returning(sites),
+            capture_reference.compare_full_size: Returning(["full size differs"]),
+            capture_reference.compare_tiny_settings: Returning(["tiny differs"]),
+            capture_reference.capture_settings: Returning(
+                (settings, ["setting differs"]),
+            ),
+        },
     )
-    captured = capture_reference.capture(clone, scratch)
+    captured = capture_reference.capture(clone, scratch, sides=sides)
     assert captured.record.keys() == stored.keys() | settings.keys() | {
         "transform/train",
         "transform/test",
@@ -144,221 +134,225 @@ def test_capture_assembles_both_sides_into_one_report(
     assert any(line.startswith("port: random call site") for line in lines)
 
 
-class Calls:
-    """Records each call's arguments under the name it was made through."""
+def wired(classes: int) -> upstream.MainTrace:
+    """Return a trace whose loss was told each of 200 epochs with ``classes`` classes."""
+    trace = upstream.MainTrace()
+    trace.configs = [
+        {"num_classes": classes, "epoch": epoch, "total_epochs": 200}
+        for epoch in range(200)
+    ]
+    return trace
 
-    def __init__(self) -> None:
-        self.seen: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
 
-    def returning[T](self, name: str, value: T) -> Callable[..., T]:
-        """Return a stand-in that records its call under ``name`` and gives ``value``."""
+def dataset_passes(dataset: str) -> tuple[upstream.Batches, upstream.Batches]:
+    """Return one training pass whose labels name ``dataset``."""
+    label = torch.tensor([len(dataset), sum(map(ord, dataset))])
+    return [[{"label": label}]], []
 
-        def call(*args: object, **kwargs: object) -> T:
-            self.seen.append((name, args, kwargs))
-            return value
 
-        return call
+def reference_passes(
+    script: object,
+    *,
+    dataset: str,
+) -> tuple[upstream.Batches, upstream.Batches]:
+    """Stand in for the reference's loaders: a pass naming the dataset."""
+    del script
+    return dataset_passes(dataset)
 
-    def names(self) -> list[str]:
-        """Return the names called, in order."""
-        return [name for name, _, _ in self.seen]
+
+def setting_passes(
+    scratch: Path,
+    name: str,
+) -> tuple[upstream.Batches, upstream.Batches]:
+    """Stand in for the port's loaders at a setting: a pass naming its dataset."""
+    del scratch
+    return dataset_passes(reference.SETTINGS[name].dataset)
+
+
+def setting_differs(
+    trace: object,
+    name: str,
+    *args: object,
+    key: str | None = None,
+    **kwargs: object,
+) -> list[str]:
+    """Stand in for a full network's comparison: one line naming its key."""
+    del trace, args, kwargs
+    return [f"settings/{key or name}/state: differs"]
 
 
 def test_capture_settings_joins_each_captured_settings_comparisons(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = Calls()
-    trace = upstream.MainTrace()
+    traces = {
+        name: wired(reference.SETTINGS[name].classes) for name in reference.CAPTURED
+    }
     record = {"settings/a/draws": torch.arange(2)}
-    monkeypatch.setattr(reference, "CAPTURED", ("mobilenetv2-fmnist",))
-    monkeypatch.setattr(
-        upstream,
-        "upstream_settings",
-        calls.returning("upstream", ({"mobilenetv2-fmnist": trace}, record)),
-    )
-    monkeypatch.setattr(
-        reference,
-        "settings_record",
-        calls.returning("port", {"settings/a/draws": torch.arange(3)}),
-    )
-    monkeypatch.setattr(
-        capture_reference,
-        "compare_wiring",
-        calls.returning("wiring", ["wiring differs"]),
-    )
-    monkeypatch.setattr(
-        capture_reference,
-        "compare_setting",
-        calls.returning("setting", ["state differs"]),
-    )
-    monkeypatch.setattr(
-        upstream,
-        "upstream_batches",
-        calls.returning("theirs", NO_PASSES),
-    )
-    monkeypatch.setattr(
-        reference,
-        "setting_batches",
-        calls.returning("ours", NO_PASSES),
-    )
-    monkeypatch.setattr(
-        capture_reference,
-        "compare_loaders",
-        calls.returning("loaders", ["loader/train/0: differs"]),
+    port = {"settings/a/draws": torch.arange(3)}
+    sides = ScriptedSides(
+        {
+            upstream.upstream_settings: Returning((traces, record)),
+            reference.settings_record: Returning(port),
+            capture_reference.compare_setting: setting_differs,
+            upstream.upstream_batches: reference_passes,
+            reference.setting_batches: setting_passes,
+        },
     )
     script = cast(upstream.Upstream, object())
-    got, report = capture_reference.capture_settings(script, tmp_path)
+    got, report = capture_reference.capture_settings(script, tmp_path, sides=sides)
     assert got is record
     assert report == [
-        *mismatches(record, {"settings/a/draws": torch.arange(3)}),
-        "wiring differs",
-        "state differs",
-        "settings/mobilenetv2-fmnist/loader/train/0: differs",
+        *mismatches(record, port),
+        *(f"settings/{name}/state: differs" for name in reference.CAPTURED),
     ]
-    assert calls.names() == [
-        "upstream",
-        "port",
-        "wiring",
-        "setting",
-        "theirs",
-        "ours",
-        "loaders",
-    ]
-    _, wiring_args, wiring_kwargs = calls.seen[2]
-    assert (wiring_args, wiring_kwargs) == ((trace,), {"classes": 10})
-    assert calls.seen[4][2] == {"dataset": "fmnist"}
-    assert calls.seen[5][1] == (tmp_path, "mobilenetv2-fmnist")
 
 
-def weight_sum(model: torch.nn.Module, media: torch.Tensor) -> torch.Tensor:
-    """Stand in for a forward: the sum of the model's weights, whatever the images."""
-    del media
-    return torch.stack([p.sum() for p in model.parameters()]).sum()
+class Initializer:
+    """Stands in for a script whose initialization zeroes every parameter."""
+
+    def initialize_weights(self, model: torch.nn.Module) -> None:
+        """Zero ``model``'s parameters."""
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.zero_()
 
 
-def test_compare_tiny_settings_reports_each_setting_under_its_name(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = Calls()
-    built = torch.nn.Linear(2, 3)
-    monkeypatch.setattr(upstream, "tiny_model", calls.returning("theirs", built))
-    step = SimpleNamespace(model=built)
-    monkeypatch.setattr(reference, "tiny_step", calls.returning("ours", step))
-    monkeypatch.setattr(
-        capture_reference,
-        "compare_states",
-        calls.returning("states", ["state differs"]),
+def pooled(fill: float) -> torch.nn.Module:
+    """Return a pooled linear classifier of three channels, every parameter ``fill``."""
+    model = torch.nn.Sequential(
+        torch.nn.AdaptiveAvgPool2d(1),
+        torch.nn.Flatten(),
+        torch.nn.Linear(3, 2),
     )
-    monkeypatch.setattr(reference, "model_logits", weight_sum)
-    script = SimpleNamespace(initialize_weights=calls.returning("init", None))
-    report = capture_reference.compare_tiny_settings(cast(upstream.Upstream, script))
-    assert report == [
-        "tiny/vgg16bn-cifar100: state differs",
-        "tiny/mobilenetv2-fmnist: state differs",
-    ]
-    assert [args[1] for name, args, _ in calls.seen if name == "theirs"] == [
-        "vgg16bn",
-        "mobilenetv2",
-    ]
-    assert [kw["blocks"] for name, _, kw in calls.seen if name == "ours"] == [
-        (1, 1, 1),
-    ] * 2
-    assert calls.names().count("init") == 2
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.fill_(fill)
+    return model
+
+
+def test_compare_tiny_settings_reports_each_setting_under_its_name() -> None:
+    script = cast(upstream.Upstream, Initializer())
+    sides = ScriptedSides(
+        {
+            upstream.tiny_model: Returning(pooled(1.0)),
+            reference.tiny_step: Returning(SimpleNamespace(model=pooled(0.0))),
+        },
+    )
+    assert capture_reference.compare_tiny_settings(script, sides=sides) == []
+    sides = ScriptedSides(
+        {
+            upstream.tiny_model: Returning(pooled(1.0)),
+            reference.tiny_step: Returning(SimpleNamespace(model=pooled(0.5))),
+        },
+    )
+    report = capture_reference.compare_tiny_settings(script, sides=sides)
+    assert {line.split(": ")[0] for line in report} == {
+        "tiny/vgg16bn-cifar100",
+        "tiny/mobilenetv2-fmnist",
+    }
+
+
+def keyed_network(
+    script: object,
+    setting: str,
+    *,
+    key: str,
+    build: object,
+) -> tuple[upstream.MainTrace, dict[str, torch.Tensor]]:
+    """Stand in for a setting's run: the shallowest network's draws under ``key``."""
+    del script, setting, build
+    return upstream.MainTrace(), {f"settings/{key}/draws": torch.zeros(2)}
+
+
+VARIANTS: Final = {
+    "a": cast(upstream.Upstream, object()),
+    "b": cast(upstream.Upstream, object()),
+}
+"""Stand-in scripts of two variants; ``a`` is the pristine one."""
+
+
+def variant_passes(
+    script: object,
+    *,
+    dataset: str,
+) -> tuple[upstream.Batches, upstream.Batches]:
+    """Stand in for the reference's loaders: a pass naming the dataset and variant."""
+    (train,), test = dataset_passes(dataset)
+    return [[{"label": train[0]["label"] + (script is VARIANTS["b"])}]], test
+
+
+def task_record(
+    experiments: dict[str, dict[str, object]],
+    scratch: Path,
+) -> dict[str, torch.Tensor]:
+    """Stand in for the port's record: each variant's draws at each setting."""
+    del scratch
+    return {
+        f"settings/{setting}/{name}/draws": torch.zeros(2)
+        for setting, names in experiments.items()
+        for name in names
+    }
 
 
 def test_compare_task_settings_runs_each_variant_and_each_non_cifar100_loader(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = Calls()
-    trace = upstream.MainTrace()
-    monkeypatch.setattr(
-        upstream,
-        "upstream_setting",
-        calls.returning("network", (trace, {"settings/n": torch.zeros(2)})),
-    )
-    monkeypatch.setattr(
-        capture_reference,
-        "compare_setting",
-        calls.returning("setting", ["state differs"]),
-    )
-    batches: upstream.Batches = [[{"label": torch.arange(2)}]]
-    tests: upstream.Batches = []
-    monkeypatch.setattr(
-        upstream,
-        "upstream_batches",
-        calls.returning("theirs", (batches, tests)),
-    )
-    monkeypatch.setattr(
-        reference,
-        "decode_batches",
-        calls.returning("decode", {"loader/label": torch.arange(2)}),
-    )
-    monkeypatch.setattr(
-        reference,
-        "setting_batches",
-        calls.returning("ours", NO_PASSES),
-    )
-    monkeypatch.setattr(
-        capture_reference,
-        "compare_loaders",
-        calls.returning("loaders", ["loader/test/0: differs"]),
-    )
-    monkeypatch.setattr(
-        reference,
-        "task_settings_record",
-        calls.returning("port", {"settings/n": torch.zeros(2)}),
-    )
-    scripts = {
-        "a": cast(upstream.Upstream, object()),
-        "b": cast(upstream.Upstream, object()),
-    }
     experiments = {
         "vgg16bn-cifar100": {"a": exp000},
         "mobilenetv2-fmnist": {"a": exp000, "b": exp000},
     }
+    sides = ScriptedSides(
+        {
+            upstream.upstream_setting: keyed_network,
+            capture_reference.compare_setting: setting_differs,
+            upstream.upstream_batches: variant_passes,
+            reference.decode_batches: decoded_labels,
+            reference.setting_batches: setting_passes,
+            reference.task_settings_record: task_record,
+        },
+    )
     # The pristine script is not the last variant, so a loader run on whichever
     # variant the loop ended on is caught.
     record, report = capture_reference.compare_task_settings(
-        scripts,
+        VARIANTS,
         experiments,
         tmp_path,
         pristine="a",
+        sides=sides,
     )
-    assert set(record) == {"settings/n", "settings/mobilenetv2-fmnist/loader/label"}
+    loader = "settings/mobilenetv2-fmnist/loader/label"
+    assert torch.equal(record[loader], dataset_passes("fmnist")[0][0][0]["label"])
     assert report == [
-        "state differs",
-        "state differs",
-        "state differs",
-        "settings/mobilenetv2-fmnist/loader/test/0: differs",
-        "missing settings/mobilenetv2-fmnist/loader/label",
+        "settings/vgg16bn-cifar100/a/state: differs",
+        "settings/mobilenetv2-fmnist/a/state: differs",
+        "settings/mobilenetv2-fmnist/b/state: differs",
+        f"missing {loader}",
     ]
-    keys = [kw["key"] for name, _, kw in calls.seen if name == "network"]
-    assert keys == [
-        "vgg16bn-cifar100/a",
-        "mobilenetv2-fmnist/a",
-        "mobilenetv2-fmnist/b",
-    ]
-    (theirs,) = [(args, kw) for name, args, kw in calls.seen if name == "theirs"]
-    assert theirs == ((scripts["a"],), {"dataset": "fmnist"})
-    assert calls.seen[-1][1] == (experiments, tmp_path)
 
 
-def test_main_prints_the_report_and_writes_nothing_when_something_differs(
-    monkeypatch: pytest.MonkeyPatch,
+def decoded_labels(
+    passes: upstream.Batches,
+    **kwargs: object,
+) -> dict[str, torch.Tensor]:
+    """Stand in for decoding a loader: the first batch's labels."""
+    del kwargs
+    return {"loader/label": passes[0][0]["label"]}
+
+
+def test_run_prints_the_report_and_writes_nothing_when_something_differs(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
     result = reference.Captured(record={}, sites={}, report=["a differs", "b differs"])
-    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
     out = tmp_path / "out"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["capture", "--root", str(tmp_path), "--out", str(out)],
+    assert (
+        capture_reference.run(
+            Returning(result),
+            out,
+            write=capture_reference.write_goldens,
+        )
+        == 1
     )
-    assert capture_reference.main() == 1
     assert (
         capsys.readouterr().out
         == "a differs\nb differs\n2 mismatches; nothing written.\n"
@@ -366,8 +360,7 @@ def test_main_prints_the_report_and_writes_nothing_when_something_differs(
     assert not out.exists()
 
 
-def test_main_writes_the_goldens_when_every_comparison_is_exact(
-    monkeypatch: pytest.MonkeyPatch,
+def test_run_writes_the_goldens_when_every_comparison_is_exact(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
@@ -384,14 +377,15 @@ def test_main_writes_the_goldens_when_every_comparison_is_exact(
         sites={"port": {"a@b.py:c": 2}},
         report=[],
     )
-    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
     out = tmp_path / "out"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["capture", "--root", str(tmp_path), "--out", str(out)],
+    assert (
+        capture_reference.run(
+            Returning(result),
+            out,
+            write=capture_reference.write_goldens,
+        )
+        == 0
     )
-    assert capture_reference.main() == 0
     assert f"0 mismatches; wrote 6 values to {out}." in capsys.readouterr().out
     assert read_tensors(out / "reference.pt").keys() == {"x"}
     assert read_tensors(out / "reference_settings.pt").keys() == {"settings/a/draws"}
@@ -432,20 +426,29 @@ def test_a_run_whose_golden_is_refused_prints_why_and_fails(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    captured = reference.Captured(record={"x": torch.zeros(2)}, sites={}, report=[])
-    scratches: list[Path] = []
+    record = {"x": torch.zeros(capture_reference.CEILING)}
+    capture = ScratchCapture(reference.Captured(record=record, sites={}, report=[]))
+    out = tmp_path / "out"
+    assert capture_reference.run(capture, out, write=capture_reference.write_split) == 1
+    assert capsys.readouterr().out.startswith("reference.pt is ")
+    assert not out.exists()
+    (scratch,) = capture.scratches
+    assert scratch.name.startswith("capture-reference-")
+    assert not scratch.exists()
 
-    def capture(scratch: Path) -> reference.Captured:
-        scratches.append(scratch)
+
+class ScratchCapture:
+    """Stands in for a capture: notes each scratch directory, which must exist."""
+
+    def __init__(self, captured: reference.Captured) -> None:
+        self.captured = captured
+        self.scratches: list[Path] = []
+
+    def __call__(self, scratch: Path) -> reference.Captured:
+        """Note ``scratch`` and return the capture."""
         assert scratch.is_dir()
-        return captured
-
-    refuse = mock.Mock(side_effect=ValueError("too large"))
-    assert capture_reference.run(capture, tmp_path, write=refuse) == 1
-    assert capsys.readouterr().out == "too large\n"
-    refuse.assert_called_once_with(tmp_path, captured)
-    assert scratches[0].name.startswith("capture-reference-")
-    assert not scratches[0].exists()
+        self.scratches.append(scratch)
+        return self.captured
 
 
 def test_the_parser_requires_both_paths_and_describes_from_the_third_line() -> None:
@@ -480,13 +483,32 @@ def test_the_split_and_site_writers_place_each_value_in_its_golden(
     assert capture_reference.read_sites(tmp_path / "sites") == captured.sites
 
 
-def test_help_describes_the_command(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+def test_main_captures_the_root_it_is_given_and_writes_the_goldens(
+    tmp_path: Path,
 ) -> None:
-    monkeypatch.setattr(sys, "argv", ["capture", "--help"])
+    record = {
+        "transform/train": torch.zeros(2),
+        "transform/test": torch.ones(2),
+        "transform/fmnist/train": torch.zeros(3),
+        "transform/fmnist/test": torch.ones(3),
+        "x": torch.arange(3),
+    }
+    stand_in = Returning(reference.Captured(record=record, sites={}, report=[]))
+    sides = ScriptedSides({capture_reference.capture: stand_in})
+    root, out = tmp_path / "root", tmp_path / "out"
+    argv = ["--root", str(root), "--out", str(out)]
+    assert capture_reference.main(argv, sides=sides) == 0
+    (((given, scratch), keywords),) = stand_in.calls
+    assert "capture-reference-" in str(scratch)
+    assert given == root
+    assert keywords == {"sides": sides}
+    assert read_tensors(out / "reference.pt").keys() == {"x"}
+    assert read_tensors(out / "reference_test_pipeline.pt").keys() == {"transform/test"}
+
+
+def test_help_describes_the_command(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit, match="0"):
-        capture_reference.main()
+        capture_reference.main(["--help"], sides=RunSides())
     help_text = capsys.readouterr().out
     assert (
         "Capture the reference's values and prove the port reproduces them."
@@ -555,31 +577,30 @@ def test_the_loss_configuration_is_checked_against_the_settings_classes() -> Non
     ]
 
 
-def test_a_setting_whose_network_differs_is_reported_by_name(
-    clone: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def shallow(factory: Callable[[], reference.VisionLoop]) -> VisionTrainStep:
+    """Build ``factory``'s step one block per stage, in place of the full network."""
+    return reference.tiny_step(
+        factory,
+        blocks=(1, 1, 1),
+        classes=reference.CLASSES,
+        epochs=reference.EPOCHS,
+    )
+
+
+def test_a_setting_whose_network_differs_is_reported_by_name(clone: Path) -> None:
     """The full MobileNetV2 is compared only in the capture; here the port's is shallow."""
-
-    def shallow(factory: Callable[[], reference.VisionLoop]) -> VisionTrainStep:
-        return reference.tiny_step(
-            factory,
-            blocks=(1, 1, 1),
-            classes=reference.CLASSES,
-            epochs=reference.EPOCHS,
-        )
-
-    monkeypatch.setattr(reference, "full_step", shallow)
     pristine = upstream.load_script(clone / upstream.PRISTINE)
     with upstream.hidden_accelerators():
         trace, _ = upstream.upstream_setting(pristine, "mobilenetv2-fmnist")
-    report = capture_reference.compare_setting(trace, "mobilenetv2-fmnist")
+    sides = ScriptedSides({reference.full_step: shallow})
+    report = capture_reference.compare_setting(trace, "mobilenetv2-fmnist", sides=sides)
     assert report[0].startswith("settings/mobilenetv2-fmnist/state: state: ")
     keyed = capture_reference.compare_setting(
         trace,
         "mobilenetv2-fmnist",
         reference.SETTINGS["mobilenetv2-fmnist"].experiment,
         key="mobilenetv2-fmnist/x",
+        sides=sides,
     )
     assert keyed[0].startswith("settings/mobilenetv2-fmnist/x/state: state: ")
 

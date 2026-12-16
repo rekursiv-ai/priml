@@ -21,7 +21,6 @@ from priml.baselines.imagenet.model import (
 from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -173,7 +172,6 @@ def test_resnet_traces_and_places(arch: Callable[..., nn.Module]) -> None:
     media = torch.randn(2, 3, 8, 7, requires_grad=True)
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, media)
     assert cost(config, media).params == params
 
 

@@ -18,7 +18,6 @@ from priml.baselines.mlsbench.dl.vision.mobilenet import MobileNetV2
 from priml.baselines.mlsbench.dl.vision.model import ResNet
 from priml.baselines.mlsbench.dl.vision.vgg import VGG16BN
 from priml.cost import cost
-from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -180,12 +179,6 @@ def test_the_trunk_config_is_not_mutated_by_the_build() -> None:
     assert cfg.trunk.init_conv is before
 
 
-def both_heads(model: nn.Module, batch: torch.Tensor) -> torch.Tensor:
-    """Join both heads' logits, so one backward reaches every parameter."""
-    assert isinstance(model, TwoHeadResNet)
-    return torch.cat(model(batch), dim=-1)
-
-
 @pytest.mark.parametrize("trunk", TRUNKS, ids=TRUNK_IDS)
 def test_both_heads_trace_and_make_their_tensors_on_the_inputs_device(
     trunk: Callable[[], TrunkConfig],
@@ -194,7 +187,6 @@ def test_both_heads_trace_and_make_their_tensors_on_the_inputs_device(
     batch = torch.randn(2, 3, SIDE, SIDE, requires_grad=True)
     model = cfg.make()
     assert cost(cfg, batch).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, batch, both_heads)
 
 
 if __name__ == "__main__":

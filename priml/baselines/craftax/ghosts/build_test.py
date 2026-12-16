@@ -54,6 +54,7 @@ from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.archive import Episode, Receipt, write_shard
 from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
 from priml.baselines.craftax.world_model.capture.worker import shard_directory
+from priml.lib.testing.checks import assert_help_without_docstring
 
 
 if TYPE_CHECKING:
@@ -664,10 +665,12 @@ def test_the_command_lines_help_is_the_module_docstring_past_its_shell_lines(
     assert "\nExamples:\n" in out
     assert "2>/dev/null" not in out
     assert "exec uv" not in out
-    monkeypatch.setattr(build, "__doc__", None)
-    with pytest.raises(SystemExit):
-        build.main()
-    assert "Build the ghost site's" not in capsys.readouterr().out
+
+
+def test_the_command_lines_help_survives_a_stripped_docstring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert_help_without_docstring(monkeypatch, build, build.main)
 
 
 def test_the_checkout_commit_is_git_head_of_this_modules_directory(

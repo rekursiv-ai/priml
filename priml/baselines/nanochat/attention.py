@@ -30,6 +30,7 @@ from priml.model.special import Identity
 if TYPE_CHECKING:
     from triton import language
     from triton.language.extra.cuda import libdevice
+    from triton.runtime.autotuner import Autotuner
 
     import triton
 else:
@@ -419,7 +420,7 @@ def _qk_backward_cuda(
 
 
 @lru_cache(maxsize=1)
-def _compiled_qk_forward() -> "triton.Autotuner":
+def _compiled_qk_forward() -> "Autotuner":
     return triton.autotune(
         configs=[
             triton.Config({"block": b}, num_warps=w, num_stages=1)
@@ -490,7 +491,7 @@ def _qk_norm_rope_fwd_triton(
 
 
 @lru_cache(maxsize=1)
-def _compiled_qk_backward() -> "triton.Autotuner":
+def _compiled_qk_backward() -> "Autotuner":
     return triton.autotune(
         configs=[
             triton.Config({"block": b}, num_warps=w, num_stages=1)

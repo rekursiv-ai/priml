@@ -48,12 +48,12 @@ from priml.baselines.speedrundit.corpus import (
     save_stored,
     save_table,
     verify_receipt,
-    write_atomically,
     write_receipt,
 )
 from priml.baselines.speedrundit.latent_codec import FittedCodec, ScalarTableCodec
 from priml.data.processors.labels import ImagenetSynsetToIndex
 from priml.data.sources.extracted_imagenet import ExtractedImageNetSource
+from priml.lib.files.atomic import write_atomically
 from priml.paths import validated_output_path
 
 

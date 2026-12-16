@@ -1,24 +1,19 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from functools import partial
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
-from torch import Tensor
-from torch._subclasses.fake_tensor import FakeTensor
+from torch import Tensor, nn
 
 import pytest
 import torch
 
-from priml.baselines.sudoku import search as search_module
+from priml.baselines.sudoku.latent_recursion import LatentRecursion
 from priml.baselines.sudoku.puzzle_spec import SudokuSpec, sudoku_group_indices
-from priml.baselines.sudoku.rollout import (
-    learned_persistent_rollout_rows,
-    segmented_rollout_rows,
-)
+from priml.baselines.sudoku.rollout import family_rollout
 from priml.baselines.sudoku.search import (
     HpsSearch,
+    SearchResult,
     _empty_result,
     _violated_group_counts,
     accepted_grids,
@@ -31,13 +26,12 @@ from priml.baselines.sudoku.search import (
 from priml.baselines.sudoku.testing import sudoku_solution, tiny_recursion_config
 from priml.baselines.sudoku.views import IDENTITY_DIGITS
 from priml.model.prefix import SparsePuzzleEmbedding
-from priml.testing.devices import fake_accelerator
-
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-    from priml.baselines.sudoku import latent_recursion
+from priml.testing.devices import (
+    Unchecked,
+    UncheckedPlacementError,
+    assert_forward_placed,
+    fake_accelerator,
+)
 
 
 def test_pin_candidates_and_validity_acceptance_on_constant_grids() -> None:
@@ -322,236 +316,190 @@ def test_search_without_checkpoints_rolls_the_family_forward() -> None:
     assert not bool(result.accepted.any())
 
 
-class _LearnedStandIns:
-    """Scripted root rollout and pin search behind ``HpsSearch._run_learned``."""
-
-    def __init__(self, root_scores: Tensor, device: torch.device) -> None:
-        self.device = device
-        self.root_predictions = torch.arange(3 * 81).reshape(3, 81).remainder(9) + 2
-        self.root_logits = torch.nn.functional.one_hot(
-            self.root_predictions,
-            11,
-        ).float()
-        self.root_scores = root_scores
-        self.root_call: tuple[int, Tensor, tuple[int, ...]] | None = None
-        self.stability: bool | None = None
-        self.family_steps: int | None = None
-        self.rollout: object = None
-        self.search_kwargs: dict[str, object] | None = None
-        self.search = search_module.LearnedPinSearchResult(
-            accepted=torch.tensor([False, True, False]),
-            grids=torch.full((3, 81), 7),
-            scores=torch.tensor([0.0, 0.8, 0.0]),
-            nodes=torch.tensor([0, 5, 0]),
-            depth=torch.tensor([-1, 2, -1]),
-            visited_predictions=[torch.zeros(2, 81)],
-            visited_puzzles=[torch.ones(2)],
-        )
-
-    def checkpoint_rows(
-        self,
-        model: object,
-        step_kwargs: object,
-        max_steps: int,
-        boards: Tensor,
-        rows: Tensor,
-        *,
-        checkpoints: tuple[int, ...],
-    ) -> SimpleNamespace:
-        del model, step_kwargs, boards
-        self.root_call = (max_steps, rows, checkpoints)
-        return SimpleNamespace(logits=self.root_logits.to(self.device))
-
-    def persistence(
-        self,
-        checkpoint: SimpleNamespace,
-        *,
-        require_prediction_stability: bool,
-    ) -> Tensor:
-        del checkpoint
-        self.stability = require_prediction_stability
-        return self.root_scores.to(self.device)
-
-    def family(
-        self,
-        model: object,
-        media: Tensor,
-        *,
-        step_kwargs: object,
-        max_steps: int,
-    ) -> tuple[dict[str, Tensor], None]:
-        del model, media, step_kwargs
-        self.family_steps = max_steps
-        logits = self.root_logits.to(self.device)
-        return {"logits": logits, "q_halt": self.root_scores.to(self.device)}, None
-
-    def pin_search(
-        self,
-        rollout: object,
-        **kwargs: object,
-    ) -> search_module.LearnedPinSearchResult:
-        self.rollout = rollout
-        self.search_kwargs = kwargs
-        search = self.search
-        return search_module.LearnedPinSearchResult(
-            accepted=search.accepted.to(self.device),
-            grids=search.grids.to(self.device),
-            scores=search.scores.to(self.device),
-            nodes=search.nodes.to(self.device),
-            depth=search.depth.to(self.device),
-            visited_predictions=search.visited_predictions,
-            visited_puzzles=search.visited_puzzles,
-        )
+def _tiny_model() -> tuple[LatentRecursion, float, Tensor]:
+    """Seeded tiny TRM, its constant q-halt, and three distinct boards."""
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(1)
+        model = tiny_recursion_config().make()
+    media = sudoku_solution().repeat(3, 1)
+    media[:, :40] = 1
+    media[1, 40:50] = 1
+    media[2, 50:60] = 1
+    q_bias = model.q_head.bias
+    assert isinstance(q_bias, Tensor)
+    return model, float(q_bias.detach()[0]), media
 
 
 def _learned_run(
-    monkeypatch: pytest.MonkeyPatch,
     config: HpsSearch.Config,
-    stand_ins: _LearnedStandIns,
-    valid_count: int,
-) -> search_module.SearchResult:
-    monkeypatch.setattr(
-        search_module,
-        "learned_checkpoint_rollout_rows",
-        stand_ins.checkpoint_rows,
-    )
-    monkeypatch.setattr(
-        search_module,
-        "learned_persistence_scores",
-        stand_ins.persistence,
-    )
-    monkeypatch.setattr(search_module, "family_rollout", stand_ins.family)
-    monkeypatch.setattr(
-        search_module,
-        "run_learned_pin_search_fast",
-        stand_ins.pin_search,
-    )
-    media = torch.full((3, 81), 1, dtype=torch.long, device=stand_ins.device)
-    return config.make().run(
-        tiny_recursion_config().make(),
-        {"media": media, "valid_count": valid_count},
+    model: LatentRecursion,
+    media: Tensor,
+) -> tuple[Tensor, SearchResult]:
+    """Return the root rollout's grids and ``config``'s search, the last row padding."""
+    with torch.inference_mode():
+        root, _ = family_rollout(
+            model,
+            media,
+            step_kwargs={},
+            max_steps=config.max_act_steps,
+        )
+    return root["logits"].argmax(dim=-1), config.make().run(
+        model,
+        {"media": media, "valid_count": 2},
     )
 
 
-def _truthy(tensor: FakeTensor) -> bool:
-    del tensor
-    return True
-
-
-def test_learned_search_keeps_every_tensor_on_the_media_device(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _search_accepted(model: nn.Module, media: Tensor) -> Tensor:
+    assert isinstance(model, LatentRecursion)
     config = HpsSearch.Config(max_act_steps=2, acceptance_checkpoints=(1, 2))
-    config.root_acceptance_threshold = 0.5
-    with fake_accelerator("HpsSearch._run_learned") as device:
-        stand_ins = _LearnedStandIns(torch.tensor([0.5, 0.2, 0.9]), device)
-        monkeypatch.setattr(FakeTensor, "__bool__", _truthy)
-        result = _learned_run(monkeypatch, config, stand_ins, valid_count=2)
-        assert stand_ins.root_call is not None
-        assert stand_ins.root_call[1].device.type == device.type
-        for tensor in (
-            result.accepted,
-            result.root_predictions,
-            result.final_predictions,
-            result.scores,
-            result.root_scores,
-            result.nodes,
-            result.depth,
-            result.scored,
-        ):
-            assert tensor.device.type == device.type
+    return config.make().run(model, {"media": media, "valid_count": 2}).accepted
+
+
+def test_learned_search_runs_on_the_media_device_up_to_the_pin_tree() -> None:
+    model, _, media = _tiny_model()
+    assert_forward_placed(
+        model,
+        media,
+        _search_accepted,
+        unchecked=Unchecked(
+            operation="aten::nonzero",
+            reason="expand_pin_tree gathers the data-dependent frontier",
+        ),
+    )
 
 
 @pytest.mark.parametrize("checkpoints", [(1, 2), ()])
-def test_learned_search_merges_root_and_pin_search_results(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("root_offset", [0.0, None])
+def test_learned_search_accepts_scored_roots_and_rolls_nothing_out(
     checkpoints: tuple[int, ...],
+    root_offset: float | None,
 ) -> None:
+    model, q, media = _tiny_model()
     config = HpsSearch.Config(
         max_act_steps=2,
         acceptance_checkpoints=checkpoints,
-        require_prediction_stability=bool(checkpoints),
-        early_exit_at_q8=not checkpoints,
-        continue_threshold=0.25,
-        root_acceptance_threshold=0.5,
-        acceptance_threshold=0.7,
-        search_depth=3,
-        search_candidates=2,
-        search_cell_attempts=4,
-        search_budget=8,
-        search_max_rows=5,
+        dtype_autocast=None,
+        root_acceptance_threshold=None if root_offset is None else q + root_offset,
+        acceptance_threshold=q if root_offset is None else q + 1,
     )
-    stand_ins = _LearnedStandIns(torch.tensor([0.5, 0.2, 0.9]), torch.device("cpu"))
-    result = _learned_run(monkeypatch, config, stand_ins, valid_count=2)
+    root_predictions, result = _learned_run(config, model, media)
 
     assert torch.equal(result.scored, torch.tensor([True, True, False]))
     assert torch.equal(result.accepted, torch.tensor([True, True, False]))
-    assert torch.equal(result.root_predictions, stand_ins.root_predictions)
-    expected = stand_ins.root_predictions.clone()
-    expected[1] = 7
-    assert torch.equal(result.final_predictions, expected)
-    assert torch.equal(result.scores, torch.tensor([0.5, 0.8, 0.9]))
-    assert torch.equal(result.root_scores, torch.tensor([0.5, 0.2, 0.9]))
-    assert torch.equal(result.nodes, torch.tensor([0, 5, 0]))
-    assert torch.equal(result.depth, torch.tensor([0, 2, -1]))
-    assert result.visited_predictions is stand_ins.search.visited_predictions
-    assert result.visited_puzzles is stand_ins.search.visited_puzzles
-
-    search_kwargs = stand_ins.search_kwargs
-    assert search_kwargs is not None
-    active, media = search_kwargs.pop("active"), search_kwargs.pop("media")
-    assert isinstance(active, Tensor)
-    assert isinstance(media, Tensor)
-    assert torch.equal(active, torch.tensor([False, True, False]))
-    assert torch.equal(media, torch.full((3, 81), 1))
-    assert search_kwargs.pop("base_logits") is not None
-    assert search_kwargs == {
-        "acceptance_threshold": 0.7,
-        "depth": 3,
-        "candidates": 2,
-        "cell_attempts": 4,
-        "budget": 8,
-        "max_rows": 5,
-    }
-    rollout = stand_ins.rollout
-    assert isinstance(rollout, partial)
-    assert rollout.args[1:] == ({}, 2)
-    if checkpoints:
-        assert rollout.func is learned_persistent_rollout_rows
-        assert rollout.keywords == {
-            "checkpoints": (1, 2),
-            "require_prediction_stability": True,
-        }
-        assert stand_ins.root_call is not None
-        max_steps, rows, root_checkpoints = stand_ins.root_call
-        assert (max_steps, rows.tolist(), root_checkpoints) == (2, [0, 1, 2], (1, 2))
-        assert stand_ins.stability is True
-    else:
-        assert rollout.func is segmented_rollout_rows
-        assert rollout.keywords == {
-            "continue_threshold": 0.25,
-            "early_exit_at_q8": True,
-        }
-        assert stand_ins.family_steps == 2
-
-
-def test_learned_search_skips_pin_search_when_the_root_accepts_every_row(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config = HpsSearch.Config(max_act_steps=2, acceptance_checkpoints=())
-    config.require_prediction_stability = False
-    config.root_acceptance_threshold = 0.5
-    stand_ins = _LearnedStandIns(torch.tensor([0.9, 0.9, 0.9]), torch.device("cpu"))
-    result = _learned_run(monkeypatch, config, stand_ins, valid_count=3)
-
-    assert stand_ins.search_kwargs is None
-    assert torch.equal(result.accepted, torch.ones(3, dtype=torch.bool))
-    assert torch.equal(result.final_predictions, stand_ins.root_predictions)
-    assert result.nodes.dtype == torch.int64
+    assert torch.equal(result.root_predictions, root_predictions)
+    assert torch.equal(result.final_predictions, root_predictions)
+    assert torch.equal(result.root_scores, torch.full((3,), q))
+    assert torch.equal(result.scores, torch.full((3,), q))
     assert torch.equal(result.nodes, torch.zeros(3, dtype=torch.int64))
-    assert torch.equal(result.depth, torch.zeros(3, dtype=torch.int64))
+    assert torch.equal(result.depth, torch.tensor([0, 0, -1]))
     assert result.visited_predictions == []
     assert result.visited_puzzles == []
+
+
+@pytest.mark.parametrize("checkpoints", [(1, 2), ()])
+def test_learned_search_merges_the_first_accepted_candidate(
+    checkpoints: tuple[int, ...],
+) -> None:
+    model, q, media = _tiny_model()
+    config = HpsSearch.Config(
+        max_act_steps=2,
+        acceptance_checkpoints=checkpoints,
+        dtype_autocast=None,
+        root_acceptance_threshold=q + 1,
+        acceptance_threshold=q,
+        search_depth=2,
+        search_candidates=2,
+        search_cell_attempts=2,
+        search_budget=6,
+        search_max_rows=3,
+    )
+    root_predictions, result = _learned_run(config, model, media)
+
+    assert torch.equal(result.accepted, torch.tensor([True, True, False]))
+    assert torch.equal(result.root_predictions, root_predictions)
+    assert torch.equal(result.root_scores, torch.full((3,), q))
+    assert torch.equal(result.scores, torch.full((3,), q))
+    assert torch.equal(result.nodes, torch.tensor([2, 2, 0]))
+    assert torch.equal(result.depth, torch.tensor([1, 1, -1]))
+    assert [puzzles.tolist() for puzzles in result.visited_puzzles] == [[0, 0, 1, 1]]
+    first_candidates = result.visited_predictions[0][[0, 2]]
+    assert not torch.equal(first_candidates, root_predictions[:2])
+    assert torch.equal(result.final_predictions[:2], first_candidates)
+    assert torch.equal(result.final_predictions[2], root_predictions[2])
+
+
+@pytest.mark.parametrize("checkpoints", [(1, 2), ()])
+def test_learned_search_keeps_root_results_when_no_candidate_clears(
+    checkpoints: tuple[int, ...],
+) -> None:
+    model, q, media = _tiny_model()
+    config = HpsSearch.Config(
+        max_act_steps=2,
+        acceptance_checkpoints=checkpoints,
+        dtype_autocast=None,
+        acceptance_threshold=q + 1,
+        search_depth=2,
+        search_candidates=2,
+        search_cell_attempts=2,
+        search_budget=8,
+        search_max_rows=3,
+    )
+    root_predictions, result = _learned_run(config, model, media)
+
+    assert torch.equal(result.accepted, torch.zeros(3, dtype=torch.bool))
+    assert torch.equal(result.final_predictions, root_predictions)
+    assert torch.equal(result.scores, torch.full((3,), q))
+    assert torch.equal(result.nodes, torch.tensor([2 + 4 + 2, 2 + 4 + 2, 0]))
+    assert torch.equal(result.depth, torch.full((3,), -1))
+    assert [puzzles.tolist() for puzzles in result.visited_puzzles] == [
+        [0, 0, 1, 1],
+        [0, 0, 0, 0, 1, 1, 1, 1],
+        [0, 0, 1, 1],
+    ]
+
+
+def test_learned_search_rejects_roots_and_candidates_whose_grids_drift() -> None:
+    model, q, media = _tiny_model()
+    config = HpsSearch.Config(
+        max_act_steps=2,
+        acceptance_checkpoints=(1, 2),
+        require_prediction_stability=True,
+        dtype_autocast=None,
+        acceptance_threshold=q,
+        search_depth=1,
+        search_candidates=2,
+        search_cell_attempts=1,
+        search_budget=2,
+    )
+    _, result = _learned_run(config, model, media)
+
+    assert torch.equal(result.root_scores, torch.full((3,), float("-inf")))
+    assert torch.equal(result.accepted, torch.zeros(3, dtype=torch.bool))
+    assert torch.equal(result.nodes, torch.tensor([2, 2, 0]))
+
+
+def test_learned_search_stops_candidates_below_the_continue_threshold_at_q8() -> None:
+    model, q, media = _tiny_model()
+    visited: list[Tensor] = []
+    for early_exit, continue_threshold in ((True, q + 1), (True, q), (False, q + 1)):
+        config = HpsSearch.Config(
+            max_act_steps=9,
+            acceptance_checkpoints=(),
+            early_exit_at_q8=early_exit,
+            continue_threshold=continue_threshold,
+            dtype_autocast=None,
+            acceptance_threshold=q + 1,
+            search_depth=1,
+            search_candidates=2,
+            search_cell_attempts=1,
+            search_budget=2,
+        )
+        _, result = _learned_run(config, model, media)
+        visited.append(result.visited_predictions[0])
+
+    stopped, continued, full_depth = visited
+    assert torch.equal(continued, full_depth)
+    assert not torch.equal(stopped, full_depth)
 
 
 def test_grid_acceptance_and_group_counts_pin_validity_rules() -> None:
@@ -792,40 +740,39 @@ def test_run_pin_search_fast_expands_breadth_first_with_exact_budget_and_chunks(
     assert [rows.tolist() for _, rows in calls] == [[0, 0], [0, 0, 0], [0]]
 
 
-def test_run_pin_search_fast_uses_root_and_child_selector_widths(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    original = select_pin_candidates
-    widths: list[tuple[int, int]] = []
-
-    def record_widths(
-        logits: Tensor,
-        boards: Tensor,
-        *,
-        n_cells: int,
-        n_digits: int,
-    ) -> tuple[Tensor, Tensor]:
-        widths.append((n_cells, n_digits))
-        return original(logits, boards, n_cells=n_cells, n_digits=n_digits)
-
-    monkeypatch.setattr(
-        "priml.baselines.sudoku.search.select_pin_candidates",
-        record_widths,
-    )
-    # Pin-search inputs use the production batch x token-grid contract.
-    media = torch.ones((1, 5), dtype=torch.int64)
-    base_logits = torch.zeros((1, 5, 11))
-    base_logits[..., 2] = 1
+def test_run_pin_search_fast_pins_root_cells_per_attempt_and_child_cells_per_node() -> (
+    None
+):
+    media = torch.ones((2, 5), dtype=torch.int64)
+    base_logits = torch.zeros((2, 5, 11))
+    base_logits[..., 2] = 10
+    base_logits[:, 3] = 0
+    base_logits[:, 3, 7] = 2
+    base_logits[:, 3, 4] = 1
+    base_logits[:, 1] = 0
+    base_logits[:, 1, 9] = 3
+    base_logits[:, 1, 5] = 2
+    child_logits = torch.zeros((5, 11))
+    child_logits[:, 2] = 10
+    child_logits[4] = 0
+    child_logits[4, 6] = 2
+    child_logits[4, 8] = 1
+    pinned: list[list[dict[int, int]]] = []
 
     def rollout(boards: Tensor, rows: Tensor) -> tuple[Tensor, Tensor]:
-        del rows
-        return (base_logits.expand(len(boards), -1, -1), torch.zeros(len(boards)))
+        pinned.append(
+            [
+                {cell: int(board[cell]) for cell in range(5) if board[cell] != 1}
+                for board in boards
+            ],
+        )
+        return child_logits.expand(len(boards), -1, -1), rows.float()
 
-    run_pin_search_fast(
+    _, _, nodes, _ = run_pin_search_fast(
         rollout,
         media=media,
         base_logits=base_logits,
-        active=torch.ones(1, dtype=torch.bool),
+        active=torch.tensor([True, False]),
         groups=torch.empty((0, 9), dtype=torch.int64),
         depth=2,
         candidates=2,
@@ -838,47 +785,41 @@ def test_run_pin_search_fast_uses_root_and_child_selector_widths(
         ),
     )
 
-    assert widths == [(2, 2), (1, 2), (1, 2)]
+    assert pinned == [
+        [{3: 7}, {3: 4}],
+        [{3: 7, 4: 6}, {3: 7, 4: 8}, {3: 4, 4: 6}, {3: 4, 4: 8}],
+        [{1: 9}, {1: 5}],
+        [{1: 9, 4: 6}, {1: 9, 4: 8}, {1: 5, 4: 6}, {1: 5, 4: 8}],
+    ]
+    assert torch.equal(nodes, torch.tensor([2 * (2 + 4), 0]))
 
 
-def test_run_pin_search_fast_preserves_device_dtypes_and_conversions(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    missing = object()
-    zero = cast("Callable[..., Tensor]", torch.zeros)
-    full = cast("Callable[..., Tensor]", torch.full)
-    arange = cast("Callable[..., Tensor]", torch.arange)
-    tensor_to = cast("Callable[..., Tensor]", Tensor.to)
-    zero_calls: list[tuple[object, object]] = []
-    full_calls: list[tuple[object, object]] = []
-    arange_calls: list[object] = []
-    to_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+def test_run_pin_search_fast_places_its_state_on_the_media_device() -> None:
+    with (
+        pytest.raises(UncheckedPlacementError) as unchecked,
+        fake_accelerator("run_pin_search_fast") as device,
+    ):
+        run_pin_search_fast(
+            lambda boards, rows: (torch.zeros(len(boards), 5, 11).to(device), rows),
+            media=torch.ones(2, 5, dtype=torch.int32).to(device),
+            base_logits=torch.zeros(2, 5, 11, dtype=torch.float64).to(device),
+            active=torch.ones(2, dtype=torch.bool).to(device),
+            groups=torch.empty(0, 9, dtype=torch.int64).to(device),
+            depth=1,
+            candidates=2,
+            cell_attempts=1,
+            budget=2,
+            max_rows=4,
+        )
+    assert unchecked.value.operation == "aten::nonzero"
 
-    def record_zeros(*args: object, **kwargs: object) -> Tensor:
-        zero_calls.append((kwargs.get("dtype", missing), kwargs.get("device", missing)))
-        return zero(*args, **kwargs)
 
-    def record_full(*args: object, **kwargs: object) -> Tensor:
-        full_calls.append((kwargs.get("dtype", missing), kwargs.get("device", missing)))
-        return full(*args, **kwargs)
-
-    def record_arange(*args: object, **kwargs: object) -> Tensor:
-        arange_calls.append(kwargs.get("device", missing))
-        return arange(*args, **kwargs)
-
-    def record_to(self: Tensor, *args: object, **kwargs: object) -> Tensor:
-        to_calls.append((args, kwargs))
-        return tensor_to(self, *args, **kwargs)
-
-    media = torch.ones((2, 5), dtype=torch.int64)
+def test_run_pin_search_fast_keeps_media_dtype_and_counts_in_int64() -> None:
+    media = torch.ones((2, 5), dtype=torch.int32)
     media[0, 0] = 2
     media[1, 0] = 3
-    base_logits = torch.zeros((2, 5, 11))
+    base_logits = torch.zeros((2, 5, 11), dtype=torch.float64)
     base_logits[..., 2] = 1
-    monkeypatch.setattr(torch, "zeros", record_zeros)
-    monkeypatch.setattr(torch, "full", record_full)
-    monkeypatch.setattr(torch, "arange", record_arange)
-    monkeypatch.setattr(Tensor, "to", record_to)
     acceptance_calls = 0
 
     def accept_one_row(predictions: Tensor, boards: Tensor) -> Tensor:
@@ -892,7 +833,7 @@ def test_run_pin_search_fast_preserves_device_dtypes_and_conversions(
         del rows
         return base_logits[:1].expand(len(boards), -1, -1), boards[:, 0]
 
-    found, _, _, depth_used = run_pin_search_fast(
+    found, grids, nodes, depth_used = run_pin_search_fast(
         rollout,
         media=media,
         base_logits=base_logits,
@@ -906,12 +847,16 @@ def test_run_pin_search_fast_preserves_device_dtypes_and_conversions(
         accept_fn=accept_one_row,
     )
 
-    assert found.tolist() == [True, True]
-    assert depth_used.tolist() == [1, 2]
-    assert zero_calls == [(torch.int64, media.device), (torch.bool, media.device)]
-    assert full_calls == [(torch.int64, media.device)]
-    assert arange_calls == [media.device, media.device]
-    assert to_calls == [((torch.int64,), {})] * 4
+    assert torch.equal(found, torch.tensor([True, True]))
+    assert torch.equal(grids, torch.full((2, 5), 2, dtype=torch.int32))
+    assert torch.equal(nodes, torch.tensor([2, 2 + 4]))
+    assert torch.equal(depth_used, torch.tensor([1, 2]))
+    assert (found.dtype, grids.dtype, nodes.dtype, depth_used.dtype) == (
+        torch.bool,
+        torch.int32,
+        torch.int64,
+        torch.int64,
+    )
 
 
 def test_run_pin_search_fast_gathers_every_active_puzzle() -> None:
@@ -953,10 +898,7 @@ def test_empty_result_preserves_batch_device_and_field_contract() -> None:
     result = (
         HpsSearch.Config()
         .make()
-        .run(
-            cast("latent_recursion.LatentRecursion", ModelStub()),
-            {"media": media, "valid_count": 0},
-        )
+        .run(cast(LatentRecursion, ModelStub()), {"media": media, "valid_count": 0})
     )
 
     assert result.depth.tolist() == [-1, -1]
@@ -977,7 +919,7 @@ def test_empty_result_preserves_batch_device_and_field_contract() -> None:
         HpsSearch.Config()
         .make()
         .run(
-            cast("latent_recursion.LatentRecursion", ModelStub()),
+            cast(LatentRecursion, ModelStub()),
             {"media": media.to("meta"), "valid_count": 0},
         )
     )

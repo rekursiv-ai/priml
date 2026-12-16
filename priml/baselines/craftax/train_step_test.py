@@ -994,29 +994,7 @@ def test_a_joint_epoch_trains_both_and_its_checkpoint_carries_the_world_model() 
     try:
         joint = step.joint
         assert joint is not None
-        model = step.config.model
-        assert isinstance(model, MinGRUPolicy.Config)
-        agents, horizon = step.env.num_envs, step.config.rollout.horizon
-        features = torch.randn(
-            horizon,
-            agents,
-            36,
-            generator=torch.Generator().manual_seed(6),
-        )
-        rollout = LearnerRollout.from_time_major(
-            *_rollout(model, agents=agents, horizon=horizon),
-            reward_scale=1.0,
-            reward_clip=1.0,
-            features=features.bfloat16(),
-            contexts=random_contexts(
-                torch.tensor(((2, 3, 4, 1), (1, 2, 1, 2))),
-                torch.tensor(((0, 0, 0, 1), (1, 1, 1, 1))).bool(),
-                schema=craftax_schema(),
-                slots=3,
-                counts=torch.tensor((1, 0)),
-                seed=5,
-            ),
-        )
+        rollout = _drawn_rollout(step)
         before = {name: weight.clone() for name, weight in joint.weights().items()}
         policy = [parameter.detach().clone() for parameter in step.model.parameters()]
         losses, _ = step.learner(step, rollout)
@@ -1210,64 +1188,127 @@ def test_feature_training_needs_a_world_model_feature_and_whole_windows(
 
 
 @pytest.mark.parametrize("joint", [False, True], ids=["plain", "joint"])
-def test_the_windows_average_their_terms_and_feed_the_auxiliary_to_the_first(
-    monkeypatch: pytest.MonkeyPatch,
+def test_the_windows_average_their_terms_and_feed_the_auxiliary_to_one(
     joint: bool,
 ) -> None:
-    """Three windows' terms, ``k`` and ``10 k`` for window ``k``, average to 2 and 20.
+    """Two windows of one agent each, learned from weights a zero rate holds still.
 
-    The sums start in fp32 on the step's device whatever torch's default
-    dtype, and only the first window adds the auxiliary's loss.
+    The epoch's terms are the mean of each window's, learned again after it;
+    the auxiliary's loss joins one window's backward, and a joint step reports
+    the first window's feature gap.
     """
-    step = _joint_step() if joint else _train_step()
-    extra = torch.tensor(5.0)
-    extras: list[Tensor | None] = []
-
-    def learn(*args: object, extra_loss: Tensor | None = None) -> tuple[Tensor, ...]:
-        del args
-        extras.append(extra_loss)
-        k = float(len(extras))
-        names = len(TorchPPO.Config.LOSS_NAMES)
-        terms = torch.full((names,), k, dtype=torch.float32, device=step.device)
-        auxiliary = torch.tensor(10 * k, dtype=torch.float32, device=step.device)
-        return (terms, auxiliary, torch.tensor(k)) if joint else (terms, auxiliary)
-
-    name = "learn_joint_minibatch" if joint else "learn_minibatch"
-    monkeypatch.setattr(f"priml.baselines.craftax.train_step.{name}", learn)
-    monkeypatch.setattr(step.optimizer, "step", lambda: None)
+    config = _joint_config() if joint else _quick(tiny_train_step(), horizon=4)
+    windows = config.learner
+    assert isinstance(windows, AgentWindows.Config)
+    windows.minibatch_size = config.rollout.horizon
+    windows.auxiliary = _FixedAuxiliary.Config()
+    optimizer = config.optimizer
+    assert isinstance(optimizer, FusedMuon.Config)
+    optimizer.lr = 0.0
+    step = _train_step(config)
     try:
         learner = step.learner
         assert isinstance(learner, AgentWindows)
-        learner.offsets = [0, 0, 0]
-        learner.auxiliary = _FixedAuxiliary(extra)
+        assert learner.offsets == [0, 1]
+        auxiliary = learner.auxiliary
+        assert isinstance(auxiliary, _FixedAuxiliary)
+        rollout = _drawn_rollout(step)
+        losses, metrics = learner(step, rollout)
+        assert auxiliary.fixed.grad is not None
+        assert float(auxiliary.fixed.grad) == 1.0
+        learned = [
+            _learn_window(step, rollout.minibatch(offset, learner.rows))
+            for offset in learner.offsets
+        ]
+    finally:
+        step.close()
+    first, second = learned
+    assert not torch.equal(first[0], second[0])
+    assert torch.equal(losses, (first[0] + second[0]) / 2)
+    assert torch.equal(metrics["auxiliary_loss"], (first[1] + second[1]) / 2)
+    assert metrics["fixed/loss"] is auxiliary.fixed
+    if joint:
+        assert not torch.equal(first[2], second[2])
+        assert torch.equal(metrics["joint/feature_gap"], first[2])
+
+
+def test_an_epochs_sums_are_fp32_on_the_steps_device_whatever_the_default_dtype() -> (
+    None
+):
+    config = _quick(tiny_train_step())
+    config.parallelism.device = "meta"
+    step = _train_step(config)
+    try:
         rollout = step._learner_rollout(step.rollout.slots[0])
         default = torch.get_default_dtype()
         torch.set_default_dtype(torch.float64)
         try:
-            losses, metrics = learner(step, rollout)
-            extras.clear()
-            step.device = torch.device("meta")
-            placed, placed_metrics = learner(step, rollout)
+            losses, metrics = step.learner(step, rollout)
         finally:
             torch.set_default_dtype(default)
     finally:
         step.close()
-    assert extras[0] is extra
-    assert extras[1:] == [None, None]
-    assert losses.dtype == metrics["auxiliary_loss"].dtype == torch.float32
-    assert torch.equal(losses, torch.full_like(losses, 2.0))
-    assert float(metrics["auxiliary_loss"]) == 20.0
-    assert metrics["fixed/loss"] is extra
-    if joint:
-        assert float(metrics["joint/feature_gap"]) == 1.0
-    assert placed.device.type == placed_metrics["auxiliary_loss"].device.type == "meta"
+    for value in (losses, metrics["auxiliary_loss"]):
+        assert (value.device.type, value.dtype) == ("meta", torch.float32)
+
+
+def _learn_window(
+    step: CraftaxTrainStep,
+    minibatch: LearnerRollout,
+) -> tuple[Tensor, ...]:
+    """Learn one window as the step's windows learn it, without the auxiliary."""
+    learner = step.learner
+    assert isinstance(learner, AgentWindows)
+    if step.joint is None:
+        return learn_minibatch(step.model, learner.objective, minibatch)
+    return learn_joint_minibatch(step.model, learner.objective, minibatch, step.joint)
+
+
+# A joint step's adds the contexts the store would hold and features scaled away from
+# what they replay to.
+def _drawn_rollout(step: CraftaxTrainStep) -> LearnerRollout:
+    """Return the step's 2 agents' rollout of 4 steps drawn rather than played."""
+    model = step.config.model
+    assert isinstance(model, MinGRUPolicy.Config)
+    agents, horizon = step.env.num_envs, step.config.rollout.horizon
+    buffers = _rollout(model, agents=agents, horizon=horizon)
+    if step.joint is None:
+        return LearnerRollout.from_time_major(
+            *buffers,
+            reward_scale=1.0,
+            reward_clip=1.0,
+        )
+    features = torch.randn(
+        horizon,
+        agents,
+        36,
+        generator=torch.Generator().manual_seed(6),
+    )
+    return LearnerRollout.from_time_major(
+        *buffers,
+        reward_scale=1.0,
+        reward_clip=1.0,
+        features=features.bfloat16(),
+        contexts=random_contexts(
+            torch.tensor(((2, 3, 4, 1), (1, 2, 1, 2))),
+            torch.tensor(((0, 0, 0, 1), (1, 1, 1, 1))).bool(),
+            schema=craftax_schema(),
+            slots=3,
+            counts=torch.tensor((1, 0)),
+            seed=5,
+        ),
+    )
 
 
 class _FixedAuxiliary:
-    """An auxiliary whose loss is a fixed tensor, reported as its metric."""
+    """An auxiliary whose loss is a leaf of its own, reported as its metric."""
 
-    def __init__(self, loss: Tensor) -> None:
-        self.fixed = loss
+    class Config(Fig["_FixedAuxiliary"]):
+        """Nothing to configure."""
+
+    def __init__(self, config: Config) -> None:
+        del config
+        self.fixed = torch.tensor(5.0, requires_grad=True)
 
     def prepare(self, config: CraftaxTrainStep.Config) -> None:
         del config
@@ -1288,6 +1329,11 @@ class _FixedAuxiliary:
 
 def _joint_step() -> CraftaxTrainStep:
     """Return the tiny step on 2 agents, training the smoke world model's feature with its policy."""
+    return _train_step(_joint_config())
+
+
+def _joint_config() -> CraftaxTrainStep.Config:
+    """Return :func:`_joint_step`'s config."""
     config = tiny_train_step()
     config.env.num_envs = 2
     _one_world(config)
@@ -1297,7 +1343,7 @@ def _joint_step() -> CraftaxTrainStep:
     proj = model.proj_feature = Linear.Config()
     proj.channels_in = 36  # The smoke world model's width.
     config.feature_training = _small_bins()
-    return _train_step(config)
+    return config
 
 
 # A pool's world takes 0.7 ms to generate on x86; these steps' tests read none apart.

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import field
+from pathlib import Path
 from types import FunctionType
-from typing import TYPE_CHECKING, Self, cast, override
+from typing import Final, Self, cast, override
 
 import warnings
 
@@ -16,23 +17,28 @@ from torch._subclasses.fake_tensor import (
 )
 from torch.nn import functional
 
+import numpy as np
 import pytest
 import torch
 
+from priml.cost import MixedDeviceError
+from priml.testing import regenerate
 from priml.testing.devices import (
-    MixedDeviceError,
+    DeviceOnly,
     OnCuda,
     RealKernel,
     Unchecked,
     UncheckedPlacementError,
     assert_placed_on_accelerator,
     fake_accelerator,
-    save_on_accelerator,
+    saved_locations,
 )
 
 
-if TYPE_CHECKING:
-    from pathlib import Path
+_CWD: Final[Path] = Path(__file__).resolve().parent
+
+GPU_SAVED: Final = _CWD / "testdata" / "gpu_saved.pt"
+"""A checkpoint a GPU saved, as ``torch.load`` meets one on any host."""
 
 
 class _Offset(nn.Module):
@@ -229,6 +235,90 @@ def test_a_forward_that_differentiates_is_reported_as_unchecked(
     )
 
 
+@pytest.mark.parametrize(
+    ("read", "operation"),
+    list[tuple[Callable[[Tensor], object], str]](
+        [
+            (Tensor.tolist, "Tensor.tolist"),
+            (lambda x: x.tolist(), "aten::_local_scalar_dense"),
+            (lambda x: x.numpy(), "Tensor.numpy"),
+            (np.asarray, "Tensor.__array__"),
+            (lambda x: x.cpu().tolist(), "aten::_local_scalar_dense"),
+            (lambda x: x.cpu().numpy(), "Tensor.numpy"),
+            (lambda x: x.cpu().sum().item(), "aten::_local_scalar_dense"),
+            (lambda x: bool(x.cpu()[0, 0]), "aten::_local_scalar_dense"),
+            (lambda x: torch.equal(x.cpu(), x.cpu()), "aten::equal"),
+            (lambda x: torch.zeros(2, 3).copy_(x), "aten::copy_"),
+            (lambda x: torch.zeros(2, 3).fill_(x[0, 0]), "aten::fill_.Tensor"),
+            (
+                lambda x: torch.zeros(3).index_put_((x[0].long(),), torch.ones(3)),
+                "aten::index_put_",
+            ),
+        ],
+    ),
+    ids=[
+        "unbound tolist",
+        "tolist",
+        "numpy",
+        "asarray",
+        "host tolist",
+        "host numpy",
+        "host item",
+        "host bool",
+        "host equal",
+        "copy into host",
+        "fill a host tensor",
+        "host write at accelerator indices",
+    ],
+)
+def test_a_read_of_an_accelerator_value_is_unchecked_on_either_side(
+    read: Callable[[Tensor], object],
+    operation: str,
+) -> None:
+    """A copy to the host holds the accelerator's values, which no fake tensor has."""
+    with (
+        pytest.raises(UncheckedPlacementError) as caught,
+        fake_accelerator("a read") as device,
+    ):
+        read(torch.ones(2, 3, device=device))
+
+    assert caught.value.operation == operation
+    assert str(caught.value).startswith(
+        f"a read cannot be checked on a fake accelerator: {operation} at ",
+    )
+
+
+@pytest.mark.parametrize(
+    ("write", "operation"),
+    list[tuple[Callable[[Tensor], object], str]](
+        [
+            (lambda x: torch.zeros(2, 3).add_(x), "aten::add_.Tensor"),
+            (lambda x: torch.add(x, 1, out=torch.zeros(2, 3)), "aten::add.out"),
+        ],
+    ),
+    ids=["in place", "out"],
+)
+def test_a_host_write_a_real_accelerator_refuses_is_a_mix(
+    write: Callable[[Tensor], object],
+    operation: str,
+) -> None:
+    """Measured on a GPU: only a copy or an indexed write lands on the host."""
+    with (
+        pytest.raises(MixedDeviceError, match=f"a write mixes devices in {operation}"),
+        fake_accelerator("a write") as device,
+    ):
+        write(torch.ones(2, 3, device=device))
+
+
+def test_a_0dim_value_fills_a_tensor_on_any_device() -> None:
+    """Measured on a GPU: ``fill_`` reads a 0-dim value from another device."""
+    with fake_accelerator("a fill") as device:
+        x = torch.ones(2, 3, device=device)
+        filled = x.cpu().fill_(x[0, 1])
+
+    assert (filled.device, filled.shape) == (torch.device("cpu"), (2, 3))
+
+
 def test_a_waiver_naming_autograd_covers_a_forward_that_differentiates() -> None:
     config = _Offset.Config()
     config.offset = lambda x: torch.autograd.grad(x.sum(), x)[0]
@@ -315,6 +405,16 @@ def test_the_fake_accelerator_serves_code_that_is_not_a_module() -> None:
         _ = torch.randn(2, 3, device=device) + torch.zeros(3)
 
 
+def test_the_fake_accelerator_is_the_current_cuda_device() -> None:
+    current_device = torch.cuda.current_device
+    with fake_accelerator("a sum") as device:
+        current = torch.device("cuda", torch.cuda.current_device())
+        total = torch.ones(2, 3).to(current) + torch.ones(3, device=device)
+
+    assert total.device == torch.device("cuda", 0)
+    assert torch.cuda.current_device is current_device
+
+
 @pytest.mark.parametrize(
     ("index", "message"),
     list[tuple[Callable[[torch.device], object], str]](
@@ -372,22 +472,18 @@ def test_indexing_refuses_the_device_mixes_a_real_accelerator_refuses(
                 :,
                 torch.tensor([0, 2]),
             ],
-            lambda cuda: torch.arange(4.0).index_put_(
-                (torch.tensor([0, 2], device=cuda),),
-                torch.ones(2),
-            ),
             lambda cuda: torch.arange(4.0, device=cuda).index_put_(
                 (torch.tensor([0, 2]),),
                 torch.tensor(1.0),
             ),
         ],
     ),
-    ids=["host index", "index of a write", "0-dim values"],
+    ids=["host index", "0-dim values"],
 )
 def test_indexing_accepts_the_device_mixes_a_real_accelerator_accepts(
     index: Callable[[torch.device], object],
 ) -> None:
-    """Host indices, indices of a write, and 0-dim values cross devices on a GPU."""
+    """Host indices and 0-dim values cross devices on a GPU."""
     with fake_accelerator("an index") as device:
         _ = index(device)
 
@@ -415,10 +511,14 @@ def test_host_work_inside_runs_for_real_and_a_module_built_there_moves() -> None
         linear = nn.Linear(2, 3)
         built = type(linear.weight.data)
         total = torch.ones(3).sum().item()
+        listed = torch.ones(3).tolist()
+        array = torch.ones(3).numpy()
         out = linear.to(device)(torch.ones(4, 2, device=device))
 
     assert built is Tensor
     assert total == 3.0
+    assert listed == [1.0, 1.0, 1.0]
+    assert array.tolist() == [1.0, 1.0, 1.0]
     assert out.device == torch.device("cuda", 0)
 
 
@@ -514,25 +614,43 @@ def test_numpy_refuses_unless_forced_as_it_does_for_cuda_memory() -> None:
     assert value.numpy(force=True).tolist() == [0.0, 1.0, 2.0]
 
 
-def test_a_checkpoint_saved_on_a_missing_gpu_loads_only_onto_the_host(
-    tmp_path: Path,
+@pytest.mark.parametrize("device", ["mps", "cuda:1"])
+def test_device_only_names_its_device_and_leaves_the_model_where_it_was_built(
+    device: str,
 ) -> None:
-    state = {"weight": torch.arange(6.0).view(2, 3), "bias": torch.arange(2.0)}
-    path = tmp_path / "state.pt"
-    save_on_accelerator(state, path)
+    model = nn.Linear(2, 3)
+    strategy = DeviceOnly.Config(device=device).make()
 
-    with pytest.raises(RuntimeError, match="deserialize object on"):
-        torch.load(path, weights_only=True)
-    loaded = cast(
+    assert strategy(model) is model
+    assert strategy.device == torch.device(device)
+    assert model.weight.device == torch.device("cpu")
+
+
+def test_device_only_names_the_meta_device_by_default() -> None:
+    assert DeviceOnly.Config().make().device == torch.device("meta")
+
+
+@pytest.mark.gpu_torch_cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_the_gpu_saved_fixture_is_minted_on_a_gpu() -> None:
+    """Writes the fixture when missing or under ``--regenerate-b4b``, else checks it."""
+    if regenerate.b4b() or not GPU_SAVED.is_file():
+        torch.save({"weight": torch.arange(6.0, device="cuda").view(2, 3)}, GPU_SAVED)
+
+    assert saved_locations(GPU_SAVED) == {"cuda:0"}
+
+
+def test_saved_locations_names_each_storages_device_on_any_host(tmp_path: Path) -> None:
+    host = tmp_path / "host.pt"
+    torch.save({"bias": torch.arange(2.0)}, host)
+
+    assert saved_locations(GPU_SAVED) == {"cuda:0"}
+    assert saved_locations(host) == {"cpu"}
+    stored = cast(
         dict[str, Tensor],
-        torch.load(path, map_location="cpu", weights_only=True),
+        torch.load(GPU_SAVED, map_location="cpu", weights_only=True),
     )
-    assert loaded.keys() == state.keys()
-    assert all(torch.equal(loaded[name], state[name]) for name in state)
-    plain = tmp_path / "plain.pt"
-    torch.save(state, plain)
-    reloaded = cast(dict[str, Tensor], torch.load(plain, weights_only=True))
-    assert reloaded["bias"].device.type == "cpu"
+    assert torch.equal(stored["weight"], torch.arange(6.0).view(2, 3))
 
 
 if __name__ == "__main__":

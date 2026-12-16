@@ -28,7 +28,7 @@ from priml.cost import cost
 from priml.model.init import unit_fan_in_uniform
 from priml.model.sequential import Sequential
 from priml.model.swiglu import SwiGLU
-from priml.testing.devices import assert_forward_placed, fake_accelerator
+from priml.testing.devices import fake_accelerator
 from priml.testing.golden import assert_pprint_golden
 from priml.train.train_step import TrainStep
 
@@ -209,7 +209,6 @@ def test_history_network_traces_and_stays_on_its_input_device() -> None:
     inputs = torch.randn(5, 3, 2, requires_grad=True)
     module = config.make()
     assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs)
 
 
 @pytest.mark.parametrize("accumulate", [1, 3])

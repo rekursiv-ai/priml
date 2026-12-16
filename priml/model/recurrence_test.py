@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from torch import Tensor, nn
+from torch import Tensor
 
 import pytest
 import torch
@@ -14,7 +14,6 @@ from priml.model.recurrence import (
     SingleLatentRecurrence,
     two_latent_refine,
 )
-from priml.testing.devices import assert_forward_placed
 
 
 def _add_one(z: Tensor, cos_sin: tuple[Tensor, Tensor] | None) -> Tensor:
@@ -207,21 +206,6 @@ def test_recurrence_is_placed_and_traces(
         keywords={"collect_intermediates": False},
     )
     assert traced.params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs, _run_recurrence)
-
-
-def _run_recurrence(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-    assert isinstance(module, DeepRecurrence)
-    input_emb, z_slow, z_fast = inputs
-    output = module(
-        _add_core,
-        input_emb,
-        z_slow,
-        z_fast,
-        None,
-        collect_intermediates=False,
-    )
-    return output.logits
 
 
 def _add_core(

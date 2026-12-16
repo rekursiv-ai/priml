@@ -29,12 +29,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, cast
 
 import argparse
-import functools
 import io
 import tempfile
 
 from priml.baselines.mlsbench.dl.vision import reference, upstream
 from priml.baselines.mlsbench.dl.vision.experiments import exp000
+from priml.baselines.mlsbench.dl.vision.sides import RunSides
 from priml.baselines.mlsbench.dl.vision.upstream import (
     PRISTINE,
     Batches,
@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     import torch
 
     from priml.baselines.mlsbench.dl.vision.reference import VisionLoop
+    from priml.baselines.mlsbench.dl.vision.sides import CaptureSides
 else:
     from wrapt import lazy_import
 
@@ -85,15 +86,23 @@ REQUIRED_PORT: Final = (
 """Random call sites of the port that a capture run must reach."""
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None, *, sides: CaptureSides) -> int:
     """Capture and compare; return the process exit code.
+
+    Args:
+      argv: The command-line arguments; the process's by default.
+      sides: Runs the capture and each of its steps; :class:`RunSides` for real.
 
     Returns:
       code: As :func:`run`.
 
     """
-    flags = cast(Flags, parser(__doc__).parse_args())
-    return run(functools.partial(capture, flags.root), flags.out, write=write_goldens)
+    flags = cast(Flags, parser(__doc__).parse_args(argv))
+    return run(
+        lambda scratch: sides(capture, flags.root, scratch, sides=sides),
+        flags.out,
+        write=write_goldens,
+    )
 
 
 class Flags(Protocol):
@@ -202,32 +211,38 @@ def write_with_sites(out: Path, captured: reference.Captured) -> None:
     write_sites(out, captured.sites)
 
 
-def capture(root: Path, scratch: Path) -> reference.Captured:
+def capture(root: Path, scratch: Path, *, sides: CaptureSides) -> reference.Captured:
     """Run both sides and compare them.
 
     Args:
       root: Clone of the benchmark.
       scratch: Directory the loader splits go to.
+      sides: Runs each step of either side.
 
     Returns:
       captured: The reference's values, keyed as the port's are.
 
     """
-    pristine = upstream.load_script(root / PRISTINE)
+    pristine = sides(upstream.load_script, root / PRISTINE)
     with upstream.hidden_accelerators():
-        trace = upstream.trace_main(pristine)
-        batches = upstream.upstream_batches(pristine)
-        record = upstream.upstream_record(pristine, trace, batches[0])
-        sites = upstream.upstream_sites(pristine)
-        fmnist_sites = upstream.upstream_fmnist_sites(pristine)
-        report = compare_wiring(trace) + compare_full_size(pristine, trace)
-        report += compare_tiny_settings(pristine)
-        settings, settings_report = capture_settings(pristine, scratch)
-    port = reference.port_record(scratch)
-    port_sites = reference.draw_sites(scratch)
-    port_fmnist_sites = reference.fmnist_draw_sites(scratch)
+        trace = sides(upstream.trace_main, pristine)
+        batches = sides(upstream.upstream_batches, pristine)
+        record = sides(upstream.upstream_record, pristine, trace, batches[0])
+        sites = sides(upstream.upstream_sites, pristine)
+        fmnist_sites = sides(upstream.upstream_fmnist_sites, pristine)
+        report = compare_wiring(trace) + sides(compare_full_size, pristine, trace)
+        report += sides(compare_tiny_settings, pristine, sides=sides)
+        settings, settings_report = sides(
+            capture_settings,
+            pristine,
+            scratch,
+            sides=sides,
+        )
+    port = sides(reference.port_record, scratch)
+    port_sites = sides(reference.draw_sites, scratch)
+    port_fmnist_sites = sides(reference.fmnist_draw_sites, scratch)
     report += mismatches(record, port)
-    report += compare_loaders(batches, reference.loader_batches(scratch))
+    report += compare_loaders(batches, sides(reference.loader_batches, scratch))
     report += check_sites(sites, port_sites)
     report += [
         f"fmnist {line}" for line in check_sites(fmnist_sites, port_fmnist_sites)
@@ -248,12 +263,15 @@ def capture(root: Path, scratch: Path) -> reference.Captured:
 def capture_settings(
     script: Upstream,
     scratch: Path,
+    *,
+    sides: CaptureSides,
 ) -> tuple[dict[str, Tensor], list[str]]:
     """Compare every one of :data:`reference.SETTINGS` with the reference.
 
     Args:
       script: The pristine reference script.
       scratch: Directory the loader splits go to.
+      sides: Runs each step of either side.
 
     Returns:
       record: The reference's values, keyed as :func:`reference.settings_record`.
@@ -261,28 +279,29 @@ def capture_settings(
         forwards and draws, the loss wiring, and every loader pixel.
 
     """
-    traces, record = upstream.upstream_settings(script)
-    report = mismatches(record, reference.settings_record(scratch))
+    traces, record = sides(upstream.upstream_settings, script)
+    report = mismatches(record, sides(reference.settings_record, scratch))
     for name in reference.CAPTURED:
         setting = reference.SETTINGS[name]
         trace = traces[name]
         report += compare_wiring(trace, classes=setting.classes)
-        report += compare_setting(trace, name)
+        report += sides(compare_setting, trace, name, sides=sides)
         report += [
             f"settings/{name}/{line}"
             for line in compare_loaders(
-                upstream.upstream_batches(script, dataset=setting.dataset),
-                reference.setting_batches(scratch, name),
+                sides(upstream.upstream_batches, script, dataset=setting.dataset),
+                sides(reference.setting_batches, scratch, name),
             )
         ]
     return record, report
 
 
-def compare_tiny_settings(script: Upstream) -> list[str]:
+def compare_tiny_settings(script: Upstream, *, sides: CaptureSides) -> list[str]:
     """Compare each setting's shallowest network, built and run, with the reference's.
 
     Args:
       script: The pristine reference script.
+      sides: Runs each step of either side.
 
     Returns:
       report: One line per differing tensor of the state, in registration
@@ -294,11 +313,12 @@ def compare_tiny_settings(script: Upstream) -> list[str]:
     for name in ("vgg16bn-cifar100", "mobilenetv2-fmnist"):
         setting = reference.SETTINGS[name]
         with reference.seeded(reference.SEED), host_agnostic_numerics():
-            theirs = upstream.tiny_model(script, setting.arch, reference.CLASSES)
+            theirs = sides(upstream.tiny_model, script, setting.arch, reference.CLASSES)
             script.initialize_weights(theirs)
             want = {"draws": rng_fingerprint()}
         with reference.seeded(reference.SEED), host_agnostic_numerics():
-            ours = reference.tiny_step(
+            ours = sides(
+                reference.tiny_step,
                 setting.experiment,
                 blocks=(1, 1, 1),
                 classes=reference.CLASSES,
@@ -323,6 +343,7 @@ def compare_task_settings(
     *,
     pristine: str,
     build: Callable[[Upstream, str], nn.Module] = upstream.initialized_tiny,
+    sides: CaptureSides,
 ) -> tuple[dict[str, Tensor], list[str]]:
     """Compare every variant of a task at each setting with the variant's script.
 
@@ -333,6 +354,7 @@ def compare_task_settings(
       scratch: Directory the loader splits go to.
       pristine: The variant whose script runs the loaders.
       build: As :func:`upstream.upstream_setting`.
+      sides: Runs each step of either side.
 
     Returns:
       record: The scripts' values, keyed as :func:`reference.task_settings_record`.
@@ -346,19 +368,32 @@ def compare_task_settings(
         for setting, variants in experiments.items():
             for variant, factory in variants.items():
                 key = f"{setting}/{variant}"
-                trace, network = upstream.upstream_setting(
+                trace, network = sides(
+                    upstream.upstream_setting,
                     scripts[variant],
                     setting,
                     key=key,
                     build=build,
                 )
                 record |= network
-                report += compare_setting(trace, setting, factory, key=key)
+                report += sides(
+                    compare_setting,
+                    trace,
+                    setting,
+                    factory,
+                    key=key,
+                    sides=sides,
+                )
             spec = reference.SETTINGS[setting]
             if spec.dataset == "cifar100":
                 continue
-            batches = upstream.upstream_batches(scripts[pristine], dataset=spec.dataset)
-            decoded = reference.decode_batches(
+            batches = sides(
+                upstream.upstream_batches,
+                scripts[pristine],
+                dataset=spec.dataset,
+            )
+            decoded = sides(
+                reference.decode_batches,
                 batches[0],
                 config=spec.experiment().dataset,
                 source=spec.split()[0],
@@ -368,10 +403,13 @@ def compare_task_settings(
                 f"settings/{setting}/{line}"
                 for line in compare_loaders(
                     batches,
-                    reference.setting_batches(scratch, setting),
+                    sides(reference.setting_batches, scratch, setting),
                 )
             ]
-    report += mismatches(record, reference.task_settings_record(experiments, scratch))
+    report += mismatches(
+        record,
+        sides(reference.task_settings_record, experiments, scratch),
+    )
     return record, report
 
 
@@ -381,6 +419,7 @@ def compare_setting(
     factory: Callable[[], VisionLoop] | None = None,
     *,
     key: str | None = None,
+    sides: CaptureSides,
 ) -> list[str]:
     """Compare a setting's full network, as ``main`` initialized it, with the port's.
 
@@ -392,6 +431,7 @@ def compare_setting(
       name: A key of :data:`reference.SETTINGS`.
       factory: The port's experiment; the setting's pristine one by default.
       key: Names the report's lines; ``name`` by default.
+      sides: Runs each step of either side.
 
     Returns:
       report: One line per tensor that differs, in registration order, then
@@ -399,7 +439,10 @@ def compare_setting(
 
     """
     with reference.seeded(reference.SEED), host_agnostic_numerics():
-        ours = reference.full_step(factory or reference.SETTINGS[name].experiment).model
+        ours = sides(
+            reference.full_step,
+            factory or reference.SETTINGS[name].experiment,
+        ).model
         draws = rng_fingerprint()
     return [
         f"settings/{key or name}/state: {line}"
@@ -761,5 +804,5 @@ def _flat(batches: Sequence[dict[str, Tensor]]) -> dict[str, Tensor]:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sides=RunSides()))
 # vim: ft=python

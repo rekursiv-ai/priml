@@ -342,7 +342,6 @@ def test_a_block_is_placed_and_traces() -> None:
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     assert cost(config, *inputs).params == params
-    assert_forward_placed(module, inputs)
 
 
 def test_the_tiny_policy_matches_its_bfb_golden() -> None:

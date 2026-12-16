@@ -543,7 +543,6 @@ def test_router_is_placed_and_traces(config: Router.Config) -> None:
     module = config.make()
     inputs = torch.randn(3, 8, requires_grad=True)
     assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, inputs, _first_tensor)
 
 
 def test_moe_is_placed_and_traces() -> None:

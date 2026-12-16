@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from types import SimpleNamespace
-from typing import cast, override
+from typing import TYPE_CHECKING, cast
 
 from configgle import PartialConfig
 from torch import Tensor, nn
@@ -28,7 +27,11 @@ from priml.model.attention.kernel import SdpaNaive
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
 from priml.model.special import Identity
-from priml.testing.devices import assert_forward_placed
+from priml.testing.triton_interpreter import triton_interpreter
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def test_memory_gates_start_at_zero_without_bias() -> None:
@@ -436,7 +439,6 @@ def test_every_attention_gate_places_its_tensors_and_traces() -> None:
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     x = torch.randn(3, 4, 12, requires_grad=True)
-    assert_forward_placed(module, x, _run_all_attention_gates)
     memory = torch.ones(3, 4, 12)
     traced = cost(
         config,
@@ -450,21 +452,6 @@ def test_every_attention_gate_places_its_tensors_and_traces() -> None:
         },
     )
     assert traced.params == params
-
-
-def _run_all_attention_gates(module: nn.Module, x: Tensor) -> Tensor:
-    assert isinstance(module, CausalAttention)
-    return module(
-        x,
-        # CausalAttention broadcasts rotary values across the head axis.
-        cos_sin=(
-            torch.ones(4, 1, 2, device=x.device),
-            torch.zeros(4, 1, 2, device=x.device),
-        ),
-        value_embedding=torch.ones_like(x),
-        bigram_value=torch.ones_like(x),
-        trigram_value=torch.ones_like(x),
-    )
 
 
 def test_causal_attention_rejects_non_tensor_memories_and_supports_fused_rope(
@@ -661,184 +648,41 @@ def test_qk_validation_rejects_bad_shapes_and_widths() -> None:
             fused_qk_norm_rope(bad, bad, torch.ones(3, 2), torch.zeros(3, 2))
 
 
-def test_qk_cuda_adapters_launch_with_expected_geometry(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "shape",
+    [(2, 4, 8, 16), (2, 3, 5, 4)],
+    ids=["whole-blocks", "masked-rows"],
+)
+def test_the_qk_kernels_match_the_fp32_reference_under_the_triton_interpreter(
+    shape: tuple[int, int, int, int],
 ) -> None:
-    class Launcher:
-        def __init__(self) -> None:
-            self.arguments: dict[str, object] = {}
+    """Triton's CPU interpreter runs each launcher and kernel body.
 
-        def __getitem__(
-            self,
-            grid: Callable[[dict[str, int]], tuple[int, ...]],
-        ) -> Callable[..., None]:
-            def launch(**arguments: object) -> None:
-                assert grid({"block": 4}) == (16,)
-                self.arguments = arguments
-
-            return launch
-
-    forward, backward = Launcher(), Launcher()
-
-    def cdiv(n: int, b: int) -> int:
-        return (n + b - 1) // b
-
-    monkeypatch.setattr(attention, "triton", SimpleNamespace(cdiv=cdiv))
-    monkeypatch.setattr(attention, "_compiled_qk_forward", lambda: forward)
-    monkeypatch.setattr(attention, "_compiled_qk_backward", lambda: backward)
-    q = torch.randn(2, 4, 8, 32)[..., ::2]
-    k = torch.randn(2, 4, 8, 16)
-    dq, dk = torch.randn_like(q), torch.randn_like(k)
-    # _qk_forward_cuda consumes phase with a singleton head axis.
-    cos, sin = torch.randn(4, 1, 8), torch.randn(4, 1, 8)
-
-    q_out, k_out = attention._qk_forward_cuda(q, k, cos, sin)
-    assert q_out.shape == q.shape
-    assert q_out.is_contiguous()
-    assert k_out.shape == k.shape
-    assert k_out.is_contiguous()
-    assert forward.arguments["n_rows"] == 64
-    assert forward.arguments["geometry"] == (8, 4)
-    forward_constants = cast(tuple[float, int, bool], forward.arguments["constants"])
-    assert forward_constants == (1.1920928955078125e-07, 8, True)
-    assert type(forward_constants[1]) is int
-    forward_buffers = cast(tuple[Tensor, ...], forward.arguments["buffers"])
-    assert forward_buffers[0].is_contiguous()
-    assert forward_buffers[1].is_contiguous()
-
-    q_grad, k_grad = attention._qk_backward_cuda(dq, dk, q, k, cos=cos, sin=sin)
-    assert q_grad.shape == q.shape
-    assert q_grad.is_contiguous()
-    assert k_grad.shape == k.shape
-    assert k_grad.is_contiguous()
-    assert backward.arguments["n_rows"] == 64
-    assert backward.arguments["geometry"] == (8, 4)
-    backward_constants = cast(tuple[float, int, bool], backward.arguments["constants"])
-    assert backward_constants == (1.1920928955078125e-07, 8, True)
-    assert type(backward_constants[1]) is int
-    backward_buffers = cast(tuple[Tensor, ...], backward.arguments["buffers"])
-    assert all(value.is_contiguous() for value in backward_buffers)
-
-
-def test_qk_triton_kernels_load_masked_rows_and_store_all_outputs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class Symbol:
-        def __init__(self, expression: str) -> None:
-            self.expression = expression
-
-        @override
-        def __repr__(self) -> str:
-            return self.expression
-
-        def __getitem__(self, key: object) -> Symbol:
-            return Symbol(f"{self.expression}[{key!r}]")
-
-        def to(self, dtype: object) -> Symbol:
-            return Symbol(f"{self.expression}.to({dtype!r})")
-
-        def __add__(self, other: object) -> Symbol:
-            return Symbol(f"({self.expression}+{other!r})")
-
-        def __radd__(self, other: object) -> Symbol:
-            return Symbol(f"({other!r}+{self.expression})")
-
-        def __sub__(self, other: object) -> Symbol:
-            return Symbol(f"({self.expression}-{other!r})")
-
-        def __mul__(self, other: object) -> Symbol:
-            return Symbol(f"({self.expression}*{other!r})")
-
-        def __rmul__(self, other: object) -> Symbol:
-            return Symbol(f"({other!r}*{self.expression})")
-
-        def __truediv__(self, other: object) -> Symbol:
-            return Symbol(f"({self.expression}/{other!r})")
-
-        def __floordiv__(self, other: object) -> Symbol:
-            return Symbol(f"({self.expression}//{other!r})")
-
-        def __mod__(self, other: object) -> Symbol:
-            return Symbol(f"({self.expression}%{other!r})")
-
-        def __lt__(self, other: object) -> Symbol:
-            return Symbol(f"({self.expression}<{other!r})")
-
-    loads: list[tuple[Tensor, dict[str, object]]] = []
-    stores: list[tuple[Tensor, Symbol, dict[str, object]]] = []
-
-    def load(pointer: Tensor, **kwargs: object) -> Symbol:
-        loads.append((pointer, kwargs))
-        return Symbol(f"load{len(loads)}")
-
-    def store(pointer: Tensor, value: Symbol, **kwargs: object) -> None:
-        stores.append((pointer, value, kwargs))
-
-    def program_id(axis: int) -> Symbol:
-        del axis
-        return Symbol("pid")
-
-    def arange(start: int, stop: int) -> Symbol:
-        return Symbol(f"arange({start},{stop})")
-
-    def sum_symbols(value: Symbol, axis: int) -> Symbol:
-        return Symbol(f"sum({value!r},{axis})")
-
-    language = SimpleNamespace(
-        float32=object(),
-        program_id=program_id,
-        arange=arange,
-        load=load,
-        store=store,
-        sum=sum_symbols,
-    )
-    monkeypatch.setattr(attention, "language", language)
-
-    def rsqrt(value: Symbol) -> Symbol:
-        return Symbol(f"rsqrt({value!r})")
-
-    monkeypatch.setattr(attention, "libdevice", SimpleNamespace(rsqrt=rsqrt))
-    pointers = tuple(torch.full((1,), float(index)) for index in range(12))
-
-    forward_kernel = cast(
-        Callable[..., object],
-        attention.__dict__["_qk_norm_rope_fwd_triton"],
-    )
-    forward_kernel(
-        buffers=pointers[:6],
-        n_rows=5,
-        geometry=(2, 4),
-        constants=(1.1920928955078125e-07, 4, False),
-        block=4,
-    )
-    assert len(loads) == 6
-    assert all("mask" in kwargs and kwargs["other"] == 0.0 for _, kwargs in loads)
-    assert len(stores) == 4
-    assert all("mask" in kwargs for _, _, kwargs in stores)
-    assert "tensor([0.])" in repr(loads[0][0])
-    assert "tensor([1.])" in repr(loads[2][0])
-    assert "tensor([2.])" in repr(loads[4][0])
-
-    loads.clear()
-    stores.clear()
-    backward_kernel = cast(
-        Callable[..., object],
-        attention.__dict__["_qk_norm_rope_bwd_triton"],
-    )
-    backward_kernel(
-        buffers=pointers[:8],
-        n_rows=5,
-        geometry=(2, 4),
-        constants=(1.1920928955078125e-07, 4, False),
-        block=4,
-    )
-    assert len(loads) == 10
-    assert all("mask" in kwargs and kwargs["other"] == 0.0 for _, kwargs in loads)
-    assert len(stores) == 4
-    assert all("mask" in kwargs for _, _, kwargs in stores)
-    assert "tensor([2.])" in repr(loads[0][0])
-    assert "tensor([0.])" in repr(loads[4][0])
-    assert "tensor([4.])" in repr(loads[8][0])
+    Sixty-four rows fill every block; thirty rows leave the last one masked.
+    """
+    batch, tokens, heads, width = shape
+    # A strided query reaches the launchers' contiguous copies.
+    q = torch.randn(batch, tokens, heads, 2 * width)[..., ::2]
+    k = torch.randn(shape)
+    dq, dk = torch.randn(shape), torch.randn(shape)
+    # The launchers broadcast phase across the head axis.
+    phase = torch.randn(tokens, 1, width // 2)
+    cos, sin = phase.cos(), phase.sin()
+    with triton_interpreter(
+        attention._compiled_qk_forward,
+        attention._compiled_qk_backward,
+    ):
+        outputs = attention._qk_forward_cuda(q, k, cos, sin)
+        gradients = attention._qk_backward_cuda(dq, dk, q, k, cos=cos, sin=sin)
+    for actual, value in zip(outputs, (q, k), strict=True):
+        assert actual.is_contiguous()
+        torch.testing.assert_close(actual, _qk_reference(value, cos, sin))
+    for actual, gradient, value in zip(gradients, (dq, dk), (q, k), strict=True):
+        assert actual.is_contiguous()
+        torch.testing.assert_close(
+            actual,
+            _qk_backward_reference(gradient, value, cos, sin),
+        )
 
 
 if __name__ == "__main__":

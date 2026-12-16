@@ -37,7 +37,6 @@ from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3 import Qwen3, remap_hf_state_dict
 from priml.model.transformer.transformer import Transformer, head_is_tied
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -119,7 +118,6 @@ def test_qwen3_traces_on_meta_and_places_on_the_accelerator(
     module = config.make()
     tokens = torch.randint(0, 32, (3, 5))
     assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, tokens)
 
 
 def synth_hf_state_dict(cfg: Qwen3.Config) -> dict[str, Tensor]:

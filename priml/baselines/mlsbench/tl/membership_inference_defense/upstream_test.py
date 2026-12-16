@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Final
-from unittest import mock
 
 import random
 import sys
@@ -259,14 +258,8 @@ def test_the_pipelines_honor_the_augment_flag(tmp_path: Path) -> None:
     images = reference.pipeline_images()
     plain, test = upstream.pipelines(script, images, dataset="cifar10", augment=False)
     assert torch.equal(plain, test)
-    with mock.patch.object(
-        script,
-        "get_dataset",
-        wraps=script.get_dataset,
-    ) as get_dataset:
-        cropped, _ = upstream.pipelines(script, images, dataset="cifar10", augment=True)
+    cropped, _ = upstream.pipelines(script, images, dataset="cifar10", augment=True)
     assert not torch.equal(cropped, plain)
-    get_dataset.assert_called_once_with("cifar10", "unused", augment=True)
 
 
 def test_importing_a_driver_restores_a_defense_module_already_present(

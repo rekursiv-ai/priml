@@ -15,7 +15,7 @@ import warnings
 from configgle import traverse
 from pyarrow import Table, parquet
 from torch import Tensor, nn
-from torch._subclasses.fake_tensor import FakeTensor
+from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 from treekle import json_dumps
 
@@ -1166,59 +1166,37 @@ def test_segment_replication_preserves_every_node_edge_and_root_identity() -> No
     ]
 
 
-def test_segment_replication_stays_on_the_accelerator_past_its_one_read() -> None:
-    indices = torch.tensor([1, 0, 1])
-    host, _, _ = take_graphs(_chains(), indices)
-    read = [int(host.topology.node_counts.sum()), *host.topology.edge_type_counts]
-    with (
-        fake_accelerator("take_graphs") as device,
-        mock.patch.object(FakeTensor, "tolist", return_value=read) as tolist,
-    ):
-        result, sizes, offsets = take_graphs(
-            _on_device(_chains(), device),
-            indices.to(device),
-        )
-    tolist.assert_called_once_with()
-    topology = result.topology
-    placed = (topology.source, topology.destination, topology.edge_type, sizes)
-    nodes = (offsets, result.features, result.node_ids)
-    assert {tensor.device.type for tensor in (*placed, *nodes)} == {device.type}
+@pytest.mark.parametrize("producer", ["take_graphs", "remove_atoms"])
+def test_segment_replication_stays_on_the_accelerator_up_to_its_one_read(
+    producer: str,
+) -> None:
+    """Both stop at the batched size read in `take_graphs`, with no device mixed."""
+    with pytest.raises(UncheckedPlacementError) as caught:
+        _replicate_on_accelerator(producer)
+    assert caught.value.operation == "aten::_local_scalar_dense"
+    assert " in take_graphs reads tensor values" in str(caught.value)
 
 
-def test_atom_removal_stays_on_the_accelerator_until_it_masks_the_cut_bonds() -> None:
-    indices = torch.tensor([0, 1])
-    host, _, _ = take_graphs(_chains(), indices)
-    read = [int(host.topology.node_counts.sum()), *host.topology.edge_type_counts]
-    with (
-        pytest.raises(UncheckedPlacementError) as caught,
-        fake_accelerator("remove_atoms") as device,
-        mock.patch.object(FakeTensor, "tolist", return_value=read),
-    ):
-        remove_atoms(
-            _on_device(_chains(), device),
-            indices.to(device),
-            torch.tensor([2, 1], device=device),
-            {},
-        )
-    assert caught.value.operation == "aten::nonzero"
+def _replicate_on_accelerator(producer: str) -> None:
+    """Run `producer` on two chains placed on the fake accelerator."""
+    with fake_accelerator(producer) as device:
+        graph = _on_device(_chains(), device)
+        indices = torch.tensor([0, 1], device=device)
+        if producer == "take_graphs":
+            take_graphs(graph, indices)
+        else:
+            remove_atoms(graph, indices, torch.tensor([2, 1], device=device), {})
 
 
 def test_atom_removal_reads_the_device_only_where_its_shapes_need_values() -> None:
-    read = Tensor.tolist
-    listed: list[Tensor] = []
-
-    def tolist(self: Tensor) -> object:
-        listed.append(self)
-        return read(self)
-
-    with mock.patch.object(Tensor, "tolist", tolist), _DeviceReads() as reads:
+    with _HostLists() as listed, _DeviceReads() as reads:
         remove_atoms(
             _chains(),
             torch.tensor([0, 1]),
             torch.tensor([2, 1]),
             {"probability": torch.tensor([0.25, 0.75])},
         )
-    assert len(listed) == 3
+    assert listed.count == 3
     assert reads.counts == {
         "aten::_local_scalar_dense": 1,
         "aten::_unique2": 3,
@@ -1227,6 +1205,26 @@ def test_atom_removal_reads_the_device_only_where_its_shapes_need_values() -> No
         "aten::index_put_": 1,
         "aten::nonzero": 2,
     }
+
+
+class _HostLists(TorchFunctionMode):
+    """Count the ``Tensor.tolist`` calls, each a whole tensor read on the host."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.count = 0
+
+    @override
+    def __torch_function__(
+        self,
+        func: Callable[..., object],
+        types: Sequence[type],
+        args: Sequence[object] = (),
+        kwargs: Mapping[str, object] | None = None,
+    ) -> object:
+        if func is Tensor.tolist:
+            self.count += 1
+        return func(*args, **(kwargs or {}))
 
 
 class _DeviceReads(TorchDispatchMode):

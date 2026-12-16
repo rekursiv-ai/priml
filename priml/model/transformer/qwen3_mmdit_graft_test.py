@@ -14,7 +14,6 @@ from priml.model.transformer.mmdit import MMDiTStream
 from priml.model.transformer.mmdit_graft_test import (
     _assert_transferred,
     _language_only_masks,
-    run_graft,
 )
 from priml.model.transformer.qwen3 import Qwen3
 from priml.model.transformer.qwen3_mmdit_graft import Qwen3MMDiTGraft
@@ -26,7 +25,6 @@ from priml.model.transformer.qwen3_test import (
     synth_hf_state_dict,
 )
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -144,7 +142,6 @@ def test_graft_traces_on_meta_and_places_on_the_accelerator() -> None:
         [other],
         keywords={"attn_mask": [None, None]},
     ).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, (tokens, other), run_graft)
 
 
 if __name__ == "__main__":

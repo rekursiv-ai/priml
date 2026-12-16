@@ -44,7 +44,6 @@ from priml.model.swiglu import (
 )
 from priml.testing import golden
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -125,7 +124,6 @@ def test_an_activation_module_traces_and_follows_its_input_device(
     config.act = function
     value = torch.randn(2, 3, 4, requires_grad=True)
     assert cost(config, value).params == 0
-    assert_forward_placed(config.make(), value)
 
 
 def test_elu_keeps_native_values() -> None:
@@ -862,7 +860,6 @@ def test_swiglu_traces_and_follows_its_input_device(
     module = config.make()
     tokens = torch.randn(*shape, requires_grad=True)
     assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, tokens)
 
 
 def test_finalize_sizes_a_middle_that_derives_no_width_of_its_own() -> None:

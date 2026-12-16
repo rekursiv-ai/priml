@@ -38,12 +38,14 @@ from priml.baselines.mlsbench.dl.vision import (
     upstream as vision_upstream,
 )
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
+from priml.baselines.mlsbench.dl.vision.sides import CaptureSides, RunSides
 from priml.baselines.mlsbench.tl.backdoor_defense import reference, upstream
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import mismatches, rng_fingerprint
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from torch import Tensor, nn
@@ -70,8 +72,12 @@ REQUIRED_PORT: Final = (
 """Random call sites of the port that a capture run must reach."""
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None, *, sides: CaptureSides) -> int:
     """Capture and compare; return the process exit code.
+
+    Args:
+      argv: The command-line arguments; the process's by default.
+      sides: Runs the capture and each of its steps; :class:`RunSides` for real.
 
     Returns:
       code: As :func:`capture_reference.run`.
@@ -79,71 +85,77 @@ def main() -> int:
     """
     flags = cast(
         capture_reference.Flags,
-        capture_reference.parser(__doc__).parse_args(),
+        capture_reference.parser(__doc__).parse_args(argv),
     )
     return capture_reference.run(
-        functools.partial(capture, flags.root),
+        lambda scratch: sides(capture, flags.root, scratch, sides=sides),
         flags.out,
         write=write_goldens,
     )
 
 
-def capture(root: Path, scratch: Path) -> vision_reference.Captured:
+def capture(
+    root: Path,
+    scratch: Path,
+    *,
+    sides: CaptureSides,
+) -> vision_reference.Captured:
     """Run both sides and compare them.
 
     Args:
       root: Clone of the benchmark.
       scratch: Directory the edited defenses and the splits go to.
+      sides: Runs each step of either side.
 
     Returns:
       captured: The driver's values, keyed as the port's are.
 
     """
-    scripts = upstream.variants(root, scratch)
+    scripts = sides(upstream.variants, root, scratch)
     pristine = scripts["pristine"]
     record: dict[str, Tensor] = {}
     report: list[str] = []
     with vision_upstream.hidden_accelerators():
         filters = {
-            name: upstream.trace_driver(script, reference.FIRST)
+            name: sides(upstream.trace_driver, script, reference.FIRST)
             for name, script in scripts.items()
         }
-        record |= upstream.filter_record(filters)
-        inputs = upstream.filter_inputs(filters["pristine"])
+        record |= sides(upstream.filter_record, filters)
+        inputs = sides(upstream.filter_inputs, filters["pristine"])
         for setting in reference.SETTINGS:
             trace = (
                 filters["pristine"]
                 if setting == reference.FIRST
-                else upstream.trace_driver(pristine, setting)
+                else sides(upstream.trace_driver, pristine, setting)
             )
-            record |= upstream.main_record(trace, setting)
-            record |= upstream.tiny_record(pristine, setting)
-            model, draws, network = upstream.setting_record(pristine, setting)
+            record |= sides(upstream.main_record, trace, setting)
+            record |= sides(upstream.tiny_record, pristine, setting)
+            model, draws, network = sides(upstream.setting_record, pristine, setting)
             record |= network
-            report += compare_network(model, draws, setting)
-            passes = upstream.poisoned_batches(pristine, setting)
-            record |= reference.decode_record(setting, passes)
+            report += sides(compare_network, model, draws, setting, sides=sides)
+            passes = sides(upstream.poisoned_batches, pristine, setting)
+            record |= sides(reference.decode_record, setting, passes)
             report += [
                 f"loader/{setting}/{line}"
                 for line in capture_reference.compare_loaders(
                     passes,
-                    reference.loader_batches(setting, scratch),
+                    sides(reference.loader_batches, setting, scratch),
                 )
             ]
-        record |= upstream.poison_record(pristine)
-        record |= upstream.trigger_record(pristine)
-        record |= upstream.defense_record(scripts)
-        lockstep = upstream.lockstep(pristine, filters["pristine"])
+        record |= sides(upstream.poison_record, pristine)
+        record |= sides(upstream.trigger_record, pristine)
+        record |= sides(upstream.defense_record, scripts)
+        lockstep = sides(upstream.lockstep, pristine, filters["pristine"])
         record |= lockstep[0]
-        sites = upstream.upstream_sites(pristine)
-    port_sites = reference.draw_sites(scratch)
+        sites = sides(upstream.upstream_sites, pristine)
+    port_sites = sides(reference.draw_sites, scratch)
     report += mismatches(
         record,
-        reference.port_record(scratch) | reference.filter_record(inputs),
+        sides(reference.port_record, scratch) | sides(reference.filter_record, inputs),
     )
     report += capture_reference.compare_lockstep(
         {"pristine": lockstep},
-        run=reference.lockstep_record,
+        run=functools.partial(sides, reference.lockstep_record),
     )
     report += capture_reference.check_sites(
         sites,
@@ -158,13 +170,20 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
     )
 
 
-def compare_network(model: nn.Module, draws: Tensor, setting: str) -> list[str]:
+def compare_network(
+    model: nn.Module,
+    draws: Tensor,
+    setting: str,
+    *,
+    sides: CaptureSides,
+) -> list[str]:
     """Compare a setting's full network, as the driver initialized it, with the port's.
 
     Args:
       model: The driver's network at the task's seed.
       draws: Where the generator stood after the driver's build.
       setting: A key of :data:`reference.SETTINGS`.
+      sides: Runs each step of either side.
 
     Returns:
       report: One line per tensor that differs, in registration order, then
@@ -172,7 +191,10 @@ def compare_network(model: nn.Module, draws: Tensor, setting: str) -> list[str]:
 
     """
     with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():
-        ours = vision_reference.full_step(reference.SETTINGS[setting].factory).model
+        ours = sides(
+            vision_reference.full_step,
+            reference.SETTINGS[setting].factory,
+        ).model
         ours_draws = rng_fingerprint()
     return [
         f"settings/{setting}/state: {line}"
@@ -214,5 +236,5 @@ def write_goldens(out: Path, captured: vision_reference.Captured) -> None:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sides=RunSides()))
 # vim: ft=python

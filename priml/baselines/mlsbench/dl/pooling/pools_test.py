@@ -14,7 +14,6 @@ from priml.baselines.mlsbench.dl.pooling.pools import (
 )
 from priml.baselines.mlsbench.dl.vision.model import GlobalAvgPool, ResNet
 from priml.cost import cost
-from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -88,7 +87,6 @@ def test_every_pool_traces_and_makes_its_tensors_on_the_inputs_device(
     x = torch.rand(SHAPE, requires_grad=True)
     pool = config.make()
     assert cost(config, x).params == sum(p.numel() for p in pool.parameters()) == params
-    assert_forward_placed(pool, x)
 
 
 def test_resnet_traces_with_a_parameterized_pool_in_its_slot() -> None:

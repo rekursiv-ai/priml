@@ -39,15 +39,21 @@ from priml.baselines.mlsbench.dl.vision import (
     upstream as vision_upstream,
 )
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
+from priml.baselines.mlsbench.dl.vision.sides import CaptureSides, RunSides
 from priml.testing.golden import mismatches
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None, *, sides: CaptureSides) -> int:
     """Capture and compare; return the process exit code.
+
+    Args:
+      argv: The command-line arguments; the process's by default.
+      sides: Runs the capture and each of its steps; :class:`RunSides` for real.
 
     Returns:
       code: As :func:`capture_reference.run`.
@@ -55,49 +61,59 @@ def main() -> int:
     """
     flags = cast(
         capture_reference.Flags,
-        capture_reference.parser(__doc__).parse_args(),
+        capture_reference.parser(__doc__).parse_args(argv),
     )
     return capture_reference.run(
-        functools.partial(capture, flags.root),
+        lambda scratch: sides(capture, flags.root, scratch, sides=sides),
         flags.out,
         write=capture_reference.write_split,
     )
 
 
-def capture(root: Path, scratch: Path) -> vision_reference.Captured:
+def capture(
+    root: Path,
+    scratch: Path,
+    *,
+    sides: CaptureSides,
+) -> vision_reference.Captured:
     """Run both sides and compare them.
 
     Args:
       root: Clone of the benchmark.
       scratch: Directory the edited scripts and the loader split go to.
+      sides: Runs each step of either side.
 
     Returns:
       captured: The script's values, keyed as the port's are.
 
     """
-    scripts = upstream.variants(root, scratch)
+    scripts = sides(upstream.variants, root, scratch)
     with vision_upstream.hidden_accelerators():
         traces = {
-            name: vision_upstream.trace_main(script) for name, script in scripts.items()
-        }
-        lockstep = {
-            name: upstream.upstream_lockstep(script, name, traces["constant"])
+            name: sides(vision_upstream.trace_main, script)
             for name, script in scripts.items()
         }
-        record = upstream.upstream_record(traces, lockstep)
+        lockstep = {
+            name: sides(upstream.upstream_lockstep, script, name, traces["constant"])
+            for name, script in scripts.items()
+        }
+        record = sides(upstream.upstream_record, traces, lockstep)
         record["draws/exp000"] = traces["constant"].draws
-        batches = vision_upstream.upstream_batches(scripts["constant"])
-        report = capture_reference.compare_full_size(
+        batches = sides(vision_upstream.upstream_batches, scripts["constant"])
+        report = sides(
+            capture_reference.compare_full_size,
             scripts["constant"],
             traces["constant"],
             exp000,
         )
-        schedules = upstream.upstream_setting_schedules(
+        schedules = sides(
+            upstream.upstream_setting_schedules,
             scripts,
             reference.SETTING_SCHEDULES,
         )
         setting_lockstep = {
-            f"{setting}/{name}": upstream.upstream_lockstep(
+            f"{setting}/{name}": sides(
+                upstream.upstream_lockstep,
                 script,
                 name,
                 traces["constant"],
@@ -108,26 +124,27 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
         }
     for values, _ in setting_lockstep.values():
         schedules |= values
-    port = reference.port_record()
-    report += mismatches(record, port)
+    report += mismatches(record, sides(reference.port_record))
     report += capture_reference.compare_lockstep(
         lockstep,
-        run=reference.lockstep_record,
+        run=functools.partial(sides, reference.lockstep_record),
     )
     report += capture_reference.compare_loaders(
         batches,
-        vision_reference.loader_batches(scratch),
+        sides(vision_reference.loader_batches, scratch),
     )
-    report += mismatches(schedules, reference.settings_port_record())
+    report += mismatches(schedules, sides(reference.settings_port_record))
     report += capture_reference.compare_lockstep(
         setting_lockstep,
-        run=reference.setting_lockstep_record,
+        run=functools.partial(sides, reference.setting_lockstep_record),
     )
-    settings, settings_report = capture_reference.compare_task_settings(
+    settings, settings_report = sides(
+        capture_reference.compare_task_settings,
         scripts,
         reference.SETTING_SCHEDULES,
         scratch,
         pristine="constant",
+        sides=sides,
     )
     report += settings_report
     return vision_reference.Captured(
@@ -138,5 +155,5 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sides=RunSides()))
 # vim: ft=python

@@ -20,7 +20,7 @@ from priml.baselines.nanochat.ngram import (
 from priml.cost import cost
 from priml.model.embedding import Embedding
 from priml.model.narrow_embedding import NarrowEmbedding
-from priml.testing.devices import assert_forward_placed
+from priml.testing.triton_interpreter import triton_interpreter
 
 
 class _FakeKernel:
@@ -96,7 +96,6 @@ def test_hashed_tables_place_their_tensors_and_trace() -> None:
     config.hash_multipliers = ((3, 5, 7), (11, 13, 17))
     config = config.finalize()
     tokens = torch.randint(0, 17, (2, 5))
-    assert_forward_placed(config.make(), tokens)
     assert cost(config, tokens).params == 2 * 17 * 2
 
 
@@ -113,7 +112,6 @@ def test_ngram_embedding_places_its_tensors_and_traces() -> None:
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
     tokens = torch.randint(0, 7, (2, 4))
-    assert_forward_placed(module, tokens)
     assert cost(config, tokens).params == params
 
 
@@ -493,23 +491,26 @@ def test_clear_marked_sinks_clears_only_marked_rows_of_matching_buffers() -> Non
 def test_clear_marked_sinks_hands_cuda_buffers_to_the_kernel_by_the_first_sink(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The kernel runs in Triton's CPU interpreter; only it refuses a partial program."""
+
     class CudaLooking(Tensor):
         """A CPU tensor whose ``is_cuda`` is patched on, to reach the CUDA dispatch."""
 
-    calls: list[tuple[object, ...]] = []
-
-    def clear(*args: object) -> None:
-        calls.append(args)
-
     monkeypatch.setattr(CudaLooking, "is_cuda", property(_always_cuda))
-    monkeypatch.setattr(ngram, "_clear_marked_sinks_cuda", clear)
-    sinks = [torch.ones(8, 2).as_subclass(CudaLooking), torch.ones(8, 2)]
-    bitmaps = [torch.ones(8, dtype=torch.uint8) for _ in sinks]
-    clear_marked_sinks(sinks, bitmaps)
-    assert len(calls) == 1
-    assert calls[0][0] is sinks
-    assert calls[0][1] is bitmaps
-    assert len(calls[0]) == 2
+    sinks = [torch.ones(8, 3).as_subclass(CudaLooking), torch.ones(8, 3)]
+    bitmaps = [torch.zeros(8, dtype=torch.uint8) for _ in sinks]
+    bitmaps[0][[2, 5]] = 1
+    bitmaps[1][7] = 1
+    with triton_interpreter(ngram._compiled_sink_clear):
+        clear_marked_sinks(sinks, bitmaps)
+    for sink, cleared in zip(sinks, ([2, 5], [7]), strict=True):
+        expected = torch.ones(8, 3)
+        expected[cleared] = 0
+        assert torch.equal(sink.as_subclass(Tensor), expected)
+    assert all(torch.count_nonzero(bitmap) == 0 for bitmap in bitmaps)
+    uneven: list[Tensor] = [torch.ones(5, 3).as_subclass(CudaLooking)]
+    with pytest.raises(ValueError, match="5 rows is not divisible by 8"):
+        clear_marked_sinks(uneven, [torch.zeros(5, dtype=torch.uint8)])
 
 
 def test_cpu_backward_reference_and_empty_sink_clear() -> None:
@@ -804,35 +805,52 @@ def test_pad_ngram_sources_repeats_first_source_to_requested_length() -> None:
     assert all(value is first for value in padded)
 
 
-def test_ngram_cuda_host_dispatch_accepts_cpu_fixture(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The kernels are faked, but the host dispatch still sizes its grid with
-    # ``triton.cdiv``; Triton ships Linux wheels only.
-    pytest.importorskip("triton")
-    values = torch.randn(2, 3, 4, 6)
+def test_ngram_cuda_launchers_match_the_cpu_reference_under_the_triton_interpreter() -> (
+    None
+):
+    """Triton's CPU interpreter runs the launchers and kernels of one source.
+
+    Six rows leave the sixteen-row program masked; the second source is padding.
+    The kernels tile channels by powers of two, so a head holds eight.
+    """
+    values = torch.randn(2, 3, 4, 8)
     gate = torch.randn(2, 3, 4)
-    # _clear_marked_sinks_cuda needs rows divisible by its 8-row program.
-    weights = [torch.randn(16, 12) for _ in range(2)]
-    indices = [torch.tensor([[1, 2, 3], [4, 5, 6]]) for _ in weights]
+    weights = [torch.randn(24, 16) for _ in range(2)]
+    indices = [
+        torch.tensor([[1, 2, 3], [4, 5, 6]]),
+        torch.tensor([[9, 2, 0], [4, 7, 23]]),
+    ]
     sinks = [torch.zeros_like(weight) for weight in weights]
-    bitmaps = [torch.zeros(16, dtype=torch.uint8) for _ in weights]
-    monkeypatch.setattr(ngram, "_compiled_ngram_forward", _FakeKernel)
-    monkeypatch.setattr(ngram, "_compiled_ngram_backward", _FakeKernel)
-    monkeypatch.setattr(ngram, "_compiled_sink_clear", _FakeKernel)
-    assert (
-        ngram._mix_forward_cuda(values, [gate], weights, indices).shape == values.shape
+    reference_sinks = [torch.zeros_like(weight) for weight in weights]
+    bitmaps = [torch.zeros(24, dtype=torch.uint8) for _ in weights]
+    with triton_interpreter(
+        ngram._compiled_ngram_forward,
+        ngram._compiled_ngram_backward,
+    ):
+        mixed = ngram._mix_forward_cuda(values, [gate], weights, indices)
+        gradients = ngram._mix_backward_cuda(
+            values,
+            [gate],
+            weights,
+            indices,
+            sinks,
+            bitmaps=bitmaps,
+        )
+    torch.testing.assert_close(
+        mixed,
+        ngram_mix(values, [gate], weights, indices, reference_sinks, []),
     )
-    gradients = ngram._mix_backward_cuda(
+    expected = ngram._mix_backward_reference(
         values,
         [gate],
         weights,
         indices,
-        sinks,
-        bitmaps=bitmaps,
+        reference_sinks,
     )
-    assert gradients[0].shape == gate.shape
-    ngram._clear_marked_sinks_cuda(sinks, bitmaps)
+    torch.testing.assert_close(gradients, expected)
+    torch.testing.assert_close(sinks, reference_sinks)
+    for bitmap, index in zip(bitmaps, indices, strict=True):
+        assert torch.equal(bitmap.nonzero().flatten(), index.flatten().unique())
 
 
 def _always_cuda(tensor: Tensor) -> bool:

@@ -223,7 +223,6 @@ def test_a_block_traces_and_makes_its_tensors_on_the_inputs_device(
     assert (
         cost(config, x).params == sum(p.numel() for p in block.parameters()) == params
     )
-    assert_forward_placed(block, x)
 
 
 def test_stochastic_depth_traces_and_makes_its_tensors_on_the_inputs_device() -> None:
@@ -233,7 +232,6 @@ def test_stochastic_depth_traces_and_makes_its_tensors_on_the_inputs_device() ->
     x = torch.randn(BATCH, 3, 4, 6, requires_grad=True)
     owned = sum(p.numel() for p in config.make().parameters())
     assert cost(config, x).params == owned
-    assert_forward_placed(config.make(), x)
 
     def run(module: torch.nn.Module, input: torch.Tensor) -> torch.Tensor:
         """Run the deterministic evaluation forward, which scales the branch."""

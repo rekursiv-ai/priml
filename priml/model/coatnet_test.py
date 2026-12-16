@@ -183,7 +183,6 @@ def test_every_component_places_its_forward_and_traces_on_meta(component: str) -
         config.blocks_per_stage = (1, 1, 1, 1)
     module = config.make()
     image = torch.randn(2, channels, *grid, requires_grad=True)
-    assert_forward_placed(module, image)
     assert cost(config, image).params == sum(p.numel() for p in module.parameters())
 
 
@@ -191,7 +190,6 @@ def test_coordinate_mlp_places_its_forward_and_traces_on_meta() -> None:
     config = CoAtLinearMLP.Config(channels_hidden=7, channels_out=11)
     module = config.make()
     coordinates = torch.randn(3, 5, 2, requires_grad=True)
-    assert_forward_placed(module, coordinates)
     assert cost(config, coordinates).params == sum(
         p.numel() for p in module.parameters()
     )

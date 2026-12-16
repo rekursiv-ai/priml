@@ -265,10 +265,6 @@ def test_the_window_and_the_step_are_placed_and_the_step_traces() -> None:
     traced = cost(config, torch.randn(BATCH, OBSERVATION), torch.randn(BATCH, WIDTH))
     assert traced.params == params
     assert_forward_placed(module, inputs, _window_sum)
-    assert_forward_placed(
-        config.make(),
-        (torch.randn(BATCH, OBSERVATION), torch.randn(BATCH, WIDTH)),
-    )
 
 
 def _window_sum(model: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:

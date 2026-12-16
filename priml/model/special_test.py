@@ -58,7 +58,6 @@ from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.mmdit import MMDiTBlock, MMDiTStream
 from priml.model.transformer.transformer import Transformer
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -653,7 +652,6 @@ def test_utility_module_traces_and_follows_its_input_device(
     module = config.make()
     value = torch.randn(*shape, requires_grad=True)
     assert cost(config, value).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, value)
 
 
 def test_tied_linear_head_traces_under_its_root() -> None:
@@ -666,10 +664,8 @@ def test_tied_linear_head_traces_under_its_root() -> None:
     config.head.channels_in = 4
     config.head.channels_out = 5
     config.head.tied = "embed"
-    module = config.make()
     tokens = torch.tensor([[1, 2, 3], [4, 0, 2]])
     assert cost(config, tokens).params == 5 * 4
-    assert_forward_placed(module, tokens)
 
 
 if __name__ == "__main__":

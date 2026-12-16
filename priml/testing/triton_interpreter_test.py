@@ -10,7 +10,9 @@ import os
 import sys
 
 from triton import language
+from triton.language.extra.cuda import libdevice
 from triton.runtime import (
+    autotuner as triton_autotuner,
     interpreter as triton_runtime_interpreter,
     jit as triton_jit,
 )
@@ -19,7 +21,6 @@ import pytest
 import torch
 import triton
 
-from priml.testing import triton_interpreter as triton_interpreter_module
 from priml.testing.triton_interpreter import (
     _is_submodule,
     _normalize_bare_constexpr,
@@ -104,14 +105,13 @@ def test_an_interpreted_scalar_bounds_a_runtime_loop() -> None:
     assert out.tolist() == [3.0]
 
 
-def test_a_failure_while_patching_undoes_what_was_already_patched(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_failure_inside_the_block_undoes_every_patch() -> None:
     normalize = triton_jit._normalize_ty
-    monkeypatch.setattr(triton_interpreter_module, "_jit_library", _fail)
-    with pytest.raises(RuntimeError, match="patching"), triton_interpreter():
-        pass
+    run = triton_runtime_interpreter.InterpretedFunction.run
+    with pytest.raises(RuntimeError, match="inside"), triton_interpreter():
+        _fail()
     assert triton_jit._normalize_ty is normalize
+    assert triton_runtime_interpreter.InterpretedFunction.run is run
     assert "TRITON_INTERPRET" not in os.environ
 
 
@@ -237,6 +237,111 @@ def test_a_float32_to_bfloat16_cast_rounds_to_nearest_even_and_leaves_others_alo
     assert torch.equal(widened, values.double())
 
 
+def test_a_constexpr_element_of_a_tuple_argument_stays_a_value() -> None:
+    original = triton_runtime_interpreter.InterpretedFunction.run
+    values = torch.arange(6, dtype=torch.float32)
+    total = torch.zeros(1)
+    with triton_interpreter():
+        triton.jit(_tuple_sum_kernel)[(1,)]((values, total), (6, 8))
+    assert total.tolist() == [15.0]
+    assert triton_runtime_interpreter.InterpretedFunction.run is original
+
+
+def test_an_autotuner_runs_its_first_config_untimed_and_benchmarks_again_after() -> (
+    None
+):
+    do_bench = triton_autotuner.Autotuner.do_bench
+    values = torch.arange(6, dtype=torch.float32)
+    total = torch.zeros(1)
+    with triton_interpreter():
+        triton.autotune(
+            configs=[triton.Config({"block": block}) for block in (8, 2)],
+            key=["count"],
+        )(triton.jit(_sum_kernel))[(1,)](values, total, 6)
+    # A block of 2 would sum only the first two values.
+    assert total.tolist() == [15.0]
+    assert triton_autotuner.Autotuner.do_bench is do_bench
+
+
+def test_a_libdevice_function_with_a_math_twin_interprets() -> None:
+    values = torch.tensor([0.25, 4.0, 16.0, 1.0])
+    roots = torch.empty(4)
+    with triton_interpreter():
+        triton.jit(_rsqrt_kernel)[(1,)](values, roots, block=4)
+    torch.testing.assert_close(roots, values.rsqrt())
+
+
+def test_float2ll_rn_rounds_to_the_nearest_int64_ties_to_even() -> None:
+    values = torch.tensor([0.5, 1.5, 2.5, -0.5, -1.5, 3.75, -3.25, 2.0**40])
+    rounded = torch.empty(8, dtype=torch.int64)
+    with triton_interpreter():
+        triton.jit(_float2ll_kernel)[(1,)](values, rounded, block=8)
+    assert rounded.tolist() == [0, 2, 2, 0, -2, 4, -3, 2**40]
+
+
+def test_a_warmup_launches_nothing() -> None:
+    values = torch.arange(6, dtype=torch.float32)
+    total = torch.zeros(1)
+    with triton_interpreter():
+        triton.jit(_sum_kernel).warmup(values, total, 6, block=8, grid=(1,))
+    assert total.tolist() == [0.0]
+
+
+def test_every_element_of_a_variadic_constexpr_tuple_stays_a_value() -> None:
+    values = torch.arange(6, dtype=torch.float32)
+    total = torch.zeros(1)
+    with triton_interpreter():
+        triton.jit(_variadic_sum_kernel)[(1,)](values, total, 6, (8, 1))
+    assert total.tolist() == [15.0]
+
+
+def _variadic_sum_kernel(
+    values_ptr: language.tensor,
+    total_ptr: language.tensor,
+    count: int,
+    blocks: tuple[language.constexpr, ...],
+) -> None:
+    idx = language.arange(0, blocks[0]) * blocks[1]
+    values = language.load(values_ptr + idx, mask=idx < count, other=0.0)
+    language.store(total_ptr, language.sum(values, axis=0))
+
+
+def _tuple_sum_kernel(
+    pointers: tuple[language.tensor, language.tensor],
+    sizes: tuple[int, language.constexpr],
+) -> None:
+    values_ptr, total_ptr = pointers
+    count = sizes[0]
+    block: language.constexpr = sizes[1]
+    idx = language.arange(0, block)
+    values = language.load(values_ptr + idx, mask=idx < count, other=0.0)
+    language.store(total_ptr, language.sum(values, axis=0))
+
+
+def _rsqrt_kernel(
+    values_ptr: language.tensor,
+    roots_ptr: language.tensor,
+    block: language.constexpr,
+) -> None:
+    index = language.arange(0, block)
+    language.store(
+        roots_ptr + index,
+        libdevice.rsqrt(language.load(values_ptr + index)),
+    )
+
+
+def _float2ll_kernel(
+    values_ptr: language.tensor,
+    rounded_ptr: language.tensor,
+    block: language.constexpr,
+) -> None:
+    index = language.arange(0, block)
+    language.store(
+        rounded_ptr + index,
+        libdevice.float2ll_rn(language.load(values_ptr + index)),
+    )
+
+
 def _cast_kernel(
     values_ptr: language.tensor,
     rounded_ptr: language.tensor,
@@ -283,7 +388,7 @@ def _loop_kernel(
 
 
 def _fail() -> None:
-    raise RuntimeError("patching")
+    raise RuntimeError("inside")
 
 
 def _language_modules() -> list[tuple[str, ModuleType]]:

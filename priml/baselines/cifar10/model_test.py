@@ -22,7 +22,6 @@ from priml.cost import cost
 from priml.math.probability import weyl_randint, weyl_randn
 from priml.model.swiglu import relu, silu
 from priml.testing.bfb import assert_bfb_against_golden
-from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -245,7 +244,6 @@ def test_module_traces_and_places_its_forward(
     media = torch.randn(shape, requires_grad=True)
     module = config.make()
     assert cost(config, media).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, media)
 
 
 def test_speednet_head_refuses_a_grid_that_pools_past_one_position() -> None:

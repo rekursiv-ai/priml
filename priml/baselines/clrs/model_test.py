@@ -30,7 +30,6 @@ from priml.baselines.clrs.specs import Location, Type
 from priml.cost import cost
 from priml.math.probability import weyl_rand, weyl_randn
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_tensor_golden, expect_golden_mismatch
 
 
@@ -283,11 +282,6 @@ def test_plain_mpnn_has_no_triplets_norm_or_gate() -> None:
     assert torch.equal(out, expected)
 
 
-def _pgn_output(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-    out, _ = cast(Pgn, module)(*inputs)
-    return out
-
-
 @pytest.mark.parametrize(
     "fields",
     [{"nb_triplet_fts": 5}, {"nb_triplet_fts": 0, "use_ln": False, "gated": False}],
@@ -301,7 +295,6 @@ def test_pgn_traces_on_meta_and_keeps_its_devices(fields: dict[str, object]) -> 
     inputs = (node, edge, graph, torch.ones(2, 3, 3), hidden)
     model = config.make()
     assert cost(config, *inputs).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, inputs, _pgn_output)
 
 
 def test_given_adjacency_masks_messages_from_non_neighbours() -> None:

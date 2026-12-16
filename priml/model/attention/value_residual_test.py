@@ -15,7 +15,6 @@ from priml.model.attention.value_residual import (
 )
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
-from priml.testing.devices import assert_forward_placed
 
 
 def _factors(tokens: int, width: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -48,12 +47,6 @@ def test_value_residual_attention_traces_and_places(reference_rope: bool) -> Non
     assert cost(config, x, keywords={"rope_factors": factors, "v1": v1}).params == sum(
         p.numel() for p in module.parameters()
     )
-
-    def run(module: nn.Module, inputs: tuple[torch.Tensor, ...]) -> torch.Tensor:
-        assert isinstance(module, ValueResidualAttention)
-        return module(inputs[0], (inputs[1], inputs[2]), inputs[3])[0]
-
-    assert_forward_placed(module, (x, *factors, v1), run)
 
 
 def test_value_residual_attention_forward_variants() -> None:

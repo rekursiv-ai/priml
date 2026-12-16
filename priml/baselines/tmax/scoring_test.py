@@ -35,7 +35,6 @@ def test_scoring_linear_traces_and_places_its_forward() -> None:
     hidden = torch.randn(2, 3, 4, requires_grad=True)
     head = config.make()
     assert cost(config, hidden).params == sum(p.numel() for p in head.parameters())
-    assert_forward_placed(head, hidden)
 
 
 def test_scoring_tied_linear_traces_and_places_its_forward() -> None:

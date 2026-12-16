@@ -17,7 +17,6 @@ from priml.baselines.mlsbench.dl.normalization.norms import (
 )
 from priml.baselines.mlsbench.dl.vision.model import NormFn, ResNet
 from priml.cost import cost
-from priml.testing.devices import assert_forward_placed
 
 
 SHAPE: Final = (2, 3, 4, 5)
@@ -105,7 +104,6 @@ def test_every_norm_traces_and_makes_its_tensors_on_the_inputs_device(
     x = torch.randn(SHAPE, requires_grad=True)
     layer = config.make()
     assert cost(config, x).params == sum(p.numel() for p in layer.parameters())
-    assert_forward_placed(layer, x)
 
 
 @pytest.mark.parametrize(

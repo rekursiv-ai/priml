@@ -38,7 +38,6 @@ from priml.model.ae.rae import (
     remap_encoder_state_dict,
 )
 from priml.testing.bfb import assert_bfb_against_golden, host_agnostic_numerics
-from priml.testing.devices import assert_forward_placed
 from priml.testing.eager_dispatch import EagerDispatchMode
 from priml.testing.golden import assert_pprint_golden, mismatches, read_tensors
 
@@ -510,7 +509,6 @@ def test_encoder_places_its_forward_and_traces_on_meta(shape: tuple[int, ...]) -
     assert config is not None
     module = config.make()
     image = torch.randn(shape, requires_grad=True)
-    assert_forward_placed(module, image)
     assert cost(config, image).params == sum(p.numel() for p in module.parameters())
 
 
@@ -519,7 +517,6 @@ def test_decoder_places_its_forward_and_traces_on_meta() -> None:
     assert config is not None
     module = config.make()
     tokens = torch.randn(2, 4, 8, requires_grad=True)
-    assert_forward_placed(module, tokens)
     assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
 
 

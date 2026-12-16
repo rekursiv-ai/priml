@@ -18,7 +18,6 @@ from priml.baselines.sudoku.verifier import (
     row_column_positions,
 )
 from priml.cost import cost
-from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -212,7 +211,6 @@ def test_verifier_traces_and_runs_on_its_input_s_device(denoising: bool) -> None
     model = final.make()
     rows = (torch.randint(1, 11, (3, 81)), torch.randint(2, 11, (3, 81)))
     assert cost(final, *rows).params == sum(p.numel() for p in model.parameters())
-    assert_forward_placed(model, rows)
 
 
 def _member(seed: int) -> SudokuVerifier:

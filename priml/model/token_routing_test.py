@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-from torch import Tensor, nn
-
 import pytest
 import torch
 
 from priml.cost import cost
 from priml.model.token_routing import SparseDenseFusion, kept_token_count, select_tokens
-from priml.testing.devices import assert_forward_placed
 
 
 @pytest.mark.parametrize(
@@ -118,13 +115,6 @@ def test_sparse_dense_fusion_is_placed_and_traces(kept: int, drop_path: bool) ->
     ids = torch.tensor([[0, 2], [1, 2], [0, 1], [1, 2], [0, 2]]) if kept else None
     traced = cost(config, dense, sparse, ids, keywords={"drop_path": drop_path})
     assert traced.params == sum(p.numel() for p in module.parameters())
-
-    def fuse(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(module, SparseDenseFusion)
-        placed_ids = None if ids is None else ids.to(inputs[0].device)
-        return module(inputs[0], inputs[1], placed_ids, drop_path=drop_path)
-
-    assert_forward_placed(module, (dense, sparse), fuse)
 
 
 if __name__ == "__main__":

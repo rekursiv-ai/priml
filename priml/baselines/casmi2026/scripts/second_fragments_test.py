@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import IO, TYPE_CHECKING, TypedDict, cast
-
-import tempfile
+from typing import TYPE_CHECKING, TypedDict, cast
 
 from pyarrow import Table, parquet
 from treekle import json_loads
@@ -16,7 +14,6 @@ import pytest
 
 from priml.baselines.casmi2026.isolated import ELEMENT_MASSES, IDENTITY_RDKIT
 from priml.baselines.casmi2026.scripts import second_fragments
-from priml.baselines.casmi2026.scripts.ragged import save_stream
 from priml.baselines.casmi2026.scripts.second_fragments import (
     FragmentChemistry,
     fragment_masses,
@@ -203,30 +200,20 @@ def test_prepare_keeps_the_declared_schema_and_row_groups_of_256(
     assert graphs.schema_arrow.field("weights").type == pa.list_(pa.float64())
 
 
-def test_prepare_streams_float64_masses_through_a_file_in_the_output(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    directories: list[Path] = []
-    dtypes: list[type[np.generic]] = []
-    original = tempfile.TemporaryFile
-
-    def temporary(**options: Path) -> IO[bytes]:
-        directories.append(options["dir"])
-        return original(dir=options["dir"])
-
-    def stream(raw: IO[bytes], path: Path, *, dtype: type[np.generic]) -> None:
-        dtypes.append(dtype)
-        save_stream(raw, path, dtype=dtype)
-
-    monkeypatch.setattr(tempfile, "TemporaryFile", temporary)
-    monkeypatch.setattr(second_fragments, "save_stream", stream)
+def test_prepare_writes_float64_masses_and_leaves_no_spill_file(tmp_path: Path) -> None:
     source = tmp_path / "pool.parquet"
     parquet.write_table(Table.from_pydict({"smiles": ["C"]}), source)
     output = tmp_path / "out"
     prepare_second_fragments(source, output=output, version=IDENTITY_RDKIT)
-    assert directories == [output]
-    assert dtypes == [np.float64]
+    masses = cast("NDArray[np.float64]", np.load(output / "frag_mass.npy"))
+    assert masses.dtype == np.float64
+    assert masses.tolist() == [_C + 4 * _H]
+    assert sorted(path.name for path in output.iterdir()) == [
+        "frag_mass.npy",
+        "frag_off.npy",
+        "graphs.parquet",
+        "manifest.json",
+    ]
 
 
 def test_prepare_refuses_to_overwrite_its_input(tmp_path: Path) -> None:

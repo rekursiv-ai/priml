@@ -34,7 +34,6 @@ from priml.model.sequential import Sequential
 from priml.model.special import Identity
 from priml.model.swiglu import SwiGLU
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import read_tensors
 
 
@@ -136,7 +135,6 @@ def test_explicit_stages_keep_first_downsample_and_child_initializers() -> None:
     images = torch.randn(2, 3, 48, 80, requires_grad=True)
     module = config.make()
     assert cost(config, images).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, images)
 
 
 def test_block_counts_reject_a_template_missing_a_stage_count() -> None:
@@ -384,7 +382,6 @@ def test_spatial_components_trace_and_place_their_forward(component: str) -> Non
     images = torch.randn(2, channels, *grid, requires_grad=True)
     module = config.make()
     assert cost(config, images).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, images)
 
 
 def test_stage_with_an_injected_convolution_traces_and_places_its_forward() -> None:
@@ -399,7 +396,6 @@ def test_stage_with_an_injected_convolution_traces_and_places_its_forward() -> N
     images = torch.randn(2, 3, 14, 22, requires_grad=True)
     module = config.make()
     assert cost(config, images).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, images)
 
 
 def test_stage_propagates_widths_into_an_injected_downsampler() -> None:
@@ -422,7 +418,6 @@ def test_encoder_traces_an_image_without_a_gradient(network: bool) -> None:
     images = torch.randn(2, 3, 24, 40)
     module = config.make()
     assert cost(config, images).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, images)
 
 
 def test_stage_output_grid_rejects_a_downsampler_that_removes_spatial_axes() -> None:
@@ -657,7 +652,6 @@ def test_nested_downsampling_declares_the_executed_grid_and_traces() -> None:
     images = value.clone().requires_grad_()
     module = config.make()
     assert cost(config, images).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, images)
 
 
 def test_explicit_template_blocks_preserve_the_repeated_probability() -> None:
@@ -916,7 +910,6 @@ def test_composed_stage_downsampler_traces_and_places_its_forward(
     images = torch.randn(2, 3, 12, 20, requires_grad=True)
     module = config.make()
     assert cost(config, images).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, images)
 
 
 @pytest.mark.parametrize("component", ["stem", "block", "head"])
@@ -936,7 +929,6 @@ def test_injected_normalization_traces_and_places_its_forward(component: str) ->
     images = torch.randn(2, 3, *grid, requires_grad=True)
     module = config.make()
     assert cost(config, images).params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, images)
 
 
 @pytest.mark.parametrize("nested", [False, True])

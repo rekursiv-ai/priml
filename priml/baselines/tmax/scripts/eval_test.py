@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Never, cast
 
 import json
-import os
 import subprocess
 import time
 
@@ -305,31 +304,20 @@ def test_existing_job_must_match_the_checkpoint_identity(tmp_path: Path) -> None
         eval_module.run(config, popen=_fails("must not start vLLM"))
 
 
-def test_provenance_is_staged_beside_its_target_then_published(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_provenance_records_the_status_and_leaves_no_staging(tmp_path: Path) -> None:
     config = _config(tmp_path)
     files = eval_module._checkpoint_files(config.checkpoint)
     target = config.provenance_path
     target.parent.mkdir(parents=True)
-    staged: list[list[str]] = []
-    fsync = os.fsync
-
-    def recording_fsync(descriptor: int) -> None:
-        staged.append(
-            sorted(p.name for p in target.parent.iterdir() if target.name in p.name),
-        )
-        fsync(descriptor)
-
-    monkeypatch.setattr(os, "fsync", recording_fsync)
     eval_module._write_provenance(
         config,
         checkpoint_files=files,
         status="failed",
         error="boom",
     )
-    assert staged == [[f"{target.name}.tmp"], [target.name]]
+    assert [p.name for p in target.parent.iterdir() if target.name in p.name] == [
+        target.name,
+    ]
     expected = eval_module._evaluation_identity(config, files)
     expected["status"] = "failed"
     expected["error"] = "boom"

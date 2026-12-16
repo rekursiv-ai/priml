@@ -648,7 +648,7 @@ def stored_pre_states(paths: Iterable[Path]) -> list[Path]:
     """
     stale: list[Path] = []
     for path in paths:
-        loaded = torch.load(path, weights_only=False)
+        loaded = torch.load(path, map_location="cpu", weights_only=False)
         if isinstance(loaded, dict) and "state_dict" in cast(dict[str, object], loaded):
             stale.append(path)
     return stale

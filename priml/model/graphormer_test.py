@@ -7,7 +7,7 @@ from typing import Final, cast
 
 import re
 
-from torch import Tensor, nn
+from torch import Tensor
 from torch.nn import functional
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
@@ -28,7 +28,6 @@ from priml.model.linear import Linear
 from priml.model.special import Dropout
 from priml.model.swiglu import SwiGLU, gelu
 from priml.testing.bfb import host_agnostic_numerics
-from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_tensor_golden, rng_fingerprint
 
 
@@ -397,18 +396,9 @@ def test_attention_and_block_trace_and_place_sequence_major_states(
         assert cost(config, states).params == sum(
             p.numel() for p in module.parameters()
         )
-        assert_forward_placed(module, states)
 
 
 def test_encoder_traces_and_places_its_hop_products() -> None:
-    def run(module: nn.Module, values: tuple[Tensor, ...]) -> Tensor:
-        features, bias, spatial, degrees, paths = values
-        graph, nodes = cast(
-            tuple[Tensor, Tensor],
-            module(features, bias=bias, spatial=spatial, degrees=degrees, paths=paths),
-        )
-        return torch.cat([graph[:, None], nodes], dim=1)
-
     config = _config()
     values = tuple(
         value.requires_grad_(value.is_floating_point()) for value in _graph()
@@ -427,7 +417,6 @@ def test_encoder_traces_and_places_its_hop_products() -> None:
             },
         )
         assert traced.params == sum(p.numel() for p in module.parameters())
-        assert_forward_placed(module, values, run)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from functools import partial
 from typing import TYPE_CHECKING
 
 import json
@@ -21,7 +20,6 @@ from priml.baselines.speedrundit.corpus import (
     save_stored,
     save_table,
     verify_receipt,
-    write_atomically,
     write_receipt,
 )
 from priml.baselines.speedrundit.latent_codec import (
@@ -37,7 +35,6 @@ from priml.model.ae.vtp import VTP
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from typing import BinaryIO
 
 
 @pytest.mark.parametrize(
@@ -106,23 +103,6 @@ def test_vtp_decoder_does_not_change_raw_identity() -> None:
     assert config.encoder is not None
     config.encoder.patch_size = 8
     assert autoencoder_identity(config, sample=True) != before
-
-
-def test_interrupted_save_does_not_publish_partial_latent(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    path = tmp_path / "latent.npy"
-    monkeypatch.setattr("priml.baselines.speedrundit.corpus.np.save", _interrupted_save)
-    with pytest.raises(OSError, match="interrupted"):
-        save_stored(path, stored=torch.zeros(1))
-    assert not any(tmp_path.iterdir())
-
-
-def _interrupted_save(stream: BinaryIO, array: object) -> None:
-    del array
-    stream.write(b"\x93NUMPY")
-    raise OSError("interrupted")
 
 
 def test_a_matching_receipt_verifies(tmp_path: Path) -> None:
@@ -247,30 +227,6 @@ def test_a_lambda_cannot_identify_a_corpus() -> None:
     config.encoder.activation = lambda x: x
     with pytest.raises(ValueError, match="module-level function"):
         autoencoder_identity(config, sample=True)
-
-
-def test_concurrent_writers_never_share_a_staging_file(tmp_path: Path) -> None:
-    """A second writer finishing inside the first must not move the first's file."""
-    path = tmp_path / "shared.png"
-    write_atomically(path, write=partial(_write_around, path=path))
-    assert path.read_bytes() == b"outer"
-    assert [entry.name for entry in tmp_path.iterdir()] == ["shared.png"]
-
-
-def _write_around(stream: BinaryIO, *, path: Path) -> None:
-    write_atomically(path, write=lambda inner: inner.write(b"inner"))
-    stream.write(b"outer")
-
-
-def test_the_staging_file_is_a_hidden_partial_sibling(tmp_path: Path) -> None:
-    staged: list[str] = []
-    write_atomically(
-        tmp_path / "latent.npy",
-        write=lambda _: staged.extend(entry.name for entry in tmp_path.iterdir()),
-    )
-    [name] = staged
-    assert name.startswith(".latent.npy.")
-    assert name.endswith(".partial")
 
 
 def test_a_fitted_codec_without_its_table_is_refused(tmp_path: Path) -> None:

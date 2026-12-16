@@ -43,6 +43,7 @@ from priml.baselines.mlsbench.dl.vision import (
     upstream as vision_upstream,
 )
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
+from priml.baselines.mlsbench.dl.vision.sides import CaptureSides, RunSides
 from priml.baselines.mlsbench.dl.weighting import reference, upstream
 from priml.baselines.mlsbench.dl.weighting.data import long_tail_indices
 from priml.baselines.mlsbench.dl.weighting.experiments import exp000
@@ -51,6 +52,8 @@ from priml.testing.golden import mismatches, rng_fingerprint
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     import argparse
 
     from torch import Tensor
@@ -58,8 +61,12 @@ if TYPE_CHECKING:
     from priml.baselines.mlsbench.dl.vision.upstream import Lockstep
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None, *, sides: CaptureSides) -> int:
     """Capture and compare; return the process exit code.
+
+    Args:
+      argv: The command-line arguments; the process's by default.
+      sides: Runs the capture and each of its steps; :class:`RunSides` for real.
 
     Returns:
       code: As :func:`capture_reference.run`.
@@ -67,9 +74,15 @@ def main() -> int:
     """
     parser = capture_reference.parser(__doc__)
     _add_arguments(parser)
-    flags = cast(_Flags, parser.parse_args())
+    flags = cast(_Flags, parser.parse_args(argv))
     return capture_reference.run(
-        functools.partial(capture, flags.root, cifar100=flags.cifar100),
+        lambda scratch: sides(
+            capture,
+            flags.root,
+            scratch,
+            cifar100=flags.cifar100,
+            sides=sides,
+        ),
         flags.out,
         write=capture_reference.write_split,
     )
@@ -80,6 +93,7 @@ def capture(
     scratch: Path,
     *,
     cifar100: Path | None,
+    sides: CaptureSides,
 ) -> vision_reference.Captured:
     """Run both sides and compare them.
 
@@ -89,43 +103,44 @@ def capture(
       cifar100: torchvision's CIFAR-100 root, holding ``cifar-100-python`` as
         ``prepare_data`` leaves it, whose training split is cut on both sides;
         ``None`` skips that comparison.
+      sides: Runs each step of either side.
 
     Returns:
       captured: The script's values, keyed as the port's are.
 
     """
-    scripts = upstream.variants(root, scratch)
+    scripts = sides(upstream.variants, root, scratch)
     pristine = scripts["uniform"]
     with vision_upstream.hidden_accelerators():
-        trace = upstream.trace_main(pristine)
+        trace = sides(upstream.trace_main, pristine)
         lockstep = {
-            name: upstream.upstream_lockstep(script, name, trace)
+            name: sides(upstream.upstream_lockstep, script, name, trace)
             for name, script in scripts.items()
         }
-        batches = upstream.upstream_batches(pristine)
-        record = upstream.upstream_record(
+        batches = sides(upstream.upstream_batches, pristine)
+        record = sides(
+            upstream.upstream_record,
             trace,
-            upstream.upstream_weights(scripts),
+            sides(upstream.upstream_weights, scripts),
             lockstep,
-            upstream.upstream_subset(pristine),
+            sides(upstream.upstream_subset, pristine),
             batches[0],
         )
-        report = compare_full_size(pristine, trace)
-    _, indices = reference.counts_record()
-    port = reference.port_record(scratch)
-    report += mismatches(record, port)
+        report = sides(compare_full_size, pristine, trace, sides=sides)
+    _, indices = sides(reference.counts_record)
+    report += mismatches(record, sides(reference.port_record, scratch))
     report += mismatches({"main/indices": trace.indices}, {"main/indices": indices})
     report += capture_reference.compare_lockstep(
         lockstep,
-        run=reference.lockstep_record,
+        run=functools.partial(sides, reference.lockstep_record),
     )
     report += capture_reference.compare_loaders(
         batches,
-        reference.loader_batches(scratch),
+        sides(reference.loader_batches, scratch),
     )
     if cifar100 is not None:
-        report += compare_real(pristine, cifar100)
-    settings, settings_report = capture_settings(scripts, scratch)
+        report += sides(compare_real, pristine, cifar100, sides=sides)
+    settings, settings_report = sides(capture_settings, scripts, scratch, sides=sides)
     return vision_reference.Captured(
         record=record | settings,
         sites={},
@@ -136,12 +151,15 @@ def capture(
 def capture_settings(
     scripts: dict[str, upstream.Script],
     scratch: Path,
+    *,
+    sides: CaptureSides,
 ) -> tuple[dict[str, Tensor], list[str]]:
     """Compare every weighting at the task's other settings with its script.
 
     Args:
       scripts: Each variant's script, keyed as :func:`upstream.variants`.
       scratch: Directory the CIFAR-10 loader's split goes to.
+      sides: Runs each step of either side.
 
     Returns:
       record: The scripts' values, keyed as :func:`reference.settings_record`,
@@ -155,16 +173,17 @@ def capture_settings(
     port: dict[str, Tensor] = {}
     with vision_upstream.hidden_accelerators():
         for name, setting in reference.SETTINGS.items():
-            traces, values, steps = upstream.upstream_setting(scripts, name)
+            traces, values, steps = sides(upstream.upstream_setting, scripts, name)
             record |= values
             lockstep |= steps
-            _, indices = reference.setting_counts_record(name)
+            _, indices = sides(reference.setting_counts_record, name)
             for variant, trace in traces.items():
                 with (
                     vision_reference.seeded(vision_reference.SEED),
                     host_agnostic_numerics(),
                 ):
-                    ours = vision_reference.full_step(
+                    ours = sides(
+                        vision_reference.full_step,
                         setting.experiments[variant],
                     ).model
                     draws = rng_fingerprint()
@@ -184,42 +203,50 @@ def capture_settings(
                 ]
             if setting.loader:
                 uniform = setting.experiments["uniform"]
-                theirs = upstream.upstream_batches(
+                theirs = sides(
+                    upstream.upstream_batches,
                     scripts["uniform"],
                     setting,
                     imbalance_ratio=reference.SPLIT_RATIO_10,
                 )
-                ours_batches = reference.loader_batches(
+                ours_batches = sides(
+                    reference.loader_batches,
                     scratch,
                     uniform,
                     imbalance_ratio=reference.SPLIT_RATIO_10,
                 )
                 key = f"settings/{name}/loader/index"
                 dataset = uniform().dataset
-                record[key] = reference.decode_indices(theirs[0], dataset)[
+                record[key] = sides(reference.decode_indices, theirs[0], dataset)[
                     "loader/index"
                 ]
-                port[key] = reference.decode_indices(ours_batches[0], dataset)[
+                port[key] = sides(reference.decode_indices, ours_batches[0], dataset)[
                     "loader/index"
                 ]
                 report += [
                     f"settings/{name}/{line}"
                     for line in capture_reference.compare_loaders(theirs, ours_batches)
                 ]
-    report += mismatches(record, reference.settings_record() | port)
+    report += mismatches(record, sides(reference.settings_record) | port)
     report += capture_reference.compare_lockstep(
         lockstep,
-        run=reference.setting_lockstep_record,
+        run=functools.partial(sides, reference.setting_lockstep_record),
     )
     return record, report
 
 
-def compare_full_size(script: upstream.Script, trace: upstream.Trace) -> list[str]:
+def compare_full_size(
+    script: upstream.Script,
+    trace: upstream.Trace,
+    *,
+    sides: CaptureSides,
+) -> list[str]:
     """Compare ResNet-32's initial state and forward with the script's.
 
     Args:
       script: The pristine script.
       trace: Its ``main``'s initial state, taken after its own seeding.
+      sides: Runs each step of either side.
 
     Returns:
       report: One line per tensor that differs.
@@ -227,7 +254,7 @@ def compare_full_size(script: upstream.Script, trace: upstream.Trace) -> list[st
     """
     state = trace.main.state
     with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():
-        ours = vision_reference.full_step(exp000).model
+        ours = sides(vision_reference.full_step, exp000).model
         theirs = script.ResNet(script.BasicBlock, [5, 5, 5], reference.CLASSES)
         theirs.load_state_dict(state)
         report = capture_reference.compare_states(state, ours.state_dict())
@@ -252,18 +279,24 @@ def compare_full_size(script: upstream.Script, trace: upstream.Trace) -> list[st
     return report
 
 
-def compare_real(script: upstream.Script, cifar100: Path) -> list[str]:
+def compare_real(
+    script: upstream.Script,
+    cifar100: Path,
+    *,
+    sides: CaptureSides,
+) -> list[str]:
     """Cut the real training split on both sides and compare positions and counts.
 
     Args:
       script: The pristine script.
       cifar100: torchvision's CIFAR-100 root, holding ``cifar-100-python``.
+      sides: Runs each step of either side.
 
     Returns:
       report: One line per tensor that differs.
 
     """
-    indices, counts, label = upstream.real_subset(script, cifar100)
+    indices, counts, label = sides(upstream.real_subset, script, cifar100)
     ours, our_counts = long_tail_indices(
         label,
         imbalance_ratio=reference.RATIO,
@@ -296,5 +329,5 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sides=RunSides()))
 # vim: ft=python
