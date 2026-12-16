@@ -82,10 +82,10 @@ def test_complete_reader_preserves_duplicates_invalid_rows_and_local_bonds(
         assert not actual.flags.writeable
     np.testing.assert_array_equal(third["bonds"], np.empty((0, 2), dtype=np.int32))
     with pytest.raises(KeyError, match="absent"):
-        _ = table.for_smiles("absent")
+        table.for_smiles("absent")
     for index in (-1, 3):
         with pytest.raises(IndexError):
-            _ = table.row(index)
+            table.row(index)
 
 
 def test_reader_refuses_malformed_ragged_arrays_and_scientific_versions(
@@ -132,22 +132,22 @@ def test_reader_refuses_malformed_ragged_arrays_and_scientific_versions(
         correct = cast("NDArray[np.generic]", np.load(path))
         np.save(path, malformed)
         with pytest.raises(ValueError, match=message):
-            _ = FragnetTable(tmp_path)
+            FragnetTable(tmp_path)
         np.save(path, correct)
     for version, release in ((2, IDENTITY_RDKIT), (1, SIMULATOR_RDKIT)):
-        _ = (tmp_path / "manifest.json").write_text(
+        (tmp_path / "manifest.json").write_text(
             json_dumps({"format_version": version, "rdkit": release}),
         )
         with pytest.raises(
             ValueError,
             match=r"^Fragnet data requires format 1 and RDKit 2026\.03\.3\.$",
         ):
-            _ = FragnetTable(tmp_path)
-    _ = (tmp_path / "manifest.json").write_text(
+            FragnetTable(tmp_path)
+    (tmp_path / "manifest.json").write_text(
         json_dumps({"format_version": True, "rdkit": IDENTITY_RDKIT}),
     )
     with pytest.raises(ReadError):
-        _ = FragnetTable(tmp_path)
+        FragnetTable(tmp_path)
 
 
 def _write(directory: Path) -> None:
@@ -174,7 +174,7 @@ def _write(directory: Path) -> None:
         ("bond_off", np.array([0, 1, 1, 1])),
     ):
         np.save(directory / f"{name}.npy", values)
-    _ = (directory / "manifest.json").write_text(
+    (directory / "manifest.json").write_text(
         json_dumps({"format_version": 1, "rdkit": IDENTITY_RDKIT}),
     )
 
@@ -206,7 +206,6 @@ def test_features_keep_tied_leaders_and_score_only_explained_candidates() -> Non
         "bring": np.zeros(1, np.int8),
         "el10": np.zeros(2, np.uint8),
     }
-    # The chain explains both protonated peaks; the pair explains neither.
     spectrum: SpectrumRequest = {
         "mz": [61.00727645217, 81.00727645217],
         "it": [1.0, 1.0],
@@ -215,7 +214,6 @@ def test_features_keep_tied_leaders_and_score_only_explained_candidates() -> Non
         "prec": 220.0,
         "ce": 20.0,
     }
-    # Explained fragments score 2 and unexplained 0: raw peak scores 2 and 0.
     table = np.tile(np.array([0.0, 2.0, 2.0, 2.0, 2.0, 2.0], np.float32), (8, 1))
     stage_a = StageA(
         chains=((("mode", "ft"),), (("mode", "ft"), ("c1",))),
@@ -228,7 +226,6 @@ def test_features_keep_tied_leaders_and_score_only_explained_candidates() -> Non
         ),
         alpha=80.0,
     )
-    # StageB splits on its sixth column, the explained peak weight.
     stage_b = LightGBMModel.parse(
         model_text(stump(5, left=-1.0, right=1.0), features=stage_b_names()),
     )
@@ -244,14 +241,11 @@ def test_features_keep_tied_leaders_and_score_only_explained_candidates() -> Non
     assert tuple(values)[:4] == ("fn_score", "fn_score_max", "fn_rank", "fn_gap")
     assert len(values) == 14
     assert all(array.dtype == np.float32 for array in values.values())
-    # The cap keeps both tied leaders; the third row scores one below the least.
     assert values["fn_score"].tolist() == [1.0, -1.0, -2.0]
     assert values["fn_score_max"].tolist() == [1.0, -1.0, -2.0]
     assert values["fn_gap"].tolist() == [0.0, -2.0, -3.0]
-    # Both leaders tie on the base score, so the lead mean is zero.
     assert values["fn_vs_lead"].tolist() == [1.0, -1.0, -2.0]
     assert values["fn_grp_gap"].tolist() == [0.0, -2.0, 0.0]
-    # Raw scores 2, 0 and 0 - 1 sit against the lead mean (2 + 0) / 2.
     assert values["fn_raw_vs_lead"].tolist() == [1.0, -1.0, -2.0]
     assert values["fn_raw_gap"].tolist() == [0.0, -2.0, -3.0]
     assert values["fn_raw_grp_gap"].tolist() == [0.0, -2.0, 0.0]
@@ -302,7 +296,7 @@ def test_released_stage_a_requires_pinned_complete_categorical_tables(
     path = tmp_path / "model.npz"
     np.savez(path, allow_pickle=True, **arrays)
     with pytest.raises(ValueError, match=r"digest|chains|schema|dtype|first"):
-        _ = StageA.load(
+        StageA.load(
             path,
             "invalid"
             if case == "pin"
@@ -323,11 +317,10 @@ def test_empty_contexts_and_missing_energy_remain_explicit() -> None:
         "ce": None,
     }
     with pytest.raises(TypeError, match="energy"):
-        _ = prepare_peaks([spectrum])
+        prepare_peaks([spectrum])
 
 
 def test_all_six_match_classes_unobservable_windows_and_complete_matches() -> None:
-    # The window is the lightest peak - 0.5 to precursor - 2; 59.4 and 197.5 miss it.
     masses = np.array(
         [20.0, 59.4, 60.0, 80.0, 100.0, 120.0, 140.0, 160.0, 196.9, 197.5, 220.0],
     )
@@ -444,7 +437,7 @@ def test_positive_explanations_mask_and_ring_chain_capacity() -> None:
     assert values[0, 0, 5] > 0
     assert values[0, 0, 5] == values[0, 0, 6] == values[0, 0, 16] == values[0, 0, 17]
     with pytest.raises(ValueError, match="StageB"):
-        _ = features(
+        features(
             [record],
             [
                 {
@@ -469,7 +462,6 @@ def test_positive_explanations_mask_and_ring_chain_capacity() -> None:
 
 
 def test_aggregates_sum_class_kind_peak_and_frequency_channels_by_hand() -> None:
-    # Protonated 60 and 80 Da peaks at intensities 1 and 1/4 weigh 1 and 1/2.
     peaks = prepare_peaks(
         [
             {
@@ -484,8 +476,6 @@ def test_aggregates_sum_class_kind_peak_and_frequency_channels_by_hand() -> None
     )
     assert peaks is not None
     assert peaks.pk_w.tolist() == [1.0, 0.5]
-    # Positive mode keys row 4 + kind: single cuts score -1 unexplained and 3
-    # explained, the double cut -2 unexplained.
     table = np.zeros((8, 6), np.float32)
     table[5, :2] = [-1.0, 3.0]
     table[7, 0] = -2.0
@@ -494,8 +484,6 @@ def test_aggregates_sum_class_kind_peak_and_frequency_channels_by_hand() -> None
         tabs=(((np.arange(8), table),),),
         alpha=80.0,
     )
-    # The chain cuts 60, 150, 70 (double), 130 and 80 Da; 60 and 80 explain both
-    # peaks, and the record-less candidate explains neither.
     prepared = prepare_candidates([chain_record(), None], peaks)
     fragment = [2.0, 6.0, -4.0, 5.0, 2.0]
     peak = [4.5, 4.5, 1.5, 6.0, 2.0]
@@ -507,15 +495,12 @@ def test_aggregates_sum_class_kind_peak_and_frequency_channels_by_hand() -> None
     ):
         values = aggregates(stage_a, prepared, peaks, mask=mask)
         assert values.shape == (2, 1, 19)
-        # The last three channels discount by the masked explaining share.
         discount = [value * (1.0 - frequency) for value in (4.5, 4.5, 1.5)]
         assert values[0, 0, :].tolist() == [*fragment, *peak, *kind, *discount]
-        # Unexplained top peaks only add their weight to the record-less row.
         assert values[1, 0, :].tolist() == [0.0] * 15 + [1.5] + [0.0] * 3
 
 
 def test_llr_backs_off_each_chain_and_counts_the_shared_level_once() -> None:
-    # Positive single and ring cuts key the shared level 5 and 6; key 7 is unseen.
     fields = {
         "mode": np.ones(4, np.int64),
         "ft": np.array([1, 1, 2, 3], np.int64),
@@ -526,7 +511,6 @@ def test_llr_backs_off_each_chain_and_counts_the_shared_level_once() -> None:
     shared = np.array([5, 6], np.int64)
     model = StageA(
         chains=((("mode", "ft"), ("size",)), (("mode", "ft"), ("c1",))),
-        # Size 2 refines key 5 to 5 * 8 + 2, and c1 0 refines it to 5 * 507.
         tabs=(
             (
                 (shared, np.stack([classes, 2 * classes])),
@@ -539,7 +523,6 @@ def test_llr_backs_off_each_chain_and_counts_the_shared_level_once() -> None:
         ),
         alpha=80.0,
     )
-    # Chain matches less the shared level: 1+1000-1, 10+100-1, 2+200-2 and none.
     np.testing.assert_array_equal(
         model.llr(fields),
         np.array([1000.0, 109.0, 200.0, 0.0])[:, None] * classes,
@@ -567,7 +550,6 @@ def test_peaks_flag_the_five_strongest_of_each_spectrum() -> None:
     )
     assert peaks is not None
     assert peaks.pk_off.tolist() == [0, 6, 9]
-    # Only the weakest peak of the first spectrum falls outside its top five.
     assert peaks.top.tolist() == [0, 1, 1, 1, 1, 1, 1, 1, 1]
 
 
@@ -597,7 +579,7 @@ def test_stage_a_chain_envelope_uses_bounded_numpy_data(
         )
     path = tmp_path / "chains.npz"
     with ZipFile(path, "w") as archive:
-        _ = archive.writestr("chains.npy", payload.getvalue())
+        archive.writestr("chains.npy", payload.getvalue())
         for name, value in (
             ("alpha", np.array(80)),
             ("k_0_0", np.arange(8)),
@@ -605,7 +587,7 @@ def test_stage_a_chain_envelope_uses_bounded_numpy_data(
         ):
             array = io.BytesIO()
             np.save(array, value, allow_pickle=False)
-            _ = archive.writestr(name + ".npy", array.getvalue())
+            archive.writestr(name + ".npy", array.getvalue())
     seal = hashlib.sha256(path.read_bytes()).hexdigest()
     if case == "version2":
         assert StageA.load(path, seal).chains == ((("mode", "ft"),),)
@@ -614,7 +596,7 @@ def test_stage_a_chain_envelope_uses_bounded_numpy_data(
             (ValueError, TypeError),
             match=r"format|object array|NumPy array",
         ):
-            _ = StageA.load(path, seal)
+            StageA.load(path, seal)
 
 
 if __name__ == "__main__":

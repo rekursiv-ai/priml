@@ -15,10 +15,6 @@ import pytest
 from priml.baselines.recurrent_depth.scripts import prepare_data
 
 
-def _digest(body: bytes) -> str:
-    return hashlib.sha256(body).hexdigest()
-
-
 def _body(repo: str, filename: str, *, repo_type: str, revision: str) -> bytes:
     """Return what the fake Hub serves: every argument that names the file."""
     return f"{repo_type}:{repo}@{revision}/{filename}".encode()
@@ -58,15 +54,16 @@ def test_a_file_is_downloaded_once_and_kept_when_its_digest_matches(
         calls.append(1)
         path.write_bytes(b"body")
 
-    assert prepare_data.stage(path, _digest(b"body"), download) == path
-    assert prepare_data.stage(path, _digest(b"body"), download) == path
+    digest = hashlib.sha256(b"body").hexdigest()
+    assert prepare_data.stage(path, digest, download) == path
+    assert prepare_data.stage(path, digest, download) == path
     assert calls == [1]
     assert path.read_bytes() == b"body"
 
 
 def test_a_wrong_digest_is_refused_and_a_bad_download_removed(tmp_path: Path) -> None:
     path = tmp_path / "f.bin"
-    found = _digest(b"body")
+    found = hashlib.sha256(b"body").hexdigest()
     message = f"^{path} has digest {found}; expected {'0' * 64}\\.$"
     with pytest.raises(ValueError, match=message):
         prepare_data.stage(path, "0" * 64, lambda: path.write_bytes(b"body"))
@@ -86,25 +83,25 @@ def test_prepare_stages_both_splits_of_each_shard_and_the_tokenizer(
 
     def shard_digest(name: str) -> str:
         looked_up.append(name)
-        return _digest(
+        return hashlib.sha256(
             _body(
                 prepare_data.DATASET,
                 name,
                 repo_type="dataset",
                 revision=prepare_data.DATASET_REVISION,
             ),
-        )
+        ).hexdigest()
 
     # The tokenizer files as the fake Hub serves them.
     pinned = {
-        f"tokenizer/{name}": _digest(
+        f"tokenizer/{name}": hashlib.sha256(
             _body(
                 prepare_data.TOKENIZER,
                 name,
                 repo_type="model",
                 revision=prepare_data.TOKENIZER_REVISION,
             ),
-        )
+        ).hexdigest()
         for name in prepare_data.TOKENIZER_FILES
     }
     # Shard 0 is pinned: its digest is not looked up.

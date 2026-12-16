@@ -537,9 +537,15 @@ def optimizer_state(
 
     """
     state = cast("dict[int, dict[str, Tensor]]", optimizer.state_dict()["state"])
+    names = {id(parameter): name for name, parameter in model.named_parameters()}
+    ordered = [
+        parameter
+        for group in optimizer.param_groups
+        for parameter in cast("list[Tensor]", group["params"])
+    ]
     return {
-        name: state[index][key]
-        for index, name in enumerate(_optimizer_names(model, optimizer))
+        names[id(parameter)]: state[index][key]
+        for index, parameter in enumerate(ordered)
     }
 
 
@@ -603,9 +609,11 @@ def digest(value: Tensor | np.ndarray) -> str:
     """
     if isinstance(value, np.ndarray):
         array = np.ascontiguousarray(value)
-        return f"{array.dtype.str} {array.shape} {_sha256(array.tobytes())}"
+        sha = hashlib.sha256(array.tobytes()).hexdigest()
+        return f"{array.dtype.str} {array.shape} {sha}"
     raw = value.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
-    return f"{value.dtype} {tuple(value.shape)} {_sha256(raw.numpy().tobytes())}"
+    sha = hashlib.sha256(raw.numpy().tobytes()).hexdigest()
+    return f"{value.dtype} {tuple(value.shape)} {sha}"
 
 
 def env_digests(env: CraftaxEnv) -> list[str]:
@@ -738,8 +746,6 @@ class FakeEnv:
         """
         # Pinned where CUDA is, as ``CraftaxEnv``'s: a captured step graph
         # copies to and from these rows asynchronously.
-        # Pinning exists only with CUDA; on a CPU host
-        # every variant allocates the same rows, and the GPU tests copy from them.
         # pragma: no mutate start -- Pinning exists only with CUDA; CPU tests can't see it.
         zeros = partial(torch.zeros, pin_memory=torch.cuda.is_available())
         ones = partial(torch.ones, pin_memory=torch.cuda.is_available())
@@ -861,24 +867,10 @@ def _draw_packed(
     return torch.cat((ids.flatten(-2), scalars), dim=-1)
 
 
-def _optimizer_names(model: Policy, optimizer: torch.optim.Optimizer) -> list[str]:
-    """Name the optimizer's parameters in its own order, as its state dict indexes them."""
-    names = {id(parameter): name for name, parameter in model.named_parameters()}
-    return [
-        names[id(parameter)]
-        for group in optimizer.param_groups
-        for parameter in cast("list[Tensor]", group["params"])
-    ]
-
-
 @cache
 def _smoke_model() -> WorldModel:
     """Build :func:`smoke_feature`'s world model."""
     return smoke_feature().weights.make()()
-
-
-def _sha256(payload: bytes) -> str:
-    return hashlib.sha256(payload).hexdigest()
 
 
 def _golden_path(*, test_file: str, name: str) -> Path:

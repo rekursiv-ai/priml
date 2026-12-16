@@ -131,6 +131,7 @@ def test_causal_attention_forwards_unconsumed_messages() -> None:
     config.gate_channels = 6
     config.kernel = PartialConfig(_message_kernel)
     attention = config.make()
+    assert attention.bigram_gate is attention.trigram_gate is None
     x = torch.ones(2, 4, 18)
     output = attention(
         x,
@@ -195,12 +196,7 @@ def test_qk_forward_and_backward_match_fp32_math() -> None:
     q = torch.randn(3, 4, 2, 8, requires_grad=True)
     k = torch.randn_like(q, requires_grad=True)
     # fused_qk_norm_rope broadcasts phase across batch and head axes.
-    phase = torch.randn(
-        1,
-        4,
-        1,
-        4,
-    )  # fused_qk_norm_rope broadcasts batch and head axes.
+    phase = torch.randn(1, 4, 1, 4)
     cos, sin = phase.cos(), phase.sin()
     outputs = fused_qk_norm_rope(q, k, cos, sin)
     references: list[torch.Tensor] = []
@@ -474,8 +470,7 @@ def _run_all_attention_gates(module: nn.Module, x: Tensor) -> Tensor:
 def test_causal_attention_rejects_non_tensor_memories_and_supports_fused_rope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    module = attention
-    original_fused = module.fused_qk_norm_rope
+    original_fused = attention.fused_qk_norm_rope
     fused_calls = 0
 
     def track_fused(
@@ -488,7 +483,7 @@ def test_causal_attention_rejects_non_tensor_memories_and_supports_fused_rope(
         fused_calls += 1
         return original_fused(q, k, cos, sin)
 
-    monkeypatch.setattr(module, "fused_qk_norm_rope", track_fused)
+    monkeypatch.setattr(attention, "fused_qk_norm_rope", track_fused)
     config = CausalAttention.Config()
     config.channels_in = 8
     config.channels_head = 4
@@ -534,7 +529,7 @@ def test_causal_attention_rejects_non_tensor_memories_and_supports_fused_rope(
     gated.kernel = SdpaNaive.Config()
     built = gated.make()
     built.bigram_gate = None
-    with pytest.raises(ValueError, match="gate is not None"):
+    with pytest.raises(ValueError, match=r"^Value message 1 has no gate"):
         built(
             torch.randn(2, 3, 16),
             cos_sin=cos_sin,
@@ -646,35 +641,29 @@ def test_the_qk_kernels_autotune_over_every_block_and_warp_count(
 
 
 def test_qk_validation_rejects_bad_shapes_and_widths() -> None:
-    with pytest.raises(ValueError, match="ndim"):
+    with pytest.raises(ValueError, match="must share one"):
         fused_qk_norm_rope(
             torch.zeros(2, 3, 4),
             torch.zeros(2, 3, 4),
-            torch.ones(3, 2),
-            torch.zeros(3, 2),
-        )
-    # Zero width is the explicit degenerate input rejected by this validator.
-    with pytest.raises(ValueError, match="half"):
-        fused_qk_norm_rope(
-            torch.zeros(2, 3, 2, 0),
-            torch.zeros(2, 3, 2, 0),
             torch.ones(3, 2),
             torch.zeros(3, 2),
         )
     q = torch.zeros(2, 3, 4, 6)
-    with pytest.raises(ValueError, match="shape"):
+    with pytest.raises(ValueError, match="must share one"):
         fused_qk_norm_rope(q, q[..., :3], torch.ones(3, 2), torch.zeros(3, 2))
-    for width, message in ((5, "% 2"), (6, "half")):
+    # Zero width is the explicit degenerate input rejected by this validator.
+    for width in (0, 5, 6):
         bad = torch.zeros(2, 3, 4, width)
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(
+            ValueError,
+            match=rf"^Head width {width} must be twice a power of two\.$",
+        ):
             fused_qk_norm_rope(bad, bad, torch.ones(3, 2), torch.zeros(3, 2))
 
 
 def test_qk_cuda_adapters_launch_with_expected_geometry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    module = attention
-
     class Launcher:
         def __init__(self) -> None:
             self.arguments: dict[str, object] = {}
@@ -694,16 +683,16 @@ def test_qk_cuda_adapters_launch_with_expected_geometry(
     def cdiv(n: int, b: int) -> int:
         return (n + b - 1) // b
 
-    monkeypatch.setattr(module, "triton", SimpleNamespace(cdiv=cdiv))
-    monkeypatch.setattr(module, "_compiled_qk_forward", lambda: forward)
-    monkeypatch.setattr(module, "_compiled_qk_backward", lambda: backward)
+    monkeypatch.setattr(attention, "triton", SimpleNamespace(cdiv=cdiv))
+    monkeypatch.setattr(attention, "_compiled_qk_forward", lambda: forward)
+    monkeypatch.setattr(attention, "_compiled_qk_backward", lambda: backward)
     q = torch.randn(2, 4, 8, 32)[..., ::2]
     k = torch.randn(2, 4, 8, 16)
     dq, dk = torch.randn_like(q), torch.randn_like(k)
     # _qk_forward_cuda consumes phase with a singleton head axis.
     cos, sin = torch.randn(4, 1, 8), torch.randn(4, 1, 8)
 
-    q_out, k_out = module._qk_forward_cuda(q, k, cos, sin)
+    q_out, k_out = attention._qk_forward_cuda(q, k, cos, sin)
     assert q_out.shape == q.shape
     assert q_out.is_contiguous()
     assert k_out.shape == k.shape
@@ -717,7 +706,7 @@ def test_qk_cuda_adapters_launch_with_expected_geometry(
     assert forward_buffers[0].is_contiguous()
     assert forward_buffers[1].is_contiguous()
 
-    q_grad, k_grad = module._qk_backward_cuda(dq, dk, q, k, cos=cos, sin=sin)
+    q_grad, k_grad = attention._qk_backward_cuda(dq, dk, q, k, cos=cos, sin=sin)
     assert q_grad.shape == q.shape
     assert q_grad.is_contiguous()
     assert k_grad.shape == k.shape
@@ -734,8 +723,6 @@ def test_qk_cuda_adapters_launch_with_expected_geometry(
 def test_qk_triton_kernels_load_masked_rows_and_store_all_outputs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    module = attention
-
     class Symbol:
         def __init__(self, expression: str) -> None:
             self.expression = expression
@@ -805,17 +792,17 @@ def test_qk_triton_kernels_load_masked_rows_and_store_all_outputs(
         store=store,
         sum=sum_symbols,
     )
-    monkeypatch.setattr(module, "language", language)
+    monkeypatch.setattr(attention, "language", language)
 
     def rsqrt(value: Symbol) -> Symbol:
         return Symbol(f"rsqrt({value!r})")
 
-    monkeypatch.setattr(module, "libdevice", SimpleNamespace(rsqrt=rsqrt))
+    monkeypatch.setattr(attention, "libdevice", SimpleNamespace(rsqrt=rsqrt))
     pointers = tuple(torch.full((1,), float(index)) for index in range(12))
 
     forward_kernel = cast(
         Callable[..., object],
-        module.__dict__["_qk_norm_rope_fwd_triton"],
+        attention.__dict__["_qk_norm_rope_fwd_triton"],
     )
     forward_kernel(
         buffers=pointers[:6],
@@ -836,7 +823,7 @@ def test_qk_triton_kernels_load_masked_rows_and_store_all_outputs(
     stores.clear()
     backward_kernel = cast(
         Callable[..., object],
-        module.__dict__["_qk_norm_rope_bwd_triton"],
+        attention.__dict__["_qk_norm_rope_bwd_triton"],
     )
     backward_kernel(
         buffers=pointers[:8],

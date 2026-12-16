@@ -21,8 +21,11 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 def test_softcap_config_pprint() -> None:
-    config = SoftCap.Config(cap=2.0, channels_in=4, channels_out=4)
-    assert_pprint_golden(test_file=__file__, name="soft_cap", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="soft_cap",
+        config=SoftCap.Config(cap=2.0, channels_in=4, channels_out=4),
+    )
 
 
 def test_softcap_bfb() -> None:
@@ -50,7 +53,7 @@ def test_softcap_bounds_output() -> None:
 def test_softcap_rejects_non_positive_or_infinite_cap() -> None:
     for bad in (0.0, -1.0, float("inf"), float("nan")):
         with pytest.raises(ValueError, match="finite and positive"):
-            _ = SoftCap.Config(cap=bad, channels_in=4, channels_out=4).make()
+            SoftCap.Config(cap=bad, channels_in=4, channels_out=4).make()
 
 
 def test_softcap_rejects_integer_dtype() -> None:
@@ -62,12 +65,7 @@ def test_softcap_rejects_integer_dtype() -> None:
     ``requires_grad`` False on the output of an otherwise ordinary readout.
     """
     with pytest.raises(ValueError, match="floating point"):
-        _ = SoftCap.Config(
-            cap=5.0,
-            channels_in=4,
-            channels_out=4,
-            dtype=torch.int64,
-        ).make()
+        SoftCap.Config(cap=5.0, channels_in=4, channels_out=4, dtype=torch.int64).make()
 
 
 @pytest.mark.parametrize("cast", [None, torch.float64])
@@ -76,7 +74,7 @@ def test_softcap_traces_and_follows_its_input_device(cast: torch.dtype | None) -
     config.channels_in = 4
     config.channels_out = 5
     config.dtype = cast
-    module = config.copy_tree().finalize().make()
+    module = config.make()
     tokens = torch.randn(2, 3, 4, requires_grad=True)
     assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(module, tokens)

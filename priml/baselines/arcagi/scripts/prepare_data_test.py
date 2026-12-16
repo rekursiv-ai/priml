@@ -198,20 +198,7 @@ def test_main_builds_tiny_local_dataset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    source = tmp_path / "source"
-    source.mkdir()
-    puzzle = {
-        "train": [{"input": [[0, 1, 2], [3, 4, 5]], "output": [[5, 4, 3], [2, 1, 0]]}],
-        "test": [{"input": [[1, 2, 3], [4, 5, 6]]}],
-    }
-    for subset in ("training", "evaluation", "concept"):
-        (source / f"arc_{subset}_challenges.json").write_text(
-            json.dumps({f"{subset}-puzzle": puzzle}),
-        )
-        (source / f"arc_{subset}_solutions.json").write_text(
-            json.dumps({f"{subset}-puzzle": [[[6, 5, 4], [3, 2, 1]]]}),
-        )
-
+    prefix = _write_source(tmp_path / "source")
     target = tmp_path / "prepared"
     config = prepare_data.dataset_config("exp000")
     config.base_dir = None
@@ -230,7 +217,7 @@ def test_main_builds_tiny_local_dataset(
             "--experiment",
             "exp000",
             "--input-prefix",
-            str(source / "arc"),
+            str(prefix),
             "--num-aug",
             "0",
             "--seed",

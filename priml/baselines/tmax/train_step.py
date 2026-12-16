@@ -524,7 +524,7 @@ class TMaxDPPOTrainStep(TrainStep):
                 "for config.json and the tokenizer; a checkpoint-free model "
                 "has neither.",
             )
-        metadata: dict[str, object] = self._checkpoint_metadata
+        metadata = self._checkpoint_metadata
         if "text_config" in metadata:
             # The staged source is the released multimodal form; the
             # export carries the text-only config upstream's own text-model
@@ -620,13 +620,12 @@ class TMaxDPPOTrainStep(TrainStep):
         # A 0-dim share of the update's token mean, NOT the per-token vector:
         # the training loop reads ``loss.mean()``, and averaging a padded
         # per-token tensor would count the masked-out positions.
-        valid = shifted_mask
         metrics: dict[str, float | Tensor] = {
             "dppo_loss": scalar.detach(),
-            "ratio_mean": _row_mean(ratio, valid),
-            "divergence_mean": _row_mean(divergence, valid),
+            "ratio_mean": _row_mean(ratio, shifted_mask),
+            "divergence_mean": _row_mean(divergence, shifted_mask),
             # float32 so the loop can stack it with the float loss scalars.
-            "response_tokens": valid.sum(dtype=torch.float32),
+            "response_tokens": shifted_mask.sum(dtype=torch.float32),
         }
         return {"loss": scalar, "model": current.detach(), "metrics": metrics}
 
@@ -676,11 +675,9 @@ def _rows(batch: Mapping[str, object]) -> tuple[Mapping[str, object], ...] | Non
     row_values = cast(list[object] | tuple[object, ...], value)
     if not all(isinstance(row, Mapping) for row in row_values):
         raise TypeError("rows must contain mapping objects.")
-    rows = cast(
-        list[Mapping[str, object]] | tuple[Mapping[str, object], ...],
-        row_values,
+    return tuple(
+        cast(list[Mapping[str, object]] | tuple[Mapping[str, object], ...], row_values),
     )
-    return tuple(rows)
 
 
 def _row_response_tokens(row: Mapping[str, object]) -> int:

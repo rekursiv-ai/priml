@@ -205,7 +205,7 @@ def record_evaluate(
 ) -> dict[str, float]:
     """Their ``clrs.evaluate``'s place: record the outputs it scores."""
     del predictions
-    _Recorder.events.append(("evaluate", _points("outputs", outputs)))
+    _Recorder.events.append(("evaluate", point_record("outputs", outputs)))
     return {"score": 0.0}
 
 
@@ -299,10 +299,49 @@ def ties(out: Path, seeds: int, names: Sequence[str]) -> None:
                 split(probes, spec[name]),
                 strict=True,
             ):
-                record |= _prefixed(f"{name}|{seed}", _points(stage, points))
+                record |= prefixed(f"{name}|{seed}", point_record(stage, points))
             for index, arg in enumerate(args):
                 record[f"{name}|{seed}/args|{index}"] = np.asarray(arg)
     np.savez(out / "ties.npz", allow_pickle=False, **record)
+
+
+def feedback_record(feedback: _Feedback) -> dict[str, np.ndarray]:
+    """Return a batch's features and outputs, keyed as both sides' records are."""
+    return features_record(feedback.features) | point_record(
+        "outputs",
+        feedback.outputs,
+    )
+
+
+def features_record(features: _Features) -> dict[str, np.ndarray]:
+    """Return a batch's inputs, hints, and ``lengths``.
+
+    Args:
+      features: A batch's model inputs.
+
+    Returns:
+      record: Each probe keyed by :func:`point_record`, and ``lengths``.
+
+    """
+    record = point_record("inputs", features.inputs) | point_record(
+        "hints",
+        features.hints,
+    )
+    record["lengths"] = np.asarray(features.lengths)
+    return record
+
+
+def point_record(group: str, points: Sequence[_DataPoint]) -> dict[str, np.ndarray]:
+    """Key each point ``<group>|<index>|<name>|<location>|<type>``."""
+    return {
+        f"{group}|{i:02d}|{dp.name}|{dp.location}|{dp.type_}": np.asarray(dp.data)
+        for i, dp in enumerate(points)
+    }
+
+
+def prefixed(prefix: str, record: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Return ``record`` with every key under ``prefix/``."""
+    return {f"{prefix}/{key}": value for key, value in record.items()}
 
 
 # What the runner reaches on their objects, declared as attributes: their
@@ -433,24 +472,28 @@ def model(algorithm: str, out: Path, dataset_path: Path) -> None:
     batches = [next(stream) for _ in range(5)]
     record: dict[str, np.ndarray] = {}
     for index, batch in enumerate(batches):
-        record |= _prefixed(f"batch/{index}", _feedback_record(batch))
+        record |= prefixed(f"batch/{index}", feedback_record(batch))
     their.init([batches[0].features], f.seed + 1)
-    record |= _prefixed("init", _params(their.params))
+    record |= prefixed("init", _params(their.params))
     record |= _forward(their, batches[0], rng_key)
     loss, grads = their.compute_grad(rng_key, batches[0])
     record["grad/loss"] = np.asarray(loss)
-    record |= _prefixed("grad", _params(cast(dict[str, dict[str, object]], grads)))
+    record |= prefixed("grad", _params(cast(dict[str, dict[str, object]], grads)))
     for step, batch in enumerate(batches):
         rng_key, new_key = jax.random.split(rng_key)
         record[f"step/{step}/loss"] = np.asarray(their.feedback(rng_key, batch, 0))
         rng_key = new_key
-        record |= _prefixed(f"step/{step}", _params(their.params))
-    record |= _prefixed("adam", _leaves(their.opt_state))
+        record |= prefixed(f"step/{step}", _params(their.params))
+    record |= prefixed("adam", _leaves(their.opt_state))
     record |= _scores(jax, their, val[0], rng_key)
     record["pins/uniform"] = np.asarray(pins.uniform_calls)
     record["pins/bernoulli"] = np.asarray(pins.bernoulli_calls)
     record["jit"] = np.asarray(os.environ.get("JAX_DISABLE_JIT") != "1")
-    np.savez(out / f"model_{algorithm}.npz", allow_pickle=False, **record)
+    np.savez(
+        out / f"model_{algorithm}.npz",
+        allow_pickle=False,  # pragma: no mutate[truthiness] -- savez reads only its truth value.
+        **record,
+    )
 
 
 class _RunFlags(Protocol):
@@ -509,7 +552,7 @@ def _scores(
         preds.append(cur_preds)
     record: dict[str, np.ndarray] = {}
     for index, feedback in enumerate(feedbacks):
-        record |= _prefixed(f"eval/batch/{index}", _feedback_record(feedback))
+        record |= prefixed(f"eval/batch/{index}", feedback_record(feedback))
     point = cast(
         Callable[[str, str, str, np.ndarray], _DataPoint],
         importlib.import_module("clrs._src.probing").DataPoint,
@@ -565,10 +608,6 @@ def _leaves(state: object) -> dict[str, np.ndarray]:
     }
 
 
-def _prefixed(prefix: str, record: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-    return {f"{prefix}/{key}": value for key, value in record.items()}
-
-
 def _default_validation(
     create_samplers: Callable[..., object],
     *args: object,
@@ -576,23 +615,6 @@ def _default_validation(
 ) -> object:
     """Call their ``create_samplers`` without ``val_lengths``."""
     return create_samplers(*args, **(kwargs | {"val_lengths": None}))
-
-
-def _feedback_record(feedback: _Feedback) -> dict[str, np.ndarray]:
-    return _features_record(feedback.features) | _points("outputs", feedback.outputs)
-
-
-def _features_record(features: _Features) -> dict[str, np.ndarray]:
-    record = _points("inputs", features.inputs) | _points("hints", features.hints)
-    record["lengths"] = np.asarray(features.lengths)
-    return record
-
-
-def _points(group: str, points: Sequence[_DataPoint]) -> dict[str, np.ndarray]:
-    return {
-        f"{group}|{i:02d}|{dp.name}|{dp.location}|{dp.type_}": np.asarray(dp.data)
-        for i, dp in enumerate(points)
-    }
 
 
 class _Pins:
@@ -664,7 +686,7 @@ class _Recorder:
     def __init__(self, *, dummy_trajectory: list[_Feedback], **kwargs: object) -> None:
         del kwargs
         for feedback in dummy_trajectory:
-            _Recorder.events.append(("dummy", _feedback_record(feedback)))
+            _Recorder.events.append(("dummy", feedback_record(feedback)))
         self.params: object = None
 
     def init(self, features: object, seed: int) -> None:
@@ -679,7 +701,7 @@ class _Recorder:
     ) -> float:
         """Record a training batch; return a zero loss."""
         del rng_key, algorithm_index
-        _Recorder.events.append(("train", _feedback_record(feedback)))
+        _Recorder.events.append(("train", feedback_record(feedback)))
         return 0.0
 
     def predict(
@@ -690,7 +712,7 @@ class _Recorder:
     ) -> tuple[dict[str, object], None]:
         """Record an evaluation batch's features; predict nothing."""
         del rng_key, algorithm_index
-        _Recorder.events.append(("predict", _features_record(features)))
+        _Recorder.events.append(("predict", features_record(features)))
         return {}, None
 
     def save_model(self, file_name: str) -> None:

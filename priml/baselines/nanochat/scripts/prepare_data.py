@@ -142,7 +142,7 @@ else:
     torch = lazy_import("torch")
 
 from configgle import Fig, Makeable
-from treekle import from_plain
+from treekle import from_plain, json_loads
 
 from priml.baselines.nanochat import experiments
 from priml.baselines.nanochat.data import (
@@ -161,7 +161,6 @@ from priml.baselines.nanochat.scripts.prepare_tokenizer import (
     UnigramPreparation,
     byte_alphabet,
     document_rows,
-    read_mapping,
     shard_path,
     write_mapping,
 )
@@ -371,11 +370,6 @@ def _fit_vocabulary(
     out.mkdir(parents=True, exist_ok=True)
     pickled = out / "tokenizer.pkl"
     recipe_path = out / "tokenizer_recipe.json"
-    # The recipe that produced the vocabulary, recorded beside it. A vocabulary
-    # fitted on different text IS a different tokenizer even at the same size,
-    # so comparing only its length would serve a stale one whose merges came
-    # from a corpus this run never saw -- and every token id would mean
-    # something else.
     recipe: dict[str, object] = {
         "vocab_size": vocab_size,
         "train_chars": train_chars,
@@ -392,7 +386,7 @@ def _fit_vocabulary(
     # hand serves nobody. Only what THIS function writes is replaced; the
     # downloaded shards beside it are never touched.
     recorded = (
-        read_mapping(recipe_path)
+        json_loads(recipe_path.read_text(), dict[str, object])
         if pickled.is_file() and recipe_path.is_file()
         else None
     )
@@ -458,7 +452,11 @@ def _stale_reason(
     """Return why a fitted vocabulary cannot be reused, or "" when it can."""
     if recorded is None:
         return "no recipe recorded beside it"
-    if differing := _differing(recorded, requested):
+    if differing := {
+        key: (recorded.get(key), value)
+        for key, value in requested.items()
+        if recorded.get(key) != value
+    }:
         return f"recipe differs {differing}"
     if not table.is_file():
         return "no byte table beside it"
@@ -466,18 +464,6 @@ def _stale_reason(
     if fingerprint != recorded.get("token_bytes_sha256"):
         return "byte table differs from its recorded digest"
     return ""
-
-
-def _differing(
-    recorded: dict[str, object],
-    requested: dict[str, object],
-) -> dict[str, tuple[object, object]]:
-    """Return requested keys whose recorded value differs, as ``(recorded, wanted)``."""
-    return {
-        key: (recorded.get(key), value)
-        for key, value in requested.items()
-        if recorded.get(key) != value
-    }
 
 
 # The bits-per-byte score divides by these, so a reserved token contributing zero is
@@ -557,7 +543,9 @@ def fetch_file(url: str, *, destination: Path, sha256: str) -> None:
                     f"Cached source does not match {url}: {destination}. "
                     "Use a fresh download directory for this source.",
                 )
-            if (observed := _file_sha256(destination)) != sha256:
+            with destination.open("rb") as handle:
+                observed = hashlib.file_digest(handle, hashlib.sha256).hexdigest()
+            if observed != sha256:
                 raise ValueError(
                     f"Cached {destination} hashes to {observed}, not the pinned "
                     f"{sha256}. Delete it to re-download from {url}.",
@@ -578,7 +566,9 @@ def fetch_file(url: str, *, destination: Path, sha256: str) -> None:
                 shutil.copyfileobj(response, output)
             # Checked before the receipt: a receipt beside wrong bytes would
             # vouch for them on every later reuse.
-            if (observed := _file_sha256(staged)) != sha256:
+            with staged.open("rb") as handle:
+                observed = hashlib.file_digest(handle, hashlib.sha256).hexdigest()
+            if observed != sha256:
                 raise ValueError(
                     f"{url} downloaded bytes hashing to {observed}, not the pinned "
                     f"{sha256}.",
@@ -595,11 +585,6 @@ def _pinned_sha256(corpus: CorpusPreparation.Config, *, shard: int) -> str:
             "CorpusPreparation.Config.shard_sha256 before fetching it.",
         )
     return corpus.shard_sha256[shard]
-
-
-def _file_sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def copy_input(source: Path, *, destination: Path) -> None:
@@ -971,11 +956,11 @@ class RowPreparation:
 
     def _manifests(self, output: Path, *, encoder: ByteLevelTokenizer) -> None:
         """Write portable loader geometry and byte-table metadata."""
-        rows: NDArray[np.uint16] = cast(
+        rows = cast(
             NDArray[np.uint16],
             load(output / "train/train_rows.npy", mmap_mode="r"),
         )
-        targets: NDArray[np.uint16] = cast(
+        targets = cast(
             NDArray[np.uint16],
             load(output / "eval/eval_y.npy", mmap_mode="r"),
         )
@@ -1002,7 +987,7 @@ class RowPreparation:
                 "bos_token_id": encoder.bos_token_id,
                 "eval_batch_size": self.config.eval_batch_size,
                 "max_seq_len": self.config.max_seq_len,
-                "physical_positions": int(targets.size),  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+                "physical_positions": targets.size,
                 "val_shard": self.config.val_shard,
                 "buffer_size": self.config.buffer_size,
                 "rows": len(targets),
@@ -1360,11 +1345,10 @@ class Preparation:
                     if path.is_file()
                 },
             )
-        source = _CWD
         files.update(
             {
-                "preparation/" + str(path.relative_to(source)): path
-                for path in source.glob("prepare_*.py")
+                "preparation/" + str(path.relative_to(_CWD)): path
+                for path in _CWD.glob("prepare_*.py")
             },
         )
         destination = validated_output_path(destination, protected=files.values())
@@ -1468,7 +1452,10 @@ def build_reference_eval(
       output: New output directory for bpe.npz and unigram.npz.
 
     """
-    manifest = read_mapping(reference_dir / "PACKED_EVAL_MANIFEST.json")
+    manifest = json_loads(
+        (reference_dir / "PACKED_EVAL_MANIFEST.json").read_text(),
+        dict[str, object],
+    )
     pickled = (reference_dir / "tokenizer.pkl").read_bytes()
     reference = cast(object, pickle.loads(pickled))  # noqa: S301 -- The artifact is a trusted tokenizer file created by this pipeline.
     if not isinstance(reference, tiktoken.Encoding):
@@ -1588,11 +1575,11 @@ def prepare_reference_rows(
         + [0] * (reference.n_vocab - bos),
         dtype=int64,
     )
-    output_bos = int(tokenizer.get_vocab_size()) if tokenizer is not None else bos  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+    output_bos = tokenizer.get_vocab_size() if tokenizer is not None else bos
     output_vocab = (
         output_bos + reserved_count if tokenizer is not None else reference.n_vocab
     )
-    width = int(cast(int, inputs.shape[1]))  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+    width = cast(int, inputs.shape[1])
     output: list[tuple[ndarray, ndarray, ndarray]] = []
     reference_counts: list[int] = []
     literal_counts: list[int] = []
@@ -1620,8 +1607,7 @@ def prepare_reference_rows(
                 else row[ends[fragment_index - 1] + 1 : end]
             )
             raw = b"".join(
-                pieces[int(token)]  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
-                for token in cast(list[int], fragment.tolist())
+                pieces[token] for token in cast(list[int], fragment.tolist())
             )
             fragment_lengths.append(len(raw))
             literal_count += len(raw)
@@ -1694,7 +1680,7 @@ def _windows(
     for scored in range(0, len(sequence) - 1, width):
         end = min(scored + width, len(sequence) - 1)
         targets = tokens[end - width + 1 : end + 1]
-        mask: NDArray[np.bool_] = cast(
+        mask = cast(
             NDArray[np.bool_],
             (arange(width) >= scored - end + width) & (targets != bos),
         )
@@ -1714,8 +1700,7 @@ def _pad_row(
     targets = inputs.copy()
     inputs[: len(window) - 1] = window[:-1]
     targets[: len(window) - 1] = window[1:]
-    mask: NDArray[np.bool_] = cast(NDArray[np.bool_], targets != bos)
-    return inputs, targets, mask
+    return inputs, targets, cast(NDArray[np.bool_], targets != bos)
 
 
 def donor_unigram16k() -> Preparation.Config:
@@ -2287,13 +2272,13 @@ def main() -> int:
     ):
         if args.stage == stage and value is None:
             parser.error(f"--stage {stage} needs {flag}.")
-    bpe = {
-        "num_train_shards": args.num_train_shards,
-        "vocab_size": args.vocab_size,
-        "tokenizer_train_chars": args.tokenizer_train_chars,
-        "tokenizer_doc_cap": args.tokenizer_doc_cap,
-    }
-    if any(value is not None for value in bpe.values()) and (
+    bpe = (
+        args.num_train_shards,
+        args.vocab_size,
+        args.tokenizer_train_chars,
+        args.tokenizer_doc_cap,
+    )
+    if any(value is not None for value in bpe) and (
         args.stage != "all" or args.print_config
     ):
         parser.error(
@@ -2304,7 +2289,7 @@ def main() -> int:
         config.pprint(hide_default_values=False)
         return 0
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    if any(value is not None for value in bpe.values()):
+    if any(value is not None for value in bpe):
         # The recipe's defaults live on its config; a flag of 0 must reach
         # ``prepare`` and be refused there, not fall back to a default.
         recipe = BpePreparation.Config()
@@ -2326,12 +2311,10 @@ def main() -> int:
         return 0
     preparation = config.make()
     if args.stage == "dump":
-        if args.output is None:
-            raise ValueError("Expected args.output is not None.")
+        assert isinstance(args.output, Path)
         preparation.dump(args.output)
     elif args.stage == "train":
-        if args.run_directory is None:
-            raise ValueError("Expected args.run_directory is not None.")
+        assert isinstance(args.run_directory, Path)
         training = preparation.training_config(
             args.experiment,
             run_directory=args.run_directory,

@@ -44,7 +44,6 @@ import hashlib
 import uuid
 
 from torch import Tensor
-from treekle import from_plain
 
 import torch
 
@@ -168,8 +167,8 @@ def floor_trace(*, aux: Tensor, reward: Tensor, done: Tensor) -> FloorTrace:
     return FloorTrace(
         changes=tuple(
             zip(
-                from_plain(starts.tolist(), list[int]),
-                from_plain(floor[starts].tolist(), list[int]),
+                cast(Sequence[int], starts.tolist()),
+                cast(Sequence[int], floor[starts].tolist()),
                 strict=True,
             ),
         ),
@@ -269,7 +268,7 @@ def load_index(
         )
     )
     episodes = torch.tensor([len(p.decisions) for p in parts])
-    offsets = from_plain((torch.cumsum(episodes, 0) - episodes).tolist(), list[int])
+    offsets = cast(Sequence[int], (torch.cumsum(episodes, 0) - episodes).tolist())
     index = ShardIndex(
         decisions=torch.cat([p.decisions for p in parts]),
         split=torch.cat([p.split for p in parts]),

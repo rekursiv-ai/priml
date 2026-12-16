@@ -21,7 +21,7 @@ tree at ``__init__`` when its ``num_puzzle_identifiers`` is positive.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
@@ -111,10 +111,15 @@ def ensure_arc2_dataset(
             # matches NO params (forcing a rebuild), never the old ones.
             (root / RECIPE_FILE).unlink(missing_ok=True)
             logger.info("ensure_arc2_dataset: building %s", root)
-            if input_file_prefix is not None:
+            source = (
+                KaggleSource()
+                if input_file_prefix is None
+                else nullcontext(input_file_prefix)
+            )
+            with source as prefix:
                 _build_arc2_tree(
                     root,
-                    prefix=input_file_prefix,
+                    prefix=str(prefix),
                     train_scale_weights=train_scale_weights,
                     translation_prob=translation_prob,
                     scale_prob=scale_prob,
@@ -122,18 +127,6 @@ def ensure_arc2_dataset(
                     seed=seed,
                     want=want,
                 )
-            else:
-                with KaggleSource() as prefix:
-                    _build_arc2_tree(
-                        root,
-                        prefix=str(prefix),
-                        train_scale_weights=train_scale_weights,
-                        translation_prob=translation_prob,
-                        scale_prob=scale_prob,
-                        num_aug=num_aug,
-                        seed=seed,
-                        want=want,
-                    )
 
     run_rank_zero_build(name="ensure_arc2_dataset", build=build)
     _ensure_cache[root] = root

@@ -74,9 +74,8 @@ def muon_optimizer() -> CompositeOptimizer.Config:
 
 def tiny_batch(*, size: int = 2, image: int = 4, seed: int = 0) -> dict[str, Tensor]:
     """Return a deterministic batch of noise images and labels."""
-    torch.Generator().manual_seed(seed)
     return {
-        "media": weyl_randn(size, 3, image, image),
+        "media": weyl_randn(size, 3, image, image, salt=seed),
         "label": weyl_randint(0, 2, (size,), salt=1),
     }
 
@@ -91,7 +90,7 @@ def test_train_step_returns_per_example_loss_and_logits() -> None:
 def test_train_step_advances_the_step_counters() -> None:
     step = tiny_step().make()
     for _ in range(3):
-        _ = step.train_step(**tiny_batch())
+        step.train_step(**tiny_batch())
     assert step.global_step == 3
     assert step.local_step == 3
 
@@ -99,7 +98,7 @@ def test_train_step_advances_the_step_counters() -> None:
 def test_train_step_updates_the_weights() -> None:
     step = tiny_step().make()
     before: Tensor = _head(step).weight.detach().clone()
-    _ = step.train_step(**tiny_batch())
+    step.train_step(**tiny_batch())
     assert not torch.equal(before, _head(step).weight)
 
 
@@ -184,14 +183,13 @@ def test_schedule_warms_up_then_decays() -> None:
 def test_the_injected_schedule_drives_the_learning_rate() -> None:
     def trace(schedule: PartialConfig[float]) -> list[float]:
         config = tiny_step()
-        # Three steps: cosine and power-1.2 decay already part at a third.
         config.total_train_steps = 3
         config.warmup_fraction = 0.0
         config.schedule = schedule
         step = config.make()
         out: list[float] = []
         for _ in range(config.total_train_steps):
-            _ = step.train_step(**tiny_batch())
+            step.train_step(**tiny_batch())
             out.append(learning_rate(step.optimizer))
         return out
 
@@ -209,7 +207,7 @@ def test_an_arbitrary_callable_serves_as_a_schedule() -> None:
 
     config.schedule = PartialConfig(constant_half)
     step = config.make()
-    _ = step.train_step(**tiny_batch())
+    step.train_step(**tiny_batch())
     group = cast(dict[str, float], step.optimizer.param_groups[0])
     assert group["lr"] == pytest.approx(0.5 * group["initial_lr"])
 
@@ -217,10 +215,10 @@ def test_an_arbitrary_callable_serves_as_a_schedule() -> None:
 def test_whitening_is_fitted_from_the_first_batch_only() -> None:
     step = tiny_step(model_kind="speednet").make()
     assert not step._whitened
-    _ = step.train_step(**tiny_batch(image=32))
+    step.train_step(**tiny_batch(image=32))
     assert step._whitened
     fitted: Tensor = _whitening_weight(step).detach().clone()
-    _ = step.train_step(**tiny_batch(image=32, seed=1))
+    step.train_step(**tiny_batch(image=32, seed=1))
     assert torch.equal(fitted, _whitening_weight(step))
 
 
@@ -228,10 +226,10 @@ def test_whitening_weights_survive_a_cache_round_trip(tmp_path: Path) -> None:
     config = tiny_step(model_kind="speednet")
     config.whiten_cache_path = tmp_path / "whiten.pt"
     first = config.make()
-    _ = first.train_step(**tiny_batch(image=32))
+    first.train_step(**tiny_batch(image=32))
 
     second = config.make()
-    _ = second.train_step(**tiny_batch(image=32, seed=7))
+    second.train_step(**tiny_batch(image=32, seed=7))
     assert torch.equal(_whitening_weight(first), _whitening_weight(second))
 
 
@@ -317,7 +315,7 @@ def test_tta_matches_the_plain_forward_for_a_shift_invariant_model() -> None:
     config.use_tta = True
     step = config.make()
     constant = _ConstantModel()
-    step._model = constant  # Read-only property; see the note above.
+    step._model = constant
     media = tiny_batch()["media"]
     actual = step.call_eval(media=media)
     expected = constant(media)
@@ -345,7 +343,7 @@ def test_gradient_clipping_shrinks_the_gradients() -> None:
         loss = step._loss(_model(step)(media), batch["label"])
         loss.sum().backward()
         if math.isfinite(clip):
-            _ = nn.utils.clip_grad_norm_(_model(step).parameters(), clip)
+            nn.utils.clip_grad_norm_(_model(step).parameters(), clip)
         return float(
             torch.cat(
                 [
@@ -382,7 +380,7 @@ def test_train_step_clips_with_the_configured_norm(
 
 def test_call_eval_rejects_positional_arguments() -> None:
     step = tiny_step().make()
-    with pytest.raises(ValueError, match=r"^Expected not args\.$"):
+    with pytest.raises(ValueError, match=r"^call_eval takes keyword batches only\.$"):
         step.call_eval(tiny_batch()["media"])
 
 
@@ -422,7 +420,7 @@ def test_gradient_clipping_is_skipped_when_disabled() -> None:
 def test_eval_loss_does_not_train() -> None:
     step = tiny_step().make()
     before: Tensor = _head(step).weight.detach().clone()
-    _ = step.eval_loss(**tiny_batch())
+    step.eval_loss(**tiny_batch())
     assert torch.equal(before, _head(step).weight)
     assert step.global_step == 0
 
@@ -430,15 +428,15 @@ def test_eval_loss_does_not_train() -> None:
 def test_state_dict_round_trip_restores_weights_and_progress() -> None:
     step = tiny_step().make()
     for _ in range(2):
-        _ = step.train_step(**tiny_batch())
+        step.train_step(**tiny_batch())
     saved = step.state_dict()
 
     restored = tiny_step().make()
     restored.load_state_dict(saved)
     assert restored.global_step == 2
     for a, b in zip(
-        _state_values(_model(step)),
-        _state_values(_model(restored)),
+        _model(step).state_dict().values(),
+        _model(restored).state_dict().values(),
         strict=True,
     ):
         assert torch.equal(a, b)
@@ -457,19 +455,19 @@ def test_resume_continues_the_same_trajectory() -> None:
     torch.manual_seed(0)
     reference = tiny_step().make()
     for batch in batches:
-        _ = reference.train_step(**batch)
+        reference.train_step(**batch)
 
     torch.manual_seed(0)
     interrupted = tiny_step().make()
     for batch in batches[:2]:
-        _ = interrupted.train_step(**batch)
+        interrupted.train_step(**batch)
     rng_state = torch.get_rng_state()
 
     resumed = tiny_step().make()
     resumed.load_state_dict(interrupted.state_dict())
     torch.set_rng_state(rng_state)
     for batch in batches[2:]:
-        _ = resumed.train_step(**batch)
+        resumed.train_step(**batch)
 
     assert torch.equal(_head(reference).weight, _head(resumed).weight)
 
@@ -478,14 +476,44 @@ def test_rejects_nonpositive_horizon() -> None:
     config = tiny_step()
     config.total_train_steps = 0
     with pytest.raises(ValueError, match="total_train_steps must be positive"):
-        _ = config.make()
+        config.make()
+
+
+def test_a_one_step_horizon_is_accepted() -> None:
+    config = tiny_step()
+    config.total_train_steps = 1
+    assert config.make().config.total_train_steps == 1
+
+
+@pytest.mark.parametrize(("device", "channels_last"), [("cpu", True), ("mps", False)])
+def test_convolutions_go_channels_last_except_on_mps(
+    monkeypatch: pytest.MonkeyPatch,
+    device: str,
+    channels_last: bool,
+) -> None:
+    def placed(step: Cifar10TrainStep) -> torch.device:
+        del step
+        return torch.device(device)
+
+    monkeypatch.setattr(Cifar10TrainStep, "device", property(placed))
+    step = tiny_step().make()
+    kernels = [
+        p
+        for p in _model(step).parameters()
+        if p.ndim == 4 and p.shape[1] > 1 and p.shape[2] > 1
+    ]
+    assert kernels
+    assert all(
+        p.is_contiguous(memory_format=torch.channels_last) == channels_last
+        for p in kernels
+    )
 
 
 def test_rejects_out_of_range_warmup() -> None:
     config = tiny_step()
     config.warmup_fraction = 1.0
     with pytest.raises(ValueError, match="warmup_fraction"):
-        _ = config.make()
+        config.make()
 
 
 def test_adamw_train_steps_bfb() -> None:
@@ -549,23 +577,6 @@ def _model(step: Cifar10TrainStep) -> ResNet | SpeedNet:
     return model
 
 
-class _CountingModel(nn.Module):
-    """Records how many forward passes an evaluation issues."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.calls = 0
-
-    @override
-    def forward(self, media: Tensor) -> Tensor:
-        self.calls += 1
-        return torch.zeros(len(media), 2)
-
-    @override
-    def eval(self) -> _CountingModel:
-        return self
-
-
 class _ConstantModel(nn.Module):
     """Returns the same logits for any input, so averaging views is a no-op."""
 
@@ -595,17 +606,11 @@ def _whitening_weight(step: Cifar10TrainStep) -> Tensor:
 def _group_parameters(group: dict[str, object]) -> list[nn.Parameter]:
     raw = group["params"]
     assert isinstance(raw, list)
-    values: list[object] = cast(list[object], raw)
     parameters: list[nn.Parameter] = []
-    for parameter in values:
+    for parameter in cast(list[object], raw):
         assert isinstance(parameter, nn.Parameter)
         parameters.append(parameter)
     return parameters
-
-
-def _state_values(model: nn.Module) -> list[Tensor]:
-    state = model.state_dict()
-    return list(state.values())
 
 
 if __name__ == "__main__":

@@ -27,7 +27,8 @@ def test_declared_full_cohort_loop_trains_without_evaluating() -> None:
     campaign = exp_smoke()
     model = campaign.ensemble_loop.step.model = MultiScaleEEGNet.Config(8, 2)
     model.num_samples = 100
-    model.channels_hidden = model.channels_projection = 2
+    model.channels_hidden = 5
+    model.channels_projection = 6
     campaign.ensemble_loop.runtime = SingleProcess.Config(device="cpu")
     campaign.ensemble_loop.step.parallelism = NoParallel.Config(device="cpu")
     campaign.ensemble_loop.dataset.batch_size = 4

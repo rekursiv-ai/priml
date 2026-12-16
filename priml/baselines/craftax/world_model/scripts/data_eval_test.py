@@ -85,7 +85,6 @@ def test_evaluate_reports_natural_metrics_strata_and_classes(
         > 0
     )
     classes = from_plain(result["classes"], dict[str, object])
-    # The 30-decision episode repeats one frame after its first decision.
     repeated = from_plain(classes["arm1/ended/repeated"], dict[str, object])
     assert from_plain(repeated["decisions"], int) == 29
     fresh = from_plain(classes["arm1/ended/fresh"], dict[str, object])
@@ -252,7 +251,6 @@ def scored(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(data_eval, "craftax_target_nll", _nll)
 
 
-# The model's own NLL has its tests; the report's sums need only some.
 def _nll(model: torch.nn.Module, media: object) -> torch.Tensor:
     """Stand in for ``craftax_target_nll``: each job's record, a rising NLL per slot."""
     del model

@@ -12,9 +12,10 @@ import pytest
 import torch
 
 from priml.baselines.mlsbench.dl.vision.mobilenet import MobileNetV2
-from priml.baselines.mlsbench.dl.vision.model import Activation, ResNet
+from priml.baselines.mlsbench.dl.vision.model import ResNet
 from priml.baselines.mlsbench.dl.vision.vgg import VGG16BN
 from priml.cost import cost
+from priml.model.special import Activation
 from priml.testing.devices import assert_forward_placed
 
 
@@ -89,7 +90,7 @@ def test_the_vgg_head_is_the_whole_classifier_with_the_configs_activation() -> N
     config.dropout = 0.25
     linear, activation, dropout, last = config.head(OTHER)
     assert isinstance(activation, Activation)
-    assert activation.fn is torch.sigmoid
+    assert activation.act is torch.sigmoid
     assert isinstance(dropout, nn.Dropout)
     assert dropout.p == 0.25
     assert cast(nn.Linear, linear).out_features == 6

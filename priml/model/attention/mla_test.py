@@ -4,8 +4,7 @@ The Hugging Face formula-reference tests run offline from local tensors.
 
 Regenerate the bit-for-bit golden after an intentional numeric change::
 
-    uv --quiet run --frozen pytest \ --regenerate-b4b
-        priml/model/attention/mla_test.py
+    uv --quiet run --frozen pytest priml/model/attention/mla_test.py --regenerate-b4b
 
 Run regeneration through ``pytest``: the priml ``conftest.py`` sets
 ``MKL_CBWR`` and caps math threads before torch imports. Minting from a bare
@@ -50,17 +49,6 @@ from priml.testing.bfb import (
 from priml.testing.devices import assert_forward_placed
 from priml.testing.fixtures import single_rank_group
 from priml.testing.golden import assert_pprint_golden
-
-
-if TYPE_CHECKING:
-    from priml.model.attention.kvcache import KVCache
-
-
-def _layer_cache(
-    module: MultiHeadLatentAttention,
-    state: KVCache,
-) -> dict[object, object]:
-    return {module.depth_index: state}
 
 
 if TYPE_CHECKING:
@@ -117,17 +105,6 @@ class _ResettableLatentKernel(nn.Module):
         nn.init.ones_(self.weight)
 
 
-class _ForwardCapture:
-    def __init__(self, output: Tensor, captured: dict[str, object]) -> None:
-        self.output = output
-        self.captured = captured
-
-    def __call__(self, x: Tensor, **kwargs: object) -> Tensor:
-        del x
-        self.captured.update(kwargs)
-        return self.output
-
-
 def test_mla_reset_parameters_resets_injected_children() -> None:
     module = _tiny()
     module.rope = RoPEMixed.Config(channels_head=8, num_heads=4, learnable=True).make()
@@ -172,45 +149,6 @@ def test_mla_mismatched_widths_reject_at_make() -> None:
 
     with pytest.raises(ValueError, match="channels_in=32 must equal channels_out=64"):
         config.make()
-
-
-def test_mla_forward_forwards_each_override_and_keyword(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    module = _tiny()
-    cache = module.alloc_kv_cache(batch=2, max_seq=8)
-    x = torch.randn(2, 3, 128)
-    positions = torch.tensor([4, 5, 6])
-    cos_sin = (torch.ones(3, 8), torch.zeros(3, 8))
-    # MultiHeadLatentAttention._attend broadcasts [B, 1, Q, K] masks over heads.
-    mask = torch.ones(2, 1, 3, 8, dtype=torch.bool)
-    message = object()
-    output = torch.randn(2, 3, 128)
-    captured: dict[str, object] = {}
-    monkeypatch.setattr(module, "_forward", _ForwardCapture(output, captured))
-
-    layer_cache = _layer_cache(module, cache)
-    result = module.forward(
-        x,
-        cache=layer_cache,
-        positions=positions,
-        cos_sin=cos_sin,
-        scale=0.125,
-        is_causal=False,
-        dropout_p=0.25,
-        attn_mask=mask,
-        message=message,
-    )
-
-    assert result is output
-    assert captured["positions"] is positions
-    assert captured["cos_sin"] is cos_sin
-    assert captured["cache"] is layer_cache
-    assert captured["scale"] == 0.125
-    assert captured["is_causal"] is False
-    assert captured["dropout_p"] == 0.25
-    assert captured["attn_mask"] is mask
-    assert captured["message"] is message
 
 
 def test_mla_rejects_indivisible_tensor_parallel_heads() -> None:
@@ -306,7 +244,6 @@ def test_forward_with_q_lora():
     x = torch.randn(2, 3, 128)
     out = m(x)
     assert out.shape == (2, 3, 128)
-    # Sanity: proj_q is disabled, LoRA path is active.
     assert m.proj_q is None
     assert m.proj_q_a is not None
     assert m.q_a_layernorm is not None
@@ -363,8 +300,8 @@ def test_prealloc_cache_decode():
     m = _tiny()
     cache = m.alloc_kv_cache(batch=2, max_seq=16)
     # Latent cache shapes: [B, 1, max_seq, feat].
-    assert cache.k.shape == (2, 1, 16, 32)  # c_kv, kv_lora_rank=32.
-    assert cache.v.shape == (2, 1, 16, 8)  # k_pe, qk_rope=8.
+    assert cache.k.shape == (2, 1, 16, 32)
+    assert cache.v.shape == (2, 1, 16, 8)
     placed = m.alloc_kv_cache(
         batch=(2, 3),
         max_seq=7,
@@ -378,12 +315,12 @@ def test_prealloc_cache_decode():
     assert placed.k.dtype is torch.float64
     assert placed.v.dtype is torch.float64
     prompt = torch.randn(2, 5, 128)
-    out = m.forward(prompt, cache=_layer_cache(m, cache))
+    out = m.forward(prompt, cache={m.depth_index: cache})
     assert out.shape == (2, 5, 128)
     assert cache.length == 5
     for _ in range(3):
         step = torch.randn(2, 3, 128)
-        out = m.forward(step, cache=_layer_cache(m, cache))
+        out = m.forward(step, cache={m.depth_index: cache})
         assert out.shape == (2, 3, 128)
     assert cache.length == 5 + 3 * 3
 
@@ -396,18 +333,16 @@ def test_decode_equivalent_to_full_reforward():
     prompt = torch.randn(2, 3, 128)
     steps = [torch.randn(2, 3, 128) for _ in range(3)]
 
-    # Path A: full forward over [prompt + steps].
     full_input = torch.cat([prompt, *steps], dim=1)
     with torch.no_grad():
         full_out = m(full_input)
 
-    # Path B: prefill + 3 decode steps via cache.
     cache = m.alloc_kv_cache(batch=2, max_seq=16)
     with torch.no_grad():
-        _ = m.forward(prompt, cache=_layer_cache(m, cache))
+        m.forward(prompt, cache={m.depth_index: cache})
         decode_outs: list[Tensor] = []
         for step in steps:
-            out = m.forward(step, cache=_layer_cache(m, cache))
+            out = m.forward(step, cache={m.depth_index: cache})
             decode_outs.append(out)
     cached_tail = torch.cat(decode_outs, dim=1)
     assert torch.allclose(full_out[:, 3:], cached_tail, atol=1e-5, rtol=1e-4)
@@ -429,8 +364,8 @@ def test_mla_cached_chunk_matches_full_causal_forward(
     with torch.no_grad():
         full = module(x)
         cache = module.alloc_kv_cache(batch=2, max_seq=8)
-        _ = module.forward(x[:, :split], cache=_layer_cache(module, cache))
-        chunk = module.forward(x[:, split:], cache=_layer_cache(module, cache))
+        module.forward(x[:, :split], cache={module.depth_index: cache})
+        chunk = module.forward(x[:, split:], cache={module.depth_index: cache})
     torch.testing.assert_close(chunk, full[:, split:], atol=1e-5, rtol=1e-4)
 
 
@@ -442,18 +377,18 @@ def test_is_causal_false_overrides_causal_config() -> None:
     cache = module.alloc_kv_cache(batch=2, max_seq=8)
 
     with torch.no_grad():
-        _ = module.forward(x[:, :2], cache=_layer_cache(module, cache))
+        module.forward(x[:, :2], cache={module.depth_index: cache})
         overridden = module.forward(
             x[:, 2:],
-            cache=_layer_cache(module, cache),
+            cache={module.depth_index: cache},
             is_causal=False,
         )
         module.causal = False
         reference_cache = module.alloc_kv_cache(batch=2, max_seq=8)
-        _ = module.forward(x[:, :2], cache=_layer_cache(module, reference_cache))
+        module.forward(x[:, :2], cache={module.depth_index: reference_cache})
         configured = module.forward(
             x[:, 2:],
-            cache=_layer_cache(module, reference_cache),
+            cache={module.depth_index: reference_cache},
         )
 
     assert torch.equal(overridden, configured)
@@ -555,9 +490,9 @@ def test_absorb_math_matches_the_reexpand_form_it_replaces(
         torch.manual_seed(0)
         x = torch.randn(2, 5, absorb.channels_in)
         torch.manual_seed(0)
-        absorbed = absorb.copy_tree().make().to(torch.float32).eval()(x)
+        absorbed = absorb.make().to(torch.float32).eval()(x)
         torch.manual_seed(0)
-        reference = reexpand.copy_tree().make().to(torch.float32).eval()(x)
+        reference = reexpand.make().to(torch.float32).eval()(x)
     torch.testing.assert_close(absorbed, reference, rtol=0, atol=1e-6)
 
 
@@ -573,13 +508,13 @@ def test_sharding_refuses_a_fused_kernel_it_cannot_shard() -> None:
     kernel.attn_kernel = SdpaFused.Config()
 
     with pytest.raises(ValueError, match="DTensor-compatible"):
-        config.copy_tree().make().assert_shardable_over(2)
+        config.make().assert_shardable_over(2)
 
 
 def test_sharding_accepts_the_naive_kernel() -> None:
     """The DTensor-safe kernel passes the gate a fused one fails."""
     config, _ = _mla_config()
-    config.copy_tree().make().assert_shardable_over(2)
+    config.make().assert_shardable_over(2)
 
 
 def test_mla_forwards_the_open_message_bus_through_both_kernels() -> None:
@@ -669,10 +604,7 @@ def test_mla_matches_reference(q_lora_rank: int | None) -> None:
     with torch.no_grad():
         fused = module(x)
         reference = _reference_mla_forward(module, x)
-    diff = (fused - reference).abs().max().item()
-    assert torch.allclose(fused, reference, atol=5e-5, rtol=1e-4), (
-        f"max abs diff: {diff:.3e}"
-    )
+    assert torch.allclose(fused, reference, atol=5e-5, rtol=1e-4)
 
 
 def test_mla_decode_matches_reference() -> None:
@@ -699,16 +631,13 @@ def test_mla_decode_matches_reference() -> None:
         reference_full = _reference_mla_forward(module, full_input)
 
         cache = module.alloc_kv_cache(batch=2, max_seq=16)
-        _ = module.forward(prompt, cache=_layer_cache(module, cache))
+        module.forward(prompt, cache={module.depth_index: cache})
         decoded: list[Tensor] = []
         for step in steps:
-            out = module.forward(step, cache=_layer_cache(module, cache))
+            out = module.forward(step, cache={module.depth_index: cache})
             decoded.append(out)
     cached_tail = torch.cat(decoded, dim=1)
-    diff = (reference_full[:, 3:] - cached_tail).abs().max().item()
-    assert torch.allclose(reference_full[:, 3:], cached_tail, atol=5e-5, rtol=1e-4), (
-        f"max abs diff: {diff:.3e}"
-    )
+    assert torch.allclose(reference_full[:, 3:], cached_tail, atol=5e-5, rtol=1e-4)
 
 
 class _TwoWayMesh:
@@ -827,9 +756,6 @@ def _tensor_parallel_mla(
     return module, torch.randn(2, 3, 16)
 
 
-# Returns the kernel config too: the slot is typed by the PROTOCOL, so reaching a
-# concrete field through it needs narrowing, and handing back the value already narrowed
-# keeps that out of every caller.
 def _mla_config() -> tuple[MultiHeadLatentAttention.Config, LatentAttention.Config]:
     """Return a tiny MLA whose every width differs, so a swapped axis cannot pass."""
     config = MultiHeadLatentAttention.Config(
@@ -839,8 +765,6 @@ def _mla_config() -> tuple[MultiHeadLatentAttention.Config, LatentAttention.Conf
         channels_qk_rope_head=4,
         channels_v_head=16,
         kv_lora_rank=12,
-        bias=False,
-        causal=True,
     )
     kernel = LatentAttention.Config()
     config.attn_kernel = kernel

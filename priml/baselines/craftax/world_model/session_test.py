@@ -48,7 +48,6 @@ def test_new_session_generates_first_frame_then_acts() -> None:
     assert bool(stream.done[0]) == bool(turn.done)
     assert torch.equal(stream.cells[1].long(), turn.cells)
     assert bool((stream.decision_logp[0] <= 0).all())
-    # Every slot of the frame the act led to was generated and scored.
     assert bool((stream.frame_logp[1] < 0).all())
 
 
@@ -131,7 +130,6 @@ def test_prefill_from_archived_segment_marks_data() -> None:
 def test_prefill_from_a_stream_restarts_after_its_last_episode_end() -> None:
     session = Session(_engine(), row=0)
     session.prefill(random_segment(small_schema(), 4, seed=3, starts=False))
-    # Decision 1 ends an episode, so frame 2 follows a ``start`` position.
     stream = dataclasses.replace(
         session.stream(),
         done=torch.tensor([False, True, False, False]),
@@ -153,7 +151,6 @@ def test_saved_session_reloads_to_identical_tokens(tmp_path: Path) -> None:
     session.autoplay(2)
     session.stream().save(tmp_path / "session.pt")
     loaded = Stream.load(tmp_path / "session.pt")
-    # The random model ends episodes often; the reload must cross a boundary.
     assert bool(loaded.done.any())
     for field in dataclasses.fields(loaded):
         assert torch.equal(

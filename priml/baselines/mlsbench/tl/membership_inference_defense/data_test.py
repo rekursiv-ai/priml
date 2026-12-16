@@ -45,7 +45,7 @@ def test_the_split_leaves_pythons_generator_where_it_was() -> None:
     random.seed(0)
     expected = random.random()  # noqa: S311 -- Probes the global stream.
     random.seed(0)
-    _ = member_split(9, seed=42)
+    member_split(9, seed=42)
     assert random.random() == expected  # noqa: S311 -- Probes the global stream.
 
 
@@ -79,11 +79,11 @@ def test_evaluation_passes_the_test_split_then_each_half(tmp_path: Path) -> None
 def test_each_evaluation_pass_takes_one_loader_seed(tmp_path: Path) -> None:
     loaded = data(tmp_path)
     with reference.seeded(0):
-        _ = list(loaded.eval_dataloader())
+        list(loaded.eval_dataloader())
         after = torch.get_rng_state()
     with reference.seeded(0):
         for _ in SPLITS:
-            _ = torch.empty((), dtype=torch.int64).random_()
+            torch.empty((), dtype=torch.int64).random_()
         assert torch.equal(torch.get_rng_state(), after)
 
 

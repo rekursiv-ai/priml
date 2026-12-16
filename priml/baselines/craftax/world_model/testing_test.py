@@ -95,7 +95,7 @@ def test_row_zero_done_forces_only_row_zeros_act_done() -> None:
     assert int(control.job_tokens[0, 1, 0]) == done_id(done=True)
 
 
-def test_state_of_copies_one_row_and_cuts_its_cache() -> None:
+def test_row_state_copies_one_row_and_cuts_its_cache() -> None:
     engine = Engine(
         tiny_model(small_schema()),
         rows=2,
@@ -185,7 +185,6 @@ def test_final_hidden_stops_at_the_tap_and_restores_the_stack() -> None:
     assert model.transformer.blocks is blocks
     assert hidden.shape == (1, 5, 36)
     assert not torch.equal(hidden, full)
-    # The tap's hook is gone: a third call is not stopped where the first was.
     with torch.no_grad():
         logits = model.logits(pack_windows([windows], t_g=5, s_max=1))
     assert logits.action.shape[0] == 1
@@ -209,7 +208,7 @@ def test_context_reference_equals_each_windows_own_features() -> None:
             [contexts.prefix_previous_actions, contexts.previous_actions],
             dim=1,
         ).long()[0]
-        taken = torch.cat([previous[1:], previous[:1] * 0])
+        taken = torch.cat([previous[1:], torch.zeros_like(previous[:1])])
         second = window_segment(cells, aux, taken, first=2, last=3, anchored=True)
         want = context_features(model, layers=1, windows=[second])
     assert got.shape == (1, 2, 36)

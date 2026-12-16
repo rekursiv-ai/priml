@@ -13,6 +13,7 @@ Production training uses native samplers.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from contextlib import contextmanager
 from difflib import unified_diff
 from functools import cache
@@ -504,7 +505,7 @@ def mismatches(
                 .any(dim=1)
             )
             diagnostic = (
-                f"; max_ulp={_max_ulp(want, got)}"
+                f"; max_ulp={max_ulp(want, got)}"
                 if ulps and want.is_floating_point()
                 else ""
             )
@@ -512,6 +513,41 @@ def mismatches(
                 f"{key}: {different.sum().item()}/{want.numel()} differ{diagnostic}",
             )
     return report
+
+
+def describe_difference(label: str, theirs: Tensor, ours: Tensor) -> str | None:
+    """Describe how two tensors differ in stored bits, or None when they match.
+
+    Bits, not values: ``-0.0`` against ``0.0`` and two NaN payloads differ too,
+    so every difference a bit-for-bit check rejects is located here.
+
+    Args:
+      label: Component and field, reported with a difference.
+      theirs: The reference's tensor.
+      ours: Ours.
+
+    Returns:
+      problem: A shape or dtype mismatch; or the count of differing elements,
+        the first one by flat index, and the largest ULP distance; or None.
+
+    """
+    if theirs.shape != ours.shape:
+        return f"{label}: SHAPE {tuple(theirs.shape)} vs {tuple(ours.shape)}"
+    if theirs.dtype != ours.dtype:
+        return f"{label}: DTYPE {theirs.dtype} vs {ours.dtype}"
+    if tensor_bits_equal(theirs, ours):
+        return None
+    width = theirs.element_size()
+    differs = (
+        _tensor_bytes(theirs).view(-1, width) != _tensor_bytes(ours).view(-1, width)
+    ).any(dim=1)
+    first = int(differs.nonzero()[0])
+    a, b = theirs.detach().cpu().reshape(-1), ours.detach().cpu().reshape(-1)
+    return (
+        f"{label}: DIFFERS in {int(differs.sum())} of {theirs.numel()}, first at flat "
+        f"{first}: theirs {a[first].item()!r} ours {b[first].item()!r}, "
+        f"max_ulp={max_ulp(a[differs], b[differs])}"
+    )
 
 
 def tensor_bits_equal(a: Tensor, b: Tensor) -> bool:
@@ -793,6 +829,50 @@ def joined(tensors: Iterable[Tensor]) -> Tensor:
     return torch.cat(parts) if parts else torch.zeros(0)
 
 
+def max_ulp(a: Tensor, b: Tensor) -> int | str:
+    """Return the largest distance between two float tensors in representable steps.
+
+    Args:
+      a: One tensor.
+      b: Another, same shape and dtype.
+
+    Returns:
+      steps: The largest gap; ``"n/a"`` for a non-float dtype, ``"nan"`` when
+        either side holds a NaN.
+
+    """
+    kind = {
+        torch.float64: torch.int64,
+        torch.float32: torch.int32,
+        torch.float16: torch.int16,
+        torch.bfloat16: torch.int16,
+    }.get(a.dtype)
+    if kind is None:
+        return "n/a"
+    if bool(a.isnan().any() or b.isnan().any()):
+        return "nan"
+    # Python integers avoid overflow for opposite-sign binary64 endpoints.
+    left = cast(Sequence[int], _tensor_bytes(a).view(kind).tolist())
+    right = cast(Sequence[int], _tensor_bytes(b).view(kind).tolist())
+    floor = torch.iinfo(kind).min
+    return max(
+        (
+            abs((floor - x if x < 0 else x) - (floor - y if y < 0 else y))
+            for x, y in zip(left, right, strict=True)
+        ),
+        default=0,
+    )
+
+
+def _tensor_bytes(value: Tensor) -> Tensor:
+    # A lazy conjugate or negation bit is not in the stored bytes, and a byte
+    # view of such a tensor is refused.
+    flat = value.detach().cpu().resolve_conj().resolve_neg().contiguous().reshape(-1)
+    # Contiguous singleton and empty tensors may still have stride zero.
+    # A byte view requires stride one when its element size changes.
+    return flat.as_strided(flat.shape, (1,)).view(torch.uint8)
+
+
 def _is_stochastic(func: OpOverload[..., object], args: tuple[object, ...]) -> bool:
     if func is torch.ops.aten.dropout.default and (
         args[2] is False or args[1] in (0, 1)
@@ -813,36 +893,3 @@ def _primitive_kind(func: OpOverload[..., object]) -> str:
         if token in name:
             return token
     raise AssertionError(f"Unpinned random primitive: {name}.")
-
-
-def _max_ulp(a: Tensor, b: Tensor) -> int | str:
-    kind = {
-        torch.float64: torch.int64,
-        torch.float32: torch.int32,
-        torch.float16: torch.int16,
-        torch.bfloat16: torch.int16,
-    }.get(a.dtype)
-    if kind is None:
-        return "n/a"
-    if bool(a.isnan().any() or b.isnan().any()):
-        return "nan"
-    # Python integers avoid overflow for opposite-sign binary64 endpoints.
-    left = from_plain(_tensor_bytes(a).view(kind).tolist(), list[int])
-    right = from_plain(_tensor_bytes(b).view(kind).tolist(), list[int])
-    floor = torch.iinfo(kind).min
-    return max(
-        (
-            abs((floor - x if x < 0 else x) - (floor - y if y < 0 else y))
-            for x, y in zip(left, right, strict=True)
-        ),
-        default=0,
-    )
-
-
-def _tensor_bytes(value: Tensor) -> Tensor:
-    # A lazy conjugate or negation bit is not in the stored bytes, and a byte
-    # view of such a tensor is refused.
-    flat = value.detach().cpu().resolve_conj().resolve_neg().contiguous().reshape(-1)
-    # Contiguous singleton and empty tensors may still have stride zero.
-    # A byte view requires stride one when its element size changes.
-    return flat.as_strided(flat.shape, (1,)).view(torch.uint8)

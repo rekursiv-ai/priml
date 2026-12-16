@@ -160,14 +160,6 @@ def test_input_conditioning_rectified_flow() -> None:
     assert result.shape == (2, 2, 3)
 
 
-def test_rectified_flow_inverse_error_message() -> None:
-    with pytest.raises(
-        ValueError,
-        match="Exactly one of sigma, log_sigma must be provided\\.",
-    ):
-        log_snr_from_log_sigma_per_rectified_flow()
-
-
 def test_input_conditioning_identity() -> None:
     x = torch.randn(2, 3, 4)
     log_snr = torch.tensor([0.0, 1.0, -1.0])

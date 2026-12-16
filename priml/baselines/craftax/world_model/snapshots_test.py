@@ -317,9 +317,7 @@ def test_replay_cache_counts_a_block_replayed_again_once(converted: Path) -> Non
     cache = ReplayCache(entries, capacity=100_000, block_decisions=1)
     long = max(range(3), key=lambda e: cache.decisions(0, e))
     assert cache.decisions(0, long) >= 3
-    # Decisions [1, 1) still read frame 1: block 1 alone.
     cache.segment(0, long, start=1, stop=1)
-    # Blocks 0 and 2 are missing, so the replay spans held block 1 again.
     cache.segment(0, long, start=0, stop=2)
     assert sorted(cache.resident) == [(0, long, 0), (0, long, 1), (0, long, 2)]
     assert cache._decisions == 3
@@ -445,8 +443,6 @@ def test_replay_cache_holds_recent_blocks_within_capacity(converted: Path) -> No
     entries = _entries(converted, split=0)
     cache = ReplayCache(entries, capacity=2, block_decisions=1)
     long = max(range(3), key=lambda e: cache.decisions(0, e))
-    # Past 2, the segment below spans blocks 1 and 2 and they outgrow the
-    # capacity once block 0 joins them.
     assert cache.decisions(0, long) > 2
     cache.segment(0, long, start=1, stop=2)
     assert cache.resident == [(0, long, 1), (0, long, 2)]
@@ -643,7 +639,6 @@ def test_branches_and_truncated_episodes_store_replay_and_serve(
                 cast("torch.Tensor", getattr(episode, name)),
             ), name
         segment, _ = cache.segment(0, e, start=0, stop=len(episode.actions))
-        # A branch begins mid-episode: its first frame follows no start token.
         assert segment.starts_episode == episode.truncated
         for name in ("cells", "aux", "reward", "done"):
             assert torch.equal(

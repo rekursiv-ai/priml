@@ -171,13 +171,23 @@ def score_pass(step: ClrsTrainStep, batches: Iterable[Feedback]) -> dict[str, fl
     for feedback in batches:
         outputs.append(feedback.outputs)
         preds.append(step.predict(**step.preprocess_batch({**as_batch(feedback)})))
-    joined_outputs = tuple(_joined(points) for points in zip(*outputs, strict=True))
-    joined_preds = {name: _joined(tuple(p[name] for p in preds)) for name in preds[0]}
+    joined_outputs = tuple(join_points(points) for points in zip(*outputs, strict=True))
+    joined_preds = {
+        name: join_points(tuple(p[name] for p in preds)) for name in preds[0]
+    }
     return evaluate(joined_outputs, joined_preds)
 
 
-def _joined(points: tuple[DataPoint, ...]) -> DataPoint:
-    """One ``DataPoint`` holding every batch's values, joined on the batch axis."""
+def join_points(points: tuple[DataPoint, ...]) -> DataPoint:
+    """Join per-batch points into one ``DataPoint``.
+
+    Args:
+      points: One point per batch, all of one name, location and type.
+
+    Returns:
+      joined: Their values concatenated on the batch axis.
+
+    """
     first = points[0]
     return DataPoint(
         name=first.name,

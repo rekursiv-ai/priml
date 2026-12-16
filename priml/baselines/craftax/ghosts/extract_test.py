@@ -292,7 +292,6 @@ def test_a_record_replay_passed_is_checked_again_by_the_extraction(
     damage: str,
     message: str,
 ) -> None:
-    # A record the replay check passed, which the extraction's own replay refutes.
     monkeypatch.setattr(replay, "verify", _matched)
     if damage == "hash":
         hashes = record.hashes.clone()
@@ -368,7 +367,6 @@ def test_a_move_the_byte_cannot_say_is_an_escape_row() -> None:
         states, _ = replay.reset_world(_WORLD)
         state = env_state(states, 0)
         trace = extract_module._new_trace(states, decisions=2, stride=4)
-        # A step right that lands two tiles over: no byte decodes to it.
         state.player_position[1] += 2
         state.player_direction = Action.RIGHT
         extract_module._move_numba(
@@ -416,8 +414,6 @@ def test_a_change_on_an_untracked_floor_fails_the_extraction() -> None:
 
 
 def test_a_sleep_played_a_tick_at_a_time_is_sampled_every_fourth_tick() -> None:
-    # One energy short, the player sleeps until its fatigue passes -10, 11
-    # ticks, and wakes on the 12th; the clock then runs out at the NOOP.
     with eager(world=_sleepy):
         record = scripted([Action.SLEEP, Action.NOOP], world_seed=_WORLD)
         ghost = extract(record, ordinal=0)
@@ -426,7 +422,6 @@ def test_a_sleep_played_a_tick_at_a_time_is_sampled_every_fourth_tick() -> None:
     assert ints(ghost.sleep_samples) == [0, 5, 10]
     cow = (1, 0, *_COW, 0)
     assert decode_samples(ghost.sleep_creatures) == [[cow], [cow]]
-    # The plant ripens at the 7th tick: the 8th tick's sample shows it.
     assert int_rows(ghost.sleep_changes) == [(1, 0, *_PLANT, BlockType.RIPE_PLANT, 0)]
 
 

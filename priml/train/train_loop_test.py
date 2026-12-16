@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, TypedDict, cast, override
 
@@ -41,7 +42,6 @@ if TYPE_CHECKING:
     )
 
 from configgle import Fig, InlineConfig, Makeable, Makes, Makes2, PartialConfig
-from treekle import from_plain
 
 from priml.data.dummy import DummyDataset
 from priml.math.seed import RngState, get_rng_state, salt, set_seed_local
@@ -2021,7 +2021,7 @@ def test_logged_train_loss_is_all_reduced_before_rank_zero_gate(
     calls: list[tuple[float, ...]] = []
 
     def all_reduce(tensor: Tensor) -> None:
-        calls.append(tuple(from_plain(tensor.tolist(), list[float])))
+        calls.append(tuple(cast(Sequence[float], tensor.tolist())))
         tensor.mul_(8)
 
     loop = _make_step_logging_loop_config().make()

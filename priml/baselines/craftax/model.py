@@ -425,15 +425,14 @@ class MinGRUPolicy(nn.Module):
         )
         # After the blocks, so the parameters above keep exp000's order. None
         # registers no module at all.
-        injection, auxiliary = config.injection, config.auxiliary
         self.injections = (
             None
-            if injection is None
+            if config.injection is None
             else nn.ModuleList(
-                injection.copy_tree().make() for _ in range(config.num_layers)
+                config.injection.copy_tree().make() for _ in range(config.num_layers)
             )
         )
-        self.auxiliary = None if auxiliary is None else auxiliary.make()
+        self.auxiliary = None if config.auxiliary is None else config.auxiliary.make()
         # Last, so every parameter above keeps its place and its init draws.
         self.proj_feature = (
             None if config.proj_feature is None else config.proj_feature.make()
@@ -537,7 +536,7 @@ class MinGRUPolicy(nn.Module):
         if episode_start is not None:
             state = torch.where(episode_start[None, :, None] != 0, 0.0, state)
         carries: list[Tensor] = []
-        for index, block in enumerate(self._blocks()):
+        for index, block in enumerate(self.blocks):
             value, layer = block.step(
                 self._inject(value, encoded, index),
                 state[index],
@@ -583,7 +582,7 @@ class MinGRUPolicy(nn.Module):
             None if features is None else features.flatten(0, 1),
         ).reshape(batch, time, -1)
         finals: list[Tensor] = []
-        for index, block in enumerate(self._blocks()):
+        for index, block in enumerate(self.blocks):
             value, final = block(
                 self._inject(value, encoded, index),
                 state[index],
@@ -600,15 +599,12 @@ class MinGRUPolicy(nn.Module):
             )
         return decoded, torch.stack(finals), auxiliary_loss
 
-    # A feature the policy has no ``proj_feature`` for is refused, as is the lack of one
-    # it has.
     def _encode(self, embedded: Tensor, features: Tensor | None) -> Tensor:
         """Return ``proj_in``'s projection plus the feature's, either alone if the other is absent."""
         encoded = None if self.proj_in is None else self.proj_in(embedded)
         if self.proj_feature is None:
             if features is not None:
                 raise ValueError("this policy has no proj_feature to read a feature")
-            # The constructor builds ``proj_in`` wherever it builds no ``proj_feature``.
             assert isinstance(encoded, Tensor)
             return encoded
         if features is None:
@@ -633,9 +629,6 @@ class MinGRUPolicy(nn.Module):
         decoded = _WideLinear.apply(features, weight, self.output_dtype)
         bias = self.proj_out.bias
         return decoded if bias is None else decoded + bias.to(self.output_dtype)
-
-    def _blocks(self) -> Iterator[MinGRUBlock]:
-        yield from self.blocks
 
 
 class FeasibilityLoss(nn.Module):

@@ -352,7 +352,7 @@ def test_torch_reference_rejects_non_callable_kernel(
     with pytest.raises(TypeError) as error:
         torch_reference(_Reference())
 
-    assert str(error.value) == "Expected callable(kernel)."
+    assert str(error.value) == "An FLA kernel's PyTorch fallback is not callable."
 
 
 if __name__ == "__main__":

@@ -46,19 +46,6 @@ else:
 logger = logging.getLogger(__name__)
 
 
-def read_mapping(path: Path) -> dict[str, object]:
-    """Read a JSON object without interpreting its nested schema.
-
-    Args:
-      path: JSON input.
-
-    Returns:
-      mapping: The decoded object.
-
-    """
-    return json_loads(path.read_text(), dict[str, object])
-
-
 def write_mapping(path: Path, *, value: PlainTree) -> None:
     """Publish deterministic JSON after its complete contents have been written.
 
@@ -127,7 +114,7 @@ def usage_scores(pieces: list[bytes], counts: list[int]) -> list[float]:
 
     """
     if len(pieces) != len(counts):
-        raise ValueError("Expected len(pieces) == len(counts).")
+        raise ValueError(f"Got {len(pieces)} pieces but {len(counts)} counts.")
     return [float(count) for count in counts]
 
 
@@ -426,14 +413,14 @@ class ByteLevelTokenizer:
     def __init__(self, config: Config) -> None:
         _require_reserved_bos(config.reserved_count)
         self.backend = tokenizers.Tokenizer.from_file(str(config.path))
-        document = read_mapping(config.path)
+        document = json_loads(config.path.read_text(), dict[str, object])
         if (
             document.get("normalizer") is not None
             or document.get("post_processor") is not None
             or document.get("added_tokens")
         ):
             raise ValueError(
-                "Expected ordinary byte pieces without normalization or added tokens.",
+                "The tokenizer must have no normalizer, post-processor or added tokens.",
             )
         self.bos_token_id = self.backend.get_vocab_size(with_added_tokens=False)
         self.vocab_size = self.bos_token_id + config.reserved_count
@@ -442,7 +429,7 @@ class ByteLevelTokenizer:
         for index in range(self.bos_token_id):
             piece = self.backend.id_to_token(index)
             if piece is None:
-                raise ValueError("Expected piece is not None.")
+                raise ValueError(f"The tokenizer has no piece for ID {index}.")
             self.token_bytes_literal[index] = len(piece)
             self.token_bytes[index] = len(
                 self.backend.decode([index], skip_special_tokens=False).encode(),

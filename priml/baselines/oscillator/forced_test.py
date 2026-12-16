@@ -67,7 +67,6 @@ def test_schedule_places_every_change_in_the_history() -> None:
     recent = 96 - episode.change_at[changed]
     assert int(recent.min()) >= 16
     assert int(recent.max()) <= 24
-    # The partner and drive persist; only the observed mass changes.
     assert torch.equal(
         episode.before[:, OBSERVED_TERMS:],
         episode.after[:, OBSERVED_TERMS:],
@@ -165,7 +164,6 @@ def test_invalid_components_and_unbounded_draws_are_rejected() -> None:
         )
     with pytest.raises(ValueError, match="must be valid"):
         data.sample(count=0, seed=1)
-    # An inverted spring with no cubic restoring escapes to infinity.
     runaway = ForcedDomain.Config(stiffness=(-200.0, -200.0), cubic=(0.0, 0.0))
     with pytest.raises(ValueError, match="unbounded"):
         data.sample(count=2, seed=1, domain=runaway)

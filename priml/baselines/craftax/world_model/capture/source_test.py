@@ -129,7 +129,6 @@ def test_random_play_draws_every_environment_from_its_own_stream(
     assert first.streams == [1_000_000 * 4 + i for i in range(2)]
     played = [e.actions.tolist() for e in first.poll()]
     assert played == [e.actions.tolist() for e in second.poll()]
-    # Each row's own stream: the two rows' episodes differ.
     assert len(played) == 2
     assert played[0] != played[1]
 
@@ -205,16 +204,12 @@ def test_an_empty_branch_pool_records_nothing_and_closes_its_feeder(
             source.feeder._replay.submit(int)
 
 
-def _meta_device() -> torch.device:
-    return torch.device("meta")
-
-
 def test_make_source_builds_under_the_best_devices_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
         "priml.baselines.craftax.world_model.capture.source.best_device",
-        _meta_device,
+        lambda: torch.device("meta"),
     )
     init = RandomSource.__init__
     seen: list[torch.device] = []

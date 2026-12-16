@@ -2,8 +2,7 @@ r"""Architecture, transferred weights, and language-preserving graft behavior.
 
 Regenerate bit-for-bit goldens after an intentional numeric change::
 
-    uv --quiet run --frozen pytest \ --regenerate-b4b
-        priml/model/transformer/mmdit_graft_test.py
+    uv --quiet run --frozen pytest priml/model/transformer/mmdit_graft_test.py --regenerate-b4b
 
 Run regeneration through pytest so priml's conftest establishes the required
 math environment before torch imports.
@@ -136,17 +135,12 @@ def test_graft_forward_bfb() -> None:
         golden_dir=_CWD / "testdata",
         golden_name="mmdit_graft_forward",
         build_module=lambda: _golden_config().make(),
-        build_input=lambda: _graft_batch(width=4),
+        build_input=lambda: (
+            torch.tensor([[1, 0], [0, 1], [1, 0]]),
+            torch.randn(3, 2, 4),
+            torch.randn(3, 2),
+        ),
         run=_run_graft_forward,
-    )
-
-
-def _graft_batch(*, width: int = 16) -> tuple[Tensor, Tensor, Tensor]:
-    """Draw tokens, one modality stream, and its conditioning from the seeded RNG."""
-    return (
-        torch.tensor([[1, 0], [0, 1], [1, 0]]),
-        torch.randn(3, 2, width),
-        torch.randn(3, 2),
     )
 
 
@@ -190,15 +184,13 @@ def test_graft_frozen_step_bfb() -> None:
         golden_dir=_CWD / "testdata",
         golden_name="mmdit_graft_frozen_step",
         build_module=_frozen_graft,
-        build_input=_frozen_batch,
+        build_input=lambda: (
+            torch.tensor([[1, 0], [0, 1], [1, 0]]),
+            weyl_randn(3, 2, 4),
+            weyl_randn(3, 2, salt=1),
+        ),
         run=_run_frozen_step,
     )
-
-
-def _frozen_batch() -> tuple[Tensor, Tensor, Tensor]:
-    """Draw a narrow-width batch: tokens, one modality stream, its conditioning."""
-    tokens = torch.tensor([[1, 0], [0, 1], [1, 0]])
-    return tokens, weyl_randn(3, 2, 4), weyl_randn(3, 2, salt=1)
 
 
 # The harness stores this model's pre-step state_dict whole, so the golden's size is
@@ -491,8 +483,12 @@ def test_graft_traces_on_meta_and_places_on_the_accelerator(tie: bool) -> None:
     config = _config(depth=2, tie=tie)
     module = config.make()
     tokens, other = torch.randint(0, 2, (2, 3)), torch.randn(2, 3, 8)
-    traced = cost(config, tokens, [other], keywords={"attn_mask": [None, None]})
-    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert cost(
+        config,
+        tokens,
+        [other],
+        keywords={"attn_mask": [None, None]},
+    ).params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(module, (tokens, other), run_graft)
 
 

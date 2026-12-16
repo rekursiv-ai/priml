@@ -11,6 +11,7 @@ invalid-cell flags, which the viewer's model bundles are built from.
 """
 
 from collections.abc import Sequence
+from typing import cast
 
 import collections
 import dataclasses
@@ -60,6 +61,20 @@ class Rollout:
     action_logp: Tensor
     reward_logp: Tensor
     done_logp: Tensor
+
+    def cpu(self) -> "Rollout":
+        """Return this rollout with every tensor on the CPU.
+
+        Returns:
+          rollout: The same fields, each a CPU tensor.
+
+        """
+        return Rollout(
+            **{
+                f.name: cast("Tensor", getattr(self, f.name)).cpu()
+                for f in dataclasses.fields(self)
+            },
+        )
 
 
 def dream(

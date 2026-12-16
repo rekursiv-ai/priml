@@ -104,7 +104,7 @@ def test_scores_reject_broadcasting_and_propagate_nonfinite_outputs() -> None:
     scale = torch.ones(1, 1, 2)
     with pytest.raises(ValueError, match="same nonempty shape"):
         forecast_scores(prediction, target=prediction[:1], scale=scale)
-    with pytest.raises(ValueError, match="one training scale per channel"):
+    with pytest.raises(ValueError, match="one per channel"):
         forecast_scores(prediction, target=prediction, scale=scale[..., :1])
     target = prediction.clone()
     prediction[0, 0, 0] = float("nan")

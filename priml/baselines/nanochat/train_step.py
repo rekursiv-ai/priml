@@ -39,7 +39,7 @@ from priml.optimizers import (
     NorMuon,
     apply_lr_scale,
 )
-from priml.optimizers.parameter_filter import ParameterFilter, excluding, matching
+from priml.optimizers.parameter_filter import excluding, matching
 from priml.train.train_step import TrainStep
 
 
@@ -90,16 +90,6 @@ class TokenCrossEntropy:
         }
 
 
-def matrix_parameters() -> ParameterFilter:
-    """Select the reasoning matrices: rank >= 2, and not a lookup table.
-
-    Returns:
-      select: The predicate routing parameters to the orthogonalizing member.
-
-    """
-    return excluding(NorMuon.eligible_tensor, "embed", "lm_head")
-
-
 def nanochat_optimizer(*, compile: bool = True) -> CompositeOptimizer.Config:
     """NorMuon on the reasoning matrices, AdamW on everything else, by class.
 
@@ -117,7 +107,6 @@ def nanochat_optimizer(*, compile: bool = True) -> CompositeOptimizer.Config:
       config: The optimizer recipe: five AdamW members and one NorMuon.
 
     """
-    on_matrices = matrix_parameters()
     config = CompositeOptimizer.Config()
     unembedding, embedding, value_embedding, residual, skip = (
         PartialConfig(
@@ -170,7 +159,7 @@ def nanochat_optimizer(*, compile: bool = True) -> CompositeOptimizer.Config:
         matching("value_embeds"),
         matching("mix.running"),
         matching("mix.original"),
-        on_matrices,
+        excluding(NorMuon.eligible_tensor, "embed", "lm_head"),
     ]
     # The value-embedding member is dropped when the model has no such tables.
     # A selector claiming nothing is REJECTED, which is the right default -- it
@@ -387,8 +376,7 @@ class NanoChatTrainStep(TrainStep):
     @override
     def progress_learning_schedule(self) -> float:
         """Fraction of the budget spent, clamped to ``[0, 1]``."""
-        spent = self.elapsed_sec / float(self.config.train_budget_sec)
-        return min(spent, 1.0)
+        return min(self.elapsed_sec / float(self.config.train_budget_sec), 1.0)
 
     @override
     def preprocess_batch(self, batch: Mapping[str, object]) -> dict[str, object]:
@@ -416,10 +404,9 @@ class NanoChatTrainStep(TrainStep):
             ``divergence_threshold``.
 
         """
-        config = self.config
         # Charged by the update this pass FEEDS, fixed before the pass can
         # complete it; see :meth:`charge_budget`, which shares the rule.
-        billed = self._steps_this_process + 1 > config.budget_warmup_steps
+        billed = self._steps_this_process + 1 > self.config.budget_warmup_steps
         # Drain first, THEN start the clock: queued device work from an
         # evaluation would otherwise be waited for inside this step's timing
         # and charged to the budget. Measured: 422 steps against 836.
@@ -691,18 +678,13 @@ class NanoChatTrainStep(TrainStep):
             yield
 
 
-def _memory_model_config() -> NanoChatLM.Config:
-    """Build the memory-model default through the inherited model-config interface."""
-    return MemoryNanoChatLM.Config()
-
-
 class NgramTrainStep(NanoChatTrainStep):
     """Train n-gram memory with persistent gradient sinks and configurable updates."""
 
     class Config(Makes2["NgramTrainStep"], NanoChatTrainStep.Config):
         """Extend the existing training configuration without duplicating its fields."""
 
-        model: NanoChatLM.Config = field(default_factory=_memory_model_config)
+        model: NanoChatLM.Config = field(default_factory=MemoryNanoChatLM.Config)
         """Model with optional n-gram memory, pooling and attention-source reuse."""
 
         optimizer_update: (
@@ -1063,24 +1045,6 @@ class _LossContext(Protocol):
     def save_for_backward(self, *tensors: Tensor) -> None: ...
 
 
-def _bounded_forward(
-    ctx: _LossContext,
-    logits: Tensor,
-    targets: Tensor,
-    logit_upper_bound: float,
-    ignore_index: int,
-) -> Tensor:
-    flat = logits.reshape(-1, logits.shape[-1])
-    flat_targets = targets.reshape(-1).long()
-    kept = flat_targets != ignore_index
-    safe = torch.where(kept, flat_targets, torch.zeros_like(flat_targets))
-    sumexp = torch.exp(flat.float() - logit_upper_bound).sum(dim=-1)
-    lse = torch.log(sumexp) + logit_upper_bound
-    picked = flat.gather(1, safe.unsqueeze(1)).squeeze(1).float()
-    ctx.save_for_backward(logits, flat_targets, lse, kept)
-    return torch.where(kept, lse - picked, torch.zeros_like(lse))
-
-
 def _bounded_backward(
     ctx: _LossContext,
     /,
@@ -1109,6 +1073,14 @@ class _BoundedCrossEntropy(torch.autograd.Function):
         logit_upper_bound: float,
         ignore_index: int,
     ) -> Tensor:
-        return _bounded_forward(ctx, logits, targets, logit_upper_bound, ignore_index)
+        flat = logits.reshape(-1, logits.shape[-1])
+        flat_targets = targets.reshape(-1).long()
+        kept = flat_targets != ignore_index
+        safe = torch.where(kept, flat_targets, torch.zeros_like(flat_targets))
+        sumexp = torch.exp(flat.float() - logit_upper_bound).sum(dim=-1)
+        lse = torch.log(sumexp) + logit_upper_bound
+        picked = flat.gather(1, safe.unsqueeze(1)).squeeze(1).float()
+        ctx.save_for_backward(logits, flat_targets, lse, kept)
+        return torch.where(kept, lse - picked, torch.zeros_like(lse))
 
     backward = staticmethod(_bounded_backward)

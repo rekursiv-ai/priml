@@ -14,6 +14,7 @@ import inspect
 import pytest
 import torch
 
+from priml.baselines.mlsbench.dl.vision.experiments_test import changed_fields
 from priml.baselines.mlsbench.dl.vision.mobilenet import MobileNetV2
 from priml.baselines.mlsbench.dl.vision.model import ResNet
 from priml.baselines.mlsbench.dl.vision.vgg import VGG16BN
@@ -52,15 +53,6 @@ ALL_EXPERIMENTS: Final[list[ExperimentFactory[MachineUnlearning.Config]]] = [
     exp005,
     exp006,
 ]
-
-
-def changed_fields(
-    parent: MachineUnlearning.Config,
-    child: MachineUnlearning.Config,
-) -> set[str]:
-    """Return the field paths ``udiff`` reports between two unfinalized configs."""
-    table = parent.udiff(child, mode="fields", finalize=False)
-    return {line.split("│")[0].strip() for line in table.splitlines()[1:]}
 
 
 def test_exp000_pins_the_resnet20_cifar10_class0_recipe() -> None:

@@ -110,11 +110,6 @@ def _step(
     return rows.flags.item(0)
 
 
-def _hash_row(rows: Rows) -> np.uint64:
-    """Return the archive hash of the single row's state bytes."""
-    return fnv1a_numba(rows.states.view(np.uint8))
-
-
 def test_fnv1a_xors_then_multiplies_each_byte_from_the_archive_basis() -> None:
     # The kernel's own source, which ``eager`` swaps for a Python-int stand-in;
     # its uint64 product wraps, as Numba's does.
@@ -132,7 +127,7 @@ def test_fnv1a_xors_then_multiplies_each_byte_from_the_archive_basis() -> None:
 def test_a_recorded_decision_writes_its_chunk_and_first_hash(world: None) -> None:
     del world
     rows = _rows()
-    before = _hash_row(rows)
+    before = fnv1a_numba(rows.states.view(np.uint8))
     assert _step(rows, float(Action.UP)) == 0
     assert rows.fill.tolist() == [1]
     assert rows.decisions.tolist() == [1]
@@ -196,7 +191,7 @@ def test_a_stalled_training_episode_is_truncated_at_the_timeout(world: None) -> 
     assert state.timestep == DEFAULT_MAX_TIMESTEPS - 1
     # The hash is of the State the decision left, before the clock was set.
     state.timestep = DEFAULT_MAX_TIMESTEPS - _FAR + 1
-    assert rows.final_hash[0] == _hash_row(rows)
+    assert rows.final_hash[0] == fnv1a_numba(rows.states.view(np.uint8))
     assert rows.returned.tolist() == [0.0]
 
 
@@ -213,7 +208,7 @@ def test_an_episode_ending_hands_over_its_last_hash(world: None) -> None:
     rows = _rows()
     env_state(rows.states, 0).timestep = DEFAULT_MAX_TIMESTEPS - 1
     assert _step(rows, float(Action.NOOP)) == RECORDED_END | ENDED
-    assert rows.final_hash[0] == _hash_row(rows)
+    assert rows.final_hash[0] == fnv1a_numba(rows.states.view(np.uint8))
     assert rows.chunk_done[0, 0] == 1
     assert rows.terminals.tolist() == [1.0]
 
@@ -259,7 +254,6 @@ def test_epsilon_with_no_legal_action_keeps_the_policys(world: None) -> None:
     rows.masks[0] = 0
     _step(rows, float(Action.UP))
     assert rows.chunk_actions[0, 0] == Action.UP
-    # One draw, the epsilon test's: with nothing legal, no pick is drawn.
     assert rows.epsilon_rng[0] == np.uint64(splitmix64(0)[0])
 
 

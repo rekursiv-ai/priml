@@ -245,8 +245,9 @@ class GatedDeltaNet(nn.Module):
             raise ValueError("GatedDeltaNet requires an output gate projection.")
         z = self.proj_z(x).reshape(-1, S, self.num_heads_v, self.channels_v_head)
         beta = self.proj_b(x).sigmoid()
-        a = self.proj_a(x)
-        g = -self.A_log.float().exp() * functional.softplus(a.float() + self.dt_bias)
+        g = -self.A_log.float().exp() * functional.softplus(
+            self.proj_a(x).float() + self.dt_bias,
+        )
 
         q = q.reshape(-1, S, self.num_heads_k, self.channels_k_head)
         k = k.reshape(-1, S, self.num_heads_k, self.channels_k_head)

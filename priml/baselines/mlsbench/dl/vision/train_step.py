@@ -71,8 +71,6 @@ class VisionTrainStep(TrainStep):
     class Config(Makes["VisionTrainStep"], TrainStep.Config, kw_only=True):
         """Model, optimizer, loss and schedule for one run."""
 
-        # ---- Inherited slots, re-defaulted for this recipe. ----
-
         model: Makeable[nn.Module] = field(default_factory=ResNet.Config)
         """Network to train."""
 
@@ -80,8 +78,6 @@ class VisionTrainStep(TrainStep):
             Makeable[Callable[[Callable[..., object]], Callable[..., object]]] | None
         ) = None
         """Compilation fuses kernels and changes the last bits, so the baseline runs eager."""
-
-        # ---- This recipe's own. ----
 
         schedule: Makeable[LearningRateSchedule] = field(
             default_factory=lambda: PartialConfig(cosine_annealing),

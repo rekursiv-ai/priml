@@ -9,12 +9,12 @@ here fills one of its slots:
   precision as the reference rounds them.
 * :class:`ConvSwiGLU` -- a feed-forward for the transformer block's ``ffn``
   slot that mixes a short window of neighbouring tokens on the gated branch.
-* :class:`SingleLatentRecurrence` -- a recurrence for the ``recurrence`` slot that
-  carries ONE latent state instead of TRM's slow/fast pair.
 
-The last two are the Universal Reasoning Model's architecture on the TRM
-chassis: the same embedding, heads, halting, and puzzle prefix, a different
-update rule and a different block.
+With :class:`~priml.model.recurrence.SingleLatentRecurrence`, which
+carries ONE latent state instead of TRM's slow/fast pair, ``ConvSwiGLU`` is the
+Universal Reasoning Model's architecture on the TRM chassis: the same
+embedding, heads, halting, and puzzle prefix, a different update rule and a
+different block.
 """
 
 from __future__ import annotations
@@ -277,8 +277,9 @@ class ConvSwiGLU(nn.Module):
             if self.channels_out == -1:
                 self.channels_out = self.channels_in
             if self.channels_hidden == -1:
-                self.channels_hidden = int(  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
-                    ceil_multiple(self.channels_in * self.expansion, self.round_to),
+                self.channels_hidden = ceil_multiple(
+                    self.channels_in * self.expansion,
+                    self.round_to,
                 )
             if isinstance(self.norm, ChannelsIn) and self.norm.channels_in == -1:
                 self.norm.channels_in = self.channels_hidden  # pyrefly: ignore[attribute-assign-on-never] -- pyrefly narrows isinstance(Optional, Protocol) to Never.
@@ -317,6 +318,8 @@ class ConvSwiGLU(nn.Module):
         self.up_proj.reset_parameters()
         self.down_proj.reset_parameters()
         self.conv.reset_parameters()
+        if self.norm is not None:
+            self.norm.reset_parameters()
 
     @override
     def forward(self, x: Tensor, **kwargs: object) -> Tensor:

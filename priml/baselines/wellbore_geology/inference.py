@@ -197,11 +197,8 @@ class TableBlend:
             ):
                 raise ValueError(f"Family target rows differ: {name}.")
         final = np.zeros(len(template.rows.tvt), dtype=np.float64)
-        groups: dict[str, list[int]] = {}
-        for index, well in enumerate(template.rows.well_ids):
-            groups.setdefault(well, []).append(index)
-        for indices in groups.values():
-            rows = np.asarray(indices, dtype=np.int64)
+        for indices in _well_groups(template).values():
+            rows = np.asarray(indices)
             diagnostics = {
                 name: diagnostic_mean(values[rows])
                 for name, values in template.diagnostics.items()

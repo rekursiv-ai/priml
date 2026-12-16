@@ -277,7 +277,7 @@ def test_each_golden_fits_the_ceiling(name: str) -> None:
 
 def test_the_census_counts_the_ports_operations_by_sign() -> None:
     with reference.op_census() as counts:
-        _ = reference.augmented(
+        reference.augmented(
             "trivialaugment",
             reference.pipeline_images(40),
             seed=vision_reference.SEED,

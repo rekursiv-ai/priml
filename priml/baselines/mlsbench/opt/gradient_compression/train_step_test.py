@@ -48,7 +48,8 @@ def test_the_default_compressor_leaves_the_update_unchanged() -> None:
     plain = tiny_config().make()
     compressed = config().make()
     compressed.model.load_state_dict(plain.model.state_dict())
-    _ = plain.train_step(**batch()), compressed.train_step(**batch())
+    plain.train_step(**batch())
+    compressed.train_step(**batch())
     for a, b in zip(
         plain.model.parameters(),
         compressed.model.parameters(),
@@ -61,7 +62,8 @@ def test_every_gradient_is_compressed_before_the_step() -> None:
     plain, halved = config().make(), config().make()
     halved.model.load_state_dict(plain.model.state_dict())
     halving = halved.compressor = Halving()
-    _ = plain.train_step(**batch()), halved.train_step(**batch())
+    plain.train_step(**batch())
+    halved.train_step(**batch())
     assert halving.names == [name for name, _ in halved.model.named_parameters()]
     for p, h in zip(plain.model.parameters(), halved.model.parameters(), strict=True):
         assert p.grad is not None
@@ -74,7 +76,7 @@ def test_the_residuals_survive_a_checkpoint() -> None:
     feedback = cfg.compressor = ErrorFeedback.Config()
     feedback.compressor = PartialConfig(top_k, ratio=0.01)
     step = cfg.make()
-    _ = step.train_step(**batch())
+    step.train_step(**batch())
     state = step.state_dict()
     restored = cfg.make()
     restored.load_state_dict(state)

@@ -142,7 +142,7 @@ def draws_record(names: Iterable[str]) -> dict[str, Tensor]:
         config = VARIANTS[name]().step
         config.parallelism = NoParallel.Config(device="cpu")
         with reference.seeded(reference.SEED), host_agnostic_numerics():
-            _ = config.make()
+            config.make()
             record[f"draws/{name}"] = rng_fingerprint()
     return record
 
@@ -169,9 +169,6 @@ def lockstep_record(
         :func:`lockstep_key`.
 
     """
-    losses: list[Tensor] = []
-    logits: list[Tensor] = []
-    probes: list[Tensor] = []
     with reference.seeded(reference.SEED), host_agnostic_numerics():
         step = reference.tiny_step(
             SETTINGS[setting][name] if setting else VARIANTS[name],
@@ -181,27 +178,9 @@ def lockstep_record(
             else reference.CLASSES,
             epochs=reference.EPOCHS,
         )
-        for index in range(reference.STEPS):
-            step.timer_epoch.global_count = index
-            result = step.train_step(
-                media=reference.fixed_media(index),
-                label=reference.fixed_label(index),
-            )
-            losses.append(result["loss"])
-            logits.append(result["model"])
-            probe = step.call_eval(media=reference.fixed_media(reference.STEPS))
-            assert isinstance(probe, Tensor)
-            probes.append(probe)
-            if states is not None:
-                states.append(
-                    {k: v.clone() for k, v in step.model.state_dict().items()},
-                )
+        record = reference.train_updates(step, states=states)
     key = lockstep_key(name, setting=setting)
-    return {
-        f"{key}/loss": torch.stack(losses),
-        f"{key}/logits": torch.stack(logits),
-        f"{key}/probe": torch.stack(probes),
-    }
+    return {f"{key}/{k}": v for k, v in record.items()}
 
 
 def lockstep_key(name: str, *, setting: str = "") -> str:

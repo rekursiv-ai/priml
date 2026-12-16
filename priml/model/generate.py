@@ -128,7 +128,7 @@ def generate(
     )
 
     x = _decode(model, proj_in(prompt_ids), cache=cache)
-    logits: Tensor = model.project_to_logits(x[:, -1:, :])
+    logits = model.project_to_logits(x[:, -1:, :])
 
     generated: list[Tensor] = []
     finished = torch.zeros(B, dtype=torch.bool, device=device)
@@ -183,10 +183,10 @@ def _sample(logits: Tensor, temperature: float, top_k: int, top_p: float) -> Ten
         kth_val = logits.topk(top_k).values[..., -1:]
         logits = logits.where(logits >= kth_val, torch.full_like(logits, -math.inf))
 
-    logits = _topp_filter(logits, top_p=top_p)
-
-    probs = logits.softmax(dim=-1)
-    return torch.multinomial(probs, num_samples=1)
+    return torch.multinomial(
+        _topp_filter(logits, top_p=top_p).softmax(dim=-1),
+        num_samples=1,
+    )
 
 
 # Sets tokens whose exclusive cumulative probability exceeds ``top_p`` to ``-inf``

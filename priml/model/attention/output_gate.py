@@ -106,6 +106,5 @@ class OutputGate(nn.Module):
         cache: LayerCache | None = None,
         **kwargs: object,
     ) -> Tensor:
-        # The wrapped attention owns the cache slot; the gate only forwards it.
         gate = torch.sigmoid(self.gate_proj(x))
         return self.inner(x, cache=cache, **kwargs) * gate

@@ -71,9 +71,7 @@ def test_validation_metric_scores_a_seeds_windows_with_the_steps_scorer(
         for seed in (0, 1)
     )
     assert all(key.startswith("val/") for key in metrics)
-    # The natural mix's weights and the zstd reference, as the loop's ``val``.
     assert {"val/nats_per_decision_natural", "val/zstd19_bpb"} <= set(metrics)
-    # Another seed's windows are other decisions.
     assert other["val/bpb"] != metrics["val/bpb"]
     assert finalized.dataset.sampler_seed == exp_smoke().dataset.sampler_seed
 
@@ -86,7 +84,6 @@ def test_summarize_reads_every_step_and_spreads_over_checkpoints(
         _write(tmp_path / f"engine-checks-{name}.json", {"all_passed": True})
         _write(tmp_path / f"data-eval-{name}.json", _tiles(nats))
         for windows in (0, 1):
-            # Each checkpoint scores 1 nat more on the other seed's windows.
             shift = float(windows != own)
             _write(
                 tmp_path / f"evalonly-{name}-on-v{windows}.json",
@@ -116,18 +113,15 @@ def test_summarize_reads_every_step_and_spreads_over_checkpoints(
         4.0,
         7.0,
     ]
-    # Variances 4.5 on v0 (4 and 7) and 0.5 on v1 (5 and 6) pool to 2.5.
     assert sigma["same_windows_pooled_seed_sd"] == pytest.approx(cast(float, 2.5**0.5))
     assert sigma["window_set_sd_of_means"] == pytest.approx(0.0)
     board = sigma["common_natural_tiles"]["nll"]["board"]
-    # 0.01 bits per canonical byte of a cell's 8 fields.
     assert board["mean"] == pytest.approx(0.01 * 8 * math.log(2))
     text = report.render(summary, names=["a", "b"])
     assert "| 3. a beats the trivial baselines | pass |" in text
     assert "| 3. b beats the trivial baselines | FAIL |" in text
     assert "| 1. Training stable | not measured |" in text
     assert "| a | action_tv | 0.25 |" in text
-    # 0.01 bits per byte of a cell's 8 bytes, the same for every checkpoint.
     assert "| board | 0.055452 +- 0 | 0.055452 +- 0 |" in text
 
 
@@ -175,7 +169,6 @@ def test_summarize_reads_the_names_and_seeds_of_the_runs_settings(
     _write(tmp_path / "settings.json", settings)
     for name, own in (("a", 0), ("b", 1)):
         for windows in (0, 1):
-            # Each checkpoint scores 4 nats on its own windows, 9 on the other's.
             nats = 4.0 if windows == own else 9.0
             _write(tmp_path / f"evalonly-{name}-on-v{windows}.json", _in_loop(nats))
     monkeypatch.setattr(
@@ -330,7 +323,6 @@ def test_main_scores_a_checkpoint_and_writes_the_summary(
         "summary.json",
         "report.md",
     }
-    # Tiles of the run's corpus at its window, the flags' count and seed.
     assert tiled == [(Path("corpora/smoke.json"), 32, 4, 4, 0, 7)]
     assert windows == [0, 1]
     scored = json_loads((output / "data-eval-s0.json").read_text(), TilesReport)

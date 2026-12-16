@@ -295,7 +295,7 @@ class _ForecastBatches:
 
         if self.consume_test_loader_seed:
             # Keep the test-loader seed draw in the same place as the reference.
-            _ = torch.empty((), dtype=torch.int64).random_().item()
+            torch.empty((), dtype=torch.int64).random_()
         self._order = None
         self._position = 0
 
@@ -318,7 +318,7 @@ class _ForecastBatches:
 
 def _reference_order(count: int, *, shuffle: bool) -> Tensor:
     """Reproduce PyTorch DataLoader and RandomSampler RNG behavior."""
-    _ = torch.empty((), dtype=torch.int64).random_().item()
+    torch.empty((), dtype=torch.int64).random_()
 
     if not shuffle:
         return torch.arange(count)

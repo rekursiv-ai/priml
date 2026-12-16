@@ -51,15 +51,14 @@ def remap_hf_state_dict(
         if f"{prefix}embed_tokens.weight" in state
     ]
     if len(prefixes) != 1:
-        raise ValueError("Expected exactly one text embedding namespace.")
+        raise ValueError("The checkpoint needs exactly one embed_tokens.weight.")
     prefix = prefixes[0]
     remaining = set(state)
     expected, finalized = _native_layout(config)
     assert isinstance(finalized.block, list)
-    blocks = finalized.block
     mapped: dict[str, Tensor] = {}
     for target, template in expected.items():
-        sources = _sources(target, prefix=prefix, blocks=blocks)
+        sources = _sources(target, prefix=prefix, blocks=finalized.block)
         shape = tuple(template.shape)
         if len(sources) == 2:
             part_shape = (shape[0] // 2, *shape[1:])
@@ -134,11 +133,10 @@ def export_hf_state_dict(
     """
     expected, finalized = _native_layout(config)
     assert isinstance(finalized.block, list)
-    blocks = finalized.block
     remaining = set(state)
     mapped: dict[str, Tensor] = {}
     for target, template in expected.items():
-        sources = _sources(target, prefix=prefix, blocks=blocks)
+        sources = _sources(target, prefix=prefix, blocks=finalized.block)
         value = _take(
             state,
             remaining=remaining,

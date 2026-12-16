@@ -34,9 +34,6 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
 
-_SCRIPTS: Final = _CWD
-
-
 def test_capability_vocabulary_is_the_released_one() -> None:
     rules = capability_rules()
     assert [name for name, _ in rules] == [
@@ -137,9 +134,9 @@ def test_writer_keeps_complete_arrays_vocabularies_and_provenance(
     assert from_plain(manifest["generator"], dict[str, str]) == {
         path.name: hashlib.sha256(path.read_bytes()).hexdigest()
         for path in (
-            _SCRIPTS / "intrinsic.py",
-            _SCRIPTS / "rdkit_backend.py",
-            _SCRIPTS.parent / "fragnet.py",
+            _CWD / "intrinsic.py",
+            _CWD / "rdkit_backend.py",
+            _CWD.parent / "fragnet.py",
         )
     }
     with pytest.raises(FileExistsError):

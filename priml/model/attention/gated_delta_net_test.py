@@ -2,8 +2,7 @@ r"""Tests for gated_delta_net module.
 
 Regenerate the numerical golden after an intentional change with::
 
-    uv --quiet run --frozen pytest \ --regenerate-b4b
-        priml/model/attention/gated_delta_net_test.py
+    uv --quiet run --frozen pytest priml/model/attention/gated_delta_net_test.py --regenerate-b4b
 
 Run regeneration through pytest so Priml's deterministic math setup applies.
 """
@@ -167,14 +166,17 @@ def test_gated_delta_net_loads_a_state_dict_with_the_old_projection_names() -> N
 
 
 def test_gated_delta_net_config_pprint() -> None:
-    config = GatedDeltaNet.Config(
-        channels_in=16,
-        num_heads_k=2,
-        num_heads_v=2,
-        channels_k_head=8,
-        channels_v_head=8,
+    assert_pprint_golden(
+        test_file=__file__,
+        name="gated_delta_net",
+        config=GatedDeltaNet.Config(
+            channels_in=16,
+            num_heads_k=2,
+            num_heads_v=2,
+            channels_k_head=8,
+            channels_v_head=8,
+        ),
     )
-    assert_pprint_golden(test_file=__file__, name="gated_delta_net", config=config)
 
 
 def test_gated_delta_net_mismatched_widths_reject_at_make() -> None:
@@ -413,12 +415,8 @@ def test_gated_delta_net_traces_and_places() -> None:
         conv_kernel_size=3,
     )
     module = config.make()
-
     x = torch.randn(2, 5, 16)
-
-    traced = cost(config, x)
-
-    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert cost(config, x).params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(module, x)
 
 

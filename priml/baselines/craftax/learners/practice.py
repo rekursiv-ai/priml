@@ -243,17 +243,16 @@ class FrontierPractice:
         """
         steps = int(self.archive.counts.sum())
         branch_steps = int(np.sum(typed(batch.stats["branch_steps"], np.int64)))
-        controller = self.controller
-        stepped = steps - int(controller["steps"])
+        stepped = steps - int(self.controller["steps"])
         if stepped:
-            controller["horizon"] = stepped // self.num_envs
-        controller["steps"] = steps
-        controller["branch_steps"] = branch_steps
+            self.controller["horizon"] = stepped // self.num_envs
+        self.controller["steps"] = steps
+        self.controller["branch_steps"] = branch_steps
         selected = self._selected(steps, branch_steps)
-        controller["restores"] += selected
-        controller["selected"] = selected
+        self.controller["restores"] += selected
+        self.controller["selected"] = selected
         self.archive.save_slots[:] = -1
-        controller["levels"] = restore_rows_numba(batch, self.archive, selected)
+        self.controller["levels"] = restore_rows_numba(batch, self.archive, selected)
 
     def metrics(self) -> dict[str, float]:
         """Return practice's metrics as the last prepare left them.
@@ -266,17 +265,15 @@ class FrontierPractice:
             many rows it restored.
 
         """
-        controller = self.controller
-        steps = int(controller["steps"])
-        branch_steps = int(controller["branch_steps"])
-        sizes = self.archive.sizes
-        selected = int(controller["selected"])
+        steps = int(self.controller["steps"])
+        branch_steps = int(self.controller["branch_steps"])
+        selected = int(self.controller["selected"])
         return {
             "practice/fraction": branch_steps / steps if steps else 0.0,
-            "practice/populated_levels": float(np.count_nonzero(sizes)),
-            "practice/archive_entries": float(sizes.sum()),
+            "practice/populated_levels": float(np.count_nonzero(self.archive.sizes)),
+            "practice/archive_entries": float(self.archive.sizes.sum()),
             "practice/sample_level_mean": (
-                int(controller["levels"]) / selected if selected else 0.0
+                int(self.controller["levels"]) / selected if selected else 0.0
             ),
             "practice/selected": float(selected),
         }

@@ -9,8 +9,7 @@ trajectory, and therefore vocabulary, differs from upstream's.
 from __future__ import annotations
 
 from inspect import signature
-from pathlib import Path
-from typing import TYPE_CHECKING, Final, Self, cast
+from typing import TYPE_CHECKING, Self, cast
 
 from treekle import json_loads
 
@@ -23,9 +22,6 @@ from priml.baselines.convextok.testing import TESTDATA, Corpus, Pretokens
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
-
-
-_CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 def test_count_pretokens_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -95,32 +91,18 @@ def test_default_chunk_size_counts_ten_thousand_documents(
 def test_counts_match_upstream_golden() -> None:
     corpus = json_loads((TESTDATA / "corpus.json").read_text(), Corpus)
     golden = json_loads((TESTDATA / "pretokens.json").read_text(), Pretokens)
-    texts = corpus["texts"]
-    counts = count_pretokens(
-        texts,
-        split_pattern=json_loads((TESTDATA / "corpus.json").read_text(), Corpus)[
-            "split_pattern"
-        ],
-    )
+    counts = count_pretokens(corpus["texts"], split_pattern=corpus["split_pattern"])
     assert list(counts) == golden["pretokens"]
     assert list(counts.values()) == golden["frequencies"]
 
 
 def test_chunks_merge_into_first_occurrence_order() -> None:
     texts = ["b a b", "c a", "", "d c b"]
-    whole = count_pretokens(
-        texts,
-        split_pattern=json_loads((TESTDATA / "corpus.json").read_text(), Corpus)[
-            "split_pattern"
-        ],
-    )
-    chunked = count_pretokens(
-        texts,
-        split_pattern=json_loads((TESTDATA / "corpus.json").read_text(), Corpus)[
-            "split_pattern"
-        ],
-        chunk_size=1,
-    )
+    split_pattern = json_loads((TESTDATA / "corpus.json").read_text(), Corpus)[
+        "split_pattern"
+    ]
+    whole = count_pretokens(texts, split_pattern=split_pattern)
+    chunked = count_pretokens(texts, split_pattern=split_pattern, chunk_size=1)
     assert list(chunked.items()) == list(whole.items())
     assert list(whole.items()) == [
         ("b", 1),
@@ -151,17 +133,10 @@ def test_bytes_map_to_the_byte_level_alphabet() -> None:
 def test_worker_processes_match_serial_counts() -> None:
     corpus = json_loads((TESTDATA / "corpus.json").read_text(), Corpus)
     texts = corpus["texts"]
-    serial = count_pretokens(
-        texts,
-        split_pattern=json_loads((TESTDATA / "corpus.json").read_text(), Corpus)[
-            "split_pattern"
-        ],
-    )
+    serial = count_pretokens(texts, split_pattern=corpus["split_pattern"])
     parallel = count_pretokens(
         texts,
-        split_pattern=json_loads((TESTDATA / "corpus.json").read_text(), Corpus)[
-            "split_pattern"
-        ],
+        split_pattern=corpus["split_pattern"],
         num_workers=2,
         chunk_size=3,
     )

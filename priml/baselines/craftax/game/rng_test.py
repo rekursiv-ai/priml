@@ -34,8 +34,6 @@ from priml.baselines.craftax.scripts import mint_goldens
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from numpy.typing import NDArray
-
     from priml.baselines.craftax.game.state import Array1, Array2
 
 
@@ -63,15 +61,11 @@ def _streams(seeds: Array1[np.uint32], out: Array2[np.int32]) -> None:
             out[row, i] = rand_r_numba(rng)
 
 
-def _rng(seed: int) -> NDArray[np.uint32]:
-    return np.array([seed], dtype=np.uint32)
-
-
 def test_rand_r_draws_pufferlibs_first_draws_from_73() -> None:
     """PufferLib's own glibc draws, so a constant the transcription shares still fails."""
     expected = mint_goldens.SEED_73_DRAWS
     actual = np.empty((1, len(expected)), dtype=np.int32)
-    _streams(_rng(73), actual)
+    _streams(np.array([73], np.uint32), actual)
     assert actual.tolist() == [list(expected)]
 
 
@@ -103,7 +97,7 @@ def test_rand_r_reproduces_glibcs_streams_across_the_seed_range() -> None:
 
 
 def test_rng_f32_is_the_draw_times_two_to_the_minus_31() -> None:
-    rng = _rng(73)
+    rng = np.array([73], np.uint32)
     draw = mint_goldens.glibc_rand_r(np.array([73], np.uint32), 1).item(0, 0)
     assert rng_f32_numba(rng) == np.float32(draw) * F32_PER_DRAW
     assert rng[0] != 73
@@ -112,15 +106,15 @@ def test_rng_f32_is_the_draw_times_two_to_the_minus_31() -> None:
 def test_rng_f32_returns_exactly_one_on_the_rounding_edge() -> None:
     draw = mint_goldens.glibc_rand_r(np.array([EDGE_SEED], np.uint32), 1).item(0, 0)
     assert draw >= 2**31 - 64, "EDGE_SEED no longer names an edge draw"
-    assert rng_f32_numba(_rng(EDGE_SEED)) == np.float32(1.0)
+    assert rng_f32_numba(np.array([EDGE_SEED], np.uint32)) == np.float32(1.0)
 
 
 def test_rng_int_returns_hi_on_the_edge_and_lo_without_a_span() -> None:
-    assert rng_int_numba(_rng(EDGE_SEED), 0, 6) == 6
-    rng = _rng(5)
+    assert rng_int_numba(np.array([EDGE_SEED], np.uint32), 0, 6) == 6
+    rng = np.array([5], np.uint32)
     assert rng_int_numba(rng, 4, 5) == 4
     assert rng[0] == 5, "a span of one must not consume a draw"
-    rng = _rng(5)
+    rng = np.array([5], np.uint32)
     draw = mint_goldens.glibc_rand_r(np.array([5], np.uint32), 1).item(0, 0)
     expected = 1 + int(np.float32(draw) * F32_PER_DRAW * np.float32(4))
     assert rng_int_numba(rng, 1, 5) == expected
@@ -139,19 +133,19 @@ def test_rng_f32_at_mixes_the_cell_index_into_a_fresh_state() -> None:
 
 def test_choice_valid_picks_the_kth_set_entry_and_the_last_on_the_edge() -> None:
     valid = np.array([0, 1, 0, 1, 1], dtype=np.uint8)
-    rng = _rng(11)
+    rng = np.array([11], np.uint32)
     draw = mint_goldens.glibc_rand_r(np.array([11], np.uint32), 1).item(0, 0)
     k = int(np.float32(draw) * F32_PER_DRAW * np.float32(3))
     assert choice_valid_numba(rng, valid, 5) == [1, 3, 4][k]
-    assert choice_valid_numba(_rng(EDGE_SEED), valid, 5) == 4
-    rng = _rng(11)
+    assert choice_valid_numba(np.array([EDGE_SEED], np.uint32), valid, 5) == 4
+    rng = np.array([11], np.uint32)
     assert choice_valid_numba(rng, np.zeros(5, dtype=np.uint8), 5) == 0
     assert rng[0] == 11, "no valid entry must not consume a draw"
 
 
 def test_choose_weighted_accumulates_in_float32_order() -> None:
     weights = np.array([0.3, 0.3, 0.15, 0.125, 0.125], dtype=np.float32)
-    rng = _rng(21)
+    rng = np.array([21], np.uint32)
     draw = mint_goldens.glibc_rand_r(np.array([21], np.uint32), 1).item(0, 0)
     total = np.float32(0.0)
     for i in range(len(weights)):
@@ -165,8 +159,15 @@ def test_choose_weighted_accumulates_in_float32_order() -> None:
             expected = i
             break
     assert choose_weighted_numba(rng, weights, 5) == expected
-    assert choose_weighted_numba(_rng(EDGE_SEED), weights, 5) == 4
-    assert choose_weighted_numba(_rng(21), np.zeros(3, dtype=np.float32), 3) == 2
+    assert choose_weighted_numba(np.array([EDGE_SEED], np.uint32), weights, 5) == 4
+    assert (
+        choose_weighted_numba(
+            np.array([21], np.uint32),
+            np.zeros(3, dtype=np.float32),
+            3,
+        )
+        == 2
+    )
 
 
 @pytest.mark.parametrize(
@@ -179,7 +180,7 @@ def test_choose_weighted_pair_makes_the_choice_of_the_two_weight_array(
 ) -> None:
     weights = np.array([first, second], dtype=np.float32)
     for seed in (*range(1, 400), EDGE_SEED):
-        rng, twin = _rng(seed), _rng(seed)
+        rng, twin = np.array([seed], np.uint32), np.array([seed], np.uint32)
         assert choose_weighted_pair_numba(
             rng,
             np.float32(weights.item(0)),

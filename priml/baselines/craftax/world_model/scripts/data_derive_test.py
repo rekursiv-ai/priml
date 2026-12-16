@@ -54,9 +54,7 @@ def test_each_arm_takes_its_share_of_whole_episodes_from_every_shard(
         assert {e.receipt.arm for e in by_arm[arm]} == {arm}
     seeds = [e.receipt.world_seed for es in by_arm.values() for e in es]
     assert len(seeds) == len(set(seeds))
-    # Episodes come from both of arm 0's source shards, not a prefix of one.
     assert {s // 1000 for s in seeds if s < 2000} == {0, 1}
-    # Shards close at the first episode boundary after 25 decisions.
     lines = read_manifest(tmp_path / "out" / "train" / "arm0" / "w0")
     assert all(line.decisions - 12 < 25 for line in lines[:-1])
 
@@ -143,7 +141,6 @@ def test_a_capped_episode_keeps_its_prefix_and_replays_as_truncated(
         if episode.truncated:
             assert not episode.done.any()
             assert episode.summary["capped_from"] == len(original.actions)
-            # Floor records describe the kept decisions; kills keep the whole's.
             floors = from_plain(episode.summary["floors"], list[dict[str, object]])
             visits = [
                 int(n) for n in episode.aux[:, FLOOR_AUX].bincount(minlength=FLOORS)
@@ -179,7 +176,6 @@ def test_a_cap_at_a_multiple_of_256_ends_at_the_hash_the_episode_holds(
         shard_decisions=1_000,
     )
     (cut,) = _episodes(entries)[0]
-    # The hash before decision 0, then the one before 256, after the last kept.
     assert cut.hashes.tolist() == [10, 20]
     assert (len(cut.actions), cut.truncated) == (256, True)
 
@@ -197,7 +193,6 @@ def test_an_archive_root_pools_every_published_training_episode(tmp_path: Path) 
         validation=source,
     )
     by_arm = _episodes(entries)
-    # The root holds all 12 episodes of arm 0 and all 6 of arm 1.
     assert [len(by_arm[arm]) for arm in (0, 1)] == [12, 6]
 
 
@@ -221,7 +216,6 @@ def test_shares_must_weight_four_arms_nonnegatively(
 
 def test_an_arm_short_of_its_share_is_refused(tmp_path: Path) -> None:
     source = _source(tmp_path)
-    # Arm 1's six training episodes hold 46 decisions.
     with pytest.raises(ValueError, match=r"holds 46 decisions; 47 needed"):
         data_derive.derive(
             [source],
@@ -287,7 +281,6 @@ def test_several_sources_pool_into_one_draw_each_shard_once(tmp_path: Path) -> N
         seed=0,
         shard_decisions=100,
     )
-    # Arm 1 needs 92 decisions: all 6 of its episodes in each source.
     seeds = [e.receipt.world_seed for e in _episodes(entries)[1]]
     assert sorted(s // 10_000 for s in seeds) == [0] * 6 + [1] * 6
     validation = [e for e in entries if e[0].parent.parent.name == "val"]
@@ -343,7 +336,6 @@ def test_each_branch_of_a_world_is_ranked_by_itself(tmp_path: Path) -> None:
     )
     drawn = ["branch" in e.summary for e in _episodes(entries)[0]]
     assert drawn.count(True) == 6
-    # Ranked by their shared world seed alone, they would tie and come as a block.
     first = drawn.index(True)
     assert drawn[first : first + 6] != [True] * 6
 
@@ -444,7 +436,6 @@ def _episode(decisions: int, *, seed: int, arm: int, split: int) -> Episode:
     cells = torch.zeros(decisions, 99, 8, dtype=torch.uint8)
     cells[:, 0, 0] = numbers
     aux = torch.ones(decisions, 51, dtype=torch.int16)
-    # Three decisions on floor 0, the rest on floor 1.
     aux[:, 48] = (torch.arange(decisions) >= 3).to(torch.int16)
     floors = [
         {"reached": 1, "decisions": min(decisions, 3), "kills": 0},

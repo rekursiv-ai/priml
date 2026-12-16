@@ -29,7 +29,6 @@ from priml.baselines.arcagi.scripts.build_dataset import (
     _int_grid,
     _Puzzle,
     _puzzle_group_hash,
-    _shape,
     _spatial_eval_tag,
     _write_split,
     arc_manifest,
@@ -201,8 +200,6 @@ def test_grid_and_validation_helpers() -> None:
     assert _int_grid(grid) == grid
     with pytest.raises(ReadError):
         _int_grid([[1, "2", 3], [4, 5, 6]])
-    array = np.asarray(grid, dtype=np.uint8)
-    assert _shape(array) == (2, 3)
 
 
 def test_spatial_tag_bounds_scale_and_fallback() -> None:

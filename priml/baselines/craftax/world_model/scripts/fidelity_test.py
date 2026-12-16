@@ -40,6 +40,7 @@ from priml.baselines.craftax.world_model.scripts.dream_eval import (
 )
 from priml.baselines.craftax.world_model.scripts.dream_eval_test import (
     dreamed,
+    played_segment,
     stand_in_engine,
     without_decoding,
 )
@@ -75,8 +76,6 @@ def test_score_span_scores_the_same_targets_at_any_window(
 
     monkeypatch.setattr(model, "logits", spy)
     episode = _episode(random_segment(schema, 12, seed=0, terminal=True), index=0)
-    # A 16-position window holds 4 decisions of history, a 32-position one all 6
-    # and the episode's start.
     for t_g, decisions, starts in ((16, 7, 0), (32, 9, 1)):
         sums = fidelity.score_span(model, episode, start=6, targets=3, t_g=t_g, s_max=4)
         assert _column(sums, "decisions") == 3, t_g
@@ -231,7 +230,6 @@ def test_teacher_forced_pools_spans_into_rates_and_bits_per_byte(
     nats = from_plain(result["nats_per_decision"], dict[str, object])
     assert from_plain(nats["value"], float) == pytest.approx(total / 5)
     bpb = from_plain(result["bpb"], dict[str, object])
-    # 4 bytes of action, reward, and done per decision, 894 per frame.
     expected = total / (math.log(2) * (4 * 5 + 894 * 5))
     assert from_plain(bpb["value"], float) == pytest.approx(expected)
     assert list(from_plain(result["hud_fields"], dict[str, object])) == list(FIELDS)
@@ -245,7 +243,6 @@ def test_teacher_forced_pools_spans_into_rates_and_bits_per_byte(
         from_plain(r["nats_per_decision"], float) * t
         for r, t in zip(per_span, (2, 3), strict=True)
     ) == pytest.approx(total)
-    # Each span's modalities, so two reports can be compared span by span.
     for name in MODALITIES:
         assert sum(
             from_plain(from_plain(r["modalities"], dict[str, object])[name], float) * t
@@ -300,7 +297,6 @@ def test_choose_spans_draws_episodes_by_length_and_fixes_them_by_seed(
     )
     assert spans == again
     lengths = [s.source.summary.decisions for s in spans]
-    # Decision-weighted: the 400-decision episode holds 40 of every 41 decisions.
     assert lengths.count(400) >= 56
     for span in spans:
         assert span.start + span.targets <= span.source.summary.decisions
@@ -308,7 +304,7 @@ def test_choose_spans_draws_episodes_by_length_and_fixes_them_by_seed(
 
 
 def test_counts_find_no_violation_in_played_frames() -> None:
-    segment = _played(terminal=True)
+    segment = played_segment(terminal=True)
     for name in fidelity.FIDELITY_CHECKS:
         assert _count(segment, name) == 0, name
     assert _count(segment, "deaths") == 1
@@ -316,18 +312,15 @@ def test_counts_find_no_violation_in_played_frames() -> None:
 
 
 def test_counts_bound_each_health_rise_by_its_action() -> None:
-    base = _with_aux(_played(terminal=False), 3, health=50)
-    # Decision 3 moves left: only regeneration, one HP, can heal it.
+    base = _with_aux(played_segment(terminal=False), 3, health=50)
     assert _count(_with_aux(base, 4, health=70), "health_rise_over_bound") == 0
     assert _count(_with_aux(base, 4, health=90), "health_rise_over_bound") == 1
-    # A red potion adds 8 HP, and regeneration 1 more, in the same tick.
     potion = dataclasses.replace(
         base,
         actions=torch.tensor([5, 18, 11, 29], dtype=torch.uint8),
     )
     assert _count(_with_aux(potion, 4, health=230), "health_rise_over_bound") == 0
     assert _count(_with_aux(potion, 4, health=231), "health_rise_over_bound") == 1
-    # Resting repeats ticks within one decision until health is full.
     rest = dataclasses.replace(
         base,
         actions=torch.tensor([5, 18, 11, 17], dtype=torch.uint8),
@@ -336,13 +329,13 @@ def test_counts_bound_each_health_rise_by_its_action() -> None:
 
 
 def test_counts_flag_a_living_frame_at_zero_health() -> None:
-    segment = _with_aux(_played(terminal=False), 4, health=0)
+    segment = _with_aux(played_segment(terminal=False), 4, health=0)
     assert _count(segment, "alive_at_zero_health") == 1
-    assert _count(_played(terminal=False), "alive_at_zero_health") == 0
+    assert _count(played_segment(terminal=False), "alive_at_zero_health") == 0
 
 
 def test_counts_allow_only_one_floor_per_ladder() -> None:
-    segment = _played(terminal=False)
+    segment = played_segment(terminal=False)
     for frame in (2, 3, 4):
         segment = _with_aux(segment, frame, floor=2)
     # Descending from floor 0 to 2 uses a ladder action but skips a floor.
@@ -352,18 +345,16 @@ def test_counts_allow_only_one_floor_per_ladder() -> None:
 
 def test_counts_bound_the_return_by_the_budget() -> None:
     segment = dataclasses.replace(
-        _played(terminal=False),
+        played_segment(terminal=False),
         reward=torch.tensor([200, 30, 10, 0], dtype=torch.int16),
     )
     assert _count(segment, "reward_over_budget") == 1
     assert _count(segment, "reward") == 240
-    # A -1 earns nothing back: 200 and 35 of positive reward exceed the budget.
     dipped = dataclasses.replace(
         segment,
         reward=torch.tensor([200, -1, 35, 0], dtype=torch.int16),
     )
     assert _count(dipped, "reward_over_budget") == 1
-    # Earning exactly the budget is allowed.
     full = dataclasses.replace(
         segment,
         reward=torch.tensor([200, 34, 0, 0], dtype=torch.int16),
@@ -372,14 +363,14 @@ def test_counts_bound_the_return_by_the_budget() -> None:
 
 
 def test_counts_tally_need_decrements() -> None:
-    segment = _with_aux(_played(terminal=False), 4, food=8, drink=7)
+    segment = _with_aux(played_segment(terminal=False), 4, food=8, drink=7)
     assert _count(segment, "food_down") == 1
     assert _count(segment, "drink_down") == 1
     assert _count(segment, "energy_down") == 0
 
 
 def test_counts_tell_a_death_from_a_timeout() -> None:
-    dying = _played(terminal=True)
+    dying = played_segment(terminal=True)
     timeout = dataclasses.replace(
         dying,
         reward=torch.tensor([1, 2, 1, 0], dtype=torch.int16),
@@ -389,39 +380,37 @@ def test_counts_tell_a_death_from_a_timeout() -> None:
 
 
 def test_counts_tie_health_loss_and_deaths_to_needs_at_zero() -> None:
-    # Health drops from frame 2 to 3, then regenerates one HP.
-    hurt = _with_aux(_played(terminal=False), 3, health=160)
+    hurt = _with_aux(played_segment(terminal=False), 3, health=160)
     assert _count(hurt, "health_down") == 1
     assert _count(hurt, "health_down_at_zero_need") == 0
-    # Food at zero in the frame before the loss, not only in the frame after.
     starving = _with_aux(_with_aux(hurt, 2, food=0), 3, food=0)
     assert _count(starving, "health_down") == 1
     assert _count(starving, "health_down_at_zero_need") == 1
     assert _count(_with_aux(hurt, 3, food=0), "health_down_at_zero_need") == 0
-    # The dying decision observes frame 3.
-    dying = _played(terminal=True)
+    dying = played_segment(terminal=True)
     assert _count(dying, "deaths_at_zero_need") == 0
     assert _count(_with_aux(dying, 3, drink=0), "deaths_at_zero_need") == 1
     assert _count(_with_aux(dying, 2, energy=0), "deaths_at_zero_need") == 0
 
 
 def test_segments_split_a_row_at_every_terminal() -> None:
-    real = _played(terminal=False)
-    # The row continues a prefilled episode, then starts a new one.
+    real = played_segment(terminal=False)
+    starts = torch.tensor([False, False, True, False, False])
+    done = torch.tensor([False, True, False, False])
     rollout = Rollout(
-        cells=real.cells[None],
-        aux=real.aux[None],
-        starts=torch.tensor([[False, False, True, False, False]]),
-        frame_logp=torch.zeros(1, 5, 150),
-        invalid=torch.zeros(1, 5, 99, dtype=torch.bool),
-        action=real.actions[None],
-        reward=real.reward[None],
-        done=torch.tensor([[False, True, False, False]]),
-        action_logp=torch.zeros(1, 4),
-        reward_logp=torch.zeros(1, 4),
-        done_logp=torch.zeros(1, 4),
+        cells=torch.stack([real.cells, real.cells]),
+        aux=torch.stack([real.aux, real.aux]),
+        starts=torch.stack([~starts, starts]),
+        frame_logp=torch.zeros(2, 5, 150),
+        invalid=torch.zeros(2, 5, 99, dtype=torch.bool),
+        action=torch.stack([real.actions, real.actions]),
+        reward=torch.stack([real.reward, real.reward]),
+        done=torch.stack([~done, done]),
+        action_logp=torch.zeros(2, 4),
+        reward_logp=torch.zeros(2, 4),
+        done_logp=torch.zeros(2, 4),
     )
-    first, second = fidelity.segments(rollout, row=0)
+    first, second = fidelity.segments(rollout, row=1)
     assert first.actions.tolist() == [5, 18]
     assert len(first.cells) == 2
     assert first.done.tolist() == [False, True]
@@ -446,19 +435,18 @@ def test_rates_are_per_thousand_decisions_pooled_over_units() -> None:
     assert from_plain(a["value"], float) == pytest.approx(10.0)
     assert from_plain(b["value"], float) == pytest.approx(5.0)
     assert from_plain(a["low"], float) <= 10.0 <= from_plain(a["high"], float)
-    # One unit with no decisions, under the one name: its rate has no value.
     empty = fidelity.rates(
-        torch.zeros(1, 1),
-        torch.zeros(1),
-        names=("a",),
+        torch.zeros(2, 3),
+        torch.zeros(2),
+        names=("a", "b", "c"),
         resamples=4,
         generator=torch.Generator().manual_seed(0),
     )
-    assert from_plain(empty["a"], dict[str, object])["value"] is None
+    for name in ("a", "b", "c"):
+        assert from_plain(empty[name], dict[str, object])["value"] is None, name
 
 
 def test_first_divergence_takes_the_median_with_never_last() -> None:
-    # Pairs that never diverge rank last; an even count takes the lower median.
     firsts = {"frame": [3, None, 1], "board": [None, 2, None, 4], "hud": []}
     summary = fidelity._first_divergence({"first_divergence": firsts})
     frame = from_plain(summary["frame"], dict[str, object])
@@ -474,7 +462,7 @@ def test_first_divergence_takes_the_median_with_never_last() -> None:
 
 
 def test_frozen_repeats_the_first_frame_for_every_decision() -> None:
-    real = _played(terminal=False)
+    real = played_segment(terminal=False)
     still = fidelity.frozen(real)
     assert still.cells.shape == real.cells.shape
     assert bool((still.cells == real.cells[0]).all())
@@ -484,7 +472,7 @@ def test_frozen_repeats_the_first_frame_for_every_decision() -> None:
 
 
 def test_hud_dynamics_compare_decay_with_the_real_continuation() -> None:
-    real = _played(terminal=False)
+    real = played_segment(terminal=False)
     for frame, food in enumerate((9, 9, 8, 8, 8)):
         real = _with_aux(real, frame, food=food)
     dreamed = real
@@ -528,8 +516,7 @@ def test_hud_dynamics_compare_decay_with_the_real_continuation() -> None:
 
 
 def test_hud_dynamics_score_an_ended_continuation_at_its_worst() -> None:
-    real = _played(terminal=False)
-    # This continuation dies in decision 1, so it holds frames 0-1 of real's 0-4.
+    real = played_segment(terminal=False)
     ended = Segment(
         cells=real.cells[:2],
         aux=real.aux[:2],
@@ -548,7 +535,6 @@ def test_hud_dynamics_score_an_ended_continuation_at_its_worst() -> None:
     food, health = (
         from_plain(result[name], dict[str, object]) for name in ("food", "health")
     )
-    # Food holds 0-17 and health 0-260: the farthest from 9 and 180 are 0 and 0.
     for field, worst in ((food, 9.0), (health, 180.0)):
         at_four = from_plain(
             from_plain(field["abs_error"], dict[str, object])["4"],
@@ -572,11 +558,9 @@ def test_hud_dynamics_score_an_ended_continuation_at_its_worst() -> None:
 
 
 def test_hud_dynamics_count_changes_over_the_transitions_both_hold() -> None:
-    real = _played(terminal=False)
+    real = played_segment(terminal=False)
     for frame, food in enumerate((9, 9, 8, 7, 6)):
         real = _with_aux(real, frame, food=food)
-    # The continuation dies in decision 1, holding frames 0-1; the real food
-    # falls three times after that.
     ended = Segment(
         cells=real.cells[:2],
         aux=real.aux[:2],
@@ -618,13 +602,11 @@ def test_dreams_rate_every_count_per_thousand_decisions(
     per_row = from_plain(result["per_row"], dict[str, object])
     for name in fidelity.COUNTS:
         entry = from_plain(dreamed[name], dict[str, object])
-        # Two rows of three decisions each.
         assert entry["denominator"] == 6, name
         rows = from_plain(per_row[name], list[float])
         assert len(rows) == 2, name
         assert entry["numerator"] == pytest.approx(sum(rows)), name
         assert from_plain(real[name], dict[str, object])["denominator"] == 9, name
-    # Real episodes are a seeded draw, not the corpus's first ones.
     names = from_plain(result["real_names"], list[str])
     assert len(names) == 3
     assert set(names) != {s.name for s in sources[:3]}
@@ -653,7 +635,6 @@ def test_continuations_score_model_and_frozen_on_the_same_windows(
     assert at("model", "board_mismatch", "1", "n") == len(held)
     assert at("frozen", "board_mismatch", "1", "n") == len(held)
     assert at("model", "ended", "1") is not None
-    # The frozen frame is frame 0; the real board changes every decision.
     changed = [(cells[1] != cells[0]).any(-1) for cells in held]
     frozen = at("frozen", "board_mismatch", "1", "value")
     assert frozen == pytest.approx(float(torch.cat(changed).double().mean()))
@@ -685,7 +666,6 @@ def test_continuations_force_the_recorded_actions_then_noop(
     without_decoding(monkeypatch, fidelity)
     monkeypatch.setattr(fidelity, "rollout", spy)
     segment = random_segment(craftax_schema(), 6, seed=4, terminal=True)
-    # Three real decisions follow the prefix, then the episode ends.
     cut = window(
         _episode(segment, index=0),
         anchor=1,
@@ -700,7 +680,6 @@ def test_continuations_force_the_recorded_actions_then_noop(
     real = cut.real.actions.long().tolist()
     assert len(real) == 3
     assert forced[0][0].tolist() == [*real, 0, 0]
-    # The row without a window samples its actions in a new world.
     assert forced[0][1].tolist() == [-1] * 5
 
 
@@ -771,7 +750,6 @@ def test_measure_reports_every_part_on_a_tiny_model(
             ("deaths_at_zero_need", "numerator"),
         ):
             assert summary[f"continuation/{name}/{side}"] == at(key, name, stat), name
-    # The real boards never change, so only the model's differ from them.
     assert at("frozen", "board_mismatch", "1", "value") == 0.0
     assert from_plain(at("model", "board_mismatch", "1", "value"), float) > 0
     assert summary["continuation/ended/1"] == at("model", "ended", "1")
@@ -943,7 +921,6 @@ def test_main_writes_the_report_of_the_runs_measurement(
         ],
     )
     assert fidelity.main() == 0
-    # Every validation episode of the run's corpus, at its window.
     assert measured == [
         (
             3,
@@ -1101,64 +1078,6 @@ def _with_aux(segment: Segment, frame: int, **values: int) -> Segment:
     for name, value in values.items():
         aux[frame, FIELDS.index(name)] = value
     return dataclasses.replace(segment, aux=aux)
-
-
-def _aux_frame(**values: int) -> torch.Tensor:
-    """Return one frame's aux values: attributes 1, facing down, the rest 0 unless given."""
-    merged = {
-        "dexterity": 1,
-        "strength": 1,
-        "intelligence": 1,
-        "facing_down": 1,
-        "health": 180,
-        "food": 9,
-        "drink": 9,
-        "energy": 9,
-    } | values
-    return torch.tensor([merged.get(name, 0) for name in FIELDS], dtype=torch.int16)
-
-
-def _board(seed: int) -> torch.Tensor:
-    """Return a visible 99-cell board with random blocks and no mobs."""
-    generator = torch.Generator().manual_seed(seed)
-    cells = torch.zeros(99, 8, dtype=torch.uint8)
-    cells[:, 0] = torch.randint(2, 30, (99,), generator=generator).to(torch.uint8)
-    cells[:, 1] = 1
-    cells[:, 2] = 1
-    return cells
-
-
-def _shifted_left(cells: torch.Tensor, *, seed: int) -> torch.Tensor:
-    """Return the view after a move left: every column moves one to the right."""
-    grid = cells.view(9, 11, 8).clone()
-    grid[:, 1:] = cells.view(9, 11, 8)[:, :-1]
-    grid[:, 0] = _board(seed).view(9, 11, 8)[:, 0]
-    return grid.view(99, 8)
-
-
-# The move is consistent with the board; with ``terminal`` the last decision dies,
-# otherwise the frame after it exists.
-def _played(*, terminal: bool) -> Segment:
-    """Return four decisions: collect wood, descend, craft a pickaxe, move left."""
-    first = _board(0)
-    frames = [first, first, _board(1), _board(1)]
-    frames.append(_shifted_left(frames[-1], seed=2))
-    aux = [
-        _aux_frame(),
-        _aux_frame(wood=1),
-        _aux_frame(wood=1, floor=1, xp=1),
-        _aux_frame(wood=0, pickaxe=1, floor=1, xp=1),
-        _aux_frame(pickaxe=1, floor=1, xp=1, facing_down=0, facing_left=1),
-    ]
-    kept = 4 if terminal else 5
-    return Segment(
-        cells=torch.stack(frames[:kept]),
-        aux=torch.stack(aux[:kept]),
-        actions=torch.tensor([5, 18, 11, 1], dtype=torch.uint8),
-        reward=torch.tensor([1, 2, 1, -1 if terminal else 0], dtype=torch.int16),
-        done=torch.tensor([False, False, False, terminal]),
-        starts_episode=True,
-    )
 
 
 def validation_corpus(

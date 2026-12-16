@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final
 
 import uuid
 
@@ -20,11 +19,7 @@ from priml.baselines.ruler.generation import (
     stream,
     word_list,
 )
-
-
-_CWD: Final[Path] = Path(__file__).resolve().parent
-
-SMOKE: Final[Path] = _CWD / "testdata" / "smoke"
+from priml.baselines.ruler.smoke import SMOKE
 
 
 def test_the_tokenizer_counts_words_and_punctuation_without_special_tokens() -> None:
@@ -113,7 +108,6 @@ def test_a_sample_shrinks_until_it_fits_then_retries_at_the_floor() -> None:
         return f"s{size}", next(lengths)
 
     assert first_fitting(attempt, size=15, incremental=4, budget=9) == ("s3", 9)
-    # 15 -> 11 -> 7 (raises) -> 3, then 3 again until it fits: never below the floor.
     assert tried == [15, 11, 7, 3, 3, 3, 3]
 
 

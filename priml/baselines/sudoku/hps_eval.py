@@ -178,7 +178,7 @@ class HpsEval:
             rows, media, labels = search_pass(
                 model=model,
                 dataset=dataset_cfg.make(),
-                view=NINE_VIEWS[0],  # The canonical (identity) view.
+                view=NINE_VIEWS[0],
                 search=cfg.search,
                 device=self.device,
                 deadline_seconds=cfg.max_eval_seconds,

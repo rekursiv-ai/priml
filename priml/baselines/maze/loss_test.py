@@ -50,7 +50,6 @@ def test_the_loss_averages_each_maze_over_its_own_mask() -> None:
     loss = CanonicalBoundary.Config(grid_shape=SHAPE).make()
     per_token = torch.arange(24, dtype=torch.float32).reshape(2, 12)
     actual = loss(per_token, _labels(ROUTED, WALLED))
-    # Row-major indices of the six selected cells of ROUTED.
     selected = (4, 5, 6, 8, 9, 11)
     assert torch.equal(actual, torch.tensor([sum(selected) / len(selected), 0.0]))
 

@@ -117,17 +117,12 @@ def played_segment(*, terminal: bool) -> Segment:
     )
 
 
-def segment_features(segment: Segment) -> dream_eval.Features:
-    return dream_eval.episode_features(segment, horizons=HORIZONS)
-
-
 def check(features: dream_eval.Features, name: str) -> tuple[int, int]:
     """Return a validity check's violations and opportunities."""
     row = features.checks[dream_eval.CHECKS.index(name)]
     return int(row[0]), int(row[1])
 
 
-# Two three-decision rollouts through a two-layer global stack, one row prefixed.
 def test_rollout_in_graphed_order_equals_dream() -> None:
     schema = small_schema()
     model = tiny_model(schema, global_layers=2)
@@ -251,7 +246,10 @@ def test_teacher_forces_every_act_job_of_its_rows() -> None:
 
 
 def test_episode_features_of_a_played_death() -> None:
-    features = segment_features(played_segment(terminal=True))
+    features = dream_eval.episode_features(
+        played_segment(terminal=True),
+        horizons=HORIZONS,
+    )
     assert features.length == 4
     assert features.died
     assert features.floor_first[:3].tolist() == [0, 1, -1]
@@ -263,7 +261,6 @@ def test_episode_features_of_a_played_death() -> None:
     assert events["wood_pickaxe"] == 2
     assert events["gain_xp"] == 1
     assert events["take_damage"] == -1
-    # The terminal decision has no next frame, so the move is not checked.
     assert check(features, "move_inconsistent") == (0, 0)
     for name in (
         "floor_change_without_ladder",
@@ -278,7 +275,7 @@ def test_episode_features_of_a_played_death() -> None:
 
 def test_episode_features_check_moves_and_hud_rules() -> None:
     censored = played_segment(terminal=False)
-    features = segment_features(censored)
+    features = dream_eval.episode_features(censored, horizons=HORIZONS)
     assert not features.died
     assert features.length == 4
     assert check(features, "move_inconsistent") == (0, 1)
@@ -288,7 +285,7 @@ def test_episode_features_check_moves_and_hud_rules() -> None:
         cells=torch.cat([censored.cells[:-1], board(7)[None]]),
         actions=torch.tensor([0, 0, 11, 1], dtype=torch.uint8),
     )
-    features = segment_features(broken)
+    features = dream_eval.episode_features(broken, horizons=HORIZONS)
     assert check(features, "move_inconsistent") == (1, 1)
     assert check(features, "floor_change_without_ladder") == (1, 1)
     assert check(features, "xp_without_descend") == (1, 1)
@@ -301,13 +298,18 @@ def test_episode_features_flag_invalid_cells_and_values_over_their_maximum() -> 
     cells[3, 10] = torch.tensor([0, 0, 0, 0, 3, 0, 0, 0])
     aux = segment.aux.clone()
     aux[2, dream_eval.FIELDS.index("health")] = 200
-    features = segment_features(dataclasses.replace(segment, cells=cells, aux=aux))
+    features = dream_eval.episode_features(
+        dataclasses.replace(segment, cells=cells, aux=aux),
+        horizons=HORIZONS,
+    )
     assert check(features, "invalid_frame") == (1, 5)
     assert check(features, "over_maximum") == (1, 5)
 
 
 def test_compare_finds_nothing_between_equal_samples() -> None:
-    real = [segment_features(played_segment(terminal=True))] * 6
+    real = [
+        dream_eval.episode_features(played_segment(terminal=True), horizons=HORIZONS),
+    ] * 6
     result = dream_eval.compare(
         real,
         real,
@@ -330,8 +332,10 @@ def test_compare_finds_nothing_between_equal_samples() -> None:
 
 
 def test_compare_separates_deaths_from_survivals() -> None:
-    real = [segment_features(played_segment(terminal=False))] * 8
-    dream_side = [segment_features(played_segment(terminal=True))] * 8
+    real, dream_side = (
+        [dream_eval.episode_features(played_segment(terminal=t), horizons=HORIZONS)] * 8
+        for t in (False, True)
+    )
     result = dream_eval.compare(
         real,
         dream_side,
@@ -410,7 +414,6 @@ def test_compare_ratio_takes_the_second_sample_minus_the_first() -> None:
     assert from_plain(entry["dream"], dict[str, object])["value"] == pytest.approx(0.3)
     diff = from_plain(entry["diff"], dict[str, object])
     assert diff["value"] == pytest.approx(0.3 - 4 / 30)
-    # The second sample never varies, so the interval spans the first's spread.
     assert diff["low"] == pytest.approx(0.3 - 0.2)
     assert diff["high"] == pytest.approx(0.2)
     empty = dream_eval.compare_ratio(
@@ -453,7 +456,6 @@ def test_compare_ratio_p_value_is_the_normal_tail_of_the_resampled_difference(
         resamples=resamples,
         generator=torch.Generator().manual_seed(0),
     )
-    # One resample measures no spread, so any difference counts as one.
     spread = float((dream_draws - real_draws).std()) if resamples > 1 else 0.0
     value = 0.15 - 4 / 30
     expected = math.erfc(value / (spread * 2**0.5)) if spread else 0.0
@@ -470,7 +472,6 @@ def test_compare_ratio_tells_equal_samples_and_counts_a_sample_of_one() -> None:
         generator=torch.Generator().manual_seed(0),
     )
     assert same["p_value"] == 1.0
-    # A denominator of one is still a count: only none leaves the difference unknown.
     single = dream_eval.compare_ratio(
         torch.tensor([0.5]),
         torch.tensor([1.0]),
@@ -602,9 +603,6 @@ def test_free_summary_counts_first_episodes_that_ended_without_a_death() -> None
 
 
 def test_free_choices_are_the_typical_longest_deepest_and_dying_episodes() -> None:
-    # Lengths 3..20, median 10; the dying ones' median 6. Ties: the longest
-    # with the higher reward, whatever a shorter one's; the deepest that lasted
-    # longer.
     features = [
         _features(5, floors=1),
         _features(9, reward=5.0),
@@ -622,8 +620,6 @@ def test_free_choices_are_the_typical_longest_deepest_and_dying_episodes() -> No
 
 
 def test_holm_marks_the_tests_its_step_down_puts_below_alpha() -> None:
-    # Sorted, 1/64, 0.025 and 0.04 scale by 3, 2 and 1 to 0.046875, 0.05 and
-    # 0.04, then rise to 0.05: only the first is below alpha. No p, no mark.
     tests: list[tuple[str, dict[str, PlainTree]]] = [
         ("a", {"p_value": 0.04}),
         ("b", {"p_value": 1 / 64}),
@@ -673,7 +669,7 @@ def test_main_samples_in_float32_off_cuda(
         dtypes.append(model.start.dtype)
         return {"comparison": {"distinguishable": []}}
 
-    monkeypatch.setattr(dream_eval, "load_world_model", _tiny_trained)
+    monkeypatch.setattr(dream_eval, "load_world_model", tiny_trained)
     monkeypatch.setattr(dream_eval, "evaluate", evaluate)
     monkeypatch.setattr(
         sys,
@@ -702,7 +698,7 @@ def test_main_records_the_checkpoints_digest(
         seen.append(cast("Mapping[str, PlainTree]", provenance))
         return {"comparison": {"distinguishable": []}}
 
-    monkeypatch.setattr(dream_eval, "load_world_model", _tiny_trained)
+    monkeypatch.setattr(dream_eval, "load_world_model", tiny_trained)
     monkeypatch.setattr(dream_eval, "evaluate", evaluate)
     monkeypatch.setattr(
         sys,
@@ -813,7 +809,6 @@ def test_divergence_finds_the_first_differing_frame() -> None:
     assert from_plain(first["board"], list[object]) == [3, None]
     assert from_plain(first["hud"], list[object]) == [None, None]
     fields = from_plain(result["board_field_mismatch"], dict[str, object])
-    # One block of one cell differs in one of the two pairs.
     at_three = from_plain(fields["3"], list[float])
     assert at_three[0] == pytest.approx(0.5 / 99)
     assert at_three[1:] == [0.0] * 7
@@ -821,7 +816,6 @@ def test_divergence_finds_the_first_differing_frame() -> None:
 
 def test_divergence_counts_every_frame_after_an_early_end_as_differing() -> None:
     real = played_segment(terminal=False)
-    # This continuation dies in decision 1, so it holds frames 0-1 of real's 0-4.
     ended = Segment(
         cells=real.cells[:2],
         aux=real.aux[:2],
@@ -837,7 +831,6 @@ def test_divergence_counts_every_frame_after_an_early_end_as_differing() -> None
         resamples=32,
         seed=0,
     )
-    # Both pairs count at every frame the real continuation holds.
     for name in ("board_mismatch", "hud_mismatch"):
         table = from_plain(result[name], dict[str, object])
         at_one, at_three = (from_plain(table[k], dict[str, object]) for k in ("1", "3"))
@@ -845,7 +838,6 @@ def test_divergence_counts_every_frame_after_an_early_end_as_differing() -> None
         assert from_plain(at_one["value"], float) == 0.0, name
         assert from_plain(at_three["value"], float) == 0.5, name
     assert from_plain(result["ended"], dict[str, object]) == {"1": 0, "3": 1}
-    # Each pair's own value, so two reports can be compared window by window.
     per_pair = from_plain(result["per_pair"], dict[str, object])
     board = from_plain(per_pair["board_mismatch"], dict[str, object])
     assert from_plain(board["1"], list[float]) == [0.0, 0.0]
@@ -860,8 +852,6 @@ def test_divergence_counts_every_frame_after_an_early_end_as_differing() -> None
 
 def test_divergence_counts_an_end_only_at_steps_the_real_continuation_holds() -> None:
     real = played_segment(terminal=False)
-    # The real continuation dies in decision 1, holding frames 0-1; the
-    # generated one dies in decision 0 and holds frame 0 alone.
     short = Segment(
         cells=real.cells[:2],
         aux=real.aux[:2],
@@ -889,7 +879,6 @@ def test_divergence_counts_an_end_only_at_steps_the_real_continuation_holds() ->
     board = from_plain(result["board_mismatch"], dict[str, object])
     assert from_plain(board["1"], dict[str, object])["n"] == 2
     assert from_plain(board["3"], dict[str, object])["n"] == 1
-    # A pair the step does not count holds no value there.
     per_pair = from_plain(
         from_plain(result["per_pair"], dict[str, object])["board_mismatch"],
         dict[str, object],
@@ -916,7 +905,6 @@ def test_teacher_nll_counts_each_real_decision_once() -> None:
     )
     result = dream_eval.teacher_nll(rollout, [real], resamples=16, seed=0)
     nats = from_plain(result["nats_per_decision"], dict[str, object])
-    # Three next frames are scored; the terminal decision's is not.
     expected = (4 * 1.75 + 3 * 1.5) / 4
     assert from_plain(nats["value"], float) == pytest.approx(expected)
     assert from_plain(result["decisions"], int) == 4
@@ -969,7 +957,6 @@ def test_window_cuts_a_prefix_and_its_real_continuation() -> None:
     assert not cut.prefix.starts_episode
     assert torch.equal(cut.prefix.cells[0], episode.cells[1:3])
     assert torch.equal(cut.prefix.actions[0], episode.actions[1:2])
-    # The continuation starts at the prefix's last frame and ends in the death.
     assert torch.equal(cut.real.cells, episode.cells[2:])
     assert cut.real.actions.tolist() == [11, 1]
     assert cut.real.done.tolist() == [False, True]
@@ -996,7 +983,6 @@ def test_choose_windows_places_deaths_inside_the_continuation(tmp_path: Path) ->
         assert len(w.real.cells) == 5
         assert not bool(w.real.done.any())
     assert len({w.name.split("@")[0] for w in windows}) == 4
-    # The death lands uniformly on every continuation decision.
     lengths = {
         len(
             dream_eval.choose_windows(
@@ -1243,7 +1229,7 @@ def _episode(segment: Segment) -> Episode:
     )
 
 
-def _tiny_trained(
+def tiny_trained(
     experiment: str,
     checkpoint: Path,
     *,

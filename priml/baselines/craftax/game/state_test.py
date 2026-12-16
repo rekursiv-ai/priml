@@ -157,7 +157,6 @@ def test_every_field_sits_at_its_c_offset_with_its_c_size(
     assert list(actual) == list(expected), "field order differs from C"
     assert actual == expected
     assert dtype.itemsize == _sizeof(struct)
-    # The C fields leave gaps; PADDING fills exactly those, so no byte is no field's.
     covered = np.zeros(dtype.itemsize, dtype=np.int64)
     for offset, size in actual.values():
         covered[offset : offset + size] += 1
@@ -183,8 +182,6 @@ def test_mobs_mask_is_one_byte_per_slot_like_c_bool() -> None:
 
 
 def test_the_out_of_range_aliases_are_the_next_field() -> None:
-    # The chest's loot may write potions[6]; the potion shuffle may write
-    # potion_mapping[6]. Each lands on the field the port aliases explicitly.
     assert INVENTORY_DTYPE.fields is not None
     potions_dtype, potions_offset = INVENTORY_DTYPE.fields["potions"][:2]
     assert potions_offset + potions_dtype.itemsize == INVENTORY_DTYPE.fields["books"][1]
@@ -230,9 +227,6 @@ def _concatenate(states: np.ndarray) -> np.ndarray:
 def test_a_numpy_copy_of_states_carries_their_padding(
     copy: Callable[[np.ndarray], np.ndarray],
 ) -> None:
-    # The C env's state hash covers the padding bytes, so a copy must carry them;
-    # numpy copies a structured array field by field and leaves a byte that is
-    # no field's as the new allocation found it.
     states = new_states(2)
     states.view(np.uint8).reshape(2, -1)[:, ~semantic_bytes()] = 0xA5
     assert copy(states).tobytes() == states.tobytes()
@@ -337,9 +331,9 @@ def test_record_readers_return_writable_views_into_the_array() -> None:
 
 def test_layout_helpers_refuse_an_unstructured_dtype() -> None:
     with pytest.raises(ValueError, match="a structured dtype is required"):
-        _ = byte_offset("x", np.dtype(np.void))
+        byte_offset("x", np.dtype(np.void))
     with pytest.raises(ValueError, match="a structured dtype is required"):
-        _ = semantic_bytes(np.dtype(np.void))
+        semantic_bytes(np.dtype(np.void))
 
 
 @pytest.mark.parametrize(
@@ -355,7 +349,7 @@ def test_record_readers_refuse_another_dtype(
     match: str,
 ) -> None:
     with pytest.raises(ValueError, match=match):
-        _ = read(np.zeros(1, dtype=STATS_DTYPE), 0)
+        read(np.zeros(1, dtype=STATS_DTYPE), 0)
 
 
 if __name__ == "__main__":

@@ -89,7 +89,7 @@ class CheckpointableStepTimer:
         """
         del exc_info
         if self._started is None:
-            raise ValueError("Expected self._started is not None.")
+            raise ValueError("This timer was exited without being entered.")
         elapsed = time.perf_counter() - self._started
         self._started = None
         self.global_count += 1

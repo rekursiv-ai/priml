@@ -144,7 +144,7 @@ def test_the_settings_record_holds_every_setting_lockstep(
 
 def test_a_lockstep_hands_back_the_state_after_each_update() -> None:
     states: list[dict[str, torch.Tensor]] = []
-    _ = reference.setting_lockstep_record(f"{reference.FMNIST}/fixup", states=states)
+    reference.setting_lockstep_record(f"{reference.FMNIST}/fixup", states=states)
     assert len(states) == vision_reference.STEPS
     assert not torch.equal(
         next(iter(states[0].values())),
@@ -154,7 +154,7 @@ def test_a_lockstep_hands_back_the_state_after_each_update() -> None:
 
 def test_a_network_run_hands_back_the_state_after_initialization() -> None:
     states: list[dict[str, torch.Tensor]] = []
-    _ = reference.network_record("fixup", states=states)
+    reference.network_record("fixup", states=states)
     (state,) = states
     assert torch.equal(
         state["stages.0.0.norm2.weight"],

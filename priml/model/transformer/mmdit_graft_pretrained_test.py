@@ -65,7 +65,7 @@ def test_one_layer_pretrained_qwen3_graft(tmp_path: Path) -> None:
         if isinstance(module, RoPE):
             module.to_empty(device="cpu")
     source.load_state_dict(
-        remap_hf_state_dict(pretrained.state_dict(), config.copy_tree().finalize()),
+        remap_hf_state_dict(pretrained.state_dict(), config.finalized()),
         strict=True,
         assign=True,
     )

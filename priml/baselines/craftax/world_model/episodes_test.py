@@ -47,7 +47,6 @@ def test_first_episodes_cut_each_row_at_its_first_done() -> None:
     episodes = first_episodes(_rollout([[False, True, False, True], [False] * 4]))
     assert episodes.length.tolist() == [2, 4]
     assert episodes.ended.tolist() == [True, False]
-    # Frame d is the one decision d observed; frame D, after the last, is dropped.
     assert episodes.aux[..., 0].tolist() == [[0, 1, 2, 3], [10, 11, 12, 13]]
     assert episodes.action.shape == episodes.reward.shape == (2, 4)
 
@@ -76,7 +75,6 @@ def _archived(decisions: int) -> Episode:
 def test_archived_episodes_pad_short_and_cut_long_episodes() -> None:
     episodes = archived_episodes([_archived(3), _archived(6), _archived(4)], horizon=4)
     assert episodes.length.tolist() == [3, 4, 4]
-    # An episode of exactly the horizon ends inside it.
     assert episodes.ended.tolist() == [True, False, True]
     assert episodes.action.tolist()[:2] == [[0, 1, 2, 0], [0, 1, 2, 3]]
     assert episodes.cells.shape == (3, 4, 99, 8)
@@ -135,7 +133,6 @@ def test_summarize_measures_survival_return_and_floors() -> None:
     assert summary["horizon"] == 4
     assert summary["ended"] == 0.5
     assert from_plain(summary["survival"], dict[str, float]) == {"1": 1.0, "2": 0.5}
-    # Rewards past an episode's length are ignored.
     assert summary["return_mean"] == pytest.approx((0 + 3) / 2)
     assert summary["rewards_per_1000"] == pytest.approx(1000 * 2 / 6)
     reached = from_plain(summary["floor_reached"], list[float])
@@ -156,21 +153,18 @@ def test_summarize_measures_actions_board_and_hud() -> None:
     mobs = from_plain(summary["mobs_per_frame"], dict[str, float])
     assert from_plain(mobs["melee"], float) == pytest.approx(2 / 6)
     assert from_plain(mobs["passive"], float) == 0.0
-    # Pairs within episodes: 1 in episode 0, 3 in episode 1; cell 0 changes
-    # twice, at 0 -> 1 and at 2 -> 3.
     assert summary["cell_change_rate"] == pytest.approx(2 / (4 * 99))
     assert summary["invalid_cell_rate"] == 0.0
     assert summary["hud_bound_violation_rate"] == pytest.approx(1 / 6)
     assert from_plain(
         from_plain(summary["aux_mean"], dict[str, float])["floor"],
         float,
-    ) == (pytest.approx(2 / 6))
+    ) == pytest.approx(2 / 6)
 
 
 def test_summarize_flags_cells_no_observation_holds() -> None:
     episodes = _episodes()
     names = [field.name for field in craftax_schema().cell_fields]
-    # Cell 0 of episode 0 already holds a melee mob.
     episodes.cells[0, 0, 0, names.index("passive")] = 1
     assert summarize(episodes)["invalid_cell_rate"] == pytest.approx(1 / (6 * 99))
 
@@ -202,12 +196,9 @@ def test_departures_count_hud_violations_and_floor_changes_without_a_ladder() ->
     }
     assert found["episodes_with_violation"] == 0.5
     assert found["first_violation_decision_median"] == 2.0
-    # One decision pair of episode 0 and three of episode 1: one floor change,
-    # from 0 to 2 after a move, so without a ladder and a jump of two.
     assert found["floor_changes_per_1000"] == 250.0
     assert found["floor_change_without_ladder_action_fraction"] == 1.0
     assert (found["floor_jump_gt1"], found["floor_changes"]) == (1, 1)
-    # Episode 0 shows floor 5 only past its end.
     reach = from_plain(found["first_reach"], dict[str, dict[str, object]])
     assert reach["5"] == {"fraction": 0.0, "median_decision": None}
     alignment = from_plain(found["ladder_alignment"], dict[str, float])
@@ -232,13 +223,10 @@ def test_departures_find_a_descend_followed_by_its_floor() -> None:
 def test_ladder_alignment_reads_no_decision_outside_the_episode() -> None:
     episodes = _episodes()
     floor = craftax_schema().scalar_names.index("floor")
-    # Episode 0 changes floor after decision 0 and has a ladder action only past
-    # its end; episode 1 changes floor after decision 2 and has one at decision 0.
     episodes.aux[0, 1, floor] = 1
     episodes.action[0, 2] = 18
     episodes.action[1, 0] = 18
     alignment = from_plain(departures(episodes)["ladder_alignment"], dict[str, float])
-    # Only episode 1's ladder, two decisions before its change, counts.
     assert alignment["ladder_at_t-2"] == 0.5
     assert alignment["ladder_at_t+2"] == 0.0
 

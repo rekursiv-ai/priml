@@ -278,10 +278,11 @@ def run(
 
     """
     checkpoint_files = _checkpoint_files(config.checkpoint)
-    checkpoint_identity = _checkpoint_identity(checkpoint_files)
     config = replace(
         config,
-        served_model_name=(f"{config.served_name}-{checkpoint_identity}"),
+        served_model_name=(
+            f"{config.served_name}-{_checkpoint_identity(checkpoint_files)}"
+        ),
     )
     _require_existing_job_identity(config, checkpoint_files)
     _preflight_environment(config, run_command=run_command)
@@ -305,7 +306,6 @@ def run(
                 env=_harbor_environment(config),
             )
             _require_success(harbor)
-            # Copy Harbor's trials before computing metrics from them.
             shutil.copytree(config.job_dir, output_dir, dirs_exist_ok=True)
             config.metrics_path.parent.mkdir(parents=True, exist_ok=True)
             stats = run_command(
@@ -653,14 +653,13 @@ def _write_provenance(
 ) -> None:
     """Write the inputs and status used to guard job reuse."""
     payload = _evaluation_identity(config, checkpoint_files)
-    payload.update({"status": status})
+    payload["status"] = status
     if error is not None:
         payload["error"] = error
     target = config.provenance_path
     temporary = target.with_suffix(target.suffix + ".tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
-        json.dump(payload, stream, indent=2, sort_keys=True)
-        stream.write("\n")
+    with temporary.open("wb") as stream:
+        stream.write(json.dumps(payload, indent=2, sort_keys=True).encode() + b"\n")
         stream.flush()
         os.fsync(stream.fileno())
     temporary.replace(target)

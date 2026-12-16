@@ -78,14 +78,6 @@ def _native(
     return config.make()
 
 
-def _layer_cache(
-    native: Qwen35GatedDeltaNet,
-    state: dict[str, torch.Tensor],
-) -> dict[tuple[tuple[int, int], ...], object]:
-    return {native.depth_index: state}
-
-
-# Native ``proj_*`` attributes against Hugging Face's parameter names.
 _HF_NAMES: Final = {
     "proj_qkv.weight": "in_proj_qkv.weight",
     "proj_z.weight": "in_proj_z.weight",
@@ -104,10 +96,9 @@ def test_qwen_delta_traces() -> None:
     config.channels_k_head = 4
     config.channels_v_head = 3
     module = config.make()
-
-    traced = cost(config, torch.randn(2, 3, 8))
-
-    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert cost(config, torch.randn(2, 3, 8)).params == sum(
+        p.numel() for p in module.parameters()
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -118,8 +109,7 @@ def test_delta_reference_forward_and_gradients(dtype: torch.dtype) -> None:
     input_ref = torch.randn(2, 5, 8, dtype=dtype, requires_grad=True)
     input_native = input_ref.detach().clone().requires_grad_()
     with portable_half_precision():
-        expected_output = cast(object, reference(input_ref))
-        expected = hf_tensor(expected_output)
+        expected = hf_tensor(cast(object, reference(input_ref)))
         actual = native(input_native)
         assert torch.equal(actual, expected)
         expected.float().square().sum().backward()
@@ -149,10 +139,8 @@ def test_delta_cache_continuation_and_serialization(tmp_path: Path) -> None:
     assert isinstance(reference_layer, LinearAttentionCacheLayerMixin)
     for length in (2, 1, 3, 1):
         x = torch.randn(2, length, 8)
-        expected_output = cast(object, reference(x, cache=reference_cache))
-        expected = hf_tensor(expected_output)
-        layer_cache = _layer_cache(native, cache)
-        actual = native(x, cache=layer_cache)
+        expected = hf_tensor(cast(object, reference(x, cache=reference_cache)))
+        actual = native(x, cache={native.depth_index: cache})
         assert torch.equal(actual, expected)
         assert reference_layer.conv_states[0] is not None
         assert reference_layer.recurrent_states[0] is not None
@@ -172,8 +160,8 @@ def test_delta_cache_continuation_and_serialization(tmp_path: Path) -> None:
     )
     tensor_cache = cast(dict[str, torch.Tensor], reloaded)
     x = torch.randn(2, 3, 8)
-    expected = native(x, cache=_layer_cache(native, cache))
-    actual = native(x, cache=_layer_cache(native, tensor_cache))
+    expected = native(x, cache={native.depth_index: cache})
+    actual = native(x, cache={native.depth_index: tensor_cache})
     assert torch.equal(actual, expected)
 
 
@@ -199,7 +187,7 @@ def test_delta_warm_chunk_matches_the_reference_rounding() -> None:
     for length in (4, 1, 2, 33):
         x = torch.randn(2, length, 8, generator=generator)
         expected = hf_tensor(cast(object, reference(x, cache=reference_cache)))
-        assert torch.equal(native(x, cache=_layer_cache(native, cache)), expected)
+        assert torch.equal(native(x, cache={native.depth_index: cache}), expected)
 
 
 def test_delta_cold_chunk_shorter_than_a_long_kernel_matches_the_reference() -> None:
@@ -220,7 +208,7 @@ def test_delta_cold_chunk_shorter_than_a_long_kernel_matches_the_reference() -> 
     cache = native.alloc_kv_cache(batch=2, max_seq=20)
     x = torch.randn(2, 20, 8, generator=torch.Generator().manual_seed(0))
     expected = hf_tensor(cast(object, reference(x, cache=reference_cache)))
-    assert torch.equal(native(x, cache=_layer_cache(native, cache)), expected)
+    assert torch.equal(native(x, cache={native.depth_index: cache}), expected)
     assert cache["conv_state"].shape == (2, 2 * 4 + 2 * 3, 40)
 
 
@@ -249,7 +237,7 @@ def test_delta_float32_convolution_in_a_bfloat16_layer_keeps_the_layer_dtype() -
     cache = native.alloc_kv_cache(batch=2, max_seq=3)
     output = native(
         torch.randn(2, 3, 8, dtype=torch.bfloat16),
-        cache=_layer_cache(native, cache),
+        cache={native.depth_index: cache},
     )
     assert output.dtype == torch.bfloat16
     assert cache["conv_state"].dtype == torch.bfloat16
@@ -301,7 +289,7 @@ def test_delta_forward_forwards_additional_keyword_arguments(
     monkeypatch.setattr(Qwen35GatedDeltaNet, "forward", forward_spy)
     x = torch.randn(2, 3, 8)
     attention_mask = torch.ones(2, 3)
-    layer_cache = _layer_cache(native, cache)
+    layer_cache = {native.depth_index: cache}
     output = native(x, cache=layer_cache, attention_mask=attention_mask)
     assert output is x
     assert len(calls) == 1
@@ -318,11 +306,9 @@ def test_delta_masking_and_arbitrary_batch_shape() -> None:
     native.load_state_dict(reference.state_dict(), strict=True)
     x = torch.randn(2, 3, 4, 8)
     mask = torch.tensor([[[0, 0, 1, 1]]]).expand(2, 3, 4)
-    expected_output = cast(
-        object,
-        reference(x.reshape(6, 4, 8), attention_mask=mask.reshape(6, 4)),
+    expected = hf_tensor(
+        cast(object, reference(x.reshape(6, 4, 8), attention_mask=mask.reshape(6, 4))),
     )
-    expected = hf_tensor(expected_output)
     actual = native(x, attention_mask=mask)
     assert torch.equal(actual.reshape(6, 4, 8), expected)
 
@@ -351,7 +337,7 @@ def test_delta_rejects_partial_cache_without_mutation(state_name: str) -> None:
         match=r"^cache must be empty or contain only Tensor conv_state and "
         r"recurrent_state\.$",
     ):
-        native(torch.randn(2, 3, 8), cache=_layer_cache(native, cache))
+        native(torch.randn(2, 3, 8), cache={native.depth_index: cache})
     assert cache.keys() == {state_name}
     assert torch.equal(cache[state_name], original)
 
@@ -397,7 +383,7 @@ def test_delta_rejects_incompatible_cache_state_without_mutation(
 ) -> None:
     native = _native()
     cache = native.alloc_kv_cache(batch=2, max_seq=3)
-    native(torch.randn(2, 3, 8), cache=_layer_cache(native, cache))
+    native(torch.randn(2, 3, 8), cache={native.depth_index: cache})
     state = cache[state_name]
     if axis is not None:
         cache[state_name] = state.narrow(axis, start=0, length=1).clone()
@@ -416,7 +402,7 @@ def test_delta_rejects_incompatible_cache_state_without_mutation(
         if tensor.device.type != "meta"
     }
     with pytest.raises(ValueError, match=r"^cache state is incompatible with input\.$"):
-        native(torch.randn(2, 3, 8), cache=_layer_cache(native, cache))
+        native(torch.randn(2, 3, 8), cache={native.depth_index: cache})
     assert cache.keys() == original.keys()
     for name, tensor in cache.items():
         assert tensor is original[name]
@@ -432,8 +418,8 @@ def test_delta_cache_matches_projection_and_recurrence_dtypes(autocast: bool) ->
     native = _native()
     cache = native.alloc_kv_cache(batch=1, max_seq=2)
     with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
-        native(torch.randn(2, 3, 8), cache=_layer_cache(native, cache))
-        native(torch.randn(2, 3, 8), cache=_layer_cache(native, cache))
+        native(torch.randn(2, 3, 8), cache={native.depth_index: cache})
+        native(torch.randn(2, 3, 8), cache={native.depth_index: cache})
     expected_conv_dtype = torch.bfloat16 if autocast else torch.float32
     assert cache["conv_state"].dtype == expected_conv_dtype
     assert cache["recurrent_state"].dtype == torch.float32
@@ -484,8 +470,8 @@ def test_delta_cache_requires_the_kernel_to_return_its_final_state(
     monkeypatch.setattr(qwen3_5_delta, "chunk_gated_delta_rule", stateless)
     native = _native()
     cache = native.alloc_kv_cache(batch=2, max_seq=4)
-    with pytest.raises(ValueError, match=r"^Expected state is not None\.$"):
-        native(torch.randn(2, 3, 8), cache=_layer_cache(native, cache))
+    with pytest.raises(ValueError, match=r"^Delta kernel returned no cache state\.$"):
+        native(torch.randn(2, 3, 8), cache={native.depth_index: cache})
 
 
 def test_delta_ordinary_norm_omits_gate_projection() -> None:
@@ -504,11 +490,10 @@ def test_delta_ordinary_norm_omits_gate_projection() -> None:
     assert ordinary.proj_z is None
     assert "proj_z.weight" in gated.state_dict()
     assert "proj_z.weight" not in ordinary.state_dict()
-    projection_params = 8 * 4 * 3
     assert (
         sum(parameter.numel() for parameter in gated.parameters())
         - sum(parameter.numel() for parameter in ordinary.parameters())
-        == projection_params
+        == 8 * 4 * 3
     )
     assert ordinary(torch.randn(3, 2, 8)).shape == (3, 2, 8)
 
@@ -518,10 +503,9 @@ def test_delta_norm_traces_and_places() -> None:
     config.channels_in = 8
     module = config.make()
     x, gate = torch.randn(3, 8), torch.randn(3, 8)
-
-    traced = cost(config, x, keywords={"gate": gate})
-
-    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert cost(config, x, keywords={"gate": gate}).params == sum(
+        p.numel() for p in module.parameters()
+    )
     assert_forward_placed(
         module,
         (x, gate),

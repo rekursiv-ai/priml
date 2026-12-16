@@ -81,9 +81,6 @@ def test_solver_shrinks_a_wide_margin_row_then_rechecks_every_row() -> None:
             random=np.random.RandomState(1308),
         )
     )
-    # C = 2 gives the diagonal 1/4. Sweep 2 ends at the largest gradient 26/17; sweep
-    # 3 drops the last row (gradient 3) and finds the rest flat, so sweep 4 rechecks
-    # every row. The optimum keeps only the middle row: w = 2 * 1/2 = 1.
     assert (weights, sweeps) == ([1.0], 4)
 
 
@@ -100,14 +97,17 @@ def test_classifier_reports_the_most_sweeps_any_class_took(
 def test_sparse_classifier_rejects_invalid_regularization(inverse: float) -> None:
     config = LinearSVC.Config()
     config.inverse_regularization = inverse
-    with pytest.raises(ValueError, match="positive finite inverse regularization"):
+    with pytest.raises(
+        ValueError,
+        match="inverse_regularization must be positive and finite",
+    ):
         config.make()
 
 
 def test_optimizer_rejects_negative_sweep_count() -> None:
     config = DualCoordinate.Config()
     config.max_iter = -1
-    with pytest.raises(ValueError, match="nonnegative sweep budget"):
+    with pytest.raises(ValueError, match="max_iter must be nonnegative"):
         config.make()
 
 
@@ -115,17 +115,14 @@ def test_optimizer_rejects_negative_sweep_count() -> None:
 def test_optimizer_rejects_invalid_gradient_tolerance(tolerance: float) -> None:
     config = DualCoordinate.Config()
     config.tolerance = tolerance
-    with pytest.raises(
-        ValueError,
-        match="positive finite projected-gradient tolerance",
-    ):
+    with pytest.raises(ValueError, match="tolerance must be positive and finite"):
         config.make()
 
 
 @pytest.mark.parametrize("classes", argvalues=[1, 2])
 def test_sparse_classifier_rejects_nonmulticlass_targets(classes: int) -> None:
     features = CsrMatrix.from_dense(np.arange(20, dtype=np.float64).reshape(4, 5))
-    with pytest.raises(ValueError, match="at least three classes"):
+    with pytest.raises(ValueError, match="Need at least three classes"):
         LinearSVC.Config().make().fit(
             features,
             targets=np.arange(4, dtype=np.int64) % classes,
@@ -134,7 +131,7 @@ def test_sparse_classifier_rejects_nonmulticlass_targets(classes: int) -> None:
 
 def test_sparse_classifier_rejects_unaligned_rows() -> None:
     features = CsrMatrix.from_dense(np.zeros((3, 5)))
-    with pytest.raises(ValueError, match="feature rows aligned with targets"):
+    with pytest.raises(ValueError, match="feature rows for 4 targets"):
         LinearSVC.Config().make().fit(features, targets=np.arange(4, dtype=np.int64))
 
 
@@ -148,13 +145,13 @@ def test_sparse_classifier_rejects_unfitted_or_mismatched_feature_columns(
     features = CsrMatrix.from_dense(np.arange(15, dtype=np.float64).reshape(3, 5))
     with pytest.raises(
         ValueError,
-        match=r"^Expected fitted classifier feature columns\.$",
+        match=r"^Classifier is unfitted or got the wrong feature count\.$",
     ):
         model.decision_function(CsrMatrix.from_dense(np.zeros((3, unfitted_columns))))
     model.fit(features, targets=np.arange(3, dtype=np.int64))
     with pytest.raises(
         ValueError,
-        match=r"^Expected fitted classifier feature columns\.$",
+        match=r"^Classifier is unfitted or got the wrong feature count\.$",
     ):
         model.decision_function(features.take_columns(np.arange(2)))
 

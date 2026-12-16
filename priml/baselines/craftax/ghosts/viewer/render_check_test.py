@@ -68,7 +68,7 @@ def test_render_check_launches_the_default_chrome_when_given_none(
 def _stand_in(chrome: Path, *, flags: Path) -> None:
     """Write a Chrome at ``chrome`` that records its flags in ``flags`` and exits."""
     chrome.parent.mkdir(parents=True, exist_ok=True)
-    _ = chrome.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{flags}"\n')
+    chrome.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{flags}"\n')
     chrome.chmod(0o755)
 
 
@@ -77,7 +77,7 @@ def _check(tmp_path: Path, *options: str) -> CompletedProcess[str | bytes]:
     site = tmp_path / "site"
     site.mkdir()
     # Read before the launch; its pages are served only after it.
-    _ = (site / "manifest.json").write_text("{}")
+    (site / "manifest.json").write_text("{}")
     return nodejs_wheel.node(
         [str(_CWD / "render_check.mjs"), *options, str(tmp_path / "out"), str(site)],
         return_completed_process=True,

@@ -171,7 +171,6 @@ class Acquisition:
                     member,
                     path=config.staging_dir / member.filename,
                 )
-        count = len(verified)
         total_bytes = sum(result.size for result in verified.values())
         with manifests[VERIFIED_FILES].open("w") as handle:
             writer = csv.writer(handle)
@@ -198,7 +197,7 @@ class Acquisition:
                     "verified_sha256": hashlib.sha256(
                         manifests[VERIFIED_FILES].read_bytes(),
                     ).hexdigest(),
-                    "files": count,
+                    "files": len(verified),
                     "bytes": total_bytes,
                     "series": len(series_counts),
                     "archive_bytes": archive_size,

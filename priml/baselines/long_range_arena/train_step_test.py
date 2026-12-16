@@ -19,6 +19,7 @@ from priml.baselines.long_range_arena.train_step import (
     ListOpsTrainStep,
     RsqrtWarmup,
     WeightedCrossEntropy,
+    mean_over_examples,
     metrics,
 )
 from priml.loss.simple_loss import SimpleLoss, cross_entropy
@@ -106,9 +107,14 @@ def test_an_update_runs_at_its_scheduled_rate_on_the_mean_loss() -> None:
 def test_their_loss_is_the_summed_cross_entropy_over_its_count() -> None:
     logits = torch.tensor([[0.0, 2.0, 1.0], [3.0, 0.0, 0.0]])
     label = torch.tensor([1, 2])
-    loss = WeightedCrossEntropy.Config().make()(logits, label=label)
+    per_example = WeightedCrossEntropy.Config().make()(logits, label=label)["loss"]
+    expected = -torch.log_softmax(logits, dim=-1)[torch.arange(2), label]
+    assert torch.equal(per_example, expected)
     summed = metrics(logits, label, num_classes=3)
-    assert torch.equal(loss["loss"], summed["loss"] / summed["denominator"])
+    assert torch.equal(
+        mean_over_examples(per_example),
+        summed["loss"] / summed["denominator"],
+    )
 
 
 def test_their_loss_and_metrics_are_made_where_the_logits_live() -> None:

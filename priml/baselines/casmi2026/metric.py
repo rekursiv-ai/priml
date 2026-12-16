@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Self, TypedDict, cast, override
 
 from configgle import Fig, Makeable
 from torch import Tensor
-from treekle import from_plain, json_dumps
+from treekle import json_dumps
 
 import numpy as np
 
@@ -110,12 +110,10 @@ class MoleculeMRR:
         sid, mass = batch["sid"], batch["neutral_mass"]
         assert isinstance(sid, Tensor)
         assert isinstance(mass, Tensor)
-        ids = from_plain(cast(object, sid.tolist()), list[int])
-        masses = from_plain(cast(object, mass.tolist()), list[float])
         for sid_value, value, target in zip(
-            ids,
+            cast(Sequence[int], sid.tolist()),
             logits.detach().float().cpu(),
-            masses,
+            cast(Sequence[float], mass.tolist()),
             strict=True,
         ):
             identity = self.groups[sid_value]
@@ -147,10 +145,7 @@ class MoleculeMRR:
                 :,
                 : len(logits),
             ].astype(np.float32)
-            scores = from_plain(
-                cast(object, (fingerprints @ logits).tolist()),
-                list[float],
-            )
+            scores = cast(Sequence[float], (fingerprints @ logits).tolist())
             expected = self.identity(self.truth[sid])
             if expected is None:
                 raise ValueError(f"Invalid truth for molecule {sid}.")

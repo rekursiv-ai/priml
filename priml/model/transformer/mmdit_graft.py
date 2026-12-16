@@ -128,7 +128,7 @@ class MMDiTGraft(nn.Module):
         """Load native language weights keyed as a ``Transformer`` names them.
 
         Args:
-          state_dict: State dict.
+          state_dict: Weights keyed as a ``Transformer``'s ``state_dict``.
 
         """
         self._backbone_view().load_state_dict(state_dict)
@@ -137,7 +137,7 @@ class MMDiTGraft(nn.Module):
         """Freeze or unfreeze only the language stream, embedding, and head.
 
         Args:
-          freeze: Freeze.
+          freeze: ``True`` stops gradients to the backbone; ``False`` restores them.
 
         """
         self._backbone_view().requires_grad_(not freeze)

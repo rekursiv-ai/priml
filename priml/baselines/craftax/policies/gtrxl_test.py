@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 from torch import Tensor, nn
 
@@ -24,11 +24,11 @@ from priml.testing.devices import assert_forward_placed
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 OBSERVATION_SIZE: Final = 9
-NUM_ACTIONS: Final = 4
+NUM_ACTIONS: Final = 8
 WIDTH: Final = 6
 MEMORY: Final = 7
-QKV: Final = 2 * 4
-"""Two heads of 4."""
+QKV: Final = 2 * 5
+"""Two heads of 5: distinct from the windows' 3 rows and 4 steps."""
 CARRY: Final = 2 * WIDTH + 1
 """Two layers' inputs, then the written flag."""
 
@@ -37,7 +37,10 @@ def test_the_config_propagates_its_widths() -> None:
     config = _config().copy_tree().finalize()
     assert (config.proj_in.channels_in, config.proj_in.channels_out) == (9, 6)
     assert config.block.channels_hidden == WIDTH
-    assert (config.decoder.observation_size, config.decoder.num_actions) == (6, 4)
+    assert (config.decoder.observation_size, config.decoder.num_actions) == (
+        WIDTH,
+        NUM_ACTIONS,
+    )
     assert config.decoder.dtype == config.dtype
 
 
@@ -54,7 +57,6 @@ def test_the_memory_starts_empty_and_fills_a_row_per_step_then_slides() -> None:
         written.append(int(state[:, 0, -1].sum()))
         rows.append(state[-1].clone())
     assert written == [1, 2, 3, 4, 5, 6, 7, 7, 7]
-    # The newest row is last; each step pushes the row before it one slot back.
     assert torch.equal(state[-2], rows[-2])
     assert torch.equal(state[0], rows[-MEMORY])
 
@@ -161,7 +163,6 @@ def test_a_lag_is_encoded_the_same_wherever_the_window_sits() -> None:
     model = config.make()
     torch.manual_seed(5)
     steps = torch.randn(9, 2, OBSERVATION_SIZE, dtype=torch.float64)
-    # The same two context steps and probe, after no warmup and after six steps.
     cold = _probe(model, steps[6:])
     warm = _probe(model, steps)
     torch.testing.assert_close(cold, warm, rtol=0, atol=1e-12)
@@ -194,10 +195,8 @@ def test_a_window_does_not_read_across_an_episode_start() -> None:
     altered = observations.clone()
     altered[0, 0] = torch.randn(9, dtype=torch.float64)
     after = model(altered, state, starts)[0]
-    # Worker 0's steps from its new episode are sealed off from the ones before.
     torch.testing.assert_close(before[0, 2:], after[0, 2:], rtol=0, atol=1e-12)
     assert not torch.allclose(before[0, 1], after[0, 1])
-    # And from the memory: emptying it moves nothing after the start.
     emptied = model(observations, torch.zeros_like(state), starts)[0]
     torch.testing.assert_close(before[0, 2:], emptied[0, 2:], rtol=0, atol=1e-12)
 
@@ -256,6 +255,20 @@ def test_a_block_of_one_head_is_built() -> None:
     # One head: the smallest ``GTrXLBlock.__init__`` accepts.
     config.heads = 1
     assert config.make().attention.heads == 1
+
+
+def test_the_projections_draw_the_references_fan_in_normal() -> None:
+    """Torch's uniform never passes ``1/sqrt(fan_in)``; the normal's deviation is that."""
+    torch.manual_seed(0)
+    model = _config().make()
+    block = model.blocks[0]
+    for weight in (
+        model.proj_in.weight,
+        block.attention.query.weight,
+        block.gate_mlp.reset_x.weight,
+    ):
+        bound = cast(float, weight.shape[-1] ** -0.5)
+        assert float(weight.detach().abs().max()) > bound
 
 
 def test_the_default_decoder_is_the_references_two_relu_layers_of_256() -> None:
@@ -344,7 +357,7 @@ def test_the_tiny_policy_matches_its_bfb_golden() -> None:
 
 
 def _config(*, dtype: torch.dtype = torch.float32) -> GTrXLPolicy.Config:
-    """Return the policy at test size: 2 layers of 6, 2 heads of 4, 7 rows, towers of 10."""
+    """Return the policy at test size: 2 layers of 6, 2 heads of 5, 7 rows, towers of 10."""
     config = GTrXLPolicy.Config()
     config.observation_size = OBSERVATION_SIZE
     config.num_actions = NUM_ACTIONS
@@ -358,7 +371,7 @@ def _config(*, dtype: torch.dtype = torch.float32) -> GTrXLPolicy.Config:
 
 
 def _block() -> GTrXLBlock.Config:
-    """Return the tiny policy's block alone: width 6, 2 heads of 4."""
+    """Return the tiny policy's block alone: width 6, 2 heads of 5."""
     config = GTrXLBlock.Config()
     config.channels_hidden = WIDTH
     config.heads = 2

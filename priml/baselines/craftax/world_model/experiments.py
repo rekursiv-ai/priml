@@ -249,7 +249,6 @@ def exp000() -> WorldModelLoop.Config:
     cfg.step.parallelism = DataParallel.Config()
     cfg.dataset.device = "cuda"
 
-    # One window per GPU per step: 8 windows, about 32,760 decisions.
     decisions_per_step = runtime.mesh_topology["dp"] * cfg.dataset.t_g // 2
     cfg.max_steps = cfg.step.train_budget_steps = BASE_DECISIONS // decisions_per_step
     schedule = cfg.step.lr_schedule = PartialConfig(wsd, decay=0.1)
@@ -667,8 +666,6 @@ def exp014() -> WorldModelLoop.Config:
       logged update, within the 0.0033-0.0042 between two runs of either.
 
     """
-    # No step of this chain writes frame shards, so the input this experiment
-    # changes has no producer; its record stays in the docstring above.
     msg = "TODO: exp014 needs frame shards of the capture archive; see its docstring."
     raise NotImplementedError(msg)
 
@@ -706,8 +703,6 @@ def exp015() -> WorldModelLoop.Config:
       TBD.
 
     """
-    # Its parent raises until its producer lands; the record stays in the
-    # docstring above.
     msg = "TODO: exp015 builds once exp014 does; see exp014's docstring."
     raise NotImplementedError(msg)
 
@@ -778,8 +773,6 @@ def exp020() -> WorldModelLoop.Config:
       0.00888 (5.53); both evaluations took 167 s.
 
     """
-    # The scale-up corpus has no producer in this chain; the recipe's record
-    # stays in the docstring above.
     msg = "TODO: exp020 needs the scale-up capture and its corpus; see its docstring."
     raise NotImplementedError(msg)
 
@@ -886,8 +879,6 @@ def exp003() -> WorldModelLoop.Config:
       920 decisions/s, at 25.0% MFU with 60 GB allocated.
 
     """
-    # The small corpus has no producer in this chain; the record stays in the
-    # docstring above.
     msg = "TODO: exp003 needs the small corpus; see its docstring."
     raise NotImplementedError(msg)
 
@@ -898,11 +889,12 @@ def exp004() -> WorldModelLoop.Config:
     Not yet reproducible: it builds once exp003 does (TODO there).
 
     The hierarchical model and recipe unchanged, trained for as many updates as
-    spend exp003's matmul FLOPs: 2.600e14 per exp003 update against 1.347e15
-    per exp001 update, so 4,640 updates of 32,768 decisions, 152M decisions,
-    15.2 times the small corpus. Counted by ``priml.cost``, forward and
+    spend exp003's matmul FLOPs: 2.847e14 per exp003 update against 1.371e15
+    per exp001 update, so 4,990 updates of 32,768 decisions, 164M decisions,
+    16.4 times the small corpus. Counted by ``priml.cost``, forward and
     backward with FlashAttention 4's attention, on synthetic replay batches at
-    each experiment's geometry.
+    each experiment's geometry; attention is counted as torch counts SDPA,
+    every key a query may reach and no causal discount.
 
     The recorded runs used the removed hand counters, three times the
     forward's weight matrices without attention: 1.1153e14 against 9.850e14,
@@ -933,8 +925,6 @@ def exp004() -> WorldModelLoop.Config:
       91 GB allocated.
 
     """
-    # Its parent raises until its producer lands; the record stays in the
-    # docstring above.
     msg = "TODO: exp004 builds once exp003 does; see exp003's docstring."
     raise NotImplementedError(msg)
 
@@ -972,8 +962,6 @@ def exp005() -> WorldModelLoop.Config:
       times exp003's.
 
     """
-    # Its parent raises until its producer lands; the record stays in the
-    # docstring above.
     msg = "TODO: exp005 builds once exp003 does; see exp003's docstring."
     raise NotImplementedError(msg)
 

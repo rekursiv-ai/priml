@@ -34,17 +34,13 @@ ENVS: Final = 3
 TIME: Final = 4
 
 
-def _model() -> RecurrentQNetwork:
-    return _tiny().make()
-
-
 # The feature is one id per row: ``PreviousAction``'s width.
 def _previous(*shape: int, action: int = 0) -> Tensor:
     return torch.full((*shape, 1), float(action))
 
 
 def test_it_values_every_action_then_their_maximum() -> None:
-    model = _model()
+    model = _tiny().make()
     torch.manual_seed(0)
     decoded, _ = model.forward_fused(
         torch.randn(ENVS, OBSERVATION),
@@ -59,7 +55,7 @@ def test_it_values_every_action_then_their_maximum() -> None:
 def test_a_step_carries_both_recurrent_tensors() -> None:
     # An LSTM carries two, unlike the GRUs elsewhere; a carry that kept one
     # would resume with half a memory.
-    model = _model()
+    model = _tiny().make()
     _, state = model.forward_fused(
         torch.zeros(ENVS, OBSERVATION),
         model.initial_state(ENVS),
@@ -71,7 +67,7 @@ def test_a_step_carries_both_recurrent_tensors() -> None:
 
 
 def test_every_worker_starts_from_a_zero_carry_on_the_asked_device() -> None:
-    model = _model()
+    model = _tiny().make()
     assert torch.equal(model.initial_state(ENVS), torch.zeros(2, ENVS, WIDTH))
     assert model.initial_state(ENVS, device="meta").device.type == "meta"
 
@@ -79,7 +75,7 @@ def test_every_worker_starts_from_a_zero_carry_on_the_asked_device() -> None:
 @torch.no_grad()
 def test_the_hidden_and_the_cell_state_each_move_the_values() -> None:
     """The carry is hidden then cell, and the cell reads each in its place."""
-    model = _model()
+    model = _tiny().make()
     torch.manual_seed(7)
     observations = torch.randn(ENVS, OBSERVATION)
     state = torch.randn(2, ENVS, WIDTH)
@@ -99,7 +95,7 @@ def test_the_hidden_and_the_cell_state_each_move_the_values() -> None:
 @torch.no_grad()
 def test_a_given_carry_is_advanced_in_place() -> None:
     """The actor's step graph passes its carry as both ``state`` and ``carry``."""
-    model = _model()
+    model = _tiny().make()
     torch.manual_seed(1)
     observations = torch.randn(ENVS, OBSERVATION)
     start = torch.randn(2, ENVS, WIDTH)
@@ -129,7 +125,7 @@ def test_the_previous_action_changes_the_values() -> None:
     The value of a state depends on what the agent just tried, and
     epsilon-greedy exploration makes that unpredictable from the observation.
     """
-    model = _model()
+    model = _tiny().make()
     torch.manual_seed(2)
     observations = torch.randn(ENVS, OBSERVATION)
     first, _ = model.forward_fused(
@@ -149,7 +145,7 @@ def test_the_previous_action_changes_the_values() -> None:
 
 @torch.no_grad()
 def test_an_episode_start_clears_both_state_tensors() -> None:
-    model = _model()
+    model = _tiny().make()
     torch.manual_seed(3)
     observations = torch.randn(ENVS, OBSERVATION)
     state = torch.randn(2, ENVS, WIDTH)
@@ -172,7 +168,7 @@ def test_an_episode_start_clears_both_state_tensors() -> None:
 
 def test_the_sequence_path_equals_the_stepped_path() -> None:
     # Exactly equal: a window performs each step's operations in the same order.
-    model = _model().double()
+    model = _tiny().make().double()
     model.eval()
     torch.manual_seed(4)
     observations = torch.randn(ENVS, TIME, OBSERVATION, dtype=torch.float64)
@@ -211,7 +207,7 @@ def test_training_renormalizes_by_the_whole_window_and_inference_by_the_running_
     over every environment and step move the running ones once, by the
     momentum. The actor and the evaluation read them and change nothing.
     """
-    model = _model()
+    model = _tiny().make()
     torch.manual_seed(5)
     observations = torch.randn(ENVS, TIME, OBSERVATION) * 5.0 + 2.0
     arguments = (observations, model.initial_state(ENVS), torch.zeros(ENVS, TIME))
@@ -236,7 +232,7 @@ def test_a_float64_network_reads_fp32_observations_and_its_auxiliary_loss_stays_
     None
 ):
     """The env writes fp32; both forwards round the observations to the weights' dtype."""
-    model = _model().double()
+    model = _tiny().make().double()
     observations = torch.randn(ENVS, TIME, OBSERVATION)
     state = model.initial_state(ENVS).double()
     decoded, _, auxiliary = model.forward_sequence(
@@ -254,7 +250,6 @@ def test_a_float64_network_reads_fp32_observations_and_its_auxiliary_loss_stays_
         features=_previous(ENVS),
     )
     assert stepped.dtype == torch.float64
-    # Integer observations are rounded too: the renormalization needs floats.
     counts = torch.randint(0, 3, (ENVS, TIME, OBSERVATION))
     window, _, _ = model.forward_sequence(
         counts,
@@ -268,7 +263,7 @@ def test_a_float64_network_reads_fp32_observations_and_its_auxiliary_loss_stays_
 
 
 def test_gradients_reach_every_parameter() -> None:
-    model = _model()
+    model = _tiny().make()
     decoded, _, _ = model.forward_sequence(
         torch.randn(ENVS, TIME, OBSERVATION),
         model.initial_state(ENVS),
@@ -301,7 +296,7 @@ def test_the_least_dimensions_build() -> None:
 
 
 def test_a_missing_previous_action_is_refused() -> None:
-    model = _model()
+    model = _tiny().make()
     with pytest.raises(
         ValueError,
         match=r"^RecurrentQNetwork reads the previous action as its feature$",
@@ -336,7 +331,7 @@ def _tiny() -> RecurrentQNetwork.Config:
     return config
 
 
-def test_the_window_is_placed_and_the_step_traces() -> None:
+def test_the_window_and_the_step_are_placed_and_the_step_traces() -> None:
     config = _tiny()
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
@@ -352,6 +347,10 @@ def test_the_window_is_placed_and_the_step_traces() -> None:
         (torch.randn(ENVS, TIME, OBSERVATION), torch.randn(2, ENVS, WIDTH)),
         _windowed,
     )
+    assert_forward_placed(
+        config.make(),
+        (torch.randn(ENVS, OBSERVATION), torch.randn(2, ENVS, WIDTH), _previous(ENVS)),
+    )
 
 
 def test_exploration_starts_certain_and_ends_rare() -> None:
@@ -366,7 +365,6 @@ def test_exploration_decays_over_the_configured_fraction() -> None:
     exploration -- and a run decaying across its full length would still be
     acting half-randomly at the end.
     """
-    # Reaches the floor at 10% of the run, not at the end.
     assert epsilon_at(100, total_updates=1_000) == pytest.approx(0.005)
     assert epsilon_at(50, total_updates=1_000) == pytest.approx(0.5025)
 
@@ -642,7 +640,6 @@ def test_the_greedy_sampler_writes_where_the_decoder_lives() -> None:
 def test_the_previous_action_feature_is_the_uploaded_action_as_a_column() -> None:
     source = PreviousAction.Config().make()
     assert (source.width, source.joint, source.context_decisions) == (1, False, 0)
-    # It needs no room, so a rollout steps its whole horizon between hooks.
     assert source.hook_interval == sys.maxsize
     assert source.history_archive(4, device=torch.device("cpu")) is None
     step = source.make_engine(rows=3, device=torch.device("cpu"))

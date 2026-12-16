@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import field
 from typing import TYPE_CHECKING, cast
 
 from configgle import Fig
-from treekle import from_plain
 
 from priml.data.folds import grouped_folds
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterator
 
     import numpy as np
 
@@ -48,10 +48,7 @@ class GroupedFolds:
             dtype=np.str_,
         )
         for _, validation in grouped_folds(groups, count=self.count):
-            yield from_plain(
-                cast(object, np.unique(groups[validation]).tolist()),
-                list[str],
-            )
+            yield list(cast(Sequence[str], np.unique(groups[validation]).tolist()))
 
 
 class FixedCohort:

@@ -95,6 +95,7 @@ from priml.baselines.craftax.ghosts.sets import (
     unbroken_set,
     wins_set,
 )
+from priml.baselines.craftax.lib.arrays import typed
 from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.archive import (
     EpisodeSummary,
@@ -206,6 +207,7 @@ def main() -> int:
         short_decisions=flags.short_decisions,
         time_rule=TimeRule(steps=flags.win_steps),
         whole_wins=whole_wins,
+        git_commit=checkout_commit(),
     )
     for path, size in manifest.sizes.items():
         print(f"{size:>12,} {path}")  # noqa: T201 -- CLI output: what the build wrote.
@@ -269,8 +271,9 @@ def write_site(
     out: Path,
     *,
     tiers: Sequence[TierGhosts],
+    git_commit: str,
+    short_decisions: int,
     counts: Sequence[int] = (100, 250, 500, 1000),
-    short_decisions: int = 10_000,
     stride: int = 4,
     window: int = 8192,
     quiet: QuietRule = QuietRule(),  # noqa: B008 -- A frozen dataclass, never mutated.
@@ -283,9 +286,10 @@ def write_site(
       out: A new directory.
       tiers: The tiers; each main capture holds at least ``counts[-1]`` ghosts,
         and every ghost starts in one world.
+      git_commit: The commit of the code that builds the site, for the manifest.
+      short_decisions: Decisions within which a ``short`` episode ends.
       counts: Episodes in a set's first group, its first two, and so on; a
         set with fewer episodes ends at its own size.
-      short_decisions: Decisions within which a ``short`` episode ends.
       stride: Decisions between the ghosts' creature samples.
       window: Decisions per creature window file, a multiple of ``stride``.
       quiet: When a decision is quiet, for the timelines.
@@ -331,11 +335,11 @@ def write_site(
         "world.bin.gz": _gzip(
             world_bytes(
                 World(
-                    block=np.array(state.map, dtype=np.uint8),
-                    item=np.array(state.item_map, dtype=np.uint8),
-                    light=np.array(state.light_map, dtype=np.uint8),
-                    down_ladders=np.array(state.down_ladders, dtype=np.int64),
-                    up_ladders=np.array(state.up_ladders, dtype=np.int64),
+                    block=typed(np.asarray(state.map), np.uint8),
+                    item=typed(np.asarray(state.item_map), np.uint8),
+                    light=typed(np.asarray(state.light_map), np.uint8),
+                    down_ladders=typed(np.asarray(state.down_ladders), np.int32),
+                    up_ladders=typed(np.asarray(state.up_ladders), np.int32),
                 ),
             ),
         ),
@@ -370,7 +374,7 @@ def write_site(
         (out / path).write_bytes(data)
     manifest = Manifest(
         format=FORMAT,
-        git_commit=_git_commit(),
+        git_commit=git_commit,
         game_package_digest=package_digest(Path(jit.__file__).parent),
         platform=platform_key(),
         world_seed=world_seed,
@@ -395,9 +399,30 @@ def write_site(
         sizes={path: len(data) for path, data in files.items()},
     )
     (out / "manifest.json").write_text(
-        json_dumps(manifest, target=Manifest, sort=False, indent=1) + "\n",
+        json_dumps(
+            manifest,
+            target=Manifest,
+            sort=False,  # pragma: no mutate[truthiness] -- treekle reads only whether to sort.
+            indent=1,
+        )
+        + "\n",
     )
     return manifest
+
+
+def checkout_commit() -> str:
+    """Return the commit of the checkout this module runs from.
+
+    Returns:
+      commit: ``git rev-parse HEAD`` in this module's directory.
+
+    """
+    return subprocess.run(  # noqa: S603 -- A fixed argv: no shell and no outside text.
+        ["git", "-C", str(_CWD), "rev-parse", "HEAD"],  # noqa: S607 -- git from PATH, as every checkout tool here runs it.
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
 
 
 class Flags(Protocol):
@@ -855,16 +880,6 @@ def _gzip(data: bytes) -> bytes:
     # 3.13+ writes 255, "unknown". Pinned to 255, a site built on 3.12 has the
     # digests of the same site built on 3.14, and the committed fixture rebuilds.
     return packed[:9] + b"\xff" + packed[10:]
-
-
-def _git_commit() -> str:
-    """Return the commit of the checkout this module runs from."""
-    return subprocess.run(  # noqa: S603 -- A fixed argv: no shell and no outside text.
-        ["git", "-C", str(_CWD), "rev-parse", "HEAD"],  # noqa: S607 -- git from PATH, as every checkout tool here runs it.
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
 
 
 if __name__ == "__main__":

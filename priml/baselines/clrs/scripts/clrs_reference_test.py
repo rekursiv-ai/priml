@@ -651,6 +651,20 @@ def test_model_saves_every_stage_of_their_run(
         assert "eval/batch/1/outputs|00|pi|edge|pointer" in keys_saved
 
 
+def test_model_refuses_to_pickle_an_object_leaf(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _model_modules(monkeypatch, steps=1, flags=_RunFlags())
+
+    def flatten(state: object) -> tuple[list[tuple[tuple[str], np.ndarray]], object]:
+        return [(("o",), np.array([object()], dtype=object))], state
+
+    _install(monkeypatch, _module("jax.tree_util", tree_flatten_with_path=flatten))
+    with pytest.raises(ValueError, match="allow_pickle=False"):
+        clrs_reference.model("bfs", tmp_path, tmp_path / "data")
+
+
 def test_pins_return_one_half_and_a_coin_above_it() -> None:
     pins = clrs_reference._Pins(SimpleNamespace(asarray=np.asarray, full=np.full))
     half = pins.uniform(None, (2, 3))

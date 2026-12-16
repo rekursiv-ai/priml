@@ -17,6 +17,7 @@ import torch
 
 from priml.baselines.casmi2026.data import SpectrumData
 from priml.baselines.casmi2026.model import FPNet, PeakAttention
+from priml.custom_types import TakesClosure
 from priml.loss.custom_types import LossOutput
 from priml.loss.simple_loss import SimpleLoss
 from priml.optimizers.composite import CompositeOptimizer
@@ -91,11 +92,9 @@ class FingerprintFineTune(TrainStep):
             if isinstance(optimizer, CompositeOptimizer):
                 optimizers.extend(optimizer.optimizers)
             closure = inspect.signature(optimizer.step).parameters.get("closure")
-            needs_closure = getattr(
-                optimizer,
-                "requires_closure",
-                False,
-            )  # pragma: no mutate -- Absent and None are both falsy.
+            needs_closure = (
+                isinstance(optimizer, TakesClosure) and optimizer.requires_closure
+            )
             if needs_closure or (
                 closure is not None
                 and cast(object, closure.default) is inspect.Parameter.empty
@@ -104,12 +103,10 @@ class FingerprintFineTune(TrainStep):
                     "Fingerprint mean-backward recipe does not support closure optimizers.",
                 )
         if config.pretrained is not None:
-            payload = torch.load(
-                config.pretrained,
-                map_location="cpu",
-                weights_only=True,
+            checkpoint = cast(
+                dict[str, object],
+                torch.load(config.pretrained, map_location="cpu", weights_only=True),
             )
-            checkpoint = cast(dict[str, object], payload)
             state = cast(dict[str, Tensor], checkpoint["model"])
             model = self.model
             assert isinstance(model, FPNet)
@@ -121,8 +118,10 @@ class FingerprintFineTune(TrainStep):
         loss = self.loss(output, **preprocessed_batch)["loss"]
         loss.mean().backward()
         self.step()
-        detached = (output[0].detach(), output[1].detach())
-        return {"loss": loss.detach(), "model": cast(Tensor, detached)}
+        return {
+            "loss": loss.detach(),
+            "model": cast(Tensor, (output[0].detach(), output[1].detach())),
+        }
 
 
 class CasmiTrainLoop(

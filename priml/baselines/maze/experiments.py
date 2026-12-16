@@ -91,8 +91,6 @@ class MazeTrainLoop(
 
     @override
     def finalize(self) -> Self:
-        # The dataset owns the geometry; the model, the boundary mask, and the
-        # rotary lattice are laid out on it.
         spec = self.dataset.spec
         model = self.step.model
         model.vocab_size = spec.vocab_size

@@ -6,6 +6,7 @@ torch, scipy, pandas or configgle.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from itertools import combinations_with_replacement
 from pathlib import Path
@@ -32,7 +33,7 @@ from priml.data.arrays import load_array
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Mapping
 
     from pyarrow import parquet
 
@@ -261,7 +262,7 @@ _TRANSFERS: Final = {
 }
 
 
-_NAMES: Final = (
+ADDUCT_NAMES: Final = (
     "[M+H]+",
     "[M+NH4]+",
     "[M-H2O+H]+",
@@ -322,6 +323,7 @@ _NAMES: Final = (
     "[3M+Na]+",
     "[3M-H]-",
 )
+"""Every recognized adduct in checkpoint vocabulary order."""
 
 
 SECOND_NAMES: Final = (
@@ -379,14 +381,9 @@ _SECOND_TRANSFERS: Final = {
 }
 
 
-def adduct_names() -> tuple[str, ...]:
-    """Return every recognized adduct in checkpoint vocabulary order."""
-    return _NAMES
-
-
 def adduct_index(name: str | None) -> int:
     """Return the checkpoint token, using its final token for unknown names."""
-    return _NAMES.index(name) if name in _NAMES else len(_NAMES)
+    return ADDUCT_NAMES.index(name) if name in ADDUCT_NAMES else len(ADDUCT_NAMES)
 
 
 def adduct_parameters(name: str) -> tuple[int, int, float, int]:
@@ -462,7 +459,12 @@ def neutral_mass(
       masses: Neutral monoisotopic masses in double precision.
 
     """
-    return _convert(mz, adducts=adducts, names=_NAMES, parameters=adduct_parameters)
+    return _convert(
+        mz,
+        adducts=adducts,
+        names=ADDUCT_NAMES,
+        parameters=adduct_parameters,
+    )
 
 
 def precursor_mass(mass: float, *, adduct: str) -> float:
@@ -647,7 +649,6 @@ def formula_vector(formula: str | None) -> NDArray[np.int16]:
       counts: C/H/N/O/P/S/F/Cl/Br/I counts, or a complete negative row on failure.
 
     """
-    elements = FORMULA_ELEMENTS
     invalid = np.full(10, -1, dtype=np.int16)
     if formula is None or not formula:
         return invalid
@@ -656,10 +657,10 @@ def formula_vector(formula: str | None) -> NDArray[np.int16]:
     position = 0
     for token in re.finditer(r"([A-Z][a-z]?)(\d*)", text):
         element, count = token.group(1, 2)
-        if token.start() != position or element not in elements:
+        if token.start() != position or element not in FORMULA_ELEMENTS:
             return invalid
         position = token.end()
-        counts[elements.index(element)] += int(count) if count else 1
+        counts[FORMULA_ELEMENTS.index(element)] += int(count) if count else 1
     return np.array(counts, dtype=np.int16) if position == len(text) else invalid
 
 
@@ -1388,11 +1389,14 @@ def _latin1(value: str, encoding: str) -> bytes:
 
 
 def _properties(atoms: FragnetAtoms) -> _Properties:
-    hydrogen = from_plain(cast(object, atoms.hydrogens.tolist()), list[int])
-    degree = from_plain(cast(object, atoms.degree.tolist()), list[int])
-    charge = from_plain(cast(object, atoms.charge.tolist()), list[int])
-    aromatic = from_plain(cast(object, atoms.aromatic.tolist()), tuple[int, ...])
-    bonds = from_plain(cast(object, atoms.bonds.tolist()), tuple[tuple[int, int], ...])
+    hydrogen = list(cast(Sequence[int], atoms.hydrogens.tolist()))
+    degree = cast(Sequence[int], atoms.degree.tolist())
+    charge = list(cast(Sequence[int], atoms.charge.tolist()))
+    aromatic = tuple(cast(Sequence[int], atoms.aromatic.tolist()))
+    bonds = tuple(
+        (left, right)
+        for left, right in cast(Sequence[Sequence[int]], atoms.bonds.tolist())
+    )
     neighbors: list[list[int]] = [[] for _ in atoms.symbols]
     for left, right in bonds:
         neighbors[left].append(right)
@@ -1413,10 +1417,7 @@ def _properties(atoms: FragnetAtoms) -> _Properties:
         aromatic=aromatic,
         neighbors=tuple(tuple(values) for values in neighbors),
         bonds=bonds,
-        aromatic_bonds=from_plain(
-            cast(object, atoms.bond_aromatic.tolist()),
-            tuple[bool, ...],
-        ),
+        aromatic_bonds=tuple(cast(Sequence[bool], atoms.bond_aromatic.tolist())),
         unsaturated=tuple(
             symbol == "C"
             and 4 - degree[index] - hydrogen[index] - abs(charge[index]) >= 1

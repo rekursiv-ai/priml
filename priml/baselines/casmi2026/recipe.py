@@ -38,7 +38,6 @@ from priml.baselines.casmi2026.chemistry import (
     SpectralLibrary,
 )
 from priml.baselines.casmi2026.custom_types import (
-    QueryMasses,
     QueryRow,
     ReactionHeader,
     SpectrumRequest,
@@ -390,7 +389,7 @@ class MoleculeQueries:
     source_id: str | int
     main: tuple[SpectrumRequest, ...]
     raw: tuple[SpectrumRequest, ...]
-    finite_mass: QueryMasses
+    finite_mass: NDArray[np.float64]
     target: float | None
 
 
@@ -877,7 +876,7 @@ def assemble_results(
             dreams=dreams,
         )
         if audit is None:
-            raise ValueError("Expected audit is not None.")
+            raise ValueError(f"Safe tail skipped active molecule {mid}.")
         reference[mid] = revised
         tails.append(audit)
     gap = _gap_scores(
@@ -1081,8 +1080,12 @@ def write_results(
         fields=list(FactorialAudit.__annotations__),
     )
     _json(directory / "probe_applied.txt", results.insertion)
-    reference_sha = _sha(directory / "submission_reference.csv")
-    control_sha = _sha(directory / "submission_e004_control.csv")
+    reference_sha = hashlib.sha256(
+        (directory / "submission_reference.csv").read_bytes(),
+    ).hexdigest()
+    control_sha = hashlib.sha256(
+        (directory / "submission_e004_control.csv").read_bytes(),
+    ).hexdigest()
     ice_meta: StageMetadata = {**context.ice, "errors": list(context.ice["errors"])}
     glacier_meta: StageMetadata = {
         **context.glacier,
@@ -1126,7 +1129,9 @@ def write_results(
         ),
         "monotone_rank_assertions_passed": True,
         "metric_source_sha256": names.metric_source_sha256,
-        "baseline_sha256": _sha(directory / "baseline_submission.csv"),
+        "baseline_sha256": hashlib.sha256(
+            (directory / "baseline_submission.csv").read_bytes(),
+        ).hexdigest(),
         "submission_sha256": reference_sha,
         "stages": {"ice": ice_meta, "glacier": glacier_meta},
         "runtime_seconds": round(context.elapsed, 1),
@@ -1168,7 +1173,7 @@ def write_results(
     hashes = {
         filename: control_sha
         if filename == "submission.csv"
-        else _sha(directory / filename)
+        else hashlib.sha256((directory / filename).read_bytes()).hexdigest()
         for filename in (
             "submission.csv",
             "baseline_submission.csv",
@@ -1215,7 +1220,9 @@ def write_results(
         "base_report_file": "e004_verification.json",
         "control_file": "submission_e004_control.csv",
         "control_sha256": control_sha,
-        "submission_sha256": _sha(directory / "submission_base.csv"),
+        "submission_sha256": hashlib.sha256(
+            (directory / "submission_base.csv").read_bytes(),
+        ).hexdigest(),
         "processed_ids": processed,
         "output_rows": len(sample_ids),
         "changed_rows": sum(row["changed"] for row in results.final_audit),
@@ -1458,7 +1465,7 @@ class MainAssets:
         """
         config = self.config
         pool = CandidatePool.load(Path(config.pool_dir))
-        _ = config.manifest.make().path()
+        config.manifest.make().path()
         library = SpectralLibrary.load(Path(config.library_dir))
         train_smiles = training_smiles(
             Path(config.library_dir) / "train_structs.parquet",
@@ -1995,13 +2002,6 @@ def glacier_stage(*, backend: Makeable[PredictionBackend]) -> SimulatorStage.Con
 
 
 @runtime_checkable
-class HasBaseDir(Protocol):
-    """A path-owning Config that resolves its relative paths beneath a parent root."""
-
-    base_dir: Path | str | None
-
-
-@runtime_checkable
 class HasDevice(Protocol):
     """A Config naming the device on which its models and inputs run."""
 
@@ -2130,7 +2130,7 @@ class PublicRecipe:
                 self.identities,
                 self.graphs,
             ):
-                for match in traverse(part, HasBaseDir, recurse=True):
+                for match in traverse(part, DatasetRooted, recurse=True):
                     if match.config.base_dir is None:
                         match.config.base_dir = dataset
                 for match in traverse(part, DEVICE_OWNERS):
@@ -2173,7 +2173,7 @@ class PublicRecipe:
             for path in protected
         ):
             raise ValueError("Recipe output overlaps protected inputs.")
-        output.mkdir(parents=True, exist_ok=False)
+        output.mkdir(parents=True)
         (output / "config.txt").write_text(
             config.pformat(hide_default_values=False) + "\n",
         )
@@ -2607,10 +2607,6 @@ def _json(
         )
         + ("\n" if newline else ""),
     )
-
-
-def _sha(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _simulate(

@@ -235,7 +235,7 @@ class ReaderPrompt:
                 (date, {"session_summary": self._note(notes, date, chunk, instance)})
                 for date, chunk in chunks
             ]
-        chunks.sort(key=_date)
+        chunks.sort(key=lambda chunk: chunk[0])
         history = "".join(
             f"\n### Session {number}:\nSession Date: {date}\nSession Content:\n{self._format(chunk)}\n"
             for number, (date, chunk) in enumerate(chunks, start=1)
@@ -326,11 +326,6 @@ class ReaderPrompt:
                 for turn in chunk
             )
         return "{}: {}".format(chunk["role"], chunk["content"].strip())
-
-
-def _date(chunk: tuple[str, Chunk]) -> str:
-    """Return the sort key: a chunk's date."""
-    return chunk[0]
 
 
 def _history(

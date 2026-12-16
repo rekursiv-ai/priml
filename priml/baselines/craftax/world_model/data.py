@@ -324,7 +324,7 @@ class ReplayStream:
         """
         if self._scoring_training:
             if self.train_spans is None:
-                raise ValueError("Expected self.train_spans is not None.")
+                raise ValueError("Scoring the training split needs train_spans.")
             count, produce = len(self.train_spans), self._train_span_batch
         else:
             count, produce = len(self.validation), self._eval_batch
@@ -398,7 +398,7 @@ class ReplayStream:
     def _train_span_batch(self, index: int) -> _Item:
         """Build micro-batch ``index`` of the training split's fixed spans."""
         if self.train_spans is None:
-            raise ValueError("Expected self.train_spans is not None.")
+            raise ValueError("Scoring the training split needs train_spans.")
         batch, stratum, weight = self.train_spans.micro_batch(index)
         return _pad_counts(batch, self.config.count_multiple), stratum, weight
 
@@ -681,7 +681,7 @@ class CorpusSampler:
         groups = self._stratum_groups.item(stratum)
         group = self._stratum_first.item(stratum) + int(rng.integers(groups))
         size = self._group_size.item(group)
-        position = int(self._group_offset.item(group)) + int(rng.integers(size))  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+        position = self._group_offset.item(group) + int(rng.integers(size))
         span = int(np.searchsorted(self._end, position, side="right"))
         offset = position - int(self._end.item(span) - self._length.item(span))  # pyrefly: ignore[unnecessary-type-conversion] -- ty or basedpyright types this value more loosely than pyrefly; the conversion narrows it for them.
         return (
@@ -1041,17 +1041,16 @@ def _pad_counts(batch: PackedBatch, multiple: int) -> PackedBatch:
     frames, jobs = -len(batch.aux) % multiple, -len(batch.job_at) % multiple
     if not frames and not jobs:
         return batch
-    pad = functional.pad
     return dataclasses.replace(
         batch,
-        cells=pad(batch.cells, (0, 0, 0, 0, 0, frames)),
-        aux=pad(batch.aux, (0, 0, 0, frames)),
-        job_at=pad(batch.job_at, (0, jobs)),
-        job_memory=pad(batch.job_memory, (0, jobs), value=-1),
-        job_next=pad(batch.job_next, (0, jobs), value=-1),
-        job_reward=pad(batch.job_reward, (0, jobs)),
-        job_done=pad(batch.job_done, (0, jobs)),
-        job_is_start=pad(batch.job_is_start, (0, jobs), value=True),
+        cells=functional.pad(batch.cells, (0, 0, 0, 0, 0, frames)),
+        aux=functional.pad(batch.aux, (0, 0, 0, frames)),
+        job_at=functional.pad(batch.job_at, (0, jobs)),
+        job_memory=functional.pad(batch.job_memory, (0, jobs), value=-1),
+        job_next=functional.pad(batch.job_next, (0, jobs), value=-1),
+        job_reward=functional.pad(batch.job_reward, (0, jobs)),
+        job_done=functional.pad(batch.job_done, (0, jobs)),
+        job_is_start=functional.pad(batch.job_is_start, (0, jobs), value=True),
     )
 
 

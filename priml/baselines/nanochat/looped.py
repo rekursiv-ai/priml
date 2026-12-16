@@ -135,7 +135,7 @@ class LoopedNanoChatLM(NanoChatLM):
         built: list[nn.Module] = list(self.blocks)
         self.blocks = nn.ModuleList([built[block] for block in passes])
         mix = self.mix
-        assert isinstance(mix, BlockMix)  # The Config's finalize made it one.
+        assert isinstance(mix, BlockMix)
         mix.listeners = list(
             dict.fromkeys(m for m in self.modules() if isinstance(m, PassAware)),
         )

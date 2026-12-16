@@ -2,8 +2,7 @@ r"""Tests for MMDiT block.
 
 Regenerate bit-for-bit goldens after an intentional numeric change::
 
-    uv --quiet run --frozen pytest \ --regenerate-b4b
-        priml/model/transformer/mmdit_test.py
+    uv --quiet run --frozen pytest priml/model/transformer/mmdit_test.py --regenerate-b4b
 
 Run regeneration through pytest so priml's conftest establishes the required
 math environment before torch imports.
@@ -95,9 +94,6 @@ def test_mmdit_block_config_pprint() -> None:
     )
 
 
-# -- AdaLNZero tests -------------------------------------------------
-
-
 def test_adaln_zero_init():
     m = AdaLNZero.Config(channels_in=32, cond_dim=64).make()
     c = torch.randn(2, 64)
@@ -106,9 +102,6 @@ def test_adaln_zero_init():
     assert params[2].abs().max() < 1e-6
     assert params[5].abs().max() < 1e-6
     assert params[0].shape == (2, 1, 32)
-
-
-# -- MMDiTBlock tests ------------------------------------------------
 
 
 def test_2_streams():
@@ -442,7 +435,7 @@ def test_explicit_streams_do_not_configure_unused_ffn_template() -> None:
     cfg.depth_index = ((3, 4),)
     cfg.streams = [mmdit.MMDiTStream.Config()]
 
-    finalized = cfg.copy_tree().finalize()
+    finalized = cfg.finalized()
 
     assert isinstance(finalized.ffn, SwiGLU.Config)
     assert finalized.ffn.channels_in != finalized.channels_in
@@ -459,7 +452,7 @@ def test_stream_attention_geometry_finalizes_before_stream_norm() -> None:
     cfg.streams = [mmdit.MMDiTStream.Config()]
     cfg.streams[0].attn.norm_qk = RMSNorm.Config()
     cfg.streams[0].attn.norm_qk.elementwise_affine = True
-    finalized = cfg.copy_tree().finalize()
+    finalized = cfg.finalized()
     assert isinstance(finalized.streams[0].attn.norm_qk, RMSNorm.Config)
     assert finalized.streams[0].attn.norm_qk.channels_in == 4
     assert finalized.streams[0].attn.channels_head == 4
@@ -528,19 +521,19 @@ def test_implicit_streams_size_and_place_the_attention_and_the_ffn_template() ->
     config.depth_index = ((3, 4),)
 
     config.ffn = OneSided.InputWidth()
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalized()
     assert isinstance(finalized.ffn, OneSided.InputWidth)
     assert finalized.ffn.channels_in == 8
     assert isinstance(finalized.attn, MultiStreamAttention.Config)
     assert finalized.attn.depth_index == ((3, 4),)
 
     config.ffn = OneSided.OutputWidth()
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalized()
     assert isinstance(finalized.ffn, OneSided.OutputWidth)
     assert finalized.ffn.channels_out == 8
 
     config.ffn = SwiGLU.Config()
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalized()
     assert isinstance(finalized.ffn, SwiGLU.Config)
     assert finalized.ffn.depth_index == ((3, 4),)
 

@@ -33,9 +33,11 @@ class DualCoordinate:
 
     def __init__(self, config: Config) -> None:
         if config.max_iter < 0:
-            raise ValueError("Expected a nonnegative sweep budget.")
+            raise ValueError(f"max_iter must be nonnegative, got {config.max_iter}.")
         if not math.isfinite(config.tolerance) or config.tolerance <= 0:
-            raise ValueError("Expected a positive finite projected-gradient tolerance.")
+            raise ValueError(
+                f"tolerance must be positive and finite, got {config.tolerance}.",
+            )
         self.config = config
 
     def minimize(
@@ -131,7 +133,10 @@ class LinearSVC:
             not math.isfinite(config.inverse_regularization)
             or config.inverse_regularization <= 0
         ):
-            raise ValueError("Expected positive finite inverse regularization.")
+            raise ValueError(
+                "inverse_regularization must be positive and finite, "
+                f"got {config.inverse_regularization}.",
+            )
         self.config = config
         self.n_features_in_ = 0
         self.classes_ = np.empty(0, dtype=np.int64)
@@ -151,13 +156,13 @@ class LinearSVC:
 
         """
         if features.shape[0] != len(targets):
-            raise ValueError("Expected feature rows aligned with targets.")
+            raise ValueError(
+                f"Got {features.shape[0]} feature rows for {len(targets)} targets.",
+            )
         self.n_features_in_ = features.shape[1]
         self.classes_ = np.unique(targets)
         if len(self.classes_) < 3:
-            raise ValueError(
-                "Expected at least three classes for the multiclass branch.",
-            )
+            raise ValueError(f"Need at least three classes, got {len(self.classes_)}.")
         grouped = features.take_rows(np.argsort(targets, kind="stable"))
         data = grouped.data.tolist()
         indices = grouped.indices.tolist()
@@ -171,8 +176,8 @@ class LinearSVC:
             for row in range(len(targets))
         ]
         labels = cast("list[int]", targets[np.argsort(targets, kind="stable")].tolist())
-        seed_solver = int(  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
-            np.random.RandomState(self.config.seed).randint(np.iinfo(np.int32).max),
+        seed_solver = np.random.RandomState(self.config.seed).randint(
+            np.iinfo(np.int32).max,
         )
         random = np.random.RandomState(seed_solver)
         optimizer = self.config.optimizer.make()
@@ -204,7 +209,7 @@ class LinearSVC:
 
         """
         if len(self.classes_) == 0 or features.shape[1] != self.n_features_in_:
-            raise ValueError("Expected fitted classifier feature columns.")
+            raise ValueError("Classifier is unfitted or got the wrong feature count.")
         # Products summed in stored order; a BLAS product would round per host.
         rows = np.repeat(np.arange(features.shape[0]), repeats=np.diff(features.indptr))
         scores = np.zeros((features.shape[0], len(self.classes_)))

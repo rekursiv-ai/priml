@@ -182,12 +182,15 @@ class MultiStreamAttention(nn.Module):
         self.depth_index = config.depth_index
         self.streams: nn.ModuleList[AttentionProjections] = nn.ModuleList()
         if config.streams:
-            self._init_streams(config)
+            self.streams = nn.ModuleList(
+                AttentionProjections(stream) for stream in config.streams
+            )
+            self.norm_q = self.norm_k = self.norm_out = None
+            self.attn_kernel = config.attn_kernel.make()
             return
 
         c = config.channels_in
         N = config.num_streams
-        # Residual width (c) decoupled from attention inner width.
         inner = config.num_heads * config.channels_head
 
         self.proj_qkvs = nn.ModuleList(
@@ -215,7 +218,6 @@ class MultiStreamAttention(nn.Module):
             for _ in range(N)
         )
 
-        # Per-stream RoPE keyed by stream index; absent = no RoPE.
         # ``ModuleDict`` registers submodules, so what a slot BUILDS must be an
         # ``nn.Module`` even though the slot is typed by what it is CALLED as.
         self.ropes = nn.ModuleDict(
@@ -226,16 +228,11 @@ class MultiStreamAttention(nn.Module):
             },
         )
 
-        # QK norm: shared instance (``share_qk_norm=True``) or two
-        # independent instances built from the same config. Shared
-        # across streams in both modes (matches single-stream parity).
         if config.norm_qk is None:
             self.norm_q: TensorModule | None = None
             self.norm_k: TensorModule | None = None
         elif config.share_qk_norm:
-            shared = config.norm_qk.make()
-            self.norm_q = shared
-            self.norm_k = shared
+            self.norm_q = self.norm_k = config.norm_qk.make()
         else:
             self.norm_q = config.norm_qk.make()
             self.norm_k = config.norm_qk.make()
@@ -385,29 +382,6 @@ class MultiStreamAttention(nn.Module):
           outputs: One tensor per input stream, with the original shape.
 
         """
-        return self._forward(
-            xs,
-            positions=positions,
-            cos_sin=cos_sin,
-            cache=cache,
-            dropout_p=dropout_p,
-            is_causal=is_causal,
-            attn_mask=attn_mask,
-            **kwargs,
-        )
-
-    def _forward(
-        self,
-        xs: Sequence[Tensor],
-        *,
-        positions: Sequence[Tensor | None] | None,
-        cos_sin: Sequence[tuple[Tensor, Tensor] | None] | None,
-        cache: LayerCache | None,
-        dropout_p: float | None,
-        is_causal: bool | None,
-        attn_mask: Tensor | Sequence[Tensor | None] | None,
-        **kwargs: object,
-    ) -> tuple[Tensor, ...]:
         N = self.num_streams
         if len(xs) != N:
             raise ValueError(f"Expected {N} streams, got {len(xs)}.")
@@ -466,7 +440,6 @@ class MultiStreamAttention(nn.Module):
             if norm_k is not None:
                 k = norm_k(k)
 
-            # RoPE: prefer external cos_sin, fall back to internal rope.
             cs_i = cs_list[i]
             si = str(i)
             rope = None
@@ -503,7 +476,6 @@ class MultiStreamAttention(nn.Module):
             all_k.append(k)
             all_v.append(v)
 
-        # Joint attention: concat K/V, each Q attends globally.
         k_cat = torch.cat(all_k, dim=-2)
         v_cat = torch.cat(all_v, dim=-2)
 
@@ -537,9 +509,7 @@ class MultiStreamAttention(nn.Module):
                     causal_chunk_mask(q_i, k_cat) if mask is None and causal else mask
                 ),
                 **kwargs,
-            )
-            # [..., S, H, hd] → [..., S, H*hd].
-            out = out.flatten(-2)
+            ).flatten(-2)
             norm_out = stream.norm_out if stream is not None else self.norm_out
             if norm_out is not None:
                 out = norm_out(out)
@@ -550,13 +520,6 @@ class MultiStreamAttention(nn.Module):
             results.append(out)
 
         return tuple(results)
-
-    def _init_streams(self, config: Config) -> None:
-        self.streams = nn.ModuleList(
-            AttentionProjections(stream) for stream in config.streams
-        )
-        self.norm_q = self.norm_k = self.norm_out = None
-        self.attn_kernel = config.attn_kernel.make()
 
 
 def _validate_native_state(target: nn.Module, *, source: nn.Module) -> None:

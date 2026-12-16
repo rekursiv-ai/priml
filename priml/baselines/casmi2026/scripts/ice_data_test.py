@@ -185,8 +185,8 @@ def test_canonical_root_retains_isotopes_hydrogens_and_bond_vocabulary(
         )
         chem.MolFromSmiles = partial(_next_molecule, calls)
         chem.MolFromInchi = _missing_molecule if stage == "inchi" else from_inchi
-        with pytest.raises(ValueError, match="molecule is not None"):
-            _ = chemistry.row("input")
+        with pytest.raises(ValueError, match="RDKit cannot"):
+            chemistry.row("input")
 
 
 def test_batched_writer_retains_invalid_rows_empty_inputs_and_manifest(
@@ -264,7 +264,7 @@ def _missing_molecule(inchi: str) -> None:
 class _Encoder:
     def __init__(self, version: str, *, directory: Path) -> None:
         assert version == SIMULATOR_RDKIT
-        _ = (directory / "tautomer-transforms.txt").write_text("test input data")
+        (directory / "tautomer-transforms.txt").write_text("test input data")
         self.element_masses = np.arange(18, dtype=np.float64)
 
     def row(self, smiles: str) -> IceRow:

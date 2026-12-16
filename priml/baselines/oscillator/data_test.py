@@ -86,7 +86,6 @@ def test_sampling_is_repeatable_and_does_not_consume_global_rng() -> None:
 
 
 def test_sampling_maps_uniform_draws_to_signed_bounded_states() -> None:
-    # Row 0 sits on the sign threshold; row 1 draws the amplitude's upper edge.
     draws = torch.tensor([[0.25, 0.5, 0.0], [1.0, 0.25, 0.75]])
     cfg = InitialStates.Config(count=2, amplitude=(0.2, 1.0), velocity=0.4)
     with mock.patch.object(torch, "rand", return_value=draws) as rand:
@@ -198,12 +197,11 @@ def test_windows_must_pair_floating_state_sequences(bad: str) -> None:
         media = media[0]
     else:
         media = media.long()
-    with pytest.raises(ValueError, match=r"windows|trajectory"):
+    with pytest.raises(ValueError, match=r"Windows|trajectory"):
         Windows(media=media, label=label)
 
 
 def test_split_seeds_stay_within_the_generator_seed_range() -> None:
-    # The CPU generator keeps 32 seed bits: these two seeds draw identical states.
     same = InitialStates.Config(seed=101 + 2**32, count=4)
     with pytest.raises(ValueError, match="seeds"):
         same.make()

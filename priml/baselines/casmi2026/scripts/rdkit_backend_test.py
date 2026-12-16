@@ -21,13 +21,12 @@ def _atom(symbol: str) -> SimpleNamespace:
     return SimpleNamespace(GetSymbol=lambda: symbol)
 
 
-def _atoms() -> list[SimpleNamespace]:
-    return [_atom(symbol) for symbol in ("O", "C", "H", "C")]
-
-
 class _Molecule(SimpleNamespace):
     def __init__(self, name: str) -> None:
-        super().__init__(GetAtoms=_atoms, GetNumHeavyAtoms=lambda: 3)
+        super().__init__(
+            GetAtoms=lambda: [_atom(symbol) for symbol in ("O", "C", "H", "C")],
+            GetNumHeavyAtoms=lambda: 3,
+        )
         self.name: str = name
 
 
@@ -186,9 +185,8 @@ def test_complete_structure_preparation_and_primitive_arguments(
     )
     assert (record.key, record.raw_key, record.metric_key) == ("ABCDEFGHIJKLMN",) * 3
     assert record.composition == (("C", 2), ("O", 1))
-    packed: NDArray[np.uint8] = record.packed
     np.testing.assert_array_equal(
-        packed,
+        record.packed,
         np.packbits([0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0, 1, 0, 1]),
     )
     assert library.calls[-8:] == [
@@ -226,7 +224,7 @@ def test_library_version_is_checked_before_any_primitive_is_built(
         ValueError,
         match=rf"^Preparation requires RDKit {SIMULATOR_RDKIT}; got {IDENTITY_RDKIT}\.$",
     ):
-        _ = Chemistry(SIMULATOR_RDKIT)
+        Chemistry(SIMULATOR_RDKIT)
     assert library.calls == []
 
 

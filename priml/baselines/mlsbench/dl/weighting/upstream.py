@@ -10,6 +10,7 @@ is given. Nothing runs on a GPU.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
@@ -19,7 +20,6 @@ import contextlib
 import io
 import sys
 
-from PIL import Image
 from torch import Tensor, nn
 from treekle import from_plain
 
@@ -37,9 +37,10 @@ from priml.testing.golden import rng_fingerprint
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable
 
+    from PIL import Image
     from torch.utils.data import DataLoader, Subset
 
-    from priml.baselines.mlsbench.dl.vision.upstream import Batches, Lockstep, Upstream
+    from priml.baselines.mlsbench.dl.vision.upstream import Batches, Lockstep
 
 PRISTINE: Final = Path(
     "harbor/tasks-docker/mls-bench__cv-sample-weighting/tests/meta/pristine"
@@ -136,11 +137,6 @@ class Trace:
     """The training positions its subset kept, in order."""
 
 
-def variant_script(variant: Upstream) -> Script:
-    """Type an imported variant as this task's script."""
-    return upstream.narrowed(variant, Script)
-
-
 def variants(root: Path, scratch: Path) -> dict[str, Script]:
     """Import the pristine script and each baseline's edit of it.
 
@@ -164,7 +160,8 @@ def variants(root: Path, scratch: Path) -> dict[str, Script]:
         for name in EDITED
     }
     return {
-        name: variant_script(s) for name, s in ({"uniform": pristine} | edited).items()
+        name: upstream.narrowed(s, Script)
+        for name, s in ({"uniform": pristine} | edited).items()
     }
 
 
@@ -272,9 +269,6 @@ def upstream_lockstep(
         afterwards; and the model's whole state after each update.
 
     """
-    settings = trace.main.settings
-    probes: list[Tensor] = []
-    states: list[dict[str, Tensor]] = []
     with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():
         model = upstream.tiny_model(
             cast(upstream.Upstream, cast(object, script)),
@@ -285,39 +279,26 @@ def upstream_lockstep(
         counts = torch.tensor(reference.LOCKSTEP_COUNTS)
         weight = script.compute_class_weights(counts, len(counts), dict(CONFIG))
         criterion = upstream.CriterionSpy(nn.CrossEntropyLoss(weight=weight))
-        optimizer = torch.optim.SGD(
-            model.parameters(),
-            lr=settings["lr"],
-            momentum=settings["momentum"],
-            weight_decay=settings["weight_decay"],
+        optimizer = upstream.sgd(model.parameters(), trace.main.settings)
+        probes, states = upstream.train_updates(
+            model,
+            lambda _, batch: script.train_epoch(
+                model,
+                batch,
+                criterion,
+                optimizer,
+                torch.device("cpu"),
+            ),
+            scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer,
+                T_max=vision_reference.EPOCHS,
+            ),
         )
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer,
-            T_max=vision_reference.EPOCHS,
-        )
-        for index in range(vision_reference.STEPS):
-            batch = [
-                (
-                    vision_reference.fixed_media(index),
-                    vision_reference.fixed_label(index),
-                ),
-            ]
-            script.train_epoch(model, batch, criterion, optimizer, torch.device("cpu"))
-            model.eval()
-            with torch.no_grad():
-                probes.append(
-                    vision_reference.model_logits(
-                        model,
-                        vision_reference.fixed_media(vision_reference.STEPS),
-                    ),
-                )
-            states.append({k: v.clone() for k, v in model.state_dict().items()})
-            scheduler.step()
     prefix = prefix or f"lockstep/{name}/"
     record = {
         f"{prefix}loss": torch.stack(criterion.losses),
         f"{prefix}logits": torch.stack(criterion.logits),
-        f"{prefix}probe": torch.stack(probes),
+        f"{prefix}probe": probes,
     }
     return record, states
 
@@ -342,15 +323,11 @@ def upstream_setting(
     setting = reference.SETTINGS[name]
     prefix = f"settings/{name}/"
     traces = {variant: trace_main(s, setting) for variant, s in scripts.items()}
-    pristine = traces["uniform"].main
     record = {
-        f"{prefix}schedule/lr": torch.tensor(pristine.rates, dtype=torch.float64),
-        f"{prefix}optimizer/settings": torch.tensor(
-            [pristine.settings[k] for k in vision_reference.HYPERPARAMETERS],
-            dtype=torch.float64,
-        ),
-        f"{prefix}counts": traces["uniform"].counts,
+        f"{prefix}{key}": value
+        for key, value in upstream.recipe(traces["uniform"].main).items()
     }
+    record[f"{prefix}counts"] = traces["uniform"].counts
     record |= {
         f"{prefix}weight/{variant}": trace.weight for variant, trace in traces.items()
     }
@@ -484,11 +461,7 @@ def upstream_record(
     record["counts/cifar100lt"] = trace.counts
     record["main/weight"] = trace.weight
     record |= subset
-    record["schedule/lr"] = torch.tensor(trace.main.rates, dtype=torch.float64)
-    record["optimizer/settings"] = torch.tensor(
-        [trace.main.settings[name] for name in vision_reference.HYPERPARAMETERS],
-        dtype=torch.float64,
-    )
+    record |= upstream.recipe(trace.main)
     record["draws/exp000"] = trace.main.draws
     record["best/accuracy"] = torch.tensor(trace.main.best, dtype=torch.float64)
     record |= reference.decode_indices(train_batches)
@@ -615,15 +588,14 @@ class _SyntheticSplit:
     ) -> None:
         del root, train, download
         self.media, label = reference.long_tail_split()
-        self.targets = from_plain(label.tolist(), list[int])
+        self.targets = cast(Sequence[int], label.tolist())
         self.transform = transform
 
     def __len__(self) -> int:
         return len(self.media)
 
     def __getitem__(self, index: int) -> tuple[Tensor, int]:
-        pixels = self.media[index].permute(1, 2, 0).contiguous().numpy()
-        return self.transform(Image.fromarray(pixels)), self.targets[index]
+        return self.transform(upstream.pil(self.media[index])), self.targets[index]
 
 
 # CIFAR-100 reads it as given; CIFAR-10 reads :class:`_LabelsOnly10` in place of

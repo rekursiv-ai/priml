@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from priml.baselines.clrs import probing
 from priml.baselines.clrs.probing import Probes, array, heap, mask_one
 from priml.baselines.clrs.specs import SPECS, Stage
 
@@ -247,7 +246,7 @@ def _partition_probe(
     probes.push(
         Stage.HINT,
         {
-            "pred_h": probing.array(np.copy(a_pos)),
+            "pred_h": array(np.copy(a_pos)),
             "p": mask_one(a_pos.item(p), n),
             "r": mask_one(a_pos.item(r), n),
             "i": mask_one(a_pos.item(i), n),

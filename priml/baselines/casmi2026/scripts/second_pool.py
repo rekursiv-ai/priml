@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
-from treekle import from_plain, json_loads
+from treekle import json_loads
 
 import numpy as np
 
@@ -204,12 +204,11 @@ def prepare_second_pool(
     ):
         raise ValueError("Provided mass rows differ from metadata.")
     masses = [
-        *from_plain(cast(object, first_mass.tolist()), list[float]),
+        *cast(Sequence[float], first_mass.tolist()),
         *(float(cast(np.float64, second_mass[row])) for row in bio_rows),
     ]
     seen = set(keys)
-    training = parquet.ParquetFile(input_path)
-    for batch in training.iter_batches(
+    for batch in parquet.ParquetFile(input_path).iter_batches(
         batch_size=256,
         columns=["inchikey14", "normalized_smiles"],
     ):
@@ -232,7 +231,7 @@ def prepare_second_pool(
     order = np.argsort(np.where(good, mass, 1e18), stable=True)[
         : int(cast(np.int64, good.sum()))
     ]
-    indices = from_plain(cast(object, order.tolist()), list[int])
+    indices = cast(Sequence[int], order.tolist())
     output_fp = np.lib.format.open_memmap(
         destination / "pool_fp.npy",
         mode="w+",

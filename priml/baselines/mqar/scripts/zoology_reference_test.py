@@ -354,9 +354,7 @@ def _check_updates(measured: dict[str, object]) -> None:
     metric = cast(dict[str, object], measured["metric"])
     preds = cast(Tensor, metric["preds"])
     assert preds.reshape(-1)[:3].tolist() == [2, -1, -1]
-    # Rows [2, -1], [-1, 2], [-1, -1], [1, -1] against [2, 2], [2, 2], [2, 2], [1, 1].
     assert metric["accuracy"] == (0.5 + 0.5 + 0.0 + 0.5) / 4
-    # The fake run's four epochs: from its rate down to exactly 0 at the fourth.
     schedule = cast(Tensor, measured["schedule"])
     assert schedule.dtype == torch.float64
     rates = [float(rate) for rate in schedule]
@@ -373,9 +371,7 @@ def _check_integration(measured: dict[str, object]) -> None:
         name: sum("valid/loss" in e for e in cast(list[dict[str, float]], r["logged"]))
         for name, r in runs.items()
     }
-    # The fake's accuracy is 0.5 per epoch: never above 0.99 in 3 epochs; above -1 at once.
     assert tests == {"full": 3, "stopped": 1}
-    # Their tiny data config gives two training batches an epoch.
     updates = {
         name: sum("train/loss" in e for e in cast(list[dict[str, float]], r["logged"]))
         for name, r in runs.items()
@@ -545,7 +541,7 @@ def test_the_call_site_walk_starts_at_its_own_frame(
     starts: list[types.FrameType | None] = []
     walk = partial(_walk_noting, starts, traceback.walk_stack)
     monkeypatch.setattr(traceback, "walk_stack", walk)
-    _ = zoology_reference._call_site()
+    zoology_reference._call_site()
     assert [start and start.f_code.co_filename for start in starts] == [
         zoology_reference.__file__,
     ]

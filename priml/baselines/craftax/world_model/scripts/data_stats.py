@@ -76,10 +76,18 @@ class IdleCounts:
     sleeping: int = 0
 
     def add(self, other: IdleCounts) -> None:
-        """Add ``other``'s counts to these."""
+        """Add ``other``'s counts to these.
+
+        Args:
+          other: The counts to add.
+
+        """
         for field in dataclasses.fields(self):
-            name = field.name
-            setattr(self, name, getattr(self, name) + getattr(other, name))
+            setattr(
+                self,
+                field.name,
+                getattr(self, field.name) + getattr(other, field.name),
+            )
 
     def shares(self) -> dict[str, PlainTree]:
         """Return the decision count and each measure's share of it."""

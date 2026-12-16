@@ -55,7 +55,7 @@ def test_scale_is_one_multiply_each_way() -> None:
 
 def test_scale_refuses_zero() -> None:
     with pytest.raises(ValueError, match="nonzero"):
-        _ = ScaleLatents.Config(scale=0.0).make()
+        ScaleLatents.Config(scale=0.0).make()
 
 
 @pytest.mark.parametrize("scale", [float("nan"), float("inf"), -float("inf")])
@@ -81,10 +81,9 @@ def test_elementwise_stats_follow_rae_order(tmp_path: Path) -> None:
     """``(z - mean) / sqrt(var + eps)`` and ``z * sqrt(var + eps) + mean``."""
     mean = torch.rand(3, 4, 5, generator=torch.Generator().manual_seed(1))
     var = torch.rand(3, 4, 5, generator=torch.Generator().manual_seed(2)) + 0.1
-    config = ElementwiseLatentStats.Config(
+    norm = ElementwiseLatentStats.Config(
         stats=_stats_file(tmp_path, mean=mean, var=var),
-    )
-    norm = config.make()
+    ).make()
     latent = _latent()
     assert torch.equal(norm.normalize(latent), (latent - mean) / torch.sqrt(var + 1e-5))
     assert torch.equal(norm.denormalize(latent), latent * torch.sqrt(var + 1e-5) + mean)
@@ -93,10 +92,9 @@ def test_elementwise_stats_follow_rae_order(tmp_path: Path) -> None:
 def test_elementwise_stats_skip_a_missing_mean(tmp_path: Path) -> None:
     """RAE's 256px statistics carry no mean; the reference subtracts 0, exactly."""
     var = torch.full((3, 4, 5), 4.0)
-    config = ElementwiseLatentStats.Config(
+    norm = ElementwiseLatentStats.Config(
         stats=_stats_file(tmp_path, mean=None, var=var),
-    )
-    norm = config.make()
+    ).make()
     latent = _latent()
     assert torch.equal(norm.normalize(latent), (latent - 0) / torch.sqrt(var + 1e-5))
     assert torch.equal(norm.denormalize(latent), latent * torch.sqrt(var + 1e-5) + 0)
@@ -112,14 +110,14 @@ def test_elementwise_stats_refuse_an_eps_outside_finite_nonnegatives(
         eps=eps,
     )
     with pytest.raises(ValueError, match="finite nonnegative eps"):
-        _ = config.make()
+        config.make()
 
 
 def test_elementwise_stats_refuse_a_missing_var(tmp_path: Path) -> None:
     """The reference's ``else 1`` fallback raises in ``torch.sqrt``; so does this."""
     config = ElementwiseLatentStats.Config(stats=_stats_file(tmp_path, mean=None))
     with pytest.raises(ValueError, match="needs a var"):
-        _ = config.make()
+        config.make()
 
 
 def test_channel_stats_follow_lightningdit_order(tmp_path: Path) -> None:
@@ -127,11 +125,10 @@ def test_channel_stats_follow_lightningdit_order(tmp_path: Path) -> None:
     # ``ChannelLatentStats`` refuses statistics not shaped [1, C, 1, 1].
     mean = torch.tensor([0.1, -0.2, 0.3]).view(1, 3, 1, 1)
     std = torch.tensor([0.08, 0.2, 0.13]).view(1, 3, 1, 1)
-    config = ChannelLatentStats.Config(
+    norm = ChannelLatentStats.Config(
         stats=_stats_file(tmp_path, mean=mean, std=std),
         multiplier=1.5,
-    )
-    norm = config.make()
+    ).make()
     latent = _latent()
     assert torch.equal(norm.normalize(latent), (latent - mean) / std * 1.5)
     assert torch.equal(norm.denormalize(latent), (latent * std) / 1.5 + mean)
@@ -157,7 +154,7 @@ def test_channel_stats_refuse_statistics_not_shaped_per_channel(
     """A bare ``[C]`` would broadcast against the width axis, not the channels."""
     config = ChannelLatentStats.Config(stats=_stats_file(tmp_path, mean=mean, std=std))
     with pytest.raises(ValueError, match=r"shape \[1, C, 1, 1\]"):
-        _ = config.make()
+        config.make()
 
 
 def _elementwise(tmp_path: Path) -> LatentNormalizer:
@@ -197,15 +194,15 @@ def test_statistics_copy_to_a_device_once(
     monkeypatch.setattr(Tensor, "to", counted)
     latent = _latent()
     for _ in range(3):
-        _ = norm.denormalize(norm.normalize(latent))
+        norm.denormalize(norm.normalize(latent))
     assert len(copies) == 2
 
 
 def test_statistics_files_are_required() -> None:
     with pytest.raises(ValueError, match="stats file"):
-        _ = ElementwiseLatentStats.Config().make()
+        ElementwiseLatentStats.Config().make()
     with pytest.raises(ValueError, match="stats file"):
-        _ = ChannelLatentStats.Config().make()
+        ChannelLatentStats.Config().make()
 
 
 if __name__ == "__main__":

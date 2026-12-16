@@ -4,15 +4,12 @@ from functools import partial
 from pathlib import Path
 from typing import Final, cast
 
-import math
-
 from configgle import PartialConfig
 
-import pytest
 import torch
 
 from priml.baselines.long_range_arena.data import VOCAB, BufferShuffle
-from priml.baselines.long_range_arena.data_test import _write_listops
+from priml.baselines.long_range_arena.data_test import write_listops
 from priml.baselines.long_range_arena.experiments import (
     ListOpsLoop,
     eval000,
@@ -132,7 +129,7 @@ def _tiny(tmp_path: Path) -> ListOpsLoop.Config:
     cfg.base_dir = tmp_path
     directory = tmp_path / str(cfg.dataset.working_dir).lstrip("/")
     directory.mkdir(parents=True)
-    _write_listops(directory)
+    write_listops(directory)
     return cfg
 
 
@@ -208,7 +205,7 @@ def _exp000_tiny(tmp_path: Path) -> ListOpsLoop.Config:
     runtime.device = "cpu"
     directory = tmp_path / str(cfg.dataset.working_dir).lstrip("/")
     directory.mkdir(parents=True)
-    _write_listops(directory, num_train=3, num_valid=2, num_test=2)
+    write_listops(directory, num_train=3, num_valid=2, num_test=2)
     return cfg
 
 
@@ -278,14 +275,12 @@ def test_the_exp000_golden_detects_reordered_token_ids(tmp_path: Path) -> None:
         assert_tensor_golden(_CWD / "testdata" / "exp000.pt", _exp000_record(cfg))
 
 
-@pytest.mark.parametrize("budget", [math.inf])
-def test_the_loop_derives_the_model_s_vocabulary_from_the_data(budget: float) -> None:
+def test_the_loop_derives_the_model_s_vocabulary_from_the_data() -> None:
     cfg = exp000()
     cfg.dataset.vocab = ["a", "b", "c"]
     cfg.step.model.max_seq_len = 9
     final = cfg.copy_tree().finalize()
     assert (final.step.model.vocab_size, final.dataset.max_length) == (5, 9)
-    del budget
 
 
 if __name__ == "__main__":

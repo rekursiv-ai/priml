@@ -9,7 +9,7 @@ forward per *active* expert, not per registered expert.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, field
 from functools import partial
 from math import inf
@@ -17,7 +17,6 @@ from typing import Literal, Protocol, Self, cast, override, runtime_checkable
 
 from configgle import Fig, Makeable, Makes
 from torch import Tensor, nn
-from treekle import from_plain
 
 import torch
 
@@ -31,6 +30,7 @@ from priml.model.custom_types import (
     TensorModule,
     propagate_attr,
 )
+from priml.model.linear import Linear
 from priml.model.swiglu import SwiGLU
 
 
@@ -105,13 +105,13 @@ class Router(nn.Module):
         norm_topk_prob: bool = False
         """Renormalize the top-k weights to sum to 1 after selection."""
 
+        proj_gate: Linear.Config = field(default_factory=Linear.Config)
+        """``channels_in -> num_experts`` logits; bias-free, torch's draw."""
+
         @override
         def finalize(self) -> Self:
-            if self.top_k < 1 or self.top_k > self.num_experts:
-                raise ValueError(
-                    f"top_k={self.top_k} must satisfy 1 <= top_k <= "
-                    f"num_experts={self.num_experts}.",
-                )
+            self.proj_gate.channels_in = self.channels_in
+            self.proj_gate.channels_out = self.num_experts
             return super().finalize()
 
     def __init__(
@@ -120,16 +120,21 @@ class Router(nn.Module):
         *,
         scoring_func: Literal["softmax", "sigmoid"],
     ) -> None:
+        if config.top_k < 1 or config.top_k > config.num_experts:
+            raise ValueError(
+                f"top_k={config.top_k} must satisfy 1 <= top_k <= "
+                f"num_experts={config.num_experts}.",
+            )
         super().__init__()
         self.num_experts = config.num_experts
         self.top_k = config.top_k
         self.norm_topk_prob = config.norm_topk_prob
         self.scoring_func: Literal["softmax", "sigmoid"] = scoring_func
-        self.gate = nn.Linear(config.channels_in, config.num_experts, bias=False)
+        self.gate = config.proj_gate.make()
 
     def reset_parameters(self) -> None:
         """Initialize every parameter in place."""
-        nn.init.kaiming_uniform_(self.gate.weight, a=5**0.5)
+        self.gate.reset_parameters()
 
     @override
     def forward(self, x: Tensor, **kwargs: object) -> tuple[Tensor, Tensor, Tensor]:
@@ -209,29 +214,25 @@ class SigmoidRouter(Router):
         topk_group: int = 1
         """Number of groups to keep when ``n_group > 1``."""
 
-        @override
-        def finalize(self) -> Self:
-            if self.num_experts % self.n_group != 0:
-                raise ValueError(
-                    f"num_experts={self.num_experts} must be divisible by "
-                    f"n_group={self.n_group}.",
-                )
-            if self.topk_group > self.n_group:
-                raise ValueError(
-                    f"topk_group={self.topk_group} > n_group={self.n_group}.",
-                )
-            if self.n_group > 1:
-                eligible = self.topk_group * (self.num_experts // self.n_group)
-                if self.top_k > eligible:
-                    raise ValueError(
-                        f"top_k={self.top_k} exceeds the {eligible} experts "
-                        f"eligible after grouped routing (topk_group="
-                        f"{self.topk_group} groups of "
-                        f"{self.num_experts // self.n_group}).",
-                    )
-            return super().finalize()
-
     def __init__(self, config: Config) -> None:
+        if config.num_experts % config.n_group != 0:
+            raise ValueError(
+                f"num_experts={config.num_experts} must be divisible by "
+                f"n_group={config.n_group}.",
+            )
+        if config.topk_group > config.n_group:
+            raise ValueError(
+                f"topk_group={config.topk_group} > n_group={config.n_group}.",
+            )
+        if config.n_group > 1:
+            eligible = config.topk_group * (config.num_experts // config.n_group)
+            if config.top_k > eligible:
+                raise ValueError(
+                    f"top_k={config.top_k} exceeds the {eligible} experts "
+                    f"eligible after grouped routing (topk_group="
+                    f"{config.topk_group} groups of "
+                    f"{config.num_experts // config.n_group}).",
+                )
         super().__init__(config, scoring_func="sigmoid")
         self.routed_scaling_factor = config.routed_scaling_factor
         self.n_group = config.n_group
@@ -428,8 +429,7 @@ class MoE(nn.Module):
 
         y = self._dispatch_routed(x_flat, weights, indices, rows, **kwargs)
         for shared in self.shared_experts:
-            shared_out = cast(Tensor, shared(x_flat, **kwargs))
-            y = y + shared_out
+            y = y + cast(Tensor, shared(x_flat, **kwargs))
         return y.reshape(*shape[:-1], self.channels_out)
 
     # Produces one expert forward per *active* expert (at most ``top_k * rows``,
@@ -460,19 +460,17 @@ class MoE(nn.Module):
             Callable[..., tuple[Tensor, Tensor]],
             torch.unique_consecutive,
         )
-        result = unique_consecutive(sorted_expert, return_counts=True)
-        active, counts = result
+        active, counts = unique_consecutive(sorted_expert, return_counts=True)
         offsets = torch.cumsum(counts, dim=0)
         starts = torch.cat([offsets.new_zeros(1), offsets[:-1]])
 
         y = x_flat.new_zeros(x_flat.shape[0], self.channels_out)
-        active_values = from_plain(active.tolist(), list[int])
-        starts_values = from_plain(starts.tolist(), list[int])
-        counts_values = from_plain(counts.tolist(), list[int])
+        active_values = cast(Sequence[int], active.tolist())
+        starts_values = cast(Sequence[int], starts.tolist())
+        counts_values = cast(Sequence[int], counts.tolist())
         for expert_index, expert_id in enumerate(active_values):
             start = starts_values[expert_index]
-            count = counts_values[expert_index]
-            end = start + count
+            end = start + counts_values[expert_index]
             tok_slice = sorted_tok[start:end]
             w_slice = sorted_w[start:end].unsqueeze(1)
             x_e = x_flat.index_select(0, tok_slice)

@@ -21,12 +21,8 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.baselines.mlsbench.dl.vision.model import (
-    BasicBlock,
-    NormFn,
-    built_activation,
-)
-from priml.model.custom_types import ActivationFn
+from priml.baselines.mlsbench.dl.vision.model import BasicBlock, NormFn
+from priml.math.custom_types import TensorFn
 from priml.model.swiglu import relu
 
 
@@ -59,7 +55,7 @@ class PreActivationBlock(nn.Module):
         stride: int = 1
         """Stride of the first convolution and of the projection shortcut."""
 
-        activation: ActivationFn = relu
+        activation: TensorFn = relu
         """Activation after each of the two normalizations."""
 
         norm: NormFn = nn.BatchNorm2d
@@ -96,7 +92,7 @@ class PreActivationBlock(nn.Module):
             bias=False,
         )
         self.scale = nn.Parameter(torch.tensor(config.scale))
-        self.act = built_activation(config.activation)
+        self.act = config.activation
         self.shortcut = (
             nn.Sequential(
                 nn.Conv2d(
@@ -208,17 +204,11 @@ class StochasticDepthBlock(BasicBlock):
             for block in copies:
                 block.num_layers = depth
 
-        @override
-        def finalize(self) -> Self:
-            if self.num_layers < 1:
-                raise ValueError(
-                    f"num_layers must be at least 1; got {self.num_layers}.",
-                )
-            if self.depth < 1:
-                raise ValueError(f"depth must be at least 1; got {self.depth}.")
-            return super().finalize()
-
     def __init__(self, config: Config) -> None:
+        if config.num_layers < 1:
+            raise ValueError(f"num_layers must be at least 1; got {config.num_layers}.")
+        if config.depth < 1:
+            raise ValueError(f"depth must be at least 1; got {config.depth}.")
         super().__init__(config)
         self.survival = 1.0 - (config.depth / config.num_layers) * (
             1.0 - config.survival_last

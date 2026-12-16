@@ -126,15 +126,15 @@ def test_tail_limit_and_exhausted_base() -> None:
 @pytest.mark.parametrize("limit", [0, -1])
 def test_every_ranking_entry_rejects_nonpositive_limit(limit: int) -> None:
     with pytest.raises(ValueError, match="limit"):
-        _ = merge([], [], [], [], slots=[], limit=limit)
+        merge([], [], [], [], slots=[], limit=limit)
     with pytest.raises(ValueError, match="limit"):
-        _ = promote([], [], [], [], slots=[], limit=limit)
+        promote([], [], [], [], slots=[], limit=limit)
     with pytest.raises(ValueError, match="window"):
-        _ = vote(window=limit).metric([], [], identity=identity)
+        vote(window=limit).metric([], [], identity=identity)
     with pytest.raises(ValueError, match="limit"):
-        _ = safe_extend([], [], identity=identity, limit=limit)
+        safe_extend([], [], identity=identity, limit=limit)
     with pytest.raises(ValueError, match="limit"):
-        _ = insert_engine_second([], [], key=identity, limit=limit)
+        insert_engine_second([], [], key=identity, limit=limit)
 
 
 def rerank(column: ScoreColumn, *, top_n: int = 9, min_covered: int = 2) -> list[int]:
@@ -153,7 +153,6 @@ def rerank(column: ScoreColumn, *, top_n: int = 9, min_covered: int = 2) -> list
 
 
 def test_reranking_permutes_only_covered_same_formula_groups() -> None:
-    # Group a reads 0, k2 and 5; group b reads k1 and 4; group d has no scores.
     covered: ScoreColumn = {
         "0": 0.0,
         "k2": 1.0,
@@ -162,8 +161,6 @@ def test_reranking_permutes_only_covered_same_formula_groups() -> None:
         "k1": 0.0,
         "4": 5.0,
     }
-    # Base z (1.09, -0.22, -0.87) plus twice z (-0.76, -0.38, 1.13) ranks 5, 0, 2;
-    # base z (1, 0, -1) plus twice (-0.71, 0.71, 0) ranks 4, 1, 6.
     assert rerank(covered) == [5, 4, 0, 3, 1, 2, 6, 7, 8]
     assert rerank(covered, top_n=5) == [2, 4, 0, 3, 1, 5, 6, 7, 8]
     assert rerank(covered, min_covered=3) == [5, 1, 0, 3, 4, 2, 6, 7, 8]
@@ -208,7 +205,6 @@ def test_scores_standardize_finite_values_and_admit_repeated_formulas() -> None:
     assert standardized([]) == []
     assert standardized([1.0, None, math.nan, math.inf]) == [0.0] * 4
     assert standardized([2.0, 2.0, None]) == [0.0] * 3
-    # The finite scores 0, 2 and 4 have mean 2 and sample deviation 2.
     assert standardized([0.0, None, 2.0, 4.0, math.nan, math.inf]) == [
         -1.0,
         0.0,
@@ -243,7 +239,7 @@ def test_guarded_z_centers_by_population_deviation_and_tolerates_a_flat_group() 
 
 def test_each_simulator_requires_one_weight() -> None:
     with pytest.raises(ValueError, match="one weight"):
-        _ = rerank_groups(
+        rerank_groups(
             [],
             [],
             [],
@@ -409,10 +405,7 @@ PREFUSION: Final = (
 )
 ENGINE: Final = ("NCC", "COC", "OCC")
 ORIGINAL: Final = ("OCC", "COC", "NCC", "OC(C)", "C(C)N")
-# Votes 0.35, 0.32, 0.317, 0.143 and 0.125 after the alias C(C)O collapses.
 UNRESCORED: Final = ("OCC", "COC", "NCC", "c1ccccc1", "OC(C)")
-# Within C2H6O, base z (0.70, 0.45, -1.15) plus z (-0.58, -0.58, 1.15) ranks OC(C)
-# above COC; half that weight cannot.
 RERANKED: Final = ("OCC", "OC(C)", "NCC", "c1ccccc1", "COC")
 
 
@@ -477,7 +470,6 @@ def test_final_policy_selects_its_branch_and_reranks_the_same_formula_trio(
         branch == "ice_fallback" and expected == RERANKED
     )
     assert not audit["fallback_changed_top1"]
-    # Engine 2 leads with NCC, which moves to rank two below the fused leader.
     final, inserted = insert_second(candidates, ENGINE, key=prepared.key, limit=25)
     assert inserted
     assert final[:2] == ["OCC", "NCC"]
@@ -703,7 +695,6 @@ def test_cleavage_levels_skip_unsplit_rings_and_cap_long_chains() -> None:
     )
     levels = fragment_levels(triangle, max_bonds=[100])
     assert levels is not None
-    # One cut leaves the ring whole; two cuts free one atom and the bonded pair.
     assert [level.tolist() for level in levels] == [
         [7.0],
         [],
@@ -714,7 +705,6 @@ def test_cleavage_levels_skip_unsplit_rings_and_cap_long_chains() -> None:
         bonds=np.column_stack((np.arange(101), np.arange(1, 102))),
         pieces=1,
     )
-    # 101 bonds exceed the 100-bond ceiling, so enumeration stops at one cut.
     levels = fragment_levels(chain, max_bonds=[100])
     assert levels is not None
     assert levels[1].tolist() == [14.0 * count for count in range(1, 102)]
@@ -736,7 +726,6 @@ def test_gap_credits_each_peak_by_its_least_cleaved_explanation(
             "invalid": None,
         },
     )
-    # The intact 18 and the one-cut 16 explain the first two peaks; 100 is unexplained.
     spectrum: GapSpectrum = {
         "mz": [18.0 + proton, 16.0 + proton, 100.0, math.nan],
         "it": [1.0, 1.0, 2.0, 5.0],
@@ -749,10 +738,8 @@ def test_gap_credits_each_peak_by_its_least_cleaved_explanation(
     assert halves.score([spectrum], candidates, graphs=graphs) == [0.375, None, 0.375]
     silent: GapSpectrum = {**spectrum, "it": [0.0, -1.0, 0.0, 0.0]}
     assert halves.score([silent], ["water"], graphs=graphs) == [0.0]
-    # The explained peaks alone credit (1 + 0.5) / 2; spectra average to 0.5625.
     explained: GapSpectrum = {**spectrum, "mz": spectrum["mz"][:2], "it": [1.0, 1.0]}
     assert halves.score([spectrum, explained], ["water"], graphs=graphs) == [0.5625]
-    # Weighting by m/z over the largest mass favours the fully explained heavier peak.
     heavy = FragmentGap.Config(level_weights=[0.5, 0.25], mz_power=1.0).make()
     (score,) = heavy.score([explained], ["water"], graphs=graphs)
     heavier, lighter = 18.0 + proton, 16.0 + proton
@@ -842,14 +829,14 @@ def test_carrier_fallbacks_invalid_configs_and_explicit_coverage() -> None:
             graphs=graphs,
         ) == [1.0, None, 1.0]
     with pytest.raises(KeyError, match=r"^'unstaged'$"):
-        _ = model.score([], ["unstaged"], graphs=graphs)
+        model.score([], ["unstaged"], graphs=graphs)
     for weights in (list[float](), [1.0, 1.0, 1.0, 1.0]):
         config.level_weights = weights
         with pytest.raises(ValueError, match=r"^level_weights must hold one, two"):
-            _ = config.make()
+            config.make()
     config.level_weights = [1.0, 1.0, 1.0]
     with pytest.raises(ValueError, match=r"^max_bonds needs one entry per level"):
-        _ = config.make()
+        config.make()
     config.level_weights = [1.0, 0.6]
     config.intensity_power = float("nan")
     invalid_weights: list[GapSpectrum] = [{**spectra[0], "it": [2.0]}]
@@ -882,7 +869,7 @@ def test_complete_prepared_rows_keep_first_duplicate_and_need_no_rdkit(
         ),
         tmp_path / "graphs.parquet",
     )
-    _ = (tmp_path / "manifest.json").write_text(
+    (tmp_path / "manifest.json").write_text(
         json_dumps({"format_version": 1, "rdkit": IDENTITY_RDKIT}),
     )
     table = GapGraphTable.Config(working_dir=tmp_path).make()
@@ -907,31 +894,31 @@ def test_complete_prepared_rows_keep_first_duplicate_and_need_no_rdkit(
     np.testing.assert_array_equal(levels[1], [1.0, 2.0])
     assert len(levels[2]) == 0
     with pytest.raises(KeyError, match=r"^'unstaged'$"):
-        _ = table.for_smiles("unstaged")
+        table.for_smiles("unstaged")
     for index in (-1, 3):
         with pytest.raises(IndexError, match=f"^{index}$"):
-            _ = table.row(index)
-    _ = (tmp_path / "manifest.json").write_text(
+            table.row(index)
+    (tmp_path / "manifest.json").write_text(
         json_dumps({"format_version": 2, "rdkit": IDENTITY_RDKIT}),
     )
     with pytest.raises(
         ValueError,
         match=r"^Gap graphs require format 1 and RDKit 2026\.03\.3\.$",
     ):
-        _ = GapGraphTable.Config(working_dir=tmp_path).make()
-    _ = (tmp_path / "manifest.json").write_text(
+        GapGraphTable.Config(working_dir=tmp_path).make()
+    (tmp_path / "manifest.json").write_text(
         json_dumps({"format_version": 1, "rdkit": SIMULATOR_RDKIT}),
     )
     with pytest.raises(
         ValueError,
         match=r"^Gap graphs require format 1 and RDKit 2026\.03\.3\.$",
     ):
-        _ = GapGraphTable.Config(working_dir=tmp_path).make()
-    _ = (tmp_path / "manifest.json").write_text(
+        GapGraphTable.Config(working_dir=tmp_path).make()
+    (tmp_path / "manifest.json").write_text(
         json_dumps({"format_version": 1, "rdkit": 20_260_303}),
     )
     with pytest.raises(ReadError):
-        _ = GapGraphTable.Config(working_dir=tmp_path).make()
+        GapGraphTable.Config(working_dir=tmp_path).make()
 
 
 @pytest.mark.parametrize(
@@ -962,11 +949,11 @@ def test_gap_reader_rejects_inconsistent_declared_graphs(
         ),
         tmp_path / "graphs.parquet",
     )
-    _ = (tmp_path / "manifest.json").write_text(
+    (tmp_path / "manifest.json").write_text(
         json_dumps({"format_version": 1, "rdkit": IDENTITY_RDKIT}),
     )
     with pytest.raises(ValueError, match=r"^Inconsistent prepared gap graph\.$"):
-        _ = GapGraphTable.Config(working_dir=tmp_path).make()
+        GapGraphTable.Config(working_dir=tmp_path).make()
 
 
 if __name__ == "__main__":

@@ -194,7 +194,6 @@ def _run(cfg: MqarLoop.Config) -> tuple[MqarLoop, list[float], list[dict[str, ob
 
 def test_every_epoch_ends_in_one_test_and_the_rate_anneals(tmp_path: Path) -> None:
     loop, losses, tests = _run(_tiny(tmp_path))
-    # Two batches per epoch, two epochs, one test after each.
     assert len(losses) == 4
     assert [sorted(t) for t in tests] == [["accuracy", "loss", "total_loss"]] * 2
     assert all(t["total_loss"] == t["loss"] for t in tests)

@@ -26,7 +26,6 @@ if TYPE_CHECKING:
     from priml.baselines.casmi2026.custom_types import IdentityRow
 
 
-_SCRIPTS: Final = _CWD
 _KEY: Final = "ABCDEFGHIJKLMNOPQRS"
 _ATOMS: Final = {
     "CCO": ("C", "C", "O", "H"),
@@ -79,7 +78,6 @@ class _Primitives:
         if text not in _ATOMS:
             return None
         self.parses[text] += 1
-        # The identity key is requested first; its re-parse for counting fails.
         if text == "flaky" and self.parses[text] == 2:
             return None
         return _Molecule(text)
@@ -279,9 +277,9 @@ def test_writer_keeps_every_row_duplicate_and_manifest(
     assert from_plain(manifest["generator"], dict[str, str]) == {
         path.name: hashlib.sha256(path.read_bytes()).hexdigest()
         for path in (
-            _SCRIPTS / "identity_data.py",
-            _SCRIPTS / "pubchem_data.py",
-            _SCRIPTS / "rdkit_backend.py",
+            _CWD / "identity_data.py",
+            _CWD / "pubchem_data.py",
+            _CWD / "rdkit_backend.py",
         )
     }
     with pytest.raises(FileExistsError):

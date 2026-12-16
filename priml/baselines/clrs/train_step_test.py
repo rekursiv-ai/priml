@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from configgle import Fig
@@ -30,9 +29,6 @@ if TYPE_CHECKING:
     from priml.baselines.clrs.probing import DataPoint
     from priml.baselines.clrs.samplers import Feedback
     from priml.loss.custom_types import LossOutput
-
-
-_CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 def _step() -> ClrsTrainStep:

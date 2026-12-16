@@ -1073,7 +1073,7 @@ def test_passthrough_collate_requires_exactly_one_item(
     batch: list[dict[str, object]],
 ) -> None:
     """Reject empty and multi-item DataLoader wrappers with the exact message."""
-    with pytest.raises(ValueError, match=r"^Expected len\(batch\) == 1\.$"):
+    with pytest.raises(ValueError, match=r"^DataPipeline needs batch_size 1, not"):
         _passthrough_collate(batch)
 
 

@@ -27,7 +27,6 @@ from priml.data.pipeline.batching import Batcher
 from priml.data.pipeline.dataset import DataPipeline
 from priml.math.schedules import cyclic
 from priml.metrics.topk import TopK
-from priml.runtime import SingleProcess
 from priml.train.train_loop import TrainLoop
 
 
@@ -88,8 +87,6 @@ def exp000() -> ImageNetTrainLoop:
 
     topk = cfg.metrics_eval["accuracy"] = TopK.Config()
     topk.k_values = [1, 5]
-
-    cfg.runtime = SingleProcess.Config()
     return cfg
 
 

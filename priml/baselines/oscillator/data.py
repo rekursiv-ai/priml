@@ -69,7 +69,10 @@ class Oscillator:
 
         """
         if state.ndim != 2 or state.shape[-1] != STATE_CHANNELS or steps <= 0:
-            raise ValueError("Expected position/velocity pairs and positive steps.")
+            raise ValueError(
+                "Need (trajectories, 2) position/velocity pairs and positive steps; "
+                f"got shape {tuple(state.shape)}, steps={steps}.",
+            )
         if not state.is_floating_point():
             raise ValueError("Initial states must be floating-point values.")
         substeps = self.config.substeps if substeps is None else substeps
@@ -175,7 +178,8 @@ class Windows:
                 or not values.is_floating_point()
             ):
                 raise ValueError(
-                    "Expected nonempty floating position/velocity windows.",
+                    "Windows must be nonempty floating (trajectories, time, 2) "
+                    f"tensors; got {values.dtype} {tuple(values.shape)}.",
                 )
         if self.media.shape[0] != self.label.shape[0]:
             raise ValueError("Histories and targets must pair by trajectory.")

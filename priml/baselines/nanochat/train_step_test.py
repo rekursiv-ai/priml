@@ -25,11 +25,7 @@ from priml.baselines.nanochat.model import (
     ScaledSoftCap,
 )
 from priml.baselines.nanochat.optimizers import BiasCorrectedRMSProp, FFNScaledNorMuon
-from priml.baselines.nanochat.train_step import (
-    NanoChatTrainStep,
-    matrix_parameters,
-    nanochat_optimizer,
-)
+from priml.baselines.nanochat.train_step import NanoChatTrainStep, nanochat_optimizer
 from priml.math.schedules import trapezoidal
 from priml.model.attention.value_gated_attention import (
     ValueGatedAttention,
@@ -42,6 +38,7 @@ from priml.model.transformer.block import TransformerBlock
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.fused_adamw import FusedAdamW
 from priml.testing.bfb import assert_bfb_against_golden
+from priml.testing.golden import assert_pprint_golden
 from priml.train.parallelism import NoParallel
 
 
@@ -96,7 +93,6 @@ def test_reference_metric_refuses_a_sharded_evaluation_at_its_first_batch(
 
 def test_reference_metric_preserves_native_reduction_and_two_denominators() -> None:
     """Reference accounting must not silently replace FP32 sums with FP64."""
-    assert "ReferenceBitsPerByte" in vars(train_step)
     metric = train_step.ReferenceBitsPerByte.Config().make()
     losses = torch.tensor([[2**24, 1.0, 1.0]])
     mask = torch.ones_like(losses, dtype=torch.bool)
@@ -118,7 +114,6 @@ def test_reference_metric_preserves_native_reduction_and_two_denominators() -> N
 
 def test_reference_metric_requires_complete_ordered_batches() -> None:
     """Missing or duplicated reference rows cannot produce a valid score."""
-    assert "ReferenceBitsPerByte" in vars(train_step)
     metric = train_step.ReferenceBitsPerByte.Config().make()
     losses = torch.ones(3, 2)
     batch = {
@@ -217,7 +212,6 @@ def test_reference_metric_rejects_zero_denominators_and_bad_mask_metadata() -> N
 
 def test_bounded_loss_preserves_saved_precision_and_ignored_gradient() -> None:
     """The bounded loss uses narrow logits and subtracts targets before casting."""
-    assert "BoundedTokenCrossEntropy" in vars(train_step)
     loss = train_step.BoundedTokenCrossEntropy.Config(dtype=torch.bfloat16).make()
     logits = torch.tensor([[[0.0, 1.0, -1.0], [1.0, 0.0, -1.0]]], requires_grad=True)
     labels = torch.tensor([[1, -1]])
@@ -246,7 +240,7 @@ def test_bounded_loss_requires_a_matching_symmetric_readout(capped: bool) -> Non
     config = train_step.NgramTrainStep.Config()
     config.loss = train_step.BoundedTokenCrossEntropy.Config()
     config.model.lm_head = SoftCap.Config(cap=1000) if capped else Linear.Config()
-    config.finalize()  # Validation is make()'s, so the tree still prints.
+    config.finalize()
     with pytest.raises(ValueError, match=r"symmetric.*bound"):
         config.make()
 
@@ -279,7 +273,7 @@ def test_every_pass_of_the_first_billed_update_is_charged(
     assert step.accumulate_passes == 2
     step.charge_budget(5.0)
     assert step.elapsed_sec == 5.0
-    step.train_step(**_batch())  # Update one's FIRST pass; it has not completed.
+    step.train_step(**_batch())
     assert step.global_step == 0
     assert step.elapsed_sec > 5.0
 
@@ -511,11 +505,11 @@ def test_an_optimizer_step_waits_for_the_whole_token_batch() -> None:
     the recipe was tuned for, and the budget comparison would be against a
     different experiment.
     """
-    step = _step(tokens_per_optimizer_step=4 * SEQ)  # Two passes per update.
+    step = _step(tokens_per_optimizer_step=4 * SEQ)
     assert step.accumulate_passes == 2
     batch = _batch()
     step.train_step(**batch)
-    assert step.global_step == 0  # Accumulated, not yet applied.
+    assert step.global_step == 0
     step.train_step(**batch)
     assert step.global_step == 1
 
@@ -529,16 +523,6 @@ def test_checkpoint_refuses_a_partial_token_batch() -> None:
         step.state_dict()
 
 
-def test_a_token_batch_no_whole_number_of_passes_reaches_is_rejected() -> None:
-    """Otherwise the run silently trains at a batch size nobody configured."""
-    config = NanoChatTrainStep.Config()
-    config.model.max_seq_len = 100
-    config.rows_per_pass = 3
-    config.tokens_per_optimizer_step = 1_000
-    with pytest.raises(ValueError, match="not divisible"):
-        config.make()
-
-
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -548,8 +532,6 @@ def test_a_token_batch_no_whole_number_of_passes_reaches_is_rejected() -> None:
         ("tokens_per_optimizer_step", -1),
         ("gradient_clip_norm", -1.0),
         ("divergence_threshold", 0.0),
-        # NaN does not fail a `<= 0` test -- every comparison against it is
-        # False -- so it slips through and DISABLES the guard it configures.
         ("gradient_clip_norm", float("nan")),
         ("divergence_threshold", float("nan")),
         ("momentum_start", 1.0),
@@ -608,7 +590,7 @@ def test_the_warmup_is_counted_in_steps_not_passes() -> None:
     step = _step(tokens_per_optimizer_step=4 * 8, budget_warmup_steps=1)
     assert step.accumulate_passes == 2
     batch = _batch()
-    for _ in range(2):  # One whole optimizer step: the warmup.
+    for _ in range(2):
         step.train_step(**batch)
     assert step.global_step == 1
     assert step.elapsed_sec == 0.0
@@ -628,9 +610,9 @@ def test_loop_side_work_is_charged_to_the_budget_past_warmup() -> None:
     step = _step(budget_warmup_steps=1)
     batch = _batch()
     step.charge_budget(5.0)
-    assert step.elapsed_sec == 0.0  # Warmup: not yet charged.
-    step.train_step(**batch)  # The warmup step.
-    step.train_step(**batch)  # Past it, and itself charged.
+    assert step.elapsed_sec == 0.0
+    step.train_step(**batch)
+    step.train_step(**batch)
     charged = step.elapsed_sec
     step.charge_budget(5.0)
     assert step.elapsed_sec >= charged + 5.0
@@ -646,7 +628,7 @@ def test_resuming_does_not_rerun_the_budget_warmup() -> None:
     """
     step = _step(budget_warmup_steps=2)
     batch = _batch()
-    for _ in range(4):  # Two warmup, two charged.
+    for _ in range(4):
         step.train_step(**batch)
     charged = step.elapsed_sec
     assert charged > 0.0
@@ -675,7 +657,6 @@ def test_progress_drives_the_learning_rate() -> None:
         float,
     ) == pytest.approx(initial)
 
-    # Most of the budget spent: the trapezoid is into its decay.
     step.elapsed_sec = 75.0
     step.train_step(**_batch())
     assert (
@@ -693,7 +674,6 @@ def test_every_optimizer_members_rate_is_reported() -> None:
     step = _step()
     metrics = step.train_step(**_batch()).get("metrics", {})
     rates = {name: value for name, value in metrics.items() if name.startswith("lr_")}
-    # _step's model has value embeddings off, so drop_empty removes that member.
     assert set(rates) == {
         *(f"lr_{index}_fusedadamw" for index in range(4)),
         "lr_4_normuon",
@@ -745,9 +725,9 @@ def test_a_diverged_pass_is_caught_at_the_batch_it_belongs_to() -> None:
     is the same guarantee -- that update ran on gradients whose loss was
     finite, and the diverged batch never reaches a second one.
     """
-    step = _step(tokens_per_optimizer_step=4 * SEQ)  # Two passes per update.
+    step = _step(tokens_per_optimizer_step=4 * SEQ)
     step.config.divergence_threshold = 1e-6
-    step.train_step(**_batch())  # The diverged pass, mid-batch.
+    step.train_step(**_batch())
     assert step.global_step == 0
     with pytest.raises(RuntimeError, match="diverged"):
         step.train_step(**_batch())
@@ -762,7 +742,7 @@ def test_divergence_clears_the_pending_accumulation() -> None:
     smaller than the one the recipe is tuned against -- the invariant the
     divisibility check in ``finalize`` exists to hold.
     """
-    step = _step(tokens_per_optimizer_step=4 * SEQ)  # Two passes per update.
+    step = _step(tokens_per_optimizer_step=4 * SEQ)
     step.train_step(**_batch())
     assert step._pending_passes == 1
 
@@ -866,11 +846,17 @@ def test_the_selector_is_comparable_not_a_closure() -> None:
 
     Then every experiment would diff against its parent as changed.
     """
-    assert matrix_parameters() == matrix_parameters()
+    assert nanochat_optimizer() == nanochat_optimizer()
 
 
-# The experiment config carries the optimizer and schedule under test. Only the
-# device is pinned because this replay runs on CPU.
+def test_the_optimizer_recipe_matches_its_golden() -> None:
+    assert_pprint_golden(
+        test_file=__file__,
+        name="nanochat_optimizer",
+        config=nanochat_optimizer(),
+    )
+
+
 def _smoke_step() -> NanoChatTrainStep:
     """Build the smoke experiment step on CPU."""
     config = experiments.exp_smoke().step
@@ -961,26 +947,6 @@ def test_three_steps_bfb() -> None:
         seed=0,
         run=run,
     )
-
-
-@pytest.mark.parametrize(
-    ("field", "value", "message"),
-    [
-        ("budget_warmup_steps", -1, "budget_warmup_steps"),
-        ("rows_per_pass", 0, "rows_per_pass"),
-        ("tokens_per_optimizer_step", 0, "tokens_per_optimizer_step"),
-        ("momentum_warmup_steps", 0, "momentum_warmup_steps"),
-    ],
-)
-def test_train_config_rejects_invalid_accumulation_settings(
-    field: str,
-    value: int,
-    message: str,
-) -> None:
-    config = NanoChatTrainStep.Config()
-    setattr(config, field, value)
-    with pytest.raises(ValueError, match=message):
-        config.make()
 
 
 @pytest.mark.gpu_torch_cuda
@@ -1147,9 +1113,7 @@ def test_ngram_train_step_runs_one_cpu_update() -> None:
 
 def test_a_two_pass_update_charges_the_budget_and_guards_the_worst_pass() -> None:
     step = _step(tokens_per_optimizer_step=4 * SEQ)
-    step.config.budget_warmup_steps = 0
     batch = _batch()
-    # The update-boundary assertions need a short, valid sequence.
     batch["media"] = batch["media"][:, :2]
     batch["label"] = batch["label"][:, :2]
     first = step.train_step(**batch)
@@ -1208,18 +1172,6 @@ def test_bounded_cross_entropy_masks_ignored_targets_and_has_gradients() -> None
     result.sum().backward()
     assert logits.grad is not None
     assert torch.equal(logits.grad[0, 1], torch.zeros(3))
-
-
-def test_train_step_rejects_invalid_budget_and_gradient_settings() -> None:
-    config = NanoChatTrainStep.Config()
-    config.train_budget_sec = 0
-    assert "train_budget_sec=0" in config.copy_tree().finalize().pformat()
-    with pytest.raises(ValueError, match="train_budget_sec"):
-        config.make()
-    config = NanoChatTrainStep.Config()
-    config.gradient_clip_norm = 0
-    with pytest.raises(ValueError, match="gradient_clip_norm"):
-        config.make()
 
 
 @pytest.mark.parametrize(

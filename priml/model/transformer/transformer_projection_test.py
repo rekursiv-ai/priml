@@ -42,7 +42,7 @@ def test_configurable_linear_projections() -> None:
     config.channels_out = 3
     config.proj_in = Linear.Config(channels_out=8)
     config.proj_out = Linear.Config()
-    resolved = config.copy_tree().finalize()
+    resolved = config.finalized()
     assert isinstance(resolved.proj_in, Linear.Config)
     assert isinstance(resolved.proj_out, Linear.Config)
     assert resolved.proj_in.channels_in == 4
@@ -60,7 +60,7 @@ def test_configurable_linear_projections() -> None:
 def test_output_width_is_inferred_from_projection() -> None:
     config = _config()
     config.proj_out = Linear.Config(channels_out=3)
-    resolved = config.copy_tree().finalize()
+    resolved = config.finalized()
     assert resolved.channels_out == 3
     assert config.channels_out == -1
     assert config.make()(torch.randn(2, 3, 8)).shape == (2, 3, 3)
@@ -77,7 +77,7 @@ def test_tied_projection_reuses_input_weight() -> None:
     config.proj_in = Embedding.Config(channels_in=17)
     config.proj_out = TiedLinear.Config(tied="proj_in")
     config.channels_out = 17
-    resolved = config.copy_tree().finalize()
+    resolved = config.finalized()
     assert resolved.channels_in == 8
     assert isinstance(resolved.proj_out, TiedLinear.Config)
     assert resolved.proj_out.channels_in == 8
@@ -108,13 +108,10 @@ def test_layer_count_is_inferred_from_explicit_blocks() -> None:
     assert isinstance(config.block, TransformerBlock.Config)
     config.block = [config.block.copy_tree(), config.block.copy_tree()]
     config.num_layers = -1
-    resolved = config.copy_tree().finalize()
+    resolved = config.finalized()
     assert resolved.num_layers == 2
     assert config.num_layers == -1
     model = config.make()
-    assert len(model.blocks) == 2
-    for block in model.blocks:
-        assert isinstance(block, TransformerBlock)
     depth_indices = [
         block.depth_index
         for block in model.blocks

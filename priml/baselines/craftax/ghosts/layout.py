@@ -112,16 +112,16 @@ class World:
       block: uint8 ``[9, 48, 48]``, each tile's block at the reset.
       item: uint8 ``[9, 48, 48]``, each tile's item at the reset.
       light: uint8 ``[9, 48, 48]``, each tile's light at the reset.
-      down_ladders: int64 ``[9, 2]``, each floor's down ladder (row, column).
-      up_ladders: int64 ``[9, 2]``, each floor's up ladder (row, column).
+      down_ladders: int ``[9, 2]``, each floor's down ladder (row, column).
+      up_ladders: int ``[9, 2]``, each floor's up ladder (row, column).
 
     """
 
     block: NDArray[np.uint8]
     item: NDArray[np.uint8]
     light: NDArray[np.uint8]
-    down_ladders: NDArray[np.int64]
-    up_ladders: NDArray[np.int64]
+    down_ladders: NDArray[np.integer]
+    up_ladders: NDArray[np.integer]
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)

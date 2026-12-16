@@ -8,6 +8,7 @@ shares with the port: the recipe and the split.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
+from unittest import mock
 
 import sys
 
@@ -24,19 +25,9 @@ from priml.testing.golden import read_tensors
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
     import pytest
-
-
-def returning[T](value: T) -> Callable[..., T]:
-    """Return a function that ignores its arguments and gives back ``value``."""
-
-    def call(*_arguments: object) -> T:
-        return value
-
-    return call
 
 
 class FakePort:
@@ -149,15 +140,13 @@ def test_capture_runs_every_harness_comparison_against_the_port(
         assert captured.sites[f"reference-{name}"] == {"randperm@harness:f": 1}
     report = captured.report
     drawn = [line for line in report if "generator was drawn" in line]
-    # Every edit of the stand-in holds a teacher; only the pristine method does not.
     assert drawn == [
         f"main/{name}: Python's or NumPy's generator was drawn" for name in variants[1:]
     ]
     assert (
-        f"main/pristine: port random call site {capture_reference.REQUIRED_PORT[0]}"
+        f"main/pristine: port: random call site {capture_reference.REQUIRED_PORT[0]}"
         " was never reached"
     ) in report
-    # The stand-in's edits hold one teacher, recorded after the student's states.
     states = {"pristine": len(reference.SCHEDULE)} | {
         name: len(reference.SCHEDULE) + 1 for name in variants[1:]
     }
@@ -260,45 +249,13 @@ def test_compare_main_reports_every_state_batch_and_teacher() -> None:
     ]
 
 
-def test_check_sites_names_each_unreached_site() -> None:
-    reached = {f"{site}:f": 1 for site in capture_reference.REQUIRED_PORT}
-    upstream = {f"{site}:f": 1 for site in capture_reference.REQUIRED_UPSTREAM}
-    assert capture_reference.check_sites("v", upstream, reached) == []
-    missing = capture_reference.check_sites("v", {}, reached)
-    assert len(missing) == len(capture_reference.REQUIRED_UPSTREAM)
-    assert missing[0].startswith("main/v: reference random call site")
-    site = capture_reference.REQUIRED_PORT[0]
-    unreached = reached | {f"{site}:f": 0, "elsewhere:g": 3}
-    assert capture_reference.check_sites("v", upstream, unreached) == [
-        f"main/v: port random call site {site} was never reached",
-    ]
-
-
-def test_main_prints_the_report_and_writes_nothing_when_something_differs(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-) -> None:
-    result = Captured(record={}, sites={}, report=["a differs"])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
-    out = tmp_path / "out"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["capture", "--root", str(tmp_path), "--out", str(out)],
-    )
-    assert capture_reference.main() == 1
-    assert capsys.readouterr().out == "a differs\n1 mismatches; nothing written.\n"
-    assert not out.exists()
-
-
 def test_main_writes_the_golden_when_every_comparison_is_exact(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
     result = Captured(record={"x": torch.arange(3)}, sites={}, report=[])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
+    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
     out = tmp_path / "out"
     monkeypatch.setattr(
         sys,

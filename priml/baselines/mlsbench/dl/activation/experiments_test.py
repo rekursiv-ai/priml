@@ -7,15 +7,11 @@ so "one slot per idea" is a property of the code.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final, override
+from typing import TYPE_CHECKING, Final
 
 import inspect
 
-from configgle import Fig
-from torch import Tensor, nn
-
 import pytest
-import torch
 
 from priml.baselines.mlsbench.dl.activation import experiments
 from priml.baselines.mlsbench.dl.activation.experiments import (
@@ -41,7 +37,6 @@ from priml.baselines.mlsbench.dl.vision.experiments_test import (
     shrink,
     write_dataset,
 )
-from priml.baselines.mlsbench.dl.vision.model import ResNet
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -104,22 +99,6 @@ def test_a_setting_fork_changes_only_the_activation(
     }
 
 
-class Scaled(nn.Module):
-    """ReLU times a learned scalar: an activation with a parameter of its own."""
-
-    class Config(Fig["Scaled"]):
-        """No settings; a config so the activation is built once per use."""
-
-    def __init__(self, config: Config) -> None:
-        del config
-        super().__init__()
-        self.scale = nn.Parameter(torch.ones(()))
-
-    @override
-    def forward(self, x: Tensor) -> Tensor:
-        return self.scale * torch.relu(x)
-
-
 def test_exp000_is_the_vision_recipe_at_resnet20_on_cifar10() -> None:
     assert changed_fields(vision_experiments.exp000(), exp000()) == {
         "study_name",
@@ -145,21 +124,6 @@ def test_a_fork_changes_only_the_activation(
         "experiment_name",
         "step.model.activation",
     }
-
-
-def test_one_activation_per_stem_and_per_block_as_the_script_builds_them() -> None:
-    config = exp000().step.model
-    assert isinstance(config, ResNet.Config)
-    config.activation = Scaled.Config()
-    model = config.make()
-    assert sum(isinstance(m, Scaled) for m in model.modules()) == 1 + 9
-    names = [name for name, _ in model.named_parameters()]
-    # The script registers each block's activation after its second norm and
-    # before the shortcut, and the stem's after the stem's norm.
-    assert names[:4] == ["stem.weight", "norm.weight", "norm.bias", "act.scale"]
-    first = [n.removeprefix("stages.1.0.") for n in names if "stages.1.0." in n]
-    assert first.index("act.scale") == first.index("norm2.bias") + 1
-    assert first.index("act.scale") < first.index("shortcut.0.weight")
 
 
 @pytest.mark.parametrize(

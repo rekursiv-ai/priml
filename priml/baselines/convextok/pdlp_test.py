@@ -11,15 +11,15 @@ that occur in them: a third of the fixture's columns, so the goldens stay small,
 both solves still restart at the 200 check and run past 210.
 """
 
+from __future__ import annotations
+
 from dataclasses import replace
-from pathlib import Path
-from typing import Final, cast, override
+from typing import TYPE_CHECKING, Final, override
 
 import inspect
 import math
 import re
 
-import numpy as np
 import pytest
 import torch
 
@@ -40,9 +40,13 @@ from priml.baselines.convextok.pdlp import (
 )
 from priml.baselines.convextok.program import LinearProgram
 from priml.baselines.convextok.scaling import ScaledProgram, scale_program
+from priml.baselines.convextok.testing import TESTDATA, npz, pdlp_program
 
 
-_CWD: Final[Path] = Path(__file__).resolve().parent
+if TYPE_CHECKING:
+    import numpy as np
+
+
 # Measured on this LP: iterates within 7e-15 of cuOpt's (relative to their largest
 # entry) at every check; the bound leaves room for other devices' reduction orders.
 _ITERATE_TOLERANCE: Final = 1e-12
@@ -53,8 +57,8 @@ _ITERATE_TOLERANCE: Final = 1e-12
 def test_iterates_match_cuopt_at_checks(presolve: int, check: int) -> None:
     config = Pdlp.Config()
     config.iteration_limit = check
-    result = config.make()(_program(presolve))
-    with _npz("cuopt_warmstart.npz") as golden:
+    result = config.make()(pdlp_program(presolve))
+    with npz(TESTDATA / "cuopt_warmstart.npz") as golden:
         tag = f"presolve{presolve}_{check}"
         assert result.iterations == check
         _assert_near(result.current_primal, golden[f"{tag}_current_primal_solution"])
@@ -74,9 +78,9 @@ def test_first_restart_updates_the_primal_weight_as_cuopt(
 ) -> None:
     config = Pdlp.Config()
     config.iteration_limit = 20
-    assert config.make()(_program(presolve)).primal_weight == 1.0
+    assert config.make()(pdlp_program(presolve)).primal_weight == 1.0
     config.iteration_limit = 210
-    assert config.make()(_program(presolve)).primal_weight == pytest.approx(
+    assert config.make()(pdlp_program(presolve)).primal_weight == pytest.approx(
         weight,
         rel=_ITERATE_TOLERANCE,
     )
@@ -84,10 +88,10 @@ def test_first_restart_updates_the_primal_weight_as_cuopt(
 
 @pytest.mark.parametrize(("presolve", "iterations"), [(0, 250), (2, 230)])
 def test_stops_at_cuopt_iteration(presolve: int, iterations: int) -> None:
-    result = Pdlp.Config().make()(_program(presolve))
+    result = Pdlp.Config().make()(pdlp_program(presolve))
     assert result.optimal
     assert result.iterations == iterations
-    with _npz("cuopt_warmstart.npz") as golden:
+    with npz(TESTDATA / "cuopt_warmstart.npz") as golden:
         _assert_near(
             result.current_primal,
             golden[f"presolve{presolve}_final_current_primal_solution"],
@@ -99,7 +103,7 @@ def test_stops_at_cuopt_iteration(presolve: int, iterations: int) -> None:
 def test_iteration_limit_stops_unconverged() -> None:
     config = Pdlp.Config()
     config.iteration_limit = 10
-    result = config.make()(_program(0))
+    result = config.make()(pdlp_program(0))
     assert not result.optimal
 
 
@@ -367,13 +371,13 @@ def test_check_interval_changes_at_each_decade() -> None:
 
 
 def test_iterate_scaling_round_trips() -> None:
-    scaled = scale_program(_program(0))
-    primal = torch.linspace(0.2, 0.7, _program(0).num_columns, dtype=torch.float64)
-    dual = torch.linspace(0.3, -0.4, _program(0).num_rows, dtype=torch.float64)
+    scaled = scale_program(pdlp_program(0))
+    primal = torch.linspace(0.2, 0.7, pdlp_program(0).num_columns, dtype=torch.float64)
+    dual = torch.linspace(0.3, -0.4, pdlp_program(0).num_rows, dtype=torch.float64)
     reduced_cost = torch.linspace(
         0.6,
         -0.1,
-        _program(0).num_columns,
+        pdlp_program(0).num_columns,
         dtype=torch.float64,
     )
 
@@ -723,34 +727,6 @@ def _small_program() -> LinearProgram:
     )
 
 
-def _program(presolve: int) -> LinearProgram:
-    """Load the LP as built (``presolve=0``) or as PSLP reduces it (``presolve=2``)."""
-    prefix = "presolved" if presolve else "original"
-    with _npz("pdlp_program.npz") as program:
-
-        def tensor(field: str) -> torch.Tensor:
-            return torch.from_numpy(program[f"{prefix}_{field}"])
-
-        return LinearProgram(
-            crow_indices=tensor("crow_indices"),
-            col_indices=tensor("col_indices"),
-            values=tensor("values"),
-            num_columns=len(tensor("objective")),
-            row_lower=tensor("row_lower"),
-            row_upper=tensor("row_upper"),
-            objective=tensor("objective"),
-            lower=tensor("lower"),
-            upper=tensor("upper"),
-            objective_offset=float(tensor("objective_offset")),
-        )
-
-
-def _npz(name: str) -> np.lib.npyio.NpzFile:
-    loaded = cast(object, np.load(_CWD / "testdata" / name))
-    assert isinstance(loaded, np.lib.npyio.NpzFile)
-    return loaded
-
-
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
@@ -785,18 +761,27 @@ def test_unit_restart_period_decides_a_restart_every_iteration() -> None:
 
 
 def test_the_default_solve_is_bounded() -> None:
-    # Nothing but the limit ends a solve of an infeasible program, so an
-    # unbounded default would spin forever on one.
-    limit = Pdlp.Config().iteration_limit
-    assert limit >= 0
+    assert Pdlp.Config().iteration_limit >= 0
 
 
 def test_an_infeasible_program_stops_unconverged_at_the_limit() -> None:
-    # One column pinned to 1 by its first row and to 2 by its second.
     config = Pdlp.Config()
     config.iteration_limit = 30
 
-    result = config.make()(_infeasible_program())
+    # One column pinned to 1 by its first row and to 2 by its second.
+    result = config.make()(
+        LinearProgram(
+            crow_indices=torch.tensor([0, 1, 2]),
+            col_indices=torch.tensor([0, 0]),
+            values=torch.ones(2, dtype=torch.float64),
+            num_columns=1,
+            row_lower=torch.tensor([1.0, 2.0], dtype=torch.float64),
+            row_upper=torch.tensor([1.0, 2.0], dtype=torch.float64),
+            objective=torch.zeros(1, dtype=torch.float64),
+            lower=torch.zeros(1, dtype=torch.float64),
+            upper=torch.full((1,), 3.0, dtype=torch.float64),
+        ),
+    )
 
     assert not result.optimal
     assert result.iterations == 30
@@ -823,20 +808,6 @@ def test_a_zero_constraint_matrix_solves() -> None:
         torch.tensor([0.0, 1.0, 0.0], dtype=torch.float64),
         rtol=0.0,
         atol=1e-4,
-    )
-
-
-def _infeasible_program() -> LinearProgram:
-    return LinearProgram(
-        crow_indices=torch.tensor([0, 1, 2]),
-        col_indices=torch.tensor([0, 0]),
-        values=torch.ones(2, dtype=torch.float64),
-        num_columns=1,
-        row_lower=torch.tensor([1.0, 2.0], dtype=torch.float64),
-        row_upper=torch.tensor([1.0, 2.0], dtype=torch.float64),
-        objective=torch.zeros(1, dtype=torch.float64),
-        lower=torch.zeros(1, dtype=torch.float64),
-        upper=torch.full((1,), 3.0, dtype=torch.float64),
     )
 
 

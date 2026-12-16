@@ -185,6 +185,7 @@ def test_exp000_mirrors_the_annealed_baseline() -> None:
 
 
 def test_exp001_adds_only_the_2d_position_tables() -> None:
+    assert experiments.exp001().step.model.pos2d_grid_shape == (0, 0)
     assert_rung_delta(
         experiments.exp000(),
         experiments.exp001(),
@@ -319,7 +320,10 @@ def test_exp009_refuses_a_parent_without_a_seed(
     parent = experiments.exp006()
     parent.seed = None
     monkeypatch.setattr(experiments, "exp006", partial(_returning, parent))
-    with pytest.raises(ValueError, match=r"Expected cfg\.seed is not None"):
+    with pytest.raises(
+        ValueError,
+        match=r"exp006 must set a seed; exp009 derives its hypothesis seed",
+    ):
         experiments.exp009()
 
 
@@ -478,7 +482,6 @@ def test_every_consumer_reads_the_checkpoint_its_producer_writes(
         resolve_working_dir(tmp_path, str(path))
         for path in staircase.verifier_checkpoints
     ) == tuple(committee._verifier_checkpoint_path(seed) for seed in range(3))
-    # The pipeline's stages read the boundary checkpoints its generator writes.
     final = committee._checkpoint_path(19_500)
     assert final == (
         tmp_path / "runs/sudoku/exp008_generator/checkpoints/step_00019500.pt"

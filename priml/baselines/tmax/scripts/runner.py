@@ -413,9 +413,8 @@ def load_upstream_api(
 
     """
     checkout = upstream.verify_checkout(root)
-    policy = (runtime_policy or RayRuntimePolicy()).env_vars()
-    os.environ.update(policy)
-    path = str(upstream.open_instruct(checkout))
+    os.environ.update((runtime_policy or RayRuntimePolicy()).env_vars())
+    path = str(checkout / upstream.OPEN_INSTRUCT)
     if path not in sys.path:
         sys.path.insert(0, path)
 
@@ -646,13 +645,13 @@ def serialize_rollout_records(
       ValueError: Scores or logprobs are missing, or fields are misaligned.
 
     """
-    queries: list[Sequence[int]] = list(batch.queries)
-    responses: list[Sequence[int]] = list(result.responses)
-    finishes: list[str] = list(result.finish_reasons)
-    masks: list[Sequence[int]] = list(result.masks)
+    queries = list(batch.queries)
+    responses = list(result.responses)
+    finishes = list(result.finish_reasons)
+    masks = list(result.masks)
     if batch.scores is None:
         raise ValueError("TMax rollout collection returned no reward scores.")
-    scores: list[float] = list(batch.scores)
+    scores = list(batch.scores)
     logprobs = result.logprobs
     if logprobs is None:
         raise ValueError(

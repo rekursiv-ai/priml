@@ -22,8 +22,7 @@ from priml.testing.devices import assert_forward_placed
 
 
 def test_timestep_embedder_features_and_forward() -> None:
-    config = TimestepEmbedder.Config(4, channels_frequency=6, max_period=100.0)
-    embedder = config.make()
+    embedder = TimestepEmbedder.Config(4, channels_frequency=6, max_period=100.0).make()
     times = torch.tensor([0.25, 0.75])
     features = embedder.frequencies(times)
     assert features.shape == (2, 6)
@@ -43,12 +42,11 @@ def test_timestep_embedder_traces_and_places_its_forward() -> None:
 
 
 def test_timestep_embedder_accepts_custom_activation() -> None:
-    config = TimestepEmbedder.Config(
+    embedder = TimestepEmbedder.Config(
         4,
         channels_frequency=6,
         activation=InlineConfig(torch.nn.ReLU),
-    )
-    embedder = config.make()
+    ).make()
     first = embedder.mlp[0]
     activation = embedder.mlp[1]
     second = embedder.mlp[2]
@@ -67,7 +65,6 @@ def test_token_drop_uses_device_and_strict_probability_boundary(
     def fixed_random(size: int, *, device: torch.device) -> torch.Tensor:
         if device.type == "cpu":
             assert size == 3
-            assert device.type == "cpu"
         return torch.full((size,), 0.5, device=device)
 
     monkeypatch.setattr(torch, "rand", fixed_random)
@@ -80,7 +77,7 @@ def test_token_drop_uses_device_and_strict_probability_boundary(
 @pytest.mark.parametrize("dropout", [math.nan, -0.1, 1.0])
 def test_label_embedder_rejects_invalid_dropout(dropout: float) -> None:
     with pytest.raises(ValueError, match="dropout"):
-        LabelEmbedder.Config(5, 4, dropout=dropout).finalize()
+        LabelEmbedder.Config(5, 4, dropout=dropout).make()
 
 
 def test_label_embedder_forced_and_training_drop_paths() -> None:
@@ -254,13 +251,12 @@ def test_sigmoid_residual_gate_starts_open_with_one_square_projection() -> None:
 
 
 def test_category_slot_film_composes_slots_and_resets_semantic_tables() -> None:
-    config = CategorySlotFiLM.Config(
+    module = CategorySlotFiLM.Config(
         num_categories=3,
         num_augmentations=2,
         num_slots=2,
         channels_out=6,
-    )
-    module = config.make()
+    ).make()
     category = torch.tensor([0, 2, 1])
     augmentation = torch.tensor([1, 0, 1])
     permutation = torch.tensor([[1, 0], [0, 1], [1, 0]])

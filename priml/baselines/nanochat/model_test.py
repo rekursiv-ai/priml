@@ -54,22 +54,22 @@ if TYPE_CHECKING:
 _CWD: Final[Path] = Path(__file__).resolve().parent
 VOCAB: Final = 5
 SEQ: Final = 3
-GOLDEN_VOCAB: Final = 3
-GOLDEN_SEQ: Final = 2
+GOLDEN_VOCAB: Final = 5
+GOLDEN_SEQ: Final = 3
 
 
 def _config(**overrides: object) -> NanoChatLM.Config:
+    """Three heads of 4 over batch 2, sequence 3, vocabulary 5."""
     config = NanoChatLM.Config()
     config.vocab_size = VOCAB
     config.max_seq_len = SEQ
-    config.channels_in = 4
+    config.channels_in = 12
     config.num_layers = 1
-    long_attn = config.template.attn
-    assert isinstance(long_attn, ValueGatedAttention.Config)
-    long_attn.window_pattern = "L"
-    assert isinstance(config.template.attn, ValueGatedAttention.Config)
-    config.template.attn.channels_head = 2
-    config.template.attn.gate_channels = 2
+    attention = config.template.attn
+    assert isinstance(attention, ValueGatedAttention.Config)
+    attention.window_pattern = "L"
+    attention.channels_head = 4
+    attention.gate_channels = 2
     for name, value in overrides.items():
         setattr(config, name, value)
     return config
@@ -106,17 +106,6 @@ def _memory_config(
     return config
 
 
-# Every output projection is zero-initialized -- that is the recipe, so a fresh block is
-# the identity on its residual stream. A test of MIXING (causality, windowing) would
-# therefore pass on a model that never attends at all, so the weights are randomized
-# before asking.
-def _mixing_model(**overrides: object) -> NanoChatLM:
-    """Return a model whose blocks actually mix positions."""
-    model = _model(**overrides)
-    randomize_parameters(model, seed=1, std=0.5)
-    return model
-
-
 def _tokens() -> Tensor:
     return weyl_randint(0, VOCAB, (2, SEQ))
 
@@ -139,7 +128,6 @@ def test_logits_are_bounded_by_the_softcap() -> None:
     inner = head.inner
     assert isinstance(inner, nn.Linear)
     with torch.no_grad():
-        # Drive the head hard enough that an uncapped model would exceed it.
         inner.weight.mul_(1e3)
         logits = model(_tokens())
     assert float(logits.abs().max()) <= head.cap
@@ -151,13 +139,16 @@ def test_attention_is_causal() -> None:
     Changing a suffix token and watching an EARLIER position's logits is the
     direct check; a shape or mask error that leaks the future fails here.
     """
-    model = _mixing_model()
+    model = _model()
+    # Every output projection is zero-initialized -- that is the recipe, so a
+    # fresh block is the identity on its residual stream and this test would pass
+    # on a model that never attends at all.
+    randomize_parameters(model, seed=1, std=0.5)
     tokens = _tokens()
     perturbed = tokens.clone()
     perturbed[:, -1] = (perturbed[:, -1] + 1) % VOCAB
     with torch.no_grad():
         before, after = model(tokens), model(perturbed)
-    # The last position legitimately changes; every earlier one must not.
     assert not torch.equal(before[:, -1], after[:, -1])
     assert torch.equal(before[:, :-1], after[:, :-1])
 
@@ -194,8 +185,6 @@ def test_a_window_hides_distant_positions() -> None:
             after = attention(perturbed, cos_sin=cos_sin)[:, -1]
         return not torch.equal(before, after)
 
-    # Position 0 is two steps back from the last query: inside a full window,
-    # outside a one-step window.
     assert moved(window=-1)
     assert not moved(window=1)
 
@@ -264,7 +253,7 @@ def test_layers_disagreeing_on_head_shape_are_rejected() -> None:
     template.num_heads = 2
 
     blocks: list[HasAttention] = []
-    for num_heads in (2, 4):  # 2 * 8 = 16 inner, against 4 * 8 = 32.
+    for num_heads in (2, 4):
         block = config.template.copy_tree()
         attention = block.attn
         assert isinstance(attention, ValueGatedAttention.Config)
@@ -276,7 +265,7 @@ def test_layers_disagreeing_on_head_shape_are_rejected() -> None:
     message = (
         "every block must declare the same attention head geometry, since "
         "the value embeddings and rotary factors are shared across layers; "
-        "got (channels_head, num_heads * channels_head) of [(2, 4), (2, 8)]."
+        "got (channels_head, num_heads * channels_head) of [(4, 8), (4, 16)]."
     )
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         config.make()
@@ -292,7 +281,7 @@ def test_an_invalid_stack_still_prints_its_finalized_tree() -> None:
     final = config.copy_tree().finalize()
     assert isinstance(final.block, list)
     assert final.mix.num_layers == 2
-    assert final.rope.channels_head == 2
+    assert final.rope.channels_head == 4
     with pytest.raises(ValueError, match="value_embedding_stride"):
         config.make()
 
@@ -684,8 +673,9 @@ def test_finalize_gives_each_block_its_width_and_depth_and_finalizes_it_once() -
     blocks = [_StackBlock(), _StackBlock()]
     config.block = blocks
     config.finalize()
-    for layer, block in enumerate(blocks):
-        assert (block.channels_in, block.channels_out) == (4, 4)
+    assert isinstance(config.block, list)
+    for layer, block in enumerate(config.block):
+        assert (block.channels_in, block.channels_out) == (12, 12)
         assert block.depth_index == ((layer, 2),)
         assert block.finalize_calls == 1
 
@@ -835,16 +825,13 @@ def test_the_shipped_experiments_forward_bfb() -> None:
         assert isinstance(model, NanoChatLM.Config)
         model.vocab_size = GOLDEN_VOCAB
         model.max_seq_len = GOLDEN_SEQ
-        model.channels_in = 4
+        model.channels_in = 12
         model.num_layers = 1
         attention = model.template.attn
         assert isinstance(attention, ValueGatedAttention.Config)
-        attention.channels_head = 2
-        attention.gate_channels = 4
+        attention.channels_head = 4
+        attention.gate_channels = 12
         return model
-
-    def build() -> nn.Module:
-        return _model().make()
 
     def run(module: nn.Module, tokens: Tensor) -> Tensor:
         assert isinstance(module, NanoChatLM)
@@ -857,7 +844,7 @@ def test_the_shipped_experiments_forward_bfb() -> None:
     assert_bfb_against_golden(
         golden_dir=_CWD / "testdata",
         golden_name="exp_smoke_forward",
-        build_module=build,
+        build_module=lambda: _model().make(),
         build_input=build_input,
         seed=0,
         run=run,
@@ -1033,16 +1020,7 @@ def test_source_reuse_transformer_places_its_tensors_and_traces() -> None:
 
 
 def test_source_reuse_transformer_reads_attention_from_the_saved_source() -> None:
-    config = SourceReuseTransformerBlock.Config()
-    config.channels_in = 4
-    config.attn = Linear.Config(4, 4)
-    config.ffn = Identity.Config()
-    config.norm1 = Identity.Config()
-    config.norm2 = Identity.Config()
-    block = config.make()
-    assert isinstance(block.attn, Linear)
-    with torch.no_grad():
-        block.attn.weight.copy_(2 * torch.eye(4))
+    block = _source_reuse_block(prenorm=True)
     current = torch.ones(3, 2, 4, requires_grad=True)
     source = torch.full((3, 2, 4), 3.0, requires_grad=True)
     output = block(current, attention_source=source)
@@ -1164,7 +1142,7 @@ def test_the_template_of_a_per_layer_list_is_refused() -> None:
     [
         ("vocab_size", 0, "vocab_size must be positive; got 0."),
         ("max_seq_len", 1, "max_seq_len must be at least two; got 1."),
-        ("num_layers", 0, "num_layers and channels_in must be positive; got 0 and 4."),
+        ("num_layers", 0, "num_layers and channels_in must be positive; got 0 and 12."),
         ("channels_in", 0, "num_layers and channels_in must be positive; got 1 and 0."),
     ],
 )
@@ -1226,7 +1204,6 @@ def _source_reuse_block(*, prenorm: bool) -> SourceReuseTransformerBlock:
 
 def test_source_reuse_block_without_a_source_attends_to_its_input() -> None:
     current = torch.ones(3, 2, 4)
-    # `x` + 2x, then that sum doubled by the identity feed-forward.
     torch.testing.assert_close(
         _source_reuse_block(prenorm=True)(current),
         torch.full_like(current, 6.0),
@@ -1235,7 +1212,7 @@ def test_source_reuse_block_without_a_source_attends_to_its_input() -> None:
 
 def test_source_reuse_block_requires_prenorm_for_a_source() -> None:
     current = torch.ones(3, 2, 4)
-    with pytest.raises(ValueError, match=r"^Expected self\.prenorm\.$"):
+    with pytest.raises(ValueError, match=r"through norm1: prenorm only\.$"):
         _source_reuse_block(prenorm=False)(current, attention_source=current)
 
 

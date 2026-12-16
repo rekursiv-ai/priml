@@ -80,13 +80,18 @@ def prepare_intrinsic(input_path: Path, *, output: Path, version: str) -> None:
 
     """
     chemistry = IntrinsicChemistry(version)
-    values = from_plain(
-        parquet.read_table(input_path).column("smiles").to_pylist(),
-        list[str | None],
-    )
-    smiles = [value for value in dict.fromkeys(values) if value is not None]
+    smiles = [
+        value
+        for value in dict.fromkeys(
+            from_plain(
+                parquet.read_table(input_path).column("smiles").to_pylist(),
+                list[str | None],
+            ),
+        )
+        if value is not None
+    ]
     destination = validated_output_path(output, protected=[input_path])
-    destination.mkdir(parents=True, exist_ok=False)
+    destination.mkdir(parents=True)
     records = np.lib.format.open_memmap(
         destination / "records.npy",
         mode="w+",
@@ -106,27 +111,29 @@ def prepare_intrinsic(input_path: Path, *, output: Path, version: str) -> None:
         Table.from_pydict({"smiles": smiles}),
         destination / "molecules.parquet",
     )
-    _ = (destination / "record_names.txt").write_text("\n".join(record_fields()) + "\n")
-    _ = (destination / "capability_names.txt").write_text(
+    (destination / "record_names.txt").write_text("\n".join(record_fields()) + "\n")
+    (destination / "capability_names.txt").write_text(
         "\n".join(name for name, _ in capability_rules()) + "\n",
     )
-    manifest: dict[str, object] = {
-        "format_version": 1,
-        "rdkit": chemistry.version,
-        "numpy": np.__version__,
-        "rows": len(smiles),
-        "record_fields": list(record_fields()),
-        "capability_fields": [name for name, _ in capability_rules()],
-        "inputs": input_digests([input_path]),
-        "generator": source_digests(
-            (
-                _THIS,
-                _THIS.with_name("rdkit_backend.py"),
-                _THIS.parent.parent / "fragnet.py",
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "rdkit": chemistry.version,
+            "numpy": np.__version__,
+            "rows": len(smiles),
+            "record_fields": list(record_fields()),
+            "capability_fields": [name for name, _ in capability_rules()],
+            "inputs": input_digests([input_path]),
+            "generator": source_digests(
+                (
+                    _THIS,
+                    _THIS.with_name("rdkit_backend.py"),
+                    _THIS.parent.parent / "fragnet.py",
+                ),
             ),
-        ),
-    }
-    write_manifest(destination, manifest)
+        },
+    )
 
 
 class IntrinsicChemistry:

@@ -10,15 +10,19 @@ https://github.com/Imbernoulli/MLS-Bench/blob/80cf5c5cc8f70fb1b09f185e59ebf5eca0
 
 from __future__ import annotations
 
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Final
+from unittest import mock
 
 import sys
 
 import numpy as np
 import torch
 
-from priml.baselines.mlsbench.dl.vision import reference as vision_reference
+from priml.baselines.mlsbench.dl.vision import (
+    reference as vision_reference,
+    upstream as vision_upstream,
+)
 from priml.baselines.mlsbench.tl.backdoor_defense import reference, upstream
 
 
@@ -302,8 +306,14 @@ def test_each_variant_imports_the_driver_with_its_own_defense(tmp_path: Path) ->
     variants = scripts(tmp_path)
     assert list(variants) == list(reference.VARIANTS)
     features, logits, labels = reference.defense_inputs()
-    pristine = upstream.driver(variants["pristine"]).BackdoorDefense()
-    edited = upstream.driver(variants["zscore_outlier"]).BackdoorDefense()
+    pristine = vision_upstream.narrowed(
+        variants["pristine"],
+        upstream.Driver,
+    ).BackdoorDefense()
+    edited = vision_upstream.narrowed(
+        variants["zscore_outlier"],
+        upstream.Driver,
+    ).BackdoorDefense()
     pristine.fit(features, labels, 0.1)
     edited.fit(features, labels, 0.1)
     expected = torch.softmax(torch.as_tensor(logits), dim=1).numpy().max(axis=1)
@@ -325,7 +335,6 @@ def test_main_is_traced_through_poisoning_filtering_and_retraining(
     assert victim.settings["momentum"] == 0.9
     assert sum(trace.is_poison) == 2
     assert victim.indices == list(range(reference.MAIN_IMAGES))
-    # int(40 * 0.05 * 1.5) = 3 removed.
     assert len(retrained.indices) == reference.MAIN_IMAGES - 3
     assert trace.features.shape == (reference.MAIN_IMAGES, 4)
     assert trace.scores.dtype == torch.float64
@@ -339,6 +348,19 @@ def test_main_is_traced_through_poisoning_filtering_and_retraining(
     port = reference.filter_record(inputs)
     assert torch.equal(port["filter/pristine/scores"], trace.scores)
     assert port["filter/pristine/kept"].tolist() == retrained.indices
+
+
+def test_the_epoch_spy_records_and_reports_no_training() -> None:
+    trace = upstream.DriverTrace()
+    spy = upstream._EpochSpy(trace, evaluate=mock.Mock())
+    model = torch.nn.Linear(2, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+    loader = mock.Mock(dataset=SimpleNamespace(is_poison=[False, True]))
+    result = spy.train_epoch(model, loader, None, optimizer, torch.device("cpu"))
+    assert result == (0.0, 0.0)
+    (network,) = trace.networks
+    assert network.rates == [0.5]
+    assert network.indices == [0, 1]
 
 
 def test_main_reads_fashion_mnist_from_the_grayscale_split(tmp_path: Path) -> None:
@@ -358,7 +380,6 @@ def test_main_reads_fashion_mnist_from_the_grayscale_split(tmp_path: Path) -> No
     scratch.mkdir()
     script = upstream.variants(root, scratch)["pristine"]
     trace = upstream.trace_driver(script, "mobilenetv2-fmnist-badnets")
-    # int(40 * 0.08) = 3 poisoned.
     assert sum(trace.is_poison) == 3
 
 
@@ -398,7 +419,7 @@ def test_importing_a_driver_restores_a_defense_module_already_imported(
 ) -> None:
     sentinel = ModuleType("custom_backdoor_defense")
     monkeypatch.setitem(sys.modules, "custom_backdoor_defense", sentinel)
-    _ = scripts(tmp_path)
+    scripts(tmp_path)
     assert sys.modules["custom_backdoor_defense"] is sentinel
 
 

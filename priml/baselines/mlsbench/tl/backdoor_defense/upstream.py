@@ -9,11 +9,12 @@ other functions run alone on fixed inputs. Nothing runs on a GPU.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
 from unittest import mock
 
 import contextlib
@@ -40,7 +41,7 @@ from priml.testing.golden import rng_fingerprint
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable, Mapping
+    from collections.abc import Callable, Generator, Iterable
 
     from numpy.typing import NDArray
     from PIL import Image
@@ -249,11 +250,6 @@ def variants(root: Path, scratch: Path) -> dict[str, Upstream]:
     return scripts
 
 
-def driver(script: object) -> Driver:
-    """Narrow an imported driver to the members the capture calls."""
-    return upstream.narrowed(script, Driver)
-
-
 def trace_driver(script: Upstream, setting: str) -> DriverTrace:
     """Run ``main`` at a setting over :func:`reference.main_split`, training skipped.
 
@@ -269,7 +265,7 @@ def trace_driver(script: Upstream, setting: str) -> DriverTrace:
       trace: What the replaced and wrapped calls saw.
 
     """
-    task = driver(script)
+    task = upstream.narrowed(script, Driver)
     spec = reference.SETTINGS[setting]
     trace = DriverTrace()
     spy = _EpochSpy(trace, evaluate=task.evaluate)
@@ -387,7 +383,7 @@ def poison_record(script: Upstream) -> dict[str, Tensor]:
       record: Keyed as :func:`reference.poison_record`.
 
     """
-    task = driver(script)
+    task = upstream.narrowed(script, Driver)
     dataset = [(None, label) for label in reference.poison_labels()]
     record: dict[str, Tensor] = {}
     for name, spec in reference.SETTINGS.items():
@@ -410,7 +406,7 @@ def trigger_record(script: Upstream) -> dict[str, Tensor]:
       record: Keyed as :func:`reference.trigger_record`.
 
     """
-    task = driver(script)
+    task = upstream.narrowed(script, Driver)
     mean, std = reference.STATS
     record: dict[str, Tensor] = {}
     media = reference.trigger_media()
@@ -438,28 +434,20 @@ def defense_record(scripts: dict[str, Upstream]) -> dict[str, Tensor]:
     record: dict[str, Tensor] = {}
     for name, script in scripts.items():
         features, logits, labels = reference.defense_inputs(name)
-        defense = driver(script).BackdoorDefense()
+        defense = upstream.narrowed(script, Driver).BackdoorDefense()
         with host_agnostic_numerics():
             defense.fit(features, labels, reference.DEFENSE_FRACTION)
-            record[f"defense/{name}/scores"] = _float64(
+            record[f"defense/{name}/scores"] = reference.float64_scores(
                 defense.score_samples(features, logits),
             )
             if name != "activation_clustering":
-                record[f"defense/{name}/subset"] = _float64(
+                record[f"defense/{name}/subset"] = reference.float64_scores(
                     defense.score_samples(
                         features[: reference.DEFENSE_SUBSET],
                         logits[: reference.DEFENSE_SUBSET],
                     ),
                 )
     return record
-
-
-def tiny_network(script: Upstream, setting: str) -> nn.Module:
-    """Build and initialize a setting's shallowest network from the task's seed."""
-    spec = reference.SETTINGS[setting]
-    model = upstream.tiny_model(script, spec.arch, spec.classes)
-    driver(script).initialize_weights(model)
-    return model
 
 
 def tiny_record(script: Upstream, setting: str) -> dict[str, Tensor]:
@@ -473,10 +461,11 @@ def tiny_record(script: Upstream, setting: str) -> dict[str, Tensor]:
       record: Keyed as :func:`reference.tiny_record`.
 
     """
-    task = driver(script)
+    task = upstream.narrowed(script, Driver)
     spec = reference.SETTINGS[setting]
     with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():
-        model = tiny_network(script, setting)
+        model = upstream.tiny_model(script, spec.arch, spec.classes)
+        task.initialize_weights(model)
         draws = rng_fingerprint()
     with upstream.synthetic_datasets(script, spec.dataset):
         _, test_set, _, test_loader, _ = task.get_dataloaders(
@@ -532,7 +521,7 @@ def setting_record(
       record: Keyed as the vision port's ``setting_record`` under ``setting``.
 
     """
-    task = driver(script)
+    task = upstream.narrowed(script, Driver)
     spec = reference.SETTINGS[setting]
     with vision_reference.seeded(vision_reference.SEED), host_agnostic_numerics():
         model = task.build_model(spec.arch, spec.classes)
@@ -559,7 +548,7 @@ def lockstep(script: Upstream, trace: DriverTrace) -> Lockstep:
         afterwards; and the network's whole state after each update.
 
     """
-    task = driver(script)
+    task = upstream.narrowed(script, Driver)
     settings = trace.networks[0].settings
     criterion = upstream.CriterionSpy()
     probes: list[Tensor] = []
@@ -627,7 +616,7 @@ def poisoned_batches(
       passes: The two shuffled passes, then the one in order.
 
     """
-    task = driver(script)
+    task = upstream.narrowed(script, Driver)
     spec = reference.SETTINGS[setting]
     mean, std = STATS[spec.dataset]
     with upstream.synthetic_datasets(script, spec.dataset):
@@ -638,7 +627,7 @@ def poisoned_batches(
             num_workers=0,
         )
     assert isinstance(train_set, upstream.FakeCifar100)
-    labels = from_plain(train_set.label.tolist(), list[int])
+    labels = cast(Sequence[int], train_set.label.tolist())
     random.seed(vision_reference.SEED)
     indices = task.select_poison_indices(
         [(None, label) for label in labels],
@@ -688,8 +677,8 @@ def upstream_sites(script: Upstream) -> dict[str, int]:
 
     """
     with recorded_draws() as counts:
-        _ = tiny_record(script, reference.FIRST)
-        _ = poisoned_batches(script, reference.FIRST, num_workers=0)
+        tiny_record(script, reference.FIRST)
+        poisoned_batches(script, reference.FIRST, num_workers=0)
     return counts
 
 
@@ -728,10 +717,10 @@ class _EpochSpy:
 
         """
         del criterion, device
-        group = reference.optimizer_group(optimizer.param_groups)
+        group = cast(Mapping[str, object], optimizer.param_groups[0])
         if model is not self.model:
             self.model = model
-            dataset = _attributes(loader.dataset)
+            dataset = cast(Mapping[str, object], vars(loader.dataset))
             if not self.trace.is_poison:
                 self.trace.is_poison = from_plain(dataset["is_poison"], list[bool])
             everything = list(range(len(self.trace.is_poison)))
@@ -797,7 +786,7 @@ class _RecordingDefense:
         with host_agnostic_numerics():
             scores = self.defense.score_samples(features, logits)
         self.trace.logits = torch.from_numpy(logits.copy())
-        self.trace.scores = _float64(scores)
+        self.trace.scores = reference.float64_scores(scores)
         return scores
 
 
@@ -834,7 +823,7 @@ class _MainGraySplit(upstream.FakeCifar100):
 def _initialized_tiny(script: Upstream, arch: str) -> nn.Module:
     """Build an ``--arch``'s shallowest network and initialize it as the driver does."""
     model = upstream.tiny_model(script, arch, vision_reference.CLASSES)
-    driver(script).initialize_weights(model)
+    upstream.narrowed(script, Driver).initialize_weights(model)
     return model
 
 
@@ -847,11 +836,6 @@ def _main_split(script: Upstream, dataset: str) -> Generator[None]:
         yield
 
 
-def _float64(scores: NDArray[np.floating]) -> Tensor:
-    """Return scores as the driver takes them: a float64 tensor."""
-    return torch.from_numpy(np.asarray(scores, dtype=np.float64))
-
-
 def _number(value: object) -> float:
     """Return an optimizer setting, a number or a flag, as a float."""
     assert isinstance(value, (int, float))
@@ -862,12 +846,6 @@ def _pair(item: object) -> tuple[Tensor, Tensor]:
     """Return an image-and-label item of the driver's dataset or loader as tensors."""
     media, label = from_plain(item, tuple[Tensor, Tensor | int])
     return media, torch.as_tensor(label)
-
-
-def _attributes(value: object) -> Mapping[str, object]:
-    """Return an object's instance attributes, each ours to narrow."""
-    attributes: Mapping[str, object] = vars(value)
-    return attributes
 
 
 # ``mock.patch.dict(sys.modules)`` would restore the whole table and drop the

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from functools import partial, partialmethod
 from importlib.util import module_from_spec, spec_from_file_location
@@ -13,22 +14,22 @@ from zipfile import ZipFile, ZipInfo
 
 import csv
 import fcntl
+import hashlib
 import logging
 import subprocess
 import sys
 
-from treekle import json_loads
+from treekle import json_dumps, json_loads
 
 import httpx
 import pytest
 
-from priml.baselines.rsna_knee.scripts import acquisition
+from priml.baselines.rsna_knee.scripts import acquisition, archive
 from priml.baselines.rsna_knee.train_loop import verify_inventory
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
-    from contextlib import AbstractContextManager
 
 
 def test_import_does_not_initialize_kaggle_configuration(
@@ -255,8 +256,9 @@ def test_full_acquisition_verifies_series_before_publication(
             config.make().run()
         assert "secret" not in str(caught.value)
     assert "secret" not in caplog.text
-    with pytest.raises(ValueError, match="configuration fields"):
+    with pytest.raises(ValueError, match="configuration fields") as refused:
         config.make().run("unexpected")
+    assert str(refused.value) == "Acquisition accepts configuration fields only."
 
 
 @pytest.mark.parametrize("suffix", [".dcm", ".DCM", ".dCm"])
@@ -286,8 +288,9 @@ def test_acquisition_rejects_obsolete_published_pixels_before_publication(
     (config.input_dir / "test_series.csv").write_text(
         "StudyInstanceUID,SeriesInstanceUID\n",
     )
-    with pytest.raises(ValueError, match="Obsolete published DICOM"):
+    with pytest.raises(ValueError, match="Obsolete published DICOM") as caught:
         config.make().run()
+    assert str(caught.value) == "Obsolete published DICOM members in selected series."
     assert stale.read_bytes() == b"old pixels"
     assert not (published / "a.dcm").exists()
     assert (
@@ -401,6 +404,136 @@ def test_staged_member_is_verified_and_published_without_refetching(
     assert (config.input_dir / "train_images/train/series/a.dcm").read_bytes() == (
         b"pixel-a"
     )
+
+
+@pytest.mark.usefixtures("_isolated_cli_authentication")
+def test_acquisition_writes_the_exact_receipt_and_series_manifest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _tiny_acquisition(tmp_path, monkeypatch)
+    config.working_dir = tmp_path / "evidence" / "receipts"
+    config.staging_dir = tmp_path / "scratch" / "staging"
+    config.workers = 2
+    raw = BytesIO()
+    with ZipFile(raw, "w") as writer:
+        writer.writestr("train_images/train/series/a.dcm", b"pixel-a")
+    archive = _ArchiveStream(raw=raw.getvalue())
+    urls: list[str] = []
+
+    def stream(
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        timeout: int,
+        follow_redirects: bool,
+    ) -> AbstractContextManager[httpx.Response]:
+        urls.append(url)
+        return archive.stream(
+            method,
+            url,
+            headers=headers,
+            timeout=timeout,
+            follow_redirects=follow_redirects,
+        )
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    pools: list[int | None] = []
+
+    class RecordingPool(ThreadPoolExecutor):
+        def __init__(self, max_workers: int | None = None) -> None:
+            pools.append(max_workers)
+            super().__init__(max_workers)
+
+    monkeypatch.setattr(acquisition, "ThreadPoolExecutor", RecordingPool)
+    for name in ("httpx", "httpcore", "urllib3"):
+        monkeypatch.setattr(logging.getLogger(name), "level", logging.DEBUG)
+    config.make().run()
+    assert pools == [2]
+    assert set(urls) == {"https://example.test/secret"}
+    assert [
+        logging.getLogger(name).level for name in ("httpx", "httpcore", "urllib3")
+    ] == [logging.WARNING] * 3
+    receipts = config.working_dir
+    assert (receipts / "series.csv").read_bytes() == (
+        b"series,files\r\ntrain_images/train/series,1\r\n"
+    )
+    receipt = {
+        "complete": True,
+        "input_dir": str(config.input_dir.resolve()),
+        "inventory_sha256": hashlib.sha256(
+            (receipts / "selected-files.csv").read_bytes(),
+        ).hexdigest(),
+        "verified_sha256": hashlib.sha256(
+            (receipts / "files.csv").read_bytes(),
+        ).hexdigest(),
+        "files": 1,
+        "bytes": 7,
+        "series": 1,
+        "archive_bytes": len(raw.getvalue()),
+        "verification": "Complete central directory; every selected file length "
+        "and CRC32 verified; SHA256 recorded for subsequent inventory verification.",
+    }
+    assert (receipts / "acquisition.json").read_text() == (
+        json_dumps(receipt, indent=2) + "\n"
+    )
+
+
+@pytest.mark.usefixtures("_isolated_cli_authentication")
+def test_a_staged_member_of_the_wrong_size_is_fetched_again(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _tiny_acquisition(tmp_path, monkeypatch)
+    staged = config.staging_dir / "train_images/train/series/a.dcm"
+    staged.parent.mkdir(parents=True)
+    staged.write_bytes(b"pixel")
+    fetched: list[str] = []
+
+    def recording_fetch(
+        member: ZipInfo,
+        *,
+        url: str,
+        archive_size: int,
+        staging_dir: Path,
+    ) -> archive.VerifiedFile:
+        fetched.append(member.filename)
+        return archive.fetch_member(
+            member,
+            url=url,
+            archive_size=archive_size,
+            staging_dir=staging_dir,
+        )
+
+    monkeypatch.setattr(acquisition, "fetch_member", recording_fetch)
+    with pytest.raises(ValueError, match="CRC"):
+        config.make().run()
+    assert fetched == ["train_images/train/series/a.dcm"]
+
+
+@pytest.mark.parametrize(
+    ("working", "message"),
+    [
+        (
+            "test_series.csv",
+            "output path aliases protected input artifact: {input}/test_series.csv",
+        ),
+        ("", "Acquisition output directory contains protected inputs."),
+    ],
+)
+@pytest.mark.usefixtures("_isolated_cli_authentication")
+def test_acquisition_output_never_holds_the_official_test_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    working: str,
+    message: str,
+) -> None:
+    config = _tiny_acquisition(tmp_path, monkeypatch)
+    config.working_dir = config.input_dir / working if working else config.input_dir
+    with pytest.raises(ValueError, match="protected input") as caught:
+        config.make().run()
+    assert str(caught.value) == message.format(input=config.input_dir)
 
 
 @pytest.mark.parametrize("nested", ["staging", "parent"])

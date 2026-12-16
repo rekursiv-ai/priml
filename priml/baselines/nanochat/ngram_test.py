@@ -38,14 +38,8 @@ class _FakeKernel:
         self.kwargs = kwargs
 
 
-def _fake_kernel() -> _FakeKernel:
-    return _FakeKernel()
-
-
 def _kernel_buffers(kernel: _FakeKernel) -> list[Tensor]:
-    value = cast(list[Tensor] | tuple[Tensor, ...], kernel.kwargs["buffers"])
-    assert isinstance(value, (list, tuple))
-    return list(value)
+    return list(cast(list[Tensor] | tuple[Tensor, ...], kernel.kwargs["buffers"]))
 
 
 def test_ngram_embedding_zeros_incomplete_prefix_and_receives_gradients() -> None:
@@ -317,7 +311,6 @@ def test_ngram_configs_validate_hash_geometry() -> None:
         HashedNgramTables.Config(channels_out=3, hash_multipliers=((1,), (1,))).make()
     with pytest.raises(ValueError, match=r"^Hash count must divide the value width\.$"):
         HashedNgramTables.Config(channels_out=4, hash_multipliers=()).make()
-    # Rejected at build, so the finalized view still prints its derived width.
     printed = HashedNgramTables.Config(channels_out=3, hash_multipliers=((1,), (1,)))
     assert printed.copy_tree().finalize().table.channels_out == 1
     with pytest.raises(
@@ -334,17 +327,26 @@ def test_ngram_mix_rejects_bad_inputs() -> None:
     index = torch.zeros(2, 3, dtype=torch.long)
     sink = torch.zeros_like(weight)
     pair = [weight, weight]
-    with pytest.raises(ValueError, match=r"^Expected 1 <= len\(gates\) <= 2\.$"):
+    with pytest.raises(ValueError, match=r"^Need one or two gate tensors, got 0\.$"):
         ngram_mix(value, [], [], [], [], [])
-    with pytest.raises(ValueError, match=r"^Expected 1 <= len\(gates\) <= 2\.$"):
+    with pytest.raises(ValueError, match=r"^Need one or two gate tensors, got 3\.$"):
         ngram_mix(value, [gate] * 3, pair * 3, [index] * 6, [sink] * 6, [])
-    with pytest.raises(ValueError, match=r"^Expected v\.ndim == 4\.$"):
+    with pytest.raises(
+        ValueError,
+        match=r"^Values must be \[batch, tokens, heads, channels\], got 3 dims\.$",
+    ):
         ngram_mix(torch.zeros(2, 3, 4), [gate], pair, [index, index], [sink, sink], [])
-    with pytest.raises(ValueError, match=r"^Expected s\.dtype == torch\.float32\.$"):
+    with pytest.raises(
+        ValueError,
+        match=r"^Gradient sinks must be float32, got torch\.float16\.$",
+    ):
         ngram_mix(value, [gate], pair, [index, index], [sink.half(), sink], [])
-    with pytest.raises(ValueError, match=r"^Expected w\.shape == s\.shape\.$"):
+    with pytest.raises(
+        ValueError,
+        match=r"^Each gradient sink must match its table's shape\.$",
+    ):
         ngram_mix(value, [gate], pair, [index, index], [torch.zeros(4, 2), sink], [])
-    with pytest.raises(ValueError, match=r"^Expected index\.numel\(\) == b \* t\.$"):
+    with pytest.raises(ValueError, match=r"^Indices need 6 entries, got 8\.$"):
         ngram_mix(
             value,
             [gate],
@@ -353,17 +355,14 @@ def test_ngram_mix_rejects_bad_inputs() -> None:
             [sink, sink],
             [],
         )
-    with pytest.raises(ValueError, match=r"^Expected gate\.shape\[-1\] == h\.$"):
+    with pytest.raises(ValueError, match=r"^Gates need 4 heads last, got 5\.$"):
         ngram_mix(value, [torch.zeros(2, 3, 5)], pair, [index, index], [sink, sink], [])
     with pytest.raises(
         ValueError,
-        match=(
-            r"^Expected len\(weights\) == len\(indices\) == len\(sinks\) "
-            r"== 2 \* len\(gates\)\.$"
-        ),
+        match=r"^Each gate needs two tables, two indices and two sinks\.$",
     ):
         ngram_mix(value, [gate], [weight], [index], [sink], [])
-    with pytest.raises(ValueError, match=r"^Expected v\.is_contiguous\(\)\.$"):
+    with pytest.raises(ValueError, match=r"^Values must be contiguous\.$"):
         ngram_mix(
             value.transpose(-1, -2),
             [gate],
@@ -372,9 +371,15 @@ def test_ngram_mix_rejects_bad_inputs() -> None:
             [sink, sink],
             [],
         )
-    with pytest.raises(ValueError, match=r"^Expected index\.dtype == torch\.int64\.$"):
+    with pytest.raises(
+        ValueError,
+        match=r"^Indices must be int64, got torch\.int32\.$",
+    ):
         ngram_mix(value, [gate], pair, [index.to(torch.int32), index], [sink, sink], [])
-    with pytest.raises(ValueError, match=r"^Expected w\.shape == s\.shape\.$"):
+    with pytest.raises(
+        ValueError,
+        match=r"^Each gradient sink must match its table's shape\.$",
+    ):
         ngram_mix(
             value,
             [gate],
@@ -384,27 +389,27 @@ def test_ngram_mix_rejects_bad_inputs() -> None:
             [],
         )
     noncontiguous_sink = torch.zeros(12, 5).transpose(0, 1)
-    with pytest.raises(ValueError, match=r"^Expected s\.is_contiguous\(\)\.$"):
+    with pytest.raises(ValueError, match=r"^Gradient sinks must be contiguous\.$"):
         ngram_mix(value, [gate], pair, [index, index], [noncontiguous_sink, sink], [])
-    with pytest.raises(ValueError, match=r"^Expected w\.dtype == v\.dtype\.$"):
-        ngram_mix(value.half(), [gate], pair, [index, index], [sink, sink], [])
-    with pytest.raises(ValueError, match=r"^Expected index\.is_contiguous\(\)\.$"):
-        ngram_mix(value, [gate], pair, [index.t(), index], [sink, sink], [])
     with pytest.raises(
         ValueError,
-        match=r"^Expected gate\.numel\(\) == b \* t \* h\.$",
+        match=r"^Tables must have dtype torch\.float16, got torch\.float32\.$",
     ):
+        ngram_mix(value.half(), [gate], pair, [index, index], [sink, sink], [])
+    with pytest.raises(ValueError, match=r"^Indices must be contiguous\.$"):
+        ngram_mix(value, [gate], pair, [index.t(), index], [sink, sink], [])
+    with pytest.raises(ValueError, match=r"^Gates need 24 entries, got 48\.$"):
         ngram_mix(value, [torch.zeros(2, 6, 4)], pair, [index, index], [sink, sink], [])
     narrow = torch.zeros(5, 10)
     with pytest.raises(
         ValueError,
-        match=r"^Expected weights\[0\]\.shape\[1\] \* 2 == h \* d\.$",
+        match=r"^Table width 10 must be half of heads x channels 24\.$",
     ):
         ngram_mix(value, [gate], [narrow, weight], [index, index], [narrow, sink], [])
     strided = torch.zeros(12, 5).t()
-    with pytest.raises(ValueError, match=r"^Expected w\.is_contiguous\(\)\.$"):
+    with pytest.raises(ValueError, match=r"^Tables must be contiguous\.$"):
         ngram_mix(value, [gate], [strided, weight], [index, index], [sink, sink], [])
-    with pytest.raises(ValueError, match=r"^Expected gate\.is_contiguous\(\)\.$"):
+    with pytest.raises(ValueError, match=r"^Gates must be contiguous\.$"):
         ngram_mix(
             value,
             [torch.zeros(2, 4, 3).transpose(-1, -2)],
@@ -538,9 +543,9 @@ def test_ngram_cuda_dispatch_pins_kernel_arguments(
     indices = [torch.arange(34).reshape(2, 17).remainder(16) for _ in weights]
     sinks = [torch.zeros_like(weight) for weight in weights]
     bitmaps = [torch.zeros(16, dtype=torch.uint8) for _ in weights]
-    forward_kernel = _fake_kernel()
-    backward_kernel = _fake_kernel()
-    clear_kernel = _fake_kernel()
+    forward_kernel = _FakeKernel()
+    backward_kernel = _FakeKernel()
+    clear_kernel = _FakeKernel()
     monkeypatch.setattr(ngram, "_compiled_ngram_forward", lambda: forward_kernel)
     monkeypatch.setattr(ngram, "_compiled_ngram_backward", lambda: backward_kernel)
     monkeypatch.setattr(ngram, "_compiled_sink_clear", lambda: clear_kernel)
@@ -812,9 +817,9 @@ def test_ngram_cuda_host_dispatch_accepts_cpu_fixture(
     indices = [torch.tensor([[1, 2, 3], [4, 5, 6]]) for _ in weights]
     sinks = [torch.zeros_like(weight) for weight in weights]
     bitmaps = [torch.zeros(16, dtype=torch.uint8) for _ in weights]
-    monkeypatch.setattr(ngram, "_compiled_ngram_forward", _fake_kernel)
-    monkeypatch.setattr(ngram, "_compiled_ngram_backward", _fake_kernel)
-    monkeypatch.setattr(ngram, "_compiled_sink_clear", _fake_kernel)
+    monkeypatch.setattr(ngram, "_compiled_ngram_forward", _FakeKernel)
+    monkeypatch.setattr(ngram, "_compiled_ngram_backward", _FakeKernel)
+    monkeypatch.setattr(ngram, "_compiled_sink_clear", _FakeKernel)
     assert (
         ngram._mix_forward_cuda(values, [gate], weights, indices).shape == values.shape
     )

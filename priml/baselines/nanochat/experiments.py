@@ -343,19 +343,9 @@ def exp001() -> NanoChatLoop.Config:
     """
     cfg = exp000()
     cfg.experiment_name = "exp001"
-
-    # The following are tuned for rtx5090.
     block = cfg.step.model.template
     assert isinstance(block.attn, ValueGatedAttention.Config)
     block.attn.kernel = SdpaCausal.Config()
-
-    # Karpathy uses 32 but we can get 15.7% more speed @ 64.
-    # Theoretically up to 76.
-    # cfg.step.rows_per_pass = 64
-    # Karpathy uses 128 but we can actually fit 512.
-    # cfg.dataset.eval_batch_size = 512
-    # However it doesn't seem to affect performance...dataloader bottleneck?
-
     return cfg
 
 
@@ -604,8 +594,7 @@ def exp008() -> NgramTrainLoop.Config:
     head.lr = 0.0045
     for member in optimizer.optimizers:
         if isinstance(member, PartialConfig):
-            rate = cast(float, member.lr)
-            member.lr = rate * 1.2
+            member.lr = cast(float, member.lr) * 1.2
             member.lr = member.lr * 1.1
     assert isinstance(cfg.step.schedule, PartialConfig)
     schedule = cast(PartialConfig[Callable[[float], float]], cfg.step.schedule)
@@ -648,7 +637,6 @@ def exp009() -> NgramTrainLoop.Config:
         block.attn.window = model.max_seq_len if layer in (3, 7) else 512
         blocks.append(block)
     model.block = blocks
-    cfg.step.model = model
     cfg.step.device_init = "meta"
     cfg.step.dtype_autocast = None
     cfg.step.rows_per_pass = 72
@@ -842,7 +830,6 @@ def exp013() -> NgramTrainLoop.Config:
         WeightDecayPulse(center=0.03, half_width=0.01, multiplier=5.0),
         WeightDecayPulse(center=0.80, half_width=0.025, multiplier=6, triangular=True),
     )
-    model = step.model
     optimizer = CompositeOptimizer.Config()
     optimizer.select = [
         matching(name)
@@ -897,7 +884,6 @@ def exp013() -> NgramTrainLoop.Config:
     matrices.optimizer.weight_decay = 0.1
     optimizer.optimizers.append(matrices)
     step.optimizer = optimizer
-    cfg.step = step
     return cfg
 
 
@@ -1237,8 +1223,7 @@ def exp023() -> NgramTrainLoop.Config:
         "PACKED_EVAL_MANIFEST.json"
     )
     reference = cfg.dataset.reference_evaluation
-    if reference is None:
-        raise ValueError("Expected reference is not None.")
+    assert isinstance(reference, ReferenceEvaluation.Config)
     reference.path = Path("/datasets/nanochat-convextok/reference-eval/unigram.npz")
     return cfg
 

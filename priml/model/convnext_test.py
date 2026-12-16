@@ -338,7 +338,6 @@ def test_finalize_rejects_a_child_whose_declared_width_is_unset(
 
 
 def test_network_with_a_preserving_head_reaches_its_final_grid() -> None:
-    """Two 24 x 40 images reach the head on a 3 x 5 grid."""
     config = ConvNeXt.Config()
     config.channels_hidden = (5, 7)
     config.blocks_per_stage = (1, 2)
@@ -406,7 +405,7 @@ def test_stage_with_an_injected_convolution_traces_and_places_its_forward() -> N
 def test_stage_propagates_widths_into_an_injected_downsampler() -> None:
     config = ConvNeXtStage.Config(channels_in=3, channels_out=5)
     config.downsample = Conv2d.Config(kernel_size=2, stride=2, padding=0)
-    resolved = config.copy_tree().finalize()
+    resolved = config.finalized()
     assert isinstance(resolved.downsample, Conv2d.Config)
     assert resolved.downsample.channels_in == 3
     assert resolved.downsample.channels_out == 5
@@ -433,7 +432,7 @@ def test_stage_output_grid_rejects_a_downsampler_that_removes_spatial_axes() -> 
         ValueError,
         match=r"^ConvNeXt downsamplers must retain two spatial axes\.$",
     ):
-        config.copy_tree().finalize().output_grid((7, 11))
+        config.finalized().output_grid((7, 11))
 
 
 def test_stage_output_grid_requires_a_declared_downsampler() -> None:
@@ -454,7 +453,6 @@ def test_explicit_stages_chain_their_downsampled_feature_grid() -> None:
         stage=[ConvNeXtStage.Config(), ConvNeXtStage.Config()],
     ).finalized()
     stem = config.stem.output_grid((32, 48))
-    # Each default stage halves both axes with its stride-2 downsampler.
     assert config.feature_grid((32, 48)) == (stem[0] // 4, stem[1] // 4)
 
 
@@ -570,8 +568,8 @@ def test_encoder_exposes_raw_maps_and_postpool_norm() -> None:
     x = torch.arange(2 * 3 * 64 * 96, dtype=torch.float32).reshape(2, 3, 64, 96) / 101
     fmap = model.forward_features(x)
     assert fmap.shape == (2, 5, 2, 3)
-    assert config.copy_tree().finalize().feature_grid((64, 96)) == fmap.shape[-2:]
-    assert config.copy_tree().finalize().output_grid((64, 96)) == ()
+    assert config.finalized().feature_grid((64, 96)) == fmap.shape[-2:]
+    assert config.finalized().output_grid((64, 96)) == ()
     assert isinstance(model.head, ConvNeXtHead)
     assert torch.equal(model(x), model.head.norm(fmap.mean((-2, -1))))
     assert len(model.stages) == 4
@@ -669,12 +667,10 @@ def test_explicit_template_blocks_preserve_the_repeated_probability() -> None:
     config.drop_path = 0.9
     assert isinstance(config.stage, ConvNeXtStage.Config)
     config.stage.block = [ConvNeXtBlock.Config(drop_path=0.375)]
-    expected = (0.375, 0.375)
     model = config.make()
-    assert (
-        tuple(block.drop_path for stage in model.stages for block in stage.blocks)
-        == expected
-    )
+    assert tuple(
+        block.drop_path for stage in model.stages for block in stage.blocks
+    ) == (0.375, 0.375)
 
 
 def test_residual_rejects_spatial_broadcasting() -> None:

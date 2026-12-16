@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
@@ -124,10 +125,9 @@ class _StubRounds:
         survivors: Tensor,
         **_: object,
     ) -> tuple[Tensor, ...]:
-        self.calls.append((view.name, from_plain(survivors.tolist(), list[int])))
+        self.calls.append((view.name, list(cast(Sequence[int], survivors.tolist()))))
         if view.name == "tail_escalated":
             assert search.search_candidates == 1
-        # Puzzle 1 gets its solution in both later rounds, puzzle 2 never does.
         grids = torch.stack(
             [_LABELS[1] if p == 1 else _LABELS[0].flip(0) for p in survivors],
         )
@@ -174,7 +174,6 @@ def test_sieve_locks_per_round_and_takes_the_modal_tail(
     ]
     assert metrics["eval/locked_total"] == 1
     assert metrics["eval/tail_modal_count"] == 2
-    # Puzzle 1's ladder and tail grids outvote its det grid; puzzle 2 never solves.
     assert metrics["eval/n_correct"] == 2
     with open_npz(tmp_path / "runs" / "sieve" / "dumps" / "sieve_dump.npz") as dump:
         assert torch.equal(torch.from_numpy(dump["tail"]), torch.tensor([1, 2]))
@@ -198,7 +197,6 @@ def test_a_cuda_sieve_reports_and_resets_each_rounds_peak_memory(
     cuda = torch.device("cuda")
     resets: list[torch.device] = []
     monkeypatch.setattr(sieve, "device", cuda)
-    # The committee runs on the host; only the memory accounting sees the device.
     monkeypatch.setattr(sieve, "_lock", _host_lock)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", _three_gigabytes)
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", resets.append)
@@ -799,7 +797,6 @@ def test_fitted_sieve_fits_only_missing_members(
         "member member_s0 already fit; reusing.",
     ]
     assert fitted == ["member_s1"]
-    # A committee rebuilt after finalize must not silently drop a member.
     fitted_sieve = cfg.make()
     fitted_sieve.config.sieve.verifier_checkpoints = (str(existing),)
     with pytest.raises(ValueError, match="zip"):

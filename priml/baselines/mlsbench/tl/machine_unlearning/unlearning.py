@@ -168,7 +168,7 @@ class MachineUnlearning:
         for epoch in range(int(step.config.train_budget_epochs)):
             step.timer_epoch.global_count = epoch
             for media, label in loader:
-                _ = step.train_step(
+                step.train_step(
                     media=media.to(self.device),
                     label=label.to(self.device),
                 )

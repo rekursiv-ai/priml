@@ -30,7 +30,6 @@ def test_render_check_launches_chrome_with_no_keychain_or_keyring_prompt(
 
     result = _check(tmp_path, "--chrome", str(chrome))
 
-    # The stand-in exits at once, which the check reports as a failed launch.
     assert result.returncode != 0, result.stdout
     launched = set(flags.read_text().splitlines())
     assert {"--use-mock-keychain", "--password-store=basic"} - launched == set()
@@ -68,14 +67,14 @@ def test_render_check_launches_the_default_chrome_when_given_none(
 def _stand_in(chrome: Path, *, flags: Path) -> None:
     """Write a Chrome at ``chrome`` that records its flags in ``flags`` and exits."""
     chrome.parent.mkdir(parents=True, exist_ok=True)
-    _ = chrome.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{flags}"\n')
+    chrome.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{flags}"\n')
     chrome.chmod(0o755)
 
 
 def _check(tmp_path: Path, *options: str) -> CompletedProcess[str | bytes]:
     """Run the render check on an empty page in ``tmp_path``."""
     page = tmp_path / "page.html"
-    _ = page.write_text("<html></html>")
+    page.write_text("<html></html>")
     return nodejs_wheel.node(
         [str(_CWD / "render_check.mjs"), *options, str(tmp_path / "out"), str(page)],
         return_completed_process=True,

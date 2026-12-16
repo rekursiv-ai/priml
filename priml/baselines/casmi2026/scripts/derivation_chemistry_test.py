@@ -180,7 +180,7 @@ def _parent() -> Chem.Mol:
 
 def test_a_wrong_scientific_release_is_rejected() -> None:
     with pytest.raises(ValueError, match=rf"requires RDKit {IDENTITY_RDKIT}"):
-        _ = DerivationChemistry("0.0.0")
+        DerivationChemistry("0.0.0")
 
 
 def test_the_rule_table_adds_the_declared_dehexose_to_the_v6_vocabulary(

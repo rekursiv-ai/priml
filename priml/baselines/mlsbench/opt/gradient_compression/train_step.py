@@ -97,11 +97,10 @@ class CompressedTrainStep(VisionTrainStep):
             compressor keeps no state.
 
         """
-        compressor = self.compressor
         return {  # pyrefly: ignore[open-unpacking] -- The spread TypedDict is open; none of its extra keys collide here.
             **super().state_dict(),
-            "compressor": compressor.state_dict()
-            if isinstance(compressor, CheckpointableProtocol)
+            "compressor": self.compressor.state_dict()
+            if isinstance(self.compressor, CheckpointableProtocol)
             else {},
         }
 
@@ -130,10 +129,9 @@ class CompressedTrainStep(VisionTrainStep):
             load_optimizer=load_optimizer,
             remap=remap,
         )
-        compressor = self.compressor
-        if load_optimizer and isinstance(compressor, CheckpointableProtocol):
+        if load_optimizer and isinstance(self.compressor, CheckpointableProtocol):
             state = cast(CompressedTrainStep.StateDict, state_dict)
-            compressor.load_state_dict(state["compressor"])
+            self.compressor.load_state_dict(state["compressor"])
 
 
 def warmup_cosine(

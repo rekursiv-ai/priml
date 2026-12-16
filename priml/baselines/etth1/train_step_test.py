@@ -19,7 +19,6 @@ from priml.baselines.etth1.testing import (
     tiny_batches,
     tiny_config,
     training_record,
-    update_record,
 )
 from priml.baselines.etth1.train_step import Etth1TrainLoop
 from priml.testing.bfb import host_agnostic_numerics
@@ -256,16 +255,6 @@ def test_state_without_a_pending_flag_reads_it_from_the_dataset(tmp_path: Path) 
         assert restored._pending_epoch_completion
     finally:
         restored.close()
-
-
-def test_update_record_refuses_optimizer_state_it_cannot_flatten() -> None:
-    class Optimizer:
-        def state_dict(self) -> dict[str, object]:
-            return {"state": {"note": "text"}}
-
-    model = torch.nn.Linear(1, 1)
-    with pytest.raises(TypeError, match="Unsupported record value: str"):
-        _ = update_record(model, Optimizer(), torch.zeros(1), torch.zeros(()))
 
 
 if __name__ == "__main__":

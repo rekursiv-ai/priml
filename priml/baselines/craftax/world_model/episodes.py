@@ -16,7 +16,7 @@ import dataclasses
 
 from torch import Tensor
 from torch.nn import functional
-from treekle import PlainTree, from_plain
+from treekle import PlainTree
 
 import torch
 
@@ -157,13 +157,14 @@ def summarize(episodes: Episodes) -> dict[str, PlainTree]:
         "aux_mean": dict(
             zip(
                 schema.scalar_names,
-                from_plain(aux[valid].double().mean(0).tolist(), list[float]),
+                cast(Sequence[float], aux[valid].double().mean(0).tolist()),
                 strict=True,
             ),
         ),
         **_board(episodes.cells, valid=valid),
         "hud_bound_violation_rate": (
-            (_hud_violations(aux) & valid).sum() / count
+            (torch.stack(list(_hud_violations(aux).values())).any(0) & valid).sum()
+            / count
         ).item(),
     }
 
@@ -217,14 +218,7 @@ def departures(episodes: Episodes) -> dict[str, PlainTree]:
     valid = torch.arange(h) < episodes.length[:, None]
     names = craftax_schema().scalar_names
     f = {name: aux[..., i] for i, name in enumerate(names)}
-    need = 7 + 2 * f["dexterity"]
-    rules = {
-        "health": f["health"] > 20 * (8 + f["strength"]),
-        "mana": f["mana"] > 6 + 3 * f["intelligence"],
-        "food": f["food"] > need,
-        "drink": f["drink"] > need,
-        "energy": f["energy"] > need,
-    }
+    rules = _hud_violations(aux)
     violated = torch.stack(list(rules.values())).any(0) & valid
     first = torch.where(
         violated.any(-1),
@@ -359,16 +353,16 @@ def _board(cells: Tensor, *, valid: Tensor) -> dict[str, PlainTree]:
     }
 
 
-def _hud_violations(aux: Tensor) -> Tensor:
-    """Flag frames whose health, food, drink, energy, or mana exceeds its maximum."""
+def _hud_violations(aux: Tensor) -> dict[str, Tensor]:
+    """Flag, per field, frames whose health, mana, food, drink, or energy is too high."""
     names = craftax_schema().scalar_names
     fields = dict(zip(names, aux.unbind(-1), strict=True))
     need = 7 + 2 * fields["dexterity"]
     # Health is tokenized on a 0.05-HP grid; its maximum is 8 + strength HP.
-    return (
-        (fields["health"] > 20 * (8 + fields["strength"]))
-        | (fields["mana"] > 6 + 3 * fields["intelligence"])
-        | (fields["food"] > need)
-        | (fields["drink"] > need)
-        | (fields["energy"] > need)
-    )
+    return {
+        "health": fields["health"] > 20 * (8 + fields["strength"]),
+        "mana": fields["mana"] > 6 + 3 * fields["intelligence"],
+        "food": fields["food"] > need,
+        "drink": fields["drink"] > need,
+        "energy": fields["energy"] > need,
+    }

@@ -275,10 +275,7 @@ class R7(nn.Module):
             self.sp_key(keys_in) + self.sp_pos(positions.to(features.dtype))[None],
         )
         weights = (
-            torch.einsum(keys, [0, 1, 2], self.sp_q.to(keys.dtype), [3, 2])
-            .float()
-            .softmax(1)
-            .to(features.dtype)
+            (keys @ self.sp_q.to(keys.dtype).mT).float().softmax(1).to(features.dtype)
         )
         pooled = torch.einsum(weights, [0, 1, 2], features, [0, 1, 3], [0, 2, 3])
         return self.norm_sp_head(pooled.float()).to(features.dtype)
@@ -335,11 +332,10 @@ class R7(nn.Module):
             / counts.clamp_min(1)
         ).round()
         extents = series_means * span_series[..., None]
-        planes = [
+        sagittal, coronal, axial = (
             extents.masked_fill(~(plane_series == plane)[..., None], 0.0).amax(1)
             for plane in (0, 1, 2)
-        ]
-        sagittal, coronal, axial = planes
+        )
         area = torch.zeros_like(sagittal)
         medial, lateral, patellofemoral = self.extent_classes
         for finding in (medial, lateral):

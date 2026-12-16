@@ -73,7 +73,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
     from priml.model.grid_solver import GridSolver
-    from priml.optimizers.sign_sgd import SignSGD
     from priml.train.custom_types import TrainStepOutput
 
 
@@ -378,7 +377,6 @@ def record(subject: Subject) -> dict[str, Tensor]:
     grads: list[dict[str, Tensor]] = []
     emas: list[dict[str, Tensor]] = []
     try:
-        # The second batch is short, so the pad mask reaches the loss.
         for batch in data[:2]:
             gradients.clear()
             train.append(flatten(subject.train_step(**batch)))
@@ -441,7 +439,14 @@ def record_original(
                 subject.forward(tokens, (z[0], z[1]), ids, single=single)
                 for z in (z_init, z_random)
             ]
-            put_steps(out, label, [_forward_record(o) for o in outputs])
+            put_steps(
+                out,
+                label,
+                [
+                    {"logits": o[0], "halt": o[1], "latents": joined(o[2:])}
+                    for o in outputs
+                ],
+            )
     evaluation = [data[0], {**data[1], "valid_count": 1}]
     evaluations = [_evaluate(subject, evaluation)]
     gradients: dict[str, Tensor] = {}
@@ -735,7 +740,13 @@ def test_a_whole_model_compile_is_rejected() -> None:
     """The step calls the model directly, so a whole-model compile would be ignored."""
     config = port_config("exp000")
     config.compile = PartialConfig(torch.compile)
-    with pytest.raises(ValueError, match="compile_core"):
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"^PooledActTrainStep never calls the compiled model; set "
+            r"model\.compile_core to compile the recurrent core instead\.$"
+        ),
+    ):
         PooledActTrainStep(config.finalize())
 
 
@@ -744,7 +755,10 @@ def test_pooled_step_rejects_gradient_accumulation_before_construction() -> None
     config = port_config("exp000")
     config.accumulate_grad_batches = 2
 
-    with pytest.raises(ValueError, match="accumulate_grad_batches"):
+    with pytest.raises(
+        ValueError,
+        match=r"^PooledActTrainStep requires accumulate_grad_batches=1\.$",
+    ):
         PooledActTrainStep(config.finalize())
 
 
@@ -753,7 +767,10 @@ def test_pooled_step_rejects_nonfinite_gradient_skipping_before_construction() -
     config = port_config("exp000")
     config.skip_step_on_nonfinite_grad = True
 
-    with pytest.raises(ValueError, match="skip_step_on_nonfinite_grad"):
+    with pytest.raises(
+        ValueError,
+        match=r"^PooledActTrainStep does not support skip_step_on_nonfinite_grad\.$",
+    ):
         PooledActTrainStep(config.finalize())
 
 
@@ -762,7 +779,13 @@ def test_pooled_step_rejects_generic_lr_schedule_before_construction() -> None:
     config = port_config("exp000")
     config.lr_schedule = PartialConfig(cosine)
 
-    with pytest.raises(ValueError, match="lr_schedule"):
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"^PooledActTrainStep uses its own schedule fields; "
+            r"lr_schedule must keep the generic constant default\.$"
+        ),
+    ):
         PooledActTrainStep(config.finalize())
 
 
@@ -955,12 +978,6 @@ def _put(out: dict[str, Tensor], prefix: str, values: Mapping[str, Tensor]) -> N
         out[f"{prefix}/{key}"] = stored(value)
 
 
-def _forward_record(outputs: tuple[Tensor, ...]) -> dict[str, Tensor]:
-    """Logits, halt, and the returned latents, all whole."""
-    logits, halt, *latents = outputs
-    return {"logits": logits, "halt": halt, "latents": joined(latents)}
-
-
 def _joined(state: Mapping[str, Tensor]) -> Tensor:
     """Return every tensor, in name order, joined into one."""
     return joined(state[name] for name in sorted(state))
@@ -1102,6 +1119,7 @@ def test_sparse_optimizer_can_follow_the_step_learning_rate_schedule() -> None:
         torch.manual_seed(0)
         step = PooledActTrainStep(config.finalize())
         assert step.sparse_optimizer is not None
+        assert step.sparse_optimizer.param_groups[0]["sparse_embedding"] is True
         step._update({})
         assert step.sparse_optimizer.param_groups[0]["lr"] == 1e-3
 
@@ -1164,10 +1182,9 @@ def _replay_source_golden(*, sparse_lr_multiplier: float = 1.0) -> None:
             sparse_lr_multiplier
         )
 
-        initial = _record_namespace(expected, "init/model")
-        source_initial = {f"model.{name}": value for name, value in initial.items()}
         mapped_initial = {
-            _source_target_key(name): value for name, value in source_initial.items()
+            _source_target_key(f"model.{name}"): value
+            for name, value in _record_namespace(expected, "init/model").items()
         }
         assert {
             name: (value.shape, value.dtype) for name, value in mapped_initial.items()
@@ -1207,10 +1224,9 @@ def _replay_source_golden(*, sparse_lr_multiplier: float = 1.0) -> None:
             actual_loss = result["loss"].squeeze()
             assert torch.equal(actual_loss, expected_loss / 2), f"loss step {index + 1}"
 
-        final = _record_namespace(expected, "final/model")
-        source_final = {f"model.{name}": value for name, value in final.items()}
         mapped_final = {
-            _source_target_key(name): value for name, value in source_final.items()
+            _source_target_key(f"model.{name}"): value
+            for name, value in _record_namespace(expected, "final/model").items()
         }
         _assert_tensor_records_equal("final model", mapped_final, model.state_dict())
 
@@ -1232,16 +1248,23 @@ def _replay_source_golden(*, sparse_lr_multiplier: float = 1.0) -> None:
         )
         _assert_source_optimizer_policy(optimizer=optimizer)
         _assert_tensor_records_equal("dense optimizer", dense, dense_actual)
-        sparse = _normalize_source_optimizer(
-            _record_namespace(expected, "final/optimizer/sparse"),
+        source_sparse = _record_namespace(expected, "final/optimizer/sparse")
+        native_world_size = (
+            dist.get_world_size()
+            if dist.is_available() and dist.is_initialized()
+            else 1
         )
-        _assert_source_sparse_optimizer_policy(
-            source=_record_namespace(expected, "final/optimizer/sparse"),
-            optimizer=sparse_optimizer,
+        assert torch.equal(
+            source_sparse["group/0/world_size"],
+            torch.tensor(
+                native_world_size,
+                dtype=source_sparse["group/0/world_size"].dtype,
+            ),
         )
+        assert sparse_optimizer.aggregate_distributed is True
         _assert_tensor_records_equal(
             "sparse optimizer",
-            sparse,
+            _normalize_source_optimizer(source_sparse),
             _optimizer_snapshot(sparse_optimizer, parameter_names),
         )
         for role, member in zip(("muon", "adam"), optimizer.optimizers, strict=True):
@@ -1347,7 +1370,7 @@ def _normalize_source_optimizer(source: Mapping[str, Tensor]) -> dict[str, Tenso
             )
         if normalized_name == "group/0/world_size":
             # Checked against native runtime size and aggregate_distributed
-            # by _assert_source_sparse_optimizer_policy.
+            # by _replay_source_golden.
             continue
         if normalized_name.endswith("/parameter_order"):
             names = bytes(_integer_list(value.tolist())).decode().split("\0")
@@ -1381,18 +1404,11 @@ def _normalize_native_optimizer(
         }:
             continue
         result[name] = value
-    muon_index = next(
-        (
-            index
-            for index, member in enumerate(optimizer.optimizers)
-            if isinstance(member, Muon)
-        ),
+    muon = next(
+        (member for member in optimizer.optimizers if isinstance(member, Muon)),
         None,
     )
-    if muon_index is None:
-        raise TypeError("The source replay requires a Muon member.")
-    muon = optimizer.optimizers[muon_index]
-    if not isinstance(muon, Muon):
+    if muon is None:
         raise TypeError("The source replay requires a Muon member.")
     result["group/0/matched_adamw_rms"] = torch.tensor(
         0.2 if muon.adjust_lr_fn is adjust_lr_match_rms_adamw else 0.0,
@@ -1430,23 +1446,6 @@ def _assert_source_optimizer_policy(*, optimizer: CompositeOptimizer) -> None:
     assert auxiliary_group["betas"] == (0.9, 0.95)
     assert auxiliary_group["eps"] == 1e-8
     assert auxiliary_group["weight_decay"] == 0.1
-
-
-def _assert_source_sparse_optimizer_policy(
-    *,
-    source: Mapping[str, Tensor],
-    optimizer: SignSGD,
-) -> None:
-    """Compare the stored gather world with native runtime gather behavior."""
-    source_world_size = source["group/0/world_size"]
-    native_world_size = (
-        dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
-    )
-    assert torch.equal(
-        source_world_size,
-        torch.tensor(native_world_size, dtype=source_world_size.dtype),
-    )
-    assert optimizer.aggregate_distributed is True
 
 
 def _optimizer_snapshot(
@@ -1596,7 +1595,6 @@ def test_the_corruption_generator_round_trips_through_the_state_dict() -> None:
 
 
 def test_accuracy_metrics_average_over_the_scored_slots_only() -> None:
-    # Slot 0 alone is scored: one counted cell, correct, a zero halt logit.
     correctness = _Correctness(
         is_correct=torch.tensor([[True, False], [True, True], [False, False]]),
         loss_counts=torch.tensor([1, 2, 0]),
@@ -1605,14 +1603,14 @@ def test_accuracy_metrics_average_over_the_scored_slots_only() -> None:
     metrics = _accuracy_metrics(
         correctness,
         halt=torch.tensor([0.0, -1.0, 2.0]),
-        scored=torch.tensor([True, False, False]),
+        scored=torch.tensor([True, True, False]),
         steps=torch.tensor([3, 5, 7]),
     )
     assert {key: float(value) for key, value in metrics.items()} == {
         "cell_accuracy": 1.0,
         "exact_accuracy": 1.0,
-        "q_halt_accuracy": 1.0,
-        "act_steps": 3.0,
+        "q_halt_accuracy": 0.5,
+        "act_steps": 4.0,
     }
 
 
@@ -1723,7 +1721,10 @@ def test_pooled_step_rejects_two_ignored_label_owners() -> None:
     config.ignore_label_id = 0
     config.objective = ACTLoss.Config()
 
-    with pytest.raises(ValueError, match=r"ignore_label_id.*ignore_index"):
+    with pytest.raises(
+        ValueError,
+        match=r"^PooledActTrainStep\.ignore_label_id must match ACTLoss\.ignore_index\.$",
+    ):
         PooledActTrainStep(config.finalize())
 
 

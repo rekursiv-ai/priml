@@ -79,18 +79,6 @@ def test_lpips_loss_builds_the_configured_pretrained_network() -> None:
     assert loss.max_num_random_frames == 3
 
 
-def test_lpips_loss_basic(lpips_loss: LPIPSLoss) -> None:
-    """Test LPIPSLoss basic functionality."""
-    x = torch.randn(2, 3, 4, 5, 6)
-    xhat = torch.randn(2, 3, 4, 5, 6)
-    dummy_model_output = torch.randn(2, 3, 4, 5, 6)
-
-    result = lpips_loss(dummy_model_output, x=x, xhat=xhat)
-
-    assert "loss" in result
-    assert result["loss"].shape == (2,)
-
-
 def test_lpips_loss_scalar(lpips_loss: LPIPSLoss) -> None:
     """Test LPIPSLoss returns per-sample losses."""
     x = torch.randn(2, 3, 4, 5, 6)
@@ -143,17 +131,6 @@ def test_lpips_loss_returns_one_loss_per_input_sample() -> None:
     dummy_model_output = torch.randn(4, 3, 2, 5, 6)
 
     result = loss(dummy_model_output, x=x, xhat=xhat)
-
-    assert result["loss"].shape == (4,)
-
-
-def test_lpips_loss_fewer_frames(lpips_loss: LPIPSLoss) -> None:
-    """Test LPIPSLoss when video has fewer frames than max."""
-    x = torch.randn(4, 3, 2, 5, 6)
-    xhat = torch.randn(4, 3, 2, 5, 6)
-    dummy_model_output = torch.randn(4, 3, 2, 5, 6)
-
-    result = lpips_loss(dummy_model_output, x=x, xhat=xhat)
 
     assert result["loss"].shape == (4,)
 

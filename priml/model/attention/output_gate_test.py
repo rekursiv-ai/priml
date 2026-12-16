@@ -26,11 +26,14 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 def test_output_gate_config_pprint() -> None:
-    config = OutputGate.Config(
-        channels_in=16,
-        inner=Attention.Config(num_heads=2, channels_head=8),
+    assert_pprint_golden(
+        test_file=__file__,
+        name="output_gate",
+        config=OutputGate.Config(
+            channels_in=16,
+            inner=Attention.Config(num_heads=2, channels_head=8),
+        ),
     )
-    assert_pprint_golden(test_file=__file__, name="output_gate", config=config)
 
 
 def test_output_gate_mismatched_widths_reject_at_make() -> None:
@@ -120,11 +123,11 @@ def test_output_gate_finalize_pushes_each_width_to_an_inner_that_infers_neither(
     cfg = OutputGate.Config()
     cfg.channels_in = 8
     cfg.inner = RMSNorm.Config()
-    normed = cfg.copy_tree().finalize()
+    normed = cfg.finalized()
     assert isinstance(normed.inner, RMSNorm.Config)
     assert normed.inner.channels_in == 8
     cfg.inner = Embedding.Config()
-    table = cfg.copy_tree().finalize()
+    table = cfg.finalized()
     assert isinstance(table.inner, Embedding.Config)
     assert (table.inner.channels_in, table.inner.channels_out) == (8, 8)
 

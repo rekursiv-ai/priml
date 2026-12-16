@@ -10,6 +10,7 @@ from __future__ import annotations
 from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
+from unittest import mock
 
 import itertools
 
@@ -35,8 +36,6 @@ from priml.testing.golden import mismatches, read_tensors
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from PIL import Image
     from torch import Tensor, nn
     from torch.optim import Optimizer
@@ -190,11 +189,6 @@ def test_a_whole_run_of_each_variant_matches_the_harness(
     assert_exact(stored(f"main/{name}/"), reference.main_record(name, trace))
 
 
-def returning(name: str) -> Callable[[], dict[str, Tensor]]:
-    """Return a stand-in for a record function: ``name`` mapped to zero."""
-    return lambda: {name: torch.zeros(1)}
-
-
 def fake_lockstep(name: str) -> tuple[dict[str, Tensor], list[dict[str, Tensor]]]:
     """Stand in for :func:`reference.method_lockstep`: one key per variant."""
     return {f"methods/{name}": torch.zeros(1)}, []
@@ -239,7 +233,11 @@ def test_the_port_record_joins_every_component(
     tmp_path: Path,
 ) -> None:
     for name in ("recipe_record", "split_record", "evaluation_record", "method_record"):
-        monkeypatch.setattr(reference, name, returning(name))
+        monkeypatch.setattr(
+            reference,
+            name,
+            mock.Mock(return_value={name: torch.zeros(1)}),
+        )
     monkeypatch.setattr(reference, "full_size_record", fake_full_size)
     capture = CaptureInputs(tmp_path)
     monkeypatch.setattr(reference, "port_main", capture.port_main)
@@ -409,7 +407,6 @@ def pillow_pixels(image: Image.Image) -> Tensor:
 def test_each_synthetic_split_crosses_the_upstream_pillow_boundary(train: bool) -> None:
     media, label = reference.synthetic_dataset(train=train)
     expected_labels = reference.TRAIN_LABELS if train else reference.TEST_LABELS
-    # upstream._FakeCifar10 requires CIFAR's RGB 32x32 image schema.
     assert media.shape == (len(expected_labels), 3, 32, 32)
     assert media.dtype == torch.uint8
     assert label.dtype == torch.int64

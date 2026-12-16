@@ -45,6 +45,25 @@ if TYPE_CHECKING:
     from priml.train.custom_types import TrainStepOutput
 
 
+def scored_mean(per_position: Tensor, scored: Tensor) -> Tensor:
+    """Average a per-position loss over the scored positions, as torch's mean does.
+
+    Summed in float64 and divided once, so the gradient and every update keep
+    the fused ``reduction="mean"``'s bits; the reported value may differ from it
+    in the last place.
+
+    Args:
+      per_position: ``[N]`` losses, zero where unscored.
+      scored: ``[N]`` booleans.
+
+    Returns:
+      mean: A 0-d tensor in ``per_position``'s dtype.
+
+    """
+    total = per_position.double().sum() / scored.sum()
+    return total.to(per_position.dtype)
+
+
 class Trapezoid:
     """Their ``get_lr`` at ``lr_schedule: trapezoid``: linear up, flat, linear down."""
 
@@ -105,12 +124,10 @@ def recpre_optimizer() -> CompositeOptimizer.Config:
     weights, table, norms = (EllisAdam.Config() for _ in range(3))
     norms.weight_decay = 0.0
     composite.optimizers = [weights, table, norms]
-    table_names = matching("embed")
-    norm_names = matching("norm", "bias")
     composite.select = [
         complement(matching("embed", "norm", "bias")),
-        table_names,
-        norm_names,
+        matching("embed"),
+        matching("norm", "bias"),
     ]
     return composite
 
@@ -143,23 +160,27 @@ class RecurrentDepthTrainStep(TrainStep):
         loss: Makeable[Callable[..., LossOutput]] = field(
             default_factory=lambda: SimpleLoss.Config(
                 loss_fn=cross_entropy,
-                kwargs={"reduction": "mean"},
+                kwargs={"reduction": "none"},
             ),
         )
-        """Training loss: the mean cross-entropy over every position."""
+        """Training loss per position; the step averages it over every position."""
 
         loss_eval: Makeable[Callable[..., LossOutput]] = field(
             default_factory=lambda: SimpleLoss.Config(
                 loss_fn=cross_entropy,
-                kwargs={"reduction": "mean", "ignore_index": 65_509},
+                kwargs={"reduction": "none"},
             ),
         )
-        """Validation loss: the mean cross-entropy ignoring their tokenizer's
-        ``<|pad|>``."""
+        """Validation loss per position; ``pad_label`` positions reach it as
+        ``-100``, which it scores zero, and the step averages over the rest."""
+
+        pad_label: int = -1
+        """Label validation does not score; -1 inherits the dataset's pad id."""
 
     def __init__(self, config: Config) -> None:
         super().__init__(config)
         self.loss_eval: Callable[..., LossOutput] = config.loss_eval.make()
+        self.pad_label = config.pad_label
 
     @property
     @override
@@ -184,9 +205,11 @@ class RecurrentDepthTrainStep(TrainStep):
         step = self.model.step = self.global_step + 1
         logits = self(media)
         assert isinstance(logits, Tensor)
-        loss = self.loss(logits.view(-1, logits.shape[-1]), label=label.view(-1))[
+        labels = label.view(-1)
+        per_position = self.loss(logits.view(-1, logits.shape[-1]), label=labels)[
             "loss"
         ]
+        loss = scored_mean(per_position, labels != -100)
         (loss / self.accumulate_grad_batches).backward()
         with self.timer_step:
             schedule = cast(AbsoluteRateSchedule, self.lr_schedule)
@@ -220,10 +243,12 @@ class RecurrentDepthTrainStep(TrainStep):
         num_steps = torch.as_tensor([depth, 0])
         logits = self.call_eval(media, num_steps=num_steps)
         assert isinstance(logits, Tensor)
-        return self.loss_eval(
+        labels = label.view(-1).masked_fill(label.view(-1) == self.pad_label, -100)
+        per_position = self.loss_eval(
             logits.reshape(-1, logits.shape[-1]),
-            label=label.view(-1),
+            label=labels,
         )["loss"]
+        return scored_mean(per_position, labels != -100)
 
     @override
     def eval_loss(self, **preprocessed_batch: object) -> TrainStepOutput:

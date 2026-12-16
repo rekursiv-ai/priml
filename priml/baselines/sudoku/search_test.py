@@ -1,18 +1,28 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
+from functools import partial
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 from torch import Tensor
+from torch._subclasses.fake_tensor import FakeTensor
 
 import pytest
 import torch
 
+from priml.baselines.sudoku import search as search_module
 from priml.baselines.sudoku.puzzle_spec import SudokuSpec, sudoku_group_indices
+from priml.baselines.sudoku.rollout import (
+    learned_persistent_rollout_rows,
+    segmented_rollout_rows,
+)
 from priml.baselines.sudoku.search import (
     HpsSearch,
     _empty_result,
     _violated_group_counts,
     accepted_grids,
+    expand_pin_tree,
     run_learned_pin_search_fast,
     run_pin_search_fast,
     run_search,
@@ -20,6 +30,8 @@ from priml.baselines.sudoku.search import (
 )
 from priml.baselines.sudoku.testing import sudoku_solution, tiny_recursion_config
 from priml.baselines.sudoku.views import IDENTITY_DIGITS
+from priml.model.prefix import SparsePuzzleEmbedding
+from priml.testing.devices import fake_accelerator
 
 
 if TYPE_CHECKING:
@@ -263,8 +275,9 @@ def test_eval_search_run_branches_and_errors() -> None:
 
 def test_a_puzzle_embedding_model_reads_the_batch_identifiers() -> None:
     model_config = tiny_recursion_config()
-    model_config.num_puzzle_identifiers = 3
-    model_config.puzzle_emb_len = 2
+    puzzle_emb = model_config.puzzle_emb = SparsePuzzleEmbedding.Config()
+    puzzle_emb.num_puzzles = 3
+    puzzle_emb.num_tokens = 2
     model = model_config.make().eval()
     config = HpsSearch.Config(
         max_act_steps=2,
@@ -307,6 +320,238 @@ def test_search_without_checkpoints_rolls_the_family_forward() -> None:
     )
     assert result.accepted.shape == (2,)
     assert not bool(result.accepted.any())
+
+
+class _LearnedStandIns:
+    """Scripted root rollout and pin search behind ``HpsSearch._run_learned``."""
+
+    def __init__(self, root_scores: Tensor, device: torch.device) -> None:
+        self.device = device
+        self.root_predictions = torch.arange(3 * 81).reshape(3, 81).remainder(9) + 2
+        self.root_logits = torch.nn.functional.one_hot(
+            self.root_predictions,
+            11,
+        ).float()
+        self.root_scores = root_scores
+        self.root_call: tuple[int, Tensor, tuple[int, ...]] | None = None
+        self.stability: bool | None = None
+        self.family_steps: int | None = None
+        self.rollout: object = None
+        self.search_kwargs: dict[str, object] | None = None
+        self.search = search_module.LearnedPinSearchResult(
+            accepted=torch.tensor([False, True, False]),
+            grids=torch.full((3, 81), 7),
+            scores=torch.tensor([0.0, 0.8, 0.0]),
+            nodes=torch.tensor([0, 5, 0]),
+            depth=torch.tensor([-1, 2, -1]),
+            visited_predictions=[torch.zeros(2, 81)],
+            visited_puzzles=[torch.ones(2)],
+        )
+
+    def checkpoint_rows(
+        self,
+        model: object,
+        step_kwargs: object,
+        max_steps: int,
+        boards: Tensor,
+        rows: Tensor,
+        *,
+        checkpoints: tuple[int, ...],
+    ) -> SimpleNamespace:
+        del model, step_kwargs, boards
+        self.root_call = (max_steps, rows, checkpoints)
+        return SimpleNamespace(logits=self.root_logits.to(self.device))
+
+    def persistence(
+        self,
+        checkpoint: SimpleNamespace,
+        *,
+        require_prediction_stability: bool,
+    ) -> Tensor:
+        del checkpoint
+        self.stability = require_prediction_stability
+        return self.root_scores.to(self.device)
+
+    def family(
+        self,
+        model: object,
+        media: Tensor,
+        *,
+        step_kwargs: object,
+        max_steps: int,
+    ) -> tuple[dict[str, Tensor], None]:
+        del model, media, step_kwargs
+        self.family_steps = max_steps
+        logits = self.root_logits.to(self.device)
+        return {"logits": logits, "q_halt": self.root_scores.to(self.device)}, None
+
+    def pin_search(
+        self,
+        rollout: object,
+        **kwargs: object,
+    ) -> search_module.LearnedPinSearchResult:
+        self.rollout = rollout
+        self.search_kwargs = kwargs
+        search = self.search
+        return search_module.LearnedPinSearchResult(
+            accepted=search.accepted.to(self.device),
+            grids=search.grids.to(self.device),
+            scores=search.scores.to(self.device),
+            nodes=search.nodes.to(self.device),
+            depth=search.depth.to(self.device),
+            visited_predictions=search.visited_predictions,
+            visited_puzzles=search.visited_puzzles,
+        )
+
+
+def _learned_run(
+    monkeypatch: pytest.MonkeyPatch,
+    config: HpsSearch.Config,
+    stand_ins: _LearnedStandIns,
+    valid_count: int,
+) -> search_module.SearchResult:
+    monkeypatch.setattr(
+        search_module,
+        "learned_checkpoint_rollout_rows",
+        stand_ins.checkpoint_rows,
+    )
+    monkeypatch.setattr(
+        search_module,
+        "learned_persistence_scores",
+        stand_ins.persistence,
+    )
+    monkeypatch.setattr(search_module, "family_rollout", stand_ins.family)
+    monkeypatch.setattr(
+        search_module,
+        "run_learned_pin_search_fast",
+        stand_ins.pin_search,
+    )
+    media = torch.full((3, 81), 1, dtype=torch.long, device=stand_ins.device)
+    return config.make().run(
+        tiny_recursion_config().make(),
+        {"media": media, "valid_count": valid_count},
+    )
+
+
+def _truthy(tensor: FakeTensor) -> bool:
+    del tensor
+    return True
+
+
+def test_learned_search_keeps_every_tensor_on_the_media_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = HpsSearch.Config(max_act_steps=2, acceptance_checkpoints=(1, 2))
+    config.root_acceptance_threshold = 0.5
+    with fake_accelerator("HpsSearch._run_learned") as device:
+        stand_ins = _LearnedStandIns(torch.tensor([0.5, 0.2, 0.9]), device)
+        monkeypatch.setattr(FakeTensor, "__bool__", _truthy)
+        result = _learned_run(monkeypatch, config, stand_ins, valid_count=2)
+        assert stand_ins.root_call is not None
+        assert stand_ins.root_call[1].device.type == device.type
+        for tensor in (
+            result.accepted,
+            result.root_predictions,
+            result.final_predictions,
+            result.scores,
+            result.root_scores,
+            result.nodes,
+            result.depth,
+            result.scored,
+        ):
+            assert tensor.device.type == device.type
+
+
+@pytest.mark.parametrize("checkpoints", [(1, 2), ()])
+def test_learned_search_merges_root_and_pin_search_results(
+    monkeypatch: pytest.MonkeyPatch,
+    checkpoints: tuple[int, ...],
+) -> None:
+    config = HpsSearch.Config(
+        max_act_steps=2,
+        acceptance_checkpoints=checkpoints,
+        require_prediction_stability=bool(checkpoints),
+        early_exit_at_q8=not checkpoints,
+        continue_threshold=0.25,
+        root_acceptance_threshold=0.5,
+        acceptance_threshold=0.7,
+        search_depth=3,
+        search_candidates=2,
+        search_cell_attempts=4,
+        search_budget=8,
+        search_max_rows=5,
+    )
+    stand_ins = _LearnedStandIns(torch.tensor([0.5, 0.2, 0.9]), torch.device("cpu"))
+    result = _learned_run(monkeypatch, config, stand_ins, valid_count=2)
+
+    assert torch.equal(result.scored, torch.tensor([True, True, False]))
+    assert torch.equal(result.accepted, torch.tensor([True, True, False]))
+    assert torch.equal(result.root_predictions, stand_ins.root_predictions)
+    expected = stand_ins.root_predictions.clone()
+    expected[1] = 7
+    assert torch.equal(result.final_predictions, expected)
+    assert torch.equal(result.scores, torch.tensor([0.5, 0.8, 0.9]))
+    assert torch.equal(result.root_scores, torch.tensor([0.5, 0.2, 0.9]))
+    assert torch.equal(result.nodes, torch.tensor([0, 5, 0]))
+    assert torch.equal(result.depth, torch.tensor([0, 2, -1]))
+    assert result.visited_predictions is stand_ins.search.visited_predictions
+    assert result.visited_puzzles is stand_ins.search.visited_puzzles
+
+    search_kwargs = stand_ins.search_kwargs
+    assert search_kwargs is not None
+    active, media = search_kwargs.pop("active"), search_kwargs.pop("media")
+    assert isinstance(active, Tensor)
+    assert isinstance(media, Tensor)
+    assert torch.equal(active, torch.tensor([False, True, False]))
+    assert torch.equal(media, torch.full((3, 81), 1))
+    assert search_kwargs.pop("base_logits") is not None
+    assert search_kwargs == {
+        "acceptance_threshold": 0.7,
+        "depth": 3,
+        "candidates": 2,
+        "cell_attempts": 4,
+        "budget": 8,
+        "max_rows": 5,
+    }
+    rollout = stand_ins.rollout
+    assert isinstance(rollout, partial)
+    assert rollout.args[1:] == ({}, 2)
+    if checkpoints:
+        assert rollout.func is learned_persistent_rollout_rows
+        assert rollout.keywords == {
+            "checkpoints": (1, 2),
+            "require_prediction_stability": True,
+        }
+        assert stand_ins.root_call is not None
+        max_steps, rows, root_checkpoints = stand_ins.root_call
+        assert (max_steps, rows.tolist(), root_checkpoints) == (2, [0, 1, 2], (1, 2))
+        assert stand_ins.stability is True
+    else:
+        assert rollout.func is segmented_rollout_rows
+        assert rollout.keywords == {
+            "continue_threshold": 0.25,
+            "early_exit_at_q8": True,
+        }
+        assert stand_ins.family_steps == 2
+
+
+def test_learned_search_skips_pin_search_when_the_root_accepts_every_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = HpsSearch.Config(max_act_steps=2, acceptance_checkpoints=())
+    config.require_prediction_stability = False
+    config.root_acceptance_threshold = 0.5
+    stand_ins = _LearnedStandIns(torch.tensor([0.9, 0.9, 0.9]), torch.device("cpu"))
+    result = _learned_run(monkeypatch, config, stand_ins, valid_count=3)
+
+    assert stand_ins.search_kwargs is None
+    assert torch.equal(result.accepted, torch.ones(3, dtype=torch.bool))
+    assert torch.equal(result.final_predictions, stand_ins.root_predictions)
+    assert result.nodes.dtype == torch.int64
+    assert torch.equal(result.nodes, torch.zeros(3, dtype=torch.int64))
+    assert torch.equal(result.depth, torch.zeros(3, dtype=torch.int64))
+    assert result.visited_predictions == []
+    assert result.visited_puzzles == []
 
 
 def test_grid_acceptance_and_group_counts_pin_validity_rules() -> None:
@@ -859,6 +1104,74 @@ def test_run_pin_search_fast_starts_no_attempt_past_its_budget() -> None:
         accept_fn=lambda preds, _: torch.zeros(len(preds), dtype=torch.bool),
     )
     assert nodes.tolist() == [2, 2]
+
+
+def test_expand_pin_tree_yields_each_level_and_honors_resolution_and_budget() -> None:
+    """Puzzle 1 resolves at level one, so only puzzle 0 expands and restarts."""
+    media = torch.ones(2, 5, dtype=torch.int64)
+    media[1, 0] = 3
+    base_logits = torch.zeros(2, 5, 11)
+    base_logits[..., 2] = 1
+    resolved = torch.zeros(2, dtype=torch.bool)
+    nodes = torch.zeros(2, dtype=torch.int64)
+    seen: list[tuple[int, list[int], list[int], list[int], list[int], Tensor]] = []
+
+    def rollout(boards: Tensor, rows: Tensor) -> tuple[Tensor, Tensor]:
+        logits = torch.zeros(len(boards), 5, 11)
+        logits[..., 2] = 1
+        return logits, rows.float()
+
+    for level in expand_pin_tree(
+        rollout,
+        lambda part: part[0],
+        media=media,
+        base_logits=base_logits,
+        active=torch.ones(2, dtype=torch.bool),
+        resolved=resolved,
+        nodes=nodes,
+        depth=2,
+        candidates=2,
+        cell_attempts=2,
+        budget=8,
+        max_rows=3,
+    ):
+        assert torch.equal(
+            level.logits,
+            torch.cat([part[0] for part in level.rollouts]),
+        )
+        assert [len(part[1]) for part in level.rollouts] == [
+            min(3, len(level.puzzles) - lo) for lo in range(0, len(level.puzzles), 3)
+        ]
+        seen.append(
+            (
+                level.level,
+                list(cast(Sequence[int], level.puzzles.tolist())),
+                list(cast(Sequence[int], level.node_index.tolist())),
+                list(cast(Sequence[int], nodes.tolist())),
+                [int(row.ne(1).sum()) for row in level.boards],
+                level.boards,
+            ),
+        )
+        resolved[1] = True
+
+    assert [entry[:5] for entry in seen] == [
+        (1, [0, 0, 1, 1], [0, 1, 0, 1], [2, 2], [1, 1, 2, 2]),
+        (2, [0, 0, 0, 0], [2, 3, 4, 5], [6, 2], [2, 2, 2, 2]),
+        (1, [0, 0], [6, 7], [8, 2], [1, 1]),
+    ]
+    assert seen[0][5].tolist() == [
+        [2, 1, 1, 1, 1],
+        [3, 1, 1, 1, 1],
+        [3, 2, 1, 1, 1],
+        [3, 3, 1, 1, 1],
+    ]
+    assert seen[1][5].tolist() == [
+        [2, 2, 1, 1, 1],
+        [2, 3, 1, 1, 1],
+        [3, 2, 1, 1, 1],
+        [3, 3, 1, 1, 1],
+    ]
+    assert seen[2][5].tolist() == [[1, 2, 1, 1, 1], [1, 3, 1, 1, 1]]
 
 
 if __name__ == "__main__":

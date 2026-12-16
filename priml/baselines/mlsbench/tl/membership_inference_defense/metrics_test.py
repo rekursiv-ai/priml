@@ -26,12 +26,12 @@ def scores(*values: float) -> npt.NDArray[np.float32]:
 
 def test_the_auc_is_the_fraction_of_pairs_a_member_wins() -> None:
     member, nonmember = scores(0.9, 0.5, 0.7), scores(0.6, 0.8)
-    # Pairs won: 0.9 beats both, 0.7 beats 0.6, 0.5 beats neither.
     assert auc_from_scores(member, nonmember) == 3 / 6
 
 
 def test_the_auc_is_one_when_every_member_outscores_every_nonmember() -> None:
     assert auc_from_scores(scores(0.9, 0.8), scores(0.1, 0.2, 0.3)) == 1.0
+    assert auc_from_scores(scores(0.9), scores(0.1)) == 1.0
 
 
 def test_the_auc_of_no_pairs_is_zero() -> None:

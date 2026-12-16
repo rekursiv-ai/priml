@@ -29,9 +29,6 @@ if TYPE_CHECKING:
     from rdkit import Chem
 
 
-_SCRIPTS_DIR: Final = _CWD
-
-
 def test_actual_element_core_ring_and_formula_records(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -171,9 +168,9 @@ def test_analog_writer_retains_all_rows_numeric_graphs_and_provenance(
     assert from_plain(manifest["generator"], dict[str, str]) == {
         path.name: hashlib.sha256(path.read_bytes()).hexdigest()
         for path in (
-            _SCRIPTS_DIR / "analog_data.py",
-            _SCRIPTS_DIR / "rdkit_backend.py",
-            _SCRIPTS_DIR.parent / "chemistry.py",
+            _CWD / "analog_data.py",
+            _CWD / "rdkit_backend.py",
+            _CWD.parent / "chemistry.py",
         )
     }
     with pytest.raises(FileExistsError):

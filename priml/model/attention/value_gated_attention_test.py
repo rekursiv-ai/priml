@@ -34,17 +34,16 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 def test_value_gated_attention_config_pprint() -> None:
-    config = ValueGatedAttention.Config(
-        channels_in=16,
-        num_heads=2,
-        channels_head=8,
-        gate_channels=4,
-        window=4,
-    )
     assert_pprint_golden(
         test_file=__file__,
         name="value_gated_attention",
-        config=config,
+        config=ValueGatedAttention.Config(
+            channels_in=16,
+            num_heads=2,
+            channels_head=8,
+            gate_channels=4,
+            window=4,
+        ),
     )
 
 
@@ -177,23 +176,25 @@ def test_value_gated_attention_zero_window_output_is_its_own_value() -> None:
     assert torch.equal(actual, expected)
 
 
-def test_value_gated_attention_uses_the_value_embedding() -> None:
-    attention = ValueGatedAttention.Config(
-        channels_in=16,
-        num_heads=2,
-        channels_head=8,
-        gate_channels=4,
-        window=4,
-    ).make()
-    cos_sin = RoPE.Config(channels_head=8).make()(torch.arange(4))
-    x = torch.randn(2, 4, 16)
-    value_embedding = torch.randn(2, 4, 16)
-
-    assert attention(x, cos_sin=cos_sin, value_embedding=value_embedding).shape == (
-        2,
-        4,
-        16,
-    )
+def test_value_gated_attention_adds_the_gated_value_embedding() -> None:
+    """A fresh gate is ``2 * sigmoid(0) == 1``, so the embedding adds unchanged."""
+    config = ValueGatedAttention.Config()
+    config.channels_in = 16
+    config.channels_head = 8
+    config.gate_channels = 4
+    config.window = 0
+    attention = config.make()
+    with torch.no_grad(), sdpa_kernel(SDPBackend.MATH):
+        attention.proj_out.weight.copy_(torch.eye(16))
+        x = torch.randn(2, 3, 16)
+        value_embedding = torch.randn(2, 3, 16)
+        expected = attention.proj_v(x) + value_embedding
+        actual = attention(
+            x,
+            cos_sin=RoPE.Config(8).make()(torch.arange(3)),
+            value_embedding=value_embedding,
+        )
+    assert torch.equal(actual, expected)
 
 
 def test_value_gated_attention_ungated_reset() -> None:
@@ -220,7 +221,7 @@ def test_value_gated_attention_ungated_rejects_a_value_embedding() -> None:
     x = torch.randn(2, 4, 16)
     cos_sin = RoPE.Config(channels_head=8).make()(torch.arange(4))
 
-    with pytest.raises(ValueError, match="value_gate"):
+    with pytest.raises(ValueError, match="gated=False"):
         attention(x, cos_sin=cos_sin, value_embedding=x)
 
 
@@ -252,15 +253,15 @@ def test_value_gated_attention_derives_a_window_only_when_it_can() -> None:
     config.gate_channels = 4
     config.depth_index = ((3, 4),)
     config.max_seq_len = 0
-    assert config.copy_tree().finalize().window == -1
+    assert config.finalized().window == -1
     config.max_seq_len = 1
-    assert config.copy_tree().finalize().window == 1
+    assert config.finalized().window == 1
     config.max_seq_len = 8
     config.window = 3
-    assert config.copy_tree().finalize().window == 3
+    assert config.finalized().window == 3
     config.window = -1
     config.depth_index = ()
-    assert config.copy_tree().finalize().window == -1
+    assert config.finalized().window == -1
 
 
 def test_value_gated_attention_derives_heads_from_a_positive_head_width() -> None:
@@ -269,9 +270,9 @@ def test_value_gated_attention_derives_heads_from_a_positive_head_width() -> Non
     config.channels_in = 6
     config.gate_channels = 4
     config.channels_head = 0
-    assert config.copy_tree().finalize().num_heads == -1
+    assert config.finalized().num_heads == -1
     config.channels_head = 1
-    assert config.copy_tree().finalize().num_heads == 6
+    assert config.finalized().num_heads == 6
 
 
 def test_value_gated_attention_reads_only_minus_one_as_the_whole_stream() -> None:
@@ -280,11 +281,11 @@ def test_value_gated_attention_reads_only_minus_one_as_the_whole_stream() -> Non
     config.channels_in = 6
     config.channels_head = 3
     config.gate_channels = -1
-    assert config.copy_tree().finalize().gate_channels == 6
+    assert config.finalized().gate_channels == 6
     config.gate_channels = 1
-    assert config.copy_tree().finalize().gate_channels == 1
+    assert config.finalized().gate_channels == 1
     config.gate_channels = -2
-    assert config.copy_tree().finalize().gate_channels == -2
+    assert config.finalized().gate_channels == -2
 
 
 def test_value_gated_attention_with_no_width_stays_unset() -> None:
@@ -293,14 +294,13 @@ def test_value_gated_attention_with_no_width_stays_unset() -> None:
 
 
 def test_value_gated_attention_reset_initializes_affine_qk_norms() -> None:
-    config = ValueGatedAttention.Config(
+    attention = ValueGatedAttention.Config(
         channels_in=16,
         num_heads=2,
         channels_head=8,
         gate_channels=4,
         norm_qk=RMSNorm.Config(elementwise_affine=True),
-    )
-    attention = config.make()
+    ).make()
     assert isinstance(attention.norm_q, RMSNorm)
     assert isinstance(attention.norm_k, RMSNorm)
     assert attention.norm_q.weight is not None
@@ -389,9 +389,9 @@ def test_value_gated_attention_traces_and_places() -> None:
     x = torch.randn(2, 8, 16)
     keywords = {"cos_sin": RoPE.Config(8).make()(torch.arange(8)), "value_embedding": x}
 
-    traced = cost(config, x, keywords=keywords)
-
-    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert cost(config, x, keywords=keywords).params == sum(
+        p.numel() for p in module.parameters()
+    )
     assert_forward_placed(module, x, _run_gated)
 
 
@@ -426,6 +426,11 @@ def test_dropout_kernel_drops_attention_weights_only_in_training(window: int) ->
     expected = sdpa_attention(q, k, v, window=window, dropout_p=0.5)
     assert torch.equal(dropped, expected)
     assert not torch.allclose(dropped, plain)
+    assert_forward_placed(
+        kernel,
+        (q, k, v),
+        lambda module, qkv: cast(DropoutSdpaCausal, module)(*qkv, window=window),
+    )
 
 
 @pytest.mark.parametrize("window", [-1, 0, 1, 4])

@@ -39,14 +39,20 @@ def tiny_instances() -> list[Instance]:
             ],
             "haystack_session_ids": ["f_1", "answer_a1", "f_2"],
             "haystack_sessions": [
-                [_user("What is the weather today?"), _assistant("Sunny and warm.")],
                 [
-                    _user("I adopted a cat, her name is Miso.", answer=True),
-                    _assistant("Congratulations on Miso!", answer=False),
-                    _user("My cat likes tuna.", answer=False),
-                    _assistant("Tuna is a fine treat.", answer=False),
+                    _turn("user", "What is the weather today?"),
+                    _turn("assistant", "Sunny and warm."),
                 ],
-                [_user("Suggest dog food brands."), _assistant("Try these.")],
+                [
+                    _turn("user", "I adopted a cat, her name is Miso.", answer=True),
+                    _turn("assistant", "Congratulations on Miso!", answer=False),
+                    _turn("user", "My cat likes tuna.", answer=False),
+                    _turn("assistant", "Tuna is a fine treat.", answer=False),
+                ],
+                [
+                    _turn("user", "Suggest dog food brands."),
+                    _turn("assistant", "Try these."),
+                ],
             ],
             "answer_session_ids": ["answer_a1"],
         },
@@ -60,10 +66,13 @@ def tiny_instances() -> list[Instance]:
             "haystack_session_ids": ["answer_b2", "f_3"],
             "haystack_sessions": [
                 [
-                    _user("Plan my morning.", answer=False),
-                    _assistant("You walked three dogs.", answer=True),
+                    _turn("user", "Plan my morning.", answer=False),
+                    _turn("assistant", "You walked three dogs.", answer=True),
                 ],
-                [_user("I walked my neighbor's dogs."), _assistant("Kind of you.")],
+                [
+                    _turn("user", "I walked my neighbor's dogs."),
+                    _turn("assistant", "Kind of you."),
+                ],
             ],
             "answer_session_ids": ["answer_b2"],
         },
@@ -82,33 +91,29 @@ def tiny_instances() -> list[Instance]:
             "haystack_session_ids": ["answer_c1_2", "answer_c1_1", "f_4", "f_5"],
             "haystack_sessions": [
                 [
-                    _user("Back from Rome, the food was great.", answer=True),
-                    _assistant("Welcome back!", answer=False),
+                    _turn("user", "Back from Rome, the food was great.", answer=True),
+                    _turn("assistant", "Welcome back!", answer=False),
                 ],
                 [
-                    _user("Packing for Oslo  tomorrow.", answer=True),
-                    _assistant("Bring a coat.", answer=False),
-                    _user("Thanks!", answer=False),
+                    _turn("user", "Packing for Oslo  tomorrow.", answer=True),
+                    _turn("assistant", "Bring a coat.", answer=False),
+                    _turn("user", "Thanks!", answer=False),
                 ],
-                [_user("Recipe for bread?"), _assistant("Flour, water, salt.")],
-                [_user("Tell me a joke."), _assistant("Why did the chicken...")],
+                [
+                    _turn("user", "Recipe for bread?"),
+                    _turn("assistant", "Flour, water, salt."),
+                ],
+                [
+                    _turn("user", "Tell me a joke."),
+                    _turn("assistant", "Why did the chicken..."),
+                ],
             ],
             "answer_session_ids": ["answer_c1_1", "answer_c1_2"],
         },
     ]
 
 
-def _user(content: str, *, answer: bool | None = None) -> Turn:
-    """Return a user turn, labelled when ``answer`` is given."""
-    return _turn("user", content, answer)
-
-
-def _assistant(content: str, *, answer: bool | None = None) -> Turn:
-    """Return an assistant turn, labelled when ``answer`` is given."""
-    return _turn("assistant", content, answer)
-
-
-def _turn(role: str, content: str, answer: bool | None) -> Turn:
+def _turn(role: str, content: str, *, answer: bool | None = None) -> Turn:
     """Return a turn with an evidence label only when ``answer`` is given."""
     if answer is None:
         return {"role": role, "content": content}

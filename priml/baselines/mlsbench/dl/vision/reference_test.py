@@ -11,8 +11,11 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
+from unittest import mock
 
 import warnings
+
+from configgle import PartialConfig
 
 import pytest
 import torch
@@ -23,6 +26,7 @@ from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop, exp0
 from priml.baselines.mlsbench.dl.vision.mobilenet import MobileNetV2
 from priml.baselines.mlsbench.dl.vision.model import BasicBlock, GlobalAvgPool, ResNet
 from priml.baselines.mlsbench.dl.vision.scripts import capture_reference
+from priml.baselines.mlsbench.dl.vision.train_step import LossContext
 from priml.baselines.mlsbench.dl.vision.vgg import VGG16BN
 from priml.testing.golden import mismatches, read_tensors
 
@@ -473,6 +477,51 @@ def test_the_tiny_network_narrows_each_reference_width() -> None:
     ] == [reference.TINY_WIDTHS[w] for w in (16, 32, 64)]
 
 
+def test_bound_names_the_function_and_every_keyword_a_partial_config_binds() -> None:
+    assert reference.bound(PartialConfig(torch.add, alpha=2)) == {
+        "fn": torch.add,
+        "alpha": 2,
+    }
+
+
+@pytest.mark.parametrize(("order", "same"), [((0, 1), True), ((1, 0), False)])
+def test_given_media_replace_the_fixed_batches_of_each_update(
+    order: tuple[int, int],
+    same: bool,
+) -> None:
+    def run(media: list[torch.Tensor]) -> dict[str, torch.Tensor]:
+        with reference.seeded(reference.SEED):
+            step = reference.tiny_step(
+                exp000,
+                blocks=(1, 1, 1),
+                classes=reference.CLASSES,
+                epochs=reference.EPOCHS,
+            )
+            return reference.train_updates(step, media=media)
+
+    fixed = run([])
+    given = run([reference.fixed_media(i) for i in order])
+    assert torch.equal(given["logits"], fixed["logits"]) is same
+    assert fixed["probe"].shape == (reference.STEPS, 2, reference.CLASSES)
+
+
+def test_train_updates_keeps_each_state_and_runs_the_hook_after_each_update() -> None:
+    states: list[dict[str, torch.Tensor]] = []
+    after = mock.Mock()
+    step = reference.tiny_step(
+        exp000,
+        blocks=(1, 1, 1),
+        classes=reference.CLASSES,
+        epochs=reference.EPOCHS,
+    )
+    record = reference.train_updates(step, states=states, after_update=after)
+    assert after.call_count == len(states) == reference.STEPS
+    assert record["loss"].shape == (reference.STEPS,)
+    final = step.model.state_dict()
+    assert all(torch.equal(v, final[k]) for k, v in states[-1].items())
+    assert not all(torch.equal(v, states[-1][k]) for k, v in states[0].items())
+
+
 def test_the_tiny_network_is_built_on_the_cpu_whatever_the_default_device(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -547,6 +596,16 @@ def test_scripted_evaluations_are_not_monotone() -> None:
     assert len(reference.SCRIPTED_CORRECT) == 200
     assert max(reference.SCRIPTED_CORRECT) > reference.SCRIPTED_CORRECT[-1]
     assert max(reference.SCRIPTED_CORRECT) < reference.SCRIPTED_TOTAL
+
+
+def test_the_context_spy_forwards_the_context_it_records() -> None:
+    loss = mock.Mock(return_value={"loss": torch.zeros(())})
+    contexts: list[LossContext] = []
+    context = LossContext(num_classes=4, epoch=1, total_epochs=2)
+    logits, label = torch.zeros(2, 4), torch.tensor([0, 3])
+    reference.ContextSpy(loss, contexts)(logits, label=label, context=context)
+    loss.assert_called_once_with(logits, label=label, context=context)
+    assert contexts == [context]
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ __all__ = [
     "LaunchableExperiment",
     "Matrix",
     "MetricObjective",
+    "TakesClosure",
     "Vector",
 ]
 
@@ -70,6 +71,22 @@ class HasNormalizedWorkingDirPattern(Protocol):
     base_dir: Path | str | None
 
     working_dir: Path | str
+
+
+@runtime_checkable
+class TakesClosure(Protocol):
+    """An optimizer that declares whether its ``step`` needs the loss closure.
+
+    A torch first-order optimizer executes any closure it is handed, running a
+    second forward, so callers forward the closure only when
+    ``requires_closure`` is true. An optimizer without the attribute never
+    takes it.
+    """
+
+    @property
+    def requires_closure(self) -> bool:
+        """Whether ``step`` must receive the loss-recomputing closure."""
+        ...
 
 
 Float32MatmulPrecision = Literal["highest", "high", "medium"]

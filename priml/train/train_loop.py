@@ -641,7 +641,7 @@ class TrainLoop:
         over = is_rank_zero() and self._max_time_elapsed() >= self.max_time
         flag = torch.tensor(1.0 if over else 0.0, device=collective_device())
         dist.broadcast(flag, src=0)
-        reached = bool(flag.item() > 0.0)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+        reached = flag.item() > 0.0
         if reached:
             self._time_limit_latched = True
         return reached
@@ -698,7 +698,7 @@ class TrainLoop:
         )
         flag = torch.tensor(1.0 if over else 0.0, device=collective_device())
         dist.broadcast(flag, src=0)
-        return bool(flag.item() > 0.0)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+        return flag.item() > 0.0
 
     def _check_eval_deadline(self, eval_start: float) -> None:
         """Reject completed metric work over budget; never preempt metric code."""

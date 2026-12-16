@@ -83,8 +83,6 @@ def test_relaxloss_backpropagates_through_the_logits_only() -> None:
         "loss"
     ].backward()
     assert leaf.grad is not None
-    # A correct example only ascends its own cross-entropy: gradient
-    # -(onehot - softmax) / B, with the target detached.
     probs = functional.softmax(logits, dim=1)
     expected = (probs[0] - functional.one_hot(label[0], 4)) * -1 / 3
     torch.testing.assert_close(leaf.grad[0], expected)

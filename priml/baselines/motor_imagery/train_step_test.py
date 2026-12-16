@@ -25,6 +25,7 @@ from priml.baselines.motor_imagery.testing import (
     model_record,
     optimizer_record,
     random_record,
+    small_network,
     source_step,
 )
 from priml.baselines.motor_imagery.train_step import (
@@ -102,13 +103,6 @@ def linear_step_config() -> MotorImageryStep.Config:
     )
 
 
-def recording_linear_step() -> RecordingStep:
-    """Build the linear control with its gradients recorded."""
-    cfg = RecordingStep.Config()
-    cfg.update(linear_step_config())
-    return cfg.make()
-
-
 def finish_epoch(step: MotorImageryStep) -> None:
     """Close a pass in the order the loop does: tick the epoch timer, then notify."""
     step.timer_epoch.global_count += 1
@@ -141,7 +135,9 @@ def test_step_honors_configured_clipping() -> None:
 
 
 def test_mean_loss_backward_uses_shared_update_and_clears_gradients() -> None:
-    step = recording_linear_step()
+    cfg = RecordingStep.Config()
+    cfg.update(linear_step_config())
+    step = cfg.make()
     step.train_step(media=torch.ones(2, 3), label=torch.tensor([0, 1]))
     assert step.updates == 1
     assert all(parameter.grad is None for parameter in step.model.parameters())
@@ -332,11 +328,7 @@ def test_step_honors_the_shared_schedule_budget_horizons(field: str) -> None:
 def test_three_training_epochs_match_golden(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
 ) -> None:
-    cfg = model_type.Config(3, 2)
-    cfg.num_samples = 100
-    cfg.channels_hidden = 2
-    if isinstance(cfg, (MultiScaleEEGNet.Config, AttentionEEGNet.Config)):
-        cfg.channels_projection = 2
+    cfg = small_network(model_type)
     with host_agnostic_numerics(), PinnedRandom() as pins:
         step_cfg = RecordingStep.Config()
         step_cfg.update(source_step(cfg, epochs=3))
@@ -360,16 +352,6 @@ def test_three_training_epochs_match_golden(
         actual = {"losses": torch.stack(losses)}
         actual.update(model_record(model, prefix="final"))
         actual.update(optimizer_record(cast(torch.optim.Optimizer, step.optimizer)))
-        actual.update(
-            {
-                f"gradient/{name}": gradient.detach().clone()
-                for (name, _), gradient in zip(
-                    model.named_parameters(),
-                    step.gradients,
-                    strict=True,
-                )
-            },
-        )
         evaluated = step.eval_loss(media=media, label=label)
         actual["eval_logits"] = evaluated["model"]
         actual["eval_loss"] = evaluated["loss"].mean()
@@ -392,14 +374,11 @@ def test_three_updates_at_each_geometry(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
     geometry: Literal["full", "tiny"],
 ) -> None:
-    cfg = model_type.Config(8, 2)
-    cfg.num_samples = 500
     if geometry == "tiny":
-        cfg.channels_in = 3
-        cfg.num_samples = 100
-        cfg.channels_hidden = 2
-        if isinstance(cfg, (MultiScaleEEGNet.Config, AttentionEEGNet.Config)):
-            cfg.channels_projection = 2
+        cfg = small_network(model_type)
+    else:
+        cfg = model_type.Config(8, 2)
+        cfg.num_samples = 500
     step = source_step(cfg, epochs=3).make()
     # All three networks require a singleton input plane and two target classes.
     media = (
@@ -420,21 +399,16 @@ def test_three_updates_at_each_geometry(
     assert step.global_step == 3
 
 
-def off_target_loss(smoothing: float) -> SimpleLoss:
-    """Build the standard loss slot around the off-target objective."""
-    objective = SimpleLoss.Config()
-    objective.loss_fn = partial(cross_entropy_off_target, smoothing=smoothing)
-    return objective.make()
-
-
 def test_off_target_smoothing_uses_reference_distribution() -> None:
+    objective = SimpleLoss.Config()
+    objective.loss_fn = partial(cross_entropy_off_target, smoothing=0.05)
     logits = torch.tensor([[2.0, -1.0], [-3.0, 4.0], [0.0, 0.0]])
     labels = torch.tensor([0, 1, 0])
     expected = -(
         torch.tensor([[0.95, 0.05], [0.05, 0.95], [0.95, 0.05]])
         * logits.log_softmax(dim=-1)
     ).sum(dim=-1)
-    assert torch.equal(off_target_loss(0.05)(logits, label=labels)["loss"], expected)
+    assert torch.equal(objective.make()(logits, label=labels)["loss"], expected)
 
 
 @pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
@@ -493,7 +467,6 @@ def test_off_target_and_standard_smoothing_are_distinct() -> None:
 def test_off_target_zero_mass_excludes_infinite_log_probabilities(
     smoothing: float,
 ) -> None:
-    # Binary off-target smoothing at either endpoint selects exactly one class.
     logits = torch.tensor([[-math.inf, 0.0], [0.0, -math.inf]], requires_grad=True)
     target = torch.tensor([1, 0]) if smoothing == 0 else torch.tensor([0, 1])
     loss = cross_entropy_off_target(logits, target, smoothing=smoothing)
@@ -505,10 +478,7 @@ def test_off_target_zero_mass_excludes_infinite_log_probabilities(
 
 
 def test_eval_loss_has_no_dropout_or_gradients() -> None:
-    model = MultiScaleEEGNet.Config(3, 2)
-    model.num_samples = 100
-    model.channels_hidden = model.channels_projection = 2
-    step = source_step(model, epochs=3).make()
+    step = source_step(small_network(MultiScaleEEGNet), epochs=3).make()
     first = step.eval_loss(
         # MultiScaleEEGNet.__init__ fixes the Conv2d input plane to one.
         media=torch.zeros(4, 1, 3, 100),

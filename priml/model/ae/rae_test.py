@@ -34,7 +34,6 @@ from priml.model.ae.rae import (
     RAE,
     Decoder,
     Encoder,
-    rae_dinov2_base,
     remap_decoder_state_dict,
     remap_encoder_state_dict,
 )
@@ -84,14 +83,6 @@ def tiny() -> RAE.Config:
 
 def _json(name: str) -> dict[str, object]:
     return json_loads((_TESTDATA / name).read_text(), dict[str, object])
-
-
-def _keys(listing: str) -> dict[str, tuple[int, ...]]:
-    """Parse a ``name shape`` listing of a published checkpoint."""
-    return {
-        key: tuple(int(n) for n in shape.split("x"))
-        for key, shape in (line.split() for line in listing.splitlines())
-    }
 
 
 # A private generator: the harness reseeds the global one before building the module,
@@ -161,7 +152,7 @@ def test_from_hf_parses_the_published_architecture_into_the_defaults() -> None:
         _json("rae_vitxl_decoder_config.json"),
         decoder_patch_size=16,
     )
-    default = rae_dinov2_base()
+    default = RAE.Config()
     assert default.encoder is not None
     assert default.decoder is not None
     default.encoder.checkpoint = default.decoder.checkpoint = None
@@ -172,7 +163,7 @@ def test_from_hf_parses_the_published_architecture_into_the_defaults() -> None:
 def test_published_halves_load_exactly_the_published_tensors() -> None:
     """Remapped, each published file's names and shapes are its half's state, strictly."""
     with torch.device("meta"):
-        config = rae_dinov2_base()
+        config = RAE.Config()
         assert config.encoder is not None
         assert config.decoder is not None
         config.encoder.checkpoint = config.decoder.checkpoint = None
@@ -192,7 +183,10 @@ def test_published_halves_load_exactly_the_published_tensors() -> None:
         ),
     ):
         assert module is not None
-        published = _keys(listing)
+        published = {
+            key: tuple(int(n) for n in shape.split("x"))
+            for key, shape in (line.split() for line in listing.splitlines())
+        }
         assert len(published) == count
         state = {
             name: torch.empty(shape, device="meta") for name, shape in published.items()
@@ -203,7 +197,7 @@ def test_published_halves_load_exactly_the_published_tensors() -> None:
 
 def test_encoder_remap_refuses_an_unknown_tensor() -> None:
     with pytest.raises(KeyError, match=r"pooler\.dense\.weight"):
-        _ = remap_encoder_state_dict({"pooler.dense.weight": torch.zeros(2, 3)})
+        remap_encoder_state_dict({"pooler.dense.weight": torch.zeros(2, 3)})
 
 
 def test_encoder_remap_drops_the_final_norm_and_keeps_what_follows() -> None:
@@ -217,13 +211,11 @@ def test_encoder_remap_drops_the_final_norm_and_keeps_what_follows() -> None:
 
 def test_decoder_remap_refuses_an_unknown_layer_tensor() -> None:
     with pytest.raises(KeyError, match=r"decoder_layers\.0\.unknown\.weight"):
-        _ = remap_decoder_state_dict(
-            {"decoder_layers.0.unknown.weight": torch.zeros(2)},
-        )
+        remap_decoder_state_dict({"decoder_layers.0.unknown.weight": torch.zeros(2)})
 
 
 def test_the_published_checkpoints_are_pinned() -> None:
-    config = rae_dinov2_base()
+    config = RAE.Config()
     assert config.encoder is not None
     assert config.decoder is not None
     assert isinstance(config.encoder.checkpoint, HubFile.Config)
@@ -239,9 +231,9 @@ def test_either_half_can_be_left_out() -> None:
     latent = encoder.encode(_image()).mode()
     assert decoder.decode(latent).shape == (2, 3, 8, 8)
     with pytest.raises(ValueError, match=r"^This RAE was built without a decoder\.$"):
-        _ = encoder.decode(latent)
+        encoder.decode(latent)
     with pytest.raises(ValueError, match=r"^This RAE was built without an encoder\.$"):
-        _ = decoder.encode(_image())
+        decoder.encode(_image())
 
 
 def test_leading_dimensions_pass_through() -> None:
@@ -282,14 +274,14 @@ def test_decode_rejects_a_latent_shape_the_model_was_not_built_for(
         "would reshape them silently."
     )
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
-        _ = tiny().make().decode(torch.zeros(shape))
+        tiny().make().decode(torch.zeros(shape))
 
 
 def test_decoder_rejects_a_token_count_it_was_not_built_for() -> None:
     decoder = tiny().make().decoder
     assert decoder is not None
     with pytest.raises(ValueError, match="built for 4 latent tokens, got 9"):
-        _ = decoder(torch.zeros(2, 9, 8))
+        decoder(torch.zeros(2, 9, 8))
 
 
 @pytest.mark.parametrize("num_patches", [0, -1, 8])
@@ -300,7 +292,7 @@ def test_decoder_refuses_a_patch_count_that_is_not_a_positive_square(
     assert config is not None
     config.num_patches = num_patches
     with pytest.raises(ValueError, match="must be a positive square"):
-        _ = config.make()
+        config.make()
 
 
 def test_decoder_builds_on_a_single_patch() -> None:
@@ -340,12 +332,12 @@ def test_attention_refuses_heads_that_do_not_divide_the_width() -> None:
     assert config is not None
     config.heads = 3
     with pytest.raises(ValueError, match="3 heads do not divide width 8"):
-        _ = config.make()
+        config.make()
 
 
 def test_train_leaves_the_frozen_model_in_eval_mode() -> None:
     model = tiny().make()
-    _ = model.train()
+    model.train()
     assert not model.training
     assert not any(parameter.requires_grad for parameter in model.parameters())
 
@@ -354,14 +346,14 @@ def test_rejects_an_image_size_the_decoder_does_not_produce() -> None:
     config = tiny()
     config.image_size = 16
     with pytest.raises(ValueError, match="decoder patch 4 times the latent grid 2"):
-        _ = config.make()
+        config.make()
 
 
 def test_rejects_an_encoder_side_the_patch_does_not_divide() -> None:
     config = tiny()
     config.encoder_image_size = 10
     with pytest.raises(ValueError, match="divisible by the encoder patch 4"):
-        _ = config.make()
+        config.make()
 
 
 def test_rejects_a_decoder_built_for_another_encoder() -> None:
@@ -375,7 +367,7 @@ def test_rejects_a_decoder_built_for_another_encoder() -> None:
             r"8-wide tokens on 4\.$"
         ),
     ):
-        _ = config.make()
+        config.make()
 
 
 @pytest.mark.parametrize(
@@ -399,7 +391,7 @@ def test_rejects_pixel_statistics_that_would_make_latents_nonfinite(
         f"std {std}."
     )
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
-        _ = config.make()
+        config.make()
 
 
 @pytest.mark.parametrize(
@@ -423,7 +415,7 @@ def test_encoder_from_hf_refuses_an_architecture_it_does_not_build(
     config = _json("dinov2_with_registers_base_config.json")
     config[field] = value
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
-        _ = Encoder.Config.from_hf(config)
+        Encoder.Config.from_hf(config)
 
 
 @pytest.mark.parametrize(
@@ -442,14 +434,14 @@ def test_decoder_from_hf_refuses_an_architecture_it_does_not_build(
     config = _json("rae_vitxl_decoder_config.json")
     config[field] = value
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
-        _ = Decoder.Config.from_hf(config, patch_size=16)
+        Decoder.Config.from_hf(config, patch_size=16)
 
 
 def test_encoder_from_hf_reads_every_field_and_defaults_the_optional_ones() -> None:
     """Values off the defaults, and no SwiGLU, query-key-value bias, or activation keys."""
     config = _json("dinov2_with_registers_base_config.json")
     for optional in ("use_swiglu_ffn", "qkv_bias", "hidden_act"):
-        _ = config.pop(optional, None)
+        config.pop(optional, None)
     config["hidden_size"] = 6
     config["num_hidden_layers"] = 2
     config["num_attention_heads"] = 3
@@ -475,7 +467,7 @@ def test_decoder_from_hf_reads_every_field_and_defaults_the_optional_ones() -> N
     """Values off the defaults, and no activation or query-key-value bias keys."""
     config = _json("rae_vitxl_decoder_config.json")
     for optional in ("hidden_act", "qkv_bias"):
-        _ = config.pop(optional, None)
+        config.pop(optional, None)
     config["hidden_size"] = 6
     config["decoder_hidden_size"] = 10
     config["decoder_intermediate_size"] = 12
@@ -517,20 +509,18 @@ def test_encoder_places_its_forward_and_traces_on_meta(shape: tuple[int, ...]) -
     config = tiny().encoder
     assert config is not None
     module = config.make()
-    params = sum(p.numel() for p in module.parameters())
     image = torch.randn(shape, requires_grad=True)
     assert_forward_placed(module, image)
-    assert cost(config, image).params == params
+    assert cost(config, image).params == sum(p.numel() for p in module.parameters())
 
 
 def test_decoder_places_its_forward_and_traces_on_meta() -> None:
     config = tiny().decoder
     assert config is not None
     module = config.make()
-    params = sum(p.numel() for p in module.parameters())
     tokens = torch.randn(2, 4, 8, requires_grad=True)
     assert_forward_placed(module, tokens)
-    assert cost(config, tokens).params == params
+    assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
 
 
 class _Ops(EagerDispatchMode):
@@ -570,7 +560,7 @@ def test_encoder_resizes_its_position_table_off_the_table_grid(
     encoder = config.make()
     image = torch.randn(2, 3, height, width)
     with torch.no_grad(), _Ops() as ops:
-        _ = encoder(image)
+        encoder(image)
     assert ("aten::_upsample_bicubic2d_aa" in ops.names) is resized
 
 
@@ -583,7 +573,7 @@ def test_encode_resizes_only_an_image_off_the_encoder_side(
     # ``RAE.encode`` resizes to a square encoder side.
     image = weyl_randint(0, 256, (2, 3, side, side), dtype=torch.uint8)
     with _Ops() as ops:
-        _ = model.encode(image)
+        model.encode(image)
     assert ("aten::upsample_bicubic2d" in ops.names) is resized
 
 
@@ -597,24 +587,20 @@ def test_a_bfloat16_encoder_returns_bfloat16_tokens_off_its_table_grid() -> None
 
 
 def test_latent_norm_is_the_published_imagenet_stats() -> None:
-    norm = rae_dinov2_base().latent_norm
+    norm = RAE.Config().latent_norm
     assert isinstance(norm, ElementwiseLatentStats.Config)
     assert norm.eps == 1e-5
     assert isinstance(norm.stats, HubFile.Config)
     assert norm.stats.filename == "stats/dinov2/wReg_base/imagenet1k/stat.pt"
 
 
-def test_rae_dinov2_base_config_pprint() -> None:
-    assert_pprint_golden(
-        test_file=__file__,
-        name="rae_config",
-        config=rae_dinov2_base(),
-    )
+def test_rae_config_pprint() -> None:
+    assert_pprint_golden(test_file=__file__, name="rae_config", config=RAE.Config())
 
 
 def test_encode_refuses_a_float_image() -> None:
     with pytest.raises(TypeError, match="uint8"):
-        _ = tiny().make().encode(torch.rand(2, 3, 4, 5))
+        tiny().make().encode(torch.rand(2, 3, 4, 5))
 
 
 def test_config_needs_a_half() -> None:
@@ -624,9 +610,9 @@ def test_config_needs_a_half() -> None:
         ValueError,
         match=r"^RAE\.Config needs an encoder or a decoder\.$",
     ):
-        _ = config.latent_shape()
+        config.latent_shape()
     with pytest.raises(ValueError, match=r"^RAE needs an encoder or a decoder\.$"):
-        _ = config.make()
+        config.make()
 
 
 def test_halves_load_their_checkpoints_and_load_reads_local_directories(
@@ -662,7 +648,7 @@ def test_halves_load_their_checkpoints_and_load_reads_local_directories(
     loaded = config.make()
     assert mismatches(source.state_dict(), actual=loaded.state_dict()) == []
 
-    _ = (encoder_dir / "config.json").write_text(
+    (encoder_dir / "config.json").write_text(
         json.dumps(_json("dinov2_with_registers_base_config.json")),
     )
     monkeypatch.setattr(RAE.Config, "make", _built_config)
@@ -694,7 +680,7 @@ def test_encoder_refuses_a_final_norm_tensor_it_has_no_place_for(
         KeyError,
         match=r"^'No encoder parameter takes layernorm\.extra\.'$",
     ):
-        _ = config.make()
+        config.make()
 
 
 def _published_encoder(state: dict[str, Tensor]) -> dict[str, Tensor]:

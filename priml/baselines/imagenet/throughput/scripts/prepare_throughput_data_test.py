@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Final
 from unittest.mock import patch
 
 import io
+import logging
 import os
 import sys
 
@@ -18,6 +19,7 @@ import pytest
 import torch
 
 from priml.baselines.imagenet.throughput.scripts import prepare_throughput_data
+from priml.lib.testing.checks import assert_help_without_docstring
 from priml.testing.golden import assert_tensor_golden
 
 
@@ -38,7 +40,7 @@ def _source(root: Path, counts: tuple[int, ...]) -> Path:
         (root / "train" / synset).mkdir(parents=True)
         for index in range(count):
             image = root / "train" / synset / f"{synset}_{index}.JPEG"
-            _ = image.write_bytes(f"{synset}/{index}".encode())
+            image.write_bytes(f"{synset}/{index}".encode())
     return root
 
 
@@ -96,7 +98,7 @@ def test_link_subset_resolves_a_relative_source(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _ = _source(tmp_path / "imagenet", (1,))
+    _source(tmp_path / "imagenet", (1,))
     monkeypatch.chdir(tmp_path)
 
     prepare_throughput_data.link_subset(
@@ -197,7 +199,7 @@ def test_stage_writes_the_synthetic_set(
 def _write_one_then_fail(train: Path, *, num_images: int, num_classes: int) -> None:
     del num_images, num_classes
     (train / "n00000000").mkdir(parents=True)
-    _ = (train / "n00000000" / "partial.JPEG").write_bytes(b"partial")
+    (train / "n00000000" / "partial.JPEG").write_bytes(b"partial")
     raise KeyboardInterrupt
 
 
@@ -214,7 +216,7 @@ def test_stage_leaves_no_train_directory_when_interrupted(
             _write_one_then_fail,
         )
         with pytest.raises(KeyboardInterrupt):
-            _ = prepare_throughput_data.stage(
+            prepare_throughput_data.stage(
                 staging,
                 source=None,
                 num_images=1,
@@ -239,7 +241,7 @@ def test_stage_never_deletes_what_another_run_is_building(
     other = tmp_path / "train.partial"
     (other / "n00000000").mkdir(parents=True)
     marker = other / "n00000000" / "theirs.JPEG"
-    _ = marker.write_bytes(b"theirs")
+    marker.write_bytes(b"theirs")
     monkeypatch.setattr(
         prepare_throughput_data,
         "write_synthetic",
@@ -247,7 +249,7 @@ def test_stage_never_deletes_what_another_run_is_building(
     )
 
     with pytest.raises(KeyboardInterrupt):
-        _ = prepare_throughput_data.stage(
+        prepare_throughput_data.stage(
             tmp_path,
             source=None,
             num_images=1,
@@ -307,11 +309,11 @@ def test_stage_refuses_a_finished_set_of_another_kind_or_size(
         "synthetic_pixels",
         partial(_recording_pixels, []),
     )
-    _ = _stage_synthetic(tmp_path / "set", 2)
+    _stage_synthetic(tmp_path / "set", 2)
     imagenet = _source(tmp_path / "imagenet", (3,))
 
     with pytest.raises(ValueError, match=match):
-        _ = prepare_throughput_data.stage(
+        prepare_throughput_data.stage(
             tmp_path / "set",
             source=imagenet if source else None,
             num_images=num_images,
@@ -334,7 +336,7 @@ def test_stage_refuses_a_count_out_of_range_before_writing(
     match: str,
 ) -> None:
     with pytest.raises(ValueError, match=match):
-        _ = prepare_throughput_data.stage(
+        prepare_throughput_data.stage(
             tmp_path,
             source=None,
             num_images=num_images,
@@ -364,7 +366,7 @@ def test_synsets_are_imagenets_in_label_order() -> None:
 
 def test_stage_refuses_an_unusable_directory() -> None:
     with pytest.raises(ValueError, match="must not be root"):
-        _ = prepare_throughput_data.stage(
+        prepare_throughput_data.stage(
             Path("/"),
             source=None,
             num_images=1,
@@ -396,16 +398,56 @@ def test_main_stages_the_selected_directory(
     assert [len(images) for images in _staged(tmp_path / "train").values()] == [1]
 
 
-def test_main_help_shows_description(capsys: pytest.CaptureFixture[str]) -> None:
+def test_main_forwards_every_flag_and_logs_bare_messages(tmp_path: Path) -> None:
+    argv = [
+        "prepare_throughput_data",
+        "--directory",
+        os.fspath(tmp_path),
+        "--source",
+        os.fspath(tmp_path / "imagenet"),
+        "--num-images",
+        "3",
+        "--num-classes",
+        "2",
+    ]
+    with (
+        patch.object(sys, "argv", argv),
+        patch.object(prepare_throughput_data, "stage") as stage,
+        patch.object(logging, "basicConfig") as basic_config,
+    ):
+        assert prepare_throughput_data.main() == 0
+
+    stage.assert_called_once_with(
+        tmp_path,
+        source=tmp_path / "imagenet",
+        num_images=3,
+        num_classes=2,
+    )
+    basic_config.assert_called_once_with(level=logging.INFO, format="%(message)s")
+
+
+def test_main_help_shows_the_whole_description(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     with (
         patch.object(sys, "argv", ["prepare_throughput_data", "--help"]),
         pytest.raises(SystemExit, match="0"),
     ):
-        _ = prepare_throughput_data.main()
+        prepare_throughput_data.main()
 
-    assert (
-        "Stage the fixed image set the throughput experiments time."
-        in capsys.readouterr().out.splitlines()
+    lines = capsys.readouterr().out.splitlines()
+    assert not [line for line in lines if "exec uv" in line]
+    assert "Stage the fixed image set the throughput experiments time." in lines
+    assert "  prepare_throughput_data.py --source /datasets/imagenet" in lines
+
+
+def test_main_help_works_without_a_module_docstring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert_help_without_docstring(
+        monkeypatch,
+        prepare_throughput_data,
+        prepare_throughput_data.main,
     )
 
 

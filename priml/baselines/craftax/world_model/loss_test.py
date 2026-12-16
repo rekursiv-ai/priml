@@ -1,8 +1,9 @@
 """Check the grouped cross-entropy against brute-force restricted softmaxes."""
 
-import math
+from collections.abc import Sequence
+from typing import cast
 
-from treekle import from_plain
+import math
 
 import pytest
 import torch
@@ -17,7 +18,7 @@ from priml.baselines.craftax.world_model.loss import (
 from priml.baselines.craftax.world_model.schema import craftax_schema
 
 
-def _restricted_nll(logits: torch.Tensor, allowed: list[int], target: int) -> float:
+def _restricted_nll(logits: torch.Tensor, allowed: Sequence[int], target: int) -> float:
     """Return ``-log softmax(logits[allowed])[target]`` computed the slow way."""
     kept = logits[allowed]
     return float(kept.logsumexp(-1) - logits[target])
@@ -83,7 +84,7 @@ def test_scalar_nll_restricts_each_slot_to_its_allowed_ids() -> None:
     nll = out.nll.detach()
     for j in range(2):
         for s in range(3):
-            ids = from_plain(allowed[s].nonzero().flatten().tolist(), list[int])
+            ids = cast(Sequence[int], allowed[s].nonzero().flatten().tolist())
             expected = _restricted_nll(logits[j, s].detach(), ids, int(target[j, s]))
             assert math.isclose(float(nll[j, s]), expected, rel_tol=1e-5)
     out.nll.sum().backward()
@@ -97,18 +98,20 @@ def test_modality_loss_sums_modality_means_and_z_loss() -> None:
         nll=torch.tensor([1.0, 3.0, 100.0]),
         logz_sq=torch.tensor([4.0, 4.0, 9.0]),
     )
-    # Two decisions of two cells each; ``logz_sq`` takes ``nll``'s shape.
-    board = Nll(nll=torch.tensor([[2.0, 2.0], [7.0, 7.0]]), logz_sq=torch.ones(2, 2))
+    board = Nll(
+        nll=torch.tensor([[2.0, 2.0, 2.0], [7.0, 7.0, 7.0]]),
+        logz_sq=torch.ones(2, 3),
+    )
     loss = modality_loss(
         {
             "action": (action, torch.tensor([True, True, False])),
-            "board": (board, torch.tensor([[True, True], [False, False]])),
+            "board": (board, torch.tensor([[True] * 3, [False] * 3])),
         },
         z_loss=0.5,
     )
     assert float(loss.nll["action"]) == 4.0
     assert float(loss.count["action"]) == 2.0
-    assert float(loss.count["board"]) == 2.0
+    assert float(loss.count["board"]) == 3.0
     assert float(loss.objective) == 2.0 + 2.0
     assert float(loss.z_loss) == pytest.approx(0.5 * (4.0 + 1.0))
     assert float(loss.loss) == pytest.approx(4.0 + 2.5)

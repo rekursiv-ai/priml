@@ -149,8 +149,6 @@ class WorldModelTrainStep(TrainStep):
     class Config(Makes["WorldModelTrainStep"], TrainStep.Config, kw_only=True):
         """Model, optimizer, schedule, and how to score and cost a batch."""
 
-        # ---- Inherited slots, re-defaulted for this recipe. ----
-
         model: Makeable[nn.Module] = field(default_factory=WorldModel.Config)
         """Network to train; its forward maps ``media`` to a ``ModalityLoss``."""
 
@@ -169,8 +167,6 @@ class WorldModelTrainStep(TrainStep):
 
         dtype_autocast: torch.dtype | None = torch.bfloat16
         """BF16 activations over FP32 master weights."""
-
-        # ---- This recipe's own. ----
 
         target_nll_fn: Makeable[TargetNllFn] = field(
             default_factory=lambda: PartialConfig(craftax_target_nll),
@@ -197,7 +193,7 @@ class WorldModelTrainStep(TrainStep):
         """This process's FLOPs of every update so far times the world size,
         resumes included: every rank's when the ranks' frame and job counts
         agree, else an estimate. Each micro-batch's traced matmul FLOPs, forward
-        and backward, so recomputed activations are not counted."""
+        and backward, including the forward a checkpointed block reruns."""
         self.total_training_time = 0.0
         """Seconds of every update after this process's first, resumes included."""
         self._loss_ema: Tensor | float = 0.0
@@ -357,7 +353,8 @@ class WorldModelTrainStep(TrainStep):
         beta = self.config.loss_smoothing
         loss = self._window_loss / self.accumulate_grad_batches
         self._loss_ema = beta * self._loss_ema + (1 - beta) * loss
-        grad_norm = self._grad_norm()
+        assert isinstance(self.last_grad_norm, Tensor)
+        grad_norm = self.last_grad_norm.detach()
         self._clipped_updates = (
             self._clipped_updates + (grad_norm > self.gradient_clip_norm).float()
         )
@@ -403,12 +400,6 @@ class WorldModelTrainStep(TrainStep):
         if self.device.type == "cuda":
             torch.cuda.synchronize()
         return time.perf_counter() - self._window_started
-
-    def _grad_norm(self) -> Tensor:
-        """Return the norm the last update clipped."""
-        if self.last_grad_norm is None:
-            raise ValueError("Expected self.last_grad_norm is not None.")
-        return self.last_grad_norm.detach()
 
     @contextmanager
     def _autocast(self) -> Generator[None]:

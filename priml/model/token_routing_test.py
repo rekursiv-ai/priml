@@ -14,17 +14,7 @@ from priml.testing.devices import assert_forward_placed
 
 @pytest.mark.parametrize(
     ("drop_ratio", "kept"),
-    [
-        (0.0, 5),
-        # ``1 - 2**-54`` rounds to one in float64, so nothing is dropped.
-        (2.0**-54, 5),
-        # ``1 - 2**-53`` is the largest float below one: the floor drops a token.
-        (2.0**-53, 4),
-        (0.4, 3),
-        (0.5, 2),
-        (0.8, 1),
-        (0.99, 1),
-    ],
+    [(0.0, 5), (2.0**-54, 5), (2.0**-53, 4), (0.4, 3), (0.5, 2), (0.8, 1), (0.99, 1)],
 )
 def test_kept_token_count_floors_the_kept_share_and_keeps_one(
     drop_ratio: float,
@@ -128,28 +118,13 @@ def test_sparse_dense_fusion_is_placed_and_traces(kept: int, drop_path: bool) ->
     ids = torch.tensor([[0, 2], [1, 2], [0, 1], [1, 2], [0, 2]]) if kept else None
     traced = cost(config, dense, sparse, ids, keywords={"drop_path": drop_path})
     assert traced.params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(
-        module,
-        (dense, sparse),
-        lambda module, inputs: _fuse(
-            module,
-            inputs,
-            ids=None if ids is None else ids.to(inputs[0].device),
-            drop_path=drop_path,
-        ),
-    )
 
+    def fuse(module: nn.Module, inputs: tuple[Tensor, ...]) -> Tensor:
+        assert isinstance(module, SparseDenseFusion)
+        placed_ids = None if ids is None else ids.to(inputs[0].device)
+        return module(inputs[0], inputs[1], placed_ids, drop_path=drop_path)
 
-def _fuse(
-    module: nn.Module,
-    inputs: tuple[Tensor, ...],
-    *,
-    ids: Tensor | None,
-    drop_path: bool,
-) -> Tensor:
-    assert isinstance(module, SparseDenseFusion)
-    dense, sparse = inputs
-    return module(dense, sparse, ids, drop_path=drop_path)
+    assert_forward_placed(module, (dense, sparse), fuse)
 
 
 if __name__ == "__main__":

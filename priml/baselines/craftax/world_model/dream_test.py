@@ -39,13 +39,28 @@ def test_dream_from_start_records_every_frame_and_decision() -> None:
     assert rollout.aux.shape == (2, 4, 4)
     assert rollout.action.shape == rollout.reward.shape == rollout.done.shape == (2, 3)
     assert bool(rollout.starts[:, 0].all())
-    # A frame begins an episode exactly when the decision before it ended one.
     assert torch.equal(rollout.starts[:, 1:], rollout.done)
     assert bool(rollout.done.any())
     for logp in (rollout.action_logp, rollout.reward_logp, rollout.done_logp):
         assert bool((logp <= 0).all())
     assert bool((rollout.frame_logp < 0).all())
     assert rollout.invalid.shape == (2, 4, 3)
+
+
+def test_a_rollout_moves_every_tensor_to_the_cpu() -> None:
+    fields = [f.name for f in dataclasses.fields(Rollout)]
+    rollout = Rollout(
+        **{name: torch.full((2, 3), i, device="meta") for i, name in enumerate(fields)},
+    )
+    with pytest.raises(NotImplementedError):
+        rollout.cpu()
+    rollout = dataclasses.replace(
+        rollout,
+        **{name: torch.full((2, 3), i) for i, name in enumerate(fields)},
+    )
+    moved = rollout.cpu()
+    for i, name in enumerate(fields):
+        assert torch.equal(cast("Tensor", getattr(moved, name)), torch.full((2, 3), i))
 
 
 def test_dream_from_per_row_prefixes_follows_recorded_actions() -> None:
@@ -67,7 +82,6 @@ def test_dream_from_per_row_prefixes_follows_recorded_actions() -> None:
             continue
         assert torch.equal(rollout.cells[row, 0], prefix.cells[0, -1])
         assert bool((rollout.frame_logp[row, 0] == 0).all())
-        # The first action's log-probability reads only this row's prefix.
         alone = Engine(model, rows=1, t_max=16, generator=torch.Generator())
         alone.prefill(torch.tensor([0]), prefix)
         control = alone.control()
@@ -98,7 +112,6 @@ def test_dream_runs_a_start_job_only_after_an_episode_ends(
     monkeypatch.setattr(engine, "start", spy)
     rollout = dream(engine, decisions=3)
     ended = int(rollout.done[0].sum())
-    # This seed ends some episodes and continues others, so both paths run.
     assert 0 < ended < 3
     assert len(calls) == 1 + ended
     assert all(bool(needs.all()) for needs in calls)
@@ -124,7 +137,6 @@ def test_dream_rows_do_not_depend_on_another_rows_episode_ends(
             functools.partial(row_zero_done, engine.control, done=done),
         )
         rollouts.append(dream(engine, decisions=2))
-    # Row 0 begins an episode after every decision in one run and never in the other.
     assert rollouts[0].done[0].tolist() == [False] * 2
     assert rollouts[1].done[0].tolist() == [True] * 2
     for field in dataclasses.fields(Rollout):
@@ -176,8 +188,6 @@ def test_dream_reprefills_a_full_row_from_its_recorded_decisions(
         prefill(rows, kept)
 
     monkeypatch.setattr(engine, "prefill", spy)
-    # The prefix leaves room for one decision, so decision 1 needs a re-prefill
-    # unless decision 0 ends the episode, which this seed does not sample.
     rollout = dream(engine, decisions=2, prefixes=[prefix])
     assert not bool(rollout.done[0, 0])
     assert len(calls) == 2

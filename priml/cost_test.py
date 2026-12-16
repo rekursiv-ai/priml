@@ -15,6 +15,7 @@ from torch.utils.flop_counter import register_flop_formula
 import pytest
 import torch
 
+from priml import cost as cost_module
 from priml.cost import (
     MEASURES,
     Cost,
@@ -29,6 +30,7 @@ from priml.cost import (
     intensity,
     nbytes,
     peak,
+    register_reference,
     resolve_dtype,
     utilization,
 )
@@ -974,6 +976,29 @@ def _(x_shape: torch.Size, *args: object, **kwargs: object) -> int:
     return 5 * math.prod(x_shape)
 
 
+@torch.library.custom_op("priml_cost_test::tripled", mutates_args=())
+def _tripled(x: Tensor) -> Tensor:
+    return x * 3
+
+
+@_tripled.register_fake
+def _(x: Tensor) -> Tensor:
+    return torch.empty_like(x)
+
+
+class _Tripled(nn.Module):
+    class Config(Fig["_Tripled"]):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        return _tripled(x)
+
+
 class _Opaque(nn.Module):
     class Config(Fig["_Opaque"]):
         pass
@@ -1097,6 +1122,22 @@ def test_a_custom_op_with_a_registered_flop_formula_counts_as_matmul() -> None:
     table = cost(_Opaque.Config(), torch.randn(ROWS, WIDTH_IN))
     assert table["flops", "primal", "matmul"].sum() == 5 * ROWS * WIDTH_IN
     assert table["bytes", "primal", "matmul"].sum() == 4 * 2 * ROWS * WIDTH_IN
+
+
+def _tripled_by_adding(x: Tensor) -> Tensor:
+    return x + x + x
+
+
+def test_a_custom_op_with_a_registered_reference_costs_what_the_reference_traces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cost_module, "_REFERENCES", {})
+    inputs = torch.randn(ROWS, WIDTH_IN)
+    opaque = cost(_Tripled.Config(), inputs)
+    assert opaque["flops", "primal", "elementwise"].sum() == ROWS * WIDTH_IN
+    register_reference("priml_cost_test::tripled", _tripled_by_adding)
+    table = cost(_Tripled.Config(), inputs)
+    assert table["flops", "primal", "elementwise"].sum() == 2 * ROWS * WIDTH_IN
 
 
 if __name__ == "__main__":

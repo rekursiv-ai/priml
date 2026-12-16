@@ -305,7 +305,6 @@ def test_main_is_traced_update_by_update(tmp_path: Path) -> None:
         build=upstream.linear_model,
         split=vision_reference.synthetic_split(),
     )
-    # The whole split is one batch: one update in each of two epochs.
     assert trace.epochs == [0, 1]
     assert trace.rates[0] == 0.1
     assert trace.rates[1] < 0.1

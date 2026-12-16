@@ -152,9 +152,9 @@ def _sparse_embedding_step(
             async_op=True,
         )
         if grad_work is None:
-            raise ValueError("Expected grad_work is not None.")
+            raise ValueError("Gradient all_gather returned no handle.")
         if ids_work is None:
-            raise ValueError("Expected ids_work is not None.")
+            raise ValueError("Row-id all_gather returned no handle.")
         grad_work.wait()
         ids_work.wait()
 

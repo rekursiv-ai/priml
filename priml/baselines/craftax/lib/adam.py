@@ -42,8 +42,7 @@ class ClippedAdam(torch.optim.Adam):
         *,
         lr: float,
         max_grad_norm: float,
-        eps: float = 1e-8,
-        betas: tuple[float, float] = (0.9, 0.999),
+        eps: float,
     ) -> None:
         """Build Adam over ``params`` with the clip in front.
 
@@ -52,7 +51,6 @@ class ClippedAdam(torch.optim.Adam):
           lr: The step size; a schedule may rewrite it per group.
           max_grad_norm: The global norm the gradients are clipped to.
           eps: Adam's floor, added to the root of the second moment.
-          betas: Adam's moment decays.
 
         Raises:
           ValueError: ``max_grad_norm`` is not positive and finite.
@@ -66,7 +64,6 @@ class ClippedAdam(torch.optim.Adam):
         super().__init__(
             parameters,
             lr=lr,
-            betas=betas,
             eps=eps,
             capturable=all(parameter.is_cuda for parameter in parameters),
         )
@@ -96,7 +93,6 @@ class ClippedAdam(torch.optim.Adam):
         """
         loss = None
         if closure is not None:
-            # The loss and its gradients first: the clip reads those gradients.
             with torch.enable_grad():
                 loss = closure()
         torch.nn.utils.clip_grad_norm_(

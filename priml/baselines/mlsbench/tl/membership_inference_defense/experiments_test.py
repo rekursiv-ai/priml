@@ -9,10 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
-import functools
 import inspect
-
-from configgle import PartialConfig
 
 import pytest
 import torch
@@ -25,6 +22,7 @@ from priml.baselines.mlsbench.dl.vision.experiments_test import (
 )
 from priml.baselines.mlsbench.dl.vision.mobilenet import MobileNetV2
 from priml.baselines.mlsbench.dl.vision.model import ResNet
+from priml.baselines.mlsbench.dl.vision.reference import bound
 from priml.baselines.mlsbench.dl.vision.train_step import cross_entropy
 from priml.baselines.mlsbench.dl.vision.vgg import VGG16BN
 from priml.baselines.mlsbench.tl.membership_inference_defense import experiments
@@ -96,14 +94,6 @@ DEFENSE: Final = {
     "relaxloss": {"step.loss.func", "step.loss.alpha", "step.loss.upper"},
 }
 """The fields each baseline's fork changes on its setting's pristine experiment."""
-
-
-def bound(config: object) -> dict[str, object]:
-    """Return the function and keywords a ``PartialConfig`` binds."""
-    assert isinstance(config, PartialConfig)
-    made = config.make()
-    assert isinstance(made, functools.partial)
-    return {"fn": made.func, **made.keywords}
 
 
 def defense(factory: ExperimentFactory[MembershipTrainLoop]) -> dict[str, object]:
@@ -223,7 +213,6 @@ def test_experiment_trains_and_attacks_at_minimum_size(
     write_dataset(tmp_path, classes=10)
     loop = shrink(factory(), directory=tmp_path).make()
     loop.train()
-    # Eight training images: four members in one batch of four.
     assert loop.step.global_step == 1
     metric = loop.metrics_eval["privacy"]
     assert isinstance(metric, MembershipInference)

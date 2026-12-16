@@ -90,7 +90,7 @@ def test_float_codec_preserves_the_floating_overflow_contract() -> None:
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float8_e4m3fn])
 def test_float_codec_needs_a_dtype_the_corpus_can_store(dtype: torch.dtype) -> None:
     with pytest.raises(ValueError, match="FloatCodec stores"):
-        _ = FloatCodec.Config(dtype=dtype).make()
+        FloatCodec.Config(dtype=dtype).make()
 
 
 def test_a_float_codec_has_no_table_to_fit() -> None:
@@ -257,7 +257,7 @@ def test_table_round_trips_through_load_table() -> None:
 
 def test_unfitted_codec_refuses_to_encode() -> None:
     with pytest.raises(RuntimeError, match="no table"):
-        _ = ScalarTableCodec.Config().make().encode(_sample())
+        ScalarTableCodec.Config().make().encode(_sample())
 
 
 def test_table_encoding_compiles_without_reading_a_python_scalar() -> None:
@@ -298,12 +298,12 @@ def _mse_per_channel(codec: LatentCodec, latent: Tensor) -> Tensor:
 
 def test_scale_groups_need_a_positive_count() -> None:
     with pytest.raises(ValueError, match="num_groups must be positive"):
-        _ = ScaleGroups.Config(num_groups=0).make()
+        ScaleGroups.Config(num_groups=0).make()
 
 
 def test_table_codec_needs_a_positive_fit_size() -> None:
     with pytest.raises(ValueError, match="num_fit_images must be positive"):
-        _ = ScalarTableCodec.Config(num_fit_images=0).make()
+        ScalarTableCodec.Config(num_fit_images=0).make()
 
 
 if __name__ == "__main__":

@@ -768,7 +768,7 @@ def test_sparse_embedding_step_requires_gradient_gather_work(
     monkeypatch.setattr(dist, "get_world_size", lambda: 2)
     monkeypatch.setattr(dist, "all_gather", Mock(side_effect=[None, None]))
 
-    with pytest.raises(ValueError, match=r"^Expected grad_work is not None\.$"):
+    with pytest.raises(ValueError, match=r"^Gradient all_gather returned no handle\.$"):
         _sparse_embedding_step(
             torch.ones(2, 3),
             torch.tensor([0, 1]),
@@ -785,7 +785,7 @@ def test_sparse_embedding_step_requires_ids_gather_work(
     monkeypatch.setattr(dist, "get_world_size", lambda: 2)
     monkeypatch.setattr(dist, "all_gather", Mock(side_effect=[Mock(), None]))
 
-    with pytest.raises(ValueError, match=r"^Expected ids_work is not None\.$"):
+    with pytest.raises(ValueError, match=r"^Row-id all_gather returned no handle\.$"):
         _sparse_embedding_step(
             torch.ones(2, 3),
             torch.tensor([0, 1]),

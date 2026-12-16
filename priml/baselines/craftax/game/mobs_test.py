@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from numba.core.dispatcher import Dispatcher
-
 import numpy as np
 import pytest
 
@@ -14,6 +12,8 @@ from priml.baselines.craftax.game.mobs import (
     BOSS_RING,
     HOSTILE_RING,
     PASSIVE_RING,
+    SPAWN_REACH,
+    _ring_table,
     column_span_numba,
     count_spawn_cells_numba,
     select_spawn_cell_numba,
@@ -102,11 +102,18 @@ def test_the_count_and_every_index_select_what_the_c_list_holds(
     assert checked > 0
 
 
+def test_the_ring_table_holds_each_rows_outer_and_inner_column_reach() -> None:
+    reach = SPAWN_REACH
+    table = _ring_table((1, 5), (-1, 2), (reach * reach, 3 * reach * reach))
+    assert table.dtype == np.int64
+    assert table.shape == (3, reach + 1, 2)
+    assert table[0, :4].tolist() == [[2, 1], [1, 0], [0, -1], [-1, -1]]
+    assert table[1, :3].tolist() == [[1, -1], [0, -1], [-1, -1]]
+    assert np.equal(table[:2, 4:], -1).all()
+    assert table[2, [0, reach]].tolist() == [[reach, reach], [reach, 0]]
+
+
 def test_interpreted_spawn_branches_keep_ring_terrain_occupancy_and_order() -> None:
-    assert not isinstance(count_spawn_cells_numba, Dispatcher)
-    assert not isinstance(select_spawn_cell_numba, Dispatcher)
-    assert not isinstance(spawn_row_cells_numba, Dispatcher)
-    assert not isinstance(column_span_numba, Dispatcher)
     assert column_span_numba(-2, 1) == np.uint64(0b11)
     assert column_span_numba(MAP_SIZE - 2, MAP_SIZE + 1) == np.uint64(
         3 << (MAP_SIZE - 2),

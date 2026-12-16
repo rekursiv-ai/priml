@@ -263,8 +263,7 @@ class Engine:
             raise ValueError(
                 "The engine decodes a decoder stack without an input projection.",
             )
-        parameter = model.start
-        device, dtype = parameter.device, parameter.dtype
+        device, dtype = model.start.device, model.start.dtype
         self._cells = schema.cell_slots
         self._fields = len(schema.cell_fields)
         self._slots = schema.local_slots

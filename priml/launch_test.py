@@ -379,6 +379,7 @@ class BareMakeable:
     """A ``Makeable`` that is not a ``Fig``, so it has no ``pformat``."""
 
     _finalized = False
+    is_finalized = False
     parent_class = MockJob
 
     def make(self) -> MockJob:
@@ -389,6 +390,9 @@ class BareMakeable:
 
     def copy_tree(self, visited: dict[int, object] | None = None) -> Self:
         del visited
+        return self
+
+    def finalized(self) -> Self:
         return self
 
     def update(

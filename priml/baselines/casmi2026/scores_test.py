@@ -109,7 +109,6 @@ def test_population_z_uses_population_variance_in_float32() -> None:
     values = np.array([1.0, 2.0, 3.0, 6.0], np.float32)
     scores = population_z(values)
     assert scores.dtype == np.float32
-    # ``ddof=0``: the sample deviation would shrink every score.
     np.testing.assert_allclose(
         scores,
         (values - 3.0) / cast(float, 3.5**0.5),

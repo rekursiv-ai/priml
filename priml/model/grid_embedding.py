@@ -161,13 +161,12 @@ class FactoredPositions(nn.Module):
     def forward(self, tokens: Tensor, embeddings: Tensor) -> Tensor:
         """Return ``[grid_len, C]`` positions, broadcast over the batch."""
         del tokens
-        positions: Tensor = (
+        positions = (
             self.embed_pos_row[self.row_index]
             + self.embed_pos_col[self.col_index]
             + self.embed_pos_box[self.box_index]
         )
-        scaled: Tensor = self.embed_scale * positions.to(dtype=embeddings.dtype)
-        return scaled
+        return self.embed_scale * positions.to(dtype=embeddings.dtype)
 
 
 class PredictionFeedback(nn.Module):
@@ -214,11 +213,10 @@ class PredictionFeedback(nn.Module):
         self.embed_scale: float = (
             config.channels_out**0.5 if config.embed_scale < 0 else config.embed_scale
         )
-        self.embed_feedback = _table(
-            config.channels_in,
-            channels_out=config.channels_out,
-            init_std=config.init_std,
+        self.embed_feedback = nn.Parameter(
+            torch.empty(config.channels_in, config.channels_out, dtype=torch.float32),
         )
+        self.reset_parameters()
         self._feedback_ids: Tensor | None = None
 
     def reset_parameters(self) -> None:
@@ -247,13 +245,12 @@ class PredictionFeedback(nn.Module):
         """Return the stashed grid's embedding, consuming the stash."""
         del tokens
         feedback = self._feedback_ids
-        self._feedback_ids = None  # Consume-once: stale grids never leak.
+        self._feedback_ids = None
         if feedback is None:
-            empty: Tensor = embeddings.new_zeros(())
-            return empty
-        rows: Tensor = self.embed_feedback[feedback].to(dtype=embeddings.dtype)
-        scaled: Tensor = self.embed_scale * rows
-        return scaled
+            return embeddings.new_zeros(())
+        return self.embed_scale * self.embed_feedback[feedback].to(
+            dtype=embeddings.dtype,
+        )
 
 
 class GridEmbedding(nn.Module):
@@ -340,7 +337,13 @@ class GridEmbedding(nn.Module):
             if config.embed_scale < 0
             else config.embed_scale
         )
-        self.embed_tokens = (config.token_table or _token_table(config)).make()
+        self.embed_tokens = (
+            config.token_table
+            or Embedding.Config(
+                channels_in=config.channels_in,
+                channels_out=config.channels_out,
+            )
+        ).make()
         if config.token_table is None:
             call_init(config.init_weight, self.embed_tokens.weight)
         # The slot is typed by what a channel DOES (``GridChannel``) while
@@ -369,8 +372,7 @@ class GridEmbedding(nn.Module):
     @override
     def forward(self, tokens: Tensor) -> Tensor:
         """Embed ``[B, grid_len]`` tokens and add every channel in order."""
-        tokens_emb: Tensor = self.embed_tokens(tokens)
-        embeddings: Tensor = self.embed_scale * tokens_emb
+        embeddings = self.embed_scale * self.embed_tokens(tokens)
         for channel in self._channels:
             contribution = channel.forward(tokens, embeddings)
             if contribution.numel():
@@ -378,23 +380,8 @@ class GridEmbedding(nn.Module):
         return embeddings
 
 
-def _token_table(config: GridEmbedding.Config) -> Embedding.Config:
-    """Configure the grid-token table at the model's width and vocabulary."""
-    return Embedding.Config(
-        channels_in=config.channels_in,
-        channels_out=config.channels_out,
-    )
-
-
 # The initializer's std is divided by ``sqrt(channels_out)`` because the caller
 # multiplies by that factor at runtime; the two cancel to ``init_std``.
-def _table(num_embeddings: int, *, channels_out: int, init_std: float) -> nn.Parameter:
-    """Return a learned table whose REALIZED std is ``init_std`` after rescaling."""
-    w = torch.empty(num_embeddings, channels_out, dtype=torch.float32)
-    _initialize_table_(w, init_std=init_std, channels_out=channels_out)
-    return nn.Parameter(w)
-
-
 def _initialize_table_(table: Tensor, *, init_std: float, channels_out: int) -> None:
     """Draw an FP32 table initialization and copy it into owned storage."""
     with torch.no_grad():

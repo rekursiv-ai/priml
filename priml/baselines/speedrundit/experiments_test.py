@@ -60,18 +60,18 @@ def test_smoke_keeps_the_training_recipe() -> None:
     assert isinstance(smoke.runtime, SingleProcess.Config)
     assert isinstance(smoke.step.parallelism, NoParallel.Config)
     assert smoke.max_steps == smoke.step.train_budget_steps == 5
-    assert smoke.step.model.hidden_size == 32
+    assert smoke.step.model.channels_hidden == 32
     assert smoke.step.model.num_heads == 4
-    assert smoke.step.model.depth == 6
+    assert smoke.step.model.num_layers == 6
     assert smoke.step.model.projector_hidden == 64
     assert smoke.step.model.projection_depths == (2, 3, 6)
     assert smoke.dataset.batch_size == 2
     assert smoke.checkpointer is None
     assert smoke.dataset.num_workers == 0
     assert smoke.max_steps < base.max_steps
-    assert smoke.step.model.hidden_size < base.step.model.hidden_size
-    assert smoke.step.model.depth < base.step.model.depth
-    assert smoke.step.model.in_channels == base.step.model.in_channels
+    assert smoke.step.model.channels_hidden < base.step.model.channels_hidden
+    assert smoke.step.model.num_layers < base.step.model.num_layers
+    assert smoke.step.model.channels_in == base.step.model.channels_in
     assert smoke.step.model.patch_size == base.step.model.patch_size
     assert smoke.step.model.drop_ratio == base.step.model.drop_ratio
     assert smoke.step.model.qk_norm == base.step.model.qk_norm
@@ -95,7 +95,7 @@ def test_exp001_changes_only_numerical_implementations() -> None:
     assert isinstance(simpler_muon, Muon.Config)
     assert source_muon.reference_numerics
     assert not simpler_muon.reference_numerics
-    assert source.step.model.depth == simpler.step.model.depth
+    assert source.step.model.num_layers == simpler.step.model.num_layers
     assert source.step.model.projection_depths == simpler.step.model.projection_depths
     assert source.step.projection_coeff == simpler.step.projection_coeff
     assert source.step.cls_coeff == simpler.step.cls_coeff
@@ -106,11 +106,11 @@ def test_exp002_changes_only_the_latent_space() -> None:
     """The autoencoder, its corpus directory, and the input width it implies."""
     fork, parent = exp002(), exp000()
     assert isinstance(fork.dataset.source.autoencoder, VTP.Config)
-    assert fork.step.model.in_channels == 64
+    assert fork.step.model.channels_in == 64
     fork.experiment_name = parent.experiment_name
     fork.dataset.source.autoencoder = parent.dataset.source.autoencoder
     fork.dataset.source.latent_subdir = parent.dataset.source.latent_subdir
-    fork.step.model.in_channels = parent.step.model.in_channels
+    fork.step.model.channels_in = parent.step.model.channels_in
     assert pformat(fork) == pformat(parent)
 
 
@@ -121,22 +121,22 @@ def test_exp002_normalizes_with_vtps_published_statistics() -> None:
 
 def test_loop_rejects_a_model_that_cannot_read_the_latents() -> None:
     config = exp002()
-    config.step.model.in_channels = 32
+    config.step.model.channels_in = 32
     with pytest.raises(ValueError, match="autoencoder produces 64x16x16"):
-        _ = config.copy_tree().finalize()
+        config.copy_tree().finalize()
 
 
 def test_exp003_changes_the_latent_space_and_its_storage() -> None:
     """RAE, the input width it implies, and float16 storage for its 1 TB corpus."""
     fork, parent = exp003(), exp000()
     assert isinstance(fork.dataset.source.autoencoder, RAE.Config)
-    assert fork.step.model.in_channels == 768
+    assert fork.step.model.channels_in == 768
     assert fork.dataset.source.codec == FloatCodec.Config(dtype=torch.float16)
     fork.experiment_name = parent.experiment_name
     fork.dataset.source.autoencoder = parent.dataset.source.autoencoder
     fork.dataset.source.latent_subdir = parent.dataset.source.latent_subdir
     fork.dataset.source.codec = parent.dataset.source.codec
-    fork.step.model.in_channels = parent.step.model.in_channels
+    fork.step.model.channels_in = parent.step.model.channels_in
     assert pformat(fork) == pformat(parent)
 
 

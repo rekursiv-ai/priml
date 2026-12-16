@@ -7,13 +7,9 @@ experiment" a property of the code rather than a claim in a docstring.
 
 from __future__ import annotations
 
-from dataclasses import fields, is_dataclass
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final
 
 import inspect
-
-from configgle import InlineConfig
-from treekle.absent import ABSENT
 
 import pytest
 
@@ -47,8 +43,6 @@ from priml.testing.golden import assert_pprint_golden
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
-
-    from _typeshed import DataclassInstance
 
     from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop
     from priml.testing.experiments import ExperimentFactory
@@ -125,7 +119,6 @@ def test_a_fork_changes_only_the_loss(
     changed: set[str],
 ) -> None:
     assert changed_fields(parent(), factory()) == {"experiment_name", *changed}
-    assert _deltas(parent(), factory()) == {"experiment_name", "step.loss"}
 
 
 @pytest.mark.parametrize(
@@ -149,10 +142,10 @@ def test_a_setting_fork_changes_only_the_network_and_the_dataset(
 def test_forks_do_not_mutate_their_parent() -> None:
     for parent, forks in ((exp000, (exp003, exp004)), (exp004, (exp007,))):
         baseline = parent()
-        before = _flatten(baseline)
+        before = baseline.pformat(finalize=False, hide_default_values=False)
         for fork in forks:
-            _ = fork()
-        assert _flatten(baseline) == before
+            fork()
+        assert baseline.pformat(finalize=False, hide_default_values=False) == before
 
 
 def test_each_fork_names_its_parent_in_the_first_line() -> None:
@@ -182,39 +175,6 @@ def test_every_experiment_states_its_hypothesis_sources_and_pending_results(
 def test_exp000_matches_its_golden_config() -> None:
     """Pin the WHOLE finalized ``exp000``: the control every fork is measured against."""
     assert_pprint_golden(test_file=__file__, name="exp000", config=exp000())
-
-
-# A field holding a nested Config is descended into, so a change buried in
-# ``step.model`` is reported at the leaf that actually moved; an injected callable is
-# compared by its repr, which carries the function and its bound arguments.
-def _deltas(parent: VisionTrainLoop, child: VisionTrainLoop) -> set[str]:
-    """Return the dotted names of the fields that differ between two configs."""
-    flat_parent, flat_child = _flatten(parent), _flatten(child)
-    return {
-        name
-        for name in flat_parent.keys() | flat_child.keys()
-        if flat_parent.get(name, ABSENT) != flat_child.get(name, ABSENT)
-    }
-
-
-def _flatten(config: DataclassInstance, prefix: str = "") -> dict[str, object]:
-    """Return a dotted-name to value map, descending into nested Configs."""
-    flat: dict[str, object] = {}
-    for field in fields(config):
-        value = cast(object, getattr(config, field.name))
-        dotted = f"{prefix}{field.name}"
-        if isinstance(value, InlineConfig):
-            flat[dotted] = repr(cast("InlineConfig[object]", value))
-        elif isinstance(value, dict):
-            flat[dotted] = {
-                k: repr(v) for k, v in cast("dict[str, object]", value).items()
-            }
-        elif is_dataclass(value):
-            flat[dotted] = type(value)
-            flat.update(_flatten(cast("DataclassInstance", value), prefix=f"{dotted}."))
-        else:
-            flat[dotted] = value
-    return flat
 
 
 if __name__ == "__main__":

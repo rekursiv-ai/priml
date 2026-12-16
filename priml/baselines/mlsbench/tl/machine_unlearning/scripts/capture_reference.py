@@ -31,18 +31,20 @@ Examples:
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Final, cast
 
-import argparse
-import tempfile
+import functools
 
 from priml.baselines.mlsbench.dl.vision import (
     reference as vision_reference,
     upstream as vision_upstream,
 )
 from priml.baselines.mlsbench.dl.vision.scripts.capture_reference import (
+    Flags,
+    check_sites,
     compare_states,
+    parser,
+    run,
     shared_scores,
     write_records,
 )
@@ -51,6 +53,8 @@ from priml.testing.golden import mismatches
 
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from torch import Tensor
 
     from priml.baselines.mlsbench.tl.machine_unlearning.reference import MainTrace
@@ -79,25 +83,18 @@ def main() -> int:
     """Capture and compare; return the process exit code.
 
     Returns:
-      code: 0 when every comparison is exact and the golden was written, 1 when
-        any comparison differs.
+      code: As :func:`run`.
 
     """
-    parser = argparse.ArgumentParser(
-        description=__doc__.split("\n", 2)[2] if __doc__ else None,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+    flags = cast(Flags, parser(__doc__).parse_args())
+    return run(
+        functools.partial(capture, flags.root),
+        flags.out,
+        write=lambda out, captured: write_records(
+            out,
+            {"reference.pt": captured.record},
+        ),
     )
-    _add_arguments(parser)
-    flags = cast(_Flags, parser.parse_args())
-    with tempfile.TemporaryDirectory(prefix="capture-reference-") as scratch:
-        captured = capture(flags.root, Path(scratch))
-    if captured.report:
-        print("\n".join(captured.report))
-        print(f"{len(captured.report)} mismatches; nothing written.")
-        return 1
-    write_records(flags.out, {"reference.pt": captured.record})
-    print(f"0 mismatches; wrote {len(captured.record)} values to {flags.out}.")
-    return 0
 
 
 def capture(root: Path, scratch: Path) -> vision_reference.Captured:
@@ -138,7 +135,12 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
             report += compare_main(name, trace, ours)
             sites[f"reference-{name}"] = trace.sites
             sites[f"port-{name}"] = ours.sites
-            report += check_sites(name, trace.sites, ours.sites)
+            report += check_sites(
+                trace.sites,
+                ours.sites,
+                required=(REQUIRED_UPSTREAM, REQUIRED_PORT),
+                prefix=f"main/{name}: ",
+            )
     port, our_states = reference.port_record(scratch)
     report += [
         f"full/{key}/state: {line}"
@@ -244,56 +246,6 @@ def compare_main(name: str, theirs: MainTrace, ours: MainTrace) -> list[str]:
             for line in compare_states(want_state, ours.teachers[role])
         ]
     return report
-
-
-def check_sites(
-    name: str,
-    upstream_sites: dict[str, int],
-    port_sites: dict[str, int],
-) -> list[str]:
-    """Report every required random call site an end-to-end run did not reach.
-
-    Args:
-      name: The variant.
-      upstream_sites: The harness's main-process draw counts.
-      port_sites: The port's draw counts.
-
-    Returns:
-      report: One line per required site a side never drew from.
-
-    """
-    return [
-        f"main/{name}: {side} random call site {site} was never reached"
-        for side, counts, required in (
-            ("reference", upstream_sites, REQUIRED_UPSTREAM),
-            ("port", port_sites, REQUIRED_PORT),
-        )
-        for site in required
-        if not any(key.startswith(site) and count for key, count in counts.items())
-    ]
-
-
-class _Flags(Protocol):
-    """Parsed command-line flags."""
-
-    root: Path
-    out: Path
-
-
-def _add_arguments(parser: argparse.ArgumentParser) -> None:
-    """Register flags on ``parser``."""
-    parser.add_argument(
-        "--root",
-        type=Path,
-        required=True,
-        help="Clone of the benchmark at the pinned commit.",
-    )
-    parser.add_argument(
-        "--out",
-        type=Path,
-        required=True,
-        help="The testdata directory the golden is written to.",
-    )
 
 
 if __name__ == "__main__":

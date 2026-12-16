@@ -242,10 +242,12 @@ def main() -> int:
     )
     corpus = Path(config.dataset.corpus)
     sources = validation_sources(corpus)
+    with flags.checkpoint.open("rb") as handle:
+        checkpoint_sha256 = hashlib.file_digest(handle, hashlib.sha256).hexdigest()
     provenance: dict[str, PlainTree] = {
         "tag": tag,
         "checkpoint": str(flags.checkpoint),
-        "checkpoint_sha256": _sha256(flags.checkpoint),
+        "checkpoint_sha256": checkpoint_sha256,
         "experiment": flags.experiment,
         "overrides": list(flags.override),
         "corpus": str(corpus),
@@ -826,11 +828,7 @@ def flatten(tree: object, prefix: str = "") -> dict[str, float]:
     flat: dict[str, float] = {}
     # A list, string, or None coerces to no members.
     if isinstance(tree, dict):
-        typed_tree = cast(dict[object, object], tree)
-        mapping: dict[str, object] = {
-            str(key): value for key, value in typed_tree.items()
-        }
-        for key, value in from_plain(mapping, dict[str, object]).items():
+        for key, value in cast(dict[object, object], tree).items():
             flat |= flatten(value, f"{prefix}{key}/")
     return flat
 
@@ -992,7 +990,7 @@ def _dreams(
 ) -> dict[str, PlainTree]:
     """Count ``COUNTS`` in free-running dreams and in real episodes from their start."""
     decisions = settings.decisions
-    free = _cpu(rollout(engine, step, decisions=decisions))
+    free = rollout(engine, step, decisions=decisions).cpu()
     dreamed = torch.stack(
         [
             torch.stack([counts(s) for s in segments(free, row=row)]).sum(0)
@@ -1050,9 +1048,13 @@ def _continuations(
         actions[row] = 0
         actions[row, : len(w.real.actions)] = w.real.actions.long()
     prefixes = [w.prefix for w in windows] + [None] * (rows - len(windows))
-    run = _cpu(
-        rollout(engine, step, decisions=decisions, prefixes=prefixes, actions=actions),
-    )
+    run = rollout(
+        engine,
+        step,
+        decisions=decisions,
+        prefixes=prefixes,
+        actions=actions,
+    ).cpu()
     dreamed = row_episodes(run, rows=range(len(windows)))
     truth = [w.real for w in windows]
     checkpoints = [k for k in CONTINUATION_CHECKPOINTS if k <= decisions]
@@ -1286,16 +1288,6 @@ def _mean(
     )
 
 
-def _cpu(rollout: Rollout) -> Rollout:
-    """Return ``rollout`` with every tensor on the CPU."""
-    return Rollout(
-        **{
-            f.name: cast("Tensor", getattr(rollout, f.name)).cpu()
-            for f in dataclasses.fields(rollout)
-        },
-    )
-
-
 def _log_wandb(
     report: Mapping[str, PlainTree],
     *,
@@ -1316,12 +1308,6 @@ def _log_wandb(
     tracker = config.make()
     tracker.log_metrics(flatten(report), step=0)
     tracker.close()
-
-
-def _sha256(path: Path) -> str:
-    """Return a file's SHA-256 hex digest."""
-    with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 if __name__ == "__main__":

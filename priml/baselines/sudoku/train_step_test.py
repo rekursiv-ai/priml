@@ -120,9 +120,7 @@ def test_optimizer_partitions_the_model() -> None:
     for names in assigned:
         everything |= names
     assert everything == set(named.values())
-    # No parameter appears twice.
     assert sum(len(names) for names in assigned) == len(everything)
-    # Heads and lookup tables are never orthogonalized.
     for names in assigned:
         if any("reasoning" in n for n in names):
             assert not any("head" in n or "embed" in n for n in names)
@@ -286,11 +284,8 @@ def test_feedback_reaches_the_channel() -> None:
     torch.manual_seed(0)
     step = config.make()
     step.eval_loss(**_batch())
-    embedding = step.net.embedding
-    channels = embedding.channels
-    channel = channels[0]
+    channel = step.net.embedding.channels[0]
     assert isinstance(channel, PredictionFeedback)
-    # Consumed by the final rollout step, never left stashed.
     assert channel._feedback_ids is None
 
 
@@ -299,7 +294,7 @@ def test_schedule_and_loss_seams() -> None:
     assert step.progress_learning_schedule >= 0.0
     assert step.train_loss(**_batch())["loss"].ndim == 0
     assert step.call_eval(**_batch()).shape == (4, 81, 11)
-    with pytest.raises(ValueError, match="Expected not args"):
+    with pytest.raises(ValueError, match="call_eval takes only keyword batch fields"):
         step.call_eval("unexpected", **_batch())
 
 

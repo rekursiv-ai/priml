@@ -170,7 +170,6 @@ def test_smoke_runs_end_to_end(tmp_path: Path) -> None:
     cfg = exp_smoke()
     cfg.base_dir = tmp_path
     cfg.dataset = fixture_config(tmp_path / "datasets/etth1")
-    # An absolute path should stay unchanged.
     cfg.dataset.base_dir = "/"
     loop = cfg.make()
     loop.train()

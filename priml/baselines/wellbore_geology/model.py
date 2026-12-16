@@ -90,7 +90,7 @@ class ImageNorm(nn.Module):
             x = x.permute(0, 3, 1, 2)
         if dtype in (torch.float16, torch.bfloat16):
             if self.bn.running_mean is None:
-                raise ValueError("Expected self.bn.running_mean is not None.")
+                raise ValueError("Half-precision ImageNorm needs running statistics.")
             x = self.bn(x.to(self.bn.running_mean.dtype)).to(dtype)
         else:
             x = self.bn(x)
@@ -482,12 +482,32 @@ class PosteriorUNet(nn.Module):
         out: ResidualBlock.Config = field(default_factory=ResidualBlock.Config)
         """Final spatial refinement."""
 
+        kernel_size: int = -1
+        """Kernel extent of every residual block's two convolutions; -1 keeps
+        each block's own."""
+
+        dropout: float = -1.0
+        """Feature dropout at every residual block; negative keeps each block's
+        own."""
+
         @override
         def finalize(self) -> Self:
             if self.channels_in == -1:
                 self.channels_in = self.channels_out
             if self.channels_out == -1:
                 self.channels_out = self.channels_in
+            for block in (
+                self.stem,
+                self.full_up_block.block,
+                self.out,
+                *(up.block for up in self.up_blocks),
+            ):
+                if self.kernel_size > 0:
+                    block.conv1.conv.kernel_size = block.conv2.kernel_size = (
+                        self.kernel_size
+                    )
+                if self.dropout >= 0:
+                    block.conv1.drop.p = block.drop.p = self.dropout
             self.stem.channels_in = self.channels_in
             self.stem.channels_out = self.channels_out
             self.to_backbone.channels_in = self.channels_out
@@ -535,16 +555,6 @@ class PosteriorUNet(nn.Module):
         for block, skip in zip(self.up_blocks, reversed(skips), strict=True):
             x = block(x, skip)
         return self.out(self.full_up_block(self.to_full_resolution(x), stem))
-
-
-def depth_logits() -> Conv2d.Config:
-    """Return the 1x1 projection to one logit per candidate depth.
-
-    Returns:
-      projection: Unsized; the model's ``finalize`` sets both widths.
-
-    """
-    return Conv2d.Config(kernel_size=1, bias=True, init_bias=None)
 
 
 def mismatch_head() -> Sequential.Config:
@@ -717,12 +727,9 @@ class SequenceModel(DepthPosterior):
         channels_hidden: int = 32
         """Width at full resolution and at the posterior heads."""
 
-        kernel_size: int = -1
-        """Decoder residual kernel extent; -1 keeps each block's own."""
-
         dropout: float = -1.0
-        """Feature dropout probability at every decoder site; negative keeps each
-        site's own."""
+        """Feature dropout at the U-Net's residual blocks and the mismatch head;
+        negative keeps each site's own."""
 
         reference_columns: int = -1
         """Number of candidate depth bins; -1 inherits the family's features."""
@@ -741,7 +748,13 @@ class SequenceModel(DepthPosterior):
         unet: PosteriorUNet.Config = field(default_factory=PosteriorUNet.Config)
         """Spatial feature encoder and decoder."""
 
-        proj_out: Conv2d.Config = field(default_factory=depth_logits)
+        proj_out: Conv2d.Config = field(
+            default_factory=lambda: Conv2d.Config(
+                kernel_size=1,
+                bias=True,
+                init_bias=None,
+            ),
+        )
         """Shared alignment and regression logits."""
 
         unet_gr_rmse_head: Sequential.Config = field(default_factory=mismatch_head)
@@ -753,18 +766,8 @@ class SequenceModel(DepthPosterior):
                 self.unet.channels_in = self.channels_in
             if self.unet.channels_out == -1:
                 self.unet.channels_out = self.channels_hidden
-            for block in (
-                self.unet.stem,
-                self.unet.full_up_block.block,
-                self.unet.out,
-                *(up.block for up in self.unet.up_blocks),
-            ):
-                if self.kernel_size > 0:
-                    block.conv1.conv.kernel_size = block.conv2.kernel_size = (
-                        self.kernel_size
-                    )
-                if self.dropout >= 0:
-                    block.conv1.drop.p = block.drop.p = self.dropout
+            if self.unet.dropout < 0:
+                self.unet.dropout = self.dropout
             finalize_heads(self)
             return super().finalize()
 

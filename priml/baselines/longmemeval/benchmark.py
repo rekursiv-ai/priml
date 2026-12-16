@@ -38,7 +38,6 @@ from priml.paths import resolve_working_dir, validated_output_path
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from io import TextIOWrapper
 
     from priml.baselines.longmemeval.data import Instance
 
@@ -175,7 +174,7 @@ class Benchmark:
             raise ValueError("This benchmark accepts configuration fields only.")
         config = self.config
         directory = validated_output_path(config.working_dir)
-        directory.mkdir(parents=True, exist_ok=False)
+        directory.mkdir(parents=True)
         data = config.dataset.make()
         values = config.values.make()
         retriever = config.retriever.make()
@@ -188,18 +187,18 @@ class Benchmark:
             (directory / "qa.jsonl").open("w") as qa_out,
         ):
             for instance in data.instances:
-                logging.getLogger(__name__).info("%s", instance["question_id"])
+                logging.getLogger(__name__).info(instance["question_id"])
                 record = retrieve(
                     instance,
                     values=values,
                     retriever=retriever,
                     ks=config.ks,
                 )
-                _write(retrieval_out, record)
+                retrieval_out.write(json_dumps(record) + "\n")
                 results.append((instance, record))
                 if reader is not None:
                     judged = _read(instance, record, reader=reader, judge=judge)
-                    _write(qa_out, judged)
+                    qa_out.write(json_dumps(judged) + "\n")
                     if judged["label"] is not None:
                         labels.append((judged["question_id"], judged["label"]))
         summary = {
@@ -238,8 +237,3 @@ def _read(
         "hypothesis": hypothesis,
         "label": label,
     }
-
-
-def _write(out: TextIOWrapper, record: Retrieved | Judged) -> None:
-    """Append one JSON line."""
-    out.write(json_dumps(record) + "\n")

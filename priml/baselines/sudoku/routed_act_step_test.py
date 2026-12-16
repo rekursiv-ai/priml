@@ -117,7 +117,8 @@ def port_config(recipe: str, scratch: Path) -> SudokuTrainLoop:
     model.channels_in = 4
     model.num_heads = 2
     model.num_layers = 1
-    model.puzzle_emb_len = 2
+    assert model.puzzle_emb is not None
+    model.puzzle_emb.num_tokens = 2
     model.slow_cycles = 2
     model.fast_cycles = 1
     model.compile = False
@@ -252,7 +253,6 @@ def test_evaluation_reads_the_shadow_only_past_the_warmup_boundary() -> None:
     for _ in range(2):
         with step.timer_step:
             ema(model)
-        # Live weights the shadow never saw, so a swap is visible.
         with torch.no_grad():
             model.weight.add_(1.0)
         live = model.weight.clone()
@@ -386,7 +386,7 @@ def test_a_zero_depth_rollout_is_refused(tmp_path: Path) -> None:
     loop = config.make()
     step = _routed(loop)
     step.pool.config.max_steps = 0
-    with pytest.raises(ValueError, match="final_logits"):
+    with pytest.raises(ValueError, match="pool max_steps must be at least 1, got 0"):
         step.eval_loss(**loop._get_next_batch())
     loop.close()
 
@@ -409,7 +409,7 @@ def test_cardinality_waits_out_its_warmup(tmp_path: Path) -> None:
 
 def test_without_a_puzzle_table_there_is_no_sparse_step(tmp_path: Path) -> None:
     config = port_config("exp000", tmp_path)
-    config.step.model.num_puzzle_identifiers = 0
+    config.step.model.puzzle_emb = None
     write_dataset(tmp_path / "data")
     loop = config.make()
     step = _routed(loop)

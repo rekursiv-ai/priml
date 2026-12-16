@@ -573,30 +573,35 @@ class CraftaxPQNTrainStep:
             transitions=agents,
             passes=config.num_epochs,
         ).to(self.device)
-        loss = grad_norm = q_values = torch.zeros((), device=self.device)
         self.model.train()
         try:
-            for trajectories in order.reshape(-1, agents // config.num_minibatches):
-                loss, q_values = self._loss(rollout, trajectories)
-                self.optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                grad_norm = torch.nn.utils.clip_grad_norm_(
-                    self.model.parameters(),
-                    config.max_grad_norm,
-                )
-                self.optimizer.step()
+            *_, (loss, q_values, grad_norm) = [
+                self._learn(rollout, trajectories)
+                for trajectories in order.reshape(-1, agents // config.num_minibatches)
+            ]
         finally:
             self.model.eval()
-        q_values = q_values.detach()
         return (
-            loss.detach(),
+            loss,
             q_values,
-            {
-                "q_loss": loss.detach(),
-                "q_mean": q_values.mean(),
-                "grad_norm": grad_norm,
-            },
+            {"q_loss": loss, "q_mean": q_values.mean(), "grad_norm": grad_norm},
         )
+
+    def _learn(
+        self,
+        rollout: QRollout,
+        trajectories: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Take one optimizer step on some trajectories; return its loss, values and norm."""
+        loss, q_values = self._loss(rollout, trajectories)
+        self.optimizer.zero_grad()
+        loss.backward()
+        grad_norm = torch.nn.utils.clip_grad_norm_(
+            self.model.parameters(),
+            self.config.max_grad_norm,
+        )
+        self.optimizer.step()
+        return loss.detach(), q_values.detach(), grad_norm
 
     def _loss(self, rollout: QRollout, agents: Tensor) -> tuple[Tensor, Tensor]:
         """Regress the taken actions' values toward their targets, for whole trajectories."""

@@ -44,7 +44,6 @@ if TYPE_CHECKING:
     from priml.baselines.mlsbench.tl.poison_robust_learning.experiments import (
         PoisonTrainLoop,
     )
-    from priml.loss.custom_types import LossOutput
 
 LOSSES: Final[dict[str, Callable[[], PoisonTrainLoop]]] = {
     "pristine": exp000,
@@ -274,7 +273,7 @@ def lockstep_record(
     with reference.seeded(reference.SEED), host_agnostic_numerics():
         step = config.step.make()
         data = config.dataset.make()
-        step.loss = _ContextSpy(step.loss, contexts)
+        step.loss = reference.ContextSpy(step.loss, contexts)
         for epoch in range(LOCKSTEP_EPOCHS):
             step.timer_epoch.global_count = epoch
             for batch in data.train_dataloader():
@@ -354,26 +353,3 @@ def _lockstep_config(name: str, directory: Path) -> PoisonTrainLoop:
     config.step.parallelism = NoParallel.Config(device="cpu")
     reference.tiny_model(config.step.model)
     return config.copy_tree().finalize()
-
-
-class _ContextSpy:
-    """Forwards to a loss and keeps what it was told about the run."""
-
-    def __init__(
-        self,
-        loss: Callable[..., LossOutput],
-        contexts: list[LossContext],
-    ) -> None:
-        self.loss = loss
-        self.contexts = contexts
-
-    def __call__(
-        self,
-        logits: Tensor,
-        *,
-        label: Tensor,
-        context: LossContext,
-    ) -> LossOutput:
-        """Record ``context`` and return the wrapped loss."""
-        self.contexts.append(context)
-        return self.loss(logits, label=label, context=context)

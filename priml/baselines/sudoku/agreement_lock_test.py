@@ -172,11 +172,10 @@ def _record_lock(h: Harness) -> dict[str, Tensor]:
     cfg.dataset.batch_size = 2
     cfg.search = h.search()
     cfg.evaluation_count = 2
-    views = NINE_VIEWS
     cfg.members = (
-        Member(gen_a, views[0]),
-        Member(gen_b, views[0], name="gen_b"),
-        Member(gen_a, views[1]),
+        Member(gen_a, NINE_VIEWS[0]),
+        Member(gen_b, NINE_VIEWS[0], name="gen_b"),
+        Member(gen_a, NINE_VIEWS[1]),
     )
     return {**metric_tensors(cfg.make().run()), **h.dumps("lock")}
 

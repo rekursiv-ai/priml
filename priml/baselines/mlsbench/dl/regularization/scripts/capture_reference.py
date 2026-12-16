@@ -32,11 +32,10 @@ Examples:
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, cast
 
-import argparse
-import tempfile
+import dataclasses
+import functools
 
 from priml.baselines.mlsbench.dl.regularization import reference, upstream
 from priml.baselines.mlsbench.dl.vision import (
@@ -48,6 +47,8 @@ from priml.testing.golden import mismatches
 
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from torch import Tensor
 
     from priml.baselines.mlsbench.dl.vision.upstream import Lockstep, Upstream
@@ -57,42 +58,42 @@ def main() -> int:
     """Capture and compare; return the process exit code.
 
     Returns:
-      code: 0 when every comparison is exact and the golden was written, 1 when
-        any comparison differs.
+      code: As :func:`capture_reference.run`.
 
     """
-    parser = argparse.ArgumentParser(
-        description=__doc__.split("\n", 2)[2] if __doc__ else None,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+    flags = cast(
+        capture_reference.Flags,
+        capture_reference.parser(__doc__).parse_args(),
     )
-    _add_arguments(parser)
-    flags = cast(_Flags, parser.parse_args())
-    with tempfile.TemporaryDirectory(prefix="capture-reference-") as scratch:
-        captured = capture(flags.root, Path(scratch))
-    if captured.report:
-        print("\n".join(captured.report))
-        print(f"{len(captured.report)} mismatches; nothing written.")
-        return 1
-    capture_reference.write_records(
+    return capture_reference.run(
+        functools.partial(capture, flags.root),
         flags.out,
-        {
-            "reference.pt": {
-                k: v
-                for k, v in captured.record.items()
-                if not k.startswith("settings/")
-            },
-            "reference_settings.pt": {
+        write=write_goldens,
+    )
+
+
+def write_goldens(out: Path, captured: vision_reference.Captured) -> None:
+    """Write the values as ``write_split`` does, but no setting's parameter gradients.
+
+    Args:
+      out: The ``testdata`` directory.
+      captured: The result of :func:`capture`.
+
+    """
+    capture_reference.write_split(
+        out,
+        dataclasses.replace(
+            captured,
+            record={
                 k: v
                 for k, v in captured.record.items()
                 # The script hardcodes 512- and 1280-wide layers that even the
                 # shallowest network keeps; their gradients are compared in
                 # ``capture`` and would fill the golden a thousand times over.
-                if k.startswith("settings/") and not k.endswith("/parameters_grad")
+                if not (k.startswith("settings/") and k.endswith("/parameters_grad"))
             },
-        },
+        ),
     )
-    print(f"0 mismatches; wrote {len(captured.record)} values to {flags.out}.")
-    return 0
 
 
 def capture(root: Path, scratch: Path) -> vision_reference.Captured:
@@ -106,7 +107,7 @@ def capture(root: Path, scratch: Path) -> vision_reference.Captured:
       captured: The script's values, keyed as the port's are.
 
     """
-    report = check_pristine(root)
+    report = [] if upstream.pristine_raises(root) else ["pristine: does not raise"]
     scripts = upstream.variants(root, scratch)
     argv = upstream.setting_argv(root)
     with vision_upstream.hidden_accelerators():
@@ -251,45 +252,6 @@ def capture_settings(
         run=reference.setting_lockstep_record,
     )
     return record, report
-
-
-def check_pristine(root: Path) -> list[str]:
-    """Report a pristine regularizer that does not raise, as the port assumes it does.
-
-    The port's ``exp000`` adds zero because the published body raises and its
-    docstring names zero as "no regularization".
-
-    Args:
-      root: Clone of the benchmark.
-
-    Returns:
-      report: A line if the pristine regularizer returns, else nothing.
-
-    """
-    return [] if upstream.pristine_raises(root) else ["pristine: does not raise"]
-
-
-class _Flags(Protocol):
-    """Parsed command-line flags."""
-
-    root: Path
-    out: Path
-
-
-def _add_arguments(parser: argparse.ArgumentParser) -> None:
-    """Register flags on ``parser``."""
-    parser.add_argument(
-        "--root",
-        type=Path,
-        required=True,
-        help="Clone of the benchmark at the pinned commit.",
-    )
-    parser.add_argument(
-        "--out",
-        type=Path,
-        required=True,
-        help="The testdata directory the golden is written to.",
-    )
 
 
 if __name__ == "__main__":

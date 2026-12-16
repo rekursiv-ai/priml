@@ -35,11 +35,9 @@ Examples:
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, cast
 
-import argparse
-import tempfile
+import functools
 
 from priml.baselines.mlsbench.dl.multitask import reference, upstream
 from priml.baselines.mlsbench.dl.vision import (
@@ -52,6 +50,8 @@ from priml.testing.golden import mismatches
 
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from torch import Tensor
 
 
@@ -59,37 +59,18 @@ def main() -> int:
     """Capture and compare; return the process exit code.
 
     Returns:
-      code: 0 when every comparison is exact and the golden was written, 1 when
-        any comparison differs.
+      code: As :func:`capture_reference.run`.
 
     """
-    parser = argparse.ArgumentParser(
-        description=__doc__.split("\n", 2)[2] if __doc__ else None,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+    flags = cast(
+        capture_reference.Flags,
+        capture_reference.parser(__doc__).parse_args(),
     )
-    _add_arguments(parser)
-    flags = cast(_Flags, parser.parse_args())
-    with tempfile.TemporaryDirectory(prefix="capture-reference-") as scratch:
-        captured = capture(flags.root, Path(scratch))
-    if captured.report:
-        print("\n".join(captured.report))
-        print(f"{len(captured.report)} mismatches; nothing written.")
-        return 1
-    capture_reference.write_records(
+    return capture_reference.run(
+        functools.partial(capture, flags.root),
         flags.out,
-        {
-            "reference.pt": {
-                k: v
-                for k, v in captured.record.items()
-                if not k.startswith("settings/")
-            },
-            "reference_settings.pt": {
-                k: v for k, v in captured.record.items() if k.startswith("settings/")
-            },
-        },
+        write=capture_reference.write_split,
     )
-    print(f"0 mismatches; wrote {len(captured.record)} values to {flags.out}.")
-    return 0
 
 
 def capture(root: Path, scratch: Path) -> vision_reference.Captured:
@@ -148,7 +129,7 @@ def capture_settings(
     """
     record: dict[str, Tensor] = {}
     report: list[str] = []
-    lockstep: dict[str, upstream.Lockstep] = {}
+    lockstep: dict[str, vision_upstream.Lockstep] = {}
     with vision_upstream.hidden_accelerators():
         for setting, arch in reference.SETTINGS.items():
             traces, values, steps = upstream.upstream_setting(scripts, setting)
@@ -263,29 +244,6 @@ def compare_full_size(
             )
     theirs.train()
     return report + upstream.check_walk(scripts["pcgrad"], theirs)
-
-
-class _Flags(Protocol):
-    """Parsed command-line flags."""
-
-    root: Path
-    out: Path
-
-
-def _add_arguments(parser: argparse.ArgumentParser) -> None:
-    """Register flags on ``parser``."""
-    parser.add_argument(
-        "--root",
-        type=Path,
-        required=True,
-        help="Clone of the benchmark at the pinned commit.",
-    )
-    parser.add_argument(
-        "--out",
-        type=Path,
-        required=True,
-        help="The testdata directory the golden is written to.",
-    )
 
 
 if __name__ == "__main__":

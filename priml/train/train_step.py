@@ -37,6 +37,7 @@ from torch import Tensor, amp, nn
 import torch
 import torch.distributed as dist
 
+from priml.custom_types import TakesClosure
 from priml.loss.custom_types import LossOutput
 from priml.loss.simple_loss import SimpleLoss
 from priml.math.distributed import collective_device
@@ -142,9 +143,10 @@ class TrainStep:
         )
         """Maps the model's output and the batch to an unreduced loss.
 
-        Read by the supervised :meth:`train_step` alone. A subclass computing
-        its loss inline -- because the terms depend on state the batch does not
-        carry -- leaves this at its default and never calls it."""
+        Read by :meth:`train_step`, :meth:`train_loss` and :meth:`eval_loss`. A
+        subclass computing its loss inline -- because the terms depend on state
+        the batch does not carry -- leaves this at its default and never calls
+        it."""
 
         accumulate_grad_batches: int = 1
         """Micro-batches accumulated before one optimizer update."""
@@ -654,7 +656,11 @@ class TrainStep:
           updated: Whether the optimizer performed an update.
 
         """
-        if closure is not None and getattr(self.optimizer, "requires_closure", False):
+        if (
+            closure is not None
+            and isinstance(self.optimizer, TakesClosure)
+            and self.optimizer.requires_closure
+        ):
             self.optimizer.step(closure)
         else:
             self.optimizer.step()

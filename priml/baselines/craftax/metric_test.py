@@ -33,13 +33,10 @@ def _with_n(perf: float, n: float) -> list[float]:
 
 
 def test_log_fields_are_pufferlibs_log_nf() -> None:
-    # 5 scalars, 9 floors, 67 achievements, n.
     assert LOG_FIELDS == 82
 
 
 def test_the_sum_runs_in_environment_order_as_pufferlib_does() -> None:
-    # fp32 addition is not associative: 1e8 + 1 + 1 ... rounds each 1 away when
-    # added in order, while a pairwise sum adds the ones together first.
     perfs = [1e8] + [1.0] * 15
     logs = _logs([_with_n(perf, 1.0) for perf in perfs])
 
@@ -54,8 +51,6 @@ def test_the_sum_runs_in_environment_order_as_pufferlib_does() -> None:
 
 
 def test_every_field_is_the_fp32_sum_of_the_rows_in_environment_order() -> None:
-    # Values over seven orders of magnitude, so a sum in any other order, or
-    # a pairwise one, lands on other bits in most fields.
     generator = np.random.default_rng(0)
     fields = generator.standard_normal((2_048, LOG_FIELDS)).astype(np.float32)
     scales = np.array([1e-3, 1.0, 1e4], dtype=np.float32)
@@ -77,7 +72,6 @@ def test_every_field_is_the_fp32_sum_of_the_rows_in_environment_order() -> None:
 
 
 def test_environments_without_a_finished_episode_are_skipped() -> None:
-    # PufferLib's log_accum reads nothing from a log whose n is zero.
     logs = _logs([_with_n(0.5, 1.0), _with_n(9.0, 0.0), _with_n(0.25, 1.0)])
 
     mean = aggregate_logs(logs)

@@ -172,12 +172,7 @@ class TransformerBlock(nn.Module):
         cache = kwargs.pop("cache", None)
         attn_kwargs = kwargs if cache is None else {**kwargs, "cache": cache}
         if self.prenorm:
-            normed = self.norm1(x, **kwargs)
-            attn_out = self.attn(normed, **attn_kwargs)
-            x = x + attn_out
-            x = x + self.ffn(self.norm2(x, **kwargs), **kwargs)
-        else:
-            attn_out = self.attn(x, **attn_kwargs)
-            x = self.norm1(x + attn_out, **kwargs)
-            x = self.norm2(x + self.ffn(x, **kwargs), **kwargs)
-        return x
+            x = x + self.attn(self.norm1(x, **kwargs), **attn_kwargs)
+            return x + self.ffn(self.norm2(x, **kwargs), **kwargs)
+        x = self.norm1(x + self.attn(x, **attn_kwargs), **kwargs)
+        return self.norm2(x + self.ffn(x, **kwargs), **kwargs)

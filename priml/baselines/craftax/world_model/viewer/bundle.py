@@ -15,14 +15,15 @@ side-by-side comparison, and per-decision annotations: where each action came
 from, reward and done probabilities, invalid cells, and play overrides.
 """
 
+from collections.abc import Sequence
 from pathlib import Path
+from typing import cast
 
 import dataclasses
 import gzip
 import hashlib
 
 from torch import Tensor
-from treekle import from_plain
 
 import numpy as np
 import torch
@@ -209,16 +210,16 @@ def annotations(stream: Stream, *, start: int = 0) -> Annotations:
     overrides = stream.frame_marks[start:] == Mark.OVERRIDE
     return Annotations(
         action_marks=_mark_names(stream.decision_marks[start:, 0]),
-        reward=from_plain(stream.reward[start:].tolist(), list[int]),
-        done=from_plain(done.tolist(), list[bool]),
+        reward=list(cast(Sequence[int], stream.reward[start:].tolist())),
+        done=list(cast(Sequence[bool], done.tolist())),
         reward_prob=_optional(p[:, 1], present=generated[:, 1]),
         done_prob=_optional(done_prob, present=generated[:, 2]),
         frame_source=_mark_names(stream.frame_marks[start:].amin(-1)),
         invalid=[
-            from_plain(row.nonzero()[:, 0].tolist(), list[int]) for row in invalid
+            list(cast(Sequence[int], row.nonzero()[:, 0].tolist())) for row in invalid
         ],
         overrides=[
-            from_plain(row.nonzero()[:, 0].tolist(), list[int]) for row in overrides
+            list(cast(Sequence[int], row.nonzero()[:, 0].tolist())) for row in overrides
         ],
     )
 
@@ -313,7 +314,7 @@ def _scores(reward: Tensor, *, done: Tensor) -> Tensor:
 
 def _mark_names(marks: Tensor) -> list[str]:
     """Return the lower-case ``Mark`` name of each element of ``marks [N]``."""
-    return [Mark(m).name.lower() for m in from_plain(marks.tolist(), list[int])]
+    return [Mark(m).name.lower() for m in cast(Sequence[int], marks.tolist())]
 
 
 def _optional(values: Tensor, *, present: Tensor) -> list[float | None]:
@@ -321,8 +322,8 @@ def _optional(values: Tensor, *, present: Tensor) -> list[float | None]:
     return [
         x if keep else None
         for x, keep in zip(
-            from_plain(values.tolist(), list[float]),
-            from_plain(present.tolist(), list[bool]),
+            cast(Sequence[float], values.tolist()),
+            cast(Sequence[bool], present.tolist()),
             strict=True,
         )
     ]

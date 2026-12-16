@@ -172,7 +172,7 @@ BOSS_RING: Final = 2
 # exactly when ``[.., 1] < |dc| <= [.., 0]``.
 def _ring_table(*bands: tuple[int, int]) -> np.ndarray:
     """Tabulate each ``(min_exclusive, max_exclusive)`` squared-distance band by row."""
-    table = np.full((len(bands), SPAWN_REACH + 1, 2), -1, dtype=np.int64)
+    table = np.full((len(bands), SPAWN_REACH + 1, 2), -1)
     for ring, (low, high) in enumerate(bands):
         for dr in range(SPAWN_REACH + 1):
             for dc in range(SPAWN_REACH + 1):

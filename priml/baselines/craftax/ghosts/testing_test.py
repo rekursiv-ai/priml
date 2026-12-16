@@ -18,7 +18,6 @@ def test_an_even_ghost_reaches_new_tiles_every_70th_decision_and_ends() -> None:
     assert ghost.active[-1] & ENDED
     assert not any(flags & ENDED for flags in ghost.active[:-1])
     assert ghost.players == bytes((2 + t) % 43 for t in range(150))
-    # An even ghost stays on floor 0 and escapes nothing.
     assert ghost.end == (0, 24, 26, 2)
     assert ghost.floor_first == (0, -1, *[-1] * 7)
     assert ghost.events.escapes.shape == (0, 5)
@@ -34,7 +33,6 @@ def test_an_odd_ghost_descends_halfway_and_has_an_escape_row() -> None:
 
 def test_creature_samples_are_every_4th_decision_in_the_ghosts_row() -> None:
     ghost = made_ghost(3, decisions=9, outcome="death")
-    # ceil(9 / 4) = 3 samples of 5 bytes, each in row 3.
     assert ints(ghost.samples) == [0, 5, 10, 15]
     assert ghost.creatures == bytes(
         [1, 0x10, 3, 0, 0, 1, 0x10, 3, 1, 0, 1, 0x10, 3, 2, 0],
@@ -45,7 +43,6 @@ def test_creature_samples_are_every_4th_decision_in_the_ghosts_row() -> None:
 def test_each_sleep_holds_its_samples_and_one_change_row_per_sampled_sleep() -> None:
     ghost = made_ghost(0, decisions=90, outcome="win", sleeps=((43, 13), (77, 3)))
     assert int_rows(ghost.sleeps) == [(43, 13), (77, 3)]
-    # 13 ticks give (13 - 1) // 4 = 3 samples; 3 ticks give none.
     assert ints(ghost.sleep_samples) == [0, 5, 10, 15]
     assert ghost.sleep_creatures == b"".join(
         bytes([1, 0x10, 7, k, 0]) for k in range(3)
@@ -54,7 +51,6 @@ def test_each_sleep_holds_its_samples_and_one_change_row_per_sampled_sleep() -> 
 
 
 def test_a_sleep_of_a_whole_number_of_strides_omits_its_waking_tick() -> None:
-    # 12 ticks: samples after ticks 4 and 8, none at the waking 12th.
     ghost = made_ghost(0, decisions=20, outcome="win", sleeps=((5, 12),))
     assert ints(ghost.sleep_samples) == [0, 5, 10]
 

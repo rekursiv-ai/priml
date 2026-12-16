@@ -270,7 +270,6 @@ def test_reproduction_restores_stage_seconds_from_progress(tmp_path: Path) -> No
     metrics.parent.mkdir(parents=True, exist_ok=True)
     rows = [{"stage": "train_to_2", "seconds": 2.5}]
     metrics.write_text(json.dumps({"eval/stages": rows}))
-    # A finished run's metrics are not a resume record.
     assert repro._load_stage_seconds() == {}
     restored = repro._record_stage_seconds(
         "train_to_2",
@@ -287,7 +286,6 @@ def test_reproduction_restores_stage_seconds_from_progress(tmp_path: Path) -> No
     )
     assert recorded == 4.0
     assert repro._load_stage_seconds() == {"train_to_4": 4.0}
-    # A stage re-run to completion overwrites the restored duration.
     rerun = repro._record_stage_seconds(
         "train_to_4",
         6.0,
@@ -443,7 +441,7 @@ def test_checkpoint_logical_needs_a_generator_root(tmp_path: Path) -> None:
     cfg.base_dir = None
     cfg.generator.base_dir = None
     repro = cfg.make()
-    with pytest.raises(ValueError, match="Expected base is not None"):
+    with pytest.raises(ValueError, match="The generator config must set base_dir"):
         repro._checkpoint_logical(2)
 
 
@@ -607,7 +605,6 @@ def _stage_record(
         repro.run()
         metrics = json_loads(repro._metrics_path().read_text(), dict[str, object])
         return {f"{stage}/{k}": v for k, v in metric_tensors(metrics).items()}
-    # The evaluation writes the dumps, so they are read only after it runs.
     record = _evaluation_stage(repro, stage)
     dumps = inputs.dumps(repro.config.experiment_name)
     return record | {f"{stage}/{k}": v for k, v in dumps.items()}

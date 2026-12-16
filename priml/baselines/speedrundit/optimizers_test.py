@@ -25,8 +25,7 @@ def test_speedrundit_optimizer_rates_and_parameter_partition() -> None:
     ):
         setattr(model, name, nn.Linear(2, 3))
 
-    config = speedrundit_optimizer()
-    optimizer = config.make()(model)
+    optimizer = speedrundit_optimizer().make()(model)
     adamw, muon = optimizer.optimizers
 
     assert isinstance(adamw, torch.optim.AdamW)

@@ -100,7 +100,7 @@ def test_dropout_matches_torch_values_gradients_and_next_draw(
         assert torch.equal(torch.get_rng_state(), after)
     assert native.state_dict() == {}
     native.reset_parameters()
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalized()
     assert finalized.channels_in == finalized.channels_out == 3
     assert finalized.output_grid((4, 5)) == (4, 5)
 
@@ -168,7 +168,7 @@ def test_activation_uses_its_injected_function(function: TensorFn) -> None:
     )
     assert native.state_dict() == {}
     native.reset_parameters()
-    assert config.copy_tree().finalize().output_grid((4, 5)) == (4, 5)
+    assert config.finalized().output_grid((4, 5)) == (4, 5)
 
 
 class _MaskTrace(TorchDispatchMode):
@@ -231,13 +231,19 @@ def test_dropout_disabled_and_constant_zero_modes_draw_no_mask(
 
 
 def test_identity_config_pprint() -> None:
-    config = Identity.Config(channels_in=4)
-    assert_pprint_golden(test_file=__file__, name="identity", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="identity",
+        config=Identity.Config(channels_in=4),
+    )
 
 
 def test_skip_config_pprint() -> None:
-    config = Skip.Config(inner=Linear.Config(4, 4))
-    assert_pprint_golden(test_file=__file__, name="skip", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="skip",
+        config=Skip.Config(inner=Linear.Config(4, 4)),
+    )
 
 
 def test_identity_bfb() -> None:
@@ -270,11 +276,8 @@ def test_identity():
 
 
 def test_identity_channels_infer():
-    cfg = Identity.Config(channels_in=64).finalize()
-    assert cfg.channels_out == 64
-
-    cfg2 = Identity.Config(channels_out=32).finalize()
-    assert cfg2.channels_in == 32
+    assert Identity.Config(channels_in=64).finalize().channels_out == 64
+    assert Identity.Config(channels_out=32).finalize().channels_in == 32
 
 
 def test_identity_invalid_widths_print_before_make_rejects() -> None:
@@ -647,7 +650,7 @@ def test_utility_module_traces_and_follows_its_input_device(
     config: Makeable[nn.Module],
     shape: tuple[int, ...],
 ) -> None:
-    module = config.copy_tree().finalize().make()
+    module = config.make()
     value = torch.randn(*shape, requires_grad=True)
     assert cost(config, value).params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(module, value)
@@ -663,7 +666,7 @@ def test_tied_linear_head_traces_under_its_root() -> None:
     config.head.channels_in = 4
     config.head.channels_out = 5
     config.head.tied = "embed"
-    module = config.copy_tree().finalize().make()
+    module = config.make()
     tokens = torch.tensor([[1, 2, 3], [4, 0, 2]])
     assert cost(config, tokens).params == 5 * 4
     assert_forward_placed(module, tokens)

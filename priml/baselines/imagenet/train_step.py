@@ -126,7 +126,7 @@ class ImageNetTrainStep(TrainStep):
     def __init__(self, config: Config) -> None:
         super().__init__(config)
         self.config: ImageNetTrainStep.Config = config  # pyrefly: ignore[bad-override-mutable-attribute] -- Narrowed to this class's own config; nothing assigns the base's.
-        self.schedule: Schedule[float] = config.schedule.make()
+        self.schedule = config.schedule.make()
         # The peak rate lives on the step, so ``initial_lr`` is written here
         # rather than through every optimizer group's own ``lr``.
         for group in self.optimizer.param_groups:
@@ -191,7 +191,7 @@ class ImageNetTrainStep(TrainStep):
     def call_eval(self, *args: object, **batch: object) -> object:
         """Return evaluation logits, summed with the mirrored view under TTA."""
         if args:
-            raise ValueError("Expected not args.")
+            raise ValueError("call_eval takes keyword batches only.")
         media = self._media(batch)
         self.model.eval()
         with torch.inference_mode(), self._autocast():

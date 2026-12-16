@@ -319,21 +319,18 @@ class SwiGLU(nn.Module):
 
     def __init__(self, config: Config) -> None:
         super().__init__()
-        c_in = config.channels_in
         c_h = config.channels_hidden
-        c_out = config.channels_out
         self.gate = config.gate
         self.depth_index = config.depth_index
         self.channels_hidden = c_h
         self.split_gate_projection = config.split_gate_projection
         self.shard = config.shard
 
-        # Fused up_proj: output is 2*c_hidden when gated (gate + input in one matrix).
         self.up_proj: DenseLinearProjection = (
             config.up_proj
             if config.up_proj is not None
             else Linear.Config(
-                channels_in=c_in,
+                channels_in=config.channels_in,
                 channels_out=(c_h * 2) if config.gate else c_h,
                 bias=config.bias,
                 depth_index=config.depth_index,
@@ -348,7 +345,7 @@ class SwiGLU(nn.Module):
             if config.down_proj is not None
             else Linear.Config(
                 channels_in=c_h,
-                channels_out=c_out,
+                channels_out=config.channels_out,
                 bias=config.bias,
                 depth_index=config.depth_index,
                 init_weight=config.init_weight_out,
@@ -382,9 +379,6 @@ class SwiGLU(nn.Module):
             if self.norm is None:
                 x = self.act(gate) * x
             else:
-                # SiLU grouping for Muon compatibility:
-                #   https://arxiv.org/abs/2601.19085
-                #   https://github.com/jvdillon/sic
                 # Factor silu(g) = sigmoid(g)*g and relu_squared(g) = relu(g)*g
                 # so identity normalization recovers the unnormalized branch.
                 x = self.act(gate) * self.norm(gate * x)

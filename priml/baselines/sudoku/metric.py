@@ -14,6 +14,7 @@ one).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, TypedDict, cast
 
 from configgle import Fig
@@ -106,9 +107,7 @@ class GridAccuracy:
                 counts = counts.to(torch.device("cuda", torch.cuda.current_device()))
             dist.all_reduce(counts, op=dist.ReduceOp.SUM)
             counts = counts.cpu()
-        solved, puzzles, cells_correct, cells = [
-            from_plain(count, float) for count in counts.tolist()
-        ]
+        solved, puzzles, cells_correct, cells = cast(Sequence[float], counts.tolist())
         return {
             "exact": solved / max(1.0, puzzles),
             "cell": cells_correct / max(1.0, cells),

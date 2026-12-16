@@ -8,6 +8,7 @@ the port: the schedule, the optimizer and the reported accuracy.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest import mock
 
 import sys
 
@@ -26,21 +27,11 @@ from priml.testing.golden import read_tensors
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
     from torch import Tensor
 
     import pytest
-
-
-def returning[T](value: T) -> Callable[..., T]:
-    """Return a function that ignores its arguments and gives back ``value``."""
-
-    def call(*_arguments: object, **_keywords: object) -> T:
-        return value
-
-    return call
 
 
 def stand_in_lockstep(
@@ -58,14 +49,17 @@ def test_capture_assembles_both_sides_into_one_report(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Every run is a stand-in; the runs themselves are tested elsewhere."""
-    scripts = dict.fromkeys(reference.NORMS, object())
+    scripts = {name: object() for name in reference.NORMS}
+    traces = {
+        name: vision_upstream.MainTrace(best=float(index))
+        for index, name in enumerate(scripts)
+    }
     zero = {"w": torch.zeros(2)}
     lockstep = ({"lockstep/x/loss": torch.zeros(2)}, [zero] * vision_reference.STEPS)
     batch = {"media": torch.zeros(2), "label": torch.arange(2)}
     moved = {"media": torch.ones(2), "label": torch.arange(2)}
     stand_ins = {
         (upstream, "variants"): scripts,
-        (vision_upstream, "trace_main"): vision_upstream.MainTrace(),
         (upstream, "upstream_lockstep"): lockstep,
         (upstream, "upstream_record"): {"norm/x": torch.zeros(2)},
         (vision_upstream, "upstream_batches"): ([[batch]], [[batch]]),
@@ -76,16 +70,46 @@ def test_capture_assembles_both_sides_into_one_report(
             {"settings/s/x/train": torch.zeros(2)},
             ["settings/s/x/state: differs"],
         ),
-        (upstream, "upstream_setting_lockstep"): {
+        (vision_upstream, "setting_lockstep"): {
             "s/x": ({"settings/s/lockstep/x/loss": torch.zeros(2)}, [zero] * 2),
         },
         (reference, "settings_record"): {"settings/s/lockstep/x/loss": torch.ones(2)},
     }
-    for (module, name), value in stand_ins.items():
-        monkeypatch.setattr(module, name, returning(value))
+    mocks = {key: mock.Mock(return_value=value) for key, value in stand_ins.items()}
+    mocks[vision_upstream, "trace_main"] = mock.Mock(side_effect=list(traces.values()))
+    for (module, name), stand_in in mocks.items():
+        monkeypatch.setattr(module, name, stand_in)
     monkeypatch.setattr(reference, "lockstep_record", stand_in_lockstep)
     monkeypatch.setattr(reference, "setting_lockstep_record", stand_in_lockstep)
-    captured = capture_reference.capture(tmp_path, tmp_path)
+    root, scratch = tmp_path / "root", tmp_path / "scratch"
+    captured = capture_reference.capture(root, scratch)
+    pristine = traces["batch_norm"]
+    run_lockstep = mocks[upstream, "upstream_lockstep"]
+    assert {key: m.call_args_list for key, m in mocks.items()} == {
+        (upstream, "variants"): [mock.call(root, scratch)],
+        (vision_upstream, "trace_main"): [mock.call(s) for s in scripts.values()],
+        (upstream, "upstream_lockstep"): [
+            mock.call(s, n, pristine) for n, s in scripts.items()
+        ],
+        (upstream, "upstream_record"): [
+            mock.call(scripts, traces, dict.fromkeys(scripts, lockstep)),
+        ],
+        (vision_upstream, "upstream_batches"): [mock.call(scripts["batch_norm"])],
+        (vision_capture_reference, "compare_full_size"): [
+            mock.call(scripts[n], traces[n], factory)
+            for n, factory in reference.NORMS.items()
+        ],
+        (reference, "port_record"): [mock.call()],
+        (vision_reference, "loader_batches"): [mock.call(scratch)],
+        (vision_capture_reference, "compare_task_settings"): [
+            mock.call(scripts, reference.SETTING_NORMS, scratch, pristine="batch_norm"),
+        ],
+        (vision_upstream, "setting_lockstep"): [
+            mock.call(run_lockstep, scripts, reference.SETTING_NORMS, pristine),
+        ],
+        (reference, "settings_record"): [mock.call()],
+    }
+    assert captured.sites == {}
     assert set(captured.record) == {
         "norm/x",
         "settings/s/x/train",
@@ -106,21 +130,6 @@ def test_capture_assembles_both_sides_into_one_report(
     ]
 
 
-def test_main_prints_the_report_and_writes_nothing_when_something_differs(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-) -> None:
-    result = vision_reference.Captured(record={}, sites={}, report=["a differs"])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
-    out = tmp_path / "out"
-    argv = ["capture", "--root", str(tmp_path), "--out", str(out)]
-    monkeypatch.setattr(sys, "argv", argv)
-    assert capture_reference.main() == 1
-    assert capsys.readouterr().out == "a differs\n1 mismatches; nothing written.\n"
-    assert not out.exists()
-
-
 def test_main_writes_the_golden_when_every_comparison_is_exact(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -128,7 +137,7 @@ def test_main_writes_the_golden_when_every_comparison_is_exact(
 ) -> None:
     record = {"x": torch.arange(3)}
     result = vision_reference.Captured(record=record, sites={}, report=[])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
+    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
     out = tmp_path / "out"
     argv = ["capture", "--root", str(tmp_path), "--out", str(out)]
     monkeypatch.setattr(sys, "argv", argv)

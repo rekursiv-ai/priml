@@ -39,8 +39,8 @@ def test_the_default_config_is_craftax_baselines_geometry() -> None:
 def test_each_tower_is_its_hidden_layers_then_its_head() -> None:
     model = _tiny().make()
     assert [len(model.actor), len(model.critic)] == [3, 3]
-    assert _widths(model.actor) == [4, 4, 3]
-    assert _widths(model.critic) == [4, 4, 1]
+    assert [layer.out_features for layer in model.actor] == [4, 4, 3]
+    assert [layer.out_features for layer in model.critic] == [4, 4, 1]
 
 
 def test_the_forward_contract() -> None:
@@ -87,15 +87,13 @@ def test_the_towers_are_tanh_mlps_whose_heads_fuse_into_one_row() -> None:
     model = _tiny().make()
     observations = torch.randn(3, 6)
 
-    def run(tower: nn.ModuleList) -> Tensor:
+    def run(tower: nn.ModuleList[Linear]) -> Tensor:
         features = observations
         for layer in list(tower)[:-1]:
-            assert isinstance(layer, Linear)
             features = torch.tanh(
                 nn.functional.linear(features, layer.weight, layer.bias),
             )
         head = tower[-1]
-        assert isinstance(head, Linear)
         return nn.functional.linear(features, head.weight, head.bias)
 
     expected = torch.cat((run(model.actor), run(model.critic)), dim=-1)
@@ -161,8 +159,6 @@ def test_the_towers_draw_different_weights() -> None:
     torch.manual_seed(0)
     model = _tiny().make()
     actor, critic = model.actor[0], model.critic[0]
-    assert isinstance(actor, Linear)
-    assert isinstance(critic, Linear)
     assert not torch.equal(actor.weight, critic.weight)
 
 
@@ -197,14 +193,6 @@ def test_the_towers_are_placed_and_trace() -> None:
     params = sum(p.numel() for p in module.parameters())
     assert cost(config, observations).params == params
     assert_forward_placed(module, observations)
-
-
-def _widths(tower: nn.ModuleList) -> list[int]:
-    widths: list[int] = []
-    for layer in tower:
-        assert isinstance(layer, Linear)
-        widths.append(layer.out_features)
-    return widths
 
 
 def _tiny() -> ActorCritic.Config:

@@ -7,7 +7,9 @@ recipe: the pristine compressor, the schedule and the evaluation cadence.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest import mock
 
 import sys
 
@@ -20,21 +22,11 @@ from priml.testing.golden import read_tensors
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
     from torch import Tensor
 
     import pytest
-
-
-def returning[T](value: T) -> Callable[..., T]:
-    """Return a function that ignores its arguments and gives back ``value``."""
-
-    def call(*_arguments: object, **_keywords: object) -> T:
-        return value
-
-    return call
 
 
 def stand_in_lockstep(
@@ -76,7 +68,7 @@ def test_capture_assembles_both_sides_into_one_report(
         (reference, "draw_sites"): {"rand_like@y": 1},
     }
     for (module, name), value in stand_ins.items():
-        monkeypatch.setattr(module, name, returning(value))
+        monkeypatch.setattr(module, name, mock.Mock(return_value=value))
     monkeypatch.setattr(reference, "lockstep_record", stand_in_lockstep)
     captured = capture_reference.capture(tmp_path, tmp_path)
     assert set(captured.record) == {
@@ -92,7 +84,14 @@ def test_capture_assembles_both_sides_into_one_report(
         "reference": {"rand_like@x": 1},
         "port": {"rand_like@y": 1},
     }
-    unreached = capture_reference.check_sites({"rand_like@x": 1}, {"rand_like@y": 1})
+    unreached = [
+        f"reference: random call site {site} was never reached"
+        for site in capture_reference.REQUIRED_UPSTREAM
+        if site != "rand_like@"
+    ] + [
+        f"port: random call site {site} was never reached"
+        for site in capture_reference.REQUIRED_PORT
+    ]
     assert captured.report == [
         *(["state: 1 tensors against 2"] * len(reference.SETTINGS)),
         "missing draws/x",
@@ -119,44 +118,17 @@ def test_compare_full_size_names_the_setting_of_each_differing_tensor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     model = torch.nn.Linear(2, 3)
-
-    class Built:
-        """Stands in for the port's step: just its model."""
-
-        def __init__(self) -> None:
-            self.model = model
-
-    monkeypatch.setattr(reference, "full_step", returning(Built()))
+    monkeypatch.setattr(
+        reference,
+        "full_step",
+        mock.Mock(return_value=SimpleNamespace(model=model)),
+    )
     theirs = {k: v.clone() for k, v in model.state_dict().items()}
     assert capture_reference.compare_full_size("exp004", theirs) == []
     theirs["bias"] = theirs["bias"] + 1
     assert capture_reference.compare_full_size("exp004", theirs) == [
         "exp004/bias: 3/3 differ",
     ]
-
-
-def test_check_sites_names_each_unreached_site() -> None:
-    report = capture_reference.check_sites({}, {"uniform_@nn/init.py:x": 1})
-    assert len(report) == (
-        len(capture_reference.REQUIRED_UPSTREAM)
-        + len(capture_reference.REQUIRED_PORT)
-        - 1
-    )
-
-
-def test_main_prints_the_report_and_writes_nothing_when_something_differs(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-) -> None:
-    result = vision_reference.Captured(record={}, sites={}, report=["a differs"])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
-    out = tmp_path / "out"
-    argv = ["capture", "--root", str(tmp_path), "--out", str(out)]
-    monkeypatch.setattr(sys, "argv", argv)
-    assert capture_reference.main() == 1
-    assert capsys.readouterr().out == "a differs\n1 mismatches; nothing written.\n"
-    assert not out.exists()
 
 
 def test_main_writes_the_golden_and_sites_when_every_comparison_is_exact(
@@ -169,7 +141,7 @@ def test_main_writes_the_golden_and_sites_when_every_comparison_is_exact(
         sites={"reference": {"a": 2}, "port": {"b": 3}},
         report=[],
     )
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
+    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
     out = tmp_path / "out"
     argv = ["capture", "--root", str(tmp_path), "--out", str(out)]
     monkeypatch.setattr(sys, "argv", argv)

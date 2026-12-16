@@ -458,7 +458,7 @@ def _quantized_conv2d_backward(
         )
 
     if isinstance(ctx.padding, str):
-        raise TypeError("Expected not isinstance(ctx.padding, str).")
+        raise TypeError(f"Quantized Conv2d needs numeric padding, not {ctx.padding!r}.")
     grad_input = grad.conv2d_input(
         input.shape,
         weight,

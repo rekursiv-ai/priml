@@ -80,7 +80,7 @@ class FoldData:
     def held_out_surfaces(self) -> Mapping[str, RelativeSurface]:
         """Return every held-out well's geographic surface from its observations."""
         if self._held_out is None:
-            raise ValueError("Expected self._held_out is not None.")
+            raise ValueError("Held-out surfaces need validation observations.")
         observations = self._held_out.dataset.observations
         assert isinstance(observations, FoldObservations)
         return observations.surfaces

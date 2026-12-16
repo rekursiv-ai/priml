@@ -174,7 +174,6 @@ def test_shared_entries_resolve_to_what_the_site_decodes_each_to() -> None:
         ],
         list[dict[str, object]],
     )
-    # The repeats are references, and each expands to a full entry.
     assert sum("same_as" in entry for entry in stored) >= 6
     assert all("path" in entry and "same_as" not in entry for entry in episodes)
     assert shared(episodes) == stored
@@ -195,9 +194,8 @@ def test_the_walk_to_a_ladder_steps_along_a_shortest_path_around_a_wall() -> Non
     for row in range(_CENTRE - 4, _CENTRE + 5):
         state.map[0, row, _CENTRE + 3] = BlockType.STONE
     distance = fixture._distances(state.map[0], target=(_CENTRE, _CENTRE + 6))
-    # Six columns, around the wall's end four rows up and back down.
     assert distance[_CENTRE, _CENTRE] == 6 + 2 * 5
-    assert distance[_CENTRE, _CENTRE + 3] == _UNREACHED
+    assert distance[_CENTRE, _CENTRE + 3] == fixture._UNREACHED
     position = (_CENTRE, _CENTRE)
     for _ in range(16):
         action = fixture._toward(state, ladder=ladder, take=Action.DESCEND)
@@ -245,7 +243,6 @@ def test_a_random_decision_is_a_legal_action_drawn_by_splitmix64() -> None:
 
 
 def test_the_trip_descends_wanders_climbs_back_and_plays_on() -> None:
-    # The tiny world's clock runs out at the 8th decision.
     with eager(world=partial(tiny_world, timestep=DEFAULT_MAX_TIMESTEPS - 8)):
         record = ladder_trip(world_seed=1, sampling_seed=0, wander=1)
         floors = _floors(record)
@@ -290,11 +287,22 @@ def test_the_minted_site_has_both_tiers_by_the_fixtures_rules(
     monkeypatch.setattr(fixture, "fixture_records", partial(_records, records=records))
     monkeypatch.setattr(fixture, "extract", partial(_extracted, wins=wins))
     with eager(world=tiny_world):
-        write_fixture(tmp_path, world_seed=1)
+        write_fixture(tmp_path, world_seed=1, git_commit="c0ffee")
     site = tmp_path / "site"
     manifest = json_loads((site / "manifest.json").read_text(), Manifest)
+    assert manifest.git_commit == "c0ffee"
     assert sorted(set(wins)) == sorted({Achievement.DEFEAT_NECROMANCER, FIXTURE_WIN})
-    assert [t.name for t in manifest.tiers] == ["fixture", "fixture-wins"]
+    assert [(t.name, t.arm) for t in manifest.tiers] == [
+        ("fixture", 0),
+        ("fixture-wins", 0),
+    ]
+    assert {
+        (source.root, tuple(source.provenance.items()))
+        for tier in manifest.tiers
+        for source in tier.sources
+    } == {
+        ("fixture.py", (("policy", "ladder trip, then uniform-legal; uniform-legal"),)),
+    }
     assert (manifest.counts, manifest.short_decisions) == ((3,), 160)
     assert manifest.quiet == QuietRule(per_live=1, min_run=16, keep=4)
     every, short = manifest.tiers[0].sets
@@ -316,18 +324,22 @@ def test_main_makes_the_directory_and_writes_the_fixture_of_the_world_flag(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    written: list[tuple[Path, int, bool]] = []
+    written: list[tuple[Path, int, str, bool]] = []
 
-    def write_fixture(out: Path, *, world_seed: int) -> None:
-        written.append((out, world_seed, out.is_dir()))
+    def write_fixture(out: Path, *, world_seed: int, git_commit: str) -> None:
+        written.append((out, world_seed, git_commit, out.is_dir()))
 
     monkeypatch.setattr(fixture, "write_fixture", write_fixture)
+    monkeypatch.setattr(fixture, "checkout_commit", lambda: "c0ffee")
     out = tmp_path / "new" / "fixture"
     monkeypatch.setattr("sys.argv", ["fixture.py", str(out), "--world", "7"])
     assert fixture.main() == 0
     monkeypatch.setattr("sys.argv", ["fixture.py", str(tmp_path / "default")])
     assert fixture.main() == 0
-    assert written == [(out, 7, True), (tmp_path / "default", 1, True)]
+    assert written == [
+        (out, 7, "c0ffee", True),
+        (tmp_path / "default", 1, "c0ffee", True),
+    ]
 
 
 def test_main_refuses_an_existing_directory(
@@ -337,9 +349,6 @@ def test_main_refuses_an_existing_directory(
     monkeypatch.setattr("sys.argv", ["fixture.py", str(tmp_path)])
     with pytest.raises(FileExistsError):
         fixture.main()
-
-
-_UNREACHED: Final = MAP_SIZE * MAP_SIZE
 
 
 def _reencoded(name: str, raw: bytes, *, stride: int) -> bytes:

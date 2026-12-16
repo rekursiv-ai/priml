@@ -197,7 +197,10 @@ def forecast_scores(
     if target.ndim != 3 or prediction.shape != target.shape or target.numel() == 0:
         raise ValueError("Predictions and targets must have the same nonempty shape.")
     if scale.shape != (1, 1, target.shape[-1]):
-        raise ValueError("Expected one training scale per channel.")
+        raise ValueError(
+            f"scale must have shape (1, 1, {target.shape[-1]}), one per channel; "
+            f"got {tuple(scale.shape)}.",
+        )
     error = prediction.double() - target.double()
     return {
         "mse": float(error.square().mean()),

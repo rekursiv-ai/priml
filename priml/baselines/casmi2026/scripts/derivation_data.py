@@ -77,7 +77,11 @@ def prepare_derivations(
     paths: list[ProposalRow] = []
     requested: dict[str, None] = {}
     for index, request in enumerate(requests):
-        budgets = _budgets(request)
+        budgets = _Budgets(
+            first=request.get("max_first", 32),
+            second=request.get("max_second", 16),
+            molecules=request.get("max_mols", 24),
+        )
         found, applications = _paths(chemistry, request=request, budgets=budgets)
         combo = tuple(request["combo"].split("+"))
         headers.append(
@@ -109,7 +113,7 @@ def prepare_derivations(
     for value in requested:
         key, skeleton = chemistry.identity(value)
         molecular.append({"smiles": value, "key": key, "skeleton": skeleton})
-    destination.mkdir(parents=True, exist_ok=False)
+    destination.mkdir(parents=True)
     for name, rows, fields in (
         (
             "requests",
@@ -146,24 +150,26 @@ def prepare_derivations(
             ),
             destination / f"{name}.parquet",
         )
-    manifest = {
-        "format_version": 1,
-        "rdkit": version,
-        "requests": len(headers),
-        "paths": len(paths),
-        "identities": len(molecular),
-        "inputs": input_digests(inputs),
-        "generator": source_digests(
-            (
-                _THIS,
-                _THIS.with_name("derivation_chemistry.py"),
-                _THIS.with_name("rdkit_backend.py"),
-                _THIS.parent.parent / "chemistry.py",
-                _THIS.parent.parent / "v6_reactions.tsv",
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "rdkit": version,
+            "requests": len(headers),
+            "paths": len(paths),
+            "identities": len(molecular),
+            "inputs": input_digests(inputs),
+            "generator": source_digests(
+                (
+                    _THIS,
+                    _THIS.with_name("derivation_chemistry.py"),
+                    _THIS.with_name("rdkit_backend.py"),
+                    _THIS.parent.parent / "chemistry.py",
+                    _THIS.parent.parent / "v6_reactions.tsv",
+                ),
             ),
-        ),
-    }
-    write_manifest(destination, manifest)
+        },
+    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -173,14 +179,6 @@ class _Budgets:
     first: int
     second: int
     molecules: int
-
-
-def _budgets(request: DerivationRequest) -> _Budgets:
-    return _Budgets(
-        first=request.get("max_first", 32),
-        second=request.get("max_second", 16),
-        molecules=request.get("max_mols", 24),
-    )
 
 
 def _paths(

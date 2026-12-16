@@ -210,16 +210,17 @@ def test_verifier_traces_and_runs_on_its_input_s_device(denoising: bool) -> None
     config.heads = 2
     final = config.finalize()
     model = final.make()
-    # ``SudokuVerifier`` scores rows of 81 cells.
     rows = (torch.randint(1, 11, (3, 81)), torch.randint(2, 11, (3, 81)))
     assert cost(final, *rows).params == sum(p.numel() for p in model.parameters())
     assert_forward_placed(model, rows)
 
 
 def _member(seed: int) -> SudokuVerifier:
-    """Build a tiny group-masked verifier member."""
+    """Build a tiny group-masked verifier member: three heads of 4 over two rows."""
     torch.manual_seed(seed)
-    return SudokuVerifier.Config(channels_hidden=4, num_layers=1, heads=2).make().eval()
+    return (
+        SudokuVerifier.Config(channels_hidden=12, num_layers=1, heads=3).make().eval()
+    )
 
 
 def test_acceptor_locks_only_when_every_member_strictly_clears(tmp_path: Path) -> None:
@@ -248,7 +249,7 @@ def test_acceptor_locks_only_when_every_member_strictly_clears(tmp_path: Path) -
             ],
         )
     config = VerifierAcceptor.Config(
-        model=SudokuVerifier.Config(channels_hidden=4, num_layers=1, heads=2),
+        model=SudokuVerifier.Config(channels_hidden=12, num_layers=1, heads=3),
         base_dir=tmp_path,
         checkpoint_paths=(tmp_path / "a.pt", "/runs/b.pt"),
         max_rows=1,

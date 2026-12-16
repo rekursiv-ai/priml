@@ -157,12 +157,9 @@ def test_rejects_zero_or_two_text_embedding_namespaces(mutation: str) -> None:
         del state["model.embed_tokens.weight"]
     else:
         state["embed_tokens.weight"] = state["model.embed_tokens.weight"]
-    with pytest.raises(
-        ValueError,
-        match="exactly one text embedding namespace",
-    ) as error:
+    with pytest.raises(ValueError, match=r"exactly one embed_tokens\.weight") as error:
         remap_hf_state_dict(state, Qwen35.Config.from_hf(config))
-    assert str(error.value) == "Expected exactly one text embedding namespace."
+    assert str(error.value) == "The checkpoint needs exactly one embed_tokens.weight."
 
 
 def test_rejects_a_config_that_builds_no_module() -> None:
@@ -378,8 +375,6 @@ def test_export_omits_the_tied_head() -> None:
     model = native_config.make()
     exported = export_hf_state_dict(model.state_dict(), native_config)
     assert "lm_head.weight" not in exported
-    # The tied layout HF ships -- head absent, sharing declared in config --
-    # loads back through the forward map.
     model.load_state_dict(remap_hf_state_dict(exported, native_config), strict=True)
 
 

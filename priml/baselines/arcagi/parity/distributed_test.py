@@ -178,7 +178,7 @@ def record_training(subject: Subject, *, rank: int, clip: float) -> dict[str, Te
             steps.append(reduce(step))
         # Parameters and the sparse table are carried state: their final value
         # already depends on every update before it.
-        out["param"] = _parameters(subject.model)
+        out["param"] = joined(subject.model.parameters())
         out["sparse"] = rows(subject.sparse_table)
         # A resumed update reads every restored optimizer moment, so its loss,
         # output, and sparse rows pin the round trip; the dense state it lands
@@ -266,14 +266,6 @@ class GeometrySubject(PortSubject):
             },
         )
 
-    @override
-    def resumed(self) -> GeometrySubject:
-        config = self.config.copy_tree()
-        config.sparse_optimizer.lr *= 2
-        other = GeometrySubject(config, self.grid_len)
-        other.step.load_state_dict(self.step.state_dict())
-        return other
-
 
 def port_training_config(*, clip: float, fault: Fault) -> ArcTrainStep.Config:
     """Return the port's two-rank recipe, one mechanism removed under ``fault``."""
@@ -341,10 +333,6 @@ def _training_worker(root: Path, clip: float, fault: Fault, mesh: DeviceMesh) ->
         (root / f"record_{rank}.txt").write_text(traceback.format_exc())
     finally:
         runtime.destroy()
-
-
-def _parameters(model: nn.Module) -> Tensor:
-    return joined(model.parameters())
 
 
 # Structure and scalars are what a checkpoint round trip can lose; the state

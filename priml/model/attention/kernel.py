@@ -107,9 +107,6 @@ class SdpaNaive(nn.Module):
             window=window,
         )
         q, k, v = (t.movedim(-3, -2) for t in (q, k, v))
-        # A separate name, not a rebind: ``q`` comes back from the generator
-        # unpacking above partially unknown, so assigning into the ``float |
-        # None`` parameter widens it rather than narrowing it.
         logit_scale = q.shape[-1] ** -0.5 if scale is None else scale
         attn = torch.matmul(q, k.transpose(-2, -1)) * logit_scale
         if is_causal:
@@ -219,6 +216,5 @@ class SdpaVarlen(nn.Module):
                     float(cast(float, q.shape[-1] ** -0.5)) if scale is None else scale
                 )
                 logits = q @ keys.transpose(-1, -2) * logit_scale
-                masked = logits.masked_fill(~mask, float("-inf"))
-                self.max_logit = masked.amax().float()
+                self.max_logit = logits.masked_fill(~mask, float("-inf")).amax().float()
         return out.movedim(-2, -3)

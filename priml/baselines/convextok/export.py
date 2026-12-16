@@ -9,8 +9,9 @@ appends reserved IDs after them.
 
 from collections.abc import Sequence
 
-from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers
+from tokenizers import Tokenizer, decoders, models
 
+from priml.baselines.convextok.pretokens import pretokenizer
 from priml.baselines.nanochat.scripts.prepare_tokenizer import byte_alphabet
 
 
@@ -37,11 +38,6 @@ def export_tokenizer(learned: Sequence[str], *, split_pattern: str) -> Tokenizer
     tokenizer = Tokenizer(
         models.Unigram([(piece, -1.0) for piece in [*bytes_in_order, *learned]]),
     )
-    tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
-        [
-            pre_tokenizers.Split(Regex(split_pattern), behavior="isolated"),
-            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
-        ],
-    )
+    tokenizer.pre_tokenizer = pretokenizer(split_pattern)
     tokenizer.decoder = decoders.ByteLevel()
     return tokenizer

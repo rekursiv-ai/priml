@@ -138,8 +138,12 @@ def test_graft_traces_on_meta_and_places_on_the_accelerator() -> None:
     module = config.make()
     tokens = torch.randint(0, backbone.channels_out, (2, 3))
     other = torch.randn(2, 3, backbone.channels_in)
-    traced = cost(config, tokens, [other], keywords={"attn_mask": [None, None]})
-    assert traced.params == sum(p.numel() for p in module.parameters())
+    assert cost(
+        config,
+        tokens,
+        [other],
+        keywords={"attn_mask": [None, None]},
+    ).params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(module, (tokens, other), run_graft)
 
 

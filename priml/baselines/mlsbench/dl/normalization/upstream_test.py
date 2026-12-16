@@ -157,7 +157,8 @@ def test_lockstep_records_two_updates(tmp_path: Path) -> None:
 def test_the_setting_lockstep_runs_every_norm_at_every_setting(tmp_path: Path) -> None:
     variants = scripts(tmp_path)
     trace = vision_upstream.trace_main(variants["batch_norm"])
-    lockstep = upstream.upstream_setting_lockstep(
+    lockstep = vision_upstream.setting_lockstep(
+        upstream.upstream_lockstep,
         variants,
         ["mobilenetv2-fmnist"],
         trace,

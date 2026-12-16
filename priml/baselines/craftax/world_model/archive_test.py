@@ -448,8 +448,6 @@ def test_an_empty_shard_is_refused_by_both_writers(tmp_path: Path) -> None:
 
 
 def test_an_unpublished_orphan_does_not_block_its_index(tmp_path: Path) -> None:
-    # A writer that crashed after writing its files but before appending its
-    # manifest line left a shard no reader sees.
     (tmp_path / "shard-000000.bin.zst").write_bytes(b"orphan")
     line = write_shard(tmp_path, index=0, episodes=[_episode(3, seed=1)], provenance={})
     assert read_manifest(tmp_path) == [line]
@@ -477,7 +475,6 @@ def test_a_torn_manifest_line_is_not_published_and_is_repaired(tmp_path: Path) -
 
 
 def test_every_copy_of_the_hash_stride_is_256() -> None:
-    # Each kernel module keeps its own: a cache stamp covers only its own file.
     assert (HASH_STRIDE, replay.HASH_STRIDE, step.HASH_STRIDE) == (256, 256, 256)
 
 
@@ -503,7 +500,7 @@ def test_a_replay_episode_stores_snapshots_or_frames_not_both(tmp_path: Path) ->
         _replay_episode(_episode(3, seed=1), snapshots=b"xyz"),
         frames=token_frame(_episode(3, seed=1)),
     )
-    with pytest.raises(ValueError, match=r"snapshots and episode\.frames"):
+    with pytest.raises(ValueError, match="has both snapshots and frames"):
         write_replay_shard(
             tmp_path,
             index=0,
@@ -538,8 +535,6 @@ def test_a_frame_shard_has_no_snapshots_to_read(tmp_path: Path) -> None:
 
 
 def test_a_stride_zero_line_over_a_replayed_episode_is_refused(tmp_path: Path) -> None:
-    # A line claiming a frame shard for a replay shard that stores one
-    # episode's frames: its other episode still has none to read.
     framed = dataclasses.replace(
         _replay_episode(_episode(4, seed=2), snapshots=b""),
         frames=token_frame(_episode(4, seed=2)),
@@ -552,7 +547,7 @@ def test_a_stride_zero_line_over_a_replayed_episode_is_refused(tmp_path: Path) -
         stride=256,
         provenance={},
     )
-    with pytest.raises(ValueError, match=r"summary\.frames is not None"):
+    with pytest.raises(ValueError, match="stores no frames"):
         read_shard(tmp_path, dataclasses.replace(line, snapshot_stride=0))
 
 
@@ -565,7 +560,7 @@ def test_frames_longer_than_their_record_are_refused(tmp_path: Path) -> None:
     )
     short, long = read_summaries(tmp_path, line)
     mixed = dataclasses.replace(short, frames=long.frames)
-    with pytest.raises(ValueError, match="Expected not frames"):
+    with pytest.raises(ValueError, match="frames outrun its decisions"):
         read_episodes(tmp_path, line, summaries=[mixed])
 
 

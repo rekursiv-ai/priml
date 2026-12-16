@@ -91,8 +91,6 @@ class Stream:
           stream: The saved stream.
 
         """
-        # torch.load is annotated `-> Any`; weights_only=True admits only tensors
-        # and containers, and ``save`` wrote a flat dictionary of tensors.
         tensors = cast(dict[str, Tensor], torch.load(path, weights_only=True))
         return cls(
             starts_episode=bool(tensors["starts_episode"]),

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from copy import deepcopy
 from dataclasses import field
 from typing import TYPE_CHECKING, Protocol, Self, cast, override, runtime_checkable
 
@@ -16,6 +15,7 @@ import torch
 
 from priml.baselines.etth1.model import DLinear
 from priml.baselines.oscillator.regimes import RegimeDynamics
+from priml.baselines.oscillator.train_step import fit_with_validation
 from priml.loss.simple_loss import SimpleLoss, mse
 from priml.model.custom_types import ChannelsIn, ChannelsOut, propagate_attr
 from priml.model.swiglu import SwiGLU
@@ -253,56 +253,29 @@ class ObservedNeuralForecast:
                 cfg.channels,
             ) or windows.label.shape[1:] != (cfg.pred_len, cfg.channels):
                 raise ValueError("Observed data does not match the model geometry.")
-        self.mean, self.scale = train.channel_stats()
-        generator = torch.Generator().manual_seed(cfg.sample_seed)
-        best_loss, best_update = math.inf, 0
-        best_state: TrainStep.StateDict | None = None
-        for _ in range(
-            int(cfg.step.train_budget_steps) * cfg.step.accumulate_grad_batches,
-        ):
-            indices = torch.randint(
-                len(train.media),
-                (cfg.batch_size,),
-                generator=generator,
+        mean, scale = self.mean, self.scale = train.channel_stats()
+        try:
+            chosen = fit_with_validation(
+                self.step,
+                media=train.media,
+                label=train.label,
+                validation=(validation.media, validation.label),
+                normalize=lambda x: ((x - mean) / scale).float(),
+                unscale=scale,
+                predict=self.predict,
+                batch_size=cfg.batch_size,
+                sample_seed=cfg.sample_seed,
+                updates=int(cfg.step.train_budget_steps),
+                validation_every=cfg.validation_every,
             )
-            self.step.train_step(
-                **self.step.preprocess_batch(
-                    {
-                        "media": (
-                            (train.media[indices] - self.mean) / self.scale
-                        ).float(),
-                        "label": (
-                            (train.label[indices] - self.mean) / self.scale
-                        ).float(),
-                    },
-                ),
-            )
-            if not self.step.accumulation_steps and (
-                self.step.global_step % cfg.validation_every == 0
-                or self.step.global_step == cfg.step.train_budget_steps
-            ):
-                with torch.no_grad():
-                    loss = float(
-                        (
-                            (self.predict(validation.media) - validation.label)
-                            / self.scale
-                        )
-                        .square()
-                        .mean(),
-                    )
-                if math.isfinite(loss) and loss < best_loss:
-                    best_loss, best_update = loss, self.step.global_step
-                    best_state = deepcopy(self.step.state_dict())
-        if best_state is None:
+        except ValueError:
             self.mean = self.scale = None
-            raise ValueError("No finite validation checkpoint was found.")
-        attempts, skipped = self.step.global_step, self.step.skipped_steps
-        self.step.load_state_dict(best_state)
+            raise
         return {
-            "attempted_updates": attempts,
-            "skipped_updates": skipped,
-            "best_update": best_update,
-            "validation_scaled_mse": best_loss,
+            "attempted_updates": chosen.attempts,
+            "skipped_updates": chosen.skipped,
+            "best_update": chosen.attempt,
+            "validation_scaled_mse": chosen.loss,
         }
 
     def predict(self, media: Tensor) -> Tensor:

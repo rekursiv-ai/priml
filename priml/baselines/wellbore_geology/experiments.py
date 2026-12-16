@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from priml.baselines.wellbore_geology.inference import SingleFamilyPrediction
+from priml.baselines.wellbore_geology.particles import ParticlePrior
 from priml.baselines.wellbore_geology.pipeline import WellboreStudy
 from priml.baselines.wellbore_geology.recipes import (
     _model,
@@ -21,7 +22,6 @@ from priml.train.budget import WallBudget
 
 if TYPE_CHECKING:
     from priml.baselines.wellbore_geology.model import SequenceModel
-    from priml.baselines.wellbore_geology.particles import ParticlePrior
 
 
 def exp000() -> WellboreStudy.Config:
@@ -166,7 +166,9 @@ def exp005() -> WellboreStudy.Config:
     """
     cfg = exp004()
     cfg.experiment_name = "exp005"
-    _particle(cfg).particles = 64
+    particle = cfg.families[0].particle
+    assert isinstance(particle, ParticlePrior.Config)
+    particle.particles = 64
     return cfg
 
 
@@ -188,7 +190,9 @@ def exp006() -> WellboreStudy.Config:
     """
     cfg = exp005()
     cfg.experiment_name = "exp006"
-    _particle(cfg).seeds = 8
+    particle = cfg.families[0].particle
+    assert isinstance(particle, ParticlePrior.Config)
+    particle.seeds = 8
     return cfg
 
 
@@ -234,18 +238,10 @@ def shrink_model(model: SequenceModel.Config) -> None:
     model.channels_hidden = 2
     model.unet.channels_hidden = (2, 3, 4, 5)
     model.unet.backbone.network.blocks_per_stage = (1, 1, 1, 1)
-    model.kernel_size = 1
+    model.unet.kernel_size = 1
     stage = model.unet.backbone.network.stage
     assert isinstance(stage, ConvNeXtStage.Config)
     assert isinstance(stage.block, ConvNeXtBlock.Config)
     stage.block.conv_dw.kernel_size = 3
     stage.block.conv_dw.padding = 1
     model.unet.backbone.checkpoint = None
-
-
-def _particle(cfg: WellboreStudy.Config) -> ParticlePrior.Config:
-    """Return the first family's particle prior, which every candidate declares."""
-    particle = cfg.families[0].particle
-    if particle is None:
-        raise ValueError("Expected particle is not None.")
-    return particle

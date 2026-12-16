@@ -1,6 +1,6 @@
 """Check coverage counters, transition signatures, merging, and the report."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -35,7 +35,7 @@ from priml.baselines.craftax.world_model.snapshots_test import replay_twin
 def _episode(
     decisions: int,
     *,
-    floors: list[int] | None = None,
+    floors: Sequence[int] | None = None,
     split: int = 0,
     achievements: list[int] | None = None,
 ) -> Episode:
@@ -60,10 +60,6 @@ def _episode(
         done=torch.zeros(decisions, dtype=torch.bool),
         summary=summary,
     )
-
-
-def _distinct(episode: Episode) -> int:
-    return len(transition_signatures(episode).unique(dim=0))
 
 
 def test_values_are_counted_per_floor_on_the_training_split() -> None:
@@ -243,7 +239,7 @@ def test_signature_reads_the_cell_the_player_faces(direction: int) -> None:
 def test_last_decision_has_no_inventory_change() -> None:
     episode = _episode(2)
     episode.aux[1, 0] = 1
-    assert _distinct(episode) == 2
+    assert len(transition_signatures(episode).unique(dim=0)) == 2
     assert transition_signatures(episode).shape == (2, 2)
 
 
@@ -259,9 +255,9 @@ def _varied(decisions: int, *, seed: int, split: int = 0) -> Episode:
     generator = torch.Generator().manual_seed(seed)
     episode = _episode(
         decisions,
-        floors=from_plain(
+        floors=cast(
+            Sequence[int],
             torch.randint(0, 3, (decisions,), generator=generator).tolist(),
-            list[int],
         ),
         split=split,
         achievements=[seed],
@@ -378,7 +374,6 @@ def test_report_sufficiency_checks() -> None:
         "sufficient": False,
     }
     assert _checks(parts, min_count=5)["values"] is False
-    # The increment is floor 8's shard, whose one signature is new: rate 1.0.
     assert _checks(parts, max_new_rate=1.0)["missing_mass"] is False
 
 
@@ -394,7 +389,6 @@ def test_load_coverage_builds_once_then_reads_the_cache(tmp_path: Path) -> None:
 
 
 def test_republished_summaries_miss_the_coverage_cache(tmp_path: Path) -> None:
-    # The two shards share their token frames; only the achievements differ.
     cache = tmp_path / "cache"
     for achievement in (1, 2):
         directory = tmp_path / f"achievement{achievement}"

@@ -50,15 +50,12 @@ def test_a_one_character_needle_matches() -> None:
 
 
 def test_kmp_falls_back_along_the_prefix_function() -> None:
-    # "aabaaa": at q = 5 the prefix "aa" fails, falls back to pi[1] = 0, then
-    # extends to 1; "b" resets, so pi[2] = 0.
     pattern = np.array([0, 0, 1, 0, 0, 0])
     probes = strings.kmp_matcher(np.array([2, 0, 0, 1, 0, 0, 0]), pattern)
     (_, (match,), hints) = probes.split_stages()
     assert match.data.tolist() == [[0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]
     pi = next(h for h in hints if h.name == "pi").data[-1, 0, 7:].astype(np.int64) - 7
     assert pi.tolist() == [0, 0, 0, 0, 1, 1]
-    # ``k`` and ``q`` index the pattern, which follows the 7-character text.
     for name in ("k", "q"):
         at = next(h for h in hints if h.name == name).data[:, 0].argmax(-1)
         assert bool(np.all((at >= 7) & (at < 13)))
@@ -80,7 +77,6 @@ def test_kmp_positions_always_index_the_pattern() -> None:
 
 
 def test_kmp_falls_back_while_scanning_the_text() -> None:
-    # Text "aaab" against "aab": the third "a" fails after "aa" and falls back.
     (_, (match,), _) = strings.kmp_matcher(
         np.array([0, 0, 0, 1]),
         np.array([0, 0, 1]),

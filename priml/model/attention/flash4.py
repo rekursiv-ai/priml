@@ -102,9 +102,8 @@ class Flash4Attention(nn.Module):
         del kwargs
         if not is_causal or attn_mask is not None or dropout_p:
             raise ValueError("Flash4Attention is causal and takes no mask or dropout.")
-        rows = (-1, *q.shape[-3:])
         out, lse = _flash4_forward(
-            q.reshape(rows),
+            q.reshape(-1, *q.shape[-3:]),
             k.reshape(-1, *k.shape[-3:]),
             v.reshape(-1, *v.shape[-3:]),
             None,
@@ -252,6 +251,11 @@ def _flash4_forward_fake(  # noqa: PLR0917 -- A custom op's schema is positional
     scale: float | None,
 ) -> tuple[Tensor, Tensor]:
     del k, v, max_seqlen, window, scale
+    if cu_seqlens is not None and cu_seqlens.device != q.device:
+        raise RuntimeError(
+            "Expected all tensors to be on the same device, but found at least "
+            f"two devices, {q.device} and {cu_seqlens.device}!",
+        )
     out = torch.empty_like(q, memory_format=torch.contiguous_format)
     # FA4's lse is ``[B, H, S]`` over rows and ``[H, N]`` over segments.
     shape = (
@@ -340,17 +344,13 @@ def _flash4_backward_flops(
     *args: object,
     **kwargs: object,
 ) -> int:
-    """Count ``dV``, ``dP``, ``dQ`` and ``dK``: twice the forward's products."""
+    """Count torch's five backward products: ``QK^T`` again, ``dP``, ``dV``, ``dQ``, ``dK``."""
     del grad_out_shape, args, kwargs
     q_shape, k_shape, v_shape, _, _, *segments = saved_shapes
-    return 2 * _flash4_forward_flops(
-        q_shape,
-        k_shape,
-        v_shape,
-        segments[0] if segments else None,
-        max_seqlen,
-        window,
-    )
+    del k_shape
+    length = max_seqlen if segments else q_shape[-3]
+    keys = length if window < 0 else min(window + 1, length)
+    return 2 * math.prod(q_shape[:-1]) * keys * (3 * q_shape[-1] + 2 * v_shape[-1])
 
 
 def _flash4_setup(

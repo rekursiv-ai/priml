@@ -93,7 +93,6 @@ def test_a_time_map_keeps_each_episodes_runs_and_refuses_a_mismatch() -> None:
     mismatch = r"^A time map's run counts do not match its runs\.$"
     with pytest.raises(ValueError, match=mismatch):
         read_keeps(data + bytes(4))
-    # Counts of 2, 0 and 2 for three runs.
     miscounted = encode_table(
         np.array([[2], [0], [2]]),
         columns=KEEP_COUNT_COLUMNS,

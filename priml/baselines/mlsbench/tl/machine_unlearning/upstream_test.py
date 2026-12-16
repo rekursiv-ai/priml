@@ -262,7 +262,6 @@ def test_every_variant_is_loaded_and_the_edits_replace_the_class(
     _, pristine = upstream.upstream_method_lockstep(script, modules["pristine"], "p")
     record, edited = upstream.upstream_method_lockstep(script, modules["scrub"], "s")
     assert len(pristine) == len(reference.SCHEDULE)
-    # The edit holds a teacher, recorded after the student's states.
     assert len(edited) == len(reference.SCHEDULE) + 1
     assert record["methods/s/probe"].shape == (
         len(reference.SCHEDULE),
@@ -279,7 +278,6 @@ def test_main_runs_end_to_end_and_records_every_step(tmp_path: Path) -> None:
     assert trace.initial.keys() == trace.pretrained.keys()
     assert not torch.equal(trace.initial["fc.weight"], trace.pretrained["fc.weight"])
     assert trace.pretrain_settings == (reference.TINY_PRETRAIN_EPOCHS, 0.1, 0.9, 5e-4)
-    # Three forget images in a batch of four: one step per epoch.
     assert len(trace.steps) == reference.TINY_UNLEARN_EPOCHS
     assert [s.position for s in trace.steps] == [(0, 0), (1, 0)]
     assert all(s.batches[3].eq(0).all() for s in trace.steps)
@@ -298,7 +296,7 @@ def test_main_notices_a_drawn_numpy_generator(tmp_path: Path) -> None:
 
     def drawing(model: torch.nn.Module) -> None:
         initialize(model)
-        _ = np.random.random()  # noqa: NPY002 -- The legacy generator is what the check watches.
+        np.random.random()  # noqa: NPY002 -- The legacy generator is what the check watches.
 
     with (
         hidden_accelerators(),
@@ -350,7 +348,6 @@ def test_evaluation_scores_the_fixed_network_and_scores(tmp_path: Path) -> None:
     assert record.keys() == reference.evaluation_record().keys()
     assert record["evaluation/confidence"].shape == (4,)
     assert record["evaluation/empty_confidence"].dtype == torch.float64
-    # The stand-in's AUC compares mean scores: eighths 24/5 against 11/4.
     assert float(record["evaluation/auc"]) == 1.0
 
 

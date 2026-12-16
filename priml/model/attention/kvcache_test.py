@@ -43,7 +43,7 @@ def _cache_contract(x: Tensor) -> Tensor:
         max_seq=3,
         channels_head=x.shape[-1],
     )
-    _ = cache.update(x[..., :2, :], -x[..., :2, :])
+    cache.update(x[..., :2, :], -x[..., :2, :])
     k, v = cache.update(x[..., 2:, :], -x[..., 2:, :])
     frozen = cache.freeze()
     frozen_k, frozen_v = frozen.update(x[..., :1, :], x[..., :1, :])
@@ -192,7 +192,6 @@ def test_kv_cache_fifo_rolling():
         v = torch.full((2, 4, 3, 5), float(i))
         cache.update(k, v)
     assert cache.length == 4
-    # One more should FIFO.
     k = torch.full((2, 4, 3, 5), 99.0)
     v = torch.full((2, 4, 3, 5), 99.0)
     k_out, _v_out = cache.update(k, v)

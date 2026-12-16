@@ -266,6 +266,7 @@ def test_lockstep_builds_weighs_and_steps_as_main_does(tmp_path: Path) -> None:
     trace = upstream.trace_main(variants["uniform"])
     script = variants["inverse_freq"]
     seen: dict[str, object] = {}
+    rates: list[float] = []
     build, weigh, train = (
         script.ResNet,
         script.compute_class_weights,
@@ -290,6 +291,7 @@ def test_lockstep_builds_weighs_and_steps_as_main_does(tmp_path: Path) -> None:
         group = cast("dict[str, float]", optimizer.param_groups[0])
         seen.setdefault("settings", {k: group[k] for k in SGD_SETTINGS})
         seen["device"] = device
+        rates.append(group["lr"])
         return train(model, loader, criterion, optimizer, device)
 
     with (
@@ -302,6 +304,7 @@ def test_lockstep_builds_weighs_and_steps_as_main_does(tmp_path: Path) -> None:
     assert seen["config"] == upstream.CONFIG
     assert seen["settings"] == {k: trace.main.settings[k] for k in SGD_SETTINGS}
     assert seen["device"] == torch.device("cpu")
+    assert rates[0] == trace.main.settings["lr"] > rates[1]
     counts = torch.tensor(reference.LOCKSTEP_COUNTS)
     for index in range(vision_reference.STEPS):
         assert torch.equal(
@@ -353,7 +356,6 @@ def test_a_vgg_setting_is_traced_per_variant_and_trained_two_updates(
     assert torch.equal(record[f"{prefix}weight/uniform"], torch.ones(reference.CLASSES))
     assert list(lockstep) == [f"vgg16bn-cifar100lt/{name}" for name in variants]
     assert record[f"{prefix}lockstep/uniform/loss"].shape == (vision_reference.STEPS,)
-    # Ratio 50 over 100 classes: 500 images of class 0 down to 10 of class 99.
     assert record[f"{prefix}counts"][[0, -1]].tolist() == [500.0, 10.0]
 
 

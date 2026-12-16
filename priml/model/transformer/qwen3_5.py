@@ -17,12 +17,10 @@ import torch
 
 from priml import hub
 from priml.model.attention.gated_attention import GatedAttention
-from priml.model.attention.kvcache import alloc_layer_cache
 from priml.model.attention.qwen3_5_delta import Qwen35GatedDeltaNet
 from priml.model.attention.rope import HuggingFaceFrequencies, RoPE, YarnScaling
 from priml.model.custom_types import (
     ChannelsIn,
-    DepthIndex,
     LayerCache,
     TensorModule,
     propagate_attr,
@@ -93,9 +91,8 @@ class Qwen35(Transformer):
                 projection = Linear.Config()
                 projection.init_weight = init
                 result.proj_out = projection
-            layers = _layer_types(config, count=count)
             result.block = []
-            for layer_type in layers:
+            for layer_type in _layer_types(config, count=count):
                 block = TransformerBlock.Config()
                 block.norm1 = norm.copy_tree()
                 block.norm2 = norm.copy_tree()
@@ -180,11 +177,9 @@ class Qwen35(Transformer):
 
         """
         directory = Path(path)
-        metadata = json_loads(
-            (directory / "config.json").read_text(),
-            dict[str, object],
+        config = cls.Config.from_hf(
+            json_loads((directory / "config.json").read_text(), dict[str, object]),
         )
-        config = cls.Config.from_hf(metadata)
         weights = remap_hf_state_dict(
             state=hub.load_local_state_dict(directory),
             config=config,
@@ -296,34 +291,6 @@ class Qwen35(Transformer):
         return self.project_to_logits(
             self.hidden_states(x, cache=cache, **kwargs),
             **kwargs,
-        )
-
-    def alloc_cache(
-        self,
-        *,
-        batch: int,
-        max_seq: int,
-        device: torch.device | str | None = None,
-        dtype: torch.dtype | None = None,
-    ) -> dict[DepthIndex, object]:
-        """Allocate shared decode state for every cached attention layer.
-
-        Args:
-          batch: Batch size or batch shape.
-          max_seq: Maximum cached sequence length.
-          device: Device for the cache tensors.
-          dtype: Dtype for the cache tensors.
-
-        Returns:
-          cache: One slot per cached attention, keyed by its depth index.
-
-        """
-        return alloc_layer_cache(
-            self,
-            batch=batch,
-            max_seq=max_seq,
-            device=device,
-            dtype=dtype,
         )
 
 

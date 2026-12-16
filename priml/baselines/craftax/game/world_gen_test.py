@@ -74,7 +74,6 @@ def _cos_sin(angle: np.float32) -> tuple[np.float32, np.float32]:
     return np.float32(cosf(angle)), np.float32(sinf(angle))
 
 
-# Returns the field and the rng state after the octave's one draw.
 def _reference_fractal(
     seed: int,
     rows: int,
@@ -85,7 +84,6 @@ def _reference_fractal(
     """One octave of ``generate_fractal_numba`` in float32 scalars and the platform libm."""
     draws = mint_goldens.glibc_rand_r(np.array([seed], np.uint32), 1)
     angle_seed = draws.item(0, 0)
-    # The octave's one rand_r is three LCG steps of the stream.
     next_state = seed
     for _ in range(3):
         next_state = (next_state * 1_103_515_245 + 12_345) & 0xFFFF_FFFF
@@ -302,7 +300,6 @@ def test_a_dungeon_floor_is_lit_walled_by_darkness_and_laddered_on_its_paths() -
     assert state.item_map[level, down[0], down[1]] == ItemType.LADDER_DOWN
     assert state.item_map[level, up[0], up[1]] == ItemType.LADDER_UP
     assert state.map[level, down[0], down[1]] == BlockType.PATH
-    # Every other floor is untouched.
     others = [floor for floor in range(NUM_LEVELS) if floor != level]
     assert not typed(states["map"], np.uint8)[0, others, ...].any()
 
@@ -311,7 +308,12 @@ def test_the_player_creatures_and_potions_start_as_the_c_initializes_them(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     refreshed: list[tuple[int, int, int]] = []
-    monkeypatch.setattr(world_gen, "refresh_spawn_cell_numba", _recorder(refreshed))
+
+    def refresh(state: EnvState, level: int, row: int, col: int) -> None:
+        del state
+        refreshed.append((level, row, col))
+
+    monkeypatch.setattr(world_gen, "refresh_spawn_cell_numba", refresh)
     states = new_states(1)
     states["spawn_land"] = np.uint64(0xFFFF)
     state = env_state(states, 0)
@@ -334,7 +336,6 @@ def test_the_player_creatures_and_potions_start_as_the_c_initializes_them(
     assert state.boss_timestep_to_spawn_this_round == BOSS_SPAWN_TURNS
     assert state.timestep == 0
     assert state.light_level == daylight_numba(0)
-    # The potion shuffle: five draws, a permutation.
     assert sorted(state.potion_mapping) == list(range(6))
     assert list(state.potion_mapping) != list(range(6))
     assert list(state.learned_spells) == [0, 0]
@@ -350,7 +351,6 @@ def test_the_player_creatures_and_potions_start_as_the_c_initializes_them(
     assert np.equal(ranged[0, :, 2], 0.0).all()
     assert np.equal(typed(states["mob_projectile_dirs"], np.int32), 1).all()
     assert np.equal(typed(states["player_projectile_directions"], np.int32), 1).all()
-    # The bitsets are cleared, then every cell of every floor refreshed, in order.
     assert not typed(states["spawn_land"], np.uint64).any()
     assert refreshed == [
         (level, row, col)
@@ -389,18 +389,6 @@ def test_the_pool_generates_world_k_from_seed_k_into_a_zeroed_row(
         assert pool[k : k + 1].tobytes() == rest.tobytes(), k
 
 
-def _recorder(cells: list[tuple[int, int, int]]) -> object:
-    """Return a stand-in for ``refresh_spawn_cell_numba`` that records each cell."""
-
-    def refresh(state: EnvState, level: int, row: int, col: int) -> None:
-        del state
-        cells.append((level, row, col))
-
-    return refresh
-
-
-# Any byte the row still held from before would survive into the pool, where the test
-# finds it.
 def _stamp_world(
     state: EnvState,
     rng: Array1[np.uint32],

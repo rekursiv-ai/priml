@@ -1379,7 +1379,10 @@ class TestPhaseTimerCudaPaths:
         inner = timer.measure("inner")
         outer.__enter__()
         inner.__enter__()
-        with pytest.raises(ValueError, match=r"^Expected popped is frame\.$"):
+        with pytest.raises(
+            ValueError,
+            match=r"^Phases must exit in reverse order of entry\.$",
+        ):
             outer.__exit__(None, None, None)
 
 

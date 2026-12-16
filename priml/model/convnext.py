@@ -518,8 +518,7 @@ class ConvNeXt(nn.Module):
 
     def __init__(self, config: Config) -> None:
         assert isinstance(config.stage, list)
-        stages = len(config.channels_hidden)
-        if len(config.stage) != stages:
+        if len(config.stage) != len(config.channels_hidden):
             raise ValueError("ConvNeXt width and block stage counts must match.")
         super().__init__()
         self.stem = config.stem.make()

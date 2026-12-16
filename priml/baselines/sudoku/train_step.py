@@ -321,7 +321,7 @@ class SudokuTrainStep(TrainStep):
     def call_eval(self, *args: object, **batch: object) -> Tensor:
         """Return evaluation logits under the EMA weights."""
         if args:
-            raise ValueError("Expected not args.")
+            raise ValueError("call_eval takes only keyword batch fields.")
         media = batch["media"]
         assert isinstance(media, Tensor)
         with self._eval_weights():

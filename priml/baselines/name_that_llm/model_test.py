@@ -116,7 +116,7 @@ def test_chunks_consume_one_continuing_generator() -> None:
 def test_invalid_chunk_sizes_leave_the_random_stream_unchanged(size: int) -> None:
     random = np.random.default_rng(42)
     before = random.bit_generator.state
-    with pytest.raises(ValueError, match="positive chunk size"):
+    with pytest.raises(ValueError, match="Chunk size must be positive"):
         random_chunks(np.array(["a", "a", "a", "b", "b", "b"]), size=size, rng=random)
     assert random.bit_generator.state == before
 
@@ -138,7 +138,7 @@ def test_blend_uses_all_three_branches_and_clips_probabilities() -> None:
 def test_blend_requires_one_weight_per_branch(branches: list[str]) -> None:
     blend = recipe().blend.make()
     probabilities = dict.fromkeys(branches, np.full((2, 3), 1 / 3))
-    with pytest.raises(ValueError, match="one blend weight for each"):
+    with pytest.raises(ValueError, match="must name the branches"):
         blend(probabilities)
 
 

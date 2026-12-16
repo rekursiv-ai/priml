@@ -92,7 +92,6 @@ def test_arguments_are_refused_and_the_launcher_declares_the_job(
         match=r"^AssetAcquisition accepts configuration fields only\.$",
     ):
         config.make().run("--force")
-    assert isinstance(acquire_assets(), AssetAcquisition.Config)
     assert acquire_assets().assets.name == "assets.tsv"
 
 

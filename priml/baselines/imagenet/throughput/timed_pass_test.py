@@ -107,7 +107,7 @@ def test_drain_saves_every_batch_of_the_reference_pass(
 
 
 def test_drain_compares_every_batch_against_the_reference(tmp_path: Path) -> None:
-    _ = _drain(Fixed.Config(), save_dir=tmp_path)
+    _drain(Fixed.Config(), save_dir=tmp_path)
     shifted = Fixed.Config()
     shifted.offset = 1
 
@@ -227,7 +227,7 @@ def test_a_compared_field_must_be_a_tensor() -> None:
         TypeError,
         match=r"^Batch field 'label' is list, not a Tensor\.$",
     ):
-        _ = timed_pass._kept({"image": IMAGE, "label": [3, 5]}, FIELDS)
+        timed_pass._kept({"image": IMAGE, "label": [3, 5]}, FIELDS)
 
 
 def _runtime_imports(module: ModuleType) -> list[str]:

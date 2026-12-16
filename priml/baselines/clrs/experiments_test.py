@@ -294,7 +294,7 @@ def test_joined_points_keep_the_first_ones_probe() -> None:
         type_=Type.MASK,
         data=np.zeros((2, 3)),
     )
-    joined = experiments._joined((first, replace(first, data=np.ones((4, 3)))))
+    joined = experiments.join_points((first, replace(first, data=np.ones((4, 3)))))
     assert (joined.name, joined.location, joined.type_) == (
         "pi",
         Location.EDGE,

@@ -143,14 +143,12 @@ def test_lora_adapter_only_roundtrip(tmp_path: Path) -> None:
     path = tmp_path / "adapters.pt"
     torch.save(adapters, path)
 
-    restored = config.copy_tree().finalize().step.make().model
+    restored = config.finalized().step.make().model
     assert isinstance(restored, Qwen35)
     restored.load_state_dict(initial)
     serialized = torch.load(path, weights_only=True)
-    incompatible = restored.load_state_dict(
-        _tensor_state_dict(serialized),
-        strict=False,
-    )
+    assert _is_tensor_state_dict(serialized)
+    incompatible = restored.load_state_dict(serialized, strict=False)
     assert incompatible.unexpected_keys == []
     assert set(incompatible.missing_keys) == set(initial) - set(adapters)
     assert torch.equal(restored.forward(tokens), expected)
@@ -315,11 +313,6 @@ def _assert_rng_equal(actual: RngState, expected: RngState) -> None:
     assert actual["numpy"] == expected["numpy"]
 
 
-def _tensor_state_dict(value: object) -> dict[str, Tensor]:
-    assert _is_tensor_state_dict(value)
-    return value
-
-
 def _is_tensor_state_dict(value: object) -> TypeGuard[dict[str, Tensor]]:
     """Return whether an adapter state dictionary contains named tensors."""
     if not isinstance(value, dict):
@@ -332,12 +325,9 @@ def _is_tensor_state_dict(value: object) -> TypeGuard[dict[str, Tensor]]:
 
 
 def _parameters_in(group: Mapping[str, object]) -> list[Tensor]:
-    return _tensor_list(group["params"])
-
-
-def _tensor_list(value: object) -> list[Tensor]:
-    assert _is_tensor_list(value)
-    return value
+    params = group["params"]
+    assert _is_tensor_list(params)
+    return params
 
 
 def _is_tensor_list(value: object) -> TypeGuard[list[Tensor]]:

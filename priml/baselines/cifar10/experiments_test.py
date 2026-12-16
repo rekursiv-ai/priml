@@ -194,7 +194,7 @@ def test_construction_reads_no_files(
         raise AssertionError("experiment construction must not load tensors")
 
     monkeypatch.setattr(torch, "load", boom)
-    _ = factory().copy_tree().finalize()
+    factory().copy_tree().finalize()
 
 
 @pytest.mark.parametrize(
@@ -286,7 +286,7 @@ def test_forks_do_not_mutate_their_parent() -> None:
     # into a config the caller built earlier.
     baseline = exp000()
     before = _flatten(baseline)
-    _ = exp004()
+    exp004()
     assert _flatten(baseline) == before
 
 

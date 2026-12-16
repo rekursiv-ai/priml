@@ -23,7 +23,6 @@ def _checkout(tmp_path: Path) -> Path:
 
 
 def test_resolve_checkout_requires_open_instruct(tmp_path: Path) -> None:
-    # A checkout is recognized by the open-instruct tree inside it.
     with pytest.raises(FileNotFoundError, match="No TMax checkout"):
         upstream.resolve_checkout(tmp_path / "missing")
     root = tmp_path / "not-tmax"
@@ -33,7 +32,6 @@ def test_resolve_checkout_requires_open_instruct(tmp_path: Path) -> None:
 
 
 def test_verify_checkout_accepts_only_the_pinned_commit(tmp_path: Path) -> None:
-    # Only the pinned commit passes; another tree is a different experiment.
     root = _checkout(tmp_path)
     assert (
         upstream.verify_checkout(
@@ -51,21 +49,46 @@ def test_verify_checkout_accepts_only_the_pinned_commit(tmp_path: Path) -> None:
         )
 
 
-def test_verify_checkout_refuses_a_dirty_pinned_tree(tmp_path: Path) -> None:
-    # Local modifications disqualify even the right commit.
+def test_verify_checkout_names_an_unreadable_commit_and_the_fix(tmp_path: Path) -> None:
     root = _checkout(tmp_path)
-    with pytest.raises(ValueError, match="local modifications"):
+    read: list[Path] = []
+
+    def read_commit(path: Path) -> str:
+        read.append(path)
+        return ""
+
+    with pytest.raises(ValueError, match="unknown") as raised:
+        upstream.verify_checkout(root, read_commit=read_commit)
+    assert read == [root]
+    assert str(raised.value) == (
+        f"{root} is at TMax commit (unknown), but this baseline reproduces "
+        f"{upstream.UPSTREAM_COMMIT}. Check out the pinned commit, or stage a "
+        "fresh checkout with "
+        "`python -m priml.baselines.tmax.scripts.prepare_data`."
+    )
+
+
+def test_verify_checkout_refuses_a_dirty_pinned_tree(tmp_path: Path) -> None:
+    root = _checkout(tmp_path)
+    read: list[Path] = []
+
+    def read_status(path: Path) -> str:
+        read.append(path)
+        return "\n".join(f" M f{index}.py" for index in range(6))
+
+    with pytest.raises(ValueError, match="local modifications") as raised:
         upstream.verify_checkout(
             root,
             read_commit=lambda _root: upstream.UPSTREAM_COMMIT,
-            read_status=lambda _root: " M open_instruct/grpo_fast.py",
+            read_status=read_status,
         )
-
-
-def test_open_instruct_is_inside_verified_checkout(tmp_path: Path) -> None:
-    # The import root lives inside the verified checkout.
-    root = _checkout(tmp_path)
-    assert upstream.open_instruct(root) == root / upstream.OPEN_INSTRUCT
+    assert read == [root]
+    preview = [f" M f{index}.py" for index in range(5)]
+    assert str(raised.value) == (
+        f"{root} is at the pinned commit but has local modifications: "
+        f"{preview}. Use a clean checkout so the recorded commit identifies "
+        "the code that runs."
+    )
 
 
 def _git(root: Path, *args: str) -> None:

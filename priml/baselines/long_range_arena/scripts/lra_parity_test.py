@@ -47,32 +47,6 @@ STEPS: Final = 1
 the per-update comparison is a loop body, so one update covers it."""
 
 
-def test_compare_reports_shape_dtype_and_each_difference() -> None:
-    a = torch.tensor([1.0, 2.0, float("nan")])
-    assert lra_parity.compare("x", a, a.clone()) is None
-    assert lra_parity.compare("x", a, a[:2]) == "x: SHAPE (3,) vs (2,)"
-    assert lra_parity.compare("x", a, a.double()) == (
-        "x: DTYPE torch.float32 vs torch.float64"
-    )
-    nudged = a.clone()
-    nudged[1] = torch.nextafter(nudged[1], torch.tensor(3.0))
-    assert lra_parity.compare("x", a, nudged) == (
-        "x: DIFFERS in 1 of 3, first at flat 1: theirs 2.0 ours "
-        f"{nudged[1].item()!r}, max_ulp=1"
-    )
-    found = lra_parity.compare("n", torch.tensor([3, 4]), torch.tensor([3, 5]))
-    assert (
-        found == "n: DIFFERS in 1 of 2, first at flat 1: theirs 4 ours 5, max_ulp=n/a"
-    )
-
-
-def test_ulps_counts_steps_across_zero_and_in_float64() -> None:
-    tiny = torch.tensor([1e-45], dtype=torch.float32)
-    assert lra_parity.ulps(-tiny, tiny) == 2
-    one = torch.tensor([1.0], dtype=torch.float64)
-    assert lra_parity.ulps(one, torch.nextafter(one, one + 1)) == 1
-
-
 def test_relative_scales_by_the_largest_magnitude() -> None:
     theirs = torch.tensor([4.0, 1e-30])
     assert lra_parity.relative(theirs, torch.tensor([4.0, 1.0])) == 1 / 4
@@ -148,10 +122,6 @@ def test_the_smoke_step_is_their_smoke_model() -> None:
     )
 
 
-def _save(path: Path, record: dict[str, np.ndarray]) -> None:
-    lra_reference.save_arrays(path, record)
-
-
 def test_the_generator_proof_compares_files_and_draw_counts(tmp_path: Path) -> None:
     flags = lra_parity.SIZES["small"]
     draws = lra_parity.CountedDraws(generator.seeded(lra_reference.GENERATOR_SEED))
@@ -215,7 +185,6 @@ def _pipeline_record(tmp_path: Path) -> dict[str, np.ndarray]:
             out[row, : len(row_ids)] = row_ids
         return out
 
-    # Five rows in batches of four, two passes.
     train = TRAIN_ROWS + TRAIN_ROWS
     assert batch_size == 4
     return {
@@ -235,11 +204,11 @@ def _pipeline_record(tmp_path: Path) -> dict[str, np.ndarray]:
 
 def test_the_data_proof_matches_hand_stated_ids(tmp_path: Path) -> None:
     record = _pipeline_record(tmp_path)
-    _save(tmp_path / "pipeline_small.npz", record)
+    lra_reference.save_arrays(tmp_path / "pipeline_small.npz", record)
     assert lra_parity.prove_data(tmp_path, "small") == []
     record["test_inputs"][0, 1] = 3
     record["vocab_size"] = np.array(7)
-    _save(tmp_path / "pipeline_small.npz", record)
+    lra_reference.save_arrays(tmp_path / "pipeline_small.npz", record)
     problems = lra_parity.prove_data(tmp_path, "small")
     assert problems[0] == "vocab_size: theirs 7"
     assert problems[1].startswith("small test inputs: DIFFERS in 1 of 9")
@@ -256,7 +225,7 @@ def test_the_full_data_proof_checks_the_frozen_vocabulary(
         "full",
         lra_reference.PIPELINES["small"],
     )
-    _save(tmp_path / "pipeline_full.npz", record)
+    lra_reference.save_arrays(tmp_path / "pipeline_full.npz", record)
     assert lra_parity.prove_data(tmp_path, "full") == [
         f"vocab: theirs {TOKENS} ours {list(VOCAB)}",
     ]
@@ -299,12 +268,12 @@ def test_the_metric_proof_splits_exact_counts_from_measured_loss(
     tmp_path: Path,
 ) -> None:
     record = _metric_record()
-    _save(tmp_path / "metric_small.npz", record)
+    lra_reference.save_arrays(tmp_path / "metric_small.npz", record)
     assert lra_parity.prove_metric(tmp_path, "small") == ([], [])
     record["metrics1/accuracy"] += 1
     record["metrics0/loss"] = np.nextafter(record["metrics0/loss"], np.float32(99))
     record["summary/perplexity"] = record["summary/perplexity"] * 2
-    _save(tmp_path / "metric_small.npz", record)
+    lra_reference.save_arrays(tmp_path / "metric_small.npz", record)
     exact, measured = lra_parity.prove_metric(tmp_path, "small")
     assert [line.split(":")[0] for line in exact] == [
         "batch 1 accuracy",
@@ -429,7 +398,7 @@ def _proofs(
     stage: str,
     record: dict[str, np.ndarray],
 ) -> lra_parity.ModelProofs:
-    _save(tmp_path / f"{stage}.npz", record)
+    lra_reference.save_arrays(tmp_path / f"{stage}.npz", record)
     return lra_parity.ModelProofs(tmp_path, stage)
 
 

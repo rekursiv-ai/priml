@@ -148,15 +148,18 @@ def test_a_global_pool_before_an_affine_traces_and_follows_its_input_device() ->
             Linear.Config(5, 7),
         ],
     )
-    module = config.copy_tree().finalize().make()
+    module = config.make()
     image = torch.randn(2, 3, 12, 20, requires_grad=True)
     assert cost(config, image).params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(module, image)
 
 
 def test_sequential_config_pprint() -> None:
-    config = Sequential.Config(elements=Linear.Config(4, 4), repeat=2)
-    assert_pprint_golden(test_file=__file__, name="sequential", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="sequential",
+        config=Sequential.Config(elements=Linear.Config(4, 4), repeat=2),
+    )
 
 
 def test_sequential_bfb() -> None:
@@ -255,14 +258,11 @@ def test_depth_based_init():
         elements=[Linear.Config(2, 3), Linear.Config(3, 2)],
         repeat=4,
     ).make()
-    # Index 0 is unscaled; flattened index 3 divides by sqrt(4).
     first = seq[0]
     last = seq[3]
     assert isinstance(first, Linear)
     assert isinstance(last, Linear)
-    std_first = first.weight.std().item()
-    std_last = last.weight.std().item()
-    assert std_first > std_last
+    assert first.weight.std() > last.weight.std()
 
 
 def test_mup_output_with_depth():
@@ -309,12 +309,11 @@ def test_sequential_reset():
 
 
 def test_the_last_element_takes_the_stacks_output_width() -> None:
-    config = Sequential.Config(
+    finalized = Sequential.Config(
         channels_in=4,
         channels_out=6,
         elements=[Linear.Config(channels_out=3), Linear.Config()],
-    )
-    finalized = config.copy_tree().finalize()
+    ).finalize()
     assert isinstance(finalized.elements, list)
     first, last = finalized.elements
     assert isinstance(first, Linear.Config)
@@ -354,7 +353,7 @@ def test_a_repeated_stack_traces_and_follows_its_input_device() -> None:
         elements=[RMSNorm.Config(elementwise_affine=True), Linear.Config(4, 4)],
         repeat=2,
     )
-    module = config.copy_tree().finalize().make()
+    module = config.make()
     tokens = torch.randn(3, 4, requires_grad=True)
     assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(module, tokens)
@@ -366,7 +365,7 @@ def test_a_projection_stack_traces_and_follows_its_input_device(nested: bool) ->
     second = Conv2d.Config(channels_out=7, kernel_size=2, stride=2, padding=0)
     tail = Sequential.Config(elements=[second]) if nested else second
     config = Sequential.Config(channels_in=3, elements=[first, tail])
-    module = config.copy_tree().finalize().make()
+    module = config.make()
     image = torch.randn(2, 3, 12, 20, requires_grad=True)
     assert cost(config, image).params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(module, image)

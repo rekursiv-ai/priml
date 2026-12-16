@@ -231,7 +231,8 @@ def stage(path: Path, digest: str, download: Callable[[], object]) -> Path:
     fetched = not path.exists()
     if fetched:
         download()
-    found = _file_digest(path)
+    with path.open("rb") as handle:
+        found = hashlib.file_digest(handle, hashlib.sha256).hexdigest()
     if found != digest:
         if fetched:
             path.unlink()
@@ -261,12 +262,6 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         default=[0, 1],
         help="Shard indices to stage, each a train and a validation file.",
     )
-
-
-def _file_digest(path: Path) -> str:
-    """SHA-256 of a file, read in pieces."""
-    with path.open("rb") as handle:
-        return hashlib.file_digest(handle, hashlib.sha256).hexdigest()
 
 
 if __name__ == "__main__":

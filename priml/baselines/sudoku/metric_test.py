@@ -49,18 +49,17 @@ def test_padding_counts_for_neither_side() -> None:
     """Rows squaring off a short batch must not be scored as solved or failed."""
     metric = GridAccuracy.Config().make()
     labels = torch.full((4, 9), 3, dtype=torch.int64)
-    labels[2:] = -100  # The padded tail.
+    labels[2:] = -100
     metric.update(_packed(labels.clone()), label=labels, valid_count=len(labels))
     assert metric.compute()["exact"] == 1.0
-    puzzles = metric.puzzles
-    assert puzzles == 2
+    assert metric.puzzles == 2
 
 
 def test_valid_count_truncates_before_scoring() -> None:
     metric = GridAccuracy.Config().make()
     labels = torch.full((4, 9), 3, dtype=torch.int64)
     predictions = labels.clone()
-    predictions[2:] = 7  # `wrong`, but past the valid rows.
+    predictions[2:] = 7
     metric.update(_packed(predictions), label=labels, valid_count=2)
     assert metric.compute()["exact"] == 1.0
 
@@ -69,7 +68,7 @@ def test_valid_count_is_required_because_loader_pad_rows_are_zero() -> None:
     """The loaders pad with label 0, not ``ignore_label_id``; only the count knows."""
     metric = GridAccuracy.Config().make()
     labels = torch.full((4, 2), 3, dtype=torch.int64)
-    labels[2:] = 0  # The loaders' pad rows.
+    labels[2:] = 0
     with pytest.raises(KeyError, match="valid_count"):
         metric.update(_packed(labels), label=labels)
     metric.update(_packed(labels), label=labels, valid_count=2)
@@ -81,15 +80,11 @@ def test_counts_accumulate_across_batches() -> None:
     """Ratios are computed once at the end, not averaged per batch."""
     metric = GridAccuracy.Config().make()
     labels = torch.full((2, 9), 3, dtype=torch.int64)
-    metric.update(
-        _packed(labels.clone()),
-        label=labels,
-        valid_count=len(labels),
-    )  # Solved.
+    metric.update(_packed(labels.clone()), label=labels, valid_count=len(labels))
     wrong = labels.clone()
     wrong[0, -1] = 5
-    metric.update(_packed(wrong), label=labels, valid_count=len(labels))  # Not solved.
-    metric.update(_packed(wrong), label=labels, valid_count=len(labels))  # Not solved.
+    metric.update(_packed(wrong), label=labels, valid_count=len(labels))
+    metric.update(_packed(wrong), label=labels, valid_count=len(labels))
     assert metric.state_dict() == {
         "solved": 4,
         "puzzles": 6,

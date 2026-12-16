@@ -254,8 +254,7 @@ def schedule_record(name: str) -> dict[str, Tensor]:
       record: The rates and :data:`SGD_SETTINGS`, as float64.
 
     """
-    factory = SETTINGS[name]
-    step = tiny_step(factory, epochs=EPOCHS)
+    step = tiny_step(SETTINGS[name], epochs=EPOCHS)
     group = cast("Mapping[str, object]", step.optimizer.param_groups[0])
     base_lr = from_plain(group["lr"], float)
     rates = [
@@ -287,17 +286,16 @@ def best_record() -> dict[str, Tensor]:
 
     """
     metric = BestAccuracy.Config().make()
-    total = reference.SCRIPTED_TOTAL
-    label = torch.zeros(total, dtype=torch.int64)
-    hit, miss = torch.tensor([[1.0, 0.0]]), torch.tensor([[0.0, 1.0]])
     evaluations = len(eval_epochs_record()["eval/epochs"])
     for correct in reference.SCRIPTED_CORRECT[:evaluations]:
-        metric.reset()
-        metric.update(
-            torch.cat([hit.expand(correct, 2), miss.expand(total - correct, 2)]),
-            label=label,
+        metric.load_state_dict(
+            {
+                "correct": correct,
+                "total": reference.SCRIPTED_TOTAL,
+                "best": metric.best,
+            },
         )
-        _ = metric.compute()
+        metric.compute()
     best = float(f"{metric.compute()['best']:.2f}")
     return {"best/accuracy": torch.tensor(best, dtype=torch.float64)}
 
@@ -470,9 +468,9 @@ def draw_sites(directory: Path) -> dict[str, int]:
 
     """
     with recorded_draws() as counts:
-        _ = network_record("exp000")
-        _ = loader_batches("exp000", directory)
-        _ = compressor_record("qsgd")
+        network_record("exp000")
+        loader_batches("exp000", directory)
+        compressor_record("qsgd")
     return counts
 
 

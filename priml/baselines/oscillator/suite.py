@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import field
+from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self, TypedDict, cast, override
@@ -83,7 +83,6 @@ class ReferenceBudget:
             raise ValueError(
                 "Reference budgets need a label and positive split counts.",
             )
-        self.config = config
 
 
 class BenchmarkRecipe:
@@ -110,7 +109,7 @@ class BenchmarkRecipe:
 
     def __init__(self, config: Config) -> None:
         for match in traverse(config.study, Maker, recurse=True):
-            if getattr(match.config, "_finalized", False):
+            if match.config.is_finalized:
                 raise ValueError("Benchmark recipes require unfinalized templates.")
         if (
             not config.name
@@ -120,7 +119,6 @@ class BenchmarkRecipe:
             raise ValueError("A recipe needs a name and distinct model seeds.")
         if any(seed < 0 or seed >= 2**32 for seed in config.seeds):
             raise ValueError("Model seeds must lie in [0, 2**32).")
-        self.config = config
 
 
 class TaskDiagnostics(TypedDict):
@@ -131,6 +129,19 @@ class TaskDiagnostics(TypedDict):
     oracle_scaled_mse: float
     finer_grid_scaled_mse: float
     unique_initial_states: int
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class PlannedRun:
+    """One recipe seed on one sampled system at one reference budget."""
+
+    recipe: BenchmarkRecipe.Config
+    family: str
+    system_id: str
+    budget: str
+    seed: int
+    run_id: str
+    study: BudgetStudy.Config
 
 
 class BenchmarkSuite:
@@ -196,7 +207,7 @@ class BenchmarkSuite:
 
     def __init__(self, config: Config) -> None:
         for match in traverse(config.data, Maker, recurse=True):
-            if getattr(match.config, "_finalized", False):
+            if match.config.is_finalized:
                 raise ValueError("Benchmark suites require unfinalized templates.")
         names = [recipe.name for recipe in config.recipes]
         budget_names = [budget.name for budget in config.budgets]
@@ -233,12 +244,10 @@ class BenchmarkSuite:
                 "Development and audit must contain disjoint named families.",
             )
         development_laws = {
-            family.reference.pformat(hide_default_values=False)
-            for family in config.development
+            _protocol_text(family.reference) for family in config.development
         }
         if development_laws.intersection(
-            family.reference.pformat(hide_default_values=False)
-            for family in config.audit
+            _protocol_text(family.reference) for family in config.audit
         ):
             raise ValueError(
                 "An audit equation prototype was already used for development.",
@@ -250,7 +259,7 @@ class BenchmarkSuite:
         ]
         if len(set(system_seeds)) != len(system_seeds):
             raise ValueError("Every system needs an independent seed.")
-        if any(seed < 0 or 10 * seed + 5 >= 2**32 for seed in system_seeds):
+        if any(seed < 0 or 10 * seed > 2**32 - 6 for seed in system_seeds):
             raise ValueError(
                 "System seeds must leave room for five distinct data streams.",
             )
@@ -267,14 +276,16 @@ class BenchmarkSuite:
             child.make()
         self.config = config
 
-    def tasks(self, phase: str) -> Iterator[tuple[str, ForecastData.Config]]:
+    def tasks(self, phase: str) -> Iterator[tuple[str, str, ForecastData.Config]]:
         """Yield task data configs without constructing a forecasting model.
 
         Args:
           phase: The development or held-out family collection.
 
         Yields:
-          task: System identity and its complete data config.
+          family: Name of the mechanism family the system was drawn from.
+          system_id: Sampled system identity.
+          data: The system's complete data config.
 
         """
         if phase not in ("development", "audit"):
@@ -295,25 +306,19 @@ class BenchmarkSuite:
                     start=1,
                 ):
                     stream.seed = seed + offset
-                yield f"{family.name}-{index:03d}", cfg
+                yield family.name, f"{family.name}-{index:03d}", cfg
 
-    def plan(
-        self,
-        phase: Literal["development", "audit"],
-    ) -> Iterator[tuple[BenchmarkRecipe.Config, str, str, BudgetStudy.Config]]:
+    def plan(self, phase: Literal["development", "audit"]) -> Iterator[PlannedRun]:
         """Yield each recipe on exactly the same task and reference budget.
 
         Args:
           phase: The development or held-out family collection.
 
         Yields:
-          recipe: Named forecasting recipe and model seeds.
-          system_id: Sampled system identity.
-          run_id: Identity combining the system, budget, recipe, and seed.
-          config: Pending study with its task, budget, and seed assigned.
+          planned: One recipe seed on one system at one reference budget.
 
         """
-        for system_id, data in self.tasks(phase):
+        for family, system_id, data in self.tasks(phase):
             for budget in self.config.budgets:
                 for recipe in self.config.recipes:
                     for seed in recipe.seeds:
@@ -334,8 +339,15 @@ class BenchmarkSuite:
                             item.train for item in self.config.budgets
                         )
                         cfg.seed = seed
-                        run_id = f"{system_id}--{budget.name}--{recipe.name}--{seed}"
-                        yield recipe, system_id, run_id, cfg
+                        yield PlannedRun(
+                            recipe=recipe,
+                            family=family,
+                            system_id=system_id,
+                            budget=budget.name,
+                            seed=seed,
+                            run_id=f"{system_id}--{budget.name}--{recipe.name}--{seed}",
+                            study=cfg,
+                        )
 
     def diagnose(
         self,
@@ -423,19 +435,20 @@ class BenchmarkSuite:
 
         """
         expected: dict[str, RunSpec] = {}
-        for recipe, system_id, run_id, cfg in self.plan(phase):
-            expected[run_id] = {
-                "method": recipe.name,
-                "system_id": system_id,
-                "family": system_id.rsplit("-", 1)[0],
-                "model_seed": cast(int, cfg.seed),
-                "access": recipe.access,
-                "budget": run_id.split("--")[1],
-                "experiment": cfg.experiment_name,
-                "train": cfg.data.train.count,
-                "validation": cfg.data.validation.count,
-                "cheap": cfg.data.synthetic.count,
-                "timesteps": cfg.data.seq_len + cfg.data.pred_len,
+        for planned in self.plan(phase):
+            data = planned.study.data
+            expected[planned.run_id] = {
+                "method": planned.recipe.name,
+                "system_id": planned.system_id,
+                "family": planned.family,
+                "model_seed": planned.seed,
+                "access": planned.recipe.access,
+                "budget": planned.budget,
+                "experiment": planned.study.experiment_name,
+                "train": data.train.count,
+                "validation": data.validation.count,
+                "cheap": data.synthetic.count,
+                "timesteps": data.seq_len + data.pred_len,
             }
         return self.config.summary.make().summarize(
             records,
@@ -494,20 +507,24 @@ class BenchmarkSuite:
                     "Cannot resume a different protocol, source, or environment.",
                 )
         else:
-            directory.mkdir(parents=True, exist_ok=False)
+            directory.mkdir(parents=True)
             (directory / "run-manifest.json").write_text(
-                json.dumps(to_plain(manifest), indent=2, allow_nan=False) + "\n",
+                json.dumps(to_plain(manifest), indent=2) + "\n",
             )
         records: list[BenchmarkRun] = []
         diagnostics: dict[tuple[str, str], TaskDiagnostics] = {}
-        expected = {run_id for _, _, run_id, _ in self.plan(phase)}
+        expected = {planned.run_id for planned in self.plan(phase)}
         if any(path.stem not in expected for path in directory.glob("*--*.json")):
             raise ValueError("The output contains an unplanned run.")
-        for recipe, system_id, run_id, cfg in self.plan(phase):
-            budget = run_id.split("--")[1]
-            key = system_id, budget
+        for planned in self.plan(phase):
+            run_id = planned.run_id
+            key = planned.system_id, planned.budget
             if key not in diagnostics:
-                diagnostics[key] = self.diagnose(system_id, cfg.data, budget=budget)
+                diagnostics[key] = self.diagnose(
+                    planned.system_id,
+                    planned.study.data,
+                    budget=planned.budget,
+                )
             destination = directory / f"{run_id}.json"
             if resume and destination.exists():
                 raw = json_loads(destination.read_text(), dict[str, object])
@@ -517,25 +534,24 @@ class BenchmarkSuite:
                 logging.getLogger(__name__).info("%s retained %s", len(records), run_id)
                 continue
             (directory / f"{run_id}.txt").write_text(
-                cfg.pformat(hide_default_values=False) + "\n",
+                _protocol_text(planned.study) + "\n",
             )
             started = time.perf_counter()
-            result: StudyRecord | None = None
             error: str | None = None
             try:
-                result = _run_study(cfg)
+                result = _run_study(planned.study)
             except Exception as exc:
                 logging.getLogger(__name__).exception("Method failed: %s", run_id)
                 error = f"{type(exc).__name__}: {exc}"
                 result = None
             record: BenchmarkRun = {
                 "run_id": run_id,
-                "family": system_id.rsplit("-", 1)[0],
-                "system_id": system_id,
-                "budget": budget,
-                "method": recipe.name,
-                "access": recipe.access,
-                "model_seed": cast(int, cfg.seed),
+                "family": planned.family,
+                "system_id": planned.system_id,
+                "budget": planned.budget,
+                "method": planned.recipe.name,
+                "access": planned.recipe.access,
+                "model_seed": planned.seed,
                 "elapsed_seconds": time.perf_counter() - started,
                 "status": "complete" if error is None else "failed",
                 "error": error,
@@ -543,12 +559,7 @@ class BenchmarkSuite:
             }
             temporary = destination.with_suffix(".json.tmp")
             temporary.write_text(
-                json.dumps(
-                    to_plain(record, target=BenchmarkRun),
-                    indent=2,
-                    allow_nan=False,
-                )
-                + "\n",
+                json.dumps(to_plain(record, target=BenchmarkRun), indent=2) + "\n",
             )
             temporary.replace(destination)
             records.append(record)
@@ -565,14 +576,9 @@ class BenchmarkSuite:
             "summary": self.summarize(records, phase=phase),
             "runs": records,
         }
-        (directory / "protocol.txt").write_text(
-            self.config.pformat(hide_default_values=False, mask_memory_addresses=True)
-            + "\n",
-        )
+        (directory / "protocol.txt").write_text(_protocol_text(self.config) + "\n")
         destination = directory / "results.json"
-        destination.write_text(
-            json.dumps(to_plain(report), indent=2, allow_nan=False) + "\n",
-        )
+        destination.write_text(json.dumps(to_plain(report), indent=2) + "\n")
         logging.getLogger(__name__).info("Results: %s", destination)
         if native and any(record["status"] != "complete" for record in records):
             raise RuntimeError(
@@ -583,9 +589,14 @@ class BenchmarkSuite:
 
 def suite_digest(config: BenchmarkSuite.Config) -> str:
     """Hash the complete declared protocol, including all recipes and seeds."""
-    return hashlib.sha256(
-        config.pformat(hide_default_values=False, mask_memory_addresses=True).encode(),
-    ).hexdigest()
+    return hashlib.sha256(_protocol_text(config).encode()).hexdigest()
+
+
+def _protocol_text(config: Maker[object]) -> str:
+    """Render every field, defaults included, with memory addresses masked."""
+    return config.pformat(
+        hide_default_values=False,  # pragma: no mutate[truthiness] -- pformat reads only its truth.
+    )
 
 
 def _run_study(config: ForecastStudy.Config) -> StudyRecord:

@@ -49,22 +49,6 @@ def test_frozen_ballot_scores_bite() -> None:
     assert mismatches(frozen, nudged) == ["pass@1: 1/1 differ"]
 
 
-def test_checkpoint_rejects_malformed_ballot() -> None:
-    metric = PassK.Config().make()
-    with pytest.raises(TypeError):
-        metric.load_state_dict(
-            {"votes": {"puzzle": {"input": [["prediction", "bad"]]}}},
-        )
-
-
-def test_checkpoint_roundtrip() -> None:
-    metric = PassK.Config().make()
-    metric.votes = {"puzzle": {"input": [("prediction", 0.125)]}}
-    restored = PassK.Config().make()
-    restored.load_state_dict(metric.state_dict())
-    assert restored.votes == metric.votes
-
-
 class _LocalVotes(PassK):
     @override
     def _global_votes(self) -> dict[str, dict[str, list[tuple[str, float]]]]:

@@ -48,7 +48,10 @@ class QwenRMSNorm(RMSNorm):
     def forward(self, input: Tensor, **kwargs: object) -> Tensor:
         del kwargs
         if input.shape[-1:] != self.normalized_shape:
-            raise RuntimeError(f"Expected normalized_shape={self.normalized_shape}.")
+            raise RuntimeError(
+                f"Input width {input.shape[-1]} differs from normalized_shape "
+                f"{self.normalized_shape}.",
+            )
         value = input.float()
         eps = torch.finfo(input.dtype).eps if self.eps is None else self.eps
         inverse_rms = torch.rsqrt(value.pow(2).mean(dim=-1, keepdim=True) + eps)
@@ -279,7 +282,7 @@ def selected_hidden_states(
 
     """
     if model.proj_in is None:
-        raise ValueError("Expected model.proj_in is not None.")
+        raise ValueError("Qwen model has no token embedding (proj_in).")
     assert isinstance(model.proj_out, Sequential)
     final_norm = model.proj_out[0]
     assert isinstance(final_norm, RMSNorm)

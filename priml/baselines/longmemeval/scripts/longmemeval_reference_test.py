@@ -514,25 +514,6 @@ def test_a_prompt_with_notes_records_the_note_requests(
     assert record["prompt"] == "q|0|flat-turn|5|False|nl|True|openai|7|none|ab|"
 
 
-class _Owner:
-    def __init__(self) -> None:
-        self.value = 1
-
-
-def _fail_while_patched(owner: _Owner) -> None:
-    with longmemeval_reference._patched(owner, "value", 2):
-        assert owner.value == 2
-        raise RuntimeError
-
-
-def test_patched_restores_after_an_error() -> None:
-    owner = _Owner()
-    with pytest.raises(RuntimeError):
-        _fail_while_patched(owner)
-    assert owner.value == 1
-    longmemeval_reference._ignore(1, key=2)
-
-
 def _recorder(calls: list[tuple[str, ...]], tag: str) -> Callable[..., None]:
     def record(*args: object) -> None:
         calls.append((tag, *(a.name if isinstance(a, Path) else str(a) for a in args)))

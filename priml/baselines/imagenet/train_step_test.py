@@ -95,6 +95,28 @@ def test_batchnorm_parameters_escape_weight_decay() -> None:
     )
 
 
+def test_init_builds_the_loss_scaler_and_goes_channels_last(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    built: list[tuple[str, float, bool]] = []
+    scaler_type = torch.amp.GradScaler
+
+    def scaler(device: str, *, init_scale: float, enabled: bool) -> object:
+        built.append((device, init_scale, enabled))
+        return scaler_type(device, init_scale=init_scale, enabled=enabled)
+
+    monkeypatch.setattr(torch.amp, "GradScaler", scaler)
+    config = tiny_step()
+    config.dtype_autocast = torch.float16
+    config.loss_scale_init = 8.0
+    step = config.make()
+    assert built == [("cpu", 8.0, True)]
+    model = step.model
+    assert isinstance(model, TorchvisionResNet)
+    weight = model.net.get_submodule("conv1").get_parameter("weight")
+    assert weight.is_contiguous(memory_format=torch.channels_last)
+
+
 def test_every_group_peaks_at_the_step_learning_rate() -> None:
     step = tiny_step().make()
     assert {g["initial_lr"] for g in step.optimizer.param_groups} == {0.5}
@@ -104,9 +126,8 @@ def test_rate_follows_the_cyclic_schedule() -> None:
     step = tiny_step().make()
     rates: list[float] = []
     for _ in range(8):
-        _ = step.train_step(**tiny_batch())
+        step.train_step(**tiny_batch())
         rates.append(learning_rate(step.optimizer))
-    # peak=2/16 of 8 steps: the first update is at progress 0 -> 1e-4 * 0.5.
     assert rates[0] == pytest.approx(0.5e-4)
     assert rates[-1] < rates[1]
 
@@ -121,7 +142,6 @@ def test_resolution_matches_ffcv_get_resolution(epoch: float, expected: int) -> 
     config.train_budget_steps = 160
     config.resolution_min = 32
     config.resolution_max = 64
-    # Exercise the progressive-resize transition points.
     config.resize_start = 11 / 16
     config.resize_end = 13 / 16
     step = config.make()
@@ -135,7 +155,7 @@ def test_train_step_resizes_to_the_scheduled_resolution() -> None:
     model = step.model
     assert isinstance(model, TorchvisionResNet)
     step._model = _Recorder(model, seen)
-    _ = step.train_step(**tiny_batch(image=8))
+    step.train_step(**tiny_batch(image=8))
     assert seen == [16]
 
 
@@ -171,7 +191,7 @@ def test_eval_loss_scores_the_tta_logits_per_example() -> None:
 
 def test_call_eval_rejects_positional_arguments() -> None:
     step = tiny_step().make()
-    with pytest.raises(ValueError, match="Expected not args"):
+    with pytest.raises(ValueError, match="call_eval takes keyword batches only"):
         step.call_eval(tiny_batch()["image"])
 
 
@@ -191,16 +211,13 @@ def test_preprocess_drops_the_frame_axis_and_goes_channels_last() -> None:
 def test_state_dict_round_trip_restores_progress_and_scaler() -> None:
     step = tiny_step().make()
     for _ in range(2):
-        _ = step.train_step(**tiny_batch())
+        step.train_step(**tiny_batch())
     restored = tiny_step().make()
     restored.load_state_dict(step.state_dict())
     assert restored.global_step == 2
     assert "scaler" in step.state_dict()
 
 
-# The resize, blur rewrite, fused loss, and optimizer split remain active at the
-# compact defaults. ``resolution`` returns ``low`` before /32 rounding while
-# progress is before ``start``; fixed 16 is the smallest scheduled output.
 def test_three_train_steps_bfb() -> None:
     assert_bfb_against_golden(
         golden_dir=_CWD / "testdata",
@@ -262,7 +279,7 @@ def test_gradient_is_ffcvs_fused_label_smoothed_mean() -> None:
     step = config.make()
     reference = copy.deepcopy(step.model)
     batch = tiny_batch(size=7, image=32, seed=1)
-    _ = step.train_step(**batch)
+    step.train_step(**batch)
 
     reference.train()
     loss = nn.CrossEntropyLoss(label_smoothing=0.1)(
@@ -273,7 +290,7 @@ def test_gradient_is_ffcvs_fused_label_smoothed_mean() -> None:
     with torch.no_grad():
         for param in reference.parameters():
             if param.grad is not None:
-                _ = param.sub_(0.5 * param.grad)
+                param.sub_(0.5 * param.grad)
     for (name, ours), theirs in zip(
         step.model.state_dict().items(),
         reference.state_dict().values(),

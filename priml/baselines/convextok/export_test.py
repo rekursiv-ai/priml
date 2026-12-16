@@ -6,9 +6,6 @@ bytes first, then the learned pieces, with reserved IDs appended by the loader -
 and must produce upstream's token strings on held-out text.
 """
 
-from pathlib import Path
-from typing import Final
-
 from tokenizers import pre_tokenizers
 from treekle import json_loads
 
@@ -16,9 +13,6 @@ import pytest
 
 from priml.baselines.convextok.export import export_tokenizer
 from priml.baselines.convextok.testing import TESTDATA, Corpus, HeldoutTokens, Vocab
-
-
-_CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 def test_held_out_text_segments_as_upstream() -> None:

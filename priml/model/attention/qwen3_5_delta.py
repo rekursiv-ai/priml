@@ -169,7 +169,7 @@ class Qwen35GatedDeltaNet(GatedDeltaNet):
         )
         if cache is not None:
             if state is None:
-                raise ValueError("Expected state is not None.")
+                raise ValueError("Delta kernel returned no cache state.")
             cache["recurrent_state"] = state
         output = output.reshape(-1, self.channels_v_head)
         if z is None:

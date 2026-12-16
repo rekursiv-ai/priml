@@ -15,23 +15,18 @@ BATCH: Final = 2
 """Images of the traced run."""
 
 
-def tiny() -> VGG:
-    """Return a two-stage VGG with three classes."""
+def tiny() -> VGG.Config:
+    """Return a two-stage VGG with five classes."""
     config = VGG.Config()
     config.channels_in = 3
     config.channels_out = 5
     config.channels_hidden = ((4,), (6, 7))
     config.channels_head = (8, 9)
-    return config.make()
+    return config
 
 
 def test_the_network_traces_and_makes_its_tensors_on_the_inputs_device() -> None:
-    config = VGG.Config()
-    config.channels_in = 3
-    config.channels_out = 5
-    config.channels_hidden = ((4,), (6, 7))
-    config.channels_head = (8, 9)
-    # Two stages halve both sides to 1.
+    config = tiny()
     media = torch.randn(BATCH, 3, 4, 5, requires_grad=True)
     model = config.make()
     assert cost(config, media).params == sum(p.numel() for p in model.parameters())
@@ -47,11 +42,11 @@ def test_the_default_is_vgg11_with_a_three_layer_classifier() -> None:
 
 def test_layers_are_registered_in_the_reference_order() -> None:
     """The reference's ReLUs run in place: five of them, three convolutions and two hidden layers."""
-    relus = [m for m in tiny().modules() if isinstance(m, torch.nn.ReLU)]
+    model = tiny().make()
+    relus = [m for m in model.modules() if isinstance(m, torch.nn.ReLU)]
     assert [relu.inplace for relu in relus] == [True] * 5
-    names = [name for name, _ in tiny().state_dict().items()]
+    names = list(model.state_dict())
     assert names[:2] == ["features.0.weight", "features.0.bias"]
-    # Conv, norm, ReLU, then the stage's max pool at index 3: the next conv is 4.
     assert "features.4.weight" in names
     assert "features.3.weight" not in names
     assert [n for n in names if n.startswith("classifier")] == [
@@ -65,7 +60,7 @@ def test_layers_are_registered_in_the_reference_order() -> None:
 
 
 def test_forward_pools_globally_and_drops_only_in_training() -> None:
-    model = tiny()
+    model = tiny().make()
     media = torch.randn(2, 3, 4, 6, generator=torch.Generator().manual_seed(0))
     model.eval()
     first = model(media)
@@ -73,7 +68,7 @@ def test_forward_pools_globally_and_drops_only_in_training() -> None:
     assert torch.equal(first, model(media))
     model.train()
     state = torch.get_rng_state()
-    _ = model(media)
+    model(media)
     assert not torch.equal(torch.get_rng_state(), state)
 
 

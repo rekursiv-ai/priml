@@ -40,7 +40,6 @@ def test_compare_reports_signed_absolute_windowed_and_tail_differences() -> None
     assert difference.mean_signed == pytest.approx(0.125)
     assert difference.window40_signed == pytest.approx([0.5, -0.25])
     assert difference.tail50_reference == pytest.approx(1.0)
-    # Updates 31-80: ten at 1.5, forty at 0.75.
     assert difference.tail50_candidate == pytest.approx((10 * 1.5 + 40 * 0.75) / 50)
 
 
@@ -76,8 +75,6 @@ def test_a_spike_recovers_when_a_later_loss_returns_near_its_baseline() -> None:
     rule = curves.SpikeRule(history=3, ratio=1.3, horizon=2, recovery=1.05)
     losses = [1.0, 1.0, 1.0, 2.0, 1.04, 1.0, 1.0, 3.0, 2.9, 2.8, 1.0]
     found = curves.spikes(range(1, 12), losses, rule=rule)
-    # Update 8's spike never returns near 1.0 within 2 updates; update 9's,
-    # also over a baseline of 1.0, does at update 11.
     assert [(s.step, s.recovered) for s in found] == [(4, True), (8, False), (9, True)]
     assert found[0].baseline == found[2].baseline == 1.0
     # A spike on the last logged loss has nothing after it to fail.
@@ -134,7 +131,6 @@ def test_timing_reads_evaluations_update_times_and_throughput() -> None:
     assert timing["eval_seconds"] == [3.0, 5.0]
     assert timing["eval_total_seconds"] == 8.0
     assert timing["dt_median_seconds"] == 10.5
-    # The 95th percentile of 20 sorted updates is the 20th, index int(19.0).
     assert timing["dt_p95_seconds"] == 20.0
     assert timing["mfu_mean"] == 0.25
     assert timing["tok_per_sec_mean"] is None

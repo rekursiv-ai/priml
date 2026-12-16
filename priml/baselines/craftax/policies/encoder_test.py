@@ -27,7 +27,6 @@ from priml.baselines.craftax.policies.encoder import (
     ConvNextBlock,
     ConvNextTrunk,
     DepthwiseResidual,
-    FanInUniform,
     FilmBranch,
     MultiscaleMix,
 )
@@ -78,7 +77,11 @@ def test_the_default_encoder_is_the_reference_geometry() -> None:
         ("board.multiscale.proj_out.weight", (16, 32, 1, 1)),
     ]
     assert sum(weight.numel() for weight in encoder.parameters()) == 76_480
-    assert all(layer.bias is None for layer in _layers(encoder))
+    assert all(
+        layer.bias is None
+        for layer in encoder.modules()
+        if isinstance(layer, (nn.Linear, nn.Conv2d))
+    )
 
 
 def test_every_branch_output_starts_at_zero_and_nothing_else_does() -> None:
@@ -329,15 +332,6 @@ def test_an_mlp_without_a_hidden_width_takes_its_inputs() -> None:
     assert (config.proj_in.channels_out, config.proj_out.channels_in) == (3, 3)
 
 
-def test_a_convnext_block_draws_each_bias_from_its_projections_fan_in() -> None:
-    config = ConvNextBlock.Config()
-    config.channels_in = 4
-    config.expansion = 2
-    config = config.finalize()
-    assert config.mlp.proj_in.init_bias == FanInUniform(fan_in=4)
-    assert config.mlp.proj_out.init_bias == FanInUniform(fan_in=2 * 4)
-
-
 def test_the_status_blocks_read_the_status_and_the_action() -> None:
     config = ActionConditionedStatus.Config()
     config.channels_in = 5
@@ -372,13 +366,6 @@ def _encode_and_differentiate(module: nn.Module, observations: Tensor) -> Tensor
         assert parameter.grad is not None, name
         gradients.append(parameter.grad.float().flatten())
     return torch.cat((features.float().flatten(), *gradients))
-
-
-def _layers(module: nn.Module) -> list[nn.Linear | nn.Conv2d]:
-    """Return every projection and convolution in the module."""
-    return [
-        layer for layer in module.modules() if isinstance(layer, (nn.Linear, nn.Conv2d))
-    ]
 
 
 if __name__ == "__main__":

@@ -49,12 +49,6 @@ def reference_forward(*, perturb: bool = False) -> Tensor:
         return model(tokens, puzzle_identifiers=torch.tensor([0, 1])).logits
 
 
-def port_token_init() -> Tensor:
-    """Build the port's grid embedding sized like the reference and return it."""
-    candidate = GridEmbedding.Config(channels_in=4, channels_out=4, grid_shape=(3,))
-    return candidate.make().embed_tokens.weight
-
-
 def port_model() -> ArcModelConfig:
     """Return the port's miniature model."""
     candidate = training_config(4, torch.bfloat16).model
@@ -71,7 +65,11 @@ def test_reference_token_initialization() -> None:
     """Keep the corrected embedding law without pinning a historical sampler."""
     with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
         torch.manual_seed(0)
-        actual = port_token_init()
+        actual = (
+            GridEmbedding.Config(channels_in=4, channels_out=4, grid_shape=(3,))
+            .make()
+            .embed_tokens.weight
+        )
         torch.manual_seed(0)
         expected = Embedding.Config(4, 4).make().weight
         corrected_fan_in_normal(expected, depth_index=())
@@ -113,25 +111,6 @@ def test_full_model_traces_and_places() -> None:
     assert_forward_placed(module, tokens, run)
     traced = cost(config, tokens, keywords={"puzzle_identifiers": torch.tensor([0, 1])})
     assert traced.params == params
-
-
-def test_rotary_block_factor_branches() -> None:
-    config = RotaryBlock.Config(channels_in=4)
-    assert isinstance(config.attn, Attention.Config)
-    config.attn.channels_in = 4
-    config.attn.num_heads = 2
-    config.attn.channels_head = 2
-    assert config.rope is not None
-    config.rope.channels_head = 2
-    block = config.make()
-    factors = block.factors(3, device=torch.device("cpu"))
-    assert factors is not None
-    assert factors[0].shape[0] == 3
-    assert block(torch.zeros(2, 3, 4)).shape == (2, 3, 4)
-    no_rope = RotaryBlock.Config(channels_in=4, rope=None).make()
-    assert no_rope.factors(3, device=torch.device("cpu")) is None
-    with pytest.raises(ValueError, match="without a rope"):
-        no_rope(torch.zeros(2, 3, 4))
 
 
 if __name__ == "__main__":

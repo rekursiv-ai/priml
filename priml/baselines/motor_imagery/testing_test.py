@@ -8,11 +8,17 @@ from torch import nn
 import pytest
 import torch
 
+from priml.baselines.motor_imagery.model import (
+    AttentionEEGNet,
+    MultiScaleEEGNet,
+    ShallowConvNet,
+)
 from priml.baselines.motor_imagery.testing import (
     compare_record,
     model_record,
     optimizer_record,
     random_record,
+    small_network,
     source_preprocessing,
     source_step,
 )
@@ -95,7 +101,7 @@ def test_optimizer_record_rejects_multiple_optimizer_members() -> None:
     )
     with pytest.raises(
         ValueError,
-        match=r"^Expected len\(optimizer.optimizers\) == 1\.$",
+        match=r"^Optimizer record needs one composite member, not 2\.$",
     ):
         optimizer_record(optimizer)
 
@@ -130,6 +136,20 @@ def test_random_record_counts_each_pinned_primitive() -> None:
     pins = PinnedRandom()
     pins.calls["aten.uniform_.default"] = 3
     assert random_record(pins) == {"random/aten.uniform_.default:0": torch.tensor(3)}
+
+
+@pytest.mark.parametrize(
+    "model_type",
+    [MultiScaleEEGNet, AttentionEEGNet, ShallowConvNet],
+)
+def test_small_network_sets_every_width_apart(
+    model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
+) -> None:
+    cfg = small_network(model_type)
+    assert type(cfg) is model_type.Config
+    assert (cfg.num_samples, cfg.channels_hidden) == (100, 5)
+    if isinstance(cfg, MultiScaleEEGNet.Config | AttentionEEGNet.Config):
+        assert cfg.channels_projection == 6
 
 
 def test_source_preprocessing_returns_a_fresh_exp000_tree() -> None:

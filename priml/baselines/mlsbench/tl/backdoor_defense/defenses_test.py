@@ -108,8 +108,6 @@ def test_feature_z_score_is_the_mean_squared_z_within_the_class() -> None:
 
 
 def test_two_means_seeds_from_the_first_and_middle_rows_and_names_the_smaller() -> None:
-    # Seeds (0, 0) and (0, 1): the first pass puts only (0, 1) in cluster 1,
-    # whose centroid then draws the near rows, leaving the outlier in cluster 0.
     rows = features()[:4].astype(np.float64)
     assignment, small, center = two_means(rows, max_iter=50)
     assert assignment.tolist() == [1, 1, 1, 0]
@@ -137,7 +135,6 @@ def test_activation_clustering_adds_membership_to_inverse_distance() -> None:
     )
     assert scores[3] == pytest.approx(10.0 + 1e8)
     assert scores[0] == pytest.approx(1 / 9)
-    # A class under four images is not clustered: no membership, and its mean.
     class_one = features()[4:7].astype(np.float64)
     distance = np.linalg.norm(class_one - class_one.mean(axis=0), axis=1)
     np.testing.assert_allclose(scores[4:7], 1 / (distance + 1e-8))

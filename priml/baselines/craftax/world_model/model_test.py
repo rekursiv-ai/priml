@@ -28,7 +28,6 @@ from priml.baselines.craftax.world_model.attention import (
 from priml.baselines.craftax.world_model.batch import (
     Kind,
     PackedBatch,
-    Segment,
     pack_windows,
     register_packed_batch,
 )
@@ -51,7 +50,13 @@ from priml.baselines.craftax.world_model.model import (
     to_autocast_dtype,
 )
 from priml.baselines.craftax.world_model.schema import done_id, number_id
-from priml.baselines.craftax.world_model.testing import small_schema
+from priml.baselines.craftax.world_model.testing import (
+    random_segment,
+    shrink_global,
+    shrink_local,
+    small_schema,
+    tiny_config,
+)
 from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.rope import HuggingFaceFrequencies, RoPE
@@ -62,41 +67,6 @@ from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.transformer import Transformer
 from priml.testing.devices import assert_forward_placed
 from priml.train.parallelism import materialize_meta, named_meta_state
-
-
-def _tiny_global(config: GlobalTransformer.Config, *, layers: int) -> None:
-    """Shrink the global stack to width 36: 9 query heads x 4, 3 KV heads."""
-    config.channels_in = 36
-    config.num_layers = layers
-    block = config.block
-    assert isinstance(block, TransformerBlock.Config)
-    assert isinstance(block.attn, VarlenAttention.Config)
-    assert isinstance(block.ffn, SwiGLU.Config)
-    block.attn.channels_head = 4
-    block.ffn.channels_hidden = 48
-
-
-def _tiny_local(stack: Transformer.Config) -> None:
-    """Shrink an encoder or decoder stack to one layer with a narrow MLP."""
-    stack.num_layers = 1
-    block = stack.block
-    assert isinstance(block, TransformerBlock.Config | DecoderBlock.Config)
-    assert isinstance(block.ffn, SwiGLU.Config)
-    block.ffn.channels_hidden = 32
-
-
-# The cut schema keeps every cell field and the reward and done prefix, and cuts a
-# job's 152 local positions to 9: Craftax's 99 cells and 51 scalars cost the time.
-def _tiny_world_model_config() -> WorldModel.Config:
-    config = WorldModel.Config()
-    config.schema = small_schema()
-    config.encoder.channels_in = 16
-    config.decoder.channels_in = 16
-    assert isinstance(config.encoder, FrameEncoder.Config)
-    _tiny_local(config.encoder.stack)
-    _tiny_local(config.decoder.stack)
-    _tiny_global(config.transformer, layers=1)
-    return config
 
 
 def _tiny_world_model() -> WorldModel:
@@ -111,56 +81,14 @@ def _tiny_world_model() -> WorldModel:
 @cache
 def _seeded_tiny_world_model() -> tuple[WorldModel, Tensor]:
     torch.manual_seed(0)
-    model = _tiny_world_model_config().make()
+    model = tiny_config(small_schema()).make()
     return model, torch.get_rng_state()
 
 
 def _tiny_language_model_config() -> GlobalLanguageModel.Config:
     config = GlobalLanguageModel.Config(vocab_size=32)
-    _tiny_global(config.transformer, layers=2)
+    shrink_global(config.transformer, layers=2)
     return config
-
-
-def _segment(
-    decisions: int,
-    *,
-    frames: int,
-    starts: bool,
-    terminal: bool,
-    seed: int,
-) -> Segment:
-    """Return a segment of valid random tokens."""
-    schema = small_schema()
-    generator = torch.Generator().manual_seed(seed)
-    cells = torch.stack(
-        [
-            torch.randint(
-                0,
-                field.valid,
-                (frames, schema.cell_slots),
-                generator=generator,
-            )
-            for field in schema.cell_fields
-        ],
-        dim=-1,
-    )
-    aux = torch.stack(
-        [
-            torch.randint(low - 155, high - 154, (frames,), generator=generator)
-            for low, high in schema.scalar_ranges
-        ],
-        dim=-1,
-    )
-    done = torch.zeros(decisions, dtype=torch.bool)
-    done[-1] = terminal
-    return Segment(
-        cells=cells.to(torch.uint8),
-        aux=aux.to(torch.int16),
-        actions=torch.randint(0, 43, (decisions,), generator=generator).to(torch.uint8),
-        reward=torch.randint(-1, 4, (decisions,), generator=generator).to(torch.int16),
-        done=done,
-        starts_episode=starts,
-    )
 
 
 # ``windows=1`` keeps the first alone, for tests that run a model several times.
@@ -173,12 +101,12 @@ def _batch(*, windows: int = 2) -> PackedBatch:
 @cache
 def _packed(windows: int) -> PackedBatch:
     first = [
-        _segment(3, frames=3, starts=True, terminal=True, seed=1),
-        _segment(4, frames=5, starts=True, terminal=False, seed=2),
+        random_segment(small_schema(), 3, starts=True, terminal=True, seed=1),
+        random_segment(small_schema(), 4, starts=True, terminal=False, seed=2),
     ]
     second = [
-        _segment(5, frames=6, starts=False, terminal=False, seed=3),
-        _segment(2, frames=2, starts=True, terminal=True, seed=4),
+        random_segment(small_schema(), 5, starts=False, terminal=False, seed=3),
+        random_segment(small_schema(), 2, starts=True, terminal=True, seed=4),
     ]
     return pack_windows([first, second][:windows], t_g=14, s_max=4)
 
@@ -301,7 +229,7 @@ def test_a_gathered_board_sums_each_cells_fields_under_any_leading_axes() -> Non
 def test_multi_hot_board_embeds_frames_like_the_summed_gathers() -> None:
     batch = _batch()
     gathered = _tiny_world_model()
-    config = _tiny_world_model_config()
+    config = tiny_config(small_schema())
     config.embed_board = multi_hot_board
     multi_hot = config.make()
     # Integer-valued rows make both sums exact, whatever order either adds in.
@@ -315,13 +243,12 @@ def test_multi_hot_board_embeds_frames_like_the_summed_gathers() -> None:
             slots.append(model.frame_slots(batch.cells, batch.aux))
         gathers.append(ops.counts["aten.embedding.default"])
     torch.testing.assert_close(slots[1], slots[0], rtol=0, atol=0)
-    # The scalars stay one gather; the board's 8 fields become one matmul.
     assert gathers == [2, 1]
 
 
 def test_multi_hot_board_keeps_the_loss_and_gradients() -> None:
     batch = _batch(windows=1)
-    config = _tiny_world_model_config()
+    config = tiny_config(small_schema())
     config.embed_board = multi_hot_board
     torch.manual_seed(0)
     loss_multi_hot, grads_multi_hot = _loss_and_grads(config.make(), batch)
@@ -334,7 +261,7 @@ def test_multi_hot_board_keeps_the_loss_and_gradients() -> None:
 
 def test_untied_output_scores_local_slots_against_its_own_table() -> None:
     batch = _batch()
-    config = _tiny_world_model_config()
+    config = tiny_config(small_schema())
     config.output_table = Embedding.Config()
     torch.manual_seed(0)
     model = config.make()
@@ -343,7 +270,6 @@ def test_untied_output_scores_local_slots_against_its_own_table() -> None:
         before = model.logits(batch)
         model.output_table.weight.zero_()
         after = model.logits(batch)
-    # The input table still embeds frames: only the local logits read the new one.
     torch.testing.assert_close(after.action, before.action, rtol=0, atol=0)
     assert bool((before.local != 0).any())
     assert bool((after.local == 0).all())
@@ -366,7 +292,6 @@ def test_the_global_rotary_spans_the_head_unless_given_its_own_width() -> None:
         block.attn.rope.channels_head = rotary
         config.finalize()
         widths.append(block.attn.rope.channels_head)
-    # Heads are 4 wide; a partial rotary of 2 is the caller's to keep.
     assert widths == [4, 2]
 
 
@@ -376,7 +301,6 @@ def test_global_max_attention_logit_is_the_max_over_blocks() -> None:
     config.transformer.num_layers = 3
     model = config.make()
     blocks = model.transformer.blocks
-    # The middle block dominates, so neither the first nor the last block suffices.
     with torch.no_grad():
         middle = blocks[1]
         assert isinstance(middle, TransformerBlock)
@@ -414,7 +338,6 @@ def test_world_model_later_frame_never_changes_earlier_logits() -> None:
     with torch.no_grad():
         base = model.logits(batch)
         moved = model.logits(changed)
-    # Local slot 4 is cell 2; its tokens are first an INPUT at position 5.
     torch.testing.assert_close(moved.local[: job + 1, :5], base.local[: job + 1, :5])
     assert not torch.allclose(moved.local[job, 5:], base.local[job, 5:])
     torch.testing.assert_close(
@@ -477,17 +400,13 @@ def test_local_blocks_run_on_a_residual_stream_of_the_autocast_dtype(
 ) -> None:
     model = _local_stream_model(cast=cast)
     seen = _record_block_dtypes(model)
-    # Autocast leaves an embedding's float32 output alone, so without the cast
-    # every local residual stream runs in float32.
     with torch.autocast("cpu", dtype=torch.bfloat16):
         loss = model(_batch())
     assert torch.isfinite(loss.loss)
-    # The encoder block's input, then the decoder block's input and memory.
     assert seen == [torch.bfloat16 if cast else torch.float32] * 3
 
 
 def test_an_autocast_stream_stays_float32_without_autocast() -> None:
-    # Inference loads a trained model and runs without autocast.
     model = _local_stream_model(cast=True)
     seen = _record_block_dtypes(model)
     with torch.no_grad():
@@ -530,7 +449,6 @@ def test_checkpointed_local_blocks_recompute_with_equal_loss_and_gradients(
     recomputed = _local_model(layers=2, checkpoint=True)
     recomputed_calls = _count_local_calls(recomputed)
     loss_recomputed, grads_recomputed = _loss_and_grads(recomputed, batch)
-    # One call per block in forward; a checkpointed block runs again in backward.
     assert stored_calls == [1] * 4
     assert recomputed_calls == [2] * 4
     torch.testing.assert_close(loss_recomputed, loss, rtol=0, atol=0)
@@ -549,7 +467,7 @@ def local_recompute_reference() -> tuple[
 ]:
     """Measure the independent full-recompute path with every local block retained."""
     batch = pack_windows(
-        [[_segment(2, frames=2, starts=True, terminal=True, seed=1)]],
+        [[random_segment(small_schema(), 2, starts=True, terminal=True, seed=1)]],
         t_g=5,
         s_max=1,
     )
@@ -574,10 +492,7 @@ def test_recompute_keeping_attention_reruns_all_but_the_attention_kernels(
     calls_kept = _count_local_calls(kept)
     with sdpa_kernel(SDPBackend.FLASH_ATTENTION), _OpCounter() as ops_kept:
         loss_kept, grads_kept = _loss_and_grads(kept, batch)
-    # Both re-run every block's feed-forward in backward...
     assert calls == calls_kept == [2] * 4
-    # ...but a kept block's attention kernels run once: the encoder's
-    # self-attention and the decoder's self- and cross-attention, in 2 blocks each.
     kernel = "aten._scaled_dot_product_flash_attention_for_cpu.default"
     assert counts[kernel] - ops_kept.counts[kernel] == 2 * 1 + 2 * 2
     torch.testing.assert_close(loss_kept, loss, rtol=0, atol=0)
@@ -625,7 +540,7 @@ def test_checkpointed_local_blocks_compile_fullgraph_to_the_eager_gradients(
 @pytest.mark.parametrize(
     ("build", "eager_model"),
     [
-        (_tiny_world_model_config, _tiny_world_model),
+        (lambda: tiny_config(small_schema()), _tiny_world_model),
         (_tiny_language_model_config, lambda: _tiny_language_model_config().make()),
     ],
     ids=["world_model", "language_model"],
@@ -648,7 +563,7 @@ def test_meta_materialization_matches_eager_reset_bit_for_bit(
 
 @pytest.mark.parametrize(
     "build",
-    [_tiny_world_model_config, _tiny_language_model_config],
+    [lambda: tiny_config(small_schema()), _tiny_language_model_config],
 )
 def test_meta_materialization_draws_the_plan_init(
     build: Callable[[], WorldModel.Config | GlobalLanguageModel.Config],
@@ -676,11 +591,9 @@ def test_action_is_scored_from_the_obs_position_never_the_act_position() -> None
     batch = _batch()
     local = _oracle_local(batch, frames=batch.job_next)
     uniform = torch.zeros(*batch.kind.shape, 43)
-    # At each obs position, the spike sits on the action taken right after it.
     obs = uniform.clone()
     obs[:, :-1] = uniform[:, :-1].scatter(-1, batch.action[:, 1:, None].long(), 50.0)
     obs *= (batch.kind == Kind.OBS)[..., None]
-    # At each act position, the spike sits on that position's own (input) action.
     act = uniform.scatter(-1, batch.action[..., None].long(), 50.0)
     act *= (batch.kind == Kind.ACT)[..., None]
     read_obs = model.loss(batch, WorldModelLogits(action=obs, local=local))
@@ -695,8 +608,6 @@ def test_each_job_is_scored_against_its_next_frame() -> None:
     model = _tiny_world_model()
     batch = _batch()
     action = torch.zeros(*batch.kind.shape, 43)
-    # A terminal job has no next frame; its oracle names its current frame, which
-    # scores nonzero only if the model wrongly scores a terminal job's frame.
     frames = torch.where(batch.job_next >= 0, batch.job_next, batch.job_memory)
     assert bool(((batch.job_next < 0) & (batch.job_memory > 0)).any())
     following = _oracle_local(batch, frames=frames)
@@ -717,7 +628,6 @@ def test_reward_and_done_are_scored_on_act_jobs_only() -> None:
     start = batch.job_is_start
     assert bool(start.any())
     assert bool((~start).any())
-    # Rolling a prefix slot moves its spike off the target, onto another allowed ID.
     starts_wrong, acts_wrong = local.clone(), local.clone()
     starts_wrong[start, :2] = local[start, :2].roll(1, dims=-1)
     acts_wrong[~start, :2] = local[~start, :2].roll(1, dims=-1)
@@ -733,13 +643,10 @@ def test_start_jobs_read_the_null_memory_not_a_frame() -> None:
     model = _tiny_world_model().eval()
     batch = _batch()
     start = batch.job_is_start
-    # Reversing the frame order changes every frame, including frame 0, which a
-    # null job's clamped index would otherwise gather.
     changed = _replace(batch, cells=batch.cells.flip(0), aux=batch.aux.flip(0))
     with torch.no_grad():
         base = model.logits(batch)
         moved = model.logits(changed)
-    # Positions 0-2 read only c, reward, and done; later ones read next-frame slots.
     torch.testing.assert_close(moved.local[start, :3], base.local[start, :3])
     assert not torch.allclose(moved.local[~start, :3], base.local[~start, :3])
 
@@ -755,7 +662,6 @@ def test_start_jobs_are_fed_reward_zero_and_done_false() -> None:
     with torch.no_grad():
         base = model.logits(batch)
         ignored = model.logits(_replace(batch, job_reward=reward, job_done=done))
-        # The same jobs flagged as act jobs read their stored reward 0, done false.
         unflagged = model.logits(_replace(batch, job_is_start=torch.zeros_like(start)))
         reward[~start] += 1
         live = model.logits(_replace(batch, job_reward=reward))
@@ -793,7 +699,7 @@ def test_other_segments_never_change_a_segments_logits() -> None:
 def test_packed_segment_scores_like_the_segment_alone() -> None:
     model = _tiny_world_model().eval()
     packed = _batch()
-    segment = _segment(4, frames=5, starts=True, terminal=False, seed=2)
+    segment = random_segment(small_schema(), 4, starts=True, terminal=False, seed=2)
     alone = pack_windows([[segment]], t_g=7, s_max=1)
     mine = packed.segment == 1
     mine[1] = False
@@ -834,7 +740,7 @@ def test_a_decoder_block_is_placed_and_traces() -> None:
 
 def test_the_frame_encoder_is_placed_and_traces() -> None:
     config = FrameEncoder.Config(channels_in=16, num_slots=3)
-    _tiny_local(config.stack)
+    shrink_local(config.stack, layers=1)
     slots = torch.randn(2, 3, 16, requires_grad=True)
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
@@ -844,7 +750,7 @@ def test_the_frame_encoder_is_placed_and_traces() -> None:
 
 def test_the_local_decoder_is_placed_and_traces() -> None:
     config = LocalDecoder.Config(channels_in=16, num_slots=3)
-    _tiny_local(config.stack)
+    shrink_local(config.stack, layers=1)
     x = torch.randn(2, 3, 16, requires_grad=True)
     memory = torch.randn(2, 5, 16, requires_grad=True)
     module = config.make()
@@ -861,7 +767,7 @@ def test_the_local_decoder_is_placed_and_traces() -> None:
 def test_the_global_stack_attention_and_encoder_block_are_placed_and_trace() -> None:
     """Each class the models only hold as a child, on its own."""
     stack = GlobalTransformer.Config()
-    _tiny_global(stack, layers=1)
+    shrink_global(stack, layers=1)
     attention = _first_block(stack.copy_tree().finalize()).attn
     assert isinstance(attention, VarlenAttention.Config)
     x = torch.randn(2, 3, 36, requires_grad=True)
@@ -876,7 +782,7 @@ def test_the_global_stack_attention_and_encoder_block_are_placed_and_trace() -> 
         assert_forward_placed(module, x, _one_segment_per_row)
     encoder = FrameEncoder.Config()
     encoder.channels_in = 16
-    _tiny_local(encoder.stack)
+    shrink_local(encoder.stack, layers=1)
     block = _first_block(encoder.copy_tree().finalize().stack)
     assert isinstance(block, EncoderBlock.Config)
     rows = torch.randn(2, 3, 16, requires_grad=True)
@@ -912,11 +818,11 @@ def test_the_world_model_is_placed_and_traces(
     board: BoardEmbedding,
     untied: bool,
 ) -> None:
-    config = _tiny_world_model_config()
+    config = tiny_config(small_schema())
     config.embed_board = board
     if untied:
         config.output_table = Embedding.Config()
-    segment = _segment(2, frames=2, starts=True, terminal=True, seed=1)
+    segment = random_segment(small_schema(), 2, starts=True, terminal=True, seed=1)
     batch = pack_windows([[segment]], t_g=14, s_max=4)
     module = config.make()
     params = sum(p.numel() for p in module.parameters())
@@ -949,6 +855,7 @@ def test_the_default_global_block_is_the_designs_qwen3_block() -> None:
     assert isinstance(block.ffn, SwiGLU.Config)
     assert block.ffn.channels_hidden == 3_072
     assert isinstance(block.attn, VarlenAttention.Config)
+    assert block.attn.share_qk_norm is False
     assert isinstance(block.attn.rope, RoPE.Config)
     frequencies = block.attn.rope.frequencies
     assert isinstance(frequencies, HuggingFaceFrequencies.Config)
@@ -966,7 +873,7 @@ def test_the_schema_tables_are_buffers_no_checkpoint_holds() -> None:
     """They are derived from the schema, so a checkpoint saved without them loads."""
     # Built here, not copied from the module's cached model: its constructor
     # registers them.
-    module = _tiny_world_model_config().make()
+    module = tiny_config(small_schema()).make()
     tables = {"cell_offsets", "cell_index", "scalar_rows", "scalar_allowed"}
     assert tables <= {name for name, _ in module.named_buffers()}
     assert not tables & module.state_dict().keys()
@@ -990,8 +897,7 @@ def test_a_schema_of_no_fields_or_slots_has_empty_integer_tables() -> None:
 
 def test_each_action_is_scored_from_the_frame_before_it_and_nothing_else_is() -> None:
     model = _tiny_world_model()
-    # `start`, obs, act, obs, act, then padding: an unfinished episode of 2 decisions.
-    segment = _segment(2, frames=3, starts=True, terminal=False, seed=5)
+    segment = random_segment(small_schema(), 2, starts=True, terminal=False, seed=5)
     batch = pack_windows([[segment]], t_g=14, s_max=4)
     with torch.no_grad():
         _, scored = model.target_terms(batch, model.logits(batch))["action"]
@@ -1109,7 +1015,7 @@ def test_keep_attention_stores_every_fused_attention_kernels_output() -> None:
 
 
 def test_a_world_model_needs_one_local_width() -> None:
-    config = _tiny_world_model_config()
+    config = tiny_config(small_schema())
     config.decoder.channels_in = 8
     with pytest.raises(
         ValueError,
@@ -1119,7 +1025,7 @@ def test_a_world_model_needs_one_local_width() -> None:
 
 
 def test_a_world_model_refuses_a_local_prefix_it_cannot_score() -> None:
-    config = _tiny_world_model_config()
+    config = tiny_config(small_schema())
     config.schema = dataclasses.replace(config.schema, prefix_names=("reward",))
     with pytest.raises(ValueError, match=r"Unsupported local prefix \('reward',\)"):
         config.make()
@@ -1170,7 +1076,7 @@ def test_a_decoder_block_fills_only_the_widths_its_sublayers_left_unset() -> Non
 
 def test_the_global_rotary_spans_the_head_of_every_listed_block() -> None:
     config = GlobalTransformer.Config()
-    _tiny_global(config, layers=2)
+    shrink_global(config, layers=2)
     template = config.block
     assert isinstance(template, TransformerBlock.Config)
     config.block = [template, template.copy_tree()]
@@ -1218,7 +1124,7 @@ def _seeded_local_model(
     checkpoint: bool,
     keeps_attention: bool,
 ) -> WorldModel:
-    config = _tiny_world_model_config()
+    config = tiny_config(small_schema())
     assert isinstance(config.encoder, FrameEncoder.Config)
     for stack in (config.encoder.stack, config.decoder.stack):
         stack.num_layers = layers
@@ -1274,7 +1180,7 @@ def _count_call(calls: list[int], index: int, *hook_args: object) -> None:
 
 def _local_stream_model(*, cast: bool) -> WorldModel:
     """Return the tiny world model, its local streams cast under autocast or not."""
-    config = _tiny_world_model_config()
+    config = tiny_config(small_schema())
     assert isinstance(config.encoder, FrameEncoder.Config)
     stream = to_autocast_dtype if cast else None
     config.encoder.cast_stream = config.decoder.cast_stream = stream

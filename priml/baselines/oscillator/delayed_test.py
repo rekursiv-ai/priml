@@ -42,7 +42,6 @@ def test_best_affine_forecast_cannot_beat_the_zero_response() -> None:
     features = train.media.flatten(start_dim=1).double()
     target = train.label.flatten(start_dim=1).double()
     design = torch.cat((features, torch.ones(len(features), 1)), dim=1)
-    # A complete sign quartet is orthogonal to its product response.
     torch.testing.assert_close(
         design.T @ target,
         torch.zeros(design.shape[1], target.shape[1]),
@@ -118,7 +117,10 @@ def test_short_or_aliased_pulse_is_rejected(width: int) -> None:
 def test_overlapping_pulses_are_rejected() -> None:
     cfg = PairedHistory.Config()
     cfg.second.start = cfg.first.start
-    with pytest.raises(ValueError, match="overlap"):
+    with pytest.raises(
+        ValueError,
+        match=r"^The two history pulses must not overlap\.$",
+    ):
         cfg.make()
 
 

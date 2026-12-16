@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from array import array
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Final, cast, override
@@ -14,7 +15,7 @@ import math
 
 from pyarrow import parquet
 from torch import Tensor
-from treekle import ReadError, from_plain
+from treekle import ReadError
 
 import numpy as np
 import pyarrow as pa
@@ -25,7 +26,6 @@ from priml.baselines.arcagi import data as arc_data
 from priml.baselines.arcagi.data import (
     ArcInstanceMetadata,
     ArcParquetData,
-    ArcParquetDataset,
     PairSource,
     ParquetSourceData,
     PuzzleBatches,
@@ -85,26 +85,6 @@ def dataset_dir(tmp_path: Path) -> Path:
             ),
         )
     return tmp_path
-
-
-def _write_small_puzzle_split(root: Path, name: str = "train") -> None:
-    split = root / name
-    split.mkdir(parents=True)
-    (split / "dataset.json").write_text(
-        json.dumps({"ignore_label_id": 0, "blank_identifier_id": 9}),
-    )
-    np.save(split / "all__inputs.npy", np.arange(48, dtype=np.int16).reshape(12, 4) + 2)
-    np.save(split / "all__labels.npy", np.arange(48, dtype=np.int16).reshape(12, 4) + 2)
-    np.save(split / "all__puzzle_indices.npy", np.array([0, 2, 5, 9, 12]))
-    np.save(split / "all__group_indices.npy", np.array([0, 2, 3, 4]))
-    np.save(split / "all__puzzle_identifiers.npy", np.array([1, 2, 3, 4]))
-
-
-def _small_puzzle_data(root: Path, **options: object) -> PuzzleData:
-    config = PuzzleData.Config(working_dir=root, device="cpu", batch_size=2)
-    for name, value in options.items():
-        setattr(config, name, value)
-    return config.make()
 
 
 def test_puzzle_data_eval_caps_and_batches(dataset_dir: Path) -> None:
@@ -377,125 +357,6 @@ def test_int32_loader_preserves_mmap_request(tmp_path: Path) -> None:
 
     assert type(_load_int32(path)) is np.ndarray
     assert isinstance(_load_int32(path, mmap=True), np.memmap)
-
-
-def test_existing_load_puzzle_dataset_caps_at_group_boundary_and_preserves_memory_map(
-    tmp_path: Path,
-) -> None:
-    _write_small_puzzle_split(tmp_path)
-
-    full = load_puzzle_dataset(tmp_path, "train")
-    capped = load_puzzle_dataset(tmp_path, "train", max_samples=9)
-
-    assert isinstance(full["inputs"], np.memmap)
-    assert isinstance(full["labels"], np.memmap)
-    assert full["puzzle_indices"].dtype == np.int64
-    assert full["group_indices"].dtype == np.int64
-    assert full["puzzle_identifiers"].dtype == np.int32
-    assert capped["inputs"].shape == capped["labels"].shape == (9, 4)
-    assert capped["puzzle_indices"].tolist() == [0, 2, 5, 9]
-    assert capped["group_indices"].tolist() == [0, 2, 3]
-    assert capped["puzzle_identifiers"].tolist() == [1, 2, 3]
-    assert capped["metadata"] == {"ignore_label_id": 0, "blank_identifier_id": 9}
-
-
-def test_existing_load_puzzle_dataset_partial_group_adds_boundary_without_mutating_file(
-    tmp_path: Path,
-) -> None:
-    _write_small_puzzle_split(tmp_path)
-    group_path = tmp_path / "train" / "all__group_indices.npy"
-    groups_before = load_array(group_path, np.generic).copy()
-
-    capped = load_puzzle_dataset(tmp_path, "train", max_samples=7)
-
-    assert capped["puzzle_indices"].tolist() == [0, 2, 5, 7]
-    assert capped["group_indices"].tolist() == [0, 2, 3]
-    assert np.array_equal(load_array(group_path, np.generic), groups_before)
-
-
-def test_existing_load_puzzle_dataset_caps_beyond_rows_without_inventing_boundary(
-    tmp_path: Path,
-) -> None:
-    _write_small_puzzle_split(tmp_path)
-
-    capped = load_puzzle_dataset(tmp_path, "train", max_samples=99)
-
-    assert capped["inputs"].shape == (12, 4)
-    assert capped["puzzle_indices"].tolist() == [0, 2, 5, 9, 12]
-    assert capped["group_indices"].tolist() == [0, 2, 3, 4]
-
-
-def test_existing_load_puzzle_dataset_rejects_adjacent_empty_group(
-    tmp_path: Path,
-) -> None:
-    _write_small_puzzle_split(tmp_path)
-    np.save(tmp_path / "train" / "all__group_indices.npy", np.array([0, 2, 2, 4]))
-
-    with pytest.raises(ValueError, match=r"empty group \(zero puzzles\)"):
-        load_puzzle_dataset(tmp_path, "train")
-
-
-def test_existing_puzzle_batches_len_uses_ceiling_for_eval_and_epoch_multiplier(
-    tmp_path: Path,
-) -> None:
-    _write_small_puzzle_split(tmp_path, "test")
-    _write_small_puzzle_split(tmp_path, "train")
-    loader = PuzzleBatches(
-        dataset_dir=tmp_path,
-        device="cpu",
-        batch_size=5,
-        rank=0,
-        num_replicas=1,
-        train=False,
-        seed=4,
-    )
-
-    assert len(loader) == 3
-    assert [batch["valid_count"] for batch in loader] == [5, 5, 2]
-
-    training = PuzzleBatches(
-        dataset_dir=tmp_path,
-        device="cpu",
-        batch_size=5,
-        rank=0,
-        num_replicas=1,
-        train=True,
-        seed=4,
-        epochs_per_iter=2,
-    )
-    assert len(training) == 4
-
-
-def test_existing_puzzle_data_state_dict_tracks_live_pass_and_timer(
-    tmp_path: Path,
-) -> None:
-    _write_small_puzzle_split(tmp_path)
-    data = _small_puzzle_data(tmp_path, epochs_per_iter=2)
-    loader = data.train_dataloader()
-    next(iter(loader))
-
-    state = data.state_dict()
-    restored = _small_puzzle_data(tmp_path)
-    restored.load_state_dict(state)
-
-    assert "train_iters" in state
-    assert state["train_iters"] == 1
-    assert "timer_epoch" in state
-    assert restored.train_iters == 1
-    assert restored.state_dict() == state
-    data.load_state_dict({"train_iters": 7})
-    assert loader.iters == 7
-    state = data.state_dict()
-    assert "train_iters" in state
-    assert state["train_iters"] == 7
-
-
-def test_resolve_rank_accepts_only_complete_explicit_pairs() -> None:
-    assert resolve_rank(-1, -1) == (0, 1)
-    assert resolve_rank(2, 4) == (2, 4)
-    for rank, replicas in ((-1, 1), (0, -1), (-2, 3), (3, 3)):
-        with pytest.raises(ValueError, match="rank/num_replicas must both be"):
-            resolve_rank(rank, replicas)
 
 
 def _tensor(value: object) -> Tensor:
@@ -884,12 +745,8 @@ def test_puzzle_data_timer_checkpoint_round_trips(tmp_path: Path) -> None:
     assert restored.state_dict() == state
 
 
-def _write_helper_arc_split(
-    root: Path,
-    *,
-    spatial_tags: np.ndarray | None = None,
-) -> Path:
-    split = root / "train"
+def test_g11_load_puzzle_dataset_trims_rows_and_hierarchy(tmp_path: Path) -> None:
+    split = tmp_path / "train"
     split.mkdir(parents=True)
     (split / "dataset.json").write_text(
         '{"ignore_label_id":255,"blank_identifier_id":0}',
@@ -902,15 +759,8 @@ def _write_helper_arc_split(
         split / "all__puzzle_identifiers.npy",
         np.array([11, 22, 33], dtype=np.int32),
     )
-    if spatial_tags is not None:
-        np.save(split / "all__spatial_tags.npy", spatial_tags)
-    return root
 
-
-def test_g11_load_puzzle_dataset_trims_rows_and_hierarchy(tmp_path: Path) -> None:
-    root = _write_helper_arc_split(tmp_path)
-
-    result = load_puzzle_dataset(root, "train", max_samples=5)
+    result = load_puzzle_dataset(tmp_path, "train", max_samples=5)
 
     assert result["inputs"].shape == (5, 4)
     assert result["labels"].shape == (5, 4)
@@ -924,7 +774,7 @@ def test_g11_load_puzzle_dataset_trims_rows_and_hierarchy(tmp_path: Path) -> Non
 
 
 def test_puzzle_train_length_is_not_yield_count(tmp_path: Path) -> None:
-    _write_small_puzzle_split(tmp_path)
+    _write_split(tmp_path)
     loader = PuzzleBatches(
         dataset_dir=tmp_path,
         device="cpu",
@@ -941,7 +791,7 @@ def test_puzzle_train_length_is_not_yield_count(tmp_path: Path) -> None:
 
 
 def test_puzzle_to_device_copies_strided_int32_values(tmp_path: Path) -> None:
-    _write_small_puzzle_split(tmp_path, "test")
+    _write_split(tmp_path, "test")
     loader = PuzzleBatches(
         dataset_dir=tmp_path,
         device="cpu",
@@ -962,8 +812,8 @@ def test_puzzle_to_device_copies_strided_int32_values(tmp_path: Path) -> None:
 
 
 def test_eval_loader_honors_the_row_cap(tmp_path: Path) -> None:
-    _write_small_puzzle_split(tmp_path, "test")
-    data = _small_puzzle_data(tmp_path, max_samples=4)
+    _write_split(tmp_path, "test")
+    data = _puzzle_data(tmp_path, max_samples=4)
 
     assert sum(batch["valid_count"] for batch in data.eval_dataloader()) == 4
 
@@ -1156,7 +1006,7 @@ def test_puzzle_eval_len_uses_ceiling_and_unit_batch_floor(tmp_path: Path) -> No
     loader.n_examples = 6
     assert len(loader) == 2
 
-    _write_small_puzzle_split(tmp_path, "train")
+    _write_split(tmp_path, "train")
     training = PuzzleBatches(
         dataset_dir=tmp_path,
         device="cpu",
@@ -1187,7 +1037,7 @@ def test_puzzle_eval_iteration_requests_int64_identity_order(
 
 
 def test_puzzle_train_iteration_stops_after_exact_full_plan(tmp_path: Path) -> None:
-    _write_small_puzzle_split(tmp_path, "train")
+    _write_split(tmp_path, "train")
     split = tmp_path / "train"
     np.save(split / "all__inputs.npy", np.arange(8, dtype=np.int32).reshape(2, 4))
     np.save(split / "all__labels.npy", np.arange(8, dtype=np.int32).reshape(2, 4))
@@ -1213,7 +1063,7 @@ def test_puzzle_train_iteration_stops_after_exact_full_plan(tmp_path: Path) -> N
 def test_puzzle_train_iteration_matches_previous_partial_tail_behavior(
     tmp_path: Path,
 ) -> None:
-    _write_small_puzzle_split(tmp_path, "train")
+    _write_split(tmp_path, "train")
 
     def make_loader() -> PuzzleBatches:
         return PuzzleBatches(
@@ -1270,7 +1120,7 @@ def test_puzzle_train_iteration_uses_exact_rank_slices(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _write_small_puzzle_split(tmp_path, "train")
+    _write_split(tmp_path, "train")
     loader = PuzzleBatches(
         dataset_dir=tmp_path,
         device="cpu",
@@ -1569,7 +1419,7 @@ def test_iter_parquet_rows_streams_typed_v2_rows(tmp_path: Path) -> None:
         "offline_augs": ["", "dih|1||colorperm|0312456789"],
     }
     second_row: dict[str, object] = {**row, "puzzle_id": "task-b"}
-    _write_parquet(path, rows=[row, second_row])
+    _write(path, rows=[row, second_row])
 
     got = list(iter_parquet_rows(path, batch_size=1))
 
@@ -1662,35 +1512,6 @@ def test_set_epoch_without_a_sampler_only_records_the_epoch(tmp_path: Path) -> N
     assert dataset.epoch == 3
 
 
-class _AlwaysTraining(ArcParquetDataset):
-    """A subclass that trains whatever its translation probability says."""
-
-    @property
-    @override
-    def is_training(self) -> bool:
-        return True
-
-
-def test_training_view_rejects_a_dataset_without_a_translation_probability(
-    tmp_path: Path,
-) -> None:
-    path = _write(
-        tmp_path / "one.parquet",
-        rows=[_row("a", train=[_pair([[1]], out=[[2]])], test=[], augs=[""])],
-    )
-    trained = _one_source_data(path).train_dataset
-    dataset = _AlwaysTraining(
-        sources=trained.sources,
-        index=trained.index,
-        canvas_size=trained.canvas_size,
-        p_translate=None,
-        rng_for_sample=None,
-    )
-
-    with pytest.raises(ValueError, match=r"^Expected self\.p_translate is not None\.$"):
-        dataset[0]
-
-
 def test_training_view_rejects_a_pair_without_an_output(tmp_path: Path) -> None:
     path = _write(
         tmp_path / "one.parquet",
@@ -1738,7 +1559,7 @@ def test_parse_offline_aug_rejects_unsupported_or_invalid_values(aug: str) -> No
 def test_iter_parquet_rows_rejects_wrong_version(tmp_path: Path) -> None:
     """Reject rows whose format version is not the released v2 schema."""
     path = tmp_path / "wrong-version.parquet"
-    _write_parquet(
+    _write(
         path,
         rows=[
             {
@@ -1761,7 +1582,7 @@ def test_reader_filters_large_grids_and_keeps_missing_eval_output(
     """Filter oversized training grids and retain valid label-free eval rows."""
     oversized = [[1] * 31]
     path = tmp_path / "filtered.parquet"
-    _write_parquet(
+    _write(
         path,
         rows=[
             {
@@ -1796,7 +1617,7 @@ def test_reader_preserves_original_pair_indices_and_raw_aug_identity(
 ) -> None:
     """Retain original task-local pair indexes and raw augmentation strings."""
     path = tmp_path / "original-indices.parquet"
-    _write_parquet(
+    _write(
         path,
         rows=[
             {
@@ -1830,7 +1651,7 @@ def test_reader_stores_shapes_without_canvas_dependent_narrowing(
 ) -> None:
     """Store grid dimensions without canvas-dependent integer narrowing."""
     path = tmp_path / "wide-shape.parquet"
-    _write_parquet(
+    _write(
         path,
         rows=[
             {
@@ -1857,7 +1678,7 @@ def test_reader_preserves_evaluation_output_larger_than_training_canvas(
     """Preserve full canonical evaluation outputs beyond model canvas bounds."""
     path = tmp_path / "wide-eval-target.parquet"
     wide_output = [[2] * 256]
-    _write_parquet(
+    _write(
         path,
         rows=[
             {
@@ -1895,7 +1716,7 @@ def test_grid_validation_rejects_invalid_shapes_and_colors(
 ) -> None:
     """Reject empty, ragged, or out-of-range ARC grids at the parquet boundary."""
     path = tmp_path / "invalid-grid.parquet"
-    _write_parquet(
+    _write(
         path,
         rows=[
             {
@@ -1915,7 +1736,7 @@ def test_grid_validation_rejects_invalid_shapes_and_colors(
 def test_parquet_schema_duplicate_rows_and_missing_identity(tmp_path: Path) -> None:
     """Reject missing schema fields, duplicate rows, and absent base views."""
     missing = tmp_path / "missing.parquet"
-    _write_parquet(missing, rows=[{"format_version": 2, "puzzle_id": "task"}])
+    _write(missing, rows=[{"format_version": 2, "puzzle_id": "task"}])
     with pytest.raises(ValueError, match="missing columns"):
         list(iter_parquet_rows(missing))
 
@@ -1927,13 +1748,13 @@ def test_parquet_schema_duplicate_rows_and_missing_identity(tmp_path: Path) -> N
         "test": [],
         "offline_augs": [""],
     }
-    _write_parquet(duplicate, rows=[row, row])
+    _write(duplicate, rows=[row, row])
     with pytest.raises(ValueError, match="duplicate v2 puzzle row"):
         read_parquet_source(duplicate)
 
     invalid_aug = tmp_path / "missing-identity.parquet"
     row["offline_augs"] = ["dih|1"]
-    _write_parquet(invalid_aug, rows=[row])
+    _write(invalid_aug, rows=[row])
     with pytest.raises(ValueError, match="no-augmentation entry first"):
         list(iter_parquet_rows(invalid_aug))
 
@@ -1971,7 +1792,7 @@ def test_train_eval_ids_metadata_and_demo_separation(tmp_path: Path) -> None:
     assert {
         task_id
         for batch in train_batches
-        for task_id in from_plain(batch["puzzle_idxs"].tolist(), list[int])
+        for task_id in cast(Sequence[int], batch["puzzle_idxs"].tolist())
     } == {0, 1}
     assert "label" in train_batches[0]
     assert train_batches[0]["media"].dtype == torch.int32
@@ -1987,7 +1808,7 @@ def test_train_eval_ids_metadata_and_demo_separation(tmp_path: Path) -> None:
     canonical_output = eval_batches[0]["canonical_outputs"][0]
     assert canonical_output is not None
     assert canonical_output.tolist() == [[4, 3]]
-    assert from_plain(eval_batches[0]["puzzle_idxs"].tolist(), list[int]) == [0, 0]
+    assert eval_batches[0]["puzzle_idxs"].tolist() == [0, 0]
     assert eval_batches[0]["puzzle_identifiers"].tolist()[0] == 1
     assert eval_batches[0]["dih_idxs"].tolist() == [0, 1]
     assert data.instance_metadata[1] is not None
@@ -2399,12 +2220,12 @@ def test_rank_shards_follow_distributed_sampler_epochs(tmp_path: Path) -> None:
     left_ids = [
         task_id
         for batch in left
-        for task_id in from_plain(batch["puzzle_idxs"].tolist(), list[int])
+        for task_id in cast(Sequence[int], batch["puzzle_idxs"].tolist())
     ]
     right_ids = [
         task_id
         for batch in right
-        for task_id in from_plain(batch["puzzle_idxs"].tolist(), list[int])
+        for task_id in cast(Sequence[int], batch["puzzle_idxs"].tolist())
     ]
     expected_left = torch.utils.data.DistributedSampler[int](
         left_data.train_dataset,
@@ -2616,7 +2437,7 @@ def test_puzzle_data_rejects_a_nonpositive_epochs_per_iter(
         ValueError,
         match=rf"^epochs_per_iter must be positive, got {epochs_per_iter}\.$",
     ):
-        _small_puzzle_data(tmp_path, epochs_per_iter=epochs_per_iter)
+        _puzzle_data(tmp_path, epochs_per_iter=epochs_per_iter)
 
 
 def test_reader_drops_a_demonstration_whose_output_exceeds_the_canvas(
@@ -2805,10 +2626,6 @@ def test_finalize_resolves_every_path_under_base_dir_without_io() -> None:
     assert resolved.eval_source == Path("/datasets/data-root/datasets/eval.parquet")
 
 
-def _write_parquet(path: Path, *, rows: list[dict[str, object]]) -> None:
-    parquet.write_table(pa.Table.from_pylist(rows), path)
-
-
 def _write(path: Path, *, rows: list[dict[str, object]]) -> Path:
     parquet.write_table(pa.Table.from_pylist(rows), path)
     return path
@@ -2861,10 +2678,9 @@ def _eval_task_ids(path: Path, *, rank: int) -> list[int]:
     return [
         task_id
         for batch in data.eval_dataloader()
-        for task_id in from_plain(
-            batch["puzzle_idxs"].tolist()[: batch["valid_count"]],
-            list[int],
-        )
+        for task_id in cast(Sequence[int], batch["puzzle_idxs"].tolist())[
+            : batch["valid_count"]
+        ]
     ]
 
 

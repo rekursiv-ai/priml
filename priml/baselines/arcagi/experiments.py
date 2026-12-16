@@ -285,13 +285,11 @@ class CharmTrainLoop(TrainLoop):
                 self.dataset.canvas_size,
                 self.dataset.canvas_size,
             )
-            for metric in self.metrics_eval.values():
-                if isinstance(metric, ParquetPassK.Config):
-                    metric.canvas_size = self.dataset.canvas_size
             if self.dataset.base_dir is None:
                 self.dataset.base_dir = self.base_dir
             for metric in self.metrics_eval.values():
                 if isinstance(metric, ParquetPassK.Config):
+                    metric.canvas_size = self.dataset.canvas_size
                     metric.base_dir = self.dataset.base_dir
                     metric.eval_source = self.dataset.eval_source
             return super().finalize()
@@ -799,12 +797,11 @@ def exp009() -> CharmTrainLoop.Config:
       TBD; this native recipe has not completed its replicated run.
 
     """
-    cfg = CharmTrainLoop.Config().update(exp003(), skip_missing=True)
+    cfg = CharmTrainLoop.Config().update(exp003())
     cfg.experiment_name = "exp009"
     cfg.model_torch_seed = torch.manual_seed
     cfg.mesh_dim_data_seed = None
     cfg.dataset = ArcParquetData.Config()
-    cfg.global_batch_size = 768
     runtime = cast(MultiProcess.Config, cfg.runtime)
     runtime.mesh_topology = {"dp": 8, "pp": 1, "tp": 1}
 
@@ -815,12 +812,10 @@ def exp009() -> CharmTrainLoop.Config:
         PairSource.Config(
             path=f"{source_root}/arc1_training_aug1000.parquet",
             pair_selection="both",
-            multiplicity=1,
         ),
         PairSource.Config(
             path=f"{source_root}/rearc_aug100.parquet",
             pair_selection="both",
-            multiplicity=1,
         ),
         PairSource.Config(
             path=f"{source_root}/concept_aug1000.parquet",
@@ -829,15 +824,10 @@ def exp009() -> CharmTrainLoop.Config:
         ),
         PairSource.Config(
             path=f"{source_root}/arc1_eval_aug1000.parquet",
-            pair_selection="train",
             multiplicity=2,
         ),
     ]
     cfg.dataset.eval_source = f"{source_root}/arc1_eval_aug1000.parquet"
-    cfg.dataset.canvas_size = 30
-    cfg.dataset.num_workers = 4
-    cfg.dataset.seed = 0
-    cfg.dataset.p_translate = 0.8
     cfg.dataset.num_tasks = tasks
     cfg.dataset.num_instances = rows - 1
 
@@ -854,7 +844,7 @@ def exp009() -> CharmTrainLoop.Config:
     source_rope = model.rope
     source_block = cast(TransformerBlock.Config, model.block)
     source_ffn = cast(SwiGLU.Config, source_block.ffn)
-    model.update(urm_model, skip_missing=True)
+    model.update(urm_model)
     step.model = model
     model.vocab_size = 12
     model.halt_outputs = 1
@@ -864,7 +854,6 @@ def exp009() -> CharmTrainLoop.Config:
     model.compile_core.fullgraph = False
 
     embedding = cast(GridEmbedding.Config, model.embedding)
-    embedding.grid_shape = (30, 30)
     embedding.embed_scale = 1.0
     embedding.token_table = Embedding.Config(
         init_weight=corrected_fan_in_normal,
@@ -876,23 +865,19 @@ def exp009() -> CharmTrainLoop.Config:
     attention = cast(Attention.Config, block.attn)
     attention.num_heads_kv = 8
     attention.proj_qkv = Linear.Config(
-        bias=False,
         init_weight=corrected_fan_in_normal,
         linear_fn=cast_parameters_to_input,
     )
     attention.proj_out = Linear.Config(
-        bias=False,
         init_weight=corrected_fan_in_normal,
         linear_fn=cast_parameters_to_input,
     )
-    block.attn = attention
-    ffn = source_ffn
-    ffn.channels_hidden = 1_536
-    ffn.expansion = 4.0
-    assert isinstance(ffn.middle, SequenceConv1d.Config)
-    ffn.middle.conv.groups = 1_536
-    ffn.middle.conv.init_bias = _SOURCE_DEPTHWISE_KERNEL_2_BIAS_INIT
-    block.ffn = ffn
+    source_ffn.channels_hidden = 1_536
+    source_ffn.expansion = 4.0
+    assert isinstance(source_ffn.middle, SequenceConv1d.Config)
+    source_ffn.middle.conv.groups = 1_536
+    source_ffn.middle.conv.init_bias = _SOURCE_DEPTHWISE_KERNEL_2_BIAS_INIT
+    block.ffn = source_ffn
     recurrence = cast(SingleLatentRecurrence.Config, model.recurrence)
     recurrence.slow_cycles = 1
     recurrence.fast_cycles = 12
@@ -904,7 +889,6 @@ def exp009() -> CharmTrainLoop.Config:
         num_categories=tasks,
         num_augmentations=8,
         num_slots=9,
-        channels_out=512,
     )
     prefix.residual.num_puzzles = rows
     prefix.residual.channels_out = 32
@@ -914,7 +898,6 @@ def exp009() -> CharmTrainLoop.Config:
 
     pool = cast(AtomicPool.Config, step.pool)
     pool.steps_dtype = torch.int32
-    pool.dtype = torch.bfloat16
     assert isinstance(pool.halting, HaltTraining.Config)
     pool.halting.exploration = GlobalSampledMinimum.Config(prob=0.1)
     step.pool_transition = BeforeBackwardPoolTransition.Config()
@@ -922,7 +905,6 @@ def exp009() -> CharmTrainLoop.Config:
         token_loss=StablemaxTokens.Config(
             log_normalizer=log_stablemax_via_probabilities,
         ),
-        halt_weight=0.5,
     )
     ema = cast(EMA.Config, step.ema)
     ema.update_after_step = 0
@@ -939,10 +921,7 @@ def exp009() -> CharmTrainLoop.Config:
     muon.adjust_lr_fn = adjust_lr_match_rms_adamw
     muon.momentum_update_fn = momentum_add_update
     muon.matrix_signum_fn = _SOURCE_MATRIX_SIGNUM_FN
-    optimizer.optimizers = [
-        muon,
-        AuxAdam.Config(lr=1e-4, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1),
-    ]
+    optimizer.optimizers = [muon, AuxAdam.Config()]
     optimizer.select = [rank_two, complement(rank_two)]
 
     cfg.max_steps = step.total_train_steps
@@ -951,14 +930,7 @@ def exp009() -> CharmTrainLoop.Config:
     checkpointer.save_every = 10_000
     checkpointer.keep_last_n = -1
     checkpointer.keep_every = 0
-    cfg.metrics_eval = {
-        "": ParquetPassK.Config(
-            eval_source=cfg.dataset.eval_source,
-            canvas_size=30,
-            pass_ks=(1, 2, 5, 10, 100, 1000),
-            aggregated_voting=True,
-        ),
-    }
+    cfg.metrics_eval = {"": ParquetPassK.Config()}
     tracker = cast(TrackerList.Config, cfg.tracker)
     wandb = cast(WandbTracker.Config, tracker.trackers["wandb"])
     wandb.project = "charm"
@@ -992,12 +964,10 @@ def exp010() -> CharmTrainLoop.Config:
         PairSource.Config(
             path=f"{source_root}/arc2_training_aug1000.parquet",
             pair_selection="both",
-            multiplicity=1,
         ),
         PairSource.Config(
             path=f"{source_root}/rearc2_aug100.parquet",
             pair_selection="both",
-            multiplicity=1,
         ),
         PairSource.Config(
             path=f"{source_root}/concept_aug1000.parquet",
@@ -1006,7 +976,6 @@ def exp010() -> CharmTrainLoop.Config:
         ),
         PairSource.Config(
             path=f"{source_root}/arc2_eval_aug1000.parquet",
-            pair_selection="train",
             multiplicity=2,
         ),
     ]

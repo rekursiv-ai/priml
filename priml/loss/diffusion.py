@@ -128,9 +128,9 @@ class DiffusionLoss(nn.Module):
             eps_original=eps0,
         )
         if target is None:
-            raise ValueError("Expected target is not None.")
+            raise ValueError("target_fn returned target=None.")
         if predict is None:
-            raise ValueError("Expected predict is not None.")
+            raise ValueError("target_fn returned predict=None.")
 
         loss = ((target - predict) ** 2).mean(dim=list(range(-x0.ndim + 1, 0)))
 

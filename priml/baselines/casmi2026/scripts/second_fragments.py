@@ -9,8 +9,6 @@ from typing import TYPE_CHECKING, Final, cast
 
 import tempfile
 
-from treekle import from_plain
-
 import numpy as np
 
 from priml.baselines.casmi2026.isolated import (
@@ -58,7 +56,7 @@ def prepare_second_fragments(input_path: Path, *, output: Path, version: str) ->
     chemistry = FragmentChemistry(version)
     source = parquet.ParquetFile(input_path)
     destination = validated_output_path(output, protected=[input_path])
-    destination.mkdir(parents=True, exist_ok=False)
+    destination.mkdir(parents=True)
     offsets = np.zeros(source.metadata.num_rows + 1, dtype=np.int64)
     schema = pa.schema(
         [
@@ -74,17 +72,11 @@ def prepare_second_fragments(input_path: Path, *, output: Path, version: str) ->
         parquet.ParquetWriter(destination / "graphs.parquet", schema) as writer,
     ):
         for batch in source.iter_batches(batch_size=256, columns=["smiles"]):
-            strings = cast(Sequence[str], batch.column(0).to_pylist())
             rows: list[FragmentMassRow] = []
-            for smiles in strings:
+            for smiles in cast(Sequence[str], batch.column(0).to_pylist()):
                 graph = chemistry.graph(smiles)
-                weights, bonds = (
-                    graph
-                    if graph is not None
-                    else (np.zeros(0), np.empty((0, 2), dtype=np.int64))
-                )
                 masses = (
-                    fragment_masses(weights, bonds=bonds)
+                    fragment_masses(graph[0], bonds=graph[1])
                     if graph is not None
                     else np.zeros(0)
                 )
@@ -95,32 +87,31 @@ def prepare_second_fragments(input_path: Path, *, output: Path, version: str) ->
                     {
                         "smiles": smiles,
                         "valid": graph is not None,
-                        "weights": from_plain(
-                            cast(object, weights.tolist()),
-                            list[float],
-                        ),
-                        "bonds": from_plain(
-                            cast(object, bonds.tolist()),
-                            list[list[int]],
-                        ),
+                        "weights": list(cast(Sequence[float], graph[0].tolist()))
+                        if graph is not None
+                        else [],
+                        "bonds": list(cast(Sequence[list[int]], graph[1].tolist()))
+                        if graph is not None
+                        else [],
                     },
                 )
             writer.write_table(Table.from_pylist(rows, schema=schema))
         save_stream(raw, destination / "frag_mass.npy", dtype=np.float64)
-    np.save(destination / "frag_off.npy", offsets, allow_pickle=False)
-    total = int(cast(np.int64, offsets[-1]))
-    manifest: dict[str, object] = {
-        "format_version": 1,
-        "rdkit": version,
-        "numpy": np.__version__,
-        "rows": position,
-        "masses": total,
-        "max_breaks": 2,
-        "max_bonds": 34,
-        "inputs": input_digests([input_path]),
-        "generator": source_digests((_THIS, _THIS.with_name("rdkit_backend.py"))),
-    }
-    write_manifest(destination, manifest)
+    np.save(destination / "frag_off.npy", offsets)
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "rdkit": version,
+            "numpy": np.__version__,
+            "rows": position,
+            "masses": int(cast(np.int64, offsets[-1])),
+            "max_breaks": 2,
+            "max_bonds": 34,
+            "inputs": input_digests([input_path]),
+            "generator": source_digests((_THIS, _THIS.with_name("rdkit_backend.py"))),
+        },
+    )
 
 
 def fragment_masses(
@@ -145,7 +136,7 @@ def fragment_masses(
     parent = float(weights.sum())
     if len(bonds) == 0 or len(bonds) > max_bonds:
         return np.array([parent], dtype=np.float64)
-    edges = from_plain(cast(object, bonds.tolist()), list[tuple[int, int]])
+    edges = cast(Sequence[Sequence[int]], bonds.tolist())
     result = {parent}
     cuts = chain(
         combinations(range(len(edges)), 1),
@@ -206,7 +197,7 @@ class FragmentChemistry:
 def _components(
     count: int,
     *,
-    edges: Sequence[tuple[int, int]],
+    edges: Sequence[Sequence[int]],
     removed: tuple[int, ...],
 ) -> list[list[int]]:
     neighbors: list[list[int]] = [[] for _ in range(count)]

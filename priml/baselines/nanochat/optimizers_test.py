@@ -129,7 +129,8 @@ def test_schedule_fractions_require_finite_positive_values(
     """Reject invalid denominators while constructing the update policy."""
     config = optimizers.ScheduledOptimizerUpdate.Config()
     setattr(config, field, value)
-    with pytest.raises(ValueError, match=field):
+    message = f"{field} must be finite and positive; got {value}."
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         config.make()
 
 
@@ -194,7 +195,6 @@ def test_rowwise_checkpoint_preserves_state_precision_and_next_update(
 
 def test_rmsprop_bias_correction_follows_scheduled_beta() -> None:
     """Keep FP32 scalar rounding and the source's current-beta correction."""
-    assert "BiasCorrectedRMSProp" in vars(optimizers)
     weight = torch.nn.Parameter(torch.tensor([1.0, 2.0]))
     config = optimizers.BiasCorrectedRMSProp.Config(lr=0.1, beta2=0.9)
     optimizer = config.make()([weight])
@@ -216,7 +216,6 @@ def test_rmsprop_bias_correction_follows_scheduled_beta() -> None:
 
 def test_sparse_rmsprop_keeps_idle_weights_and_advances_idle_moments() -> None:
     """Skipping an idle parameter update must not skip its moment evolution."""
-    assert "BiasCorrectedRMSProp" in vars(optimizers)
     weight = torch.nn.Parameter(torch.ones(4, 3, dtype=torch.bfloat16))
     config = optimizers.BiasCorrectedRMSProp.Config(
         lr=0.1,
@@ -248,7 +247,6 @@ def test_sparse_rmsprop_keeps_idle_weights_and_advances_idle_moments() -> None:
 
 def test_sparse_rmsprop_refuses_missing_bitmap() -> None:
     """A miswired sparse run cannot silently fall back to dense updates."""
-    assert "BiasCorrectedRMSProp" in vars(optimizers)
     weight = torch.nn.Parameter(torch.ones(2, 3))
     config = optimizers.BiasCorrectedRMSProp.Config(rowwise=True, sparse_rows=True)
     optimizer = config.make()([weight])
@@ -263,7 +261,6 @@ def test_sparse_rmsprop_refuses_missing_bitmap() -> None:
 
 def test_ffn_multiplier_changes_both_rectangular_projections() -> None:
     """The attention square and unrelated matrices keep their original rates."""
-    assert "FFNScaledNorMuon" in vars(optimizers)
     parameters = [
         torch.nn.Parameter(torch.ones(shape))
         for shape in ((4, 4), (8, 4), (4, 8), (2, 3))
@@ -286,7 +283,6 @@ def test_ffn_multiplier_changes_both_rectangular_projections() -> None:
 @pytest.mark.parametrize("progress", [0.0, 0.25, 0.5, 1.0])
 def test_weight_decay_pulse_has_open_endpoints(progress: float) -> None:
     """A rectangular pulse modifies only its open interval."""
-    assert "ScheduledOptimizerUpdate" in vars(optimizers)
     config = optimizers.ScheduledOptimizerUpdate.Config()
     config.weight_decay_pulses = (
         optimizers.WeightDecayPulse(center=0.5, half_width=0.25, multiplier=3),
@@ -297,7 +293,6 @@ def test_weight_decay_pulse_has_open_endpoints(progress: float) -> None:
 
 def test_first_weight_decay_pulse_wins_and_triangle_reaches_peak() -> None:
     """Overlapping pulses are ordered policies, not multiplied together."""
-    assert "ScheduledOptimizerUpdate" in vars(optimizers)
     config = optimizers.ScheduledOptimizerUpdate.Config()
     config.weight_decay_pulses = (
         optimizers.WeightDecayPulse(
@@ -336,11 +331,6 @@ def test_sparse_rmsprop_rejects_incompatible_tables() -> None:
     parameter.grad = torch.ones_like(parameter)
     with pytest.raises(ValueError, match="decoupled decay"):
         optimizer.step()
-
-
-def test_scheduled_update_rejects_nonpositive_warmdown() -> None:
-    with pytest.raises(ValueError, match="muon_warmdown"):
-        optimizers.ScheduledOptimizerUpdate.Config(muon_warmdown=0).make()
 
 
 def test_scheduled_update_drives_each_optimizer_family() -> None:

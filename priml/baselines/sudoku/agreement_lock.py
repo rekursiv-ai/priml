@@ -25,9 +25,10 @@ search row layout).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import field
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, Self, override
+from typing import TYPE_CHECKING, NamedTuple, Self, cast, override
 
 import logging
 import math
@@ -36,7 +37,6 @@ import time
 
 from configgle import Fig
 from torch import Tensor
-from treekle import from_plain
 
 import numpy as np
 import torch
@@ -260,7 +260,7 @@ class AgreementLockEval:
             final[survivors] = selected
         exact = (final == labels).all(dim=-1)
         n_puzzles = labels.shape[0]
-        passes = 2 * int(agree.sum()) + len(names) * int(survivors.numel())  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+        passes = 2 * int(agree.sum()) + len(names) * survivors.numel()
         metrics: dict[str, float | int | str] = {
             "eval/exact_accuracy": float(exact.float().mean()),
             "eval/n_correct": int(exact.sum()),
@@ -387,7 +387,7 @@ def _survivor_indices(
     survivors: Tensor,
 ) -> tuple[int, ...]:
     """Global test indices for the disagreement subset."""
-    positions = from_plain(survivors.tolist(), list[int])
+    positions = cast(Sequence[int], survivors.tolist())
     if base_indices:
         return tuple(base_indices[position] for position in positions)
     return tuple(positions)

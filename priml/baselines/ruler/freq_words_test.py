@@ -1,43 +1,19 @@
 from __future__ import annotations
 
-from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
 import json
 
+from priml.baselines.ruler.common_words_test import Probes, tokens
 from priml.baselines.ruler.data import PHI3_TEMPLATE, synthetic
 from priml.baselines.ruler.freq_words import FreqWords, _Coder
-from priml.baselines.ruler.generation import HfTokenizer, TokenCounter, stream
+from priml.baselines.ruler.generation import TokenCounter, stream
 from priml.baselines.ruler.metrics import string_match_all
 from priml.testing.golden import assert_text_golden, expect_golden_mismatch
 
 
 if TYPE_CHECKING:
     import pytest
-
-
-_CWD: Final[Path] = Path(__file__).resolve().parent
-
-SMOKE: Final[Path] = _CWD / "testdata" / "smoke"
-
-
-def tokens() -> TokenCounter:
-    tokenizer = HfTokenizer.Config()
-    tokenizer.path = SMOKE / "tokenizer" / "tokenizer.json"
-    return tokenizer.make()
-
-
-class Probes:
-    """The smoke tokenizer, recording each count it returns: the sizing's path."""
-
-    def __init__(self) -> None:
-        self.tokens = tokens()
-        self.counts: list[int] = []
-
-    def count(self, text: str) -> int:
-        """Count ``text``'s tokens and record the count."""
-        self.counts.append(self.tokens.count(text))
-        return self.counts[-1]
 
 
 class Scripted:
@@ -100,7 +76,6 @@ def test_a_given_vocabulary_size_is_used() -> None:
         num_samples=1,
         seed=42,
     )
-    # Ranks 2 to 4 of three words: two answers.
     assert len(samples[0]["outputs"]) == 2
 
 
@@ -158,7 +133,6 @@ def test_word_counts_follow_the_zeta_law_and_the_top_word_is_noise() -> None:
         num_words=200,
     )
     words = text.split(" ")
-    # floor(200 k^-2 / zeta(2)) for k = 1..8: 121, 30, 13, 7, 4, 3, 2, 1.
     counts = sorted((words.count(w) for w in set(words)), reverse=True)
     assert counts == [121, 30, 13, 7, 4, 3, 2, 1]
     assert words.count("...") == 121
@@ -190,8 +164,6 @@ def test_a_given_count_shrinks_only_while_the_text_exceeds_the_budget() -> None:
         num_words=200,
     )
     assert shrunk[2] == 198
-    # Each count is of the text at its word count: 200 words floor to 181,
-    # 199 and 198 to 180 (zeta law, as in the test above).
     assert counter.words == [181, 180, 180]
 
 
@@ -202,7 +174,6 @@ def test_a_count_of_one_is_given_and_zero_is_grown() -> None:
         num_words=1,
     )
     assert given[2] == 1
-    # From 32 // 6 = 5 words, one at a time while under 32 tokens, then back one.
     grown = coder(FreqWords.Config(), counter=Scripted([10, 20, 32, 40])).input_output(
         32,
         vocab_size=8,

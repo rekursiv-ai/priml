@@ -6,11 +6,14 @@ accelerator and fails when it mixes devices, as a real one would;
 module.
 :class:`OnCuda` is a host tensor that only reports CUDA, for code that must
 move a CUDA value to the host.
+:func:`save_on_accelerator` writes a checkpoint as a GPU this host lacks saves
+one, for code that must load it onto the host.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NoReturn, cast, override
 from unittest import mock
@@ -23,21 +26,28 @@ from torch import Tensor, autograd
 from torch._subclasses.fake_tensor import (
     DataDependentOutputException,
     DynamicOutputShapeException,
+    FakeTensor,
     FakeTensorDeviceMismatchError,
     FakeTensorMode,
 )
-from torch.utils._pytree import tree_map
+from torch.fx.immutable_collections import immutable_dict
+from torch.utils._pytree import tree_leaves, tree_map
 
 import torch
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Mapping, Sequence
+    from pathlib import Path
 
     from configgle import Makeable
     from torch import nn
+    from torch._ops import OpOverload
 
     import numpy as np
+
+
+_SAVED_LOCATION: ContextVar[str | None] = ContextVar("_SAVED_LOCATION", default=None)
 
 
 def assert_placed_on_accelerator[I: (Tensor, tuple[Tensor, ...])](
@@ -144,9 +154,10 @@ def fake_accelerator(subject: str) -> Generator[torch.device]:
 
     Inside, ``.cuda()``, ``.to("cuda")`` and ``device="cuda"`` give tensors
     that carry the accelerator as their device and nothing else, on any host;
-    every other tensor is a host tensor. Combining the two raises, as on a
-    real accelerator. Call the code under test as training calls it, with no
-    default device set.
+    every other tensor is a host tensor, and work on host tensors alone runs
+    for real, so a module built inside holds real weights and host values can
+    be read. Combining the two raises, as on a real accelerator. Call the code
+    under test as training calls it, with no default device set.
 
     Differentiating is refused on every host alike. The autograd engine runs
     each device's work on that device's own thread: with no GPU it refuses a
@@ -196,8 +207,7 @@ def fake_accelerator(subject: str) -> Generator[torch.device]:
                 operation="torch.autograd",
             ) from error
         except RuntimeError as error:
-            # Torch's fake convolution raises its mismatch as a plain RuntimeError.
-            if str(error).startswith("Expected all tensors to be on the same device"):
+            if "same device" in str(error):
                 raise MixedDeviceError(
                     f"{subject} mixes devices at {_location(error)}: {error}",
                 ) from error
@@ -285,6 +295,28 @@ class OnCuda(Tensor):
         )
 
 
+def save_on_accelerator(state: object, path: Path) -> None:
+    """Save host ``state`` to ``path`` as if it lived on a GPU this host lacks.
+
+    Every storage is tagged with the first CUDA index past the host's devices
+    (``cuda:0`` on a host without CUDA), through torch's own serialization
+    registry. Loading it without ``map_location`` then raises on every host, as
+    a GPU-trained checkpoint does on a host without one; mapping it to the host
+    reads ``state`` back.
+
+    Args:
+      state: What ``torch.save`` writes; its host tensors are tagged.
+      path: Where the checkpoint is written.
+
+    """
+    torch.serialization.register_package(0, _saved_location, _keep_default_restore)
+    token = _SAVED_LOCATION.set(f"cuda:{torch.cuda.device_count()}")
+    try:
+        torch.save(state, path)
+    finally:
+        _SAVED_LOCATION.reset(token)
+
+
 class _HostOnlyFakeMode(FakeTensorMode):
     """A fake-tensor mode that never reaches a real device, whatever the host has.
 
@@ -292,13 +324,70 @@ class _HostOnlyFakeMode(FakeTensorMode):
     a host with a GPU it moves one-element constants to the real device and
     reads them back. A forward that branches on such a value would pass there
     and be refused on a host without one, and the test process would open a
-    CUDA context.
+    CUDA context. Torch guards only ``_to_copy`` that way, so ``to``, which
+    inference mode leaves undecomposed, is decomposed into it here.
+
+    An operation that touches the accelerator neither through an input nor
+    through a device it names runs for real: a host tensor holds data on a
+    real accelerator, so code may build modules and read values there.
+
+    Torch's fake kernels for indexing accept device mixes that ATen refuses on a
+    real accelerator, so the mode checks them before dispatch, with ATen's rule
+    and wording.
     """
 
     @property
     @override
     def avoid_device_init(self) -> bool:
         return True
+
+    @override
+    def __torch_dispatch__(
+        self,
+        func: OpOverload,
+        types: Sequence[type],
+        args: Sequence[object] = (),
+        kwargs: Mapping[str, object] = immutable_dict(),
+    ) -> object:
+        aten = torch.ops.aten
+        if func.overloadpacket is aten.to:
+            with self:
+                return cast(object, func.decompose(*args, **kwargs))
+        if func in (aten.index.Tensor, aten.index_put.default, aten.index_put_.default):
+            _check_index_devices(args, kwargs)
+        if _on_accelerator(args, kwargs):
+            return super().__torch_dispatch__(func, types, args, kwargs)
+        return cast(object, func(*args, **kwargs))
+
+
+def _on_accelerator(args: Sequence[object], kwargs: Mapping[str, object]) -> bool:
+    """Whether an operation takes a fake tensor or names the accelerator."""
+    return any(
+        isinstance(leaf, FakeTensor)
+        or (isinstance(leaf, torch.device) and leaf.type == "cuda")
+        for leaf in tree_leaves((args, kwargs))
+    )
+
+
+def _check_index_devices(args: Sequence[object], kwargs: Mapping[str, object]) -> None:
+    """Refuse what ATen refuses: a read's index on another accelerator, a write's values."""
+    named = {**dict(zip(("self", "indices", "values"), args, strict=False)), **kwargs}
+    indexed = cast(Tensor, named["self"])
+    if "values" in named:
+        values = cast(Tensor, named["values"])
+        if values.ndim and values.device != indexed.device:
+            raise RuntimeError(
+                "Expected all tensors to be on the same device, but found at least "
+                f"two devices, {indexed.device} and {values.device}!",
+            )
+        return
+    host = torch.device("cpu")
+    for index in cast(list[Tensor | None], named["indices"]):
+        if index is not None and index.device not in (host, indexed.device):
+            raise RuntimeError(
+                "indices should be either on cpu or on the same device as the "
+                f"indexed tensor ({indexed.device})",
+            )
 
 
 class _DifferentiatedError(Exception):
@@ -308,6 +397,15 @@ class _DifferentiatedError(Exception):
 def _refuse_to_differentiate(*args: object, **kwargs: object) -> NoReturn:
     del args, kwargs
     raise _DifferentiatedError
+
+
+def _saved_location(storage: object) -> str | None:
+    del storage
+    return _SAVED_LOCATION.get()
+
+
+def _keep_default_restore(storage: object, location: str) -> None:
+    del storage, location
 
 
 def _location(error: BaseException) -> str:

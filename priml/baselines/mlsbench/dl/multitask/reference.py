@@ -306,7 +306,7 @@ def draws_record(names: Iterable[str]) -> dict[str, Tensor]:
     for name in names:
         factory = COMBINATIONS[name]
         with reference.seeded(reference.SEED), host_agnostic_numerics():
-            _ = full_step(factory)
+            full_step(factory)
             record[f"draws/{name}"] = rng_fingerprint()
     return record
 
@@ -382,7 +382,7 @@ def lockstep_run(
         spy = step.mtl_loss = CombinationSpy(inner, before_first=None)
         for index in range(reference.STEPS):
             step.timer_epoch.global_count = index
-            _ = step.train_step(
+            step.train_step(
                 media=reference.fixed_media(index),
                 label=reference.fixed_label(index),
                 label_coarse=coarse_label(index),

@@ -20,6 +20,7 @@ from priml.baselines.convextok.testing import (
     fixture_program,
     input_program,
     npz,
+    pdlp_program,
 )
 
 
@@ -34,6 +35,27 @@ def test_fixture_program_is_the_program_the_presolve_golden_reduced() -> None:
         assert_reduced_like(presolve(program, _CPU), golden)
     assert program.num_rows == len(program.row_lower)
     assert program.num_columns == len(program.objective)
+
+
+def test_pdlp_program_reads_the_built_and_the_presolved_program() -> None:
+    built, presolved = pdlp_program(0), pdlp_program(2)
+    assert presolved.num_columns < built.num_columns
+    with npz(TESTDATA / "pdlp_program.npz") as golden:
+        for prefix, program in (("original", built), ("presolved", presolved)):
+            for key, got in (
+                ("crow_indices", program.crow_indices),
+                ("col_indices", program.col_indices),
+                ("values", program.values),
+                ("row_lower", program.row_lower),
+                ("row_upper", program.row_upper),
+                ("objective", program.objective),
+                ("lower", program.lower),
+                ("upper", program.upper),
+            ):
+                assert np.array_equal(got.numpy(), golden[f"{prefix}_{key}"]), key
+            assert program.objective_offset == float(
+                golden[f"{prefix}_objective_offset"],
+            )
 
 
 @pytest.mark.parametrize(

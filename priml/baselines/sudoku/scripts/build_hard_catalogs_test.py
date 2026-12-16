@@ -95,7 +95,6 @@ def test_catalog_text_skips_comments_and_repeats() -> None:
 def test_enumeration_classifies_proper_improper_and_unsatisfiable() -> None:
     proper = enumerate_completions(parse_puzzle_line(PUZZLE_A))
     assert (proper.status, proper.grid) == ("proper", parse_puzzle_line(SOLVED))
-    # Blanking every 1 and 2 admits the 1<->2 digit swap: two completions.
     improper = parse_puzzle_line("".join("." if c in "12" else c for c in SOLVED))
     assert enumerate_completions(improper).status == "improper"
     contradiction = parse_puzzle_line("11" + "." * 79)
@@ -340,8 +339,6 @@ def test_invalid_catalogs_raise(tmp_path: Path) -> None:
 
 
 def test_duplicated_zip_line_surfaces_as_the_unique_count_error(tmp_path: Path) -> None:
-    # A duplicated mirror line drops at parse, so the count check fires; its
-    # message must name the dedup instead of implying the source shrank.
     with pytest.raises(ValueError, match="parsed 2 unique puzzles"):
         build_dataset(
             tmp_path / "dataset",
@@ -383,14 +380,11 @@ def test_download_pins_the_archive_digest(monkeypatch: pytest.MonkeyPatch) -> No
     )
     archive = build_hard_catalogs.download_tdoku_archive()
     assert archive.read("data/tiny").decode() == f"{PUZZLE_A}\n"
-    # Pinned to a commit, never a moving branch.
     assert opened == [build_hard_catalogs.TDOKU_DATA_URL] * 2
     assert "/a05701253ed175e2859063dec3cf01a7f5b9c6a7/" in opened[0]
 
 
 def test_enumeration_reports_a_cell_with_no_candidates_unsatisfiable() -> None:
-    # Row 0 holds 1..8 and column 8 holds a 9: no given conflicts, but the
-    # last cell of row 0 has no candidate left.
     stuck = parse_puzzle_line("12345678." + "." * 8 + "9" + "." * 63)
     assert enumerate_completions(stuck).status == "unsatisfiable"
 
@@ -404,8 +398,6 @@ def test_enumeration_refuses_a_completion_the_validator_rejects(
 
 
 def test_validator_rejects_a_negative_puzzle_token() -> None:
-    # A token above 10 also fails the givens check; only a negative one
-    # reaches the range check alone.
     solution = parse_puzzle_line(SOLVED)
     assert not is_valid_completion(solution, (-1, *solution[1:]))
 

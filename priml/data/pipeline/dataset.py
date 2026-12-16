@@ -203,7 +203,7 @@ class DataPipeline:
 def _passthrough_collate(batch: list[dict[str, object]]) -> dict[str, object]:
     """Pipeline pre-batches, just extract from DataLoader wrapper."""
     if len(batch) != 1:
-        raise ValueError("Expected len(batch) == 1.")
+        raise ValueError(f"DataPipeline needs batch_size 1, not {len(batch)}.")
     return batch[0]
 
 

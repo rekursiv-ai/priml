@@ -28,7 +28,6 @@ def test_each_arm_takes_the_fewest_whole_shards_of_its_own_for_its_share(
         seed=0,
     )
     assert list(selection) == [(s, a) for s in (TRAIN, VALIDATION) for a in range(4)]
-    # Validation holds 1/19 of each arm's training share, rounded up.
     targets = [70, 10, 10, 10, 4, 1, 1, 1]
     for ((split, arm), entries), target in zip(selection.items(), targets, strict=True):
         own = {
@@ -88,8 +87,6 @@ def test_a_workers_early_shards_of_short_episodes_are_not_favoured(
         assert len(taken) == 100
         episodes = sum(line.episodes for line in taken)
         mean = sum(line.decisions for line in taken) / episodes
-        # The population's mean episode: 200 shards of size over 20,100 episodes.
-        # A worker's first 100 shards would give 100 * size / 15,050.
         assert mean == pytest.approx(200 * size / 20_100, rel=0.15)
 
 
@@ -126,8 +123,6 @@ def test_without_a_decision_count_every_published_shard_is_taken(
         shares=(1, 1, 1, 0),
         seed=0,
     )
-    # Every shard of arms 0-2 in both splits, however they compare with 1/19,
-    # and none of arm 3's.
     assert [len(entries) for entries in selection.values()] == [5, 3, 3, 0, 2, 2, 1, 0]
     assert sum(line.decisions for _, line in selection[VALIDATION, 1]) == 11
 

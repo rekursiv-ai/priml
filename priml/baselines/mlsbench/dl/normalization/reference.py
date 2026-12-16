@@ -182,9 +182,6 @@ def lockstep_run(
         a fixed probe in evaluation mode afterwards.
 
     """
-    losses: list[Tensor] = []
-    logits: list[Tensor] = []
-    probes: list[Tensor] = []
     with reference.seeded(reference.SEED), host_agnostic_numerics():
         step = reference.tiny_step(
             factory,
@@ -192,26 +189,8 @@ def lockstep_run(
             classes=reference.CLASSES,
             epochs=reference.EPOCHS,
         )
-        for index in range(reference.STEPS):
-            step.timer_epoch.global_count = index
-            result = step.train_step(
-                media=reference.fixed_media(index),
-                label=reference.fixed_label(index),
-            )
-            losses.append(result["loss"])
-            logits.append(result["model"])
-            probe = step.call_eval(media=reference.fixed_media(reference.STEPS))
-            assert isinstance(probe, Tensor)
-            probes.append(probe)
-            if states is not None:
-                states.append(
-                    {k: v.clone() for k, v in step.model.state_dict().items()},
-                )
-    return {
-        f"{prefix}loss": torch.stack(losses),
-        f"{prefix}logits": torch.stack(logits),
-        f"{prefix}probe": torch.stack(probes),
-    }
+        record = reference.train_updates(step, states=states)
+    return {f"{prefix}{k}": v for k, v in record.items()}
 
 
 def settings_record() -> dict[str, Tensor]:

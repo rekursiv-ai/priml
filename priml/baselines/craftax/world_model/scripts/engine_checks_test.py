@@ -54,7 +54,6 @@ def test_the_engine_scores_a_segment_as_the_training_forward_does(
 ) -> None:
     results = engine_checks.check_teacher_forced(checked, tolerance=2e-3)
     fp32 = from_plain(results["1_teacher_forced_fp32"], dict[str, object])
-    # A start job and one act job per decision.
     assert fp32["jobs"] == 3
     assert fp32["passed"] is True
     bf16 = from_plain(
@@ -138,7 +137,6 @@ def test_run_checks_runs_the_five_in_order_and_passes_if_each_does(
     ):
         monkeypatch.setattr(engine_checks, attribute, partial(check, name))
     results = engine_checks.run_checks(checked, tolerance=2e-3, draws=9)
-    # The judged checks take the float32 forms, the sampling ones the sampler.
     assert ran == [
         ("1_teacher", checked),
         ("2_prefill", checked),
@@ -213,11 +211,9 @@ def test_main_runs_the_checks_on_the_runs_models_and_the_corpus_segment(
     ((given, tolerance, draws),) = ran
     assert (tolerance, draws, given.t_max) == (2e-3, 200, 32)
     assert given.sdpa is given.trained is model
-    # The sampler is its own bfloat16 copy: the float32 forms stay as loaded.
     assert given.sampler is not model
     assert next(given.sampler.parameters()).dtype == torch.bfloat16
     assert next(model.parameters()).dtype == torch.float32
-    # The first validation episode long enough: episode 8, its first 4 decisions.
     assert given.segment.actions.tolist() == [8] * 4
     results = json_loads(output.read_text(), dict[str, object])
     assert list(results) == [
@@ -237,12 +233,9 @@ def test_the_segment_is_the_first_long_enough_validation_episode(
 ) -> None:
     corpus = _corpus(tmp_path, origin=origin)
     segment = engine_checks.real_segment(corpus, decisions=7)
-    # Episode 8 has 10 decisions, episode 9 has 11, and the training episode of
-    # 12 is never read.
     assert len(segment.actions) == 7
     assert len(segment.cells) == 8
     assert int(segment.actions[0]) == 8
-    # A branch's first decision continues its parent's episode.
     assert segment.starts_episode == (not origin)
     with pytest.raises(ValueError, match="long enough"):
         engine_checks.real_segment(corpus, decisions=10)

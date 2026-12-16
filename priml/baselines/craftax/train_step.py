@@ -635,7 +635,7 @@ class AgentWindows:
         for offset in self.offsets:
             # None, not zeros: the backward then hands each weight its gradient
             # as computed, with no add onto a zeroed buffer.
-            step.optimizer.zero_grad(set_to_none=True)
+            step.optimizer.zero_grad()
             minibatch = rollout.minibatch(offset, self.rows)
             if step.joint is None:
                 losses, auxiliary_loss = learn_minibatch(
@@ -874,11 +874,6 @@ def _trained_masters(model: Policy, step: dict[str, object]) -> dict[str, Tensor
     }
 
 
-def _fused_muon() -> Makeable[Callable[..., torch.optim.Optimizer]]:
-    """Return :class:`FusedMuon` at PufferLib's ``default.ini`` values."""
-    return FusedMuon.Config()
-
-
 def _triton_policy() -> MinGRUPolicy.Config:
     """Return the policy config with the Triton scan, the production choice."""
     config = MinGRUPolicy.Config()
@@ -914,10 +909,11 @@ class CraftaxTrainStep:
         """The learner's policy; the rollout runs a copy of its weights."""
 
         optimizer: Makeable[Callable[..., torch.optim.Optimizer]] = field(
-            default_factory=_fused_muon,
+            default_factory=FusedMuon.Config,
         )
         """Builds the optimizer from the policy's ``parameters()``, in their
-        order. Each group's ``lr`` is the schedule's base; the step replaces it
+        order; :class:`FusedMuon` at PufferLib's ``default.ini`` values unless
+        set. Each group's ``lr`` is the schedule's base; the step replaces it
         with a device tensor refilled every epoch, so a captured learner graph
         reads the rate live."""
 

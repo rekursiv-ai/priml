@@ -52,16 +52,15 @@ another order.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, cast, override
 
 import copy
 
 from configgle import Fig, Makeable
 from torch import Tensor, nn
-from treekle import from_plain
 
 import torch
 
@@ -737,9 +736,9 @@ def _next_fit_decreasing(tokens: Tensor, *, width: int) -> tuple[Tensor, Tensor]
     bin_of = torch.empty_like(tokens)
     offset = torch.empty_like(tokens)
     current, used = -1, width
-    sizes = from_plain(tokens.tolist(), list[int])
+    sizes = cast(Sequence[int], tokens.tolist())
     order = torch.argsort(tokens, descending=True, stable=True)
-    for index in from_plain(order.tolist(), list[int]):
+    for index in cast(Sequence[int], order.tolist()):
         if used + sizes[index] > width:
             current, used = current + 1, 0
         bin_of[index], offset[index] = current, used
@@ -750,7 +749,7 @@ def _next_fit_decreasing(tokens: Tensor, *, width: int) -> tuple[Tensor, Tensor]
 def _split(labels: Tensor, count: int) -> list[Tensor]:
     """Return the indices of each label ``0..count - 1``, ascending within each."""
     order = torch.argsort(labels, stable=True)
-    sizes = from_plain(torch.bincount(labels, minlength=count).tolist(), list[int])
+    sizes = cast(Sequence[int], torch.bincount(labels, minlength=count).tolist())
     return list(order.split(sizes))
 
 

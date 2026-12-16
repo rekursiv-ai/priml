@@ -36,7 +36,7 @@ References:
 
 from __future__ import annotations
 
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, field
 from functools import partial
 from typing import Self, cast, override
 
@@ -187,14 +187,13 @@ class ConvNextBlock(nn.Module):
 
         mlp: MLP.Config = field(
             default_factory=lambda: MLP.Config(
-                proj_in=Linear.Config(bias=True),
+                proj_in=Linear.Config(bias=True, init_bias=None),
                 activation=functional.gelu,
-                proj_out=Linear.Config(bias=True),
+                proj_out=Linear.Config(bias=True, init_bias=None),
             ),
         )
         """``channels_in -> expansion * channels_in -> channels_in``, per cell.
-        Each projection's bias draws torch's U(+-1/sqrt(fan_in)), its fan-in
-        set from the widths."""
+        Each projection's bias draws torch's U(+-1/sqrt(fan_in))."""
 
         layer_scale: float = 1e-6
         """Every channel's gain on the MLP's output, at init."""
@@ -202,14 +201,11 @@ class ConvNextBlock(nn.Module):
         @override
         def finalize(self) -> Self:
             channels = self.channels_in
-            hidden = self.expansion * channels
             self.depthwise.channels_in = self.depthwise.channels_out = channels
             self.depthwise.groups = channels
             self.norm.channels_in = channels
             self.mlp.channels_in = channels
-            self.mlp.channels_hidden = hidden
-            self.mlp.proj_in.init_bias = FanInUniform(fan_in=channels)
-            self.mlp.proj_out.init_bias = FanInUniform(fan_in=hidden)
+            self.mlp.channels_hidden = self.expansion * channels
             return super().finalize()
 
     def __init__(self, config: Config) -> None:
@@ -290,23 +286,6 @@ class ConvNextTrunk(nn.Module):
         for block in self.blocks:
             board = block(board)
         return input + self.proj_out(board)
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class FanInUniform:
-    """Torch's default draw for a layer's bias, ``U(+-1/sqrt(fan_in))``, in place.
-
-    The bias does not carry its layer's fan-in, so the draw holds it; as a value
-    it compares and prints, where a bound ``partial`` would not compare.
-    """
-
-    fan_in: int
-    """The layer's input width."""
-
-    def __call__(self, bias: Tensor) -> None:
-        """Fill ``bias`` with the draw."""
-        bound = cast(float, self.fan_in**-0.5)
-        nn.init.uniform_(bias, -bound, bound)
 
 
 class FilmBranch(nn.Module):

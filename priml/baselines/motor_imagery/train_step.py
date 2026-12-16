@@ -9,6 +9,7 @@ from torch import Tensor
 
 import torch
 
+from priml.custom_types import TakesClosure
 from priml.train.train_step import TrainStep
 
 
@@ -63,7 +64,7 @@ class MotorImageryStep(TrainStep):
         if config.accumulate_grad_batches != 1:
             raise ValueError("The reference requires accumulate_grad_batches=1.")
         super().__init__(config, model=model)
-        if getattr(self.optimizer, "requires_closure", False):
+        if isinstance(self.optimizer, TakesClosure) and self.optimizer.requires_closure:
             raise ValueError("The reference does not support a closure optimizer.")
 
     @override

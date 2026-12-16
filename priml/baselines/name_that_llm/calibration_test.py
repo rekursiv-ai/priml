@@ -22,10 +22,8 @@ def test_smoothed_likelihood_matches_its_closed_form() -> None:
         scores=np.array([1.0, 2.0, 4.0]),
         targets=np.array([0, 1, 0.25]),
     )
-    # Zero logits give each row the gradient (1 - 2t) / 2 in its logit.
     _, gradient = objective(np.zeros(2))
     assert gradient.tolist() == [-0.5, -0.25]
-    # An offset of 1000 underflows exp(-1000): each row costs 1000 t.
     loss, gradient = objective(np.array([0.0, 1000.0]))
     assert loss == 1000 * 1.25
     assert gradient.tolist() == [1 * 0 + 2 * 1 + 4 * 0.25, 1.25]
@@ -38,7 +36,6 @@ def test_sigmoid_without_updates_starts_at_the_smoothed_class_prior() -> None:
         np.sin(np.arange(7) / 3),
         targets=np.array([0, 1, 0, 0, 1, 0, 1], dtype=np.int64),
     )
-    # Four negatives and three positives: the offset starts at log((4 + 1) / (3 + 1)).
     assert (model.a_, model.b_) == (0.0, math.log(5 / 4))
 
 

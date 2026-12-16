@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
 import json
 
@@ -10,14 +9,9 @@ from treekle import ReadError
 import pytest
 
 from priml.baselines.ruler import niah
+from priml.baselines.ruler.common_words_test import Probes, Returns, tokens
 from priml.baselines.ruler.data import PHI3_TEMPLATE, synthetic
-from priml.baselines.ruler.generation import (
-    HfTokenizer,
-    RegexSentences,
-    TokenCounter,
-    first_fitting,
-    stream,
-)
+from priml.baselines.ruler.generation import RegexSentences, first_fitting, stream
 from priml.baselines.ruler.metrics import string_match_all
 from priml.baselines.ruler.niah import (
     DEPTHS,
@@ -32,46 +26,13 @@ from priml.baselines.ruler.niah import (
     Words,
     adjective_nouns,
 )
+from priml.baselines.ruler.smoke import SMOKE
 from priml.testing.golden import assert_text_golden, expect_golden_mismatch
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-
-_CWD: Final[Path] = Path(__file__).resolve().parent
-
-SMOKE: Final[Path] = _CWD / "testdata" / "smoke"
-
-
-def tokens() -> TokenCounter:
-    config = HfTokenizer.Config()
-    config.path = SMOKE / "tokenizer" / "tokenizer.json"
-    return config.make()
-
-
-class Returns:
-    """A stand-in returning one value, whatever it is called with."""
-
-    def __init__(self, value: object) -> None:
-        self.value = value
-
-    def __call__(self, *args: object, **kwargs: object) -> object:
-        del args, kwargs
-        return self.value
-
-
-class Probes:
-    """The smoke tokenizer, recording each count it returns: the search's path."""
-
-    def __init__(self) -> None:
-        self.tokens = tokens()
-        self.counts: list[int] = []
-
-    def count(self, text: str) -> int:
-        """Count ``text``'s tokens and record the count."""
-        self.counts.append(self.tokens.count(text))
-        return self.counts[-1]
+    from pathlib import Path
 
 
 def task(name: str) -> Niah.Config:
@@ -315,7 +276,6 @@ def test_an_essay_is_repeated_to_size_and_split_around_the_needles() -> None:
     config.splitter = RegexSentences.Config()
     essay = config.make()
     assert essay.incremental(10) == essay.incremental(100_000) == 500
-    # One word past two copies: a third copy is needed for its first word.
     size = 2 * len(essay.words) + 1
     text = essay.context(size, ["N1.", "N2."], rng=stream(4), distractor=str)
     assert len(text.split()) == size + 2

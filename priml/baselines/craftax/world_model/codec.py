@@ -23,12 +23,11 @@ inspects values: it maps a value outside its field's range to NaN, the float
 contract.
 """
 
+from collections.abc import Sequence
 from typing import cast
 
 import dataclasses
 import functools
-
-from treekle import from_plain
 
 import torch
 
@@ -269,7 +268,7 @@ def _reject(bad: torch.Tensor, *, obs: torch.Tensor, tables: _Tables) -> None:
     """Raise naming the first flagged value of ``obs`` by its index there."""
     where = bad.nonzero()
     if where.shape[0]:
-        index = tuple(from_plain(where[0].tolist(), list[int]))
+        index = tuple(cast(Sequence[int], where[0].tolist()))
         msg = (
             f"Observation field {tables.obs_names[index[-1]]!r} at index {index} "
             f"holds {float(obs[index])!r}, which is not the game's float32 of a "

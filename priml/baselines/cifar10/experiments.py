@@ -46,11 +46,9 @@ from priml.baselines.cifar10.model import ResNet, SpeedNet
 from priml.baselines.cifar10.train_step import Cifar10TrainStep
 from priml.math.schedules import polynomial
 from priml.metrics.topk import TopK
-from priml.model.init import dirac
 from priml.optimizers import CompositeOptimizer, Muon
 from priml.optimizers.muon import adjust_lr_conv_heuristic
 from priml.optimizers.parameter_filter import complement, excluding
-from priml.runtime import SingleProcess
 from priml.train.train_loop import TrainLoop
 
 
@@ -112,7 +110,6 @@ def exp000() -> Cifar10TrainLoop:
     cfg.experiment_name = "exp000"
 
     cfg.step.model = ResNet.Config(channels_in=3, channels_out=10)
-    cfg.dataset.batch_size = 512
 
     # Floors: a short final batch is not a whole step.
     steps_per_epoch = NUM_TRAIN_SAMPLES // cfg.dataset.batch_size
@@ -122,8 +119,6 @@ def exp000() -> Cifar10TrainLoop:
 
     topk = cfg.metrics_eval["accuracy"] = TopK.Config()
     topk.k_values = [1]
-
-    cfg.runtime = SingleProcess.Config()
     return cfg
 
 
@@ -265,7 +260,7 @@ def exp004() -> Cifar10TrainLoop:
     cfg = exp003()
     cfg.experiment_name = "exp004"
     assert isinstance(cfg.step.model, SpeedNet.Config)
-    cfg.step.model.init_conv = dirac
+    cfg.step.model.init_conv = torch.nn.init.dirac_
     return cfg
 
 

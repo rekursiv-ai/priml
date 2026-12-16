@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import (
@@ -35,7 +36,7 @@ from priml.paths import resolve_working_dir
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable
 
     from pyarrow import parquet
 
@@ -49,8 +50,6 @@ else:
 logger = logging.getLogger(__name__)
 
 
-type PackedVector = NDArray[np.uint8]
-type Logits = NDArray[np.float32]
 type Popularity = NDArray[np.float16 | np.float32 | np.float64]
 
 
@@ -107,8 +106,8 @@ class PubChemRecord:
     parsed: bool
     raw_valid: bool
     key: str | None
-    ecfp4: PackedVector
-    raw_fp: PackedVector
+    ecfp4: NDArray[np.uint8]
+    raw_fp: NDArray[np.uint8]
 
 
 class PubChemTable:
@@ -170,7 +169,7 @@ class PubChemStore:
 
     mass: NDArray[np.float64]
     offsets: NDArray[np.int64]
-    buffer: PackedVector
+    buffer: NDArray[np.uint8]
     ls: Popularity | None = None
     lp: Popularity | None = None
 
@@ -275,7 +274,7 @@ class PubChemScreen:
         self,
         molecule_id: str,
         target: float,
-        logits: Logits,
+        logits: NDArray[np.float32],
         *,
         store: PubChemStore,
         chemistry: PubChemTable,
@@ -337,9 +336,8 @@ class PubChemScreen:
         )
         if len(positions):
             popularity = np.zeros(len(smiles), np.float32)
-            use_popularity = store.ls is not None and self.config.popularity_weight > 0
-            if use_popularity:
-                if store.ls is None or store.lp is None:
+            if store.ls is not None and self.config.popularity_weight > 0:
+                if store.lp is None:
                     raise ValueError(
                         "Expected store.ls is not None and store.lp is not None.",
                     )
@@ -496,7 +494,7 @@ def first_modal_adduct(adducts: Sequence[str]) -> str:
 def molecule_logits(
     bank: MainBank,
     spectra: Sequence[SpectrumRequest],
-) -> Logits | None:
+) -> NDArray[np.float32] | None:
     """Average both source bank view populations with equal population weight.
 
     Args:
@@ -519,7 +517,7 @@ def best_pool_fz(
     pool: CandidatePool,
     *,
     target: float,
-    logits: Logits,
+    logits: NDArray[np.float32],
     ppm: float,
     fallback_ppm: float,
 ) -> float:
@@ -750,7 +748,7 @@ def _partial_rows(
     records: Sequence[PubChemRecord],
     *,
     bits: NDArray[np.int64],
-    logits: Logits,
+    logits: NDArray[np.float32],
     maximum: int,
 ) -> NDArray[np.int64]:
     selected = np.where(bits < 4096)[0]
@@ -785,8 +783,5 @@ def _key(
     return cache[index]
 
 
-def _order(values: NDArray[np.float64]) -> list[int]:
-    return from_plain(
-        cast(object, np.argsort(-values, kind="stable").tolist()),
-        list[int],
-    )
+def _order(values: NDArray[np.float64]) -> Sequence[int]:
+    return cast(Sequence[int], np.argsort(-values, kind="stable").tolist())

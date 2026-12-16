@@ -152,10 +152,6 @@ def _judge(out: Path) -> list[tuple[str, bool]]:
     return labels
 
 
-def _instances() -> list[Instance]:
-    return tiny_instances()
-
-
 def test_a_port_compared_with_itself_retrieves_identically(tmp_path: Path) -> None:
     data = _data(tmp_path / "data")
     for granularity in ("session", "turn"):
@@ -207,11 +203,13 @@ def test_judge_compared_with_itself_is_identical(tmp_path: Path) -> None:
     folder = tmp_path / "out" / "judge"
     (folder / f"{FILE}.stdout").write_text(
         '{\n    "question": 1\n}\n'
-        + "\n".join(longmemeval_parity.evaluate_qa_lines(labels, _instances())[::-1])
+        + "\n".join(
+            longmemeval_parity.evaluate_qa_lines(labels, tiny_instances())[::-1],
+        )
         + "\nSaved to x\n",
     )
     with pytest.warns(RuntimeWarning):
-        expected = longmemeval_parity.print_qa_text(labels, _instances())
+        expected = longmemeval_parity.print_qa_text(labels, tiny_instances())
     (folder / f"{FILE}.printed").write_text(expected)
     with pytest.warns(RuntimeWarning):
         summary, found = longmemeval_parity.prove_judge(tmp_path / "out", data, FILE)
@@ -230,14 +228,14 @@ def test_the_printed_texts_follow_the_reference_scripts() -> None:
         "Turn-level metrics:\n"
     )
     labels = [("q1", True), ("q2_abs", False), ("q3", True)]
-    assert sorted(longmemeval_parity.evaluate_qa_lines(labels, _instances())) == [
+    assert sorted(longmemeval_parity.evaluate_qa_lines(labels, tiny_instances())) == [
         "\tmulti-session: 0.0 (1)",
         "\tsingle-session-user: 1.0 (1)",
         "\ttemporal-reasoning: 1.0 (1)",
         "Accuracy: 0.6667",
     ]
     with pytest.warns(RuntimeWarning):
-        text = longmemeval_parity.print_qa_text(labels, _instances())
+        text = longmemeval_parity.print_qa_text(labels, tiny_instances())
     assert text.splitlines()[:3] == [
         "",
         "Evaluation results by task:",

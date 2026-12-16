@@ -19,6 +19,7 @@ and only equality between vote keys matters.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -64,7 +65,7 @@ from priml.runtime import is_rank_zero
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping
 
 
 logger = logging.getLogger(__name__)
@@ -259,12 +260,15 @@ class CanonicalPassK:
         preds_t = _uint8_rows(out[:, n_header:])
         raw_q_halt = _floats(out[:, 0].to(torch.float32))
         steps = _act_step_rows(out, k_steps)
-        puzzle_ids = from_plain(
+        puzzle_ids = cast(
+            Sequence[int],
             _integer_field(batch, "puzzle_identifiers").tolist(),
-            list[int],
         )
         spatial_tags = (
-            from_plain(_integer_field(batch, "spatial_tags").tolist(), list[list[int]])
+            cast(
+                Sequence[Sequence[int]],
+                _integer_field(batch, "spatial_tags").tolist(),
+            )
             if "spatial_tags" in batch
             else [[1, 0, 0]] * len(puzzle_ids)
         )
@@ -712,10 +716,7 @@ class ParquetPassK:
         events, _ = self._gather()
         if events is None:
             return {}
-        predictions = _merge_parquet_events(
-            events,
-            event_ids=self._effective_event_ids(events),
-        )
+        predictions = _merge_parquet_events(events)
         truth = self._ground_truth_pairs()
         if not any(pair.has_output for pairs in truth.values() for pair in pairs):
             return {}
@@ -750,7 +751,7 @@ class ParquetPassK:
     def submission(
         self,
         *,
-        submission_k: int = 100,
+        submission_k: int,
     ) -> dict[str, list[dict[str, list[list[int]]]]]:
         """Return ranked source-schema attempts in canonical task/input order.
 
@@ -766,10 +767,7 @@ class ParquetPassK:
         events, grids = self._gather()
         if events is None:
             return {}
-        predictions = _merge_parquet_events(
-            events,
-            event_ids=self._effective_event_ids(events),
-        )
+        predictions = _merge_parquet_events(events)
         submission: dict[str, list[dict[str, list[list[int]]]]] = {}
         for puzzle_name, pairs in self._ground_truth_pairs().items():
             attempts_for_task: list[dict[str, list[list[int]]]] = []
@@ -891,16 +889,6 @@ class ParquetPassK:
             self._ground_truth = ground_truth
         return self._ground_truth
 
-    def _effective_event_ids(
-        self,
-        events: Mapping[int, object] | None = None,
-    ) -> list[int]:
-        event_ids = list(self._events if events is None else events)
-        if not self.config.aggregated_voting:
-            return event_ids[-1:]
-        window = self.config.recent_window_size
-        return event_ids if window is None else event_ids[-window:]
-
     def _gather(
         self,
     ) -> tuple[
@@ -908,35 +896,21 @@ class ParquetPassK:
         dict[str, NDArray[np.uint8]],
     ]:
         local_state = self._local_state_dict()
+        current = [local_state]
         if dist.is_initialized():
             rank = dist.get_rank()
-            gathered: list[object] | None = (
-                [object() for _ in range(dist.get_world_size())] if rank == 0 else None
-            )
-            dist.gather_object(local_state, gathered, dst=0)
+            gathered: list[object] = [object() for _ in range(dist.get_world_size())]
+            dist.gather_object(local_state, gathered if rank == 0 else None, dst=0)
             if rank != 0:
                 return None, {}
-            if gathered is None:
-                raise ValueError("Expected gathered rank states is not None.")
-            rank_states = _compose_parquet_rank_states(
-                self._restored_rank_states,
-                current=cast(list[_ParquetRankState], cast(object, gathered)),
-                recent_window_size=(
-                    self.config.recent_window_size
-                    if self.config.aggregated_voting
-                    else 1
-                ),
-            )
-        else:
-            rank_states = _compose_parquet_rank_states(
-                self._restored_rank_states,
-                current=[local_state],
-                recent_window_size=(
-                    self.config.recent_window_size
-                    if self.config.aggregated_voting
-                    else 1
-                ),
-            )
+            current = cast(list[_ParquetRankState], cast(object, gathered))
+        rank_states = _compose_parquet_rank_states(
+            self._restored_rank_states,
+            current=current,
+            recent_window_size=(
+                self.config.recent_window_size if self.config.aggregated_voting else 1
+            ),
+        )
         events: dict[int, dict[tuple[str, str], list[_ArcVote]]] = {}
         grids: dict[str, NDArray[np.uint8]] = {}
         for rank_state in rank_states:
@@ -944,7 +918,7 @@ class ParquetPassK:
                 destination = events.setdefault(event_id, {})
                 for key, votes in event.items():
                     destination.setdefault(key, []).extend(
-                        _parquet_votes_from_state(votes),
+                        _ArcVote(**vote) for vote in votes
                     )
             grids.update(_parquet_grids_from_state(rank_state["prediction_grids"]))
         return events, grids
@@ -1299,13 +1273,11 @@ def _valid_count(value: object, *, batch_size: int) -> int:
 
 def _merge_parquet_events(
     events: Mapping[int, Mapping[tuple[str, str], Sequence[_ArcVote]]],
-    *,
-    event_ids: Sequence[int],
 ) -> dict[tuple[str, str], list[_ArcVote]]:
     """Merge ballots in source event, rank, then row insertion order."""
     merged: dict[tuple[str, str], list[_ArcVote]] = {}
-    for event_id in event_ids:
-        for key, votes in events[event_id].items():
+    for event in events.values():
+        for key, votes in event.items():
             merged.setdefault(key, []).extend(votes)
     return merged
 
@@ -1393,14 +1365,6 @@ def _trim_parquet_rank_state(
             if name in referenced
         },
     }
-
-
-def _parquet_votes_from_state(votes: Sequence[_ParquetVoteState]) -> list[_ArcVote]:
-    """Restore source-order votes from one checkpointed rank stream."""
-    return [
-        _ArcVote(prediction_hash=vote["prediction_hash"], confidence=vote["confidence"])
-        for vote in votes
-    ]
 
 
 def _parquet_grids_from_state(

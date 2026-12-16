@@ -15,7 +15,7 @@ import platform
 import sys
 import traceback
 
-from configgle import Fig, Makes, PartialConfig
+from configgle import Fig, InlineConfig, Makes, PartialConfig
 from treekle import json_dumps, json_loads, to_plain
 
 import numpy as np
@@ -41,7 +41,6 @@ from priml.baselines.wellbore_geology.model import (
     DepthPosterior,
     SequenceModel,
     _rename_legacy_head,
-    depth_logits,
     finalize_heads,
     mismatch_head,
     posterior_parameters,
@@ -84,9 +83,11 @@ from priml.train.profiler import PhaseTimer
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from numpy.typing import NDArray
+
+    from priml.baselines.wellbore_geology.folds import RelativeSurface
 
 
 def test_flattened_fold_settings_retain_all_native_numerics() -> None:
@@ -275,8 +276,6 @@ def test_cold_loop_startup_consumes_outer_allowance_and_expiration_closes_runtim
             budget=budget,
         )
         assert caps == [228.0]
-    # The loop is declared with what remained before its startup, and evaluates
-    # the epoch a budget cuts short.
     assert declared == [(270.0, True)]
     assert not runtime_initialized()
 
@@ -327,7 +326,6 @@ def test_particle_family_requires_a_cache_directory_or_a_prepared_cache(
     family.pf_directory = tmp_path / "pf"
     with pytest.raises(FileNotFoundError, match="not prepared"):
         train_family(family, raw=raw, output_directory=tmp_path / "unused")
-    # A manifest for this recipe, in the training split, holding no well yet.
     finalized = family.finalized()
     assert finalized.particle is not None
     particles.prepare_particles(
@@ -431,7 +429,53 @@ def test_repeated_folds_average_each_row_and_look_its_curves_up_again() -> None:
         np.testing.assert_array_equal(table.diagnostics[name], np.ones(4))
 
 
-# The EMA shadow is never read: a fold predicts with the state it selected.
+def test_a_fold_builds_unsummarized_rows_and_averages_them_over_its_curves(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _selecting(monkeypatch, None)
+    build, average = PredictionBuilder.build, PredictionBuilder.average_repeats
+    summarized: list[bool] = []
+    averaged: list[tuple[tuple[str, ...], int]] = []
+
+    def recording_build(
+        builder: PredictionBuilder,
+        prediction: NDArray[np.float32],
+        *,
+        metadata: Sequence[dict[str, object]],
+        include_target: bool,
+        prior: Mapping[str, RelativeSurface],
+        curves: Mapping[str, RawWell],
+        summarize: bool,
+    ) -> PredictionTable:
+        summarized.append(summarize)
+        return build(
+            builder,
+            prediction,
+            metadata=metadata,
+            include_target=include_target,
+            prior=prior,
+            curves=curves,
+            summarize=summarize,
+        )
+
+    def recording_average(
+        builder: PredictionBuilder,
+        tables: Sequence[PredictionTable],
+        *,
+        curves: Mapping[str, RawWell],
+        repeats: int,
+    ) -> PredictionTable:
+        averaged.append((tuple(curves), repeats))
+        return average(builder, tables, curves=curves, repeats=repeats)
+
+    monkeypatch.setattr(PredictionBuilder, "build", recording_build)
+    monkeypatch.setattr(PredictionBuilder, "average_repeats", recording_average)
+    _one_fold(tmp_path)
+    assert summarized == [False]
+    assert averaged == [(("well0", "well1", "well2", "well3"), 1)]
+
+
 def _selecting(monkeypatch: pytest.MonkeyPatch, fill: float | None) -> None:
     """Skip training; select a state of ``fill`` everywhere, or none."""
 
@@ -541,7 +585,7 @@ def test_training_without_a_held_out_loader_is_rejected(
     family.dataset_directory = dataset
     with pytest.raises(
         ValueError,
-        match=r"^Expected loop\.fold_data\.validation is not None\.$",
+        match=r"^Native OOF training requires validation observations\.$",
     ):
         train_family(family, raw=load_split(dataset / "train"), output_directory=output)
 
@@ -837,7 +881,13 @@ class SmokeModel(DepthPosterior):
         target_stats: tuple[float, float] | None = None
         """Regression center and scale; None inherits the family's."""
 
-        proj_out: Conv2d.Config = field(default_factory=depth_logits)
+        proj_out: Conv2d.Config = field(
+            default_factory=lambda: Conv2d.Config(
+                kernel_size=1,
+                bias=True,
+                init_bias=None,
+            ),
+        )
         """Shared alignment and regression logits."""
 
         unet_gr_rmse_head: Sequential.Config = field(default_factory=mismatch_head)
@@ -976,7 +1026,6 @@ def test_real_native_family_trains_a_fold_and_reconstructs_every_test_row(
     )
     assert [record["fold"] for record in summaries] == ["fold0"]
     assert [record["best_epoch"] for record in summaries] == [1]
-    # The fold holds out two of the four training wells; the test split has two.
     for path, target_present, wells in (
         (artifacts.oof, True, 2),
         (artifacts.test, False, 2),
@@ -993,19 +1042,15 @@ def test_real_native_family_trains_a_fold_and_reconstructs_every_test_row(
         assert "geo_nbr_distance_q10" in table.diagnostics
     assert len(list((tmp_path / "pf/train").glob("*.npz"))) == 4
     assert len(list((tmp_path / "pf/test").glob("*.npz"))) == 2
-    # Only the training records carry the target rows they are scored on.
     for split, has_target in (("train", True), ("test", False)):
         record = particles.read_particle_cache(tmp_path / "pf" / split / "well0.npz")
         assert bool(np.asarray(record["target_mask"]).any()) is has_target
-    # Each well's distance quantile is taken once, over the averaged rows.
     assert read_table(artifacts.oof).column_order[-1] == "geo_nbr_distance_q10"
     folds = (tmp_path / "trained/folds.json").read_text()
     assert folds.startswith('[\n  {\n    "fold": "fold0",\n    "best_score": ')
     assert [list(record) for record in summaries] == [
         ["fold", "best_score", "best_epoch", "validation"],
     ]
-    # Training and prediction each finalize the family once; a fold binds its
-    # membership onto one copy and builds from one more.
     assert copies == [
         "train_family:family = family.finalized()",
         "fold_settings:config = family.training.copy_tree()",
@@ -1157,26 +1202,6 @@ def _stub_config_text(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(WellboreStudy.Config, "pprint", _stub_pprint)
 
 
-def _record_hidden_defaults(
-    monkeypatch: pytest.MonkeyPatch,
-    method: str,
-) -> list[object]:
-    """Record the exact ``hide_default_values`` argument each call receives."""
-    original = cast("Callable[..., object]", getattr(WellboreStudy.Config, method))
-    seen: list[object] = []
-
-    def wrapper(
-        config: WellboreStudy.Config,
-        *args: object,
-        **kwargs: object,
-    ) -> object:
-        seen.append(kwargs.get("hide_default_values", "unset"))
-        return original(config, *args, **kwargs)
-
-    monkeypatch.setattr(WellboreStudy.Config, method, wrapper)
-    return seen
-
-
 @pytest.mark.parametrize("budget", [True, False])
 def test_receipt_names_the_study_scope_and_forwards_the_outer_budget(
     tmp_path: Path,
@@ -1275,15 +1300,73 @@ def test_run_help_describes_the_study_and_pprint_shows_every_default(
     with pytest.raises(SystemExit):
         cfg.make().run("--help")
     assert "Train the complete native study" in capsys.readouterr().out
-    seen = _record_hidden_defaults(monkeypatch, method="pprint")
+    original = cast("Callable[..., object]", WellboreStudy.Config.pprint)
+    seen: list[object] = []
+
+    def pprint(config: WellboreStudy.Config, **kwargs: object) -> object:
+        seen.append(kwargs.get("hide_default_values", "unset"))
+        return original(config, **kwargs)
+
+    monkeypatch.setattr(WellboreStudy.Config, "pprint", pprint)
     cfg.make().run("--pprint")
     assert seen == [False]
     assert "prepare_particles=False" in capsys.readouterr().out
 
 
+class RecordingInference:
+    """Return a fixed artifact path, recording each serialized configuration read."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Path]] = []
+
+    def predict(self, *, configuration: Path, directory: Path) -> Path:
+        """Record the configuration text and directory; return a test artifact."""
+        self.calls.append((configuration.read_text(), directory))
+        return directory / "test.pqt"
+
+
+def test_native_runner_serializes_the_family_and_forwards_its_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    family = tiny_family(particle=False)
+    family.dataset_directory = tmp_path / "data"
+    write_training_wells(family.dataset_directory / "train", count=2)
+    budget = WallBudget.Config(seconds=300).make()
+    trained: list[tuple[tuple[str, ...], Path, WallBudget | None]] = []
+
+    def train(
+        config: Family.Config,
+        *,
+        raw: dict[str, RawWell],
+        output_directory: Path,
+        budget: WallBudget | None,
+    ) -> Path:
+        assert config is family
+        trained.append((tuple(raw), output_directory, budget))
+        return output_directory / "oof.pqt"
+
+    monkeypatch.setattr(pipeline, "train_family", train)
+    inference = RecordingInference()
+    config = NativeFamilyRunner.Config()
+    config.inference = InlineConfig(lambda: inference)
+    output = tmp_path / "missing/family"
+    artifacts = config.make().run(family, output_directory=output, budget=budget)
+    assert artifacts == FamilyArtifacts(
+        oof=output / "oof.pqt",
+        test=output / "test.pqt",
+    )
+    assert trained == [(("well0", "well1"), output, budget)]
+    assert inference.calls == [(json_dumps(family, indent=2), output)]
+    assert (output / "family.json").read_text() == json_dumps(family, indent=2)
+
+
 def test_native_runner_requires_the_family_dataset_directory(tmp_path: Path) -> None:
     runner = NativeFamilyRunner.Config().make()
-    with pytest.raises(ValueError, match="dataset directory"):
+    with pytest.raises(
+        ValueError,
+        match=r"^A native family requires its dataset directory\.$",
+    ):
         runner.run(
             tiny_family(particle=False),
             output_directory=tmp_path / "unused",

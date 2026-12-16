@@ -42,7 +42,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from priml.baselines.mlsbench.dl.vision.experiments import VisionTrainLoop
-    from priml.loss.custom_types import LossOutput
 
 
 LOSSES: Final[dict[str, Callable[[], VisionTrainLoop]]] = {
@@ -208,29 +207,6 @@ def setting_loss_record() -> dict[str, Tensor]:
     return record
 
 
-class _ContextSpy:
-    """Forwards to a loss and keeps what it was told about the run."""
-
-    def __init__(
-        self,
-        loss: Callable[..., LossOutput],
-        contexts: list[LossContext],
-    ) -> None:
-        self.loss = loss
-        self.contexts = contexts
-
-    def __call__(
-        self,
-        logits: Tensor,
-        *,
-        label: Tensor,
-        context: LossContext,
-    ) -> LossOutput:
-        """Record ``context`` and return the wrapped loss."""
-        self.contexts.append(context)
-        return self.loss(logits, label=label, context=context)
-
-
 def _lockstep(
     factory: Callable[[], VisionTrainLoop],
     prefix: str,
@@ -238,9 +214,6 @@ def _lockstep(
     states: list[dict[str, Tensor]] | None,
 ) -> dict[str, Tensor]:
     """Train ``factory``'s shallowest network for two updates; see :func:`lockstep_record`."""
-    losses: list[Tensor] = []
-    logits: list[Tensor] = []
-    probes: list[Tensor] = []
     contexts: list[LossContext] = []
     with reference.seeded(reference.SEED), host_agnostic_numerics():
         step = reference.tiny_step(
@@ -249,26 +222,9 @@ def _lockstep(
             classes=reference.CLASSES,
             epochs=reference.EPOCHS,
         )
-        step.loss = _ContextSpy(step.loss, contexts)
-        for index in range(reference.STEPS):
-            step.timer_epoch.global_count = index
-            result = step.train_step(
-                media=reference.fixed_media(index),
-                label=reference.fixed_label(index),
-            )
-            losses.append(result["loss"])
-            logits.append(result["model"])
-            probe = step.call_eval(media=reference.fixed_media(reference.STEPS))
-            assert isinstance(probe, Tensor)
-            probes.append(probe)
-            if states is not None:
-                states.append(
-                    {k: v.clone() for k, v in step.model.state_dict().items()},
-                )
-    return {
-        f"{prefix}/loss": torch.stack(losses),
-        f"{prefix}/logits": torch.stack(logits),
-        f"{prefix}/probe": torch.stack(probes),
+        step.loss = reference.ContextSpy(step.loss, contexts)
+        record = reference.train_updates(step, states=states)
+    return {f"{prefix}/{k}": v for k, v in record.items()} | {
         f"{prefix}/context": torch.tensor(
             [[c.num_classes, c.epoch, c.total_epochs] for c in contexts],
         ),

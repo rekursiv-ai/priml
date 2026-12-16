@@ -300,19 +300,6 @@ def mup_output(w: Tensor, *, depth_index: DepthIndex = ()) -> None:
     _depth_index_scale(w, depth_index)
 
 
-def dirac(w: Tensor) -> None:
-    """Dirac initialization for conv weights (identity-like).
-
-    Sets conv weights so the layer initially acts as an identity
-    (or near-identity). Requires ndim >= 3.
-
-    Args:
-      w: Convolution weight tensor to initialize in-place.
-
-    """
-    nn.init.dirac_(w)
-
-
 def _depth_index_scale(w: Tensor, depth_index: DepthIndex) -> None:
     flattened = flatten_depth_index(depth_index)
     if flattened == -1:

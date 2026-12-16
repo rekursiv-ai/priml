@@ -36,7 +36,7 @@ class CharacterNgrams:
 
     def __init__(self, config: Config) -> None:
         if config.minimum < 1 or config.maximum < config.minimum:
-            raise ValueError("Expected positive, ordered character substring lengths.")
+            raise ValueError("Character n-gram lengths need 1 <= minimum <= maximum.")
         self.config = config
 
     def __call__(self, text: str) -> list[str]:
@@ -72,7 +72,7 @@ class WordNgrams:
 
     def __init__(self, config: Config) -> None:
         if config.minimum < 1 or config.maximum < config.minimum:
-            raise ValueError("Expected positive, ordered word group lengths.")
+            raise ValueError("Word n-gram lengths need 1 <= minimum <= maximum.")
         self.config = config
         self.pattern = re.compile(config.token_pattern)
         self.ignored = frozenset(config.stop_words)
@@ -462,7 +462,10 @@ class TfidfTransformer:
 
         """
         if counts.shape[1] != self.n_features_in_:
-            raise ValueError("Expected the fitted number of lexical features.")
+            raise ValueError(
+                f"Got {counts.shape[1]} lexical features; "
+                f"fitted on {self.n_features_in_}.",
+            )
         data = np.log(counts.data)
         data += 1
         data *= self.idf_[counts.indices]
@@ -503,9 +506,13 @@ class TfidfVectorizer:
 
     def __init__(self, config: Config) -> None:
         if config.min_documents < 1:
-            raise ValueError("Expected a positive minimum document count.")
+            raise ValueError(
+                f"min_documents must be at least 1, got {config.min_documents}.",
+            )
         if config.max_features is not None and config.max_features < 1:
-            raise ValueError("Expected a positive maximum feature count.")
+            raise ValueError(
+                f"max_features must be at least 1, got {config.max_features}.",
+            )
         self.config = config
         self.analyzer = config.analyzer.make()
         self.transformer = config.transformer.make()
@@ -524,7 +531,7 @@ class TfidfVectorizer:
         self.vocabulary_ = {}
         counts = self._counts(texts, expand=True)
         if not self.vocabulary_:
-            raise ValueError("Expected a nonempty lexical vocabulary.")
+            raise ValueError("The training texts yield no lexical features.")
         if self.config.max_features is not None:
             counts = self._sort_vocabulary(counts)
         counts = self._prune(counts)
@@ -536,7 +543,7 @@ class TfidfVectorizer:
     def transform(self, texts: Sequence[str]) -> CsrMatrix:
         """Map held-out documents into the fitted feature vocabulary."""
         if not self.vocabulary_:
-            raise ValueError("Expected a fitted lexical vocabulary.")
+            raise ValueError("Call fit_transform before transform.")
         return self.transformer.transform(self._counts(texts))
 
     @property

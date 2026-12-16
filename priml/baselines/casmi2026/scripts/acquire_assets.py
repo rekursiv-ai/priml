@@ -85,7 +85,7 @@ class AssetAcquisition:
         if args:
             raise ValueError("AssetAcquisition accepts configuration fields only.")
         for asset in read_assets(self.config.assets):
-            _ = ensure_data(
+            ensure_data(
                 DataSpec(
                     target_dir=Path(self.config.working_dir) / asset.owner / asset.slug,
                     manifest=[FileSpec(rel_path=asset.archive, sha256=asset.sha256)],

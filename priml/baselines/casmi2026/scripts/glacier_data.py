@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
@@ -65,7 +66,7 @@ def prepare_glacier_graphs(
     if batch_rows <= 0:
         raise ValueError("batch_rows must be positive.")
     destination = validated_output_path(output, protected=[input_path])
-    destination.mkdir(parents=True, exist_ok=False)
+    destination.mkdir(parents=True)
     prepare_graphs(
         input_path,
         output=destination / "graphs",
@@ -102,33 +103,34 @@ def prepare_glacier_graphs(
     finally:
         writer.close()
     np.save(destination / "element_masses.npy", chemistry.element_masses[:, None])
-    manifest: dict[str, object] = {
-        "format_version": 1,
-        "rdkit": version,
-        "numpy": np.__version__,
-        "rows": total,
-        "valid_rows": valid,
-        "inputs": input_digests([input_path]),
-        "generator": source_digests(
-            (
-                _THIS,
-                _THIS.with_name("graph_properties.py"),
-                _THIS.with_name("rdkit_backend.py"),
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "rdkit": version,
+            "numpy": np.__version__,
+            "rows": total,
+            "valid_rows": valid,
+            "inputs": input_digests([input_path]),
+            "generator": source_digests(
+                (
+                    _THIS,
+                    _THIS.with_name("graph_properties.py"),
+                    _THIS.with_name("rdkit_backend.py"),
+                ),
             ),
-        ),
-        "graph_manifest_sha256": hashlib.sha256(
-            (destination / "graphs" / "manifest.json").read_bytes(),
-        ).hexdigest(),
-    }
-    write_manifest(destination, manifest)
+            "graph_manifest_sha256": hashlib.sha256(
+                (destination / "graphs" / "manifest.json").read_bytes(),
+            ).hexdigest(),
+        },
+    )
 
 
 class GlacierChemistry:
     """Extract physical records after the separate GLACIER graph canonicalization."""
 
     def __init__(self, version: str) -> None:
-        context = MolecularContext(version)
-        self.chem = context.chem
+        self.chem = MolecularContext(version).chem
         self.table = self.chem.GetPeriodicTable()
         self.elements = SIMULATOR_SYMBOLS
         self.element_masses: NDArray[np.float64] = np.array(
@@ -160,7 +162,7 @@ class GlacierChemistry:
             return row
         molecule = self.chem.MolFromSmiles(graph["smiles"])
         if molecule is None:
-            raise ValueError("Expected molecule is not None.")
+            raise ValueError(f"RDKit cannot parse graph SMILES {graph['smiles']!r}.")
         formula = CalcMolFormula(molecule)
         self.chem.Kekulize(molecule, True)
         properties = atom_properties(
@@ -171,22 +173,14 @@ class GlacierChemistry:
             periodic_table=self.table,
         )
         row.update(
-            formula=from_plain(cast(object, properties.formula.tolist()), list[float]),
-            atom_formulas=from_plain(
-                cast(object, properties.atom_formulas.tolist()),
-                list[list[float]],
+            formula=list(cast(Sequence[float], properties.formula.tolist())),
+            atom_formulas=list(
+                cast(Sequence[list[float]], properties.atom_formulas.tolist()),
             ),
-            hydrogens=from_plain(
-                cast(object, properties.hydrogens.tolist()),
-                list[int],
-            ),
-            atom_masses=from_plain(
-                cast(object, properties.masses.tolist()),
-                list[float],
-            ),
-            hydrogenated_masses=from_plain(
-                cast(object, properties.hydrogenated_masses.tolist()),
-                list[float],
+            hydrogens=list(cast(Sequence[int], properties.hydrogens.tolist())),
+            atom_masses=list(cast(Sequence[float], properties.masses.tolist())),
+            hydrogenated_masses=list(
+                cast(Sequence[float], properties.hydrogenated_masses.tolist()),
             ),
             total_hydrogens=properties.total_hydrogens,
         )

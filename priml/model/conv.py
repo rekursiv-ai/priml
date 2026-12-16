@@ -177,7 +177,7 @@ class SequenceConv1d(nn.Module):
 
     def __init__(self, config: Config) -> None:
         super().__init__()
-        self.conv: Conv1d = config.conv.make()
+        self.conv = config.conv.make()
         if (
             self.conv.in_channels != config.channels_in
             or self.conv.out_channels != config.channels_out
@@ -197,18 +197,22 @@ class SequenceConv1d(nn.Module):
     def forward(self, input: Tensor, **kwargs: object) -> Tensor:
         length = input.shape[-2]
         leading_shape = input.shape[:-2]
-        channels_in = input.shape[-1]
-        _sequence_conv_output_length(
-            length,
+        (output_length,) = conv_output_grid(
+            (length,),
             kernel_size=self.conv.kernel_size,
             stride=self.conv.stride,
             padding=self.conv.padding,
             dilation=self.conv.dilation,
         )
-        batch = math.prod(leading_shape) if leading_shape else 1
-        flattened = input.reshape(batch, length, channels_in)
+        if output_length < length:
+            raise ValueError(
+                "SequenceConv1d convolution output length "
+                f"{output_length} is shorter than input length {length}.",
+            )
         mixed = self.conv(
-            flattened.transpose(-1, -2).to(self.conv.weight.dtype),
+            input.reshape(math.prod(leading_shape), length, input.shape[-1])
+            .transpose(-1, -2)
+            .to(self.conv.weight.dtype),
             **kwargs,
         )[..., :length]
         output = self.act(mixed).transpose(-1, -2).to(input.dtype)
@@ -591,30 +595,6 @@ def conv_output_grid(
             strict=True,
         )
     )
-
-
-def _sequence_conv_output_length(
-    input_length: int,
-    *,
-    kernel_size: int | tuple[int, ...],
-    stride: int | tuple[int, ...],
-    padding: int | str | tuple[int, ...],
-    dilation: int | tuple[int, ...],
-) -> int:
-    """Require the convolution to produce every input sequence position."""
-    output_length = conv_output_grid(
-        (input_length,),
-        kernel_size=kernel_size,
-        stride=stride,
-        padding=padding,
-        dilation=dilation,
-    )[0]
-    if output_length < input_length:
-        raise ValueError(
-            "SequenceConv1d convolution output length "
-            f"{output_length} is shorter than input length {input_length}.",
-        )
-    return output_length
 
 
 def _fan_in_bias_init(bias: Tensor, weight: Tensor) -> None:

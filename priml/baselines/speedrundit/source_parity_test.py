@@ -53,9 +53,9 @@ def test_initial_and_three_updates_golden() -> None:
         model = (
             SpeedrunDiT.Config(
                 input_size=4,
-                in_channels=2,
-                hidden_size=8,
-                depth=4,
+                channels_in=2,
+                channels_hidden=8,
+                num_layers=4,
                 num_heads=2,
                 num_classes=2,
                 cls_channels=2,

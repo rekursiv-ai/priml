@@ -36,6 +36,7 @@ class FakeTeacher(nn.Module):
 
     class Config(Fig["FakeTeacher"]):
         channels: int = 8
+        """Feature width at the tiny 4x4 image."""
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -131,12 +132,9 @@ def test_accumulation_averages_micro_batch_gradients_before_stepping(
             if parameter.grad is not None:
                 seen[name] = parameter.grad.clone()
 
-    # The optimizer step is replaced so the averaged gradients stay readable.
     monkeypatch.setattr(step, "step", record_grads)
     torch.manual_seed(0)
     step.train_step(**batch)
-    # Identical seeded micro-batches give identical gradients, so their summed
-    # accumulation divided by two recovers the first micro-batch's gradient.
     assert first.keys() == seen.keys()
     assert all(torch.allclose(seen[name], grad) for name, grad in first.items())
     assert (step.accumulation_steps, step.accumulated_samples) == (0, 0)
@@ -153,8 +151,8 @@ def test_accumulation_weights_unequal_micro_batches_by_their_samples(
     monkeypatch.setattr(step, "_terms", partial(_squared_error, parameter=parameter))
     seen: list[Tensor] = []
     monkeypatch.setattr(step, "step", partial(_record_grad, parameter, seen=seen))
-    _ = step.train_step(target=torch.tensor([1.0]))
-    _ = step.train_step(target=torch.tensor([3.0, 3.0, 3.0]))
+    step.train_step(target=torch.tensor([1.0]))
+    step.train_step(target=torch.tensor([3.0, 3.0, 3.0]))
     offset = float(parameter.detach().sum())
     expected = torch.full_like(parameter, 2 * (offset - 2.5))
     torch.testing.assert_close(seen[0], expected)
@@ -206,7 +204,7 @@ def test_a_closure_based_optimizer_is_refused_at_construction() -> None:
     config = _small_step_config()
     config.optimizer = Newton.Config()
     with pytest.raises(ValueError, match="closure"):
-        _ = config.make()
+        config.make()
 
 
 def test_a_teacher_must_return_its_feature_maps() -> None:
@@ -214,7 +212,7 @@ def test_a_teacher_must_return_its_feature_maps() -> None:
     config.teacher = _TensorTeacher.Config()
     step = config.make()
     with pytest.raises(TypeError, match="tuple of feature maps"):
-        _ = step.train_step(**_small_batch(step))
+        step.train_step(**_small_batch(step))
 
 
 class _TensorTeacher(nn.Module):
@@ -278,22 +276,19 @@ class _SmokeSteps(nn.Module):
         # What SpeedrunTrainLoop.finalize fills; the step is built without the loop.
         config.latent_norm = smoke.dataset.source.autoencoder.latent_norm
         config.model.input_size = 4
-        config.model.in_channels = 2
+        config.model.channels_in = 2
         # Three blocks provide a dense encoder, routed sparse middle, and dense
         # decoder. RoPE requires two channels per axis for the two-head layout.
-        config.model.hidden_size = 8
+        config.model.channels_hidden = 8
         config.model.timestep_frequencies = 4
         config.model.num_heads = 2
         config.model.cls_channels = 4
         config.model.projector_hidden = 4
         config.model.num_classes = 4
-        config.model.depth = 3
+        config.model.num_layers = 3
         config.model.encoder_blocks = 1
         config.model.decoder_blocks = 1
         config.model.projection_depths = (1, 2, 3)
-        # Flatten the feed-forward expansion ramp to 1x: the per-block MLP is
-        # otherwise 2x-6x the width. The arithmetic (attention, alignment,
-        # adaLN) is unchanged; only the hidden width shrinks.
         config.model.mlp_ratio_min = 1.0
         config.model.mlp_ratio_max = 1.0
         config.teacher = FakeTeacher.Config(channels=4)
@@ -315,9 +310,9 @@ class _SmokeSteps(nn.Module):
 
 def _smoke_input() -> dict[str, Tensor]:
     return {
-        # SpeedrunDiT.forward enforces cfg.in_channels and cfg.input_size.
+        # SpeedrunDiT.forward enforces cfg.channels_in and cfg.input_size.
         "image": torch.zeros(5, 3, 4, 4, dtype=torch.uint8),
-        # SpeedrunDiT.forward enforces cfg.in_channels and cfg.input_size.
+        # SpeedrunDiT.forward enforces cfg.channels_in and cfg.input_size.
         "latent": torch.arange(5 * 2 * 4 * 4, dtype=torch.float32)
         .reshape(5, 2, 4, 4)
         .remainder(97)
@@ -330,7 +325,7 @@ def test_an_unset_latent_norm_is_refused() -> None:
     config = _small_step_config()
     config.latent_norm = None
     with pytest.raises(ValueError, match="latent_norm is unset"):
-        _ = config.make()
+        config.make()
 
 
 if __name__ == "__main__":

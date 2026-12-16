@@ -103,8 +103,6 @@ def babi_samples(text: str, *, max_n_facts: int | None = None) -> list[BabiSampl
     return [_sample(rows) for rows in _stories(kept)]
 
 
-# A line is its number, a space, and its text; a question's text is followed by a tab,
-# its answer, a tab, and the space-separated numbers it cites.
 def _line(raw: str) -> _Line:
     """Parse one numbered line as ``get_dataset_df`` does."""
     number, _, text = raw.partition(" ")
@@ -130,7 +128,6 @@ def _stories(lines: list[_Line]) -> list[list[_Line]]:
 def _sample(rows: list[_Line]) -> BabiSample:
     """Build ``TaskDataset.__getitem__``'s sample from its rows."""
     question = rows[-1]
-    # A sample's rows end with its question, the one asked line among them.
     asked = cast(_Asked, question["asked"])
     return {
         "facts": [row["text"] for row in rows[:-1]],

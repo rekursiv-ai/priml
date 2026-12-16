@@ -67,7 +67,7 @@ def test_the_default_loss_is_their_mean_cross_entropy() -> None:
     loss = MqarTrainStep.Config().loss
     assert loss == SimpleLoss.Config(
         loss_fn=cross_entropy,
-        kwargs={"reduction": "mean"},
+        kwargs={"reduction": "none"},
     )
 
 
@@ -80,29 +80,26 @@ def test_both_passes_score_with_the_configured_loss() -> None:
     config = tiny_step()
     config.loss = SimpleLoss.Config(
         loss_fn=cross_entropy,
-        kwargs={"reduction": "mean", "label_smoothing": 0.25},
+        kwargs={"reduction": "none", "label_smoothing": 0.25},
     )
     step = config.make()
     batch = tiny_batch()
     labels = batch["label"].flatten()
+
+    def smoothed_mean(logits: Tensor) -> Tensor:
+        per_position = functional.cross_entropy(
+            logits.reshape(-1, VOCAB),
+            labels,
+            reduction="none",
+            label_smoothing=0.25,
+        )
+        mean = per_position.double().sum() / (labels != -100).sum()
+        return mean.float().reshape(1)
+
     trained = step.train_step(**batch)
-    assert torch.equal(
-        trained["loss"],
-        functional.cross_entropy(
-            trained["model"].reshape(-1, VOCAB),
-            labels,
-            label_smoothing=0.25,
-        ).reshape(1),
-    )
+    assert torch.equal(trained["loss"], smoothed_mean(trained["model"]))
     evaluated = step.eval_loss(**batch)
-    assert torch.equal(
-        evaluated["loss"],
-        functional.cross_entropy(
-            evaluated["model"].reshape(-1, VOCAB),
-            labels,
-            label_smoothing=0.25,
-        ).reshape(1),
-    )
+    assert torch.equal(evaluated["loss"], smoothed_mean(evaluated["model"]))
 
 
 def test_the_rate_follows_the_cosine_by_completed_epochs() -> None:
@@ -140,12 +137,15 @@ def test_evaluation_is_their_compute_loss_in_eval_mode() -> None:
     model.eval()
     with torch.no_grad():
         logits = cast(Tensor, model(batch["media"]))
-    expected = functional.cross_entropy(
+    labels = batch["label"].flatten()
+    per_position = functional.cross_entropy(
         logits.reshape(-1, VOCAB),
-        batch["label"].flatten(),
+        labels,
+        reduction="none",
     )
+    expected = per_position.double().sum() / (labels != -100).sum()
     assert torch.equal(result["model"], logits)
-    assert torch.equal(result["loss"], expected.reshape(1))
+    assert torch.equal(result["loss"], expected.float().reshape(1))
 
 
 class _Updates(nn.Module):

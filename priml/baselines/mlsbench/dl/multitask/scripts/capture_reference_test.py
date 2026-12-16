@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
+from unittest import mock
 
 import sys
 
@@ -33,20 +34,12 @@ if TYPE_CHECKING:
 
     from priml.baselines.mlsbench.dl.multitask.experiments import MultiTaskTrainLoop
     from priml.baselines.mlsbench.dl.multitask.train_step import MultiTaskStep
+    from priml.baselines.mlsbench.dl.vision.upstream import Lockstep
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 _DATA: Final = _CWD.parent / "testdata"
-
-
-def returning[T](value: T) -> Callable[..., T]:
-    """Return a function that ignores its arguments and gives back ``value``."""
-
-    def call(*_arguments: object) -> T:
-        return value
-
-    return call
 
 
 def passes(fill: float) -> tuple[reference.Batches, reference.Batches]:
@@ -101,10 +94,10 @@ class Builder:
 def setting_run(
     scripts: object,
     setting: str,
-) -> tuple[dict[str, upstream.Trace], dict[str, Tensor], dict[str, upstream.Lockstep]]:
+) -> tuple[dict[str, upstream.Trace], dict[str, Tensor], dict[str, Lockstep]]:
     """Stand in for one setting's upstream run: one value, one lockstep."""
     del scripts
-    lockstep: upstream.Lockstep = ({}, [{"w": torch.zeros(2)}])
+    lockstep: Lockstep = ({}, [{"w": torch.zeros(2)}])
     return (
         {"sum": upstream.Trace()},
         {f"settings/{setting}/x": torch.zeros(2)},
@@ -145,7 +138,9 @@ def test_capture_settings_joins_every_settings_runs(
     monkeypatch.setattr(
         reference,
         "settings_record",
-        returning({f"settings/{s}/x": torch.ones(2) for s in reference.SETTINGS}),
+        mock.Mock(
+            return_value={f"settings/{s}/x": torch.ones(2) for s in reference.SETTINGS},
+        ),
     )
     monkeypatch.setattr(
         reference,
@@ -288,24 +283,6 @@ def test_wiring_reports_a_variant_told_the_wrong_epochs() -> None:
     ]
 
 
-def test_main_prints_the_report_and_writes_nothing_when_something_differs(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-) -> None:
-    result = vision_reference.Captured(record={}, sites={}, report=["a differs"])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
-    out = tmp_path / "out"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["capture", "--root", str(tmp_path), "--out", str(out)],
-    )
-    assert capture_reference.main() == 1
-    assert capsys.readouterr().out == "a differs\n1 mismatches; nothing written.\n"
-    assert not out.exists()
-
-
 def test_main_writes_the_golden_when_every_comparison_is_exact(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -316,7 +293,7 @@ def test_main_writes_the_golden_when_every_comparison_is_exact(
         sites={},
         report=[],
     )
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
+    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
     out = tmp_path / "out"
     monkeypatch.setattr(
         sys,

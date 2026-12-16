@@ -12,7 +12,6 @@ from priml.baselines.wellbore_geology.data import (
     SampledNanPattern,
 )
 from priml.baselines.wellbore_geology.experiments import (
-    _particle as candidate_particle,
     exp000,
     exp001,
     exp002,
@@ -63,7 +62,7 @@ def finalized_exp000() -> WellboreStudy.Config:
     features.reference_columns = 6
     model = _model(family)
     model.channels_hidden = 2
-    model.kernel_size = 1
+    model.unet.kernel_size = 1
     model.unet.channels_hidden = (2, 3)
     model.unet.backbone.network.blocks_per_stage = (1, 1)
     model.unet.up_blocks = model.unet.up_blocks[:1]
@@ -323,6 +322,11 @@ def test_each_named_fork_has_one_declared_change(
     assert reference == config, reference.udiff(config, finalize=False, color=False)
 
 
+def test_each_fork_is_named_for_its_factory() -> None:
+    for factory in (exp001, exp002, exp003, exp004, exp005, exp006, exp_smoke):
+        assert factory().experiment_name == factory.__name__
+
+
 def _particle(study: WellboreStudy.Config) -> ParticlePrior.Config:
     particle = study.families[0].particle
     assert particle is not None
@@ -354,7 +358,7 @@ def test_smoke_reduces_geometry_and_retains_every_family_stage() -> None:
         assert family.cv.folds == 2
         model = _model(family)
         assert model.channels_hidden == 2
-        assert model.kernel_size == 1
+        assert model.unet.kernel_size == 1
         assert model.unet.channels_hidden == (2, 3, 4, 5)
         assert model.unet.backbone.network.blocks_per_stage == (1, 1, 1, 1)
         stages = model.unet.backbone.network.stage
@@ -373,11 +377,6 @@ def test_smoke_reduces_geometry_and_retains_every_family_stage() -> None:
             assert family.particle.particles == 3
             assert family.particle.seeds == 5
             assert family.particle.paths == 2
-
-
-def test_particle_candidates_require_a_particle_family() -> None:
-    with pytest.raises(ValueError, match="particle is not None"):
-        candidate_particle(exp000())
 
 
 if __name__ == "__main__":

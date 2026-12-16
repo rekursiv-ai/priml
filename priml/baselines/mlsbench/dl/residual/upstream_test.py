@@ -199,7 +199,7 @@ def test_a_block_counter_starts_at_zero_for_each_run_and_is_restored(
         return original(make, key)
 
     with mock.patch.object(upstream, "block_run", spying):
-        _ = upstream.upstream_blocks(script, "s")
+        upstream.upstream_blocks(script, "s")
     assert seen == [0] * len(upstream.BLOCKS)
     assert vars(block)["_block_counter"] == 5
 
@@ -258,7 +258,13 @@ def test_lockstep_builds_the_shallowest_network_and_mains_optimizer(
         return cast("Callable[..., tuple[float, float]]", train_epoch)(*arguments)
 
     trace = vision_upstream.MainTrace(
-        settings={"lr": 0.25, "momentum": 0.5, "weight_decay": 0.125},
+        settings={
+            "lr": 0.25,
+            "momentum": 0.5,
+            "dampening": 0.0,
+            "weight_decay": 0.125,
+            "nesterov": 0.0,
+        },
     )
     optimizers: list[torch.optim.SGD] = []
     sgd = torch.optim.SGD
@@ -268,10 +274,19 @@ def test_lockstep_builds_the_shallowest_network_and_mains_optimizer(
         *,
         lr: float,
         momentum: float,
+        dampening: float,
         weight_decay: float,
+        nesterov: bool,
     ) -> torch.optim.SGD:
         optimizers.append(
-            sgd(params, lr=lr, momentum=momentum, weight_decay=weight_decay),
+            sgd(
+                params,
+                lr=lr,
+                momentum=momentum,
+                dampening=dampening,
+                weight_decay=weight_decay,
+                nesterov=nesterov,
+            ),
         )
         return optimizers[-1]
 
@@ -280,7 +295,7 @@ def test_lockstep_builds_the_shallowest_network_and_mains_optimizer(
         mock.patch.object(task, "train_epoch", training),
         mock.patch.object(torch.optim, "SGD", recording),
     ):
-        _ = upstream.upstream_lockstep(script, "basic", trace, classes=5)
+        upstream.upstream_lockstep(script, "basic", trace, classes=5)
     assert built == [([1, 1, 1], 5)]
     assert devices == [torch.device("cpu")] * reference.STEPS
     (group,) = optimizers[0].param_groups
@@ -315,7 +330,6 @@ def test_block_positions_lists_each_block_index_then_the_class_counter(
 ) -> None:
     script = scripts(tmp_path)["stochastic_depth"]
     positions = upstream.block_positions(script, "resnet20-cifar10")
-    # The stand-in's one block takes the counter's next value, 5 + 1.
     assert positions.tolist() == [6, 6]
 
 

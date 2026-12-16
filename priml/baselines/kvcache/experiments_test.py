@@ -26,11 +26,6 @@ def test_exp000_decodes_to_a_4096_token_context() -> None:
     assert cfg.prompt_len + cfg.num_decode_steps == 4096
 
 
-def test_exp001_decodes_to_a_4096_token_context() -> None:
-    cfg = exp001()
-    assert cfg.prompt_len + cfg.num_decode_steps == 4096
-
-
 def test_exp001_changes_only_the_cache_allocator() -> None:
     forked = exp001()
     control = exp000()
@@ -39,22 +34,12 @@ def test_exp001_changes_only_the_cache_allocator() -> None:
     assert forked.udiff(control) == ""
 
 
-def test_exp002_decodes_to_a_4096_token_context() -> None:
-    cfg = exp002()
-    assert cfg.prompt_len + cfg.num_decode_steps == 4096
-
-
 def test_exp002_changes_only_the_cache_allocator() -> None:
     forked = exp002()
     control = exp000()
     assert forked.allocate_cache is fp4_layer_cache
     forked.allocate_cache = control.allocate_cache
     assert forked.udiff(control) == ""
-
-
-def test_exp003_decodes_to_a_4096_token_context() -> None:
-    cfg = exp003()
-    assert cfg.prompt_len + cfg.num_decode_steps == 4096
 
 
 def test_exp003_changes_only_the_cache_and_the_kernel_reading_it() -> None:

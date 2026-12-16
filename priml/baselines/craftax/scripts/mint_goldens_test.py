@@ -29,6 +29,7 @@ def test_the_libm_light_level_is_pufferlibs_at_the_anchors() -> None:
         mint_goldens.light_levels_libm(anchors).view(np.uint32).tolist(),
     )
     assert dict(zip(anchors, levels, strict=True)) == anchors
+    assert mint_goldens.light_levels_libm([]).dtype == np.float32
 
 
 if __name__ == "__main__":

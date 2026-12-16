@@ -75,6 +75,7 @@ from priml.baselines.shakespeare_char.experiments import NanoGptLoop, exp000
 from priml.baselines.shakespeare_char.train_step import NanoGptTrainStep
 from priml.optimizers.composite import CompositeOptimizer
 from priml.runtime import SingleProcess
+from priml.testing.golden import describe_difference
 from priml.train.parallelism import NoParallel
 
 
@@ -265,29 +266,6 @@ def name_map(layers: int) -> dict[str, str]:
     return mapping
 
 
-def compare(label: str, theirs: Tensor, ours: Tensor) -> str | None:
-    """Describe how two tensors differ, or None when they are identical.
-
-    Args:
-      label: Name reported with a difference.
-      theirs: The reference's tensor.
-      ours: Ours.
-
-    Returns:
-      problem: A description, or None.
-
-    """
-    if theirs.shape != ours.shape:
-        return f"{label}: SHAPE {tuple(theirs.shape)} vs {tuple(ours.shape)}"
-    if theirs.dtype != ours.dtype:
-        return f"{label}: DTYPE {theirs.dtype} vs {ours.dtype}"
-    if torch.equal(theirs, ours):
-        return None
-    differ = (theirs != ours).sum().item()
-    gap = (theirs.double() - ours.double()).abs().max().item()
-    return f"{label}: DIFFERS in {differ} of {theirs.numel()}, max_abs={gap:.3e}"
-
-
 def compare_parameters(
     theirs: _Gpt,
     ours: nn.Module,
@@ -313,7 +291,7 @@ def compare_parameters(
         f"{tag}: unmapped theirs {k}" for k in src if k not in mapping.values()
     ]
     for our_name, their_name in mapping.items():
-        found = compare(
+        found = describe_difference(
             f"{tag} {our_name}",
             src[their_name].detach(),
             dst[our_name].detach(),
@@ -367,7 +345,7 @@ def prove_model(
             (f"{mode} logits", their_logits, our_logits),
             (f"{mode} loss", their_loss, our_loss),
         ):
-            found = compare(label, a.detach(), b.detach())
+            found = describe_difference(label, a.detach(), b.detach())
             if found is not None:
                 problems.append(found)
     return problems
@@ -398,7 +376,7 @@ def prove_data(
         theirs = torch.from_numpy(
             np.fromfile(data / f"{split}.bin", dtype=np.uint16).astype(np.int64),
         )
-        found = compare(f"{split} ids", theirs, ids)
+        found = describe_difference(f"{split} ids", theirs, ids)
         if found is not None:
             problems.append(found)
         torch.manual_seed(flags.seed)
@@ -412,7 +390,7 @@ def prove_data(
                 generator=None,
             )
             for label, a, b in (("x", x, batch["media"]), ("y", y, batch["label"])):
-                found = compare(f"{split} draw {draw} {label}", a.cpu(), b)
+                found = describe_difference(f"{split} draw {draw} {label}", a.cpu(), b)
                 if found is not None:
                     problems.append(found)
     return problems
@@ -466,17 +444,12 @@ def prove_updates(
 
         torch.manual_seed(flags.seed + 10 + it)
         result = ours.train_step(media=x, label=y)
-        step = [
-            found
-            for found in (
-                compare(
-                    f"step {it} loss",
-                    their_loss.detach(),
-                    result["loss"].reshape(()),
-                ),
-            )
-            if found is not None
-        ]
+        found = describe_difference(
+            f"step {it} loss",
+            their_loss.detach(),
+            result["loss"].reshape(()),
+        )
+        step = [] if found is None else [found]
         step += compare_parameters(theirs, ours.model, mapping, f"step {it} weight")
         step += _compare_moments(theirs, their_optimizer, ours, mapping, it)
         rates = {cast(float, g["lr"]) for g in ours.optimizer.param_groups}
@@ -556,7 +529,7 @@ def prove_eval_routine(
                 next(iter(data.train_dataloader()))["media"],
             ),
         ):
-            found = compare(label, a, b)
+            found = describe_difference(label, a, b)
             if found is not None:
                 problems.append(found)
         return problems
@@ -761,7 +734,7 @@ def _compare_losses(theirs: dict[str, Tensor], ours: dict[str, object]) -> list[
     for split, key in (("train", "train_loss"), ("val", "total_loss")):
         mine = torch.tensor(cast(float, ours[key]), dtype=torch.float32)
         print(f"  {split}: theirs {theirs[split].item()!r} ours {mine.item()!r}")
-        found = compare(f"{split} loss", theirs[split], mine)
+        found = describe_difference(f"{split} loss", theirs[split], mine)
         if found is not None:
             problems.append(found)
     return problems
@@ -813,7 +786,11 @@ def _compare_moments(
         )
         other = their_state[src[their_name]]
         for key in ("exp_avg", "exp_avg_sq", "step"):
-            found = compare(f"step {it} {our_name}[{key}]", other[key], mine[key])
+            found = describe_difference(
+                f"step {it} {our_name}[{key}]",
+                other[key],
+                mine[key],
+            )
             if found is not None:
                 problems.append(found)
     return problems

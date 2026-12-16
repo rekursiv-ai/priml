@@ -112,7 +112,7 @@ class NumericalTrace:
 
     def _generator(self, seed: object = None) -> Generator:
         if self.hooks is None:
-            raise ValueError("Expected self.hooks is not None.")
+            raise ValueError("NumericalTrace is not active; enter it first.")
         generator = self.hooks.factory(seed)
         return (
             generator

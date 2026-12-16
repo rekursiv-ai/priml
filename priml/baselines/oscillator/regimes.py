@@ -250,7 +250,10 @@ class ObservedWindows:
             or not torch.isfinite(self.media).all()
             or not torch.isfinite(self.label).all()
         ):
-            raise ValueError("Expected finite paired observed sequences.")
+            raise ValueError(
+                "Observed windows must be nonempty, finite paired floating "
+                "(trajectories, time, channels) tensors.",
+            )
 
     def channel_stats(self) -> tuple[Tensor, Tensor]:
         """Fit channel scales using only the supplied fitting windows.

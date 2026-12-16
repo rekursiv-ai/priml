@@ -19,7 +19,6 @@ def test_a_prediction_is_stripped_and_its_control_characters_become_newlines() -
 def test_match_all_averages_the_fraction_of_references_found() -> None:
     preds = ["The KEY is 12 and 34", "nothing", "only 56"]
     refs = [["key", "12", "34"], ["9"], ["56", "78"]]
-    # Per sample: 3/3, 0/1, 1/2; mean 1.5 / 3 = 50.0.
     assert string_match_all(preds, refs) == round((3 / 3 + 0 / 1 + 1 / 2) / 3 * 100, 2)
 
 

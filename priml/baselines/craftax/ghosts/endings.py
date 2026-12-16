@@ -214,7 +214,7 @@ def _ending(summary: EpisodeSummary, record: Record) -> Ending:
     won = Achievement.DEFEAT_NECROMANCER in from_plain(line["achievements"], list[int])
     died = bool(from_plain(line["death"], int))
     if summary.floors is None:
-        raise ValueError("Expected summary.floors is not None.")
+        raise ValueError(f"Episode {line['episode']} summary records no floors.")
     return Ending(
         ordinal=from_plain(line["episode"], int),
         decisions=summary.decisions,

@@ -649,8 +649,8 @@ class _Schedulers:
         self.trace.draws = rng_fingerprint()
         if self.stop:
             raise _Stopped
-        _ = optimizer.register_step_post_hook(_UpdateHook(self.trace, model))
-        _ = model.register_forward_hook(_EvalHook(self.trace))
+        optimizer.register_step_post_hook(_UpdateHook(self.trace, model))
+        model.register_forward_hook(_EvalHook(self.trace))
         return scheduler
 
 

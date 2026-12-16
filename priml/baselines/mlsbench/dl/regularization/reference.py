@@ -11,7 +11,7 @@ regularizer and the step that adds it.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Final, cast, override
+from typing import TYPE_CHECKING, Final, cast
 
 import copy
 
@@ -100,10 +100,6 @@ class ProbeNet(nn.Module):
                 values = (torch.arange(count) * (5 + 2 * index) % 13 - 6) / 8
                 parameter.copy_(values.reshape(parameter.shape))
 
-    @override
-    def forward(self, media: Tensor) -> Tensor:
-        raise NotImplementedError("The probe holds parameters; it is never run.")
-
 
 def regularizer_run(
     name: str,
@@ -177,7 +173,7 @@ def draws_record() -> dict[str, Tensor]:
 
     """
     with reference.seeded(reference.SEED), host_agnostic_numerics():
-        _ = reference.full_step(exp000)
+        reference.full_step(exp000)
         return {"draws/exp000": rng_fingerprint()}
 
 

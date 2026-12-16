@@ -1,6 +1,5 @@
 """Check reference sampling and a generated-episode report with its bundles."""
 
-from collections.abc import Sequence
 from pathlib import Path
 from typing import ClassVar, cast
 
@@ -20,11 +19,11 @@ from priml.baselines.craftax.world_model.archive import (
 )
 from priml.baselines.craftax.world_model.capture.seeds import TRAIN, VALIDATION
 from priml.baselines.craftax.world_model.dream import Rollout
-from priml.baselines.craftax.world_model.experiments import WorldModelLoop, exp_smoke
+from priml.baselines.craftax.world_model.experiments import exp_smoke
 from priml.baselines.craftax.world_model.model import WorldModel
 from priml.baselines.craftax.world_model.schema import craftax_schema
 from priml.baselines.craftax.world_model.scripts import dream
-from priml.baselines.craftax.world_model.testing import small_schema, tiny_model
+from priml.baselines.craftax.world_model.scripts.dream_eval_test import tiny_trained
 
 
 def test_sample_real_draws_only_the_split_and_arms_asked_for(tmp_path: Path) -> None:
@@ -51,7 +50,7 @@ def test_main_refuses_a_corpus_without_reference_episodes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(dream, "load_world_model", _tiny_trained)
+    monkeypatch.setattr(dream, "load_world_model", tiny_trained)
     corpus, output = _corpus(tmp_path), tmp_path / "out"
     monkeypatch.setattr(
         sys,
@@ -71,7 +70,7 @@ def test_main_writes_a_report_and_viewer_bundles(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(dream, "load_world_model", _tiny_trained)
+    monkeypatch.setattr(dream, "load_world_model", tiny_trained)
     monkeypatch.setattr(dream, "Engine", _Engine)
     monkeypatch.setattr(_Engine, "built", [])
     monkeypatch.setattr(dream, "dream", _dreamed)
@@ -90,7 +89,6 @@ def test_main_writes_a_report_and_viewer_bundles(
         ],
     )
     assert dream.main() == 0
-    # The engine's rows and window are the flags' and the run's, its model float32.
     assert _Engine.built == [(2, exp_smoke().dataset.t_g, torch.float32)]
     report = json_loads((output / "report.json").read_text(), dict[str, object])
     generated = from_plain(report["generated"], dict[str, object])
@@ -100,7 +98,6 @@ def test_main_writes_a_report_and_viewer_bundles(
     assert generated["horizon"] == real["horizon"] == 3
     found = from_plain(report["departures"], dict[str, object])
     assert from_plain(found["generated"], dict[str, object])["episodes"] == 2
-    # Both real episodes are longer than the horizon of 3.
     assert from_plain(found["real"], dict[str, object])["decisions"] == 2 * 3
     run = from_plain(report["run"], dict[str, object])
     assert from_plain(run["decisions_generated"], int) == 6
@@ -203,17 +200,6 @@ def _corpus(root: Path) -> Path:
     path = root / "corpora" / "test.json"
     write_corpus(path, entries=entries)
     return path
-
-
-def _tiny_trained(
-    experiment: str,
-    checkpoint: Path,
-    *,
-    overrides: Sequence[str] = (),
-) -> tuple[WorldModel, WorldModelLoop.Config]:
-    """Stand in for ``load_world_model``: a tiny model and the smoke experiment."""
-    del experiment, checkpoint, overrides
-    return tiny_model(small_schema()), exp_smoke()
 
 
 if __name__ == "__main__":

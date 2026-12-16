@@ -296,19 +296,16 @@ def _write(
     """Publish ``chosen`` in order as shards of about ``shard`` decisions."""
     entries: list[tuple[Path, ManifestLine]] = []
     episodes: list[Episode] = []
-    provenance: dict[str, str] = {}
     for position, ((source, line), summary) in enumerate(chosen):
         (episode,) = replay_episodes(source, line, summaries=[summary])
         episodes.append(_cut(episode, cap=cap))
-        provenance = line.provenance | origin
         size = sum(len(e.actions) for e in episodes)
         if size >= shard or position == len(chosen) - 1:
-            index = len(entries)
             written = write_shard(
                 directory,
-                index=index,
+                index=len(entries),
                 episodes=episodes,
-                provenance=provenance,
+                provenance=line.provenance | origin,
             )
             entries.append((directory, written))
             episodes = []

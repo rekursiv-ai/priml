@@ -26,6 +26,7 @@ move with the input, which the train step never sees.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, NotRequired, Self, TypedDict, cast, override
@@ -279,8 +280,8 @@ class _SudokuBatches:
         starts = self.bounds[:-1]
         # One host sync for every bound, not two per puzzle.
         bounds = zip(
-            from_plain(starts.tolist(), list[int]),
-            from_plain((self.bounds[1:] - starts).tolist(), list[int]),
+            cast(Sequence[int], starts.tolist()),
+            cast(Sequence[int], (self.bounds[1:] - starts).tolist()),
             strict=True,
         )
         # Two-level shuffle: permute each puzzle's own augmented copies, then

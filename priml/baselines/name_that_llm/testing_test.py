@@ -244,7 +244,10 @@ def test_trace_restores_generators_and_monitoring_after_entry_failure(
 
 
 def test_trace_rejects_generator_creation_outside_an_active_context() -> None:
-    with pytest.raises(ValueError, match=r"^Expected self\.hooks is not None\.$"):
+    with pytest.raises(
+        ValueError,
+        match=r"^NumericalTrace is not active; enter it first\.$",
+    ):
         NumericalTrace()._generator(42)
 
 

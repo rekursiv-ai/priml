@@ -61,7 +61,6 @@ def test_kernels_run_as_python_inside_and_compiled_again_after() -> None:
     with eager():
         assert not isinstance(rules.daylight_numba, Dispatcher)
         assert not isinstance(replay.fnv1a_numba, Dispatcher)
-        # A kernel imported by name into another module goes eager there too.
         assert not isinstance(play_numba, Dispatcher)
     assert replay.fnv1a_numba is kernel
 
@@ -85,7 +84,6 @@ def test_a_kernel_wraps_its_integers_on_any_thread_as_compiled_code_does() -> No
         b"ghost",
         b"\x00\x00gh\x00\x00\x00ost\x00",
         bytes(range(256)),
-        # Runs walked by period: two end mid-period, one is whole; and a short run.
         b"\x02" * 600 + b"\x00" * 3 + b"\xff" * 512 + b"g" * 65 + b"\x01" * 1_300,
     ],
 )
@@ -102,7 +100,6 @@ def test_the_python_hash_is_the_kernels(data: bytes) -> None:
 
 
 def test_the_python_hash_refuses_elements_wider_than_a_byte() -> None:
-    # The kernel hashes one byte an element; the bytes of wider ones hash apart.
     with pytest.raises(TypeError, match="uint8"):
         eager_module._fnv1a(np.zeros(2, np.uint16))
 
@@ -153,7 +150,6 @@ def test_a_kernel_and_its_callees_run_as_python_then_compiled_again() -> None:
         assert _calls_uncompiled(3) == 8
         assert _calls_uncompiled is not kernel
     assert _calls_uncompiled is kernel
-    # Neither compiled: the callee ran as Python too.
     assert not kernel.signatures
     assert not _uncompiled.signatures
 
@@ -242,7 +238,6 @@ def test_the_intrinsics_and_the_libm_stand_in_and_a_name_adds_one() -> None:
         table = rules.daylight_table()
         assert table.shape == (rules.DAYLIGHT_TIMESTEPS,)
         light = np.array([table[7], table[100_000]])
-        # numpy's float32 calls may round apart from the libm's, but not at the anchor.
         assert {jit.cosf, jit.sinf, jit.powf}.isdisjoint({np.cos, np.sin, np.power})
         libm = np.array(
             [
@@ -277,7 +272,6 @@ def test_the_helpers_atomics_read_and_write_a_word_and_their_pause_yields(
         monkeypatch.setattr(time, "sleep", slept.append)
         env.pause()
     assert words.tolist() == [0, 7, 0]
-    # A zero sleep releases the GIL to the thread a helper spins for, and no longer.
     assert slept == [0]
 
 
@@ -364,7 +358,6 @@ def test_a_block_inside_another_plays_its_own_world_then_the_outer_ones() -> Non
     with eager(world=tiny_world):
         for _ in range(2):
             with eager(world=partial(tiny_world, timestep=late)):
-                # The hash's stand-in, not the outer stand-in's kernel run as Python.
                 assert replay.fnv1a_numba is eager_module._fnv1a
                 clocks.append(_clock())
             assert not isinstance(rules.daylight_numba, Dispatcher)
@@ -388,7 +381,6 @@ def test_a_records_fields_read_and_write_through_to_its_array() -> None:
     states = new_states(1)
     viewed = eager_module._viewed(env_state(states, 0))
     assert isinstance(viewed, eager_module._Fields)
-    # The record view reads as the State a kernel reads.
     fields = cast("EnvState", viewed)
     fields.player_level = 3
     blocks = typed(np.asarray(fields.map), np.uint8)
@@ -396,7 +388,6 @@ def test_a_records_fields_read_and_write_through_to_its_array() -> None:
     assert np.asarray(fields.map) is blocks
     assert (fields.player_level, env_state(states, 0).player_level) == (3, 3)
     assert typed(states["map"], np.uint8)[0, 1, 2, 3] == BlockType.WATER
-    # Python code a kernel hands its record reads and writes fields by name.
     viewed["timestep"] = 9
     assert (viewed["timestep"], env_state(states, 0).timestep) == (9, 9)
     plain = _Pair(states=1, size=2)
@@ -414,12 +405,10 @@ def test_a_structured_arrays_records_read_once_and_write_back() -> None:
     assert records[np.int64(0)] is first
     cast("EnvState", first).timestep = 5
     records[1] = first
-    # A field of records reads as records too: a floor's creatures.
     assert isinstance(cast("EnvState", first).passive_mobs, eager_module._Records)
     cows = cast("EnvState", first).passive_mobs[3]
     cows.health[1] = np.float32(2.0)
     assert typed(states["passive_mobs"]["health"], np.float32)[0, 3, 1] == 2.0
-    # A record field reads and writes its own record's, not the first record's.
     states["inventory"]["wood"] = [4, 7]
     second = cast("EnvState", records[1])
     assert second.inventory.wood == 7
@@ -433,7 +422,6 @@ def test_a_structured_arrays_records_read_once_and_write_back() -> None:
     grid = eager_module._viewed(new_states(4).reshape(2, 2))
     assert isinstance(grid, eager_module._Records)
     assert type(grid[1, 0]) is np.record
-    # A plain tuple's plain arrays read as recarrays, its records as records.
     counts = np.zeros(2)
     held = eager_module._viewed((states, counts))
     assert type(held) is tuple

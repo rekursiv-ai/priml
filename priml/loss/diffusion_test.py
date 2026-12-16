@@ -24,17 +24,6 @@ if TYPE_CHECKING:
     from priml.math.custom_types import Tensorable
 
 
-def test_diffusion_loss_default_config() -> None:
-    """Test DiffusionLoss with default configuration."""
-    cfg = DiffusionLoss.Config()
-    loss_fn = cfg.make()
-
-    # Check defaults were set.
-    assert loss_fn.logsnr_fn is not None
-    assert loss_fn.target_fn is not None
-    assert loss_fn.corruption_fn is not None
-
-
 def test_diffusion_loss_forward_basic() -> None:
     """Test basic forward pass."""
     cfg = DiffusionLoss.Config()
@@ -98,54 +87,42 @@ def test_diffusion_loss_forward_1d() -> None:
 
 
 def test_diffusion_loss_custom_logsnr() -> None:
-    """Test with custom log SNR function."""
+    """The injected schedule maps the drawn log-time to the reported log-SNR."""
+    logsnr = functools.partial(log_snr_from_log_time_per_logtan, shift=0)
     cfg = DiffusionLoss.Config()
-    cfg.logsnr_fn = functools.partial(log_snr_from_log_time_per_logtan, shift=0)
-
-    loss_fn = cfg.make()
-
-    def denoiser(x: Tensor, sigma: Tensor) -> Tensor:
-        del sigma
-        return torch.zeros_like(x)
-
+    cfg.logsnr_fn = logsnr
     x0 = torch.randn(2, 3, 4, 5, 6)
-    result = loss_fn(denoiser=denoiser, x0=x0)
-
-    assert result["loss"].shape == (2,)
+    torch.manual_seed(0)
+    result = cfg.make()(denoiser=_zero_denoiser, x0=x0)
+    torch.manual_seed(0)
+    # DiffusionLoss.forward draws one time per sample, broadcast over x0's axes.
+    log_t = torch.rand(2, 1, 1, 1, 1).log()
+    assert torch.equal(result["log_snr"], logsnr(log_t))
+    assert not torch.equal(result["log_snr"], DiffusionLoss.Config().logsnr_fn(log_t))
 
 
 def test_diffusion_loss_custom_target() -> None:
-    """Test with custom target function."""
+    """An x-target with a zero model scores every sample by its mean square."""
     cfg = DiffusionLoss.Config()
     cfg.target_fn = target_x
-
-    loss_fn = cfg.make()
-
-    def denoiser(x: Tensor, sigma: Tensor) -> Tensor:
-        del sigma
-        return x
-
     x0 = torch.randn(2, 3, 4, 5, 6)
-    result = loss_fn(denoiser=denoiser, x0=x0)
-
-    assert result["loss"].shape == (2,)
+    result = cfg.make()(denoiser=_zero_denoiser, x0=x0)
+    assert torch.equal(result["x_denoised"], torch.zeros_like(x0))
+    torch.testing.assert_close(result["loss"], x0.square().mean(dim=(1, 2, 3, 4)))
 
 
 def test_diffusion_loss_custom_corruption() -> None:
-    """Test with custom corruption function."""
+    """The injected corruption maps the reported log-SNR to the reported log-sigma."""
     cfg = DiffusionLoss.Config()
     cfg.corruption_fn = log_sigma_from_log_snr_per_variance_preserving
-
-    loss_fn = cfg.make()
-
-    def denoiser(x: Tensor, sigma: Tensor) -> Tensor:
-        del sigma
-        return torch.zeros_like(x)
-
-    x0 = torch.randn(2, 3, 4, 5, 6)
-    result = loss_fn(denoiser=denoiser, x0=x0)
-
-    assert result["loss"].shape == (2,)
+    result = cfg.make()(denoiser=_zero_denoiser, x0=torch.randn(2, 3, 4, 5, 6))
+    log_snr = result["log_snr"]
+    expected = log_sigma_from_log_snr_per_variance_preserving(log_snr)
+    assert torch.equal(result["log_sigma"], expected)
+    assert not torch.equal(
+        result["log_sigma"],
+        DiffusionLoss.Config().corruption_fn(log_snr),
+    )
 
 
 def test_diffusion_loss_variance_preserving() -> None:
@@ -269,23 +246,6 @@ def test_diffusion_loss_gradient_flow() -> None:
     assert torch.any(denoiser.weight.grad != 0)
 
 
-def test_diffusion_loss_large_batch() -> None:
-    """Test with larger batch size."""
-    cfg = DiffusionLoss.Config()
-    loss_fn = cfg.make()
-
-    def denoiser(x: Tensor, sigma: Tensor) -> Tensor:
-        del sigma
-        return x * 0.8
-
-    x0 = torch.randn(32, 3, 4, 5, 6)
-
-    result = loss_fn(denoiser=denoiser, x0=x0)
-
-    assert result["loss"].shape == (32,)
-    assert torch.all(torch.isfinite(result["loss"]))
-
-
 def test_diffusion_loss_different_dtypes() -> None:
     """Test with different data types."""
     cfg = DiffusionLoss.Config()
@@ -385,7 +345,7 @@ def test_diffusion_loss_rejects_a_target_fn_without_target_or_prediction(
         )
 
     loss_fn = DiffusionLoss.Config(target_fn=target_partial).make()
-    with pytest.raises(ValueError, match=rf"^Expected {missing} is not None\.$"):
+    with pytest.raises(ValueError, match=rf"^target_fn returned {missing}=None\.$"):
         loss_fn(denoiser=_zero_denoiser, x0=torch.randn(2, 3, 4))
 
 

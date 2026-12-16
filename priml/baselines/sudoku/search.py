@@ -40,9 +40,10 @@ Seam contract: :func:`run_search` / :meth:`HpsSearch.run` consume a bare
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import partial
+from itertools import count
 from typing import TYPE_CHECKING, cast
 
 import math
@@ -122,6 +123,29 @@ class LearnedPinSearchResult:
     depth: Tensor
     visited_predictions: list[Tensor]
     visited_puzzles: list[Tensor]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class PinLevel[R]:
+    """One rolled-out frontier of :func:`expand_pin_tree`.
+
+    Attributes:
+      level: Pins committed on every board (1-based).
+      boards: ``[N, G]`` pinned candidate boards.
+      puzzles: ``[N]`` owning batch row per board.
+      node_index: ``[N]`` each board's 0-based rollout count within its
+        puzzle, in visitation order.
+      logits: ``[N, G, V]`` concatenated rollout logits.
+      rollouts: The rollout output of each ``max_rows`` chunk, in row order.
+
+    """
+
+    level: int
+    boards: Tensor
+    puzzles: Tensor
+    node_index: Tensor
+    logits: Tensor
+    rollouts: list[R]
 
 
 class HpsSearch:
@@ -333,9 +357,8 @@ class HpsSearch:
         accepted = (root_scores >= root_threshold) & scored
         final_predictions = root_predictions.clone()
         final_scores = root_scores.clone()
-        nodes = torch.zeros(batch_size, dtype=torch.int64, device=device)
-        depth = torch.full((batch_size,), -1, dtype=torch.int64, device=device)
-        depth[accepted] = 0
+        depth = torch.where(accepted, 0, -1)
+        nodes = torch.zeros_like(depth)
         active = ~accepted & scored
         visited_predictions: list[Tensor] = []
         visited_puzzles: list[Tensor] = []
@@ -371,8 +394,8 @@ class HpsSearch:
                 max_rows=cfg.search_max_rows,
             )
             final_predictions = torch.where(
-                search.accepted.unsqueeze(-1),
-                search.grids.to(final_predictions.dtype),
+                search.accepted[:, None],
+                search.grids,
                 final_predictions,
             )
             final_scores = torch.where(search.accepted, search.scores, final_scores)
@@ -619,73 +642,32 @@ def run_pin_search_fast(
     accept = accept_fn or partial(accepted_grids, groups=groups)
     b = media.shape[0]
     device = media.device
-    cells_l1, digits_l1 = select_pin_candidates(
-        base_logits,
-        media,
-        n_cells=cell_attempts,
-        n_digits=candidates,
-    )
     nodes = torch.zeros(b, dtype=torch.int64, device=device)
     depth_used = torch.full((b,), -1, dtype=torch.int64, device=device)
     found = torch.zeros(b, dtype=torch.bool, device=device)
     grids = media.clone()
-
-    for attempt in range(cell_attempts):
-        eligible = active & ~found & (nodes + candidates <= budget)
-        puzzles = eligible.nonzero(as_tuple=True)[0]
-        if not puzzles.shape[0]:
-            break
-        # Level-1 frontier: C candidate boards per puzzle at this attempt's
-        # root entropy cell.
-        frontier_puzzle = puzzles.repeat_interleave(candidates)
-        boards = media[puzzles].clone().repeat_interleave(candidates, dim=0)
-        cell0 = cells_l1[puzzles, attempt].repeat_interleave(candidates)
-        digit0 = digits_l1[puzzles, attempt].reshape(-1)
-        rows_local = torch.arange(boards.shape[0], device=device)
-        boards[rows_local, cell0] = digit0.to(boards.dtype)
-
-        for level in range(1, depth + 1):
-            logits_list: list[Tensor] = []
-            for lo in range(0, boards.shape[0], max_rows):
-                chunk_logits, _ = rollout(
-                    boards[lo : lo + max_rows],
-                    frontier_puzzle[lo : lo + max_rows],
-                )
-                logits_list.append(chunk_logits)
-            logits = torch.cat(logits_list)
-            preds = logits.argmax(dim=-1)
-            nodes.scatter_add_(0, frontier_puzzle, torch.ones_like(frontier_puzzle))
-            acc = accept(preds, media[frontier_puzzle])
-            win_rows = acc.nonzero(as_tuple=True)[0]
-            if win_rows.shape[0]:
-                # Any accepting node's grid IS the unique solution;
-                # same-puzzle duplicates overwrite with identical content.
-                win_puzzles = frontier_puzzle[win_rows]
-                grids[win_puzzles] = preds[win_rows].to(grids.dtype)
-                depth_used[win_puzzles] = level
-                found[win_puzzles] = True
-            if level < depth:
-                # Expand survivors whose puzzle is unresolved and within budget.
-                child_count = cast(int, candidates ** (level + 1))
-                expandable = ~found[frontier_puzzle] & (
-                    nodes[frontier_puzzle] + child_count <= budget
-                )
-                keep = expandable.nonzero(as_tuple=True)[0]
-                if not keep.shape[0]:
-                    break
-                parent_boards = boards[keep]
-                cell_d, dig_d = select_pin_candidates(
-                    logits[keep],
-                    parent_boards,
-                    n_cells=1,
-                    n_digits=candidates,
-                )
-                boards = parent_boards.repeat_interleave(candidates, dim=0)
-                frontier_puzzle = frontier_puzzle[keep].repeat_interleave(candidates)
-                cell_child = cell_d[:, 0].repeat_interleave(candidates)
-                digit_child = dig_d[:, 0].reshape(-1)
-                rows_local = torch.arange(boards.shape[0], device=device)
-                boards[rows_local, cell_child] = digit_child.to(boards.dtype)
+    for level in expand_pin_tree(
+        rollout,
+        lambda part: part[0],
+        media=media,
+        base_logits=base_logits,
+        active=active,
+        resolved=found,
+        nodes=nodes,
+        depth=depth,
+        candidates=candidates,
+        cell_attempts=cell_attempts,
+        budget=budget,
+        max_rows=max_rows,
+    ):
+        preds = level.logits.argmax(dim=-1)
+        win_rows = accept(preds, media[level.puzzles]).nonzero(as_tuple=True)[0]
+        # Any accepting node's grid IS the unique solution; same-puzzle
+        # duplicates overwrite with identical content.
+        win_puzzles = level.puzzles[win_rows]
+        grids[win_puzzles] = preds[win_rows].to(grids.dtype)
+        depth_used[win_puzzles] = level.level
+        found[win_puzzles] = True
     return found, grids, nodes, depth_used
 
 
@@ -725,12 +707,6 @@ def run_learned_pin_search_fast(
     """
     batch_size = media.shape[0]
     device = media.device
-    cells_root, digits_root = select_pin_candidates(
-        base_logits,
-        media,
-        n_cells=cell_attempts,
-        n_digits=candidates,
-    )
     nodes = torch.zeros(batch_size, dtype=torch.int64, device=device)
     depth_used = torch.full((batch_size,), -1, dtype=torch.int64, device=device)
     accepted = torch.zeros(batch_size, dtype=torch.bool, device=device)
@@ -743,86 +719,41 @@ def run_learned_pin_search_fast(
     )
     visited_predictions: list[Tensor] = []
     visited_puzzles: list[Tensor] = []
-
-    for attempt in range(cell_attempts):
-        eligible = active & ~accepted & (nodes + candidates <= budget)
-        puzzles = eligible.nonzero(as_tuple=True)[0]
-        if not puzzles.shape[0]:
-            break
-        frontier_puzzle = puzzles.repeat_interleave(candidates)
-        boards = media[puzzles].clone().repeat_interleave(candidates, dim=0)
-        root_cell = cells_root[puzzles, attempt].repeat_interleave(candidates)
-        root_digit = digits_root[puzzles, attempt].reshape(-1)
-        local_rows = torch.arange(boards.shape[0], device=device)
-        boards[local_rows, root_cell] = root_digit.to(boards.dtype)
-
-        for level in range(1, depth + 1):
-            logits_parts: list[Tensor] = []
-            score_parts: list[Tensor] = []
-            for lo in range(0, boards.shape[0], max_rows):
-                logits_part, score_part = rollout(
-                    boards[lo : lo + max_rows],
-                    frontier_puzzle[lo : lo + max_rows],
-                )
-                logits_parts.append(logits_part)
-                score_parts.append(score_part)
-            logits = torch.cat(logits_parts)
-            verifier_scores = torch.cat(score_parts).float()
-            predictions = logits.argmax(dim=-1)
-            visited_predictions.append(predictions)
-            visited_puzzles.append(frontier_puzzle)
-            nodes.scatter_add_(0, frontier_puzzle, torch.ones_like(frontier_puzzle))
-
-            positive_rows = (verifier_scores >= acceptance_threshold).nonzero(
-                as_tuple=True,
-            )[0]
-            if positive_rows.shape[0]:
-                positive_puzzles = frontier_puzzle[positive_rows]
-                first_positive = torch.full(
-                    (batch_size,),
-                    boards.shape[0],
-                    dtype=torch.int64,
-                    device=device,
-                )
-                first_positive.scatter_reduce_(
-                    0,
-                    positive_puzzles,
-                    positive_rows,
-                    reduce="amin",
-                    include_self=True,
-                )
-                winning_puzzles = (
-                    (first_positive < boards.shape[0]) & ~accepted
-                ).nonzero(as_tuple=True)[0]
-                winning_rows = first_positive[winning_puzzles]
-                grids[winning_puzzles] = predictions[winning_rows].to(grids.dtype)
-                scores[winning_puzzles] = verifier_scores[winning_rows]
-                depth_used[winning_puzzles] = level
-                accepted[winning_puzzles] = True
-
-            if level == depth:
-                break
-            child_count = cast(int, candidates ** (level + 1))
-            expandable = ~accepted[frontier_puzzle] & (
-                nodes[frontier_puzzle] + child_count <= budget
-            )
-            keep = expandable.nonzero(as_tuple=True)[0]
-            if not keep.shape[0]:
-                break
-            parent_boards = boards[keep]
-            child_cell, child_digits = select_pin_candidates(
-                logits[keep],
-                parent_boards,
-                n_cells=1,
-                n_digits=candidates,
-            )
-            boards = parent_boards.repeat_interleave(candidates, dim=0)
-            frontier_puzzle = frontier_puzzle[keep].repeat_interleave(candidates)
-            pinned_cell = child_cell[:, 0].repeat_interleave(candidates)
-            pinned_digit = child_digits[:, 0].reshape(-1)
-            local_rows = torch.arange(boards.shape[0], device=device)
-            boards[local_rows, pinned_cell] = pinned_digit.to(boards.dtype)
-
+    for level in expand_pin_tree(
+        rollout,
+        lambda part: part[0],
+        media=media,
+        base_logits=base_logits,
+        active=active,
+        resolved=accepted,
+        nodes=nodes,
+        depth=depth,
+        candidates=candidates,
+        cell_attempts=cell_attempts,
+        budget=budget,
+        max_rows=max_rows,
+    ):
+        verifier_scores = torch.cat([score for _, score in level.rollouts]).float()
+        predictions = level.logits.argmax(dim=-1)
+        visited_predictions.append(predictions)
+        visited_puzzles.append(level.puzzles)
+        positive_rows = (verifier_scores >= acceptance_threshold).nonzero(
+            as_tuple=True,
+        )[0]
+        rows = level.puzzles.shape[0]
+        first_positive = torch.full((batch_size,), rows, device=device)
+        first_positive.scatter_reduce_(
+            0,
+            level.puzzles[positive_rows],
+            positive_rows,
+            reduce="amin",
+        )
+        winning_puzzles = (first_positive < rows).nonzero(as_tuple=True)[0]
+        winning_rows = first_positive[winning_puzzles]
+        grids[winning_puzzles] = predictions[winning_rows].to(grids.dtype)
+        scores[winning_puzzles] = verifier_scores[winning_rows]
+        depth_used[winning_puzzles] = level.level
+        accepted[winning_puzzles] = True
     return LearnedPinSearchResult(
         accepted=accepted,
         grids=grids,
@@ -832,6 +763,110 @@ def run_learned_pin_search_fast(
         visited_predictions=visited_predictions,
         visited_puzzles=visited_puzzles,
     )
+
+
+def expand_pin_tree[R](
+    rollout: Callable[[Tensor, Tensor], R],
+    logits_of: Callable[[R], Tensor],
+    *,
+    media: Tensor,
+    base_logits: Tensor,
+    active: Tensor,
+    resolved: Tensor,
+    nodes: Tensor,
+    depth: int,
+    candidates: int,
+    cell_attempts: int,
+    budget: int,
+    max_rows: int,
+) -> Iterator[PinLevel[R]]:
+    """Expand the label-free pin tree breadth-first, one rolled-out level at a time.
+
+    Per attempt, each eligible puzzle pins its ``candidates`` best digits at
+    that attempt's root entropy cell; every later level pins each surviving
+    node's best digits at its own max-entropy undecided cell
+    (:func:`select_pin_candidates`). Frontier blocks are contiguous and
+    ``candidates**level`` rows per puzzle, since expansion is all-or-nothing
+    per puzzle. A puzzle is expanded only while ``nodes`` plus the next
+    level's width stays within ``budget``.
+
+    Args:
+      rollout: ``(boards, rows) -> R`` on gathered rows, called per
+        ``max_rows`` chunk.
+      logits_of: The ``[N, G, V]`` logits of one rollout chunk; they choose
+        each child's pin.
+      media: ``[B, G]`` ORIGINAL puzzle boards.
+      base_logits: ``[B, G, V]`` root rollout logits (level-1 cell source).
+      active: ``[B]`` rows to search.
+      resolved: ``[B]`` bool; rows the consumer sets while holding a level
+        are neither expanded nor restarted.
+      nodes: ``[B]`` int64 rollout counts, advanced in place by each level's
+        rows before it is yielded.
+      depth: Max pins per hypothesis path (``K``).
+      candidates: Digit candidates per pin cell (``C``).
+      cell_attempts: Level-1 cell restarts (``A``).
+      budget: Max node rollouts per puzzle.
+      max_rows: Rollout chunk width (memory guard).
+
+    Yields:
+      level: Each rolled-out frontier, attempt-major then breadth-first.
+
+    """
+    cells_root, digits_root = select_pin_candidates(
+        base_logits,
+        media,
+        n_cells=cell_attempts,
+        n_digits=candidates,
+    )
+    for attempt in range(cell_attempts):
+        owners = (active & ~resolved & (nodes + candidates <= budget)).nonzero(
+            as_tuple=True,
+        )[0]
+        if not owners.shape[0]:
+            return
+        parents = media[owners]
+        cells = cells_root[owners, attempt]
+        digits = digits_root[owners, attempt]
+        for level in count(1):
+            boards = parents.repeat_interleave(candidates, dim=0)
+            puzzles = owners.repeat_interleave(candidates)
+            rows = torch.arange(boards.shape[0], device=media.device)
+            boards[rows, cells.repeat_interleave(candidates)] = digits.reshape(-1).to(
+                boards.dtype,
+            )
+            rollouts = [
+                rollout(boards[lo : lo + max_rows], puzzles[lo : lo + max_rows])
+                for lo in range(0, boards.shape[0], max_rows)
+            ]
+            logits = torch.cat([logits_of(part) for part in rollouts])
+            node_index = nodes[puzzles] + rows.remainder(cast(int, candidates**level))
+            nodes.scatter_add_(0, puzzles, torch.ones_like(puzzles))
+            yield PinLevel(
+                level=level,
+                boards=boards,
+                puzzles=puzzles,
+                node_index=node_index,
+                logits=logits,
+                rollouts=rollouts,
+            )
+            if level == depth:
+                break
+            keep = (
+                ~resolved[puzzles]
+                & (nodes[puzzles] + cast(int, candidates ** (level + 1)) <= budget)
+            ).nonzero(as_tuple=True)[0]
+            if not keep.shape[0]:
+                break
+            parents = boards[keep]
+            owners = puzzles[keep]
+            child_cells, child_digits = select_pin_candidates(
+                logits[keep],
+                parents,
+                n_cells=1,
+                n_digits=candidates,
+            )
+            cells = child_cells[:, 0]
+            digits = child_digits[:, 0]
 
 
 def _empty_result(media: Tensor) -> SearchResult:

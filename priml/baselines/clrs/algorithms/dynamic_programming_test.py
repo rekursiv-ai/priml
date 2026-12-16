@@ -25,7 +25,6 @@ def test_lcs_first_row_points_left_after_a_match() -> None:
         np.array([0, 2]),
         np.array([0, 1]),
     ).split_stages()
-    # Cell (0, 1) sits at row 0, column 1 + len(x); class 2 is "left".
     assert np.array_equal(b.data[0, 0, 3, ...], [0.0, 0.0, 1.0, 0.0])
 
 

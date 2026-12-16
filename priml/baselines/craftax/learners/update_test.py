@@ -115,7 +115,6 @@ def test_a_policy_with_a_carry_is_refused() -> None:
     config.channels_hidden = 4
     config.num_layers = 1
     config.num_actions = 3
-    # Two layers of 5 for 4 agents: a carry, where the actor-critic's is empty.
     rollout = replace(_rollout(agents=4, rows=3), initial_states=torch.zeros(2, 4, 5))
     update = ShuffledTransitions(ShuffledTransitions.Config())
     with pytest.raises(ValueError, match="from no carry"):
@@ -139,7 +138,6 @@ def test_each_pass_shuffles_every_transition_keyed_by_seed_and_epoch() -> None:
     assert torch.equal(shuffles(seed=0, epoch=0, transitions=16, passes=2), first)
     assert not torch.equal(shuffles(seed=0, epoch=1, transitions=16, passes=2), first)
     assert not torch.equal(shuffles(seed=1, epoch=0, transitions=16, passes=2), first)
-    # Seeds that differ only above 32 bits still draw apart.
     high = shuffles(seed=2**32, epoch=0, transitions=16, passes=2)
     assert not torch.equal(high, first)
 
@@ -263,7 +261,6 @@ def test_a_step_learning_from_shuffled_transitions_resumes_exactly() -> None:
         saved = copy.deepcopy(step.state_dict())
         expected = [step.train_step()["model"]]
         expected += [p.detach().clone() for p in step.model.parameters()]
-        # The rollout keeps its bootstrap row.
         assert step.rollout.slots[0].observations.shape[0] == 3
         step.load_state_dict(saved)
         actual = [step.train_step()["model"]]

@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import IO, TYPE_CHECKING, TypedDict, cast
+
+import tempfile
 
 from pyarrow import Table, parquet
 from treekle import json_loads
 
 import numpy as np
+import pyarrow as pa
 import pytest
 
 from priml.baselines.casmi2026.isolated import ELEMENT_MASSES, IDENTITY_RDKIT
 from priml.baselines.casmi2026.scripts import second_fragments
+from priml.baselines.casmi2026.scripts.ragged import save_stream
 from priml.baselines.casmi2026.scripts.second_fragments import (
     FragmentChemistry,
     fragment_masses,
@@ -27,6 +31,8 @@ if TYPE_CHECKING:
 
 
 class _Manifest(TypedDict):
+    format_version: int
+    numpy: str
     rows: int
     masses: int
     rdkit: str
@@ -68,20 +74,16 @@ def _molecule(
 
 
 _MOLECULES = {
-    # Ethanol heavy-atom chain with its hydrogens.
     "CCO": _molecule([("C", 3), ("C", 2), ("O", 1)], [(0, 1), (1, 2)]),
     "[Xx]": _molecule([("Xx", 0)], []),
     "C": _molecule([("C", 4)], []),
 }
 
 
-_CHEM = SimpleNamespace(MolFromSmiles=_MOLECULES.get)
-
-
 class _Context:
     def __init__(self, version: str) -> None:
         assert version == IDENTITY_RDKIT
-        self.chem = _CHEM
+        self.chem = SimpleNamespace(MolFromSmiles=_MOLECULES.get)
 
 
 @pytest.fixture(autouse=True)
@@ -117,7 +119,7 @@ def test_masses_fall_back_to_the_parent_without_bonds_or_above_the_cap() -> None
 
 def test_a_wrong_release_is_rejected() -> None:
     with pytest.raises(ValueError, match=rf"require RDKit {IDENTITY_RDKIT}\."):
-        _ = FragmentChemistry("0.0.0")
+        FragmentChemistry("0.0.0")
 
 
 def test_graph_weights_include_attached_hydrogens_and_bonds_keep_order() -> None:
@@ -142,10 +144,10 @@ def test_graph_rejects_unparsable_and_unknown_element_structures(smiles: str) ->
 def test_prepare_writes_ragged_masses_graphs_and_manifest(tmp_path: Path) -> None:
     source = tmp_path / "pool.parquet"
     parquet.write_table(
-        Table.from_pydict({"smiles": ["CCO", "unparsable", "C"]}),
+        Table.from_pydict({"row": [0, 1, 2], "smiles": ["CCO", "unparsable", "C"]}),
         source,
     )
-    output = tmp_path / "out"
+    output = tmp_path / "nested" / "out"
     prepare_second_fragments(source, output=output, version=IDENTITY_RDKIT)
     ethanol = sorted(
         {
@@ -157,8 +159,10 @@ def test_prepare_writes_ragged_masses_graphs_and_manifest(tmp_path: Path) -> Non
             _C + 2 * _H,
         },
     )
+    offsets = cast("NDArray[np.int64]", np.load(output / "frag_off.npy"))
+    assert offsets.dtype == np.int64
     np.testing.assert_array_equal(
-        cast("NDArray[np.int64]", np.load(output / "frag_off.npy")),
+        offsets,
         [0, len(ethanol), len(ethanol), len(ethanol) + 1],
     )
     np.testing.assert_allclose(
@@ -171,10 +175,13 @@ def test_prepare_writes_ragged_masses_graphs_and_manifest(tmp_path: Path) -> Non
         ("unparsable", False),
         ("C", True),
     ]
+    assert rows[0]["weights"] == [_C + 3 * _H, _C + 2 * _H, _O + _H]
     assert rows[0]["bonds"] == [[0, 1], [1, 2]]
     assert rows[1]["weights"] == []
     assert rows[1]["bonds"] == []
     manifest = json_loads((output / "manifest.json").read_text(), _Manifest)
+    assert manifest["format_version"] == 1
+    assert manifest["numpy"] == np.__version__
     assert manifest["rows"] == 3
     assert manifest["masses"] == len(ethanol) + 1
     assert manifest["rdkit"] == IDENTITY_RDKIT
@@ -182,6 +189,44 @@ def test_prepare_writes_ragged_masses_graphs_and_manifest(tmp_path: Path) -> Non
     assert manifest["max_bonds"] == 34
     assert set(manifest["generator"]) == {"second_fragments.py", "rdkit_backend.py"}
     assert list(manifest["inputs"]) == [str(source.resolve())]
+
+
+def test_prepare_keeps_the_declared_schema_and_row_groups_of_256(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "pool.parquet"
+    parquet.write_table(Table.from_pydict({"smiles": ["unparsable"] * 257}), source)
+    output = tmp_path / "out"
+    prepare_second_fragments(source, output=output, version=IDENTITY_RDKIT)
+    graphs = parquet.ParquetFile(output / "graphs.parquet")
+    assert graphs.metadata.num_row_groups == 2
+    assert graphs.schema_arrow.field("weights").type == pa.list_(pa.float64())
+
+
+def test_prepare_streams_float64_masses_through_a_file_in_the_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directories: list[Path] = []
+    dtypes: list[type[np.generic]] = []
+    original = tempfile.TemporaryFile
+
+    def temporary(**options: Path) -> IO[bytes]:
+        directories.append(options["dir"])
+        return original(dir=options["dir"])
+
+    def stream(raw: IO[bytes], path: Path, *, dtype: type[np.generic]) -> None:
+        dtypes.append(dtype)
+        save_stream(raw, path, dtype=dtype)
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", temporary)
+    monkeypatch.setattr(second_fragments, "save_stream", stream)
+    source = tmp_path / "pool.parquet"
+    parquet.write_table(Table.from_pydict({"smiles": ["C"]}), source)
+    output = tmp_path / "out"
+    prepare_second_fragments(source, output=output, version=IDENTITY_RDKIT)
+    assert directories == [output]
+    assert dtypes == [np.float64]
 
 
 def test_prepare_refuses_to_overwrite_its_input(tmp_path: Path) -> None:

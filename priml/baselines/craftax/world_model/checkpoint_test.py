@@ -11,10 +11,8 @@ from priml.baselines.craftax.world_model.experiments import WorldModelLoop, exp_
 from priml.baselines.craftax.world_model.model import WorldModel
 from priml.model.attention.flash4 import Flash4Varlen
 from priml.model.attention.kernel import SdpaVarlen
+from priml.model.linear import Linear
 from priml.model.transformer.block import TransformerBlock
-
-
-_HERE = "priml.baselines.craftax.world_model.checkpoint_test"
 
 
 def test_load_world_model_restores_weights_and_applies_overrides(
@@ -30,9 +28,7 @@ def test_load_world_model_restores_weights_and_applies_overrides(
         overrides=["dataset.sampler_seed=3"],
     )
     assert not model.training
-    assert isinstance(config, WorldModelLoop.Config)
     assert config.dataset.sampler_seed == 3
-    # Finalized: the corpus resolves beneath the archive root.
     assert str(config.dataset.corpus).endswith("smoke/corpora/smoke.json")
     for (name, ours), theirs in zip(
         model.state_dict().items(),
@@ -46,7 +42,10 @@ def test_a_flash4_world_model_experiment_loads_on_the_cpu(tmp_path: Path) -> Non
     torch.manual_seed(1)
     saved = exp_smoke().step.model.make()
     torch.save({"step": {"model": saved.state_dict()}}, tmp_path / "s.pt")
-    model, _ = load_world_model(f"{_HERE}.smoke_on_flash4", tmp_path / "s.pt")
+    model, _ = load_world_model(
+        "priml.baselines.craftax.world_model.checkpoint_test.smoke_on_flash4",
+        tmp_path / "s.pt",
+    )
     kernels = [m.attn_kernel for m in model.modules() if isinstance(m, VarlenAttention)]
     assert kernels
     assert all(isinstance(k, SdpaVarlen) for k in kernels)
@@ -54,12 +53,26 @@ def test_a_flash4_world_model_experiment_loads_on_the_cpu(tmp_path: Path) -> Non
     assert {p.dtype for p in model.parameters()} == {torch.float32}
 
 
-def test_an_experiment_training_another_model_is_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "experiment",
+    [
+        "priml.baselines.craftax.experiments.exp_smoke",
+        "priml.baselines.craftax.world_model.checkpoint_test.smoke_on_a_linear",
+    ],
+)
+def test_an_experiment_training_another_model_is_refused(
+    experiment: str,
+    tmp_path: Path,
+) -> None:
     with pytest.raises(TypeError, match="does not train a WorldModel"):
-        load_world_model(
-            "priml.baselines.craftax.experiments.exp_smoke",
-            tmp_path / "absent.pt",
-        )
+        load_world_model(experiment, tmp_path / "absent.pt")
+
+
+def smoke_on_a_linear() -> WorldModelLoop.Config:
+    """Return exp_smoke training a linear map instead of a world model."""
+    config = exp_smoke()
+    config.step.model = Linear.Config(channels_in=2, channels_out=3)
+    return config
 
 
 def smoke_on_flash4() -> WorldModelLoop.Config:

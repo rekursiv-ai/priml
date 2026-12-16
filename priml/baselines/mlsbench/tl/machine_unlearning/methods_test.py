@@ -8,6 +8,7 @@ run. ``reference_test.py`` checks every method's numbers against the scripts.
 from __future__ import annotations
 
 from typing import Final
+from unittest import mock
 
 import pytest
 import torch
@@ -89,7 +90,6 @@ def test_reinitialize_resets_norms_and_redraws_every_weight() -> None:
     assert isinstance(norm, torch.nn.BatchNorm2d)
     assert isinstance(linear, torch.nn.Linear)
     assert (conv.weight != 7).all()
-    # The reference leaves a convolution's bias as it was.
     assert (torch.as_tensor(conv.bias) == 7).all()
     assert torch.equal(norm.weight, torch.ones(4))
     assert torch.equal(norm.bias, torch.zeros(4))
@@ -102,7 +102,7 @@ def test_bad_teacher_freezes_a_copy_and_a_redrawn_copy_on_its_first_step() -> No
     model, optimizer = tiny()
     before = {k: v.clone() for k, v in model.state_dict().items()}
     method = BadTeacher.Config().make()
-    _ = method.unlearn_step(model, retain, forget, optimizer, step=0, epoch=0)
+    method.unlearn_step(model, retain, forget, optimizer, step=0, epoch=0)
     competent, incompetent = method.competent, method.incompetent
     assert competent is not None
     assert incompetent is not None
@@ -112,7 +112,7 @@ def test_bad_teacher_freezes_a_copy_and_a_redrawn_copy_on_its_first_step() -> No
     for teacher in (competent, incompetent):
         assert not teacher.training
         assert not any(p.requires_grad for p in teacher.parameters())
-    _ = method.unlearn_step(model, retain, forget, optimizer, step=1, epoch=0)
+    method.unlearn_step(model, retain, forget, optimizer, step=1, epoch=0)
     assert method.competent is competent
 
 
@@ -145,23 +145,6 @@ def test_bad_teacher_distills_retained_from_the_original_forget_from_the_random(
     assert loss > 0.01
 
 
-class StepCounter:
-    """An optimizer post-step hook that counts the updates."""
-
-    def __init__(self) -> None:
-        self.steps = 0
-
-    def __call__(
-        self,
-        optimizer: torch.optim.Optimizer,
-        args: tuple[object, ...],
-        kwargs: dict[str, object],
-    ) -> None:
-        """Count one update."""
-        del optimizer, args, kwargs
-        self.steps += 1
-
-
 @pytest.mark.parametrize(("epoch", "updates"), [(0, 2), (1, 2), (2, 1)])
 def test_scrub_runs_its_max_step_only_in_the_first_two_epochs(
     epoch: int,
@@ -170,10 +153,10 @@ def test_scrub_runs_its_max_step_only_in_the_first_two_epochs(
     retain, forget = batches()
     model, optimizer = tiny()
     method = Scrub.Config().make()
-    counter = StepCounter()
-    _ = optimizer.register_step_post_hook(counter)
-    _ = method.unlearn_step(model, retain, forget, optimizer, step=0, epoch=epoch)
-    assert counter.steps == updates
+    counter = mock.Mock()
+    optimizer.register_step_post_hook(counter)
+    method.unlearn_step(model, retain, forget, optimizer, step=0, epoch=epoch)
+    assert counter.call_count == updates
 
 
 def test_scrub_min_loss_is_gamma_times_cross_entropy_without_the_kl() -> None:

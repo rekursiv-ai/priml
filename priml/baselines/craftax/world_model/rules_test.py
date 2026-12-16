@@ -1,7 +1,9 @@
 """Check the legal-action rules on decoded frames, by hand and against the game."""
 
+from collections.abc import Sequence
+from typing import cast
+
 from torch import Tensor
-from treekle import from_plain
 
 import pytest
 import torch
@@ -38,7 +40,7 @@ def frame(*, item: int = 1, **values: int) -> tuple[Tensor, Tensor]:
 def legal(**values: int) -> set[int]:
     """Return the legal actions of ``frame(**values)`` as a set."""
     return set(
-        from_plain(legal_actions(*frame(**values)).nonzero()[:, 0].tolist(), list[int]),
+        cast(Sequence[int], legal_actions(*frame(**values)).nonzero()[:, 0].tolist()),
     )
 
 
@@ -49,7 +51,6 @@ def test_frames_of_played_states_allow_what_the_games_mask_allows(
     with eager(world=tiny_world):
         played = played_frames(world_seed=world_seed, decisions=8)
     got = legal_actions(played.cells, played.aux)
-    # A dark player cell leaves both ladder actions undetermined, so allowed.
     dark = played.cells[:, 49, 2] == 0
     expected = played.masks.clone()
     expected[dark, 18:20] = True
@@ -58,7 +59,6 @@ def test_frames_of_played_states_allow_what_the_games_mask_allows(
 
 
 def test_empty_inventory_allows_movement_do_and_noop_only() -> None:
-    # Full energy and health rule out sleep and rest: max need is 7 + 2 * 1.
     assert legal(energy=9, health=180) == {0, 1, 2, 3, 4, 5}
 
 
@@ -69,10 +69,8 @@ def test_sleeping_or_resting_allows_only_noop() -> None:
 
 def test_needs_and_health_below_maximum_allow_sleep_and_rest() -> None:
     assert {6, 17} <= legal(energy=8, health=179)
-    # Maximum energy is 7 + 2 * dexterity: 9 at dexterity 1, 11 at dexterity 2.
     assert 6 in legal(energy=10, dexterity=2)
     assert 6 not in legal(energy=11, dexterity=2)
-    # Health is on the 0.05-HP grid: 180 is 9 HP, the maximum at strength 1.
     assert 17 not in legal(health=180)
     assert 17 in legal(health=199, strength=2)
 
@@ -101,7 +99,6 @@ def test_crafting_follows_inventory_and_tool_level() -> None:
 
 
 def test_ladders_need_the_item_under_the_player() -> None:
-    # The item field stores ``item + 1``: 3 is a down ladder, 4 an up ladder.
     assert 18 in legal(item=3, floor_clear=1)
     assert 18 not in legal(item=3)
     assert 18 not in legal(item=3, floor_clear=1, floor=8)

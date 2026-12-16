@@ -20,13 +20,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def _zip() -> bytes:
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("tasks_1-20_v1-2/en-10k/qa1_x_train.txt", "1 a\n")
-    return buffer.getvalue()
-
-
 def _manifest(tmp_path: Path, files: dict[str, bytes]) -> Path:
     path = tmp_path / "sha256.txt"
     lines = [
@@ -41,7 +34,10 @@ def test_every_file_is_fetched_from_its_pinned_source_checked_and_unpacked(
 ) -> None:
     # Two spaces inside a name: ``sha256sum`` separates only the first pair.
     book = "pg19/test/1  a.txt"
-    files = {book: b"book", prepare_data.ZIP: _zip()}
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("tasks_1-20_v1-2/en-10k/qa1_x_train.txt", "1 a\n")
+    files = {book: b"book", prepare_data.ZIP: buffer.getvalue()}
     fetched: list[str] = []
 
     def download(url: str) -> bytes:

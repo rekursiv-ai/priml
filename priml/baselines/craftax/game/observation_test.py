@@ -127,7 +127,6 @@ def test_the_symbolic_view_is_jaxs_one_hot_and_the_scalars_match_the_packed_ones
     np.testing.assert_array_equal(symbolic[map_size:], packed[-INVENTORY_OBS_SIZE:])
     np.testing.assert_array_equal(symbolic_mask, packed_mask)
     tiles = symbolic[:map_size].reshape(OBS_ROWS * OBS_COLS, -1)
-    # Lit tiles, dark ones, and live creatures in view: the cases the view tells apart.
     assert 0 < tiles[:, -1].sum() < OBS_ROWS * OBS_COLS
     assert tiles[:, NUM_BLOCK_TYPES + NUM_ITEM_TYPES : -1].sum() > 0
 
@@ -164,9 +163,6 @@ def test_the_observation_passes_its_slot_counts_as_plain_int64s(
     assert counts == [3, 3, 2, 3, 3]
 
 
-# Every block, item and light level, inventory counts below 10, and each creature slot
-# live or not, of a random species, within 7 tiles of the player: some in view, some
-# past its edge, some on dark tiles.
 def _random_world(seed: int, *, row: int, col: int, level: int) -> NDArray[np.void]:
     """Return a world whose floor ``level`` is random within 7 tiles of the player."""
     draws = np.random.default_rng(seed)
@@ -196,7 +192,6 @@ def _random_world(seed: int, *, row: int, col: int, level: int) -> NDArray[np.vo
         )
         species = typed(states[name]["type_id"], np.int32)
         species[0, level] = draws.integers(0, NUM_MOB_TYPES, MOB_SLOTS)
-    # A ranged creature has two slots; the third is never live.
     typed(states["ranged_mobs"]["mask"], np.uint8)[0, level, MAX_RANGED_MOBS:] = 0
     for name in ("wood", "stone", "coal", "iron", "diamond", "sapling", "torches"):
         typed(states["inventory"][name], np.int32)[0] = draws.integers(0, 10)

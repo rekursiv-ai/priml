@@ -18,7 +18,6 @@ def metric(start: int, stop: int, key: str) -> HeadAccuracy:
 
 
 def test_each_head_reads_its_own_columns_and_labels() -> None:
-    # Columns 0-2 are the fine head, 3-4 the coarse head.
     logits = torch.tensor([[0.0, 5.0, 1.0, 2.0, 0.0], [3.0, 0.0, 1.0, 0.0, 4.0]])
     batch = {"label": torch.tensor([1, 2]), "label_coarse": torch.tensor([0, 1])}
     fine = metric(0, 3, "label")

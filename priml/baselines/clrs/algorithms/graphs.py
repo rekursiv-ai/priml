@@ -239,8 +239,14 @@ def articulation_points(a: Floats | Ints) -> Probes:
     child_cnt = np.zeros(n)
     is_cut = np.zeros(n)
 
-    state = {"is_cut_h": is_cut, "pi_h": pi, "d": d, "f": f, "low": low}
-    state["child_cnt"] = child_cnt
+    state = {
+        "is_cut_h": is_cut,
+        "pi_h": pi,
+        "d": d,
+        "f": f,
+        "low": low,
+        "child_cnt": child_cnt,
+    }
 
     def snapshot(at: tuple[int, int, int, int]) -> None:
         probes.push(Stage.HINT, _search_probe(state, time, (color, s_prev), at))

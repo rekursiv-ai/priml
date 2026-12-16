@@ -55,7 +55,7 @@ def test_standardization_rejects_unfitted_or_different_column_counts(fit: bool) 
     scaler = StandardScaler.Config().make()
     if fit:
         scaler.fit(np.arange(21, dtype=np.float32).reshape(7, 3))
-    with pytest.raises(ValueError, match="fitted number of feature columns"):
+    with pytest.raises(ValueError, match="feature columns; fitted on"):
         scaler.transform(np.zeros((2, 5), dtype=np.float32))
 
 

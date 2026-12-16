@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Self, override
 
 import json
 import logging
-import math
 
 from configgle import Fig, Makes
 from torch import Tensor
@@ -93,7 +92,7 @@ class VerifierLoss:
             cell_label,
             reduction="none",
         )
-        cell_loss = (cell_loss * cell_mask).sum(-1) / cell_mask.sum(-1).clamp(min=1)
+        cell_loss = (cell_loss * cell_mask).sum(1) / cell_mask.sum(1).clamp(min=1)
         return grid_loss + self.config.cell_weight * cell_loss
 
 
@@ -284,25 +283,23 @@ class VerifierFit:
 
         """
         cfg = self.config
-        step = 0
-        first_loss = math.nan
-        last_loss = math.nan
+        losses: list[float] = []
         progress = tqdm(total=cfg.max_steps, desc=cfg.experiment_name, unit="step")
-        while step < cfg.max_steps:
+        while len(losses) < cfg.max_steps:
             for batch in self.dataset.train_dataloader():
-                last_loss = self._train_step(batch)
-                if step == 0:
-                    first_loss = last_loss
-                step += 1
+                losses.append(self._train_step(batch))
                 progress.update(1)
-                if step >= cfg.max_steps:
+                if len(losses) >= cfg.max_steps:
                     break
         progress.close()
+        step, first_loss, last_loss = len(losses), losses[0], losses[-1]
         self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_torch_save(
+        temporary = self.checkpoint_path.with_suffix(".pt.tmp")
+        torch.save(
             {"step": {"model": self.model.state_dict(), "global_step": step}},
-            self.checkpoint_path,
+            temporary,
         )
+        temporary.replace(self.checkpoint_path)
         _atomic_write_json(
             self.run_dir / "metrics.json",
             {"step": step, "train/loss_first": first_loss, "train/loss": last_loss},
@@ -354,13 +351,6 @@ class VerifierFit:
         self.optimizer.zero_grad(set_to_none=True)
         self.scheduler.step()
         return float(loss.detach().mean())
-
-
-def _atomic_torch_save(state: Mapping[str, object], path: Path) -> None:
-    """Serialize with torch.save via tmp + rename (crash-safe)."""
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    torch.save(state, tmp)
-    tmp.replace(path)
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, object]) -> None:

@@ -1,4 +1,4 @@
-"""Utility modules: Identity, Skip, TiedLinear."""
+"""Utility modules: Dropout, Dropout2d, Activation, Identity, Skip, TiedLinear."""
 
 from __future__ import annotations
 
@@ -166,8 +166,7 @@ class Skip(ReadPassthroughMixin, nn.Module, passthrough="inner"):
 
     @override
     def forward(self, x: Tensor, **kwargs: object) -> Tensor:
-        inner = self.inner(x, **kwargs)
-        return x + inner
+        return x + self.inner(x, **kwargs)
 
 
 class TiedLinear(nn.Module, LateBound):

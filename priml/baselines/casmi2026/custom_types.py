@@ -6,25 +6,16 @@ Torch-free: the RDKit preparation interpreter imports this module.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
+from numpy.typing import NDArray
 
-if TYPE_CHECKING:
-    from numpy.typing import NDArray
-
-    import numpy as np
+import numpy as np
 
 
 type PredictionMatrix = np.ndarray[tuple[int, int], np.dtype[np.float32 | np.float64]]
-type QueryMasses = NDArray[np.float64]
-type GapWeights = NDArray[np.float64]
-type GapBonds = NDArray[np.int64]
 type MetricIdentity = tuple[str, tuple[tuple[str, int], ...]]
 type FloatArray = NDArray[np.float32] | NDArray[np.float64]
-type PoolIndices = NDArray[np.int64]
-type GenerationFlags = NDArray[np.bool_]
-type CandidateMatrix = NDArray[np.float32]
-type RankingScores = NDArray[np.float64]
 
 
 class IdentityRow(TypedDict):
@@ -252,8 +243,8 @@ class GapGraphRow(FragmentMassRow):
 class GapGraph:
     """Retain complete ordered gap weights, bonds and intact component count."""
 
-    weights: GapWeights
-    bonds: GapBonds
+    weights: NDArray[np.float64]
+    bonds: NDArray[np.int64]
     pieces: int
 
 
@@ -297,8 +288,8 @@ class CandidateSet:
     smiles: tuple[str, ...]
     keys: tuple[str, ...]
     formulas: tuple[str, ...]
-    pool_rows: PoolIndices
-    generated: GenerationFlags
+    pool_rows: NDArray[np.int64]
+    generated: NDArray[np.bool_]
     sources: tuple[str, ...]
 
 
@@ -318,9 +309,9 @@ class EngineResult:
     """Bind complete candidate-aligned model features and final ranking scores."""
 
     candidates: CandidateSet
-    features: CandidateMatrix
+    features: NDArray[np.float32]
     feature_names: tuple[str, ...]
-    scores: RankingScores
+    scores: NDArray[np.float64]
     diagnostics: EngineDiagnostics
 
 

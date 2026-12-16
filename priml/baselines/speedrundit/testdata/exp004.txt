@@ -7,10 +7,10 @@ SpeedrunTrainLoop(
         step=SpeedrunTrainStep.Config(
         │   model=SpeedrunDiT.Config(
         │       input_size=16,
-        │       in_channels=768,
+        │       channels_in=768,
         │       patch_size=1,
-        │       hidden_size=768,
-        │       depth=12,
+        │       channels_hidden=768,
+        │       num_layers=12,
         │       num_heads=12,
         │       num_classes=1_000,
         │       cls_channels=768,

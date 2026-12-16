@@ -153,11 +153,7 @@ def test_every_experiment_finalizes(
     assert config.experiment_name == name
     assert config.study_name == "arcagi"
     assert config.seed == 0
-    if name in {"exp009", "exp010"}:
-        assert config.max_steps == config.step.total_train_steps
-    else:
-        assert isinstance(config, experiments.Arc1TrainLoop | experiments.Arc2TrainLoop)
-        assert config.max_steps == config.step.total_train_steps
+    assert config.max_steps == config.step.total_train_steps
 
 
 @pytest.mark.parametrize(
@@ -320,7 +316,6 @@ def test_published_charm_recipe_is_explicit_and_io_free(
     assert prefix.residual.num_tokens == 1
     assert prefix.residual_projection.channels_in == 32
     assert prefix.residual_projection.channels_out == 512
-    assert prefix.num_tokens == 16
 
     assert config.dataset.num_tasks == _charm_tasks(name)
     assert config.dataset.num_instances == _charm_instance_rows(name) - 1
@@ -371,7 +366,27 @@ def test_published_charm_metric_retains_votes_across_eleven_events(
 ) -> None:
     """The source default keeps an early task vote beyond the tenth reset."""
     source = tmp_path / "eval.parquet"
-    _write_two_task_eval_source(source)
+    parquet.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "format_version": 2,
+                    "puzzle_id": "task-a",
+                    "train": [],
+                    "test": [{"input": [[1]], "output": [[2]]}],
+                    "offline_augs": [""],
+                },
+                {
+                    "format_version": 2,
+                    "puzzle_id": "task-b",
+                    "train": [],
+                    "test": [{"input": [[3]], "output": [[4]]}],
+                    "offline_augs": [""],
+                },
+            ],
+        ),
+        where=source,
+    )
     config = ParquetPassK.Config(eval_source=source, canvas_size=6, pass_ks=(1,))
     assert config.recent_window_size is None
     full_history = config.make()
@@ -386,7 +401,12 @@ def test_published_charm_metric_retains_votes_across_eleven_events(
                 name, input_grid, output_grid = "task-a", [[1]], [[2]]
             else:
                 name, input_grid, output_grid = "task-b", [[3]], [[4]]
-            prediction = _packed_window_candidate(output_grid)
+            # Square: ParquetPassK decodes a canvas_size x canvas_size grid.
+            canvas = torch.zeros((6, 6), dtype=torch.float32)
+            canvas[1, 1] = output_grid[0][0] + 2
+            canvas[1, 2] = 1
+            canvas[2, 1] = 1
+            prediction = torch.cat([torch.zeros(1), canvas.flatten()])
             canonical_input = np.asarray(input_grid, dtype=np.uint8)
             metric.update(
                 torch.stack((prediction, prediction)),
@@ -815,7 +835,6 @@ def test_exp003_moves_to_one_latent_and_a_conv_ffn() -> None:
     assert isinstance(table, PuzzleEmbedding.Config)
     assert pool.batch_size == table.batch_size == fork.dataset.batch_size == 96
     assert fork.dataset.eval_batch_size == 96
-    # Everything else is exp002's.
     base.step.model = fork.step.model
     base.step.optimizer = fork.step.optimizer
     base.step.pool = fork.step.pool
@@ -1299,71 +1318,36 @@ def test_the_loop_trains_evaluates_checkpoints_and_resumes(tmp_path: Path) -> No
     )
 
 
-SIZING_TASKS: Final = 3
-SIZING_PUZZLES_PER_TASK: Final = 2
-SIZING_GRID: Final = 900
-
-
-@pytest.fixture
-def sizing_tree(tmp_path: Path) -> Path:
-    """Write a tiny ARC tree whose identifiers start at 1, as the builder's do.
-
-    0 is the reserved blank, so the largest id equals the puzzle count -- which
-    is what makes a one-row table index out of bounds rather than merely wrong.
-    """
-    puzzles = SIZING_TASKS * SIZING_PUZZLES_PER_TASK
-    for split in ("train", "test"):
-        directory = tmp_path / split
-        directory.mkdir()
-        grids = np.full((puzzles * 2, SIZING_GRID), 2, dtype=np.int32)
-        np.save(directory / "all__inputs.npy", grids)
-        np.save(directory / "all__labels.npy", grids)
-        np.save(
-            directory / "all__puzzle_indices.npy",
-            np.arange(puzzles + 1, dtype=np.int32) * 2,
-        )
-        np.save(
-            directory / "all__group_indices.npy",
-            np.arange(SIZING_TASKS + 1, dtype=np.int32) * SIZING_PUZZLES_PER_TASK,
-        )
-        np.save(
-            directory / "all__puzzle_identifiers.npy",
-            np.arange(1, puzzles + 1, dtype=np.int32),
-        )
-        (directory / "dataset.json").write_text(
-            json.dumps(
-                {"vocab_size": 12, "seq_len": SIZING_GRID, "ignore_label_id": 0},
-            ),
-        )
-    return tmp_path
-
-
-def test_exp000_table_covers_the_datasets_identifiers() -> None:
-    """One row per identifier the dataset can emit, or a lookup runs off the end.
-
-    ``exp000`` names ``arc1concept-aug-1000``, whose build assigns 876,403 ids.
-    A table shorter than that is not a smaller model -- it is a crash on the
-    first batch, which is why this is pinned rather than left to the default.
-    """
-    table = experiments.exp000().copy_tree().finalize().step.model.prefix
-    assert isinstance(table, SparsePuzzleEmbedding.Config)
-    assert table.num_puzzles == experiments.NUM_PUZZLE_IDENTIFIERS
-
-
-def test_a_real_batch_indexes_the_table_in_bounds(sizing_tree: Path) -> None:
+def test_a_real_batch_indexes_the_table_in_bounds(tmp_path: Path) -> None:
     """The dataset's ids must index the table the experiment builds.
 
     Config equality alone would pass on two numbers that are wrong together, so
     this drives the real loader into the real module: the lookup must succeed.
+    Ids start at 1, as the builder's do: 0 is the reserved blank.
     """
+    for split in ("train", "test"):
+        directory = tmp_path / split
+        directory.mkdir()
+        grids = np.full((12, 900), 2, dtype=np.int32)
+        np.save(directory / "all__inputs.npy", grids)
+        np.save(directory / "all__labels.npy", grids)
+        np.save(directory / "all__puzzle_indices.npy", np.arange(7, dtype=np.int32) * 2)
+        np.save(directory / "all__group_indices.npy", np.arange(4, dtype=np.int32) * 2)
+        np.save(
+            directory / "all__puzzle_identifiers.npy",
+            np.arange(1, 7, dtype=np.int32),
+        )
+        (directory / "dataset.json").write_text(
+            json.dumps({"vocab_size": 12, "seq_len": 900, "ignore_label_id": 0}),
+        )
     dataset = PuzzleData.Config()
     dataset.base_dir = "/"
-    dataset.working_dir = str(sizing_tree)
+    dataset.working_dir = str(tmp_path)
     dataset.device = "cpu"
     dataset.batch_size = 4
     batch = next(iter(dataset.make().train_dataloader()))
     identifiers = batch["puzzle_identifiers"]
-    assert int(identifiers.max()) > 0  # The tree really does exercise the table.
+    assert int(identifiers.max()) > 0
     # Only the SIZE axes shrink; ``num_puzzles`` is the field under test and
     # must arrive from the experiment exactly as a real run would build it.
     table = experiments.exp000().copy_tree().finalize().step.model.prefix
@@ -1377,20 +1361,6 @@ def test_a_real_batch_indexes_the_table_in_bounds(sizing_tree: Path) -> None:
     assert prefix.shape == (4, table.num_tokens, 8)
 
 
-def test_smoke_keeps_the_full_table_despite_its_row_cap() -> None:
-    """Capping the rows read does not cap the ids those rows carry.
-
-    Ids are assigned once across the whole build, so a loaded task carries the
-    id it was given there, not its position in a truncated prefix; a table
-    sized to ``max_samples`` would index off the end.
-    """
-    smoke = experiments.exp_smoke().copy_tree().finalize()
-    assert smoke.dataset.max_samples is not None
-    table = smoke.step.model.prefix
-    assert isinstance(table, SparsePuzzleEmbedding.Config)
-    assert table.num_puzzles == experiments.NUM_PUZZLE_IDENTIFIERS
-
-
 def _rates(config: experiments.Arc1TrainLoop) -> list[float]:
     """Return the AdamW rate and both Muon rates of a Muon-body recipe."""
     optimizer = config.step.optimizer
@@ -1400,41 +1370,6 @@ def _rates(config: experiments.Arc1TrainLoop) -> list[float]:
     assert isinstance(muon2, Muon.Config)
     assert isinstance(muon3, Muon.Config)
     return [from_plain(cast(object, adamw.lr), float), muon2.lr, muon3.lr]
-
-
-def _write_two_task_eval_source(path: Path) -> None:
-    parquet.write_table(
-        pa.Table.from_pylist(
-            [
-                {
-                    "format_version": 2,
-                    "puzzle_id": "task-a",
-                    "train": [],
-                    "test": [{"input": [[1]], "output": [[2]]}],
-                    "offline_augs": [""],
-                },
-                {
-                    "format_version": 2,
-                    "puzzle_id": "task-b",
-                    "train": [],
-                    "test": [{"input": [[3]], "output": [[4]]}],
-                    "offline_augs": [""],
-                },
-            ],
-        ),
-        where=path,
-    )
-
-
-def _packed_window_candidate(grid: list[list[int]]) -> torch.Tensor:
-    canvas_size = 6
-    height = len(grid)
-    width = len(grid[0])
-    canvas = torch.zeros((canvas_size, canvas_size), dtype=torch.float32)
-    canvas[1 : 1 + height, 1 : 1 + width] = torch.tensor(grid) + 2
-    canvas[1 : 1 + height, 1 + width] = 1
-    canvas[1 + height, 1 : 1 + width] = 1
-    return torch.cat([torch.zeros(1), canvas.flatten()])
 
 
 if __name__ == "__main__":

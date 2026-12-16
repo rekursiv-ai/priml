@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import csv
 import math
-
-from treekle import from_plain
 
 import numpy as np
 import pytest
@@ -107,7 +105,6 @@ def test_exp000_filter_composes_notch_then_bandpass_and_removes_dc() -> None:
     notched = _zero_phase_filter(values, b=notch[0], a=notch[1])
     assert np.array_equal(actual, _zero_phase_filter(notched, b=band[0], a=band[1]))
     assert actual.shape == values.shape
-    # The bandpass zero at z = 1 removes the 2.8e5 offset; the ramp is in band.
     assert np.abs(actual).max() < 20
     constant = cfg.make().filter(np.full((100, 3), 2.8e5))
     assert np.abs(constant).max() < 2e-5
@@ -126,7 +123,6 @@ def test_exp000_bandpass_numerator_is_a_scaled_quartic() -> None:
         order=cfg.filter_order,
         sample_rate=cfg.sample_rate,
     )
-    # Zeros at z = 1 and z = -1 make the numerator a scaled (z**2 - 1)**4.
     assert np.array_equal(
         band[0],
         cast(np.float64, band[0][0]) * np.asarray([1, 0, -4, 0, 6, 0, -4, 0, 1]),
@@ -204,7 +200,6 @@ def test_butterworth_bandpass_halves_power_at_both_edges(
             ** 2
         )
         assert abs(power - 0.5) < 1e-6
-    # The band's geometric center in the prewarped domain has unit gain.
     low, high = (4 * math.tan(math.pi * hz / sample_rate) for hz in band_hz)
     center = (
         2
@@ -264,7 +259,7 @@ def test_csv_trials_follow_adjacent_nonempty_markers(tmp_path: Path) -> None:
         writer.writerows(
             [*row, markers.get(index, "")]
             for index, row in enumerate(
-                from_plain(cast(object, values.tolist()), list[list[float]]),
+                cast(Sequence[Sequence[float]], values.tolist()),
             )
         )
     processor = cfg.make()
@@ -302,7 +297,7 @@ def test_csv_inference_pads_short_cues_and_rejects_missing_cues(tmp_path: Path) 
         writer.writerows(
             [*row, markers.get(index, "")]
             for index, row in enumerate(
-                from_plain(cast(object, values.tolist()), list[list[float]]),
+                cast(Sequence[Sequence[float]], values.tolist()),
             )
         )
     processor = cfg.make()
@@ -447,7 +442,7 @@ def test_causal_filter_preserves_row_major_reduction_order() -> None:
 
 def test_causal_filter_runs_the_transposed_direct_form_recurrence() -> None:
     impulse = np.asarray([[1.0], [0.0], [0.0], [0.0]])
-    # Normalized by a[0]: y[n] = x[n] + x[n - 1] + y[n - 1] / 2, so the tail halves.
+    # _causal_filter holds len(a) - 1 = 1 delay per channel; one channel suffices.
     actual = _causal_filter(
         impulse,
         b=np.asarray([2.0, 2.0]),
@@ -465,7 +460,6 @@ def test_causal_filter_runs_the_transposed_direct_form_recurrence() -> None:
 
 
 def test_zero_phase_smoothing_returns_a_ramp_unchanged() -> None:
-    # The reverse pass undoes the FIR's one-sample delay; odd padding extends the line.
     ramp = np.arange(40, dtype=np.float64).reshape(20, 2)
     actual = _zero_phase_filter(
         ramp,

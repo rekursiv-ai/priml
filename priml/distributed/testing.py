@@ -189,11 +189,11 @@ class WorkerPool:
         last_exc: BaseException | None = None
         for attempt in range(self._DISPATCH_ATTEMPTS):
             if self.queue is None:
-                raise ValueError("Expected self.queue is not None.")
+                raise ValueError("Enter the WorkerPool before dispatching to it.")
             if self.ack_queue is None:
-                raise ValueError("Expected self.ack_queue is not None.")
+                raise ValueError("Enter the WorkerPool before dispatching to it.")
             if self.processes is None:
-                raise ValueError("Expected self.processes is not None.")
+                raise ValueError("Enter the WorkerPool before dispatching to it.")
             self.queue.put(pickle.dumps(fn))
             try:
                 self._await_dispatch_ack(self.processes)
@@ -234,7 +234,7 @@ class WorkerPool:
     def _await_dispatch_ack(self, processes: Sequence[PoolWorker]) -> None:
         """Wait for rank 0's command ack; fail if the warm pool died."""
         if self.ack_queue is None:
-            raise ValueError("Expected self.ack_queue is not None.")
+            raise ValueError("Enter the WorkerPool before awaiting a dispatch.")
         deadline = time.monotonic() + self._RENDEZVOUS_TIMEOUT.total_seconds()
         while True:
             remaining = deadline - time.monotonic()
@@ -440,17 +440,21 @@ def do_something(mesh: DeviceMesh) -> None:
     rank = td.get_rank()
 
     if td.get_rank() != mesh.get_rank():
-        raise ValueError("Expected td.get_rank() == mesh.get_rank().")
+        raise ValueError(
+            f"Mesh rank {mesh.get_rank()} differs from process rank {rank}.",
+        )
     if mesh.ndim != 2:
-        raise ValueError("Expected mesh.ndim == 2.")
+        raise ValueError(f"The mesh must be 2D, not {mesh.ndim}D.")
     if mesh.shape != (2, 3):
-        raise ValueError("Expected mesh.shape == (2, 3).")
+        raise ValueError(f"The mesh shape must be (2, 3), not {mesh.shape}.")
     if mesh.size() != 6:
-        raise ValueError("Expected mesh.size() == 6.")
+        raise ValueError(f"The mesh must span 6 ranks, not {mesh.size()}.")
     if mesh.mesh_dim_names != ("dp", "tp"):
-        raise ValueError('Expected mesh.mesh_dim_names == ("dp", "tp").')
+        raise ValueError(
+            f'The mesh dims must be ("dp", "tp"), not {mesh.mesh_dim_names}.',
+        )
     if mesh.device_type != "cpu":
-        raise ValueError('Expected mesh.device_type == "cpu".')
+        raise ValueError(f"The mesh must be on cpu, not {mesh.device_type}.")
 
     tp_mesh: DeviceMesh = mesh["tp"]
     tp_group = tp_mesh.get_group()

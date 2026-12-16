@@ -33,7 +33,6 @@ from priml.baselines.recurrent_depth.train_step import (
     RecurrentDepthTrainStep,
     Trapezoid,
 )
-from priml.loss.simple_loss import SimpleLoss
 from priml.math.probability import weyl_randint
 from priml.optimizers.composite import CompositeOptimizer
 from priml.runtime import SingleProcess
@@ -86,8 +85,7 @@ def test_exp000_is_the_paper_s_run() -> None:
     )
     step = cfg.step
     assert (step.gradient_clip_norm, step.dtype_autocast) == (1.0, torch.bfloat16)
-    assert isinstance(step.loss_eval, SimpleLoss.Config)
-    assert step.loss_eval.kwargs["ignore_index"] == 65_509
+    assert cfg.copy_tree().finalize().step.pad_label == cfg.dataset.pad_id == 65_509
     assert step.lr_schedule == Trapezoid.Config()
     optimizer = step.optimizer
     assert isinstance(optimizer, CompositeOptimizer.Config)
@@ -202,8 +200,6 @@ def tiny_loop(tmp_path: Path) -> RecurrentDepthLoop.Config:
     cfg.step.compile = None
     cfg.step.dtype_autocast = None
     cfg.checkpointer = None
-    assert isinstance(cfg.step.loss_eval, SimpleLoss.Config)
-    cfg.step.loss_eval.kwargs["ignore_index"] = PAD
     cfg.dataset.working_dir = "/data"
     cfg.dataset.batch_size = BATCH
     cfg.dataset.pad_id = PAD

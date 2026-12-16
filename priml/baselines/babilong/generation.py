@@ -72,7 +72,7 @@ class Draws(Protocol):
 class Shuffle(Protocol):
     """``np.random.shuffle`` on a list."""
 
-    def __call__(self, items: list[int]) -> None:
+    def __call__(self, items: list[int], /) -> None:
         """Permute ``items`` in place."""
         ...
 
@@ -102,26 +102,6 @@ class NumpyDraws:
     def uniform(self) -> float:
         """Return ``random()``."""
         return float(self.generator.random())
-
-
-class ShuffleState(Protocol):
-    """What ``np.random.shuffle`` calls on NumPy's global ``RandomState``."""
-
-    def shuffle(self, x: list[int], /) -> None:
-        """Permute ``x`` in place."""
-        ...
-
-
-class NumpyShuffle:
-    """A legacy ``RandomState``'s ``shuffle``, the one ``np.random.shuffle`` calls."""
-
-    def __init__(self, state: ShuffleState) -> None:
-        """Shuffle with ``state``: ``np.random.RandomState(seed)`` for a seed."""
-        self.state = state
-
-    def __call__(self, items: list[int]) -> None:
-        """Permute ``items`` in place."""
-        self.state.shuffle(items)
 
 
 class Injected(TypedDict):
@@ -327,7 +307,6 @@ class NoiseInjector:
                 len(facts),
             ),
         )
-        # Facts at position ``p`` go before sentence ``p``; at the end, after all.
         input_tokens: list[int] = []
         k = 0
         for i, sentence in enumerate([*background, list[int]()]):
@@ -407,7 +386,8 @@ def generate_length(
       tokenizer: GPT-2's tokenizer.
       splitter: The sentence splitter.
       draws: Builds a generator from a seed, as ``np.random.default_rng``.
-      shuffle: The global shuffle that orders the samples.
+      shuffle: The global shuffle that orders the samples: a ``RandomState``'s
+        ``shuffle``, the one ``np.random.shuffle`` calls.
       seed_noise: The background sampler's seed (theirs ``None``).
       seed_positions: The injector's seed (theirs 42).
 

@@ -666,7 +666,7 @@ class PhaseTimer:
             elapsed = time.perf_counter() - started_at
             popped = self._stack.pop()
             if popped is not frame:
-                raise ValueError("Expected popped is frame.")
+                raise ValueError("Phases must exit in reverse order of entry.")
             if self._stack:
                 self._stack[-1].child_sec += elapsed
             if self._enabled:

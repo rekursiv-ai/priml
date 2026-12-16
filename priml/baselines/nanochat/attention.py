@@ -181,7 +181,9 @@ class CausalAttention(ValueGatedAttention):
         ):
             if value is not None:
                 if gate is None:
-                    raise ValueError("Expected gate is not None.")
+                    raise ValueError(
+                        f"Value message {index} has no gate on this attention.",
+                    )
                 start = index * cfg.gate_channels
                 weight = 2 * torch.sigmoid(
                     gate(x[..., start : start + cfg.gate_channels]),
@@ -243,17 +245,14 @@ def fused_qk_norm_rope(
       keys: Contiguous normalized and rotated keys in the input dtype.
 
     """
-    if q.shape != k.shape:
-        raise ValueError("Expected q.shape == k.shape.")
-    if q.ndim != 4:
-        raise ValueError("Expected q.ndim == 4.")
+    if q.shape != k.shape or q.ndim != 4:
+        raise ValueError(
+            f"Queries {tuple(q.shape)} and keys {tuple(k.shape)} must share one "
+            "[batch, tokens, heads, channels] shape.",
+        )
     half = q.shape[-1] // 2
-    if q.shape[-1] % 2 != 0:
-        raise ValueError("Expected q.shape[-1] % 2 == 0.")
-    if half <= 0:
-        raise ValueError("Expected half > 0.")
-    if half & half - 1 != 0:
-        raise ValueError("Expected half & (half - 1) == 0.")
+    if q.shape[-1] != 2 * half or half <= 0 or half & half - 1:
+        raise ValueError(f"Head width {q.shape[-1]} must be twice a power of two.")
     if q.is_cuda:
         return _qk_forward_cuda(q, k, cos, sin)
     return (

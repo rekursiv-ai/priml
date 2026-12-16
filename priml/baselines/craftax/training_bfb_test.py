@@ -22,17 +22,7 @@ from priml.optimizers.fused_muon import FusedMuon
 if TYPE_CHECKING:
     from torch import Tensor
 
-    from priml.baselines.craftax.train_step import CraftaxTrainStep
 
-
-def _masters(step: CraftaxTrainStep) -> list[Tensor]:
-    optimizer = step.optimizer
-    assert isinstance(optimizer, FusedMuon)
-    return [master.clone() for master in optimizer.master_weights]
-
-
-# Rollouts of 2 steps, one window of every agent: the epoch's parts are the train
-# step's tests'. The evaluation plays one rollout from its reset, as ``play`` begins.
 @eager(world=tiny_world)
 def _train(*, evaluate_between: bool) -> list[Tensor]:
     """Run two of the tiny pipeline's epochs; return the masters."""
@@ -61,13 +51,10 @@ def _train(*, evaluate_between: bool) -> list[Tensor]:
                 finally:
                     evaluation.close()
             step.train_step()
-            return _masters(step)
+            assert isinstance(step.optimizer, FusedMuon)
+            return [master.clone() for master in step.optimizer.master_weights]
         finally:
             step.close()
-
-
-def _same(first: list[Tensor], second: list[Tensor]) -> bool:
-    return all(torch.equal(a, b) for a, b in zip(first, second, strict=True))
 
 
 @pytest.fixture(scope="module")
@@ -76,12 +63,13 @@ def plain_run() -> list[Tensor]:
     return _train(evaluate_between=False)
 
 
-def test_two_fresh_runs_train_identically(plain_run: list[Tensor]) -> None:
-    assert _same(plain_run, _train(evaluate_between=False))
-
-
-def test_an_evaluation_between_epochs_changes_nothing(plain_run: list[Tensor]) -> None:
-    assert _same(plain_run, _train(evaluate_between=True))
+@pytest.mark.parametrize("evaluate_between", [False, True])
+def test_a_fresh_run_trains_identically_with_or_without_an_evaluation(
+    plain_run: list[Tensor],
+    evaluate_between: bool,
+) -> None:
+    trained = _train(evaluate_between=evaluate_between)
+    assert all(torch.equal(a, b) for a, b in zip(plain_run, trained, strict=True))
 
 
 if __name__ == "__main__":

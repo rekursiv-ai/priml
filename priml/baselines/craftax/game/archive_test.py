@@ -50,14 +50,6 @@ CONTINUED: Final = (
 """The stats a restore continues; the log, the escape stream and the flag are the row's."""
 
 
-def _pool(count: int) -> np.ndarray:
-    """Return ``count`` worlds of :func:`tiny_world`, one per stream seed."""
-    pool = new_states(count)
-    for world in range(count):
-        tiny_world(env_state(pool, world), np.array([world], np.uint32))
-    return pool
-
-
 # The last ``donors`` environments are its donors, all in one buffer.
 def _batch(
     num_envs: int,
@@ -131,7 +123,9 @@ def test_restore_then_step_replays_the_uninterrupted_trajectory() -> None:
     """
     warmup = 2
     with eager(world=tiny_world):
-        pool = _pool(3)
+        pool = new_states(3)
+        for world in range(3):
+            tiny_world(env_state(pool, world), np.array([world], np.uint32))
         batch, kept = _batch(3)
         step.reset_range_numba(batch, pool, 0, 0, 3)
         for t in range(warmup):
@@ -148,7 +142,6 @@ def test_restore_then_step_replays_the_uninterrupted_trajectory() -> None:
         archive.restore_numba(batch, 2, kept, 4)
         assert _row(batch, 2) == saved
         assert batch.stats[2]["branch"] == 1
-        # The observation's previous action is the last warm-up step's.
         assert batch.observations[2, OBS_SIZE] == np.float32((warmup - 1) % 6)
         for t in range(3):
             batch.actions[:, 0] = np.float32(t % 6)
@@ -209,13 +202,11 @@ def test_a_level_appends_caps_a_world_and_replaces_from_the_stream() -> None:
     with eager():
         assert archive.insert_numba(kept, 1, np.uint64(7)) == base
         assert archive.insert_numba(kept, 1, np.uint64(7)) == base + 1
-        # A third save of world 7 replaces one of its two, drawn from the stream.
         assert (
             archive.insert_numba(kept, 1, np.uint64(7))
             == base + rand_r_numba(stream) % 2
         )
         assert archive.insert_numba(kept, 1, np.uint64(9)) == base + 2
-        # The level is full: any of its three entries, drawn likewise.
         assert (
             archive.insert_numba(kept, 1, np.uint64(11))
             == base + rand_r_numba(stream) % 3
@@ -250,7 +241,6 @@ def test_a_donor_saves_only_on_the_step_it_crosses_a_new_level() -> None:
         batch, kept = _batch(3)
         batch.states["map"][1] = 3
         archive.restart_donors_numba(batch, kept)
-        # Two starts, the first decayed by half before the second.
         assert kept.reach.tolist() == [1.5, 0.0, 0.0, 0.0]
         assert kept.donor_worlds[0] != kept.donor_worlds[1]
         batch.stats[1]["episode_return_accum"] = np.float32(9.0)
@@ -263,7 +253,6 @@ def test_a_donor_saves_only_on_the_step_it_crosses_a_new_level() -> None:
         assert kept.actions[3] == np.float32(Action.DO)
         assert kept.rewards[3] == np.float32(1.0)
         assert kept.worlds[3] == kept.donor_worlds[0]
-        # No new level, no save; a start never saves, whatever its return.
         archive.observe_donors_numba(batch, kept, 0, 3)
         assert kept.save_slots.tolist() == [-1, -1, -1]
         batch.terminals[1] = np.float32(1.0)
@@ -297,7 +286,6 @@ def test_after_step_counts_the_steps_clears_restores_and_observes_the_donors() -
         assert kept.restore_slots.tolist() == [-1, -1, -1]
         assert kept.save_slots.tolist() == [-1, -1, -1]
         assert kept.sizes.tolist() == [0, 1, 0, 0]
-        # Without an archive it does nothing at all.
         archive.after_step_numba(batch, None, 0, 3)
         assert kept.counts.tolist() == [6]
 

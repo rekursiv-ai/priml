@@ -135,7 +135,7 @@ class SimpleLoss:
 
       # Multi-class classification
       cfg = SimpleLoss.Config(
-          loss_fn=functional.cross_entropy,
+          loss_fn=cross_entropy,
           kwargs={"label_smoothing": 0.1},
       )
       loss = cfg.make()

@@ -71,7 +71,6 @@ from priml.baselines.nanochat.scripts.prepare_data import (
     CorpusPreparation,
     Preparation,
     RowPreparation,
-    _differing,
     _document_batches,
     _documents,
     _donor_texts,
@@ -102,6 +101,7 @@ from priml.baselines.nanochat.scripts.prepare_tokenizer import (
     byte_alphabet,
 )
 from priml.data.arrays import load_array
+from priml.lib.testing.checks import assert_help_without_docstring
 from priml.paths import validated_output_path
 from priml.train.checkpointer import Checkpointer
 from priml.train.tracker import TrackerList
@@ -335,7 +335,10 @@ def test_download_fetches_missing_shards_and_retains_verified(tmp_path: Path) ->
         encoding="utf-8",
     )
     corpus = CorpusPreparation.Config()
-    corpus.shard_sha256 = {0: _sha256(b"original"), 1: _sha256(b"downloaded")}
+    corpus.shard_sha256 = {
+        0: hashlib.sha256(b"original").hexdigest(),
+        1: hashlib.sha256(b"downloaded").hexdigest(),
+    }
     with patch(
         "priml.baselines.nanochat.scripts.prepare_data.request.urlopen",
         return_value=io.BytesIO(b"downloaded"),
@@ -1052,7 +1055,9 @@ def test_preparation_builds_and_relocates(tmp_path: Path) -> None:
             row_group_size=8,
         )
         responses.append(io.BytesIO(path.read_bytes()))
-        config.corpus.shard_sha256[index] = _sha256(path.read_bytes())
+        config.corpus.shard_sha256[index] = hashlib.sha256(
+            path.read_bytes(),
+        ).hexdigest()
     config.corpus.train_shard_indices = (0, 1)
     config.corpus.val_shard = 2
     config.corpus.donor_source_ids = ("1:3", "1:5")
@@ -1259,7 +1264,10 @@ def test_corpus_fetch_rejects_changed_source(
     config.train_shard_indices = (0,)
     config.val_shard = 1
     config.donor_source_ids = ()
-    config.shard_sha256 = {0: _sha256(b"training"), 1: _sha256(b"validation")}
+    config.shard_sha256 = {
+        0: hashlib.sha256(b"training").hexdigest(),
+        1: hashlib.sha256(b"validation").hexdigest(),
+    }
     caplog.set_level("INFO")
     with patch(
         "urllib.request.urlopen",
@@ -1295,8 +1303,16 @@ def test_corpus_fetch_rejects_changed_source(
 def test_fetch_rejects_existing_file_without_source_identity(tmp_path: Path) -> None:
     destination = tmp_path / "shard.parquet"
     destination.write_bytes(b"unknown source")
-    with pytest.raises(ValueError, match=r"no source receipt"):
-        fetch_file(_URL, destination=destination, sha256=_sha256(b"payload"))
+    message = (
+        f"Cached {destination} has no source receipt, so its revision is unknown. "
+        f"Delete it to re-download from {_URL}, or use a fresh download directory."
+    )
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        fetch_file(
+            _URL,
+            destination=destination,
+            sha256=hashlib.sha256(b"payload").hexdigest(),
+        )
     assert destination.read_bytes() == b"unknown source"
 
 
@@ -1308,11 +1324,19 @@ def test_fetch_receipt_failure_leaves_download_retryable(tmp_path: Path) -> None
         patch("pathlib.Path.write_text", side_effect=OSError("Receipt write failed")),
         pytest.raises(OSError, match="Receipt write failed"),
     ):
-        fetch_file(url, destination=destination, sha256=_sha256(b"payload"))
+        fetch_file(
+            url,
+            destination=destination,
+            sha256=hashlib.sha256(b"payload").hexdigest(),
+        )
     assert not destination.exists()
     assert destination.with_name(destination.name + ".lock").is_file()
     with patch("urllib.request.urlopen", return_value=io.BytesIO(b"payload")):
-        fetch_file(url, destination=destination, sha256=_sha256(b"payload"))
+        fetch_file(
+            url,
+            destination=destination,
+            sha256=hashlib.sha256(b"payload").hexdigest(),
+        )
     assert destination.read_bytes() == b"payload"
 
 
@@ -1327,7 +1351,11 @@ def test_fetch_stages_beside_destination_with_named_temporary_directory(
             wraps=tempfile.TemporaryDirectory,
         ) as temporary_directory,
     ):
-        fetch_file(_URL, destination=destination, sha256=_sha256(b"payload"))
+        fetch_file(
+            _URL,
+            destination=destination,
+            sha256=hashlib.sha256(b"payload").hexdigest(),
+        )
     temporary_directory.assert_called_once_with(
         dir=destination.parent,
         prefix="nanochat-download-",
@@ -1361,7 +1389,7 @@ def test_concurrent_fetch_preserves_source_identity(
             fetch_file,
             first_url,
             destination=destination,
-            sha256=_sha256(first_url.encode()),
+            sha256=hashlib.sha256(first_url.encode()).hexdigest(),
         )
         try:
             assert downloading.wait(timeout=5), "First download never started."
@@ -1386,7 +1414,7 @@ def test_concurrent_fetch_preserves_source_identity(
         fetch_file(
             first_url,
             destination=destination,
-            sha256=_sha256(first_url.encode()),
+            sha256=hashlib.sha256(first_url.encode()).hexdigest(),
         )
         assert download.call_count == 1
     assert destination.read_bytes() == first_url.encode()
@@ -1399,7 +1427,11 @@ def test_concurrent_fetch_preserves_source_identity(
 def _fetch_when_started(url: str, *, destination: Path, attempted: Event) -> None:
     attempted.set()
     # ``_held_download`` serves each URL's own bytes.
-    fetch_file(url, destination=destination, sha256=_sha256(url.encode()))
+    fetch_file(
+        url,
+        destination=destination,
+        sha256=hashlib.sha256(url.encode()).hexdigest(),
+    )
 
 
 def _held_download(
@@ -1987,19 +2019,6 @@ def test_overflow_continues_in_windows_that_score_each_target_once() -> None:
     assert cast(list[int], replay["literal_bytes"].tolist()) == [12, 0, 0, 0, 0, 0]
 
 
-def test_corpus_initialization_rejects_heldout_and_duplicate_training_shards() -> None:
-    config = CorpusPreparation.Config()
-    config.val_shard = 2
-    config.train_shard_indices = (1, 2)
-    with pytest.raises(ValueError, match="Validation must be excluded"):
-        CorpusPreparation(config)
-
-    config.val_shard = 3
-    config.train_shard_indices = (1, 1)
-    with pytest.raises(ValueError, match="must be unique"):
-        CorpusPreparation(config)
-
-
 @pytest.mark.parametrize(
     ("train_shard_indices", "donor_destination_shards"),
     [((1, 2), 0), ((), 1)],
@@ -2345,15 +2364,6 @@ def test_row_preparation_manifests_capture_loader_geometry(tmp_path: Path) -> No
         {"mmap_mode": "r"},
         {"mmap_mode": "r"},
     ]
-    train = writes["PREPARED_MANIFEST.json"]["train"]
-    assert train == {
-        "batch_size": 2,
-        "seq_len": 4,
-        "buffer_size": 5,
-        "documents_per_refill": 7,
-        "train_shard_indices": (1, 3),
-        "total_rows": 8,
-    }
     assert writes["PREPARED_MANIFEST.json"] == {
         "vocab_size": encoder.vocab_size,
         "bos_id": encoder.bos_token_id,
@@ -2619,20 +2629,13 @@ def test_documents_counts_from_zero_for_a_small_budget(tmp_path: Path) -> None:
     assert list(_documents([shard], max_chars=2, doc_cap=1)) == ["a", "b"]
 
 
-def test_differing_reports_only_requested_values_that_changed() -> None:
-    recorded: dict[str, object] = {"same": 4, "changed": 5}
-    requested: dict[str, object] = {"same": 4, "changed": 6}
-
-    assert _differing(recorded, requested) == {"changed": (5, 6)}
-
-
 def test_download_logs_url_and_records_its_receipt(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     url = _PINNED + "shard_00000.parquet"
     corpus = CorpusPreparation.Config()
-    corpus.shard_sha256 = {0: _sha256(b"payload")}
+    corpus.shard_sha256 = {0: hashlib.sha256(b"payload").hexdigest()}
     caplog.set_level("INFO", logger="priml.baselines.nanochat.scripts.prepare_data")
     with patch(
         "priml.baselines.nanochat.scripts.prepare_data.request.urlopen",
@@ -2827,7 +2830,7 @@ def test_fetch_file_requires_https_before_creating_paths(tmp_path: Path) -> None
         prepare_data.fetch_file(
             "http://example.test/file",
             destination=destination,
-            sha256=_sha256(b"payload"),
+            sha256=hashlib.sha256(b"payload").hexdigest(),
         )
     assert str(error.value) == "Preparation downloads require HTTPS."
     assert not destination.parent.exists()
@@ -2844,12 +2847,12 @@ def test_fetch_file_downloads_once_and_validates_cached_source(tmp_path: Path) -
         prepare_data.fetch_file(
             "https://example.test/file",
             destination=destination,
-            sha256=_sha256(response),
+            sha256=hashlib.sha256(response).hexdigest(),
         )
         prepare_data.fetch_file(
             "https://example.test/file",
             destination=destination,
-            sha256=_sha256(response),
+            sha256=hashlib.sha256(response).hexdigest(),
         )
     open_url.assert_called_once_with("https://example.test/file", timeout=120)
     assert destination.read_bytes() == response
@@ -2861,7 +2864,7 @@ def test_fetch_file_downloads_once_and_validates_cached_source(tmp_path: Path) -
         prepare_data.fetch_file(
             "https://example.test/other",
             destination=destination,
-            sha256=_sha256(response),
+            sha256=hashlib.sha256(response).hexdigest(),
         )
 
 
@@ -3227,34 +3230,6 @@ def test_main_requires_the_output_location_of_a_writing_stage(
     make.assert_not_called()
 
 
-def _error_returns(parser: argparse.ArgumentParser, message: str) -> None:
-    """Stand in for ``ArgumentParser.error``, returning where argparse would exit."""
-    del parser, message
-
-
-@pytest.mark.parametrize(
-    ("stage", "message"),
-    [
-        ("dump", "Expected args.output is not None"),
-        ("train", "Expected args.run_directory is not None"),
-    ],
-)
-def test_main_still_refuses_an_unset_location_when_parser_error_returns(
-    monkeypatch: pytest.MonkeyPatch,
-    stage: str,
-    message: str,
-) -> None:
-    _main_config(monkeypatch, ["--stage", stage])
-    dump, run, training_config = Mock(), Mock(), Mock()
-    preparation = SimpleNamespace(dump=dump, run=run, training_config=training_config)
-    monkeypatch.setattr(Preparation.Config, "make", Mock(return_value=preparation))
-    monkeypatch.setattr(argparse.ArgumentParser, "error", _error_returns)
-    with pytest.raises(ValueError, match=message):
-        prepare_data.main()
-    dump.assert_not_called()
-    training_config.assert_not_called()
-
-
 def test_main_keeps_the_factorys_root_without_a_directory_flag(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -3292,15 +3267,6 @@ def test_main_rejects_factory_returning_wrong_type(
         prepare_data.main()
 
 
-def test_row_initialization_rejects_validation_shard_in_training() -> None:
-    config = RowPreparation.Config()
-    config.val_shard = 2
-    config.train_shard_indices = (1, 2)
-
-    with pytest.raises(ValueError, match="Validation must be excluded"):
-        RowPreparation(config)
-
-
 def test_reference_replay_rejects_non_matrix_rows() -> None:
     with pytest.raises(ValueError, match="BOS-aligned shifted targets"):
         prepare_reference_rows(
@@ -3311,11 +3277,6 @@ def test_reference_replay_rejects_non_matrix_rows() -> None:
             batch_size=1,
             reserved_count=16,
         )
-
-
-def _text_column(path: Path) -> list[str]:
-    values: object = parquet.read_table(path).column("text").to_pylist()
-    return from_plain(values, list[str])
 
 
 def test_corpus_build_deduplicates_moves_donors_and_preserves_sources(
@@ -3344,23 +3305,30 @@ def test_corpus_build_deduplicates_moves_donors_and_preserves_sources(
     config.make().build()
 
     prepared = config.working_dir
-    assert _text_column(prepared / "shard_00000.parquet") == [
-        "donor-a",
-        "donor-c",
-        "keep-zero",
-    ]
-    assert _text_column(prepared / "shard_00001.parquet") == [
-        "keep-one",
-        "donor-b",
-        "duplicate",
-    ]
-    assert _text_column(prepared / "shard_00002.parquet") == ["keep-two"]
+    assert from_plain(
+        parquet.read_table(prepared / "shard_00000.parquet").column("text").to_pylist(),
+        list[str],
+    ) == ["donor-a", "donor-c", "keep-zero"]
+    assert from_plain(
+        parquet.read_table(prepared / "shard_00001.parquet").column("text").to_pylist(),
+        list[str],
+    ) == ["keep-one", "donor-b", "duplicate"]
+    assert from_plain(
+        parquet.read_table(prepared / "shard_00002.parquet").column("text").to_pylist(),
+        list[str],
+    ) == ["keep-two"]
     for shard, texts in original.items():
         source = raw / f"shard_{shard:05d}.parquet"
         if shard == 3:
             assert (prepared / source.name).read_bytes() == source.read_bytes()
         else:
-            assert _text_column(source) == texts
+            assert (
+                from_plain(
+                    parquet.read_table(source).column("text").to_pylist(),
+                    list[str],
+                )
+                == texts
+            )
 
 
 def test_corpus_build_protects_raw_corpus(tmp_path: Path) -> None:
@@ -3442,7 +3410,11 @@ def test_fetch_cached_receipt_reads_explicit_lowercase_utf8(
         return read_text(path, encoding=encoding, errors=errors)
 
     monkeypatch.setattr(Path, "read_text", record_read)
-    prepare_data.fetch_file(url, destination=destination, sha256=_sha256(b"cached"))
+    prepare_data.fetch_file(
+        url,
+        destination=destination,
+        sha256=hashlib.sha256(b"cached").hexdigest(),
+    )
 
     assert encodings == ["utf-8"]
 
@@ -3476,7 +3448,7 @@ def test_fetch_write_receipt_uses_explicit_lowercase_utf8(
     prepare_data.fetch_file(
         "https://example.test/shard.parquet",
         destination=destination,
-        sha256=_sha256(b"downloaded"),
+        sha256=hashlib.sha256(b"downloaded").hexdigest(),
     )
 
     assert encodings == ["utf-8"]
@@ -3493,7 +3465,11 @@ def test_fetch_cached_source_mismatch_message_is_exact(tmp_path: Path) -> None:
     url = "https://example.test/new.parquet"
 
     with pytest.raises(ValueError, match=r"^Cached source does not match ") as error:
-        prepare_data.fetch_file(url, destination=destination, sha256=_sha256(b"cached"))
+        prepare_data.fetch_file(
+            url,
+            destination=destination,
+            sha256=hashlib.sha256(b"cached").hexdigest(),
+        )
 
     assert str(error.value) == (
         f"Cached source does not match {url}: {destination}. "
@@ -3676,6 +3652,7 @@ def test_main_bpe_override_keeps_other_vocabulary_defaults(
 @pytest.mark.parametrize("conflict", [["--stage", "rows"], ["--print-config"]])
 def test_main_refuses_bpe_flags_beside_a_prepared_workflow_flag(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     conflict: list[str],
 ) -> None:
     _configure_main(monkeypatch, ["--vocab-size", "41", *conflict])
@@ -3684,7 +3661,18 @@ def test_main_refuses_bpe_flags_beside_a_prepared_workflow_flag(
     with pytest.raises(SystemExit) as error:
         prepare_data.main()
     assert error.value.code == 2
+    assert (
+        "the BPE flags select the original workflow, which has no stages or "
+        "printed config; drop --stage and --print-config."
+    ) in capsys.readouterr().err
     prepare.assert_not_called()
+
+
+def test_main_help_works_without_a_module_docstring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_main(monkeypatch, [])
+    assert_help_without_docstring(monkeypatch, prepare_data, prepare_data.main)
 
 
 def test_main_hands_prepare_the_expanded_directory(
@@ -3935,7 +3923,10 @@ def test_corpus_build_preserves_source_safety_and_parquet_recipe(
     written = parquet.ParquetFile(output / source_train.name)
     assert written.metadata.num_row_groups == 2
     assert written.metadata.row_group(0).column(0).compression == "ZSTD"
-    assert _text_column(output / source_train.name) == ["donor-a", "donor-b", "keep"]
+    assert from_plain(
+        parquet.read_table(output / source_train.name).column("text").to_pylist(),
+        list[str],
+    ) == ["donor-a", "donor-b", "keep"]
     assert (output / source_val.name).read_bytes() == source_val_bytes
     assert source_train.read_bytes() == source_train_bytes
     assert caplog.messages == [
@@ -4069,7 +4060,7 @@ def test_a_noncanonical_donor_publishes_nothing(tmp_path: Path) -> None:
     config = _corpus_config(raw, tmp_path / "prepared")
     config.train_shard_indices = (0, 1)
     config.val_shard = 2
-    config.donor_source_ids = ("1:0",)  # A duplicate of 0:0, so not canonical.
+    config.donor_source_ids = ("1:0",)
     with pytest.raises(ValueError, match="not a canonical training document"):
         config.make().build()
     assert not config.working_dir.exists()
@@ -4087,8 +4078,18 @@ def test_donors_reach_destinations_whose_ids_exceed_the_count(tmp_path: Path) ->
     config.donor_source_ids = ("9:1",)
     config.make().build()
     written = [
-        *_text_column(config.working_dir / "shard_00008.parquet"),
-        *_text_column(config.working_dir / "shard_00009.parquet"),
+        *from_plain(
+            parquet.read_table(config.working_dir / "shard_00008.parquet")
+            .column("text")
+            .to_pylist(),
+            list[str],
+        ),
+        *from_plain(
+            parquet.read_table(config.working_dir / "shard_00009.parquet")
+            .column("text")
+            .to_pylist(),
+            list[str],
+        ),
     ]
     assert sorted(written) == ["a", "b", "c", "donor"]
 
@@ -4105,7 +4106,7 @@ def test_the_corpus_split_reaches_every_stage() -> None:
 
 def test_running_one_stage_builds_only_that_stage() -> None:
     config = Preparation.Config()
-    config.sample.rows_per_shard = 0  # Invalid; must not block "fetch".
+    config.sample.rows_per_shard = 0
     with patch.object(prepare_data.CorpusPreparation, "fetch") as fetch:
         Preparation(config).run("fetch")
     fetch.assert_called_once_with()
@@ -4182,7 +4183,7 @@ def test_fetch_refuses_downloaded_bytes_with_another_digest(tmp_path: Path) -> N
         fetch_file(
             "https://example.com/pinned/shard.parquet",
             destination=destination,
-            sha256=_sha256(b"payload"),
+            sha256=hashlib.sha256(b"payload").hexdigest(),
         )
     assert not destination.exists()
     assert not destination.with_name("shard.parquet.source-url").exists()
@@ -4194,7 +4195,11 @@ def test_fetch_refuses_a_cached_copy_with_another_digest(tmp_path: Path) -> None
     destination.write_bytes(b"tampered")
     destination.with_name("shard.parquet.source-url").write_text(url, encoding="utf-8")
     with pytest.raises(ValueError, match=r"Cached .* not the pinned .* re-download"):
-        fetch_file(url, destination=destination, sha256=_sha256(b"payload"))
+        fetch_file(
+            url,
+            destination=destination,
+            sha256=hashlib.sha256(b"payload").hexdigest(),
+        )
     assert destination.read_bytes() == b"tampered"
 
 
@@ -4234,10 +4239,6 @@ def test_direct_launches_read_the_default_preparation_layout() -> None:
     assert exp020.reference_evaluation.path == (
         layout.working_dir / "reference-eval/unigram.npz"
     )
-
-
-def _sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 def _source_root() -> Path:

@@ -7,11 +7,13 @@ world generation have their own tests.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 import dataclasses
 import gzip
 import hashlib
+import subprocess
 import sys
 import zlib
 
@@ -55,15 +57,16 @@ from priml.baselines.craftax.world_model.capture.worker import shard_directory
 
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
-    from pathlib import Path
+    from collections.abc import Generator, Sequence
 
+    from priml.baselines.craftax.game.state import Array1, EnvState
     from priml.baselines.craftax.world_model.archive import Record
 
 
 _WORLD: Final = 1
 _SHORT: Final = 180
 _RULE: Final = TimeRule(steps=60, levels=((1, 2), (0, 1), (0, 0)))
+_COMMIT: Final = "c0ffee"
 
 
 # Its creatures stand in row ``ordinal``, so groups and windows that mix ghosts up show;
@@ -84,14 +87,15 @@ _WON: Final = (
 """A tier that wins: a win with a sleep of 3 samples, a win short enough to pin, a death."""
 
 
-@pytest.fixture(scope="module")
-def site(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Manifest]:
-    out = tmp_path_factory.mktemp("site") / "data"
+@pytest.fixture
+def site(tmp_path: Path) -> tuple[Path, Manifest]:
+    out = tmp_path / "site" / "data"
     pool = Pool(root="r", capped=False, provenance={"k": "v"}, ghosts=_GHOSTS)
     with eager(world=tiny_world):
         manifest = write_site(
             out,
             tiers=[TierGhosts(name="a", arm=0, pools=(pool,))],
+            git_commit=_COMMIT,
             counts=(1, 3),
             short_decisions=_SHORT,
             window=64,
@@ -145,6 +149,7 @@ def test_a_tier_that_wins_gets_a_wins_set_of_time_mapped_wins(
                 unbroken=pinned.sampling_seed if pinned else None,
             ),
         ],
+        git_commit=_COMMIT,
         counts=(1, 3),
         short_decisions=_SHORT,
         window=64,
@@ -202,6 +207,7 @@ def test_an_unbroken_set_plays_every_decision_of_each_win_that_fits(
         tiers=[
             TierGhosts(name="w", arm=0, pools=(pool,), unbroken=pinned.sampling_seed),
         ],
+        git_commit=_COMMIT,
         counts=(1, 3),
         short_decisions=_SHORT,
         window=64,
@@ -249,6 +255,7 @@ def test_a_time_mapped_set_also_maps_the_view_that_shows_sleep(
     manifest = write_site(
         tmp_path / "data",
         tiers=[TierGhosts(name="w", arm=0, pools=(pool,))],
+        git_commit=_COMMIT,
         counts=(1, 3),
         short_decisions=_SHORT,
         window=64,
@@ -277,7 +284,6 @@ def test_a_time_mapped_set_also_maps_the_view_that_shows_sleep(
             np.testing.assert_array_equal(slept.samples, ghost.sleep_samples)
             np.testing.assert_array_equal(slept.changes, ghost.sleep_changes)
             assert slept.creatures == ghost.sleep_creatures
-            # Every sleep is kept, and the view adds a step per sample.
             shown = set(ints(displayed(runs)))
             assert set(ints(ghost.sleeps[:, 0])) <= shown
             lengths.append(len(shown) + len(ghost.sleep_samples) - 1)
@@ -307,6 +313,7 @@ def test_a_pinned_win_too_long_to_play_unbroken_fails_the_build(
                     unbroken=pinned.sampling_seed,
                 ),
             ],
+            git_commit=_COMMIT,
             counts=(1, 3),
             short_decisions=_SHORT,
             window=64,
@@ -318,7 +325,6 @@ def test_timelines_sum_the_shown_episodes_activity(site: tuple[Path, Manifest]) 
     out, manifest = site
     every = manifest.tiers[0].sets[0]
     assert [t.count for t in every.timelines] == [1, 3]
-    # Quiet runs collapse: more than one kept range.
     assert min(t.segments for t in every.timelines) > 1
     for timeline in every.timelines:
         active, segments = read_timeline(
@@ -355,7 +361,12 @@ def test_the_manifest_names_every_file_with_its_size_and_digest(
             digest,
             manifest.sizes[name],
         )
-    assert json_loads((out / "manifest.json").read_text(), Manifest) == manifest
+    text = (out / "manifest.json").read_text()
+    assert text.startswith('{\n "format": ')
+    assert text.endswith("\n}\n")
+    assert "py/" not in text
+    assert json_loads(text, Manifest) == manifest
+    assert manifest.git_commit == _COMMIT
     assert manifest.short_decisions == _SHORT
     assert manifest.tiers[0].sources[0].episodes == 3
 
@@ -404,33 +415,77 @@ def test_stats_and_composition_count_each_set(site: tuple[Path, Manifest]) -> No
     assert short.composition.death_decisions == (120, 150)
 
 
-def test_a_site_needs_one_world_enough_ghosts_and_a_new_directory(
-    tmp_path: Path,
-    site: tuple[Path, Manifest],
-    tiny: None,
-) -> None:
+def test_a_site_needs_a_new_directory(site: tuple[Path, Manifest], tiny: None) -> None:
     del tiny
-    other = dataclasses.replace(_GHOSTS[0], world_seed=_WORLD + 1)
-    for tier_ghosts, counts, capped in (
-        ((*_GHOSTS, other), (1, 4), False),
-        (_GHOSTS, (1, 4), False),
-        (_GHOSTS, (1, 3), True),
-    ):
-        pool = Pool(root="r", capped=capped, provenance={}, ghosts=tier_ghosts)
-        with pytest.raises(ValueError, match="one world"):
-            write_site(
-                tmp_path / "x",
-                tiers=[TierGhosts(name="a", arm=0, pools=(pool,))],
-                counts=counts,
-            )
     pool = Pool(root="r", capped=False, provenance={}, ghosts=_GHOSTS)
     with pytest.raises(FileExistsError):
         write_site(
             site[0],
             tiers=[TierGhosts(name="a", arm=0, pools=(pool,))],
+            git_commit=_COMMIT,
+            short_decisions=_SHORT,
             counts=(1, 3),
             window=64,
         )
+
+
+@pytest.mark.parametrize(
+    ("change", "wanted"),
+    [
+        ("world", 4),
+        ("unsorted", 1),
+        ("empty_first", 3),
+        ("window", 3),
+        ("quiet", 3),
+        ("few", 4),
+        ("capped", 3),
+    ],
+)
+def test_a_site_whose_parts_do_not_fit_is_refused(
+    tmp_path: Path,
+    change: str,
+    wanted: int,
+) -> None:
+    """Each refusal alone: every other part of the site fits."""
+    ghosts = _GHOSTS
+    if change == "world":
+        ghosts = (*_GHOSTS, dataclasses.replace(_GHOSTS[0], world_seed=_WORLD + 1))
+    counts = {"unsorted": (3, 1), "empty_first": (0, 3), "few": (1, 2, 4)}.get(
+        change,
+        (1, wanted),
+    )
+    pool = Pool(root="r", capped=change == "capped", provenance={}, ghosts=ghosts)
+    with pytest.raises(ValueError, match=rf"and {wanted} ghosts in each uncapped"):
+        write_site(
+            tmp_path / "x",
+            tiers=[TierGhosts(name="a", arm=0, pools=(pool,))],
+            git_commit=_COMMIT,
+            short_decisions=_SHORT,
+            counts=counts,
+            window=63 if change == "window" else 64,
+            quiet=QuietRule(min_run=16, keep=8) if change == "quiet" else QuietRule(),
+        )
+    assert not (tmp_path / "x").exists()
+
+
+def test_a_site_is_built_at_the_edges_of_what_fits_into_a_new_nested_directory(
+    tmp_path: Path,
+) -> None:
+    """A quiet run one longer than its kept ends, and a start off the diagonal."""
+    pool = Pool(root="r", capped=False, provenance={}, ghosts=_GHOSTS)
+    out = tmp_path / "new" / "site"
+    with eager(world=_shifted_start):
+        manifest = write_site(
+            out,
+            tiers=[TierGhosts(name="a", arm=0, pools=(pool,))],
+            git_commit=_COMMIT,
+            short_decisions=_SHORT,
+            counts=(3,),
+            window=64,
+            quiet=QuietRule(min_run=17, keep=8),
+        )
+    assert manifest.start == (0, 24, 25, 3)
+    assert (out / "world.bin.gz").is_file()
 
 
 @pytest.fixture
@@ -500,8 +555,10 @@ def test_the_command_line_builds_a_site(
         *("--extra", str(archive), "--capped", str(archive), "--unbroken-set", "3:100"),
     ]
     monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(build, "checkout_commit", lambda: _COMMIT)
     assert build.main() == 0
     manifest = json_loads((out / "manifest.json").read_text(), Manifest)
+    assert manifest.git_commit == _COMMIT
     (tier,) = manifest.tiers
     assert [g.count for g in tier.sets[0].groups] == [2, 1]
     assert [s.capped for s in tier.sources] == [False, False, True]
@@ -513,6 +570,7 @@ def test_the_command_line_refuses_an_unbroken_win_of_a_tier_not_built(
     archive: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     argv = [
         *("build.py", str(archive), str(tmp_path / "site"), "--tier", "t=1"),
@@ -522,6 +580,120 @@ def test_the_command_line_refuses_an_unbroken_win_of_a_tier_not_built(
     with pytest.raises(SystemExit):
         build.main()
     assert not (tmp_path / "site").exists()
+    assert "--unbroken names tiers not built: ['boss']." in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("unbroken_set", [True, False])
+def test_the_command_line_hands_each_flag_to_the_build(
+    site: tuple[Path, Manifest],
+    monkeypatch: pytest.MonkeyPatch,
+    unbroken_set: bool,
+) -> None:
+    reads: list[tuple[Path, int, bool, int, tuple[int, ...]]] = []
+    builds: list[tuple[Path, list[TierGhosts], str, int, object, object, object]] = []
+
+    def read(
+        root: Path,
+        *,
+        arm: int,
+        capped: bool,
+        workers: int,
+        worlds: Sequence[int],
+    ) -> Pool:
+        reads.append((root, arm, capped, workers, tuple(worlds)))
+        return Pool(root=str(root), capped=capped, provenance={}, ghosts=_GHOSTS)
+
+    def write(
+        out: Path,
+        *,
+        tiers: Sequence[TierGhosts],
+        git_commit: str,
+        short_decisions: int,
+        counts: Sequence[int],
+        time_rule: TimeRule,
+        whole_wins: tuple[int, int] | None,
+    ) -> Manifest:
+        builds.append(
+            (
+                out,
+                list(tiers),
+                git_commit,
+                short_decisions,
+                counts,
+                time_rule,
+                whole_wins,
+            ),
+        )
+        return site[1]
+
+    monkeypatch.setattr(build, "read_pool", read)
+    monkeypatch.setattr(build, "write_site", write)
+    monkeypatch.setattr(build, "checkout_commit", lambda: _COMMIT)
+    argv = [
+        *("build.py", "R", "O", "--tier", "a=1", "--tier", "b=2", "--extra", "E"),
+        *("--capped", "C", "--counts", "2,3", "--short-decisions", "77"),
+        *("--win-steps", "55", "--unbroken", "b=9", "--workers", "3", "--world", "15"),
+        *(("--unbroken-set", "4:66") if unbroken_set else ()),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert build.main() == 0
+    assert reads == [
+        (Path(root), arm, capped, 3, (15,))
+        for arm in (1, 2)
+        for root, capped in (("R", False), ("E", False), ("C", True))
+    ]
+    ((out, tiers, commit, short, counts, rule, whole),) = builds
+    assert [(t.name, t.arm, len(t.pools), t.unbroken) for t in tiers] == [
+        ("a", 1, 3, None),
+        ("b", 2, 3, 9),
+    ]
+    assert (out, commit, short, counts) == (Path("O"), _COMMIT, 77, (2, 3))
+    assert rule == TimeRule(steps=55)
+    assert whole == ((4, 66) if unbroken_set else None)
+
+
+def test_the_command_lines_help_is_the_module_docstring_past_its_shell_lines(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["build.py", "--help"])
+    with pytest.raises(SystemExit):
+        build.main()
+    out = capsys.readouterr().out
+    assert "\nBuild the ghost site's data directory" in out
+    assert "\nExamples:\n" in out
+    assert "2>/dev/null" not in out
+    assert "exec uv" not in out
+    monkeypatch.setattr(build, "__doc__", None)
+    with pytest.raises(SystemExit):
+        build.main()
+    assert "Build the ghost site's" not in capsys.readouterr().out
+
+
+def test_the_checkout_commit_is_git_head_of_this_modules_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, stdout=f"{_COMMIT}\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert build.checkout_commit() == _COMMIT
+    directory = str(Path(build.__file__).resolve().parent)
+    assert calls == [
+        (
+            ["git", "-C", directory, "rev-parse", "HEAD"],
+            {"check": True, "capture_output": True, "text": True},
+        ),
+    ]
+
+
+def _shifted_start(state: EnvState, rng: Array1[np.uint32]) -> None:
+    """Fill the tiny world, its player a column right of the centre."""
+    tiny_world(state, rng)
+    state.player_position[1] += 1
 
 
 def _extracted(record: Record, *, ordinal: int, stride: int) -> Ghost:

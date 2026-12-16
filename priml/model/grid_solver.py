@@ -360,9 +360,8 @@ class GridSolver(nn.Module):
                 self.head.channels_in = self.channels_in
             if self.head.channels_out == -1:
                 self.head.channels_out = self.vocab_size
-            propagate = self.block
-            if isinstance(propagate, ChannelsIn) and propagate.channels_in == -1:
-                propagate.channels_in = self.channels_in
+            if isinstance(self.block, ChannelsIn) and self.block.channels_in == -1:
+                self.block.channels_in = self.channels_in
             if isinstance(self.prefix, ChannelsOut) and self.prefix.channels_out == -1:
                 self.prefix.channels_out = self.channels_in  # pyrefly: ignore[attribute-assign-on-never] -- pyrefly narrows isinstance(Optional, Protocol) to Never.
             if self.num_prefix_tokens == -1:
@@ -381,14 +380,17 @@ class GridSolver(nn.Module):
         # Construction order fixes the global-RNG draw order, so a seeded init
         # is reproducible: embedding -> head -> blocks -> latent inits. The halt
         # head draws nothing (zeros and a constant bias).
-        embedding = config.embedding.make()
-        self.embedding = embedding
+        self.embedding = config.embedding.make()
 
         self.head = config.head.make()
-        self.halt_head = _halt_head(config).make()
+        self.halt_head = Linear.Config(
+            channels_in=config.channels_in,
+            channels_out=config.halt_outputs,
+            bias=True,
+            init_weight=nn.init.zeros_,
+            init_bias=functools.partial(nn.init.constant_, val=config.halt_init_bias),
+        ).make()
 
-        # ``repeat`` builds independent copies, each finalized separately, so
-        # every block draws its own weights in stack order.
         self.reasoning = Sequential.Config(elements=_checkpointed_blocks(config)).make()
 
         self.prefix = config.prefix.make() if config.prefix is not None else None
@@ -429,7 +431,7 @@ class GridSolver(nn.Module):
         with torch.no_grad():
             self.halt_head.weight.zero_()
             if self.halt_head.bias is None:
-                raise ValueError("Expected halt_head.bias to be present.")
+                raise ValueError("The halt head needs a bias for halt_init_bias.")
             self.halt_head.bias.fill_(self.config.halt_init_bias)
         for block in self.reasoning:
             if isinstance(block, HasResetParameters):
@@ -556,10 +558,12 @@ class GridSolver(nn.Module):
                 z_fast,
                 cos_sin,
             )
-        logits = self.head(z_slow)
-        halt_logits = self.halt_head(z_slow[:, 0]).to(torch.float32)
-        halt = halt_logits[..., 0]
-        return CoreOutput(logits, halt, z_slow, z_fast)
+        return CoreOutput(
+            self.head(z_slow),
+            self.halt_head(z_slow[:, 0]).to(torch.float32)[..., 0],
+            z_slow,
+            z_fast,
+        )
 
     @override
     def forward(
@@ -666,13 +670,13 @@ class GridSolver(nn.Module):
         """Rotary factors shared by every block, or ``None`` if none need them."""
         seq_len, device = input_emb.shape[-2], input_emb.device
         if self.rope is not None:
-            positions = lattice_positions(
-                seq_len,
-                grid_shape=self.config.rope_grid_shape,
-                device=device,
+            return self.rope(
+                lattice_positions(
+                    seq_len,
+                    grid_shape=self.config.rope_grid_shape,
+                    device=device,
+                ),
             )
-            cos, sin = self.rope(positions)
-            return cos, sin
         first = self.reasoning[0]
         if not isinstance(first, RotaryFactors):
             return None
@@ -715,17 +719,6 @@ class _CheckpointableConfig(Protocol):
     checkpoint: bool
 
 
-def _halt_head(config: GridSolver.Config) -> Linear.Config:
-    """Configure the halt head: zero weights and a constant, strongly negative bias."""
-    return Linear.Config(
-        channels_in=config.channels_in,
-        channels_out=config.halt_outputs,
-        bias=True,
-        init_weight=nn.init.zeros_,
-        init_bias=functools.partial(nn.init.constant_, val=config.halt_init_bias),
-    )
-
-
 # Read from the config rather than by constructing the module: ``finalize`` runs during
 # ``pprint`` too, where building a large table would be both slow and surprising.
 def _count_prefix_tokens(prefix: PrefixConfig | None) -> int:
@@ -749,22 +742,6 @@ def _single_latent_embedding() -> GridEmbedding.Config:
     table.lookup_dtype = torch.bfloat16
     config.token_table = table
     return config
-
-
-def _single_latent_head() -> Linear.Config:
-    return Linear.Config(
-        init_weight=corrected_fan_in_normal,
-        linear_fn=cast_parameters_to_input,
-    )
-
-
-def _single_latent_halt_head() -> Linear.Config:
-    return Linear.Config(
-        channels_out=1,
-        bias=True,
-        init_weight=corrected_fan_in_normal,
-        linear_fn=cast_parameters_to_input,
-    )
 
 
 def _single_latent_block() -> TransformerBlock.Config:
@@ -808,15 +785,6 @@ def _single_latent_block() -> TransformerBlock.Config:
     return block
 
 
-def _single_latent_recurrence() -> RecurrenceConfig:
-
-    return SingleLatentRecurrence.Config(
-        slow_cycles=1,
-        fast_cycles=12,
-        inner_grad_loops=6,
-    )
-
-
 class SingleLatentGridSolver(GridSolver):
     """Grid solver specialization that carries one recurrent latent state."""
 
@@ -828,10 +796,22 @@ class SingleLatentGridSolver(GridSolver):
         embedding: GridConfig = field(default_factory=_single_latent_embedding)
         """Grid embedding with source lookup dtype and embedding scale."""
 
-        head: Linear.Config = field(default_factory=_single_latent_head)
+        head: Linear.Config = field(
+            default_factory=lambda: Linear.Config(
+                init_weight=corrected_fan_in_normal,
+                linear_fn=cast_parameters_to_input,
+            ),
+        )
         """Token readout with input-dtype parameter casts."""
 
-        halt_head: Linear.Config = field(default_factory=_single_latent_halt_head)
+        halt_head: Linear.Config = field(
+            default_factory=lambda: Linear.Config(
+                channels_out=1,
+                bias=True,
+                init_weight=corrected_fan_in_normal,
+                linear_fn=cast_parameters_to_input,
+            ),
+        )
         """Halt readout with the source one-logit initialization recipe."""
 
         block: Makeable[TensorModule] = field(default_factory=_single_latent_block)
@@ -841,7 +821,11 @@ class SingleLatentGridSolver(GridSolver):
         """Composed puzzle prefix; ``None`` disables task memory."""
 
         recurrence: RecurrenceConfig | None = field(
-            default_factory=_single_latent_recurrence,
+            default_factory=lambda: SingleLatentRecurrence.Config(
+                slow_cycles=1,
+                fast_cycles=12,
+                inner_grad_loops=6,
+            ),
         )
         """Single-state recurrent schedule; may be replaced or disabled."""
 
@@ -891,7 +875,7 @@ class SingleLatentGridSolver(GridSolver):
         with torch.no_grad():
             self.halt_head.weight.zero_()
             if self.halt_head.bias is None:
-                raise ValueError("Expected halt_head.bias to be present.")
+                raise ValueError("The halt head needs a bias for halt_init_bias.")
             self.halt_head.bias.fill_(config.halt_init_bias)
         self.prefix = config.prefix.make() if config.prefix is not None else None
         self.rope = config.rope.make() if config.rope is not None else None
@@ -932,7 +916,7 @@ class SingleLatentGridSolver(GridSolver):
         with torch.no_grad():
             self.halt_head.weight.zero_()
             if self.halt_head.bias is None:
-                raise ValueError("Expected halt_head.bias to be present.")
+                raise ValueError("The halt head needs a bias for halt_init_bias.")
             self.halt_head.bias.fill_(self.config.halt_init_bias)
         if isinstance(self.prefix, HasResetParameters):
             self.prefix.reset_parameters()

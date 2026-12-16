@@ -267,8 +267,7 @@ def response_logprobs(
         dtype=torch.float32,
         device=tokens.device,
     )
-    boundaries = _segment_bounds(segments)
-    for start, stop in boundaries:
+    for start, stop in _segment_bounds(segments):
         if stop - start < 2:
             # A one-token trajectory has no next token of its own to score.
             continue

@@ -67,7 +67,6 @@ import tempfile
 
 from configgle import PartialConfig
 from torch import Tensor, nn
-from treekle import from_plain
 
 import torch
 
@@ -84,6 +83,7 @@ from priml.baselines.mqar.train_step import MqarTrainStep
 from priml.baselines.nanochat.scripts.karpathy_upstream import clone_upstream
 from priml.optimizers.lr_schedule import RecursiveCosine
 from priml.runtime import SingleProcess
+from priml.testing.golden import describe_difference
 
 
 if TYPE_CHECKING:
@@ -97,56 +97,6 @@ UPSTREAM_URL: Final = "https://github.com/HazyResearch/zoology.git"
 
 UPSTREAM_COMMIT: Final = "1ad20d193b6113cae1e8f3c655c300d7b4b3f4bb"
 """Revision every comparison is against."""
-
-
-def compare(label: str, theirs: Tensor, ours: Tensor) -> str | None:
-    """Describe how two tensors differ, or None when their bits are identical.
-
-    Args:
-      label: Component and field, reported with a difference.
-      theirs: The reference's tensor.
-      ours: Ours.
-
-    Returns:
-      problem: The count of differing elements, the first one, and the largest
-        distance in ULPs; or a shape or dtype mismatch; or None.
-
-    """
-    if theirs.shape != ours.shape:
-        return f"{label}: SHAPE {tuple(theirs.shape)} vs {tuple(ours.shape)}"
-    if theirs.dtype != ours.dtype:
-        return f"{label}: DTYPE {theirs.dtype} vs {ours.dtype}"
-    a, b = theirs.detach().cpu().contiguous(), ours.detach().cpu().contiguous()
-    if torch.equal(a.view(-1).view(torch.uint8), b.view(-1).view(torch.uint8)):
-        return None
-    differs = (a != b) if a.dtype == torch.bool else ~(a == b) | (a.isnan() ^ b.isnan())
-    first = int(differs.reshape(-1).nonzero()[0])
-    return (
-        f"{label}: DIFFERS in {int(differs.sum())} of {a.numel()}, first at flat "
-        f"{first}: theirs {a.reshape(-1)[first].item()!r} ours "
-        f"{b.reshape(-1)[first].item()!r}, max_ulp={ulps(a, b)}"
-    )
-
-
-def ulps(theirs: Tensor, ours: Tensor) -> int | str:
-    """Largest distance between two float tensors in representable steps.
-
-    Args:
-      theirs: The reference's tensor.
-      ours: Ours, same shape and dtype.
-
-    Returns:
-      steps: The largest gap, or ``"n/a"`` for integer tensors.
-
-    """
-    kind = {torch.float64: torch.int64, torch.float32: torch.int32}.get(theirs.dtype)
-    if kind is None:
-        return "n/a"
-    left, right = (
-        from_plain(_ordered(t.contiguous().view(kind)).reshape(-1).tolist(), list[int])
-        for t in (theirs, ours)
-    )
-    return max(abs(x - y) for x, y in zip(left, right, strict=True))
 
 
 def name_map(layers: int) -> dict[str, str]:
@@ -207,7 +157,11 @@ def compare_parameters(
         )
     for name, parameter in ours.named_parameters():
         if mapping.get(name) in theirs:
-            found = compare(f"{tag} {name}", theirs[mapping[name]], parameter)
+            found = describe_difference(
+                f"{tag} {name}",
+                theirs[mapping[name]],
+                parameter,
+            )
             if found is not None:
                 problems.append(found)
     return problems
@@ -237,7 +191,7 @@ def prove_data(reference: Measurements, data: Mqar) -> list[str]:
             "sizes": torch.tensor([len(b["media"]) for b in batches]),
         }
         for field_name, value in ours.items():
-            found = compare(
+            found = describe_difference(
                 f"{split} {field_name}",
                 theirs[f"{split}_{field_name}"],
                 value,
@@ -253,7 +207,7 @@ def prove_data(reference: Measurements, data: Mqar) -> list[str]:
     torch.manual_seed(5)
     generated = MqarSegment(segment).generate(11)
     for key in ("inputs", "labels"):
-        found = compare(f"filler {key}", variant[key], generated[key])
+        found = describe_difference(f"filler {key}", variant[key], generated[key])
         if found is not None:
             problems.append(found)
     return problems
@@ -346,7 +300,7 @@ def prove_forward(reference: Measurements, model: ZoologyLm.Config) -> list[str]
         torch.manual_seed(zoology_reference.FORWARD_SEED)
         logits["train"] = ours(theirs["inputs"])
     for mode, value in logits.items():
-        found = compare(f"{mode} logits", theirs[mode], value)
+        found = describe_difference(f"{mode} logits", theirs[mode], value)
         if found is not None:
             problems.append(found)
     return problems
@@ -446,7 +400,7 @@ def prove_schedule(reference: Measurements, experiment: MqarLoop.Config) -> list
         [rate.learning_rate(initial, step=e) for e in range(len(theirs))],
         dtype=torch.float64,
     )
-    found = compare("rate", theirs, ours)
+    found = describe_difference("rate", theirs, ours)
     return [] if found is None else [found]
 
 
@@ -726,7 +680,7 @@ def _compare_state(
     state = cast(dict[Tensor, dict[str, Tensor]], optimizer.state)
     for name, parameter in step.model.named_parameters():
         for key in ("exp_avg", "exp_avg_sq", "step"):
-            found = compare(
+            found = describe_difference(
                 f"{tag} {name}[{key}]",
                 theirs[f"{mapping[name]}[{key}]"],
                 state[parameter][key],
@@ -737,14 +691,8 @@ def _compare_state(
         [float(cast(float, g["lr"])) for g in optimizer.param_groups],
         dtype=torch.float64,
     )
-    found = compare(f"{tag} lr", theirs["lr"], rates)
+    found = describe_difference(f"{tag} lr", theirs["lr"], rates)
     return problems if found is None else [*problems, found]
-
-
-def _ordered(bits: Tensor) -> Tensor:
-    """Map float bit patterns to int64s that increase with the float's value."""
-    wide = bits.to(torch.int64)
-    return torch.where(wide < 0, torch.iinfo(bits.dtype).min - wide, wide)
 
 
 if __name__ == "__main__":

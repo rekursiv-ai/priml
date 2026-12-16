@@ -6,8 +6,8 @@ step constant afterwards. The start vector is compared exactly with draws minted
 libstdc++; the step size with the value cuOpt reports in its warm-start data.
 """
 
-from pathlib import Path
-from typing import Final, cast
+from dataclasses import replace
+from typing import cast
 from unittest.mock import Mock, call
 
 import inspect
@@ -24,9 +24,7 @@ from priml.baselines.convextok.program import LinearProgram
 from priml.baselines.convextok.scaling import scale_program
 from priml.baselines.convextok.spmv import CsrMatrix
 from priml.baselines.convextok.step_size import initial_step_size, singular_value_probe
-
-
-_CWD: Final[Path] = Path(__file__).resolve().parent
+from priml.baselines.convextok.testing import TESTDATA, npz, pdlp_program
 
 
 class _FixedRandomState:
@@ -71,7 +69,7 @@ class _IterationOps:
 
 
 def test_probe_matches_libstdcxx_normal_draws() -> None:
-    golden = torch.from_numpy(np.load(_CWD / "testdata" / "normal_probe.npy"))
+    golden = torch.from_numpy(np.load(TESTDATA / "normal_probe.npy"))
     assert torch.equal(singular_value_probe(len(golden)), golden)
 
 
@@ -145,7 +143,6 @@ def _diagonal_program() -> LinearProgram:
 
 
 def test_step_size_of_a_diagonal_matrix() -> None:
-    # After scaling, diag(2, 8) is the identity: its largest singular value is 1.
     assert math.isclose(
         initial_step_size(scale_program(_diagonal_program())),
         0.998,
@@ -154,20 +151,7 @@ def test_step_size_of_a_diagonal_matrix() -> None:
 
 
 def test_step_size_of_a_zero_matrix_is_the_unit_operator_step() -> None:
-    # A zero operator couples nothing, so any step is stable; the unit
-    # operator's keeps the step on the scale every scaled program shares.
-    zero = _diagonal_program()
-    zero = LinearProgram(
-        crow_indices=zero.crow_indices,
-        col_indices=zero.col_indices,
-        values=torch.zeros(2, dtype=torch.float64),
-        num_columns=zero.num_columns,
-        row_lower=zero.row_lower,
-        row_upper=zero.row_upper,
-        objective=zero.objective,
-        lower=zero.lower,
-        upper=zero.upper,
-    )
+    zero = replace(_diagonal_program(), values=torch.zeros(2, dtype=torch.float64))
     assert initial_step_size(scale_program(zero)) == 0.998
 
 
@@ -240,45 +224,15 @@ def test_initial_step_size_runs_the_default_iteration_limit(
 
 @pytest.mark.parametrize("presolve", [0, 2])
 def test_step_size_matches_cuopt(presolve: int) -> None:
-    golden = _warmstart_scalar(f"presolve{presolve}_10_initial_step_size")
-    assert initial_step_size(scale_program(_program(presolve))) == pytest.approx(
+    with npz(TESTDATA / "cuopt_warmstart.npz") as warmstart:
+        golden = float(
+            torch.from_numpy(warmstart[f"presolve{presolve}_10_initial_step_size"]),
+        )
+    assert initial_step_size(scale_program(pdlp_program(presolve))) == pytest.approx(
         golden,
         rel=1e-14,
         abs=0,
     )
-
-
-def _warmstart_scalar(name: str) -> float:
-    with _npz("cuopt_warmstart.npz") as warmstart:
-        return float(torch.from_numpy(warmstart[name]))
-
-
-def _npz(name: str) -> np.lib.npyio.NpzFile:
-    loaded = cast(object, np.load(_CWD / "testdata" / name))
-    assert isinstance(loaded, np.lib.npyio.NpzFile)
-    return loaded
-
-
-def _program(presolve: int) -> LinearProgram:
-    """Load the LP cuOpt solved, as built (0) or as PSLP reduces it (2)."""
-    prefix = "presolved" if presolve else "original"
-    with _npz("pdlp_program.npz") as program:
-
-        def tensor(field: str) -> torch.Tensor:
-            return torch.from_numpy(program[f"{prefix}_{field}"])
-
-        return LinearProgram(
-            crow_indices=tensor("crow_indices"),
-            col_indices=tensor("col_indices"),
-            values=tensor("values"),
-            num_columns=len(tensor("objective")),
-            row_lower=tensor("row_lower"),
-            row_upper=tensor("row_upper"),
-            objective=tensor("objective"),
-            lower=tensor("lower"),
-            upper=tensor("upper"),
-            objective_offset=float(tensor("objective_offset")),
-        )
 
 
 if __name__ == "__main__":

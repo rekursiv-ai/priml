@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import field, replace
 from types import MappingProxyType
-from typing import Final, Self, override
+from typing import TYPE_CHECKING, Final, Self, override
 
 from configgle import Fig, Makeable
 from torch import Tensor, nn
@@ -35,6 +35,10 @@ from priml.baselines.clrs.model import (
     one_hot,
 )
 from priml.baselines.clrs.specs import SPECS, Location, Spec, Stage, Type
+
+
+if TYPE_CHECKING:
+    from priml.model.linear import Linear
 
 
 SINKHORN_HINT_STEPS: Final = 25
@@ -110,8 +114,8 @@ class ClrsNet(nn.Module):
         )
         self.processor = config.processor.make()
         edge_width = h + self.processor.edge_channels
-        encoders: dict[str, nn.ModuleList[nn.Linear]] = {}
-        decoders: dict[str, nn.ModuleList[nn.Linear]] = {}
+        encoders: dict[str, nn.ModuleList[Linear]] = {}
+        decoders: dict[str, nn.ModuleList[Linear]] = {}
         for name, (stage, loc, t) in config.spec.items():
             if stage == Stage.INPUT or (stage == Stage.HINT and config.encode_hints):
                 stddev = (
@@ -281,7 +285,7 @@ class ClrsNet(nn.Module):
 
     def _decode_node(
         self,
-        decoder: nn.ModuleList[nn.Linear],
+        decoder: nn.ModuleList[Linear],
         t: Type,
         features: tuple[Tensor, Tensor, Tensor],
         *,
@@ -317,7 +321,7 @@ class ClrsNet(nn.Module):
 
     def _decode_edge(
         self,
-        decoder: nn.ModuleList[nn.Linear],
+        decoder: nn.ModuleList[Linear],
         t: Type,
         features: tuple[Tensor, Tensor, Tensor],
     ) -> Tensor:
@@ -395,7 +399,7 @@ def _decoder(
     t: Type,
     widths: tuple[int, int],
     width: int,
-) -> nn.ModuleList[nn.Linear]:
+) -> nn.ModuleList[Linear]:
     """Build a probe's decoder layers (``construct_decoders``)."""
     h, e = widths
     if loc == Location.NODE:
@@ -438,13 +442,13 @@ def _accum_adj_mat(dp: Probe, adj_mat: Tensor) -> Tensor:
     return (adj_mat > 0.0).to(torch.float32)
 
 
-def _encode(encoders: nn.ModuleList[nn.Linear], dp: Probe) -> Tensor:
+def _encode(encoders: nn.ModuleList[Linear], dp: Probe) -> Tensor:
     """Encode a probe; a categorical's last axis is its classes (``_encode_inputs``)."""
     return encoders[0](dp.data if dp.type_ == Type.CATEGORICAL else dp.data[..., None])
 
 
 def _accum_edge_fts(
-    encoders: nn.ModuleList[nn.Linear],
+    encoders: nn.ModuleList[Linear],
     dp: Probe,
     edge_fts: Tensor,
 ) -> Tensor:
@@ -461,7 +465,7 @@ def _accum_edge_fts(
 
 
 def _accum_node_fts(
-    encoders: nn.ModuleList[nn.Linear],
+    encoders: nn.ModuleList[Linear],
     dp: Probe,
     node_fts: Tensor,
 ) -> Tensor:
@@ -472,7 +476,7 @@ def _accum_node_fts(
 
 
 def _accum_graph_fts(
-    encoders: nn.ModuleList[nn.Linear],
+    encoders: nn.ModuleList[Linear],
     dp: Probe,
     graph_fts: Tensor,
 ) -> Tensor:
@@ -483,7 +487,7 @@ def _accum_graph_fts(
 
 
 def _decode_graph(
-    decoder: nn.ModuleList[nn.Linear],
+    decoder: nn.ModuleList[Linear],
     h_t: Tensor,
     graph_fts: Tensor,
 ) -> Tensor:

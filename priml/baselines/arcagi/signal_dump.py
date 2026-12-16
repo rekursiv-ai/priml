@@ -244,7 +244,7 @@ def write_signal_dump(
         grid = grids.get(pred_h)
         if grid is None:
             continue
-        gr, gc = _shape(grid)
+        gr, gc = cast(tuple[int, int], grid.shape)
         pred_grids[pid, :gr, :gc] = grid
         pred_n_rows[pid] = gr
         pred_n_cols[pid] = gc
@@ -273,7 +273,6 @@ def write_signal_dump(
     if path.exists():
         logger.warning("[eval] overwriting existing signal dump at %s", path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    # The stub's ``**kwds: ArrayLike`` collides with ``allow_pickle`` under unpacking.
     cast(Callable[..., object], np.savez_compressed)(path, **arrays)
     logger.info(
         "[eval] wrote signal dump (%d rows, %d groups, %d preds, %d bytes) to %s",
@@ -283,11 +282,6 @@ def write_signal_dump(
         path.stat().st_size,
         path,
     )
-
-
-def _shape(grid: NDArray[np.uint8]) -> tuple[int, int]:
-    rows, cols = cast(tuple[int, int], grid.shape)
-    return rows, cols
 
 
 def _any_rank(has_payload: bool) -> bool:

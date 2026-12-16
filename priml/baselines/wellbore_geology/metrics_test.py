@@ -84,7 +84,7 @@ def test_expansion_without_truth_is_rejected() -> None:
 
     metric = _metric()
     metric.expansion = Untargeted(metric.expansion.config)
-    with pytest.raises(ValueError, match=r"rows\.target"):
+    with pytest.raises(ValueError, match="needs target depths"):
         metric.update(torch.zeros(2, 3), meta=[_meta(1, [0.0]), _meta(1, [0.0])])
 
 

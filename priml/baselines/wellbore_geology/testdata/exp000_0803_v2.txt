@@ -10,7 +10,6 @@ Family.Config(
         │   │   model=SequenceModel.Config(
         │   │   │   channels_in=20,
         │   │   │   channels_hidden=2,
-        │   │   │   kernel_size=1,
         │   │   │   dropout=-1.0,
         │   │   │   reference_columns=6,
         │   │   │   reference_window=100.0,
@@ -629,7 +628,9 @@ Family.Config(
         │   │   │   │   │   ),
         │   │   │   │   │   activation=priml.model.swiglu.silu,
         │   │   │   │   │   skip=Identity.Config(channels_in=2, channels_out=2)
-        │   │   │   │   )
+        │   │   │   │   ),
+        │   │   │   │   kernel_size=1,
+        │   │   │   │   dropout=-1.0
         │   │   │   ),
         │   │   │   proj_out=Conv2d.Config(
         │   │   │       channels_in=2,

@@ -1818,6 +1818,62 @@ def test_requested_device_owns_gather_tables_indices_and_resize() -> None:
         assert result.shape == (94, 3, 3, 3)
 
 
+def test_raptor_tables_stay_float32_under_a_float64_default() -> None:
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        windows = RaptorWindows.Config().make()
+    finally:
+        torch.set_default_dtype(previous)
+    tables = (windows.mean, windows.std, windows.intensity, windows.normalized)
+    assert [table.dtype for table in tables] == [torch.float32] * 4
+    intensity = torch.arange(256, dtype=torch.float32) / 255.0
+    assert torch.equal(windows.intensity, intensity)
+    assert torch.equal(
+        windows.normalized,
+        torch.stack(
+            [
+                (intensity - mean) / std
+                for mean, std in zip(
+                    torch.tensor(RaptorWindows.Config().mean),
+                    torch.tensor(RaptorWindows.Config().std),
+                    strict=True,
+                )
+            ],
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("windows", "crop_size", "std", "message"),
+    [
+        (0, 320, (0.2, 0.3, 0.4), "Raptor crop and window geometry is invalid."),
+        (94, 0, (0.2, 0.3, 0.4), "Raptor crop and window geometry is invalid."),
+        (
+            94,
+            320,
+            (0.2, 0.0, 0.4),
+            "Raptor normalization scales must be finite and positive.",
+        ),
+    ],
+)
+def test_raptor_windows_refuse_empty_geometry_and_degenerate_scales(
+    windows: int,
+    crop_size: int,
+    std: tuple[float, float, float],
+    message: str,
+) -> None:
+    config = RaptorWindows.Config(windows=windows, crop_size=crop_size, std=std)
+    with pytest.raises(ValueError, match="Raptor") as caught:
+        config.make()
+    assert str(caught.value) == message
+
+
+def test_raptor_windows_accept_one_window_of_one_pixel() -> None:
+    windows = RaptorWindows.Config(windows=1, crop_size=1).make()
+    assert windows.config.windows == windows.config.crop_size == 1
+
+
 def test_two_slice_volume_centers_on_its_only_interior_candidate() -> None:
     centers = window_centers(np.ones(2, dtype=np.uint8), 2, 3)
     assert centers.tolist() == [1, 1, 1]

@@ -15,6 +15,7 @@ Tree schema (``TinyRecursiveModels/dataset/build_arc_dataset.py``)::
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
@@ -515,7 +516,9 @@ def _spatial_eval_tag(
     rng: np.random.Generator,
 ) -> tuple[int, int, int] | None:
     """Choose one scale and translation that fits every grid of ``puzzle``."""
-    shapes = [_shape(grid) for pair in puzzle.examples for grid in pair]
+    shapes = [
+        cast("tuple[int, int]", grid.shape) for pair in puzzle.examples for grid in pair
+    ]
     max_rows = max(rows for rows, _ in shapes)
     max_cols = max(cols for _, cols in shapes)
     side = augmentation.spec.max_grid
@@ -532,11 +535,6 @@ def _spatial_eval_tag(
     pad_c = int(rng.integers(side - scale * max_cols + 1))
     tag = (scale, pad_r, pad_c)
     return None if tag == (1, 0, 0) else tag
-
-
-def _shape(grid: NDArray[np.uint8]) -> tuple[int, int]:
-    rows, cols = cast("tuple[int, int]", grid.shape)
-    return rows, cols
 
 
 def _convert_puzzle(
@@ -647,14 +645,10 @@ def _write_from_source(
     input_file_prefix: str | None,
 ) -> None:
     """Write the ARC-AGI-1 tree from a local prefix, or from a pinned-source clone."""
-    if input_file_prefix is not None:
-        write_arc_tree(
-            input_file_prefix=input_file_prefix,
-            output_dir=output_dir,
-            augmentation=augmentation,
-        )
-        return
-    with KaggleSource() as prefix:
+    source = (
+        KaggleSource() if input_file_prefix is None else nullcontext(input_file_prefix)
+    )
+    with source as prefix:
         write_arc_tree(
             input_file_prefix=str(prefix),
             output_dir=output_dir,

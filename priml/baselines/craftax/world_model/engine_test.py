@@ -75,7 +75,7 @@ def test_teacher_forced_log_probs_match_training_forward(untied_output: bool) ->
     with torch.no_grad():
         logits = model.logits(batch)
     expected_action = logits.action[0].log_softmax(-1)
-    expected = _local_log_probs(model, logits.local, batch_targets=_targets(segment))
+    expected = _local_log_probs(model, logits.local, segment=segment)
     engine = Engine(model, rows=1, t_max=16, generator=torch.Generator().manual_seed(0))
     begun = engine.start(forced_control(engine, segment, 0))
     torch.testing.assert_close(begun.job.logp[0, 2:], expected[0, 2:])
@@ -99,7 +99,6 @@ def test_teacher_forced_log_probs_match_training_forward(untied_output: bool) ->
             rtol=0,
             atol=1e-4,
         )
-    # The terminal job's frame slots are skipped, not scored.
     assert bool((decisions[1].job.logp[0, 2:] == 0).all())
     assert bool(engine.state.needs_start[0])
 
@@ -219,7 +218,6 @@ def test_a_prefix_past_the_window_keeps_its_last_quarter() -> None:
     schema = small_schema()
     model = tiny_model(schema, global_layers=2)
     segment = random_segment(schema, 7, seed=29)
-    # 1 + 2 * 7 positions overrun 16 - 2, so the last 4 decisions are kept.
     long = Engine(model, rows=1, t_max=16, generator=torch.Generator())
     long.prefill(torch.tensor([0]), segment_prefix(segment))
     assert int(long.state.length[0]) == 8
@@ -248,7 +246,6 @@ def test_a_row_run_past_its_window_never_writes_another_rows_cache() -> None:
     before = row_state(engine, row=1)
     control = no_done(engine)
     control.active[1] = False
-    # Row 0 takes four decisions without ``ensure_room``: 3 positions to 11 of 8.
     for _ in range(4):
         engine.decide(control)
     assert int(engine.state.length[0]) == 11
@@ -324,7 +321,6 @@ def test_a_graphed_step_captures_once_and_replays_eager_steps_into_its_buffers(
     cuda = _FakeCuda(graphed)
     cuda.install(monkeypatch)
     replay = GraphedStep(graphed, warmup=2)
-    # Warmup runs idle steps on the side stream, then each graph captures there.
     assert cuda.log == [
         "enter side",
         "warmup start",
@@ -433,8 +429,6 @@ def test_graphed_step_replays_eager_steps() -> None:
         generator.manual_seed(21)
         ending = no_done(engine)
         ending.job_tokens[1, 1, 0] = done_id(done=True)
-        # Steps 2 and 3 begin no episode; step 3 ends row 1's, which step 4
-        # restarts.
         controls = [no_done(engine), no_done(engine), ending, no_done(engine)]
         outputs.append([_clone_step(*step(control)) for control in controls])
     for (start_a, decision_a), (start_b, decision_b) in zip(
@@ -531,7 +525,6 @@ def test_reprefill_after_a_wrapped_prefill_keeps_the_last_quarter() -> None:
         generator=torch.Generator().manual_seed(15),
     )
     segment = random_segment(schema, 7, seed=16, starts=False)
-    # Seven decisions wrap the ring of four: decision 4 lands in slot 0.
     engine.prefill(torch.tensor([0]), segment_prefix(segment))
     assert engine.ensure_room() == 1
     action = engine.decide(no_done(engine)).action
@@ -570,12 +563,10 @@ def test_ensure_room_reprefills_full_rows_a_few_at_a_time(
         for row, segment in enumerate(segments):
             engine.prefill(torch.tensor([row]), segment_prefix(segment))
         engine.decide(no_done(engine))
-        # One decision after 7 prefilled ones fills every row of 16 positions.
         assert engine.state.length.tolist() == [16] * 3
         monkeypatch.setattr(engine, "prefill", _counting(engine.prefill, calls))
         engine.ensure_room()
         states.append([row_state(engine, row=row) for row in range(3)])
-    # Re-prefilling every full row in one forward holds all their windows at once.
     assert calls == [2, 1, 3]
     for chunked, whole in zip(states[0], states[1], strict=True):
         for name, value in whole.items():
@@ -645,7 +636,6 @@ def test_start_forces_tokens_only_in_starting_rows() -> None:
     begun = engine.start(control)
     assert begun.started.tolist() == [True, False]
     assert torch.equal(begun.job.tokens[0], control.start_tokens[0])
-    # The idle row's masked job samples its frame instead of copying the force.
     assert not torch.equal(begun.job.tokens[1, 2:], control.start_tokens[1, 2:])
 
 
@@ -866,7 +856,6 @@ def _assert_reset_is_row_local(
     reset: list[tuple[StartResult, Decision]],
 ) -> None:
     """Require a reset of row 0 to change row 0's outputs and no others."""
-    # Steps 1 and 2 of the plain run begin no episode, so they skip the start.
     assert [start.started.tolist() for start, _ in plain] == [
         [True, True],
         [False, False],
@@ -881,13 +870,13 @@ def _assert_reset_is_row_local(
         reset,
         strict=True,
     ):
-        _assert_row_equal(
-            plain_start,
-            reset_start,
-            plain_decision,
-            reset_decision,
-            row=1,
-        )
+        assert torch.equal(plain_start.started[1], reset_start.started[1])
+        # A row's start job is an output only where the row began an episode.
+        if bool(plain_start.started[1]):
+            assert torch.equal(plain_start.job.tokens[1], reset_start.job.tokens[1])
+        assert torch.equal(plain_decision.action[1], reset_decision.action[1])
+        assert torch.equal(plain_decision.job.tokens[1], reset_decision.job.tokens[1])
+        assert torch.equal(plain_decision.job.logp[1], reset_decision.job.logp[1])
 
 
 def _clone_step(start: StartResult, decision: Decision) -> tuple[StartResult, Decision]:
@@ -913,13 +902,14 @@ def _clone_step(start: StartResult, decision: Decision) -> tuple[StartResult, De
     )
 
 
-def _targets(segment: Segment) -> list[tuple[int, bool, Tensor, Tensor]]:
-    """Return each job's reward, done, and next frame: the start job first."""
+# The jobs are the start job's, then one per decision: reward, done, and the next frame.
+def _local_log_probs(model: WorldModel, local: Tensor, *, segment: Segment) -> Tensor:
+    """Return the training forward's log-probability of every job's local slots."""
     frames = len(segment.cells)
-    jobs = [(0, False, segment.cells[0], segment.aux[0])]
+    batch_targets = [(0, False, segment.cells[0], segment.aux[0])]
     for step in range(len(segment.actions)):
         following = min(step + 1, frames - 1)
-        jobs.append(
+        batch_targets.append(
             (
                 int(segment.reward[step]),
                 bool(segment.done[step]),
@@ -927,16 +917,6 @@ def _targets(segment: Segment) -> list[tuple[int, bool, Tensor, Tensor]]:
                 segment.aux[following],
             ),
         )
-    return jobs
-
-
-def _local_log_probs(
-    model: WorldModel,
-    local: Tensor,
-    *,
-    batch_targets: list[tuple[int, bool, Tensor, Tensor]],
-) -> Tensor:
-    """Return the training forward's log-probability of every local slot."""
     schema = model.schema
     reward = torch.tensor([t[0] for t in batch_targets]) + model.scalar_offset
     done = torch.tensor([t[1] for t in batch_targets]).long() + done_id(done=False)
@@ -965,24 +945,6 @@ def _assert_same_decision(first: Engine, second: Engine, *, seed: int) -> None:
     torch.testing.assert_close(one.action_logp, two.action_logp)
     assert torch.equal(one.job.tokens, two.job.tokens)
     torch.testing.assert_close(one.job.logp, two.job.logp)
-
-
-def _assert_row_equal(
-    start_a: StartResult,
-    start_b: StartResult,
-    decision_a: Decision,
-    decision_b: Decision,
-    *,
-    row: int,
-) -> None:
-    """Require one row's start and decision outputs to be identical."""
-    assert torch.equal(start_a.started[row], start_b.started[row])
-    # A row's start job is an output only where the row began an episode.
-    if bool(start_a.started[row]):
-        assert torch.equal(start_a.job.tokens[row], start_b.job.tokens[row])
-    assert torch.equal(decision_a.action[row], decision_b.action[row])
-    assert torch.equal(decision_a.job.tokens[row], decision_b.job.tokens[row])
-    assert torch.equal(decision_a.job.logp[row], decision_b.job.logp[row])
 
 
 if __name__ == "__main__":

@@ -38,7 +38,7 @@ from priml.baselines.craftax.game.state import ATN_DIM, OBS_SIZE
 from priml.baselines.craftax.learners.imitation import BranchImitation
 from priml.baselines.craftax.learners.practice import FrontierPractice
 from priml.baselines.craftax.learners.update import ShuffledTransitions
-from priml.baselines.craftax.model import DenseObservation, MinGRUPolicy
+from priml.baselines.craftax.model import DenseObservation, MinGRUPolicy, Policy
 from priml.baselines.craftax.rollout import (
     CAPTURE_LOCK,
     PhiloxSampler,
@@ -57,6 +57,7 @@ from priml.baselines.craftax.testing import (
     portable_checkpoint,
     require_cuda,
     smoke_feature,
+    tiny_board_policy,
     tiny_env,
     tiny_exp000_step,
     tiny_exp009_step,
@@ -181,14 +182,11 @@ def test_the_learner_rollout_is_agent_major_with_clamped_rewards() -> None:
     assert rollout.branch_starts.shape == (4,)
     assert torch.equal(rollout.observations[1, 2], buffers[0][2, 1])
     assert rollout.rewards.abs().max() <= 1
-    # The bf16 clamp is PufferLib's fp32 clamp before the store, and a unit
-    # scale leaves the bits as they were.
     assert torch.equal(
         rollout.rewards,
         buffers[3].transpose(0, 1).float().clamp(-1, 1).bfloat16(),
     )
     assert not torch.equal(rollout.rewards, buffers[3].transpose(0, 1))
-    # Every field is agent-major in memory too, so no kernel copies it again.
     for entry in fields(rollout):
         value = cast("torch.Tensor | None", getattr(rollout, entry.name))
         assert value is None or value.is_contiguous(), entry.name
@@ -259,8 +257,6 @@ def test_learn_minibatch_leaves_a_gradient_on_every_weight() -> None:
         assert gradient.shape == parameter.shape
         assert gradient.dtype == parameter.dtype
         assert not torch.equal(gradient, torch.zeros_like(gradient))
-    # The minibatch starts from the rollout's carry for its rows, so a
-    # different carry changes the gradients.
     learn_minibatch(policy, _objective(), rollout.minibatch(0, 2))
     assert not torch.equal(_take_gradients(policy)[1], gradients[1])
 
@@ -291,6 +287,22 @@ def test_scoring_is_learning_without_the_backward() -> None:
     learned, _ = learn_minibatch(policy, _objective(), rollout.minibatch(0, 2))
     assert torch.equal(scored, learned)
     assert torch.equal(total, scored[TorchPPO.Config.LOSS_NAMES.index("total_loss")])
+
+
+def test_scoring_hands_the_policy_the_actions_its_auxiliary_loss_scores() -> None:
+    config = tiny_board_policy()
+    rollout = LearnerRollout.from_time_major(
+        *_rollout(config, agents=4, horizon=5),
+        reward_scale=1.0,
+        reward_clip=1.0,
+    )
+    with torch.no_grad():
+        _, _, auxiliary_loss = score_minibatch(
+            config.make(),
+            _objective(),
+            rollout.minibatch(0, 2),
+        )
+    assert float(auxiliary_loss) > 0
 
 
 def test_the_total_adds_the_policys_auxiliary_loss() -> None:
@@ -390,13 +402,10 @@ def test_the_pipeline_boots_then_prefetches_one_rollout_ahead_of_the_learner(
     config.model = policy
     step = _train_step(_quick(config))
     try:
-        # The training loop drives it through the step protocol alone.
         initial = [p.detach().clone() for p in step.model.parameters()]
         assert isinstance(step.learner, AgentWindows)
         assert step.learner.offsets == [0]
         first = step.train_step()
-        # Boot and epoch 0 both collected with the initial weights, which the
-        # actor still holds; the learner has moved on, and the slots swapped.
         assert (step.global_step, step.ready, step.write) == (1, 1, 0)
         for actor, weight in zip(step.actor.parameters(), initial, strict=True):
             assert torch.equal(actor, weight)
@@ -409,22 +418,17 @@ def test_the_pipeline_boots_then_prefetches_one_rollout_ahead_of_the_learner(
         assert "learning_rate" in first["metrics"]
         assert first["metrics"]["agent_steps"] == step.config.rollout.horizon * 2
         step.train_step()
-        # Epoch 1 copied the epoch-0 update into the actor before its rollout.
         assert (step.global_step, step.ready, step.write) == (2, 0, 1)
         last = step.train_step()
-        # The last epoch does not prefetch, so the slots stay, and it timed no
-        # rollout.
         assert (step.global_step, step.ready, step.write) == (3, 0, 1)
         assert "metrics" in last
         assert last["metrics"]["rollout_seconds"] == 0.0
-        # Past the budget an epoch would relearn the last rollout; it is refused.
         with pytest.raises(RuntimeError, match="spent"):
             step.train_step()
         assert float(last["metrics"]["learning_rate"]) < float(
             first["metrics"]["learning_rate"],
         )
         assert step.train_loss()["model"].shape == (len(TorchPPO.Config.LOSS_NAMES),)
-        # The evaluation trainer mirrors the training geometry and sampler.
         evaluator = step.make_evaluator()
         assert evaluator.env.num_envs == step.env.num_envs
         evaluator.close()
@@ -507,7 +511,6 @@ def test_a_resumed_step_reports_only_the_episodes_after_the_resume() -> None:
 
 
 def test_the_optimizer_holds_the_weights_in_parameters_order() -> None:
-    # The global norm reduces the gradients in the optimizer's order.
     step = _train_step()
     try:
         held = [
@@ -524,12 +527,6 @@ def _masters_and_momentum(step: CraftaxTrainStep) -> list[Tensor]:
     muon = step.optimizer
     assert isinstance(muon, FusedMuon)
     return [value.clone() for value in (*muon.master_weights, *muon.momentum_buffers)]
-
-
-# Closing waits for the rollout the last epoch prefetched into the ready slot.
-def _prefetched(step: CraftaxTrainStep) -> list[Tensor]:
-    """Return a closed step's ready slot: the rollout its last epoch prefetched."""
-    return _slot(step, step.ready)
 
 
 # The carries and draw counts are the buffers' running state, not the slot's: they
@@ -565,20 +562,23 @@ def test_a_resumed_run_equals_an_uninterrupted_one() -> None:
     straight = _train_step(config)
     try:
         straight.train_step()
-        # As the checkpointer writes a plain checkpoint, to be read back below.
         saved = io.BytesIO()
         torch.save(straight.state_dict(), saved)
         loss = straight.train_step()["model"]
     finally:
         straight.close()
-    expected = [loss, *_masters_and_momentum(straight), *_prefetched(straight)]
+    expected = [
+        loss,
+        *_masters_and_momentum(straight),
+        *_slot(straight, straight.ready),
+    ]
     resumed = _train_step(config)
     try:
         resumed.load_state_dict(_read(saved))
         loss = resumed.train_step()["model"]
     finally:
         resumed.close()
-    actual = [loss, *_masters_and_momentum(resumed), *_prefetched(resumed)]
+    actual = [loss, *_masters_and_momentum(resumed), *_slot(resumed, resumed.ready)]
     assert len(actual) == len(expected)
     for index, (ours, theirs) in enumerate(zip(actual, expected, strict=True)):
         assert torch.equal(ours, theirs), index
@@ -806,8 +806,6 @@ def test_a_world_model_feature_trains_through_the_pipeline_and_its_evaluation() 
     proj.channels_in = 36
     step = _train_step(config.copy_tree().finalize())
     try:
-        # The policy refuses a window without its feature, so an epoch that
-        # learns is one whose windows read the store.
         result = step.train_step()
         assert "metrics" in result
         metrics = result["metrics"]
@@ -826,7 +824,6 @@ def test_a_world_model_feature_trains_through_the_pipeline_and_its_evaluation() 
         finally:
             evaluator.close()
         assert step.feature is not None
-        # The evaluation's engines are its own; training's still hold their cache.
         assert all(
             isinstance(engine, FeatureEngine) and engine.keys.numel()
             for engine in step.rollout.engines
@@ -904,7 +901,6 @@ def test_the_joint_gradient_is_autograds_through_each_steps_own_context() -> Non
     )
     joint = JointWorldModel(reference_model, layers=2, replay=_small_bins().make())
     _, _, gap = learn_joint_minibatch(policy, _objective(), minibatch, joint)
-    # The stored features are scaled, so the gap is 1 - 1 / 1.25 of them.
     assert float(gap) == pytest.approx(0.2, abs=1e-6)
     replayed = joint.forward(contexts).features
     # The replay's values exactly, ``traced - traced`` being 0, and the training
@@ -1155,7 +1151,6 @@ def test_a_joint_learner_replays_the_features_its_actor_read_at_the_same_weights
         assert max(learner.gaps) <= 2e-6, learner.gaps
         reported = [float(r.get("metrics", {})["joint/feature_gap"]) for r in results]
         assert max(reported) <= 1e-5, reported
-        # A rebuild before the rollout after the first epoch's learning.
         assert calls == [1]
         rebuilds = [float(r.get("metrics", {})["rebuild_seconds"]) for r in results]
         assert rebuilds[0] == 0.0
@@ -1212,6 +1207,83 @@ def test_feature_training_needs_a_world_model_feature_and_whole_windows(
     match = "learner must be AgentWindows" if missing == "windows" else "reads no such"
     with pytest.raises(ValueError, match=match):
         config.make()
+
+
+@pytest.mark.parametrize("joint", [False, True], ids=["plain", "joint"])
+def test_the_windows_average_their_terms_and_feed_the_auxiliary_to_the_first(
+    monkeypatch: pytest.MonkeyPatch,
+    joint: bool,
+) -> None:
+    """Three windows' terms, ``k`` and ``10 k`` for window ``k``, average to 2 and 20.
+
+    The sums start in fp32 on the step's device whatever torch's default
+    dtype, and only the first window adds the auxiliary's loss.
+    """
+    step = _joint_step() if joint else _train_step()
+    extra = torch.tensor(5.0)
+    extras: list[Tensor | None] = []
+
+    def learn(*args: object, extra_loss: Tensor | None = None) -> tuple[Tensor, ...]:
+        del args
+        extras.append(extra_loss)
+        k = float(len(extras))
+        names = len(TorchPPO.Config.LOSS_NAMES)
+        terms = torch.full((names,), k, dtype=torch.float32, device=step.device)
+        auxiliary = torch.tensor(10 * k, dtype=torch.float32, device=step.device)
+        return (terms, auxiliary, torch.tensor(k)) if joint else (terms, auxiliary)
+
+    name = "learn_joint_minibatch" if joint else "learn_minibatch"
+    monkeypatch.setattr(f"priml.baselines.craftax.train_step.{name}", learn)
+    monkeypatch.setattr(step.optimizer, "step", lambda: None)
+    try:
+        learner = step.learner
+        assert isinstance(learner, AgentWindows)
+        learner.offsets = [0, 0, 0]
+        learner.auxiliary = _FixedAuxiliary(extra)
+        rollout = step._learner_rollout(step.rollout.slots[0])
+        default = torch.get_default_dtype()
+        torch.set_default_dtype(torch.float64)
+        try:
+            losses, metrics = learner(step, rollout)
+            extras.clear()
+            step.device = torch.device("meta")
+            placed, placed_metrics = learner(step, rollout)
+        finally:
+            torch.set_default_dtype(default)
+    finally:
+        step.close()
+    assert extras[0] is extra
+    assert extras[1:] == [None, None]
+    assert losses.dtype == metrics["auxiliary_loss"].dtype == torch.float32
+    assert torch.equal(losses, torch.full_like(losses, 2.0))
+    assert float(metrics["auxiliary_loss"]) == 20.0
+    assert metrics["fixed/loss"] is extra
+    if joint:
+        assert float(metrics["joint/feature_gap"]) == 1.0
+    assert placed.device.type == placed_metrics["auxiliary_loss"].device.type == "meta"
+
+
+class _FixedAuxiliary:
+    """An auxiliary whose loss is a fixed tensor, reported as its metric."""
+
+    def __init__(self, loss: Tensor) -> None:
+        self.fixed = loss
+
+    def prepare(self, config: CraftaxTrainStep.Config) -> None:
+        del config
+
+    def ingest(self, rollout: LearnerRollout) -> None:
+        del rollout
+
+    def loss(self, policy: Policy) -> tuple[Tensor, dict[str, Tensor]]:
+        del policy
+        return self.fixed, {"fixed/loss": self.fixed}
+
+    def state_dict(self) -> dict[str, Tensor]:
+        return {}
+
+    def load_state_dict(self, state: Mapping[str, Tensor]) -> None:
+        del state
 
 
 def _joint_step() -> CraftaxTrainStep:
@@ -1427,7 +1499,6 @@ def test_the_default_precision_learns_from_fp32_storage_and_an_fp32_carry() -> N
         step.close()
     for value in (storage.initial_states, storage.logprobs, storage.rewards):
         assert value.dtype == torch.float32
-    # The fp32 decoder's values, stored unrounded.
     assert not torch.equal(storage.values, storage.values.bfloat16().float())
     assert storage.observations.dtype == torch.bfloat16
     assert bool(torch.isfinite(result["model"]).all())
@@ -1598,8 +1669,6 @@ def test_one_slot_learns_from_a_rollout_of_the_weights_it_updates(
         assert isinstance(learner, _FreshnessLearner)
         assert learner.fresh == [True, fresh, fresh]
         assert len(step.rollout.slots) == num_slots
-        # Three rollouts either way: a single slot boots none, a pipeline's last
-        # epoch prefetches none.
         horizon = config.rollout.horizon
         assert all(
             int(graph.draws[0]) == 3 * horizon for graph in step.rollout.graphs[0]
@@ -1673,7 +1742,6 @@ def test_the_first_window_adds_the_auxiliary_loss_and_reports_its_metrics() -> N
         _, metrics = step.learner(step, rollout)
     finally:
         step.close()
-    # The rows that start a branch, among the 3 imitated, are archived and scored.
     kept = int(rollout.branch_starts[:3].sum())
     assert kept > 0
     assert float(metrics["imitation/branches"]) == kept
@@ -1863,7 +1931,7 @@ def test_a_checkpoint_loaded_into_a_step_that_moved_on_trains_as_it_did() -> Non
         actual += _masters_and_momentum(step)
     finally:
         step.close()
-    actual += _prefetched(step)
+    actual += _slot(step, step.ready)
     assert len(actual) == len(expected)
     for index, (ours, theirs) in enumerate(zip(actual, expected, strict=True)):
         assert torch.equal(ours, theirs), index
@@ -2133,7 +2201,7 @@ def test_a_checkpoint_loaded_after_the_capture_trains_as_the_uninterrupted_run(
     uninterrupted = _train_out(_from_portable_masters(tiny_exp000_step(), tmp_path))
     step = _from_portable_masters(tiny_exp000_step(), tmp_path)
     lines = _reloaded_epochs(step, tmp_path / "checkpoint.pt")
-    assert lines == _after_epoch_2(uninterrupted)
+    assert lines == [line for line in uninterrupted if int(line.split()[1]) > 2]
 
 
 @pytest.fixture
@@ -2162,7 +2230,6 @@ def test_exp009s_epoch_matches_its_golden(exp009_step: CraftaxTrainStep) -> None
     assert_golden(test_file=__file__, name="train_step_exp009_tiny", lines=lines)
 
 
-# The step loads them as exp000 does, from its ``checkpoint``.
 def _from_portable_masters(
     config: CraftaxTrainStep.Config,
     tmp_path: Path,
@@ -2175,13 +2242,9 @@ def _from_portable_masters(
     return _train_step(config)
 
 
-def _train_out(step: CraftaxTrainStep, *, checkpoint: Path | None = None) -> list[str]:
-    """Load ``checkpoint`` if given, train to the budget and close; digest each epoch."""
+def _train_out(step: CraftaxTrainStep) -> list[str]:
+    """Train to the budget and close; digest each epoch."""
     try:
-        if checkpoint is not None:
-            step.load_state_dict(
-                cast(dict[str, object], torch.load(checkpoint, weights_only=True)),
-            )
         return _epochs(step)
     finally:
         step.close()
@@ -2209,11 +2272,6 @@ def _epochs(step: CraftaxTrainStep) -> list[str]:
     while step.global_step < step.total_steps:
         lines += _epoch_entries(step, step.train_step())
     return lines
-
-
-def _after_epoch_2(lines: list[str]) -> list[str]:
-    """Return a run's lines of the epochs after the second."""
-    return [line for line in lines if int(line.split()[1]) > 2]
 
 
 def _epoch_entries(step: CraftaxTrainStep, result: TrainStepOutput) -> list[str]:

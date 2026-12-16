@@ -8,8 +8,6 @@ from typing import TYPE_CHECKING, Final, cast
 
 import logging
 
-from treekle import from_plain
-
 import numpy as np
 
 from priml.baselines.casmi2026.custom_types import GapGraph
@@ -61,7 +59,7 @@ def prepare_fragment_gap(
     if batch_rows <= 0:
         raise ValueError("batch_rows must be positive.")
     destination = validated_output_path(output, protected=[input_path])
-    destination.mkdir(parents=True, exist_ok=False)
+    destination.mkdir(parents=True)
     chemistry = GapChemistry(version)
     schema = pa.schema(
         [
@@ -78,24 +76,17 @@ def prepare_fragment_gap(
             batch_size=batch_rows,
             columns=["smiles"],
         ):
-            strings = cast(Sequence[str], batch.column(0).to_pylist())
             rows: list[GapGraphRow] = []
-            for smiles in strings:
+            for smiles in cast(Sequence[str], batch.column(0).to_pylist()):
                 graph = chemistry.graph(smiles)
                 rows.append(
                     {
                         "smiles": smiles,
                         "valid": graph is not None,
-                        "weights": from_plain(
-                            cast(object, graph.weights.tolist()),
-                            list[float],
-                        )
+                        "weights": list(cast(Sequence[float], graph.weights.tolist()))
                         if graph is not None
                         else [],
-                        "bonds": from_plain(
-                            cast(object, graph.bonds.tolist()),
-                            list[list[int]],
-                        )
+                        "bonds": list(cast(Sequence[list[int]], graph.bonds.tolist()))
                         if graph is not None
                         else [],
                         "pieces": graph.pieces if graph is not None else 0,
@@ -103,21 +94,23 @@ def prepare_fragment_gap(
                 )
             writer.write_table(Table.from_pylist(rows, schema=schema))
             count += len(rows)
-    manifest: dict[str, object] = {
-        "format_version": 1,
-        "rdkit": version,
-        "numpy": np.__version__,
-        "rows": count,
-        "inputs": input_digests([input_path]),
-        "generator": source_digests(
-            (
-                _THIS,
-                _THIS.with_name("rdkit_backend.py"),
-                _THIS.parent.parent / "chemistry.py",
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "rdkit": version,
+            "numpy": np.__version__,
+            "rows": count,
+            "inputs": input_digests([input_path]),
+            "generator": source_digests(
+                (
+                    _THIS,
+                    _THIS.with_name("rdkit_backend.py"),
+                    _THIS.parent.parent / "chemistry.py",
+                ),
             ),
-        ),
-    }
-    write_manifest(destination, manifest)
+        },
+    )
 
 
 class GapChemistry:
@@ -127,9 +120,8 @@ class GapChemistry:
         if version != IDENTITY_RDKIT:
             raise ValueError(f"Gap graphs require RDKit {IDENTITY_RDKIT}.")
         self.chem = MolecularContext(version).chem
-        masses = ELEMENT_MASSES
         self.masses = {
-            element: masses[element]
+            element: ELEMENT_MASSES[element]
             for element in (
                 "C",
                 "H",

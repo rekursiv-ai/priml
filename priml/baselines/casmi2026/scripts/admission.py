@@ -20,7 +20,6 @@ from priml.paths import validated_output_path
 
 
 _THIS: Final[Path] = Path(__file__).resolve()
-_CWD: Final = _THIS.parent
 
 if TYPE_CHECKING:
     from pyarrow import Table, parquet
@@ -57,7 +56,7 @@ def prepare_admission(
     if batch_rows <= 0:
         raise ValueError("batch_rows must be positive.")
     destination = validated_output_path(output, protected=[input_path])
-    destination.mkdir(parents=True, exist_ok=False)
+    destination.mkdir(parents=True)
     chemistry = AdmissionChemistry(version, directory=destination)
     schema = pa.schema(
         [
@@ -75,21 +74,25 @@ def prepare_admission(
         for batch in parquet.ParquetFile(input_path).iter_batches(
             batch_size=batch_rows,
         ):
-            values = from_plain(batch.column("smiles").to_pylist(), list[str])
-            rows = [chemistry.row(value) for value in values]
+            rows = [
+                chemistry.row(value)
+                for value in from_plain(batch.column("smiles").to_pylist(), list[str])
+            ]
             writer.write_table(Table.from_pylist(rows, schema=schema))
             total += len(rows)
-    manifest: dict[str, object] = {
-        "format_version": 1,
-        "rdkit": version,
-        "rows": total,
-        "inputs": input_digests([input_path]),
-        "generator": source_digests((_THIS, _THIS.with_name("ice_data.py"))),
-        "tautomer_transforms_sha256": hashlib.sha256(
-            (destination / "tautomer-transforms.txt").read_bytes(),
-        ).hexdigest(),
-    }
-    write_manifest(destination, manifest)
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "rdkit": version,
+            "rows": total,
+            "inputs": input_digests([input_path]),
+            "generator": source_digests((_THIS, _THIS.with_name("ice_data.py"))),
+            "tautomer_transforms_sha256": hashlib.sha256(
+                (destination / "tautomer-transforms.txt").read_bytes(),
+            ).hexdigest(),
+        },
+    )
 
 
 class AdmissionChemistry:

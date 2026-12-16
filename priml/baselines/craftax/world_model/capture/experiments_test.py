@@ -117,7 +117,10 @@ def test_v2_fresh_arms_are_generation_1_and_stall_capped() -> None:
 def test_a_v2_branch_arm_without_its_pools_raises_its_todo(
     factory: Callable[[], CaptureWorker.Config],
 ) -> None:
-    with pytest.raises(NotImplementedError, match="TODO"):
+    with pytest.raises(
+        NotImplementedError,
+        match=r"^TODO: arm\d_branch needs its recorded branch pools; see its docstring\.$",
+    ):
         factory()
     assert "Not yet reproducible" in (factory.__doc__ or "")
 

@@ -63,6 +63,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 import torch
 
+from priml.cost import register_reference
 from priml.kernel import jit_kernel, require_power_of_two
 from priml.model.linear import Linear
 
@@ -133,7 +134,6 @@ class MinGRU(nn.Module):
         self.input_channels = input_channels
         self.channels = channels
         self.highway = None if config.highway is None else config.highway.make()
-        # `hidden` and gate, plus the highway's logit when there is one.
         slices = 2 if self.highway is None else 3
         self.input_projection = (
             nn.Identity()
@@ -231,16 +231,11 @@ class MinGRU(nn.Module):
             for layer_index, layer in enumerate(self.layers):
                 combined = layer(value).float()
                 hidden, gate, *logit = combined.split(self.channels, dim=-1)
-                candidate = torch.where(
-                    hidden >= 0,
-                    hidden + 0.5,
-                    torch.sigmoid(hidden),
-                )
                 update = torch.sigmoid(gate)
                 decay = torch.where(reset_mask, torch.zeros_like(update), 1 - update)
                 carry = _scan_affine(
                     decay,
-                    innovation=update * candidate,
+                    innovation=update * _candidate(hidden),
                     initial=state[layer_index].float(),
                 )
                 value = (
@@ -972,7 +967,40 @@ def _scan_ops(scan: type[TritonScan]) -> _ScanOps:
         mutates_args=(),
     )
     backward_op.register_fake(_fake_backward)
+    register_reference(f"priml_min_gru::{name}_forward", _reference_forward)
+    register_reference(f"priml_min_gru::{name}_backward", _reference_backward)
     return _ScanOps(forward=forward_op, backward=backward_op)
+
+
+def _reference_forward(
+    combined: Tensor,
+    inputs: Tensor,
+    initial: Tensor,
+    terminals: Tensor,
+    **launch: int,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Compute the forward launch's outputs as :class:`TorchScan` does."""
+    del launch
+    result = TorchScan.Config().make()(combined, inputs, initial, terminals)
+    return result.outputs, result.final, result.states
+
+
+def _reference_backward(
+    combined: Tensor,
+    inputs: Tensor,
+    states: Tensor,
+    terminals: Tensor,
+    grad_outputs: Tensor,
+    **launch: int,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Compute the backward launch's gradients as :class:`TorchScan` does."""
+    del launch
+    result = (
+        TorchScan.Config()
+        .make()
+        .backward(combined, inputs, states, terminals, grad_outputs)
+    )
+    return result.grad_combined, result.grad_inputs, result.grad_initial
 
 
 def _launch_forward(
@@ -1178,8 +1206,6 @@ def _scan_forward_triton(  # noqa: PLR0917 -- The signature is the kernel's posi
     full = time - time % 4
     for start in range(0, full, 4):
         row = b * time + start
-        # Every load of the four steps is issued before the first store, which
-        # the loads could not otherwise pass.
         r0, h0, g0, p0, x0 = _forward_operands_triton(
             combined_ptr,
             inputs_ptr,
@@ -1413,8 +1439,6 @@ def _scan_backward_triton(  # noqa: PLR0917 -- The signature is the kernel's pos
     dh = language.zeros([block], dtype=language.float32)
     full = time - time % 4
     for step in range(0, full, 4):
-        # The walk runs backwards: ``row`` is the newest of the four steps, and
-        # every load of the four is issued before the first store.
         row = b * time + (time - 1 - step)
         s0, h0, g0, p0, x0, o0, r0 = _backward_operands_triton(
             combined_ptr,

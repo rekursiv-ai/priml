@@ -66,15 +66,12 @@ def test_probe_lists_distinct_non_pool_keys_after_both_fingerprint_passes(
         assert mapped is not None
         assert not mapped.flags.writeable
     chemistry = PubChemTable(tmp_path)
-    # z-scores plus a quarter of the popularity rank '', *, COC, OCC, CCO, CCN; the
-    # keyless rows, the pool key LFQ and its duplicate CCO are skipped.
     smiles, diagnostics = _probe(PubChemScreen.Config(), store=store, table=chemistry)
     assert smiles == ["COC", "CCN"]
     assert diagnostics["fz_top"] == 4.0
     assert diagnostics.get("top_pop") == 5.0
     assert [diagnostics[name] for name in ("n_window", "n_pass1", "n_pass2")] == [6] * 3
     assert (diagnostics["n_keyed"], diagnostics["n_in_pool"]) == (6, 1)
-    # With COC's key pooled, the best raw fit outside the pool is OCC's 3.
     smiles, diagnostics = _probe(
         PubChemScreen.Config(),
         store=store,
@@ -187,13 +184,8 @@ def test_run_screens_the_median_target_and_reports_the_wide_pool_fit(
     assert logits.shape == (7,)
     assert logits.dtype == np.float32
     assert full is not None
-    # The median, not the mean, of the neutral masses 100, 100.0001 and 100.0004.
     assert abs(full["target"] - 100.0001) < 1e-9
-    # No window row holds a pool bit, so ties keep CCO, OCC, COC; both alcohols
-    # carry the pool key.
     assert (full["pc"], full["pc_keys"]) == (["COC"], ["LCGLNKUTAGEVQW"])
-    # Pool row 0 (100.0005, bit 0) lies within 10 ppm of 100; row 1 (100.0025,
-    # bits 1 and 2) only within 30 ppm of 100.004; nothing lies near 150.
     assert full["best_pool_fz"] == logits.item(0)
     assert fallback is not None
     assert fallback["pc"] == []
@@ -301,7 +293,6 @@ class _ViewBank:
 
 
 def test_logits_weigh_the_single_and_merged_populations_equally() -> None:
-    # The single mean [2, 4] and the merged mean [6, 0] average to [4, 2].
     logits = molecule_logits(cast("MainBank", _ViewBank()), [])
     assert logits is not None
     assert logits.dtype == np.float32
@@ -324,7 +315,7 @@ def test_run_requires_exactly_two_models(tmp_path: Path) -> None:
         ValueError,
         match=r"^PubChem requires exactly two V3 fingerprint models\.$",
     ):
-        _ = (
+        (
             PubChemScreen.Config()
             .make()
             .run(
@@ -763,7 +754,6 @@ def test_screening_edges_keep_the_mask_union_and_limit(tmp_path: Path) -> None:
         bits=bits,
         pool_keys=set(),
     )
-    # Both rows score 1e8 + 1 - 1e8 = 1 exactly; the stable tie keeps CCN.
     assert result[1] == ["CCN"]
     assert result[4]["fz_top"] == 1.0
     config.pass_one = 3
@@ -924,10 +914,7 @@ def test_first_stage_order_stable_full_order_and_inclusive_mass_bounds(
     )
 
 
-type PreparedRow = tuple[str, bool, str | None]
-
-
-def chemistry_rows() -> list[PreparedRow]:
+def chemistry_rows() -> list[tuple[str, bool, str | None]]:
     """Return the store's seven structures: parse validity and raw key per row."""
     return [
         ("invalid", False, None),
@@ -940,7 +927,7 @@ def chemistry_rows() -> list[PreparedRow]:
     ]
 
 
-def preparation_rows() -> list[PreparedRow]:
+def preparation_rows() -> list[tuple[str, bool, str | None]]:
     """Return eight prepared rows: an alias, a dummy atom, a parse failure and ions."""
     return [
         ("CCO", True, "LFQSCWFLJHTTHZ"),
@@ -957,7 +944,7 @@ def preparation_rows() -> list[PreparedRow]:
 def write_pubchem_table(
     directory: Path,
     *,
-    rows: Sequence[PreparedRow],
+    rows: Sequence[tuple[str, bool, str | None]],
     raw_valid: bool = True,
 ) -> list[str]:
     """Write prepared rows with distinct one-bit fingerprints in the native schema."""
@@ -1157,8 +1144,6 @@ def write_pool(directory: Path, *, pool: CandidatePool) -> None:
 def test_complete_pubchem_gate_all_thresholds_rows_and_counters() -> None:
     base = [f"base{index}" for index in range(27)]
     unchanged = base[:5]
-    # Gentle slots start at 4, aggressive at 2; the duplicate shares key0 with base0,
-    # so only a promotion, which leads with the raw first proposal, keeps it.
     gentle = ["base0", "base1", "base2", "proposal1", "base3"]
     gentle_promoted = ["duplicate", "base0", "base1", "base2", "proposal1"]
     aggressive = ["duplicate", "base0", "proposal1", "base1", "proposal2"]

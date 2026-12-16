@@ -278,9 +278,9 @@ def test_a_window_is_labelled_with_its_successors() -> None:
 
 def test_windows_draw_their_starts_as_get_batch_does() -> None:
     ids = torch.arange(20)
-    _ = torch.manual_seed(5)
+    torch.manual_seed(5)
     starts = torch.randint(len(ids) - LENGTH, (BATCH,))
-    _ = torch.manual_seed(5)
+    torch.manual_seed(5)
     batch = windows(ids, batch_size=BATCH, max_seq_len=LENGTH, generator=None)
     torch.testing.assert_close(batch["media"][:, 0], ids[starts])
     seeded = windows(
@@ -375,7 +375,7 @@ def test_evaluation_draws_as_estimate_loss_from_the_training_generator(
     an evaluation is drawn from where the evaluation left it.
     """
     data = _data(tmp_path)
-    _ = torch.manual_seed(data.config.seed)
+    torch.manual_seed(data.config.seed)
     expected = [
         _drawn(ids, BATCH + 2) for ids in data.splits.values() for _ in range(5)
     ]
@@ -396,7 +396,7 @@ def test_training_draws_each_batch_one_update_ahead_as_train_py_does(
     So an evaluation between updates 1 and 2 comes after batch 2 is drawn.
     """
     data = _data(tmp_path)
-    _ = torch.manual_seed(data.config.seed)
+    torch.manual_seed(data.config.seed)
     train = data.splits["train"]
     reference = [_drawn(train, BATCH), _drawn(train, BATCH)]
     reference.append(_drawn(train, BATCH))

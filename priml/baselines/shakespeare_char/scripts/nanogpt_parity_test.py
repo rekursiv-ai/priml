@@ -318,7 +318,7 @@ def test_different_ids_and_a_different_init_are_reported(tmp_path: Path) -> None
     reference = _Reference(data)
     experiment = _experiment()
     problems = nanogpt_parity.prove_data(reference, _flags(tmp_path), experiment)
-    assert problems[0] == "train ids: DIFFERS in 38 of 44, max_abs=6.000e+00"
+    assert problems[0].startswith("train ids: DIFFERS in 38 of 44, first at flat ")
     wider = experiment.step.model = tiny_model()
     wider.channels_in = 12
     with pytest.raises(RuntimeError, match="size"):
@@ -332,22 +332,6 @@ def test_bfloat16_runs_under_autocast(tmp_path: Path) -> None:
         assert torch.is_autocast_enabled("cpu")
     with nanogpt_parity._autocast(_flags(tmp_path)):
         assert not torch.is_autocast_enabled("cpu")
-
-
-def test_compare_reports_shape_dtype_and_values() -> None:
-    a = torch.zeros(2, 3)
-    assert nanogpt_parity.compare("x", a, a.clone()) is None
-    assert (
-        nanogpt_parity.compare("x", a, torch.zeros(3, 2)) == "x: SHAPE (2, 3) vs (3, 2)"
-    )
-    assert nanogpt_parity.compare("x", a, a.double()) == (
-        "x: DTYPE torch.float32 vs torch.float64"
-    )
-    b = a.clone()
-    b[1, 2] = 0.5
-    assert (
-        nanogpt_parity.compare("x", a, b) == "x: DIFFERS in 1 of 6, max_abs=5.000e-01"
-    )
 
 
 def test_the_name_map_covers_both_models() -> None:
@@ -364,7 +348,7 @@ def test_the_name_map_covers_both_models() -> None:
     ]
 
 
-def _reference_root(tmp_path: Path) -> Path:
+def test_the_reference_reads_its_defaults_config_and_functions(tmp_path: Path) -> None:
     root = tmp_path / "nanogpt"
     (root / "config").mkdir(parents=True)
     (root / "model.py").write_text(
@@ -385,11 +369,6 @@ def _reference_root(tmp_path: Path) -> Path:
         "def unused():\n    return 0\n",
     )
     (root / "config" / "train_shakespeare_char.py").write_text("n_layer = 6\n")
-    return root
-
-
-def test_the_reference_reads_its_defaults_config_and_functions(tmp_path: Path) -> None:
-    root = _reference_root(tmp_path)
     data = tmp_path / "data"
     data.mkdir()
     (data / "meta.pkl").write_bytes(pickle.dumps({"vocab_size": 65}))

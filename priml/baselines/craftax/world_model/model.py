@@ -353,8 +353,8 @@ class FrameEncoder(nn.Module):
                 EncoderBlock.Config(
                     attn=_local_attention(causal=False),
                     ffn=_swiglu(1_344),
-                    norm1=_norm(),
-                    norm2=_norm(),
+                    norm1=RMSNorm.Config(elementwise_affine=True),
+                    norm2=RMSNorm.Config(elementwise_affine=True),
                 ),
             ),
         )
@@ -653,7 +653,11 @@ class WorldModel(nn.Module):
         self.embed_board = config.embed_board
         width, width_global = config.encoder.channels_in, config.transformer.channels_in
         init = config.init_weight
-        self.table = _embedding(schema.vocab_size, width, init)
+        self.table = Embedding.Config(
+            channels_out=width,
+            channels_in=schema.vocab_size,
+            init_weight=init,
+        ).make()
         self.output_table = (
             None if config.output_table is None else config.output_table.make()
         )
@@ -661,10 +665,26 @@ class WorldModel(nn.Module):
         self.transformer = config.transformer.make()
         self.decoder = config.decoder.make()
         self.start = nn.Parameter(torch.empty(width_global))
-        self.action_embedding = _embedding(config.num_actions, width_global, init)
-        self.obs_proj = _linear(width, width_global, init)
-        self.action_head = _linear(width_global, config.num_actions, init)
-        self.cond_proj = _linear(width_global, width, init)
+        self.action_embedding = Embedding.Config(
+            channels_out=width_global,
+            channels_in=config.num_actions,
+            init_weight=init,
+        ).make()
+        self.obs_proj = Linear.Config(
+            channels_in=width,
+            channels_out=width_global,
+            init_weight=init,
+        ).make()
+        self.action_head = Linear.Config(
+            channels_in=width_global,
+            channels_out=config.num_actions,
+            init_weight=init,
+        ).make()
+        self.cond_proj = Linear.Config(
+            channels_in=width_global,
+            channels_out=width,
+            init_weight=init,
+        ).make()
         self._init_weight = init
         self.cell_offsets: Tensor
         self.cell_index: Tensor
@@ -1043,29 +1063,6 @@ def _column(value: Nll, *, index: int) -> Nll:
     return Nll(nll=value.nll[:, index], logz_sq=value.logz_sq[:, index])
 
 
-def _embedding(rows: int, width: int, init: InitFn) -> Embedding:
-    """Return an embedding table of ``rows`` x ``width``."""
-    return Embedding.Config(
-        channels_out=width,
-        channels_in=rows,
-        init_weight=init,
-    ).make()
-
-
-def _linear(channels_in: int, channels_out: int, init: InitFn) -> Linear:
-    """Return a bias-free linear map."""
-    return Linear.Config(
-        channels_in=channels_in,
-        channels_out=channels_out,
-        init_weight=init,
-    ).make()
-
-
-def _norm() -> RMSNorm.Config:
-    """Return the shared norm: RMSNorm with a learned scale and eps 1e-6."""
-    return RMSNorm.Config(elementwise_affine=True)
-
-
 def _swiglu(channels_hidden: int) -> SwiGLU.Config:
     """Return a bias-free SwiGLU whose matrices draw from N(0, 0.02)."""
     init = partial(nn.init.normal_, std=0.02)
@@ -1081,14 +1078,17 @@ def _local_attention(*, causal: bool) -> Attention.Config:
     return Attention.Config(
         causal=causal,
         share_qk_norm=False,
-        norm_qk=_norm(),
+        norm_qk=RMSNorm.Config(elementwise_affine=True),
         init_weight=partial(nn.init.normal_, std=0.02),
     )
 
 
 def _local_stack(block: ChannelsInOutConfig) -> Transformer.Config:
     """Return a 4-layer stack of ``block`` ending in a norm; width is pushed later."""
-    stack = Transformer.Config(num_layers=4, proj_out=_norm())
+    stack = Transformer.Config(
+        num_layers=4,
+        proj_out=RMSNorm.Config(elementwise_affine=True),
+    )
     stack.block = block
     return stack
 
@@ -1105,13 +1105,13 @@ def _global_block(*, channels_head: int) -> TransformerBlock.Config:
         num_heads_kv=3,
         channels_head=channels_head,
         share_qk_norm=False,
-        norm_qk=_norm(),
+        norm_qk=RMSNorm.Config(elementwise_affine=True),
         rope=rope,
         init_weight=partial(nn.init.normal_, std=0.02),
     )
     return TransformerBlock.Config(
         attn=attn,
         ffn=_swiglu(3_072),
-        norm1=_norm(),
-        norm2=_norm(),
+        norm1=RMSNorm.Config(elementwise_affine=True),
+        norm2=RMSNorm.Config(elementwise_affine=True),
     )

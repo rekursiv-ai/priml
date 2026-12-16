@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import field
 from types import FunctionType
-from typing import Self, override
+from typing import TYPE_CHECKING, Self, cast, override
 
 import warnings
 
@@ -14,6 +14,7 @@ from torch._subclasses.fake_tensor import (
     DynamicOutputShapeException,
     FakeTensorDeviceMismatchError,
 )
+from torch.nn import functional
 
 import pytest
 import torch
@@ -26,7 +27,12 @@ from priml.testing.devices import (
     UncheckedPlacementError,
     assert_placed_on_accelerator,
     fake_accelerator,
+    save_on_accelerator,
 )
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 class _Offset(nn.Module):
@@ -120,19 +126,39 @@ def test_a_tensor_made_off_the_accelerator_fails_naming_class_and_operation(
     assert isinstance(caught.value.__cause__, FakeTensorDeviceMismatchError)
 
 
-def test_a_host_convolution_kernel_fails_where_it_is_used() -> None:
-    def convolved(x: Tensor) -> Tensor:
-        return torch.conv1d(x, torch.ones(4, 2, 3)).sum()
+def _convolved(x: Tensor) -> Tensor:
+    return torch.conv1d(x, torch.ones(4, 2, 3)).sum()
 
+
+def _attended(x: Tensor) -> Tensor:
+    return functional.scaled_dot_product_attention(
+        x,
+        torch.ones(4, 3),
+        torch.ones(4, 3),
+    )
+
+
+@pytest.mark.parametrize(
+    ("offset", "message"),
+    [
+        (_convolved, "Expected all tensors to be on the same device"),
+        (_attended, "Expected query, key, and value to have the same device type"),
+    ],
+)
+def test_a_kernels_own_device_check_fails_where_it_is_used(
+    offset: Callable[[Tensor], Tensor],
+    message: str,
+) -> None:
     config = _Offset.Config()
-    config.offset = convolved
+    config.offset = offset
     with pytest.raises(MixedDeviceError) as caught:
         assert_placed_on_accelerator(config, build_input=lambda: torch.randn(2, 3))
 
-    code = convolved.__code__
+    assert isinstance(offset, FunctionType)
+    code = offset.__code__
     assert str(caught.value).startswith(
         f"_Offset mixes devices at {code.co_filename}:{code.co_firstlineno + 1} in "
-        f"{code.co_qualname}: Expected all tensors to be on the same device",
+        f"{code.co_qualname}: {message}",
     )
     assert type(caught.value.__cause__) is RuntimeError
 
@@ -289,6 +315,83 @@ def test_the_fake_accelerator_serves_code_that_is_not_a_module() -> None:
         _ = torch.randn(2, 3, device=device) + torch.zeros(3)
 
 
+@pytest.mark.parametrize(
+    ("index", "message"),
+    list[tuple[Callable[[torch.device], object], str]](
+        [
+            (
+                lambda cuda: torch.arange(4.0)[torch.tensor([0, 2], device=cuda)],
+                (
+                    "indices should be either on cpu or on the same device as the "
+                    "indexed tensor (cpu)"
+                ),
+            ),
+            (
+                lambda cuda: torch.arange(4.0)[
+                    torch.tensor([True, False, True, False], device=cuda)
+                ],
+                (
+                    "indices should be either on cpu or on the same device as the "
+                    "indexed tensor (cpu)"
+                ),
+            ),
+            (
+                lambda cuda: torch.arange(4.0, device=cuda).index_put_(
+                    (torch.tensor([0, 2]),),
+                    torch.ones(2),
+                ),
+                (
+                    "Expected all tensors to be on the same device, but found at least "
+                    "two devices, cuda:0 and cpu!"
+                ),
+            ),
+        ],
+    ),
+    ids=["index", "mask", "values"],
+)
+def test_indexing_refuses_the_device_mixes_a_real_accelerator_refuses(
+    index: Callable[[torch.device], object],
+    message: str,
+) -> None:
+    """A read's index or a write's values on the wrong device, measured on a GPU."""
+    with (
+        pytest.raises(MixedDeviceError) as caught,
+        fake_accelerator("an index") as device,
+    ):
+        _ = index(device)
+
+    assert str(caught.value).endswith(message)
+    assert type(caught.value.__cause__) is RuntimeError
+
+
+@pytest.mark.parametrize(
+    "index",
+    list[Callable[[torch.device], object]](
+        [
+            lambda cuda: torch.arange(6.0, device=cuda).view(2, 3)[
+                :,
+                torch.tensor([0, 2]),
+            ],
+            lambda cuda: torch.arange(4.0).index_put_(
+                (torch.tensor([0, 2], device=cuda),),
+                torch.ones(2),
+            ),
+            lambda cuda: torch.arange(4.0, device=cuda).index_put_(
+                (torch.tensor([0, 2]),),
+                torch.tensor(1.0),
+            ),
+        ],
+    ),
+    ids=["host index", "index of a write", "0-dim values"],
+)
+def test_indexing_accepts_the_device_mixes_a_real_accelerator_accepts(
+    index: Callable[[torch.device], object],
+) -> None:
+    """Host indices, indices of a write, and 0-dim values cross devices on a GPU."""
+    with fake_accelerator("an index") as device:
+        _ = index(device)
+
+
 def test_a_host_with_a_gpu_gives_the_same_verdict_and_is_not_touched(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -303,6 +406,30 @@ def test_a_host_with_a_gpu_gives_the_same_verdict_and_is_not_touched(
         _ = bool(torch.ones(()).to(device) >= 0)
 
     assert caught.value.operation == "aten::_local_scalar_dense"
+    assert torch.cuda.is_initialized() == held_a_context
+
+
+def test_host_work_inside_runs_for_real_and_a_module_built_there_moves() -> None:
+    """A module built inside the fake accelerator is on the host, as in a real run."""
+    with fake_accelerator("a linear") as device:
+        linear = nn.Linear(2, 3)
+        built = type(linear.weight.data)
+        total = torch.ones(3).sum().item()
+        out = linear.to(device)(torch.ones(4, 2, device=device))
+
+    assert built is Tensor
+    assert total == 3.0
+    assert out.device == torch.device("cuda", 0)
+
+
+def test_a_tensor_made_from_data_in_inference_mode_lands_on_the_accelerator() -> None:
+    held_a_context = torch.cuda.is_initialized()
+    with fake_accelerator("a mean") as device:
+        x = torch.ones(3, device=device)
+        with torch.inference_mode():
+            made = x.new_tensor(3.0)
+
+    assert made.device == x.device
     assert torch.cuda.is_initialized() == held_a_context
 
 
@@ -385,6 +512,27 @@ def test_numpy_refuses_unless_forced_as_it_does_for_cuda_memory() -> None:
         value.numpy()
     assert value.cpu().numpy().tolist() == [0.0, 1.0, 2.0]
     assert value.numpy(force=True).tolist() == [0.0, 1.0, 2.0]
+
+
+def test_a_checkpoint_saved_on_a_missing_gpu_loads_only_onto_the_host(
+    tmp_path: Path,
+) -> None:
+    state = {"weight": torch.arange(6.0).view(2, 3), "bias": torch.arange(2.0)}
+    path = tmp_path / "state.pt"
+    save_on_accelerator(state, path)
+
+    with pytest.raises(RuntimeError, match="deserialize object on"):
+        torch.load(path, weights_only=True)
+    loaded = cast(
+        dict[str, Tensor],
+        torch.load(path, map_location="cpu", weights_only=True),
+    )
+    assert loaded.keys() == state.keys()
+    assert all(torch.equal(loaded[name], state[name]) for name in state)
+    plain = tmp_path / "plain.pt"
+    torch.save(state, plain)
+    reloaded = cast(dict[str, Tensor], torch.load(plain, weights_only=True))
+    assert reloaded["bias"].device.type == "cpu"
 
 
 if __name__ == "__main__":

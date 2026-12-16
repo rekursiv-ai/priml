@@ -371,7 +371,7 @@ def _run_pass(
     sender.close()
     group = process.pid
     if group is None:
-        raise ValueError("Expected group is not None.")
+        raise ValueError("The started pass process has no pid.")
     try:
         result = _receive(receiver, process)
         # A pass process exits only once its non-daemon children are joined.

@@ -383,9 +383,7 @@ class MultiHeadLatentAttention(nn.Module):
         self.num_heads = config.num_heads
         self.channels_qk_nope_head = config.channels_qk_nope_head
         self.channels_qk_rope_head = config.channels_qk_rope_head
-        self.channels_qk_head = (
-            config.channels_qk_nope_head + config.channels_qk_rope_head
-        )
+        self.channels_qk_head = config.channels_qk_head
         self.channels_v_head = config.channels_v_head
         self.q_lora_rank = config.q_lora_rank
         self.kv_lora_rank = config.kv_lora_rank
@@ -424,10 +422,8 @@ class MultiHeadLatentAttention(nn.Module):
             self.q_a_layernorm = config.norm_q_lora.make()
             self.proj_q_b = config.proj_q_b.make()
 
-        # KV path: compressed_kv is split into (c_kv, k_pe).
         self.proj_kv_a = config.proj_kv_a.make()
         self.kv_a_layernorm = config.norm_kv_lora.make()
-        # kv_b expands c_kv into (n_heads * (qk_nope + channels_v_head)).
         self.proj_kv_b = config.proj_kv_b.make()
         self.proj_out = config.proj_out.make()
 
@@ -508,31 +504,6 @@ class MultiHeadLatentAttention(nn.Module):
         is_causal: bool | None = None,
         dropout_p: float | None = None,
         attn_mask: Tensor | None = None,
-        **kwargs: object,
-    ) -> Tensor:
-        return self._forward(
-            x,
-            positions=positions,
-            cos_sin=cos_sin,
-            cache=cache,
-            scale=scale,
-            is_causal=is_causal,
-            dropout_p=dropout_p,
-            attn_mask=attn_mask,
-            **kwargs,
-        )
-
-    def _forward(
-        self,
-        x: Tensor,
-        *,
-        positions: Tensor | None,
-        cos_sin: tuple[Tensor, Tensor] | None,
-        cache: LayerCache | None,
-        scale: float | None,
-        is_causal: bool | None,
-        dropout_p: float | None,
-        attn_mask: Tensor | None,
         **kwargs: object,
     ) -> Tensor:
         S = x.shape[-2]
@@ -689,10 +660,6 @@ class MultiHeadLatentAttention(nn.Module):
 
         Returns:
           style: Custom _MLAParallel instance for head-dim sharding.
-
-        Raises:
-          ValueError: If ``tp`` does not divide ``num_heads`` (the per-rank head
-            range would be ragged).
 
         """
         return _MLAParallel()

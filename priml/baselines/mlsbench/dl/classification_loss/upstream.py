@@ -27,8 +27,6 @@ from priml.testing.bfb import host_agnostic_numerics
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from torch import nn
-
     from priml.baselines.mlsbench.dl.vision.upstream import (
         Lockstep,
         MainTrace,
@@ -97,8 +95,6 @@ def upstream_lockstep(
 
     """
     spy = _LossSpy(script)
-    probes: list[Tensor] = []
-    states: list[dict[str, Tensor]] = []
     with (
         reference.seeded(reference.SEED),
         host_agnostic_numerics(),
@@ -106,34 +102,29 @@ def upstream_lockstep(
     ):
         model = upstream.tiny_model(script, arch, reference.CLASSES)
         script.initialize_weights(model)
-        optimizer = _sgd(model, trace)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer,
-            T_max=reference.EPOCHS,
+        optimizer = upstream.sgd(model.parameters(), trace.settings)
+        probes, states = upstream.train_updates(
+            model,
+            lambda index, batch: script.train_epoch(
+                model,
+                batch,
+                optimizer,
+                torch.device("cpu"),
+                {
+                    "num_classes": reference.CLASSES,
+                    "epoch": index,
+                    "total_epochs": reference.EPOCHS,
+                },
+            ),
+            scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer,
+                T_max=reference.EPOCHS,
+            ),
         )
-        config = {
-            "num_classes": reference.CLASSES,
-            "epoch": 0,
-            "total_epochs": reference.EPOCHS,
-        }
-        for index in range(reference.STEPS):
-            config["epoch"] = index
-            batch = [(reference.fixed_media(index), reference.fixed_label(index))]
-            script.train_epoch(model, batch, optimizer, torch.device("cpu"), config)
-            model.eval()
-            with torch.no_grad():
-                probes.append(
-                    reference.model_logits(
-                        model,
-                        reference.fixed_media(reference.STEPS),
-                    ),
-                )
-            states.append({k: v.clone() for k, v in model.state_dict().items()})
-            scheduler.step()
     record = {
         f"{prefix}lockstep/{name}/loss": torch.stack(spy.losses),
         f"{prefix}lockstep/{name}/logits": torch.stack(spy.logits),
-        f"{prefix}lockstep/{name}/probe": torch.stack(probes),
+        f"{prefix}lockstep/{name}/probe": probes,
         f"{prefix}lockstep/{name}/context": torch.tensor(
             [[c["num_classes"], c["epoch"], c["total_epochs"]] for c in spy.configs],
         ),
@@ -200,18 +191,6 @@ def upstream_record(
     for values, _ in lockstep.values():
         record |= values
     return record
-
-
-def _sgd(model: nn.Module, trace: MainTrace) -> torch.optim.SGD:
-    """Build the optimizer ``main`` builds, from the settings it was traced with."""
-    return torch.optim.SGD(
-        model.parameters(),
-        lr=trace.settings["lr"],
-        momentum=trace.settings["momentum"],
-        dampening=trace.settings["dampening"],
-        weight_decay=trace.settings["weight_decay"],
-        nesterov=bool(trace.settings["nesterov"]),
-    )
 
 
 class _LossSpy:

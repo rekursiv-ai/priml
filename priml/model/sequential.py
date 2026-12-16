@@ -104,9 +104,8 @@ class Sequential(nn.Sequential):
                     and element.channels_out == -1
                 ):
                     element.channels_out = self.channels_out
-                if not getattr(element, "_finalized", False):
-                    element.finalize()
-                width = element.channels_out if isinstance(element, ChannelsOut) else -1
+                done = expanded[index] = element.finalized()
+                width = done.channels_out if isinstance(done, ChannelsOut) else -1
             self.elements = expanded
             self.repeat = 1
             if expanded:
@@ -135,12 +134,9 @@ class Sequential(nn.Sequential):
             return input_grid
 
     def __init__(self, config: Config) -> None:
-        # ``finalize`` has already flattened ``elements`` (repeat expanded, depth
-        # assigned) and finalized each; just build them.
-        elements = config.elements
-        assert isinstance(elements, list)
+        assert isinstance(config.elements, list)
         modules: list[nn.Module] = []
-        for element in elements:
+        for element in config.elements:
             assert isinstance(element, Maker)
             built = element.make()
             assert isinstance(built, nn.Module)
@@ -157,6 +153,5 @@ class Sequential(nn.Sequential):
     @override
     def forward(self, input: Tensor, **kwargs: object) -> Tensor:
         for module in self:
-            output = cast(Tensor, module(input, **kwargs))
-            input = output
+            input = cast(Tensor, module(input, **kwargs))
         return input

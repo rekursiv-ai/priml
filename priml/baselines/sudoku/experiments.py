@@ -519,7 +519,7 @@ def exp009() -> SudokuTrainLoop:
     cfg.experiment_name = "exp009"
     model = cfg.step.model = HypothesisRecursion.Config().update(cfg.step.model)
     if cfg.seed is None:
-        raise ValueError("Expected cfg.seed is not None.")
+        raise ValueError("exp006 must set a seed; exp009 derives its hypothesis seed.")
     model.hypothesis_seed = cfg.seed
     cfg.step.routing = WinnerTakeAll.Config()
     cfg.max_steps = cfg.step.total_train_steps = 22_000

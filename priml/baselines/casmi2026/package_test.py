@@ -16,19 +16,14 @@ _IMPORT: Final = re.compile(
 )
 
 
-def _unit(parts: list[str]) -> str:
-    return parts[0]
-
-
 def _graph() -> dict[str, set[str]]:
     graph: dict[str, set[str]] = {}
     for path in _CWD.rglob("*.py"):
-        parts = list(path.relative_to(_CWD).with_suffix("").parts)
-        if path.name.endswith("_test.py") or parts[0] in {"testing", "conftest"}:
+        unit = path.relative_to(_CWD).with_suffix("").parts[0]
+        if path.name.endswith("_test.py") or unit in {"testing", "conftest"}:
             continue
-        unit = _unit(parts)
         for target in cast("list[str]", _IMPORT.findall(path.read_text())):
-            used = _unit(target.split("."))
+            used = target.split(".")[0]
             if used != unit:
                 graph.setdefault(unit, set()).add(used)
     return graph

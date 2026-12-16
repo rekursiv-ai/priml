@@ -57,7 +57,6 @@ class MLPMixerBlock(nn.Module):
         @override
         def finalize(self) -> Self:
             infer_same_width(self)
-            # Token mixer operates on the seq_len dimension.
             propagate_attr(
                 self.token_mixer,
                 "channels_in",
@@ -76,7 +75,6 @@ class MLPMixerBlock(nn.Module):
                 self.seq_len,
                 protocol=ChannelsIn,
             )
-            # Channel mixer operates on the channels_in dimension.
             for cfg in (self.channel_mixer, self.norm_channel):
                 propagate_attr(
                     cfg,

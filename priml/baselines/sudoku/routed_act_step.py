@@ -246,18 +246,16 @@ class RoutedActTrainStep(TrainStep):
         assert isinstance(media, Tensor)
         label = batch["label"]
         assert isinstance(label, Tensor)
-        raw_count = batch.get("valid_count", media.shape[0])
-        assert isinstance(raw_count, int)
-        valid_count = raw_count
-        pid_raw = batch.get("puzzle_identifiers")
-        pid = pid_raw if isinstance(pid_raw, Tensor) else None
+        valid_count = batch.get("valid_count", media.shape[0])
+        assert isinstance(valid_count, int)
+        pid = batch.get("puzzle_identifiers")
         pool = self.pool
         active = pool.refill(
             self.net.init_z,
             media=media,
             labels=label,
             valid_count=valid_count,
-            puzzle_ids=pid,
+            puzzle_ids=pid if isinstance(pid, Tensor) else None,
             ignore_label_id=self.config.ignore_label_id,
         )
         # Before the forward and outside autocast: seating state is drawn in
@@ -339,9 +337,8 @@ class RoutedActTrainStep(TrainStep):
         assert isinstance(media, Tensor)
         label = batch["label"]
         assert isinstance(label, Tensor)
-        raw_count = batch.get("valid_count", media.shape[0])
-        assert isinstance(raw_count, int)
-        valid_count = raw_count
+        valid_count = batch.get("valid_count", media.shape[0])
+        assert isinstance(valid_count, int)
         batch_size = media.shape[0]
         if valid_count == 0:
             grid_len = config.model.num_puzzle_grid_tokens
@@ -361,9 +358,9 @@ class RoutedActTrainStep(TrainStep):
 
         step_kwargs: dict[str, Tensor] = {}
         if self.net.puzzle_emb is not None:
-            puzzle_identifiers_value = batch["puzzle_identifiers"]
-            assert isinstance(puzzle_identifiers_value, Tensor)
-            step_kwargs["puzzle_identifiers"] = puzzle_identifiers_value
+            puzzle_identifiers = batch["puzzle_identifiers"]
+            assert isinstance(puzzle_identifiers, Tensor)
+            step_kwargs["puzzle_identifiers"] = puzzle_identifiers
         self.model.eval()
         with (
             self._eval_weights(),
@@ -752,7 +749,7 @@ class RoutedActTrainStep(TrainStep):
             z_fast = z_fast[keep]
             kwargs = {key: value[keep] for key, value in kwargs.items()}
         if final_logits is None:
-            raise ValueError("Expected final_logits is not None.")
+            raise ValueError(f"pool max_steps must be at least 1, got {depth_cap}.")
         return final_logits, final_q_halt, act_used
 
     # Strictly past: the shadow is seeded by the train step AT the warmup boundary,

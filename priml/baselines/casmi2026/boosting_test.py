@@ -262,27 +262,27 @@ def test_unsupported_or_malformed_tree_assets_fail(
     text = model_text(numeric_tree(), zero_tree())
     assert before in text
     with pytest.raises(ValueError, match=match):
-        _ = LightGBMModel.parse(text.replace(before, after))
+        LightGBMModel.parse(text.replace(before, after))
 
 
 def test_an_asset_without_trees_is_incomplete() -> None:
     header = model_text(numeric_tree()).partition("Tree=0")[0]
     with pytest.raises(ValueError, match="features or trees"):
-        _ = LightGBMModel.parse(header)
+        LightGBMModel.parse(header)
 
 
 def test_prediction_requires_the_complete_feature_schema() -> None:
     model = LightGBMModel.parse(model_text(numeric_tree()))
     with pytest.raises(ValueError, match="features"):
         # LightGBMModel.predict rejects two columns for its three-feature schema.
-        _ = model.predict(np.zeros((2, 2), dtype=np.float64))
+        model.predict(np.zeros((2, 2), dtype=np.float64))
 
 
 def test_split_references_must_use_declared_features() -> None:
     tree = numeric_tree()
     tree["split_feature"] = "3 0"
     with pytest.raises(ValueError, match="undeclared feature"):
-        _ = LightGBMModel.parse(model_text(tree))
+        LightGBMModel.parse(model_text(tree))
 
 
 @pytest.mark.parametrize(
@@ -306,7 +306,7 @@ def test_tree_topology_and_complete_schema_are_checked(
     else:
         fields[field] = value
     with pytest.raises(ValueError, match=match):
-        _ = DecisionTree.parse(fields)
+        DecisionTree.parse(fields)
 
 
 if __name__ == "__main__":

@@ -30,10 +30,10 @@ window: a micro-batch is also the unit ``data.EvalSpans`` hands to ranks, so the
 ranks' summed sizes are the same however many ranks there are.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import field
 from pathlib import Path
-from typing import Final, Protocol, Self, TypedDict, override, runtime_checkable
+from typing import Final, Protocol, Self, TypedDict, cast, override, runtime_checkable
 
 import dataclasses
 import math
@@ -164,21 +164,6 @@ def canonical_records(batch: PackedBatch) -> bytes:
     return bytes(np.concatenate([head, frame], axis=1)[keep])
 
 
-def job_weights(media: PackedBatch, weight: Tensor) -> Tensor:
-    """Return what each job's record counts: ``weight`` read at the job's position.
-
-    Args:
-      media: The packed micro-batch.
-      weight: What every position's decision counts, float ``[B, t_g]``, on
-        ``media``'s device.
-
-    Returns:
-      job_weight: One weight per job, ``[J]``.
-
-    """
-    return weight.flatten()[media.job_at.long()]
-
-
 def counted_nll(nll: Tensor, *, media: PackedBatch, weight: Tensor) -> Tensor:
     """Return the NLL ``CraftaxBitsPerByte`` counts: every record at its job's weight.
 
@@ -198,8 +183,8 @@ def counted_nll(nll: Tensor, *, media: PackedBatch, weight: Tensor) -> Tensor:
     """
     records = nll.view(len(media.job_at), -1)
     has_head, _ = _record_parts(media)
-    per_job = records[:, 1:].sum(-1) + torch.where(has_head, records[:, 0], 0.0)
-    return (per_job * job_weights(media, weight)).sum()
+    per_job = records[:, 1:].sum(1) + torch.where(has_head, records[:, 0], 0.0)
+    return (per_job * weight.flatten()[media.job_at.long()]).sum()
 
 
 class CraftaxBitsPerByte:
@@ -255,7 +240,7 @@ class CraftaxBitsPerByte:
         media = media.to(torch.device("cpu"), non_blocking=False)
         weight = batch.get("weight", torch.ones_like(stratum, dtype=torch.float64))
         assert isinstance(weight, Tensor)
-        job_weight = job_weights(media, weight.cpu()).double()
+        job_weight = weight.cpu().flatten()[media.job_at.long()].double()
         # Unscored history leaves both the sums and the zstd reference.
         counted = job_weight > 0
         nll = logits.detach().double().cpu().view(len(counted), -1)[counted]
@@ -326,8 +311,7 @@ class CraftaxBitsPerByte:
         if reference[1] > 0:
             result["zstd19_bpb"] = float(8 * reference[0] / reference[1])
         if len(self.natural_decisions):
-            natural = self.natural_decisions
-            weight = torch.where(decisions > 0, natural / decisions, 0.0)
+            weight = torch.where(decisions > 0, self.natural_decisions / decisions, 0.0)
             weighted = nats.sum(0) * weight
             result["bpb_natural"] = float(
                 weighted.sum() / (bits * (size.sum(0) * weight).sum()),
@@ -350,9 +334,9 @@ class CraftaxBitsPerByte:
     def state_dict(self) -> StateDict:
         """Return the accumulated sums."""
         return {
-            "nats": from_plain(self.nats.flatten().tolist(), list[float]),
-            "bytes": from_plain(self.bytes.flatten().tolist(), list[float]),
-            "decisions": from_plain(self.decisions.tolist(), list[float]),
+            "nats": list(cast(Sequence[float], self.nats.flatten().tolist())),
+            "bytes": list(cast(Sequence[float], self.bytes.flatten().tolist())),
+            "decisions": list(cast(Sequence[float], self.decisions.tolist())),
         }
 
     def load_state_dict(self, state_dict: Mapping[str, object]) -> None:

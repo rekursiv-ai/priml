@@ -2251,7 +2251,7 @@ def initialize_worker(
     del worker_id
     worker = information()
     if worker is None:
-        raise ValueError("Expected worker is not None.")
+        raise ValueError("initialize_worker must run inside a DataLoader worker.")
     dataset = cast("Dataset[object]", worker.dataset)
     assert isinstance(dataset, WorkerSeeded)
     dataset.seed_worker(torch.initial_seed() % 2**32)
@@ -2799,8 +2799,7 @@ def _parsed_numeric_csv(
         values: dict[str, list[float]] = {name: [] for name in columns}
         for row in reader:
             for name in columns:
-                value = row[name]
-                values[name].append(_csv_float(value))
+                values[name].append(_csv_float(row[name]))
     return {
         name: np.asarray(column, dtype=np.float64) for name, column in values.items()
     }

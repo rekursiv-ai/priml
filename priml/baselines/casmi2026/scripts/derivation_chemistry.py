@@ -60,10 +60,10 @@ class DerivationChemistry:
         """
         extra = AdditionalOutput()
         extra.AllocateBitInfoMap()
-        _ = self.morgan.GetSparseCountFingerprint(molecule, additionalOutput=extra)
+        self.morgan.GetSparseCountFingerprint(molecule, additionalOutput=extra)
         observed: dict[tuple[int, int], int] = {}
         for bit, entries in extra.GetBitInfoMap().items():
-            observed.update(((atom, radius), int(bit)) for atom, radius in entries)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+            observed.update(((atom, radius), bit) for atom, radius in entries)
         result: dict[int, tuple[int, int, int]] = {}
         for index in range(molecule.GetNumAtoms()):
             previous = observed.get((index, 0), -1)
@@ -124,7 +124,7 @@ class DerivationChemistry:
         ]
 
     def _canonical(self, product: Chem.Mol) -> str:
-        _ = self.chem.SanitizeMol(product)
+        self.chem.SanitizeMol(product)
         return self.chem.MolToSmiles(product)
 
     def identity(self, smiles: str) -> tuple[str | None, str | None]:

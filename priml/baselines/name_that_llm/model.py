@@ -334,7 +334,7 @@ class QwenHeads:
 
     def __init__(self, config: Config) -> None:
         if not config.layers:
-            raise ValueError("Expected at least one saved layer for the heads.")
+            raise ValueError("QwenHeads.layers must name at least one saved layer.")
         self.config = config
         self.fitted: list[
             tuple[standardization.StandardScaler, LogisticRegression]
@@ -507,7 +507,8 @@ class LogBlend:
         config = self.config
         if not config.weights or probabilities.keys() != config.weights.keys():
             raise ValueError(
-                "Expected one blend weight for each of one or more branches.",
+                f"Blend weights {sorted(config.weights)} must name the branches "
+                f"{sorted(probabilities)}, at least one.",
             )
         terms = [
             weight
@@ -557,7 +558,7 @@ def random_chunks(
 
     """
     if size <= 0:
-        raise ValueError("Expected a positive chunk size.")
+        raise ValueError(f"Chunk size must be positive; got {size}.")
     chunks = np.empty(len(groups), dtype=object)
     for group in cast("list[str | int]", np.unique(groups).tolist()):
         members = rng.permutation(

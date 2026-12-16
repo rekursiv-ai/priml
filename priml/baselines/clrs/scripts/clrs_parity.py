@@ -60,23 +60,29 @@ from treekle import json_loads
 import numpy as np
 import torch
 
-from priml.baselines.clrs.algorithms.tie_inputs import tie_inputs
+from priml.baselines.clrs.algorithms.tie_inputs import TIE_SEEDS, tie_inputs
 from priml.baselines.clrs.data import TASKS, Clrs, processed_spec
 from priml.baselines.clrs.evaluation import evaluate
+from priml.baselines.clrs.experiments import join_points
 from priml.baselines.clrs.model import Pgn, Probe, probe
 from priml.baselines.clrs.net import ClrsNet
 from priml.baselines.clrs.probing import DataPoint
 from priml.baselines.clrs.samplers import ALGORITHMS
 from priml.baselines.clrs.scripts import clrs_reference
-from priml.baselines.clrs.scripts.clrs_reference import PinnedRandomState
+from priml.baselines.clrs.scripts.clrs_reference import (
+    PinnedRandomState,
+    features_record,
+    feedback_record,
+    point_record,
+)
 from priml.baselines.clrs.specs import CATEGORIES, CLRS_30_ALGS, Location, Type
 from priml.baselines.clrs.train_step import ClrsTrainStep
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterator, Mapping
 
-    from priml.baselines.clrs.samplers import Features, Feedback
+    from priml.baselines.clrs.samplers import Feedback
 
 
 UPSTREAM_COMMIT: Final = "67148904783a33e10183ec84de908c706031524f"
@@ -84,9 +90,6 @@ UPSTREAM_COMMIT: Final = "67148904783a33e10183ec84de908c706031524f"
 
 MODES: Final = ("production", "pinned")
 """The data proof's two generators."""
-
-TIE_SEEDS: Final = 8
-"""Tie-laden inputs per algorithm in the ties proof."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -210,11 +213,11 @@ def our_events(
     """
     data = Clrs(config.copy_tree().finalize())
     events: list[tuple[str, dict[str, np.ndarray]]] = [
-        ("dummy", _feedback_record(data.dummy_batch)),
+        ("dummy", feedback_record(data.dummy_batch)),
     ]
     next_eval = 0
     for step in range(train_steps):
-        events.append(("train", _feedback_record(data.next_train())))
+        events.append(("train", feedback_record(data.next_train())))
         if step >= next_eval:
             events += _pass(data.eval_dataloader("val"))
             next_eval += eval_every
@@ -350,7 +353,7 @@ def prove_ties(flags: Flags) -> list[Mismatch]:
             ):
                 ours |= {
                     f"{name}|{seed}/{key}": value
-                    for key, value in _points(stage, points).items()
+                    for key, value in point_record(stage, points).items()
                 }
             for index, arg in enumerate(args):
                 ours[f"{name}|{seed}/args|{index}"] = np.asarray(arg)
@@ -848,38 +851,11 @@ def _pass(batches: Iterator[Feedback]) -> list[tuple[str, dict[str, np.ndarray]]
     events: list[tuple[str, dict[str, np.ndarray]]] = []
     outputs: list[tuple[DataPoint, ...]] = []
     for feedback in batches:
-        events.append(("predict", _features_record(feedback.features)))
+        events.append(("predict", features_record(feedback.features)))
         outputs.append(feedback.outputs)
-    joined = tuple(_joined(points) for points in zip(*outputs, strict=True))
-    events.append(("evaluate", _points("outputs", joined)))
+    joined = tuple(join_points(points) for points in zip(*outputs, strict=True))
+    events.append(("evaluate", point_record("outputs", joined)))
     return events
-
-
-def _joined(points: tuple[DataPoint, ...]) -> DataPoint:
-    first = points[0]
-    return type(first)(
-        name=first.name,
-        location=first.location,
-        type_=first.type_,
-        data=np.concatenate([p.data for p in points], axis=0),
-    )
-
-
-def _feedback_record(feedback: Feedback) -> dict[str, np.ndarray]:
-    return _features_record(feedback.features) | _points("outputs", feedback.outputs)
-
-
-def _features_record(features: Features) -> dict[str, np.ndarray]:
-    record = _points("inputs", features.inputs) | _points("hints", features.hints)
-    record["lengths"] = np.asarray(features.lengths)
-    return record
-
-
-def _points(group: str, points: Sequence[DataPoint]) -> dict[str, np.ndarray]:
-    return {
-        f"{group}|{i:02d}|{dp.name}|{dp.location}|{dp.type_}": np.asarray(dp.data)
-        for i, dp in enumerate(points)
-    }
 
 
 if __name__ == "__main__":

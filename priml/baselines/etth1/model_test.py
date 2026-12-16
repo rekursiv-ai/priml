@@ -39,7 +39,6 @@ def test_model_golden_detects_one_ulp_change() -> None:
     with host_agnostic_numerics():
         torch.manual_seed(2021)
         model = tiny_config().model.make()
-    # Change one float32 ULP before recording the model.
     with torch.no_grad():
         value = cast(nn.Linear, model.seasonal).weight
         value[0, 0] = torch.nextafter(value[0, 0], torch.tensor(float("inf")))

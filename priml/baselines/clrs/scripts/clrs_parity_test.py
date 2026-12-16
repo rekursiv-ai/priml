@@ -19,7 +19,7 @@ import pytest
 import torch
 
 from priml.baselines.clrs import experiments
-from priml.baselines.clrs.algorithms.tie_inputs import tie_inputs
+from priml.baselines.clrs.algorithms.tie_inputs import TIE_SEEDS, tie_inputs
 from priml.baselines.clrs.data import TASKS, Clrs
 from priml.baselines.clrs.evaluation import evaluate
 from priml.baselines.clrs.model import Pgn
@@ -27,6 +27,7 @@ from priml.baselines.clrs.net import ClrsNet
 from priml.baselines.clrs.samplers import build_sampler
 from priml.baselines.clrs.scripts import clrs_parity
 from priml.baselines.clrs.scripts.clrs_parity import Mismatch, ModelReport
+from priml.baselines.clrs.scripts.clrs_reference import feedback_record, prefixed
 from priml.baselines.clrs.train_step import ClrsTrainStep
 
 
@@ -289,7 +290,7 @@ def _theirs(step: ClrsTrainStep) -> dict[str, np.ndarray]:
             length=3,
             track_max_steps=False,
         ).next(4)
-        record |= _prefixed(f"batch/{index}", clrs_parity._feedback_record(feedback))
+        record |= prefixed(f"batch/{index}", feedback_record(feedback))
     # Nodes x nodes: net._decode_node gives a node pointer a logit per target node.
     record["forward/output/pi"] = np.zeros((4, 3, 3), dtype=np.float32)
     outputs: list[DataPoint] = []
@@ -301,20 +302,13 @@ def _theirs(step: ClrsTrainStep) -> dict[str, np.ndarray]:
             length=3,
             track_max_steps=False,
         ).next(4)
-        record |= _prefixed(
-            f"eval/batch/{index}",
-            clrs_parity._feedback_record(feedback),
-        )
+        record |= prefixed(f"eval/batch/{index}", feedback_record(feedback))
         outputs.append(feedback.outputs[0])
-    joined = clrs_parity._joined(tuple(outputs))
+    joined = experiments.join_points(tuple(outputs))
     record[f"eval/pred/pi|{joined.location}|{joined.type_}"] = joined.data
     for name, value in evaluate((joined,), {"pi": joined}).items():
         record[f"eval/score/{name}"] = np.asarray(value, dtype=np.float64)
     return record
-
-
-def _prefixed(prefix: str, record: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-    return {f"{prefix}/{key}": value for key, value in record.items()}
 
 
 def test_model_report_loads_their_weights_and_proves_the_scores() -> None:
@@ -505,7 +499,7 @@ def test_prove_ties_reads_their_record_and_compares_every_key(tmp_path: Path) ->
     assert fields["minimum|0/outputs|00|min|node|mask_one"].startswith("1 of 5 differ")
     assert fields["minimum|7/args|0"] == "only ours"
     # Per seed: inputs pos and key, output min, hints pred_h, min_h, and i, one arg.
-    assert len(fields) == clrs_parity.TIE_SEEDS * (2 + 1 + 3 + 1) - 2 + 1
+    assert len(fields) == TIE_SEEDS * (2 + 1 + 3 + 1) - 2 + 1
     (tmp_path / "failing").mkdir()
     with pytest.raises(RuntimeError, match="Their tie run failed: exit 3"):
         clrs_parity.prove_ties(_flags(tmp_path / "failing", "exit 3"))

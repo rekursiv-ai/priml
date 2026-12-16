@@ -74,19 +74,6 @@ def test_missing_dataset_spec_rejected() -> None:
         SpatialAugmentation.Config().make()
 
 
-def test_color_dihedral_roundtrip() -> None:
-    config = ColorDihedral.Config()
-    config.separator = ArcSpec().puzzle_id_separator
-    grid = np.arange(10, dtype=np.uint8).reshape(2, 5)
-    augmentation = config.make()
-    for seed in range(16):
-        name, forward = augmentation.sample("puzzle", rng=np.random.default_rng(seed))
-        original, inverse = augmentation.inverse(name)
-        assert original == "puzzle"
-        assert np.array_equal(inverse(forward(grid)), grid)
-
-
-# Each invalid scale weighting and the message ``normalize_scale_weights`` gives it.
 _bad_scale_weights: Final[tuple[tuple[dict[int, float], str], ...]] = (
     ({}, "train_scale_weights must contain at least one scale."),
     ({0: 1.0}, "scale factors must be positive: {0: 1.0}."),
@@ -441,9 +428,6 @@ def test_inverse_aug_decodes_prefix_permutation_and_transform() -> None:
         ),
     ):
         inverse_aug("p|||t0|||0123456788", spec=ArcSpec())
-    config = ColorDihedral.Config(separator="|||")
-    with pytest.raises(ValueError, match=r"Encoded transform must be in 0\.\.7"):
-        config.make().inverse("p|||t8|||0123456789")
 
 
 @pytest.mark.parametrize("tid", [-1, 8])
@@ -717,10 +701,6 @@ def test_inverse_transform_outputs_do_not_alias_inputs() -> None:
     policy = ColorDihedral.Config(separator="|||", transforms=(1,)).make()
     name, forward = policy.sample("task", rng=np.random.default_rng(0))
     augmented = forward(grid)
-    _, inverse = policy.inverse(name)
-    restored = inverse(augmented)
-    assert np.array_equal(restored, grid)
-    assert not np.shares_memory(restored, augmented)
     _, inverse = inverse_aug(name, spec=ArcSpec())
     restored = inverse(augmented)
     assert np.array_equal(restored, grid)

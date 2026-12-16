@@ -58,7 +58,7 @@ per buffer.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import field
 from functools import partial
 from pathlib import Path
@@ -71,7 +71,6 @@ import importlib
 from configgle import Fig, Makeable
 from torch import Tensor
 from torch.nn import functional
-from treekle import from_plain
 
 import torch
 
@@ -1477,7 +1476,7 @@ class FeatureEngine:
                 counts.float(),
             ],
         )
-        values = from_plain(summary.tolist(), list[float])
+        values = cast(Sequence[float], summary.tolist())
         overflow, invalid, nonfinite = values[:3]
         if overflow:
             raise RuntimeError(self._overflow_message(overflow))
@@ -1520,7 +1519,7 @@ class FeatureEngine:
         ).logical_not()
         return need, need.sum()[None]
 
-    def _make_room(self, need: Tensor, counts: list[float]) -> dict[str, float]:
+    def _make_room(self, need: Tensor, counts: Sequence[float]) -> dict[str, float]:
         """Re-prefill the ``need`` rows; return the re-prefill telemetry."""
         telemetry = {"feature/reprefill_rows": counts[0]}
         if self._prefill_events is not None:
@@ -1882,7 +1881,7 @@ class SlidingEngine(FeatureEngine):
         return need, torch.stack([need.sum(), sliding.sum()])
 
     @override
-    def _make_room(self, need: Tensor, counts: list[float]) -> dict[str, float]:
+    def _make_room(self, need: Tensor, counts: Sequence[float]) -> dict[str, float]:
         """Size the fallback batch for the planned rows; return its telemetry."""
         del need
         rows, chunk = len(self._rows), self._fallback_rows

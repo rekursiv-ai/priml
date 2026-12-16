@@ -147,5 +147,5 @@ class DerivativeGenerator:
 
 
 def _canonical(product: Chem.Mol) -> str:
-    _ = Chem.SanitizeMol(product)
+    Chem.SanitizeMol(product)
     return Chem.MolToSmiles(product)

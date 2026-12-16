@@ -237,20 +237,14 @@ class TrajectoryWindows:
           metrics: None beyond the terms.
 
         """
-        # ``begin_epoch`` drew this epoch's shuffles before it.
         assert isinstance(self.order, Tensor)
         advantages, returns = self.advantage(rollout)
         # Before any optimizer step: the weights the rollout was collected with.
         carries = self.carries(step.model, rollout)
-        total = torch.zeros(
-            len(TorchPPO.Config.LOSS_NAMES),
-            dtype=torch.float32,
-            device=step.device,
-        )
-        # Pass by pass, each pass's shuffle cut in order into its minibatches.
+        total = advantages.new_zeros(len(TorchPPO.Config.LOSS_NAMES))
         minibatches = self.order.reshape(-1, self.rows)
         for agents in minibatches:
-            step.optimizer.zero_grad(set_to_none=True)
+            step.optimizer.zero_grad()
             loss, losses = self.score(
                 step.model,
                 rollout,

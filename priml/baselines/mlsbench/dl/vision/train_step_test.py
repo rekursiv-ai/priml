@@ -146,7 +146,7 @@ def test_train_step_updates_the_weights_and_counts_one_step() -> None:
     model = step.model
     assert isinstance(model, ResNet)
     stem, head = model.stem.weight.clone(), model.head.weight.clone()
-    _ = step.train_step(**batch())
+    step.train_step(**batch())
     assert step.global_step == 1
     assert not torch.equal(stem, model.stem.weight)
     assert not torch.equal(head, model.head.weight)
@@ -164,7 +164,7 @@ def test_the_loss_receives_the_logits_the_label_and_the_epoch() -> None:
     config.loss = PartialConfig(recorder)
     step = built(config)
     step.timer_epoch.global_count = 3
-    _ = step.train_step(**batch())
+    step.train_step(**batch())
     assert recorder.seen == [
         LossContext(num_classes=CLASSES, epoch=3, total_epochs=EPOCHS),
     ]
@@ -172,10 +172,10 @@ def test_the_loss_receives_the_logits_the_label_and_the_epoch() -> None:
 
 def test_the_learning_rate_of_the_current_epoch_is_applied_before_the_update() -> None:
     step = built()
-    _ = step.train_step(**batch())
+    step.train_step(**batch())
     assert step.optimizer.param_groups[0]["lr"] == 0.1
     step.timer_epoch.global_count = 2
-    _ = step.train_step(**batch())
+    step.train_step(**batch())
     assert step.optimizer.param_groups[0]["lr"] == cosine_annealing(
         2,
         base_lr=0.1,
@@ -187,7 +187,7 @@ def test_a_schedule_slot_replaces_cosine_annealing() -> None:
     config = tiny_config()
     config.schedule = PartialConfig(halving)
     step = built(config)
-    _ = step.train_step(**batch())
+    step.train_step(**batch())
     assert step.optimizer.param_groups[0]["lr"] == 0.05
 
 
@@ -195,7 +195,7 @@ def test_the_schedule_starts_from_the_initial_rate_not_the_current_one() -> None
     step = built()
     step.optimizer.param_groups[0]["initial_lr"] = 0.5
     step.timer_epoch.global_count = 1
-    _ = step.train_step(**batch())
+    step.train_step(**batch())
     assert step.optimizer.param_groups[0]["lr"] == cosine_annealing(
         1,
         base_lr=0.5,
@@ -218,7 +218,7 @@ def test_eval_loss_is_cross_entropy_whatever_the_training_loss() -> None:
 def test_eval_loss_runs_the_network_in_evaluation_mode() -> None:
     step = built()
     data = batch()
-    _ = step.train_step(**data)
+    step.train_step(**data)
     result = step.eval_loss(**data)
     step.model.eval()
     with torch.no_grad():
@@ -238,11 +238,11 @@ def test_the_baseline_runs_eager() -> None:
 
 def test_a_resumed_step_continues_the_same_trajectory() -> None:
     first = built()
-    _ = first.train_step(**batch())
+    first.train_step(**batch())
     second = built()
     second.load_state_dict(copy.deepcopy(first.state_dict()))
-    _ = first.train_step(**batch())
-    _ = second.train_step(**batch())
+    first.train_step(**batch())
+    second.train_step(**batch())
     for want, got in zip(
         first.model.state_dict().values(),
         second.model.state_dict().values(),

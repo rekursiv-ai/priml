@@ -12,6 +12,7 @@ import dataclasses
 import importlib
 import json
 import os
+import sys
 
 from treekle import json_loads
 
@@ -97,7 +98,6 @@ def test_upstream_import_enables_released_reset_handling(
         return tmp_path
 
     monkeypatch.setattr(upstream, "verify_checkout", verified)
-    monkeypatch.setattr(upstream, "open_instruct", verified)
 
     def import_module(name: str) -> ModuleType:
         if name.endswith("vllm_utils"):
@@ -107,7 +107,7 @@ def test_upstream_import_enables_released_reset_handling(
         return ModuleType(name)
 
     monkeypatch.setattr(importlib, "import_module", import_module)
-    runner.load_upstream_api(tmp_path)
+    assert runner.load_upstream_api(tmp_path).weight_transfer is None
     assert observed == ["1"]
 
 
@@ -1273,22 +1273,53 @@ def test_invalid_runner_settings_are_refused(config: RunnerConfig, match: str) -
 # -- upstream import ----------------------------------------------------------
 
 
-def test_upstream_import_binds_vllms_weight_transfer_engine(
+def test_upstream_import_binds_every_pinned_module(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def checkout(root: Path) -> Path:
-        del root
+    roots: list[object] = []
+
+    def checkout(root: object) -> Path:
+        roots.append(root)
         return tmp_path
 
+    policy = RayRuntimePolicy(nccl_cumem_enable="7")
+    for key in policy.env_vars():
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(sys, "path", ["/elsewhere"])
     monkeypatch.setattr(upstream, "verify_checkout", checkout)
-    monkeypatch.setattr(upstream, "open_instruct", checkout)
     monkeypatch.setattr(importlib, "import_module", ModuleType)
-    api = runner.load_upstream_api(tmp_path)
+    api = runner.load_upstream_api("requested", policy)
+    assert roots == ["requested"]
+    assert sys.path == [str(tmp_path / upstream.OPEN_INSTRUCT), "/elsewhere"]
+    runner.load_upstream_api("requested", policy)
+    assert sys.path == [str(tmp_path / upstream.OPEN_INSTRUCT), "/elsewhere"]
+    assert all(os.environ[key] == value for key, value in policy.env_vars().items())
+    names = {
+        slot.name: cast("ModuleType", getattr(api, slot.name)).__name__
+        for slot in dataclasses.fields(api)
+        if slot.name != "weight_transfer"
+    }
+    assert names == {
+        "ray": "ray",
+        "ray_queue": "ray.util.queue",
+        "data_loader": "open_instruct.data_loader",
+        "dataset_transformation": "open_instruct.dataset_transformation",
+        "environments_utils": "open_instruct.environments.tools.utils",
+        "grpo_fast": "open_instruct.grpo_fast",
+        "grpo_utils": "open_instruct.grpo_utils",
+        "ground_truth_utils": "open_instruct.ground_truth_utils",
+        "model_utils": "open_instruct.model_utils",
+        "rl_utils": "open_instruct.rl_utils",
+        "utils": "open_instruct.utils",
+        "vllm_utils": "open_instruct.vllm_utils",
+        "actor_manager": "open_instruct.actor_manager",
+    }
     assert api.weight_transfer is not None
-    base, nccl = api.weight_transfer
-    assert cast("ModuleType", base).__name__.endswith("weight_transfer.base")
-    assert cast("ModuleType", nccl).__name__.endswith("nccl_engine")
+    assert [cast("ModuleType", m).__name__ for m in api.weight_transfer] == [
+        "vllm.distributed.weight_transfer.base",
+        "vllm.distributed.weight_transfer.nccl_engine",
+    ]
 
 
 # -- collection ---------------------------------------------------------------

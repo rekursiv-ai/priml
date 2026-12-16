@@ -99,7 +99,7 @@ def test_simple_loss_mse():
 
     assert "loss" in result
     # Perfect match should have zero loss.
-    assert torch.allclose(result["loss"], torch.zeros(2))
+    assert torch.equal(result["loss"], torch.zeros(2, 2))
 
 
 def test_simple_loss_reduction_mean():

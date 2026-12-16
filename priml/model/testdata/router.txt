@@ -3,5 +3,17 @@ SoftmaxRouter.Config(
         num_experts=2,
         top_k=1,
         norm_topk_prob=False,
+        proj_gate=Linear.Config(
+            channels_in=4,
+            channels_out=2,
+            bias=False,
+            depth_index=(),
+            device=None,
+            dtype=None,
+            init_weight=priml.model.init.kaiming_uniform,
+            init_bias=torch.nn.init.zeros_,
+            linear_fn=<built-in function linear>,
+            shard=None
+        ),
         jitter_noise=0.0
     )

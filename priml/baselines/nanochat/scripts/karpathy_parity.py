@@ -61,6 +61,7 @@ from priml.baselines.nanochat.scripts.karpathy_upstream import (
 from priml.baselines.nanochat.train_step import NanoChatTrainStep
 from priml.math.seed import RngState, get_rng_state, set_rng_state
 from priml.optimizers.composite import CompositeOptimizer
+from priml.testing.golden import describe_difference
 from priml.train.parallelism import NoParallel
 
 
@@ -378,27 +379,6 @@ def copy_weights(theirs: nn.Module, ours: nn.Module, mapping: dict[str, str]) ->
             dst[our_name].copy_(src[their_name])
 
 
-def compare(label: str, a: Tensor, b: Tensor) -> str | None:
-    """Describe how two tensors differ, or None when they are identical.
-
-    Args:
-      label: Name reported with a difference.
-      a: The reference's tensor.
-      b: Ours.
-
-    Returns:
-      problem: A description, or None.
-
-    """
-    if a.shape != b.shape:
-        return f"{label}: SHAPE {tuple(a.shape)} vs {tuple(b.shape)}"
-    if a.dtype != b.dtype:
-        return f"{label}: DTYPE {a.dtype} vs {b.dtype}"
-    if torch.equal(a, b):
-        return None
-    return f"{label}: DIFFERS max_abs={(a.float() - b.float()).abs().max():.3e}"
-
-
 def compare_all(
     theirs: nn.Module,
     ours: nn.Module,
@@ -430,7 +410,7 @@ def compare_all(
                 problems.append(f"{tag} {our_name}: MISSING gradient")
                 continue
             a, b = a.grad, b.grad
-        found = compare(f"{tag} {our_name}", a.detach(), b.detach())
+        found = describe_difference(f"{tag} {our_name}", a.detach(), b.detach())
         if found is not None:
             problems.append(found)
     return problems
@@ -526,8 +506,7 @@ def main() -> int:
     set_rng_state(cast(RngState, seeded["state"]))
     ours = build_ours(device=flags.device)
     model = ours.model
-    typed_model = cast(_NanoChatModel, model)
-    mapping = name_map(theirs, layers=typed_model.config.num_layers)
+    mapping = name_map(theirs, layers=cast(_NanoChatModel, model).config.num_layers)
 
     # BEFORE the copy: it overwrites our draws with theirs, so this is the only
     # point at which our initialization still exists to be checked.
@@ -618,13 +597,13 @@ def compare_eval(
 
     """
     tokenizer = upstream.tokenizer
-    rows = int(upstream.DEVICE_BATCH_SIZE)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+    rows = upstream.DEVICE_BATCH_SIZE
     # Their own metric, on each model in turn. Capped by rebinding the token
     # count their function divides by: it is a module constant they read, not
     # an argument, and the full 40 x 524,288 tokens take minutes to answer a
     # question a few batches settle.
     original = prepare.EVAL_TOKENS
-    prepare.EVAL_TOKENS = batches * rows * int(prepare.MAX_SEQ_LEN)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+    prepare.EVAL_TOKENS = batches * rows * prepare.MAX_SEQ_LEN
     # Under autocast, as their own final eval runs it (train.py:609-611): their
     # tables are held in bfloat16, so the model is only runnable inside one.
     autocast = torch.amp.autocast(device_type=device, dtype=torch.bfloat16)
@@ -879,7 +858,7 @@ def _compare_state_entry(
         return []
     if theirs is None or ours is None:
         return [f"{label}: MISSING on {'theirs' if theirs is None else 'ours'}"]
-    found = compare(label, theirs, ours)
+    found = describe_difference(label, theirs, ours)
     return [found] if found is not None else []
 
 
@@ -919,7 +898,11 @@ def _compare_steps(
             targets.reshape(-1).long(),
             ignore_index=-1,
         )
-        loss_problem = compare("loss", their_loss.detach(), our_loss.detach())
+        loss_problem = describe_difference(
+            "loss",
+            their_loss.detach(),
+            our_loss.detach(),
+        )
 
         their_loss.backward()
         our_loss.backward()

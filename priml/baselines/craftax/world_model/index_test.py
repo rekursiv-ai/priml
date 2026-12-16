@@ -144,7 +144,6 @@ def test_load_index_builds_once_then_reads_the_cache(tmp_path: Path) -> None:
 
 
 def test_a_cached_index_is_as_readable_as_any_new_file(tmp_path: Path) -> None:
-    # Another user sharing the datasets filesystem reads the cache the umask allows.
     cached = tmp_path / "index.pt"
     save_tensors({"a": torch.zeros(2)}, cached)
     created = tmp_path / "created"
@@ -167,7 +166,6 @@ def test_shard_key_changes_with_every_file_digest(suffix: str) -> None:
 
 
 def test_republished_split_misses_the_index_cache(tmp_path: Path) -> None:
-    # The two shards share their token frames; only the split differs.
     cache = tmp_path / "cache"
     for split in (0, 1):
         directory = tmp_path / f"split{split}"
@@ -245,7 +243,6 @@ def test_map_chunks_splits_at_episode_boundaries_in_order(tmp_path: Path) -> Non
     line = write_shard(tmp_path, index=0, episodes=_mixed(), provenance={})
     sizes = map_chunks(tmp_path, line, _decisions, workers=1, chunk_decisions=60)
     assert sizes == [[70], [10, 3, 70]]
-    # A chunk that reaches chunk_decisions exactly closes there.
     exact = map_chunks(tmp_path, line, _decisions, workers=1, chunk_decisions=70)
     assert exact == [[70], [10, 3, 70]]
     exact = map_chunks(tmp_path, line, _decisions, workers=1, chunk_decisions=80)
@@ -267,7 +264,6 @@ def test_map_chunks_in_a_process_pool_equals_inline(
     inline = map_chunks(tmp_path, line, build_index, workers=1, chunk_decisions=1)
     assert not built
     pooled = map_chunks(tmp_path, line, build_index, workers=2, chunk_decisions=1)
-    # One torch thread per worker process: the pool is the parallelism.
     assert built == [(2, torch.set_num_threads, (1,))]
     assert len(pooled) == 4
     for left, right in zip(pooled, inline, strict=True):

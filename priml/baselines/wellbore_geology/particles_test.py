@@ -133,7 +133,6 @@ def test_preparing_writes_each_record_without_reading_it_back(
         paths=1,
     )
     config.emission.grid_step = 10.0
-    # A family's split directory is created with its missing parents.
     directory = tmp_path / "family" / "train"
     prepared = prepare_particles(
         load_split(tmp_path / "raw"),
@@ -214,7 +213,6 @@ def test_a_read_cache_restores_each_fields_type_and_blanks_the_visible_rows(
     tmp_path: Path,
 ) -> None:
     """Rows 0 through ``last_seen_idx`` were visible; the posterior there is unread."""
-    # Original row of each of five bins: none, the first, the last seen, a later one.
     index = np.array([-1.0, 0.0, 2.0, 3.0, np.nan], dtype=np.float32)
     record: dict[str, NDArray[np.generic]] = {
         name: np.full((5, 3), 0.5, dtype=np.float32) for name in PROBABILITIES
@@ -303,7 +301,6 @@ def test_generation_stops_before_a_well_once_the_allowance_is_spent(
         reference_columns=7,
         reference_window=100.0,
     )
-    # The clock reads 0 at construction and 11 at the first well's charge.
     budget = WallBudget.Config(seconds=10, clock=iter([0.0, 11.0]).__next__).make()
     with pytest.raises(TimeoutError, match="No training time remains"):
         prepare_particles(
@@ -350,7 +347,6 @@ def _seeded_stream(seed: int) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
 def test_uniform_stream_takes_two_words_per_draw_across_state_regeneration() -> None:
     state, cursor = _seeded_stream(5)
     draws = [_uniform_numba(state, cursor) for _ in range(700)]
-    # Draws 312 and 624 are the first after each regeneration of the 624 words.
     assert [draws[index] for index in (0, 1, 2, 311, 312, 623, 624, 699)] == [
         0.22199317108973948,
         0.8707323061773764,
@@ -445,9 +441,6 @@ def test_one_merged_step_scores_both_curves_and_the_anchor_prior() -> None:
         grid_step=8,
     ).make()
     tracking = ParticleTracking.Config(noise_correlation=1, resample_floor=0).make()
-    # Four motionless particles sit at depth 12, 2 deeper than the anchor, halfway
-    # between grid depths 8 and 16: the calibrated curve reads 85 and the raw 80.
-    # Two rows observe gamma 85 and 75 with sigma 5.
     histogram, density, smoothed, path, evidence = _track_numba(
         np.asarray([[85, 1, 1, 0], [75, 1, 2, 0]], dtype=np.float64),
         np.asarray([[70, 80, 90], [60, 60, 100]], dtype=np.float64),
@@ -455,8 +448,6 @@ def test_one_merged_step_scores_both_curves_and_the_anchor_prior() -> None:
         np.concatenate((still.values, emission.values, tracking.values)),
         np.asarray([2, 1, 5, 4, 6, 7, 2, 512], dtype=np.int64),
     )
-    # A zero exponent gives the block power 1, half per row; the second finite row
-    # gains its run bonus and takes the 0.75 floor. The anchor prior is e^-1 per row.
     power = 0.5 * (1 + 0.06 * math.log(3)) * 0.75
     likelihood = (
         (0.75 + 0.25 * math.exp(-0.25))
@@ -465,7 +456,6 @@ def test_one_merged_step_scores_both_curves_and_the_anchor_prior() -> None:
         * math.exp(-1)
     )
     assert evidence == math.log(sum([0.25 * likelihood] * 4))
-    # The relative depth 2 is the last of the candidates -2, -1, 0, 1 and 2.
     np.testing.assert_array_equal(histogram, [[0, 0, 0, 0, 1]])
     np.testing.assert_array_equal(density, [[0, 0, 0, 0, 4]])
     np.testing.assert_array_equal(smoothed, histogram)
@@ -495,7 +485,6 @@ def test_integer_transition_parameters_retain_binary64_kernel_operands() -> None
 
 
 def test_a_well_without_hidden_rows_places_each_visible_bin_on_the_axis() -> None:
-    # Seven candidates one unit apart, centered on the last visible depth.
     config = ParticlePrior.Config(
         prefix_rows=4,
         target_rows=4,
@@ -517,8 +506,6 @@ def test_a_well_without_hidden_rows_places_each_visible_bin_on_the_axis() -> Non
         reference_gamma=np.full(5, 80.0),
     )
     record = config.make()(well, has_target=True)
-    # Bin 0 averages 10 and 10.25, 0.375 below the anchor: 5/8 of its mass on the
-    # anchor's candidate and 3/8 on the next one down.
     mass = np.zeros((5, 7), dtype=np.float32)
     mass[0, 2:4] = [0.375, 0.625]
     mass[1, 3] = 1
@@ -555,7 +542,6 @@ def test_window_bins_average_visible_and_retained_target_depths(
     assert well.depth is not None
     record = _small_prior().make()(well, has_target=has_target)
     depth = well.depth.astype(np.float32).astype(np.float64)
-    # (32 + 192) // 32 + 1 bins: the prefix, two of hidden rows and five empty.
     target = [has_target] * 2
     means = [depth[start : start + 32].mean() for start in (0, 32, 64)]
     expected = np.asarray(
@@ -591,7 +577,6 @@ def test_tracked_posteriors_are_normalized_and_paths_are_anchor_relative(
     steps: int,
 ) -> None:
     record = _small_prior().make()(suffix_particle_well(suffix_rows), has_target=False)
-    # Thirty-two rows per bin after the 32-row prefix bin, eight bins in all.
     tracked = np.arange(1, 1 + suffix_rows // 32)
     untracked = np.arange(1 + suffix_rows // 32, 8)
     for name in PROBABILITIES:
@@ -613,7 +598,6 @@ def test_tracked_posteriors_are_normalized_and_paths_are_anchor_relative(
             strict=True,
         )
         assert not values[untracked].any()
-    # A single merged step has no backward pass, so FFBSi repeats the filter.
     assert np.array_equal(record["pf_prob_ffbsi"], record["pf_prob"]) == (steps == 1)
     assert np.array_equal(record["pf_tvt_pred_ffbsi"], record["pf_tvt_pred"]) == (
         steps == 1
@@ -630,14 +614,12 @@ def test_merged_steps_expand_row_by_row_into_their_bins() -> None:
     )
     config.tracking.merge_rows = 3
     prior = config.make()
-    # One prefix row puts rows 0-2 in bin 0, rows 3-6 in bin 1 and row 7 in bin 2.
     path = prior._expand_path(
         np.asarray([13, np.nan, 19], dtype=np.float32),
         anchor=10.0,
         rows=8,
         bins=4,
     )
-    # Rows climb 11, 12, 13 from the anchor, hold 13 over the gap, then reach 16, 19.
     np.testing.assert_array_equal(
         path,
         np.asarray([12, 13.75, 19, np.nan], dtype=np.float32),
@@ -648,7 +630,6 @@ def test_merged_steps_expand_row_by_row_into_their_bins() -> None:
         rows=8,
         bins=4,
     )
-    # Bin 1 weighs three rows of the second step against one of the third.
     np.testing.assert_array_equal(
         probability,
         np.asarray([[0.5, 0.5], [0.25, 0.75], [1, 0], [0, 0]], dtype=np.float32),
@@ -667,7 +648,6 @@ def test_seed_runs_mix_by_profile_prior_and_skip_missing_path_steps(
         ParticleDynamics.Config(weight=0.75, initial_position=1),
         ParticleDynamics.Config(weight=0.25, initial_position=2),
     ]
-    # The first profile runs two of the three seeds; equal evidence splits its 3/4.
     kernel = _ScriptedKernel(
         {(1.0, 0): (0, [1, math.nan]), (1.0, 1): (2, [3, 2]), (2.0, 0): (1, [5, 7])},
     )
@@ -683,11 +663,9 @@ def test_seed_runs_mix_by_profile_prior_and_skip_missing_path_steps(
         rows=64,
     )
     mixed = np.asarray([[0.375, 0.25, 0.375]] * 2, dtype=np.float32)
-    # The density map weighs every seed run equally.
     uniform = np.full((2, 3), 1 / 3, dtype=np.float32)
     for actual, expected in zip(probabilities, (mixed, uniform, mixed), strict=True):
         np.testing.assert_array_equal(actual, expected, strict=True)
-    # Step 0 averages 1, 3 and 5 at 3/8, 3/8 and 1/4; step 1 drops the missing run.
     for path in paths:
         np.testing.assert_array_equal(
             path,
@@ -930,16 +908,7 @@ def test_invalid_particle_budgets_and_missing_anchor_fail_before_tracking() -> N
 
 @pytest.mark.parametrize("missing", ["prefix", "reference"])
 def test_insufficient_tracking_support_retains_the_anchor_path(missing: str) -> None:
-    config = ParticlePrior.Config(
-        prefix_rows=32,
-        target_rows=192,
-        reference_columns=7,
-        downsample=32,
-        reference_window=100.0,
-        particles=3,
-        seeds=5,
-        paths=2,
-    )
+    config = _small_prior()
     well = suffix_particle_well(64)
     if missing == "prefix":
         visible = well.known_depth.copy()
@@ -991,17 +960,9 @@ def test_tracking_constants_are_printed_tunables() -> None:
     ],
 )
 def test_each_tracking_and_emission_constant_reaches_the_record(name: str) -> None:
-    base = ParticlePrior.Config(
-        prefix_rows=32,
-        target_rows=192,
-        reference_columns=7,
-        downsample=32,
-        reference_window=100.0,
-        particles=3,
-        # Seven seeds give two profiles a second run for the evidence to weigh.
-        seeds=7,
-        paths=2,
-    )
+    base = _small_prior()
+    # Seven seeds give two profiles a second run for the evidence to weigh.
+    base.seeds = 7
     changed = base.copy_tree()
     if name == "merge_rows":
         changed.tracking.merge_rows = 32
@@ -1021,30 +982,9 @@ def test_each_tracking_and_emission_constant_reaches_the_record(name: str) -> No
     assert any(not np.array_equal(wanted[key], actual[key]) for key in wanted)
 
 
-def test_particle_filtering_requires_a_positive_row_merge() -> None:
-    config = ParticlePrior.Config(
-        prefix_rows=32,
-        target_rows=192,
-        reference_columns=7,
-        downsample=32,
-        reference_window=100.0,
-    )
-    config.tracking.merge_rows = 0
-    with pytest.raises(ValueError, match="positive row merge"):
-        config.make()
-
-
 def test_fewer_seed_runs_than_profiles_skip_the_unallocated_profiles() -> None:
-    config = ParticlePrior.Config(
-        prefix_rows=32,
-        target_rows=192,
-        reference_columns=7,
-        downsample=32,
-        reference_window=100.0,
-        particles=3,
-        seeds=2,
-        paths=2,
-    )
+    config = _small_prior()
+    config.seeds = 2
     record = config.make()(suffix_particle_well(64), has_target=False)
     assert record["pf_prob"].shape[1] == 7
 

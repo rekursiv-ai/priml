@@ -37,6 +37,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict, cast
+from unittest import mock
 
 import contextlib
 import copy
@@ -51,7 +52,7 @@ import numpy as np
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+    from collections.abc import Callable, Iterable, Iterator, Mapping
 
     from numpy.typing import NDArray
 
@@ -307,9 +308,9 @@ def _retrieval(
 
     multiprocessing.current_process().name = "InlineWorker-1"
     with (
-        _patched(multiprocessing, "Pool", _InlinePool),
-        _patched(multiprocessing, "set_start_method", _ignore),
-        _patched(okapi, "get_scores", recording),
+        mock.patch.object(multiprocessing, "Pool", _InlinePool),
+        mock.patch.object(multiprocessing, "set_start_method", _ignore),
+        mock.patch.object(okapi, "get_scores", recording),
     ):
         printed = _run(
             lambda: module.main(module.parse_args()),
@@ -341,7 +342,7 @@ def _retrieval(
     (target / f"{file}_{granularity}.printed").write_text(
         _run(
             lambda: runpy.run_path(str(script), run_name="__main__"),
-            [str(script), str(log)],
+            [script.name, str(log)],
         ),
     )
 
@@ -365,10 +366,10 @@ def _judge(clone: Path, path: Path, target: Path, file: str) -> None:
     requests: list[dict[str, object]] = []
     openai = importlib.import_module("openai")
     script = clone / "src/evaluation/evaluate_qa.py"
-    with _patched(openai, "OpenAI", _client_class(requests, judge_reply)):
+    with mock.patch.object(openai, "OpenAI", _client_class(requests, judge_reply)):
         printed = _run(
             lambda: runpy.run_path(str(script), run_name="__main__"),
-            [str(script), "gpt-4o", str(hypotheses), str(path)],
+            [script.name, "gpt-4o", str(hypotheses), str(path)],
         )
     (target / f"{file}.stdout").write_text(printed)
     (target / f"{file}.requests.jsonl").write_text(
@@ -379,7 +380,7 @@ def _judge(clone: Path, path: Path, target: Path, file: str) -> None:
     (target / f"{file}.printed").write_text(
         _run(
             lambda: runpy.run_path(str(metrics), run_name="__main__"),
-            [str(metrics), str(log), str(path)],
+            [metrics.name, str(log), str(path)],
         ),
     )
 
@@ -504,17 +505,6 @@ def _run(call: Callable[[], object], argv: list[str]) -> str:
     finally:
         sys.argv = saved
     return buffer.getvalue()
-
-
-@contextlib.contextmanager
-def _patched(owner: object, name: str, value: object) -> Generator[None]:
-    """Set ``owner.name`` to ``value`` for the block."""
-    saved = cast(object, getattr(owner, name))
-    setattr(owner, name, value)
-    try:
-        yield
-    finally:
-        setattr(owner, name, saved)
 
 
 def _ignore(*args: object, **kwargs: object) -> None:

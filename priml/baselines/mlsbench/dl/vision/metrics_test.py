@@ -38,7 +38,7 @@ def test_counts_accumulate_across_batches() -> None:
 def test_best_survives_a_reset_and_final_does_not() -> None:
     metric = BestAccuracy.Config().make()
     feed(metric, correct=3, total=4)
-    _ = metric.compute()
+    metric.compute()
     metric.reset()
     feed(metric, correct=1, total=4)
     assert metric.compute() == {"final": 25.0, "best": 75.0}
@@ -68,7 +68,7 @@ def test_ties_between_classes_resolve_to_the_first() -> None:
 def test_state_dict_round_trips_counts_and_best() -> None:
     metric = BestAccuracy.Config().make()
     feed(metric, correct=3, total=4)
-    _ = metric.compute()
+    metric.compute()
     metric.reset()
     feed(metric, correct=1, total=2)
     restored = BestAccuracy.Config().make()

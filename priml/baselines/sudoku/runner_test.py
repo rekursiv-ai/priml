@@ -61,7 +61,6 @@ def test_eval_weights_overlay_the_ema_shadow_on_a_full_checkpoint(
     assert torch.equal(weights["w"], shadow["w"])
     assert torch.equal(weights["b"], live["b"])
     assert torch.equal(checkpoint_payload(full, "cpu")["model"]["w"], live["w"])
-    # An EMA that has not updated yet saves only its counters: the live weights load.
     torch.save({"step": {"model": live, "ema": {"global_step": 0}}}, full)
     assert "ema" not in checkpoint_payload(full, "cpu")
     assert torch.equal(load_eval_weights(full)["w"], live["w"])

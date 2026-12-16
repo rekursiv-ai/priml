@@ -8,8 +8,6 @@ from typing import TYPE_CHECKING, Final, cast
 
 import tempfile
 
-from treekle import from_plain
-
 import numpy as np
 
 from priml.baselines.casmi2026.isolated import ELEMENT_MASSES, IDENTITY_RDKIT
@@ -53,7 +51,7 @@ def prepare_main_fragments(input_path: Path, *, output: Path, version: str) -> N
     chemistry = FragmentChemistry(version)
     source = parquet.ParquetFile(input_path)
     destination = validated_output_path(output, protected=[input_path])
-    destination.mkdir(parents=True, exist_ok=False)
+    destination.mkdir(parents=True)
     offsets_two = np.zeros(source.metadata.num_rows + 1, dtype=np.int64)
     offsets_one = np.zeros_like(offsets_two)
     schema = pa.schema(
@@ -72,9 +70,8 @@ def prepare_main_fragments(input_path: Path, *, output: Path, version: str) -> N
         parquet.ParquetWriter(destination / "molecules.parquet", schema) as writer,
     ):
         for batch in source.iter_batches(batch_size=256, columns=["smiles"]):
-            strings = cast(Sequence[str], batch.column(0).to_pylist())
             rows: list[FragmentMassRow] = []
-            for smiles in strings:
+            for smiles in cast(Sequence[str], batch.column(0).to_pylist()):
                 graph = chemistry.graph(smiles)
                 base, depth_two, depth_one = fragment_rows(graph)
                 depth_two.tofile(raw_two)
@@ -92,14 +89,8 @@ def prepare_main_fragments(input_path: Path, *, output: Path, version: str) -> N
                     {
                         "smiles": smiles,
                         "valid": graph is not None,
-                        "weights": from_plain(
-                            cast(object, weights.tolist()),
-                            list[float],
-                        ),
-                        "bonds": from_plain(
-                            cast(object, bonds.tolist()),
-                            list[list[int]],
-                        ),
+                        "weights": list(cast(Sequence[float], weights.tolist())),
+                        "bonds": list(cast(Sequence[list[int]], bonds.tolist())),
                     },
                 )
             writer.write_table(Table.from_pylist(rows, schema=schema))
@@ -110,25 +101,27 @@ def prepare_main_fragments(input_path: Path, *, output: Path, version: str) -> N
             save_stream(raw, destination / f"{name}_mass.npy", dtype=np.float32)
             np.save(destination / f"{name}_off.npy", offsets, allow_pickle=False)
         save_stream(raw_base, destination / "base_mass.npy", dtype=np.float64)
-    manifest: dict[str, object] = {
-        "format_version": 1,
-        "rdkit": version,
-        "numpy": np.__version__,
-        "rows": position,
-        "depth_two_masses": int(cast(np.int64, offsets_two[-1])),
-        "depth_one_masses": int(cast(np.int64, offsets_one[-1])),
-        "base_masses": int(cast(np.int64, offsets_two[-1])),
-        "capacity": 200_000,
-        "inputs": input_digests([input_path]),
-        "generator": source_digests(
-            (
-                _THIS,
-                _THIS.with_name("rdkit_backend.py"),
-                _THIS.parent.parent / "chemistry.py",
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "rdkit": version,
+            "numpy": np.__version__,
+            "rows": position,
+            "depth_two_masses": int(cast(np.int64, offsets_two[-1])),
+            "depth_one_masses": int(cast(np.int64, offsets_one[-1])),
+            "base_masses": int(cast(np.int64, offsets_two[-1])),
+            "capacity": 200_000,
+            "inputs": input_digests([input_path]),
+            "generator": source_digests(
+                (
+                    _THIS,
+                    _THIS.with_name("rdkit_backend.py"),
+                    _THIS.parent.parent / "chemistry.py",
+                ),
             ),
-        ),
-    }
-    write_manifest(destination, manifest)
+        },
+    )
 
 
 class FragmentChemistry:
@@ -140,7 +133,6 @@ class FragmentChemistry:
                 f"Main fragment preparation requires RDKit {IDENTITY_RDKIT}.",
             )
         self.chem = MolecularContext(version).chem
-        self.masses = ELEMENT_MASSES
 
     def graph(
         self,
@@ -161,10 +153,10 @@ class FragmentChemistry:
         weights = np.zeros(molecule.GetNumAtoms())
         for atom in molecule.GetAtoms():
             symbol = atom.GetSymbol()
-            if symbol not in self.masses:
+            if symbol not in ELEMENT_MASSES:
                 return None
             weights[atom.GetIdx()] = (
-                self.masses[symbol] + atom.GetTotalNumHs() * self.masses["H"]
+                ELEMENT_MASSES[symbol] + atom.GetTotalNumHs() * ELEMENT_MASSES["H"]
             )
         edges = [
             [bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()]
@@ -193,8 +185,8 @@ def fragment_masses(
       masses: Sorted unique masses rounded to one thousandth of a dalton.
 
     """
-    atom_masses = from_plain(cast(object, weights.tolist()), list[float])
-    edges = from_plain(cast(object, bonds.tolist()), list[tuple[int, int]])
+    atom_masses = cast(Sequence[float], weights.tolist())
+    edges = cast(Sequence[Sequence[int]], bonds.tolist())
     parent = 0.0
     for mass in atom_masses:
         parent += mass
@@ -259,7 +251,7 @@ def base_fragment_masses(
 def _component_masses(
     weights: Sequence[float],
     *,
-    edges: Sequence[tuple[int, int]],
+    edges: Sequence[Sequence[int]],
     removed: tuple[int, ...],
 ) -> list[float]:
     roots = list(range(len(weights)))

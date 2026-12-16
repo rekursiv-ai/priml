@@ -166,7 +166,7 @@ def test_construction_reads_no_files(
     monkeypatch.setattr(torch, "load", boom)
     monkeypatch.setattr(Path, "read_bytes", boom)
     monkeypatch.setattr(Path, "read_text", boom)
-    _ = factory().copy_tree().finalize()
+    factory().copy_tree().finalize()
 
 
 def test_exp000_pins_the_plan_recipe() -> None:
@@ -189,7 +189,6 @@ def test_exp000_pins_the_plan_recipe() -> None:
     )
     assert _stratified(cfg).batches == 8
     assert _recomputed(cfg) == set()
-    # Eight windows of 8,192 positions per optimizer step, one per GPU.
     assert (cfg.step.accumulate_grad_batches, cfg.dataset.micro_batches_per_step) == (
         1,
         1,
@@ -233,7 +232,6 @@ def test_exp001_is_exp000_accumulated_on_one_gpu() -> None:
     expected.runtime = SingleProcess.Config(device="cuda")
     expected.step.parallelism = NoParallel.Config()
     expected.dataset.windows = windows
-    # exp000's update: 8 ranks x 1 window; its validation: 8 ranks x 8 windows.
     accumulate = 8 // windows
     expected.step.accumulate_grad_batches = accumulate
     expected.dataset.micro_batches_per_step = accumulate
@@ -245,9 +243,6 @@ def test_exp001_is_exp000_accumulated_on_one_gpu() -> None:
 
 
 def test_a_loop_refuses_a_sampler_keyed_unlike_its_accumulation() -> None:
-    # The sampler keys micro-batches by (step, micro-step): counting one per
-    # update while the step accumulates two, update 0 would read the keys of
-    # updates 0 and 1.
     cfg = exp_smoke()
     cfg.step.accumulate_grad_batches = 2
     with pytest.raises(ValueError, match="micro_batches_per_step=1"):
@@ -255,8 +250,6 @@ def test_a_loop_refuses_a_sampler_keyed_unlike_its_accumulation() -> None:
 
 
 def test_exp001_recomputes_each_local_decoder_block_in_backward() -> None:
-    # Measured on one H200 at 8,192 positions: storing every activation peaked
-    # at 141 GB of 143 and ran out of memory under the default allocator.
     assert _recomputed(exp001()) == {"decoder"}
 
 
@@ -283,8 +276,6 @@ def test_exp002_doubles_the_window_at_equal_decisions_per_update() -> None:
 
 
 def test_exp002_recomputes_every_encoder_and_decoder_block() -> None:
-    # Measured on one H200 at 16,384 positions: recomputing only the decoder
-    # blocks ran out of memory.
     assert _recomputed(exp002()) == {"encoder", "decoder"}
 
 
@@ -405,7 +396,6 @@ def test_exp013_trains_and_validates_on_exp012s_decisions() -> None:
         base.max_steps * per_update[0],
         rel=1e-3,
     )
-    # Validation every 4.1M decisions, as exp012's every 250 updates.
     assert fork.num_steps_eval * per_update[1] == base.num_steps_eval * per_update[0]
     schedule = fork.step.lr_schedule
     assert isinstance(schedule, PartialConfig)
@@ -461,7 +451,7 @@ def test_module_docstring_lists_every_experiment() -> None:
 @pytest.mark.parametrize("factory", NOT_REPRODUCIBLE, ids=_name)
 def test_an_experiment_without_its_input_raises_its_todo(factory: _Experiment) -> None:
     """Each names the producer it waits for, its own or its parent's."""
-    with pytest.raises(NotImplementedError, match="TODO"):
+    with pytest.raises(NotImplementedError, match=rf"^TODO: {factory.__name__} .*\.$"):
         factory()
     assert "Not yet reproducible" in (factory.__doc__ or "")
 
@@ -530,16 +520,22 @@ def _wired_smoke(
     cfg.step.model = Linear.Config(channels_in=2, channels_out=3)
     cfg.step.optimizer = PartialConfig(torch.optim.SGD, lr=0.1)
     root = tmp_path / "datasets" / "craftax" / "world-model" / "smoke"
-    _write_corpus(root, corpus=Path(str(cfg.dataset.corpus)))
+    entries: list[tuple[Path, ManifestLine]] = []
+    for split, name in enumerate(("train", "val")):
+        directory = root / name / "0" / "w0"
+        directory.mkdir(parents=True)
+        episodes = [
+            _episode(12 + 5 * i, seed=10 * split + i, split=split) for i in range(3)
+        ]
+        line = write_shard(directory, index=0, episodes=episodes, provenance={})
+        entries.append((directory, line))
+    write_corpus(root / str(cfg.dataset.corpus), entries=entries)
     loop = cfg.make()
     assert isinstance(loop, WorldModelLoop)
     monkeypatch.setattr(loop.step, "eval_loss", _action_nats)
     return loop
 
 
-# Each job's record is its action, then its local slots (``metric.canonical_records``).
-# Stands in for the step's ``eval_loss``, whose model output the metric reads: one NLL
-# per record column.
 def _action_nats(**batch: object) -> TrainStepOutput:
     """Charge every record column of each job its decision's action id plus one, in nats."""
     media = batch["media"]
@@ -638,20 +634,6 @@ def _flat(config: object, path: str = "") -> dict[str, str]:
     for suffix, child in children:
         flat |= _flat(child, path + suffix)
     return flat
-
-
-def _write_corpus(root: Path, *, corpus: Path) -> None:
-    """Write one training and one validation shard of random valid episodes."""
-    entries: list[tuple[Path, ManifestLine]] = []
-    for split, name in enumerate(("train", "val")):
-        directory = root / name / "0" / "w0"
-        directory.mkdir(parents=True)
-        episodes = [
-            _episode(12 + 5 * i, seed=10 * split + i, split=split) for i in range(3)
-        ]
-        line = write_shard(directory, index=0, episodes=episodes, provenance={})
-        entries.append((directory, line))
-    write_corpus(root / corpus, entries=entries)
 
 
 def _episode(decisions: int, *, seed: int, split: int) -> Episode:

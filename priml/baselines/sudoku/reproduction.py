@@ -622,7 +622,7 @@ class Reproduction:
         """Return the boundary checkpoint as a logical path beneath the scratch root."""
         base = self.config.generator.base_dir
         if base is None:  # The loop's default root, or the pipeline's.
-            raise ValueError("Expected base is not None.")
+            raise ValueError("The generator config must set base_dir.")
         return f"/{self._checkpoint_path(step).relative_to(base)}"
 
     def _det_gate(self, step: int) -> tuple[int, int, float]:
@@ -707,7 +707,7 @@ class Reproduction:
             return metrics, time.monotonic() - started
         return self._lock_eval(
             step,
-            count=int(self.config.full_eval.evaluation_count),  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+            count=self.config.full_eval.evaluation_count,
             tag="full9v",
         )
 
@@ -721,7 +721,7 @@ class Reproduction:
         row: dict[str, object] = {
             "step": step,
             "exact": int(_as_float(headline["eval/n_correct"])),
-            "of": int(self.config.full_eval.evaluation_count),  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+            "of": self.config.full_eval.evaluation_count,
         }
         if isinstance(self.config.full_eval, SieveEval.Config):
             row["rounds"] = headline["eval/rounds"]
@@ -886,7 +886,7 @@ def _det_gate_screen(
         del gate
         release()
     exact = (result.grids == result.label).all(dim=-1)
-    return int(exact.sum()), int(exact.shape[0]), time.monotonic() - started  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+    return int(exact.sum()), exact.shape[0], time.monotonic() - started
 
 
 # The learned-q policy runs when ``accept_fn`` is None (the single-view dev screen); a
@@ -977,7 +977,7 @@ class _OuterRun:
         """Forward scalar metrics at ``step`` (non-scalars are dropped)."""
         if self._tracker is None:
             return
-        self._step = max(self._step, int(step))  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+        self._step = max(self._step, step)
         self._tracker.log_metrics(dict(metrics), self._step, prefix=prefix)
 
     def forward_segment(self, metrics_path: Path, step: int) -> None:

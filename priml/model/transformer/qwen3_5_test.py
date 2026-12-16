@@ -19,6 +19,7 @@ from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.gated_attention import GatedAttention
 from priml.model.attention.kernel import SdpaNaive
+from priml.model.attention.kvcache import alloc_layer_cache
 from priml.model.attention.rope import HuggingFaceFrequencies, RoPE, YarnScaling
 from priml.model.custom_types import DepthIndex, LayerCache
 from priml.model.generate import generate
@@ -85,7 +86,7 @@ def test_hybrid_config_preserves_injected_blocks() -> None:
     assert len(config.block) == 2
     assert isinstance(config.block[0], TransformerBlock.Config)
     config.block[0].checkpoint = True
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalized()
     assert isinstance(finalized.block, list)
     assert isinstance(finalized.block[0], TransformerBlock.Config)
     assert finalized.block[0].checkpoint
@@ -156,7 +157,7 @@ def test_forward_rejects_a_cache_that_is_not_a_layer_cache() -> None:
 def test_alloc_cache_keys_one_slot_per_cached_attention_by_depth_index() -> None:
     model = Qwen35.Config.from_hf(hf_config()).make()
 
-    cache = model.alloc_cache(batch=3, max_seq=5)
+    cache = alloc_layer_cache(model, batch=3, max_seq=5)
 
     assert sorted(cache) == [((0, 2),), ((1, 2),)]
 
@@ -174,7 +175,7 @@ def test_hidden_states_rejects_an_attention_mask_that_is_neither_2d_nor_4d() -> 
 
 def test_final_norm_width_inference_respects_explicit_configuration() -> None:
     """Final norms infer the model width without rewriting explicit configurations."""
-    inferred = Qwen35.Config.from_hf(hf_config()).copy_tree().finalize()
+    inferred = Qwen35.Config.from_hf(hf_config()).finalize()
     assert isinstance(inferred.norm, CenteredRMSNorm.Config)
     assert inferred.norm.channels_in == 16
 
@@ -182,7 +183,7 @@ def test_final_norm_width_inference_respects_explicit_configuration() -> None:
     matching_norm = CenteredRMSNorm.Config()
     matching_norm.channels_in = 16
     matching.norm = matching_norm
-    finalized = matching.copy_tree().finalize()
+    finalized = matching.finalize()
     assert isinstance(finalized.norm, CenteredRMSNorm.Config)
     assert finalized.norm.channels_in == 16
 
@@ -271,7 +272,6 @@ def test_unsupported_config_is_rejected(key: str, value: object, message: str) -
         ("rope_theta", []),
         ("rope_parameters", []),
         ("layer_types", "bad"),
-        # A non-string entry is a type error, not a silently dropped layer.
         ("layer_types", ["full_attention", 1]),
         ("full_attention_interval", None),
     ],
@@ -355,7 +355,7 @@ def test_rotary_scaling_is_read_as_yarn_reads_it(key: str, value: object) -> Non
         "Only default text rotary frequencies are supported.",
     )
     try:
-        _ = YarnScaling.Config.from_hf(config)
+        YarnScaling.Config.from_hf(config)
     except ValueError as error:
         expected = error
     with pytest.raises(type(expected), match=re.escape(str(expected))):
@@ -839,7 +839,7 @@ def test_hybrid_forwards_messages_to_injected_output_head_and_cache() -> None:
 
     tokens = torch.arange(15).reshape(3, 5)
     model(tokens, marker=message)
-    cache = model.alloc_cache(batch=3, max_seq=5)
+    cache = alloc_layer_cache(model, batch=3, max_seq=5)
     model(tokens, cache=cache, marker=message)
     model.project_to_logits(torch.ones(3, 5, 16), marker=message)
 
@@ -869,8 +869,8 @@ def test_prepared_causal_mask_reaches_injected_self_attention_prefill_and_cache(
     prompt_mask = _prepared_causal_mask(batch=3, queries=5, keys=5)
     assert not torch.equal(model(prompt), model(prompt, attention_mask=prompt_mask))
 
-    plain_cache = model.alloc_cache(batch=3, max_seq=5)
-    masked_cache = model.alloc_cache(batch=3, max_seq=5)
+    plain_cache = alloc_layer_cache(model, batch=3, max_seq=5)
+    masked_cache = alloc_layer_cache(model, batch=3, max_seq=5)
     prefix = prompt[:, :4]
     prefix_mask = _prepared_causal_mask(batch=3, queries=4, keys=4)
     plain_prefix = model(prefix, cache=plain_cache)
@@ -980,7 +980,8 @@ def test_hybrid_cached_dispatch_accepts_injected_cached_block() -> None:
     model = config.make().eval()
     tokens = torch.arange(15).reshape(3, 5)
 
-    cache = model.alloc_cache(
+    cache = alloc_layer_cache(
+        model,
         batch=3,
         max_seq=tokens.shape[-1],
         device="meta",
@@ -1006,11 +1007,10 @@ def test_forward_rejects_a_block_without_cache_argument() -> None:
     assert isinstance(config.block, list)
     config.block[0] = _AttnOnlyBlock.Config()
     model = config.make().eval()
-    cache = model.alloc_cache(batch=3, max_seq=5)
+    cache = alloc_layer_cache(model, batch=3, max_seq=5)
 
-    with pytest.raises(TypeError, match=re.escape("cache")) as error:
+    with pytest.raises(TypeError, match="unexpected keyword argument 'cache'"):
         model(torch.arange(15).reshape(3, 5), cache=cache)
-    assert "cache" in str(error.value)
 
 
 def test_forward_returns_hidden_states_without_an_output_head() -> None:
@@ -1018,7 +1018,7 @@ def test_forward_returns_hidden_states_without_an_output_head() -> None:
     config.proj_out = None
     model = config.make().eval()
     tokens = torch.arange(15).reshape(3, 5)
-    cache = model.alloc_cache(batch=3, max_seq=5)
+    cache = alloc_layer_cache(model, batch=3, max_seq=5)
 
     output = model(tokens, cache=cache)
 
@@ -1038,7 +1038,7 @@ def test_alloc_cache_allocates_nothing_for_a_block_with_no_cached_attention(
     )
     model = config.make()
 
-    assert sorted(model.alloc_cache(batch=3, max_seq=5)) == [((1, 2),)]
+    assert sorted(alloc_layer_cache(model, batch=3, max_seq=5)) == [((1, 2),)]
 
 
 def test_alloc_cache_rejects_a_cached_attention_without_a_depth_index() -> None:
@@ -1051,7 +1051,7 @@ def test_alloc_cache_rejects_a_cached_attention_without_a_depth_index() -> None:
     del block.attn.depth_index
 
     with pytest.raises(TypeError, match="has no depth_index"):
-        model.alloc_cache(batch=3, max_seq=5)
+        alloc_layer_cache(model, batch=3, max_seq=5)
 
 
 @dataclasses.dataclass(slots=True, kw_only=True)

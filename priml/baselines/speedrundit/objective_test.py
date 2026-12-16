@@ -323,7 +323,6 @@ def test_an_unknown_choice_is_refused_at_construction(bogus: str) -> None:
 
 def test_the_velocity_loss_reduces_every_non_batch_axis() -> None:
     latents = torch.arange(2 * 3 * 4, dtype=torch.float32).reshape(2, 3, 4) / 5
-    target = latents  # d_alpha = -1, d_sigma = 1 with zero noise and t = 0.
     output = ModelOutput(
         velocity=torch.zeros_like(latents),
         cls_velocity=torch.zeros(2, 3),
@@ -338,7 +337,7 @@ def test_the_velocity_loss_reduces_every_non_batch_axis() -> None:
         noise=torch.zeros_like(latents),
         cls_noise=torch.zeros(2, 3),
     )
-    torch.testing.assert_close(terms.velocity, target.square().mean(dim=(1, 2)))
+    torch.testing.assert_close(terms.velocity, latents.square().mean(dim=(1, 2)))
 
 
 def test_objective_rejects_mismatched_label_count() -> None:

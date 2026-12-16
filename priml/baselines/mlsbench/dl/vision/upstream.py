@@ -39,7 +39,7 @@ from priml.testing.golden import rng_fingerprint
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable
+    from collections.abc import Callable, Generator, Iterable, Sequence
     from types import ModuleType
 
     from torch.utils.data import DataLoader, Dataset
@@ -360,12 +360,7 @@ def upstream_record(
       record: Keyed as the port's records are.
 
     """
-    record: dict[str, Tensor] = {}
-    record["schedule/lr"] = torch.tensor(trace.rates, dtype=torch.float64)
-    record["optimizer/settings"] = torch.tensor(
-        [trace.settings[name] for name in reference.HYPERPARAMETERS],
-        dtype=torch.float64,
-    )
+    record = recipe(trace)
     record["draws/exp000"] = trace.draws
     record["best/accuracy"] = torch.tensor(trace.best, dtype=torch.float64)
     record |= upstream_network(script)
@@ -473,6 +468,139 @@ def tiny_model(script: Upstream, arch: str, classes: int) -> nn.Module:
         return script.build_model(arch, classes)
 
 
+def sgd(
+    parameters: Iterable[nn.Parameter],
+    settings: dict[str, float],
+) -> torch.optim.SGD:
+    """Build the optimizer ``main`` builds, from the settings it was traced with.
+
+    Args:
+      parameters: What the optimizer updates.
+      settings: A trace's optimizer settings.
+
+    Returns:
+      optimizer: SGD with ``main``'s rate, momentum, dampening, weight decay
+        and Nesterov flag.
+
+    """
+    return torch.optim.SGD(
+        parameters,
+        lr=settings["lr"],
+        momentum=settings["momentum"],
+        dampening=settings["dampening"],
+        weight_decay=settings["weight_decay"],
+        nesterov=bool(settings["nesterov"]),
+    )
+
+
+def train_updates(
+    model: nn.Module,
+    train: Callable[[int, list[tuple[Tensor, Tensor]]], object],
+    *,
+    scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+    media: Sequence[Tensor] = (),
+) -> tuple[Tensor, list[dict[str, Tensor]]]:
+    """Repeat ``main``'s epoch loop for :data:`reference.STEPS` epochs of one batch.
+
+    Epoch ``i`` trains on ``media[i]``, or on ``reference.fixed_media(i)``
+    when no media is given, against ``reference.fixed_label(i)``.
+
+    Args:
+      model: The network ``train`` updates.
+      train: Runs one epoch, given its index and its one-batch loader.
+      scheduler: Stepped after each epoch, as ``main`` steps its own.
+      media: Each epoch's images.
+
+    Returns:
+      probes: Per epoch, the evaluation-mode logits of
+        ``reference.fixed_media(STEPS)`` afterwards.
+      states: The model's whole state after each epoch.
+
+    """
+    probes: list[Tensor] = []
+    states: list[dict[str, Tensor]] = []
+    for index in range(reference.STEPS):
+        images = media[index] if media else reference.fixed_media(index)
+        train(index, [(images, reference.fixed_label(index))])
+        model.eval()
+        with torch.no_grad():
+            probes.append(
+                reference.model_logits(model, reference.fixed_media(reference.STEPS)),
+            )
+        states.append({k: v.clone() for k, v in model.state_dict().items()})
+        if scheduler is not None:
+            scheduler.step()
+    return torch.stack(probes), states
+
+
+class TaskLockstep(Protocol):
+    """A task's upstream lockstep run of one variant's script."""
+
+    def __call__(
+        self,
+        script: Upstream,
+        name: str,
+        trace: MainTrace,
+        *,
+        arch: str,
+        prefix: str,
+    ) -> Lockstep:
+        """Run ``script`` on ``arch``'s shallowest network, keys under ``prefix``."""
+        raise NotImplementedError
+
+
+def setting_lockstep(
+    lockstep: TaskLockstep,
+    scripts: dict[str, Upstream],
+    settings: Iterable[str],
+    trace: MainTrace,
+) -> dict[str, Lockstep]:
+    """Run a task's lockstep per setting and variant on the setting's tiny network.
+
+    Args:
+      lockstep: The task's ``upstream_lockstep``.
+      scripts: Each variant's script.
+      settings: Keys of :data:`reference.SETTINGS`.
+      trace: Source of the optimizer settings; every setting's launch passes
+        the same.
+
+    Returns:
+      lockstep: Keyed ``<setting>/<variant>``, records under
+        ``settings/<setting>/lockstep/<variant>/``.
+
+    """
+    return {
+        f"{setting}/{name}": lockstep(
+            script,
+            name,
+            trace,
+            arch=reference.SETTINGS[setting].arch,
+            prefix=f"settings/{setting}/lockstep/{name}/",
+        )
+        for setting in settings
+        for name, script in scripts.items()
+    }
+
+
+def recipe(trace: MainTrace) -> dict[str, Tensor]:
+    """Return the rates and optimizer settings ``main`` used, keyed as the port's.
+
+    Args:
+      trace: A run of ``main``.
+
+    Returns:
+      record: ``schedule/lr`` and ``optimizer/settings``, in float64.
+
+    """
+    return {
+        "schedule/lr": torch.tensor(trace.rates, dtype=torch.float64),
+        "optimizer/settings": torch.tensor(
+            [trace.settings[name] for name in reference.HYPERPARAMETERS],
+            dtype=torch.float64,
+        ),
+    }
+
+
 @contextmanager
 def narrowed_widths(script: object) -> Generator[None]:
     """Build every layer with the widths of :data:`reference.TINY_WIDTHS`.
@@ -542,8 +670,7 @@ def upstream_network(script: Upstream) -> dict[str, Tensor]:
 
     """
     with reference.seeded(reference.SEED), host_agnostic_numerics():
-        model = tiny_model(script, "resnet56", reference.CLASSES)
-        script.initialize_weights(model)
+        model = initialized_tiny(script, "resnet56")
         draws = rng_fingerprint()
         media = reference.fixed_media(reference.STEPS)
         model.train()
@@ -654,11 +781,11 @@ def upstream_fmnist_sites(script: Upstream) -> dict[str, int]:
     with recorded_draws() as counts:
         with reference.seeded(reference.SEED):
             script.initialize_weights(script.build_model(setting.arch, setting.classes))
-        _ = upstream_fmnist_pipelines(script)
+        upstream_fmnist_pipelines(script)
         train_loader, test_loader = _loaders(script, num_workers=0, dataset="fmnist")
         for _ in range(reference.LOADER_PASSES):
-            _ = list(train_loader)
-            _ = list(test_loader)
+            list(train_loader)
+            list(test_loader)
     return counts
 
 
@@ -674,12 +801,12 @@ def upstream_sites(script: Upstream) -> dict[str, int]:
 
     """
     with recorded_draws() as counts:
-        _ = upstream_network(script)
-        _ = upstream_pipelines(script)
+        upstream_network(script)
+        upstream_pipelines(script)
         train_loader, test_loader = _loaders(script, num_workers=0)
         for _ in range(reference.LOADER_PASSES):
-            _ = list(train_loader)
-            _ = list(test_loader)
+            list(train_loader)
+            list(test_loader)
     return counts
 
 
@@ -732,7 +859,7 @@ class FakeCifar100:
 
     def __getitem__(self, index: int) -> tuple[Tensor, int]:
         """Return image ``index`` through the transform, and its label."""
-        return self.transform(_pil(self.media[index])), int(self.label[index])
+        return self.transform(pil(self.media[index])), int(self.label[index])
 
 
 class FakeFashionMNIST(FakeCifar100):
@@ -775,7 +902,7 @@ def synthetic_datasets(script: Upstream, dataset: str) -> Generator[None]:
         yield
 
 
-def _pil(image: Tensor) -> Image.Image:
+def pil(image: Tensor) -> Image.Image:
     """Return a ``(C, H, W)`` uint8 image as PIL holds it: RGB, or ``L`` for one channel."""
     return Image.fromarray(image.permute(1, 2, 0).squeeze(-1).contiguous().numpy())
 
@@ -788,11 +915,11 @@ def _pipelines(
 ) -> tuple[Tensor, Tensor]:
     """Run a dataset's training pipeline, seeded, and its test pipeline on ``images``."""
     train_loader, test_loader = _loaders(script, num_workers=0, dataset=dataset)
-    train_transform = _transform(train_loader)
-    test_transform = _transform(test_loader)
+    train_transform = cast(FakeCifar100, train_loader.dataset).transform
+    test_transform = cast(FakeCifar100, test_loader.dataset).transform
     with reference.seeded(reference.SEED):
-        train = torch.stack([train_transform(_pil(image)) for image in images])
-    test = torch.stack([test_transform(_pil(image)) for image in images])
+        train = torch.stack([train_transform(pil(image)) for image in images])
+    test = torch.stack([test_transform(pil(image)) for image in images])
     return train, test
 
 
@@ -821,13 +948,6 @@ def _loaders(
             num_workers=num_workers,
         )
     return train, test
-
-
-def _transform(
-    loader: DataLoader[tuple[Tensor, Tensor]],
-) -> Callable[[Image.Image], Tensor]:
-    """Return the transform a loader's dataset applies."""
-    return cast(FakeCifar100, loader.dataset).transform
 
 
 class _MainSpy:

@@ -11,6 +11,11 @@ import torch
 
 from priml.baselines.motor_imagery.data import Preprocessing
 from priml.baselines.motor_imagery.experiments import exp000
+from priml.baselines.motor_imagery.model import (
+    AttentionEEGNet,
+    MultiScaleEEGNet,
+    ShallowConvNet,
+)
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.lr_schedule import RecursiveCosine
 from priml.testing.golden import mismatches
@@ -24,6 +29,26 @@ if TYPE_CHECKING:
 
     from priml.baselines.motor_imagery.train_step import MotorImageryStep
     from priml.testing.golden import PinnedRandom
+
+
+def small_network(
+    model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
+) -> MultiScaleEEGNet.Config | ShallowConvNet.Config | AttentionEEGNet.Config:
+    """Return the test network: 3 electrodes, 2 classes, widths 5 and 6.
+
+    Args:
+      model_type: Which network.
+
+    Returns:
+      config: Every width distinct from the 4-trial batch and from each other.
+
+    """
+    cfg = model_type.Config(3, 2)
+    cfg.num_samples = 100
+    cfg.channels_hidden = 5
+    if isinstance(cfg, (MultiScaleEEGNet.Config, AttentionEEGNet.Config)):
+        cfg.channels_projection = 6
+    return cfg
 
 
 def model_record(model: nn.Module, *, prefix: str) -> dict[str, Tensor]:
@@ -46,7 +71,10 @@ def optimizer_record(optimizer: torch.optim.Optimizer) -> dict[str, Tensor]:
     """
     if isinstance(optimizer, CompositeOptimizer):
         if len(optimizer.optimizers) != 1:
-            raise ValueError("Expected len(optimizer.optimizers) == 1.")
+            raise ValueError(
+                "Optimizer record needs one composite member, not "
+                f"{len(optimizer.optimizers)}.",
+            )
         optimizer = optimizer.optimizers[0]
     states = cast("dict[Tensor, dict[str, Tensor | float | int]]", optimizer.state)
     return {

@@ -116,7 +116,7 @@ def test_a_batch_pads_with_zeros_to_the_length() -> None:
     assert batch["media"].dtype == batch["label"].dtype == torch.int64
 
 
-def _write_listops(
+def write_listops(
     directory: Path,
     *,
     num_train: int = 7,
@@ -150,7 +150,7 @@ def _config(directory: Path) -> ListOps.Config:
 
 
 def test_passes_reshuffle_and_batches_end_short(tmp_path: Path) -> None:
-    _write_listops(tmp_path)
+    write_listops(tmp_path)
     data = ListOps(_config(tmp_path).finalize())
     loader = data.train_dataloader()
     first, second = list(loader), list(loader)
@@ -163,7 +163,7 @@ def test_passes_reshuffle_and_batches_end_short(tmp_path: Path) -> None:
 
 
 def test_the_generator_state_restores_the_next_pass(tmp_path: Path) -> None:
-    _write_listops(tmp_path)
+    write_listops(tmp_path)
     data = ListOps(_config(tmp_path).finalize())
     data.timer_epoch.global_count = 2
     state = data.state_dict()

@@ -143,10 +143,10 @@ class GraphAttention(nn.Module):
         self._draw_projections()
 
     def _draw_projections(self) -> None:
-        _ = nn.init.xavier_uniform_(self.attention.proj_qkv.weight, gain=2**-0.5)
-        _ = nn.init.xavier_uniform_(self.attention.proj_out.weight)
+        nn.init.xavier_uniform_(self.attention.proj_qkv.weight, gain=2**-0.5)
+        nn.init.xavier_uniform_(self.attention.proj_out.weight)
         if self.attention.proj_out.bias is not None:
-            _ = nn.init.zeros_(self.attention.proj_out.bias)
+            nn.init.zeros_(self.attention.proj_out.bias)
 
     @override
     def forward(
@@ -291,9 +291,8 @@ class Graphormer(nn.Module):
             ) = self.heads
             self.distance.channels_in = self.edge_distances * self.heads * self.heads
             self.block.channels_in = self.channels_hidden
-            attn = self.block.attn
-            if isinstance(attn, GraphAttention.Config):
-                attn.attention.num_heads = self.heads
+            if isinstance(self.block.attn, GraphAttention.Config):
+                self.block.attn.attention.num_heads = self.heads
             return super().finalize()
 
     def __init__(self, config: Config) -> None:
@@ -304,26 +303,20 @@ class Graphormer(nn.Module):
         self.degree = config.degree.make()
         self.token = config.token.make()
         # Initial component resets occur before attention-bias construction.
-        _ = nn.init.normal_(
-            self.node.weight,
-            std=std / cast(float, config.num_layers**0.5),
-        )
+        nn.init.normal_(self.node.weight, std=std / cast(float, config.num_layers**0.5))
         if self.node.bias is not None:
-            _ = nn.init.zeros_(self.node.bias)
-        _ = nn.init.normal_(self.degree.weight, std=std)
-        _ = nn.init.normal_(self.token.weight, std=std)
+            nn.init.zeros_(self.node.bias)
+        nn.init.normal_(self.degree.weight, std=std)
+        nn.init.normal_(self.token.weight, std=std)
         self.edge = config.edge.make()
         self.distance = config.distance.make()
         self.spatial = config.spatial.make()
         self.virtual = config.virtual.make()
-        _ = nn.init.normal_(
-            self.edge.weight,
-            std=std / cast(float, config.num_layers**0.5),
-        )
+        nn.init.normal_(self.edge.weight, std=std / cast(float, config.num_layers**0.5))
         if self.edge.bias is not None:
-            _ = nn.init.zeros_(self.edge.bias)
+            nn.init.zeros_(self.edge.bias)
         for embedding in (self.distance, self.spatial, self.virtual):
-            _ = nn.init.normal_(embedding.weight, std=std)
+            nn.init.normal_(embedding.weight, std=std)
         self.dropout = config.dropout.make()
         self.blocks: nn.ModuleList[GraphBlock] = nn.ModuleList(
             [config.block.make() for _ in range(config.num_layers)],
@@ -333,16 +326,16 @@ class Graphormer(nn.Module):
     def _initialize(self, module: nn.Module) -> None:
         std = self.config.init_std
         if isinstance(module, nn.Linear):
-            _ = nn.init.normal_(module.weight, std=std)
+            nn.init.normal_(module.weight, std=std)
             if module.bias is not None:
-                _ = nn.init.zeros_(module.bias)
+                nn.init.zeros_(module.bias)
         if isinstance(module, nn.Embedding):
-            _ = nn.init.normal_(module.weight, std=std)
+            nn.init.normal_(module.weight, std=std)
             if module.padding_idx is not None:
                 with torch.no_grad():
                     module.weight[module.padding_idx].zero_()
         if isinstance(module, GraphAttention):
-            _ = nn.init.normal_(module.attention.proj_qkv.weight, std=std)
+            nn.init.normal_(module.attention.proj_qkv.weight, std=std)
 
     def attention_bias(self, bias: Tensor, spatial: Tensor, paths: Tensor) -> Tensor:
         """Combine the doubled base bias, spatial bias and distance-weighted paths.

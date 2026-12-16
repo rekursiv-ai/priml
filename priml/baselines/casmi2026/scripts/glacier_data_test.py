@@ -139,7 +139,7 @@ def test_physical_rows_keep_isotopes_hydrogens_and_rejected_inputs(
     physical = glacier_data.GlacierChemistry(SIMULATOR_RDKIT)
     assert physical.row(valid) == expected
     assert physical.row(invalid) == rejected
-    with pytest.raises(ValueError, match="Expected molecule is not None"):
+    with pytest.raises(ValueError, match="cannot parse graph SMILES 'unparsable'"):
         physical.row({**valid, "smiles": "unparsable"})
 
 
@@ -163,7 +163,7 @@ def test_writer_streams_groups_masses_and_provenance(
         with parquet.ParquetWriter(output / "graphs.parquet", source.schema) as writer:
             writer.write_table(source.slice(0, 1))
             writer.write_table(source.slice(1, 1))
-        _ = (output / "manifest.json").write_text('{"format_version": 1}\n')
+        (output / "manifest.json").write_text('{"format_version": 1}\n')
 
     monkeypatch.setattr(glacier_data, "prepare_graphs", graphs)
     request, output = tmp_path / "input.parquet", tmp_path / "glacier"

@@ -127,7 +127,6 @@ def exp000() -> TMaxTrainLoop.Config:
     config = TMaxTrainLoop.Config()
     config.study_name = "tmax"
     config.experiment_name = "exp000"
-    # Match the released recipe.
     config.seed = 42
     config.step.model_path = "/models/Qwen3.5-4B"
     config.step.model = qwen35_4b_config()
@@ -148,7 +147,6 @@ def exp000() -> TMaxTrainLoop.Config:
     # One epoch is 128,000 / (8 prompts * 32 samples) = 500 updates.
     config.max_epochs = 1
     config.step.train_budget_steps = 500
-    # Save every 10 updates, retaining the latest 3 and every 50th.
     checkpointer = config.checkpointer
     assert isinstance(checkpointer, Checkpointer.Config)
     checkpointer.save_every = 10
@@ -192,7 +190,6 @@ def exp_smoke() -> TMaxTrainLoop.Config:
     config.dataset.mask_tool_use = False
     config.max_steps = config.step.train_budget_steps = 1
     config.checkpointer = None
-    # The smoke run does not save checkpoints or export a model.
     config.step.export_dir = None
     return config
 

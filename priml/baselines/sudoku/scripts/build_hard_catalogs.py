@@ -589,13 +589,11 @@ def extreme_csv(name: str) -> Path:
 
     """
     path = Path(
-        str(  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
-            hf_hub_download(
-                "sapientinc/sudoku-extreme",
-                name,
-                repo_type="dataset",
-                revision=SOURCE_REVISION,
-            ),
+        hf_hub_download(
+            "sapientinc/sudoku-extreme",
+            name,
+            repo_type="dataset",
+            revision=SOURCE_REVISION,
         ),
     )
     digest = hashlib.sha256(path.read_bytes()).hexdigest()

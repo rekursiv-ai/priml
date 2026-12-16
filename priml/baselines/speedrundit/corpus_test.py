@@ -31,7 +31,7 @@ from priml.baselines.speedrundit.latent_codec import (
 )
 from priml.model.ae.invae import INVAE
 from priml.model.ae.latent_norm import ScaleLatents
-from priml.model.ae.rae import RAE, rae_dinov2_base
+from priml.model.ae.rae import RAE
 from priml.model.ae.vtp import VTP
 
 
@@ -58,7 +58,7 @@ def test_a_file_of_another_dtype_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "latent.npy"
     save_stored(path, stored=torch.zeros(2, dtype=torch.float32))
     with pytest.raises(ValueError, match="the codec stores"):
-        _ = load_stored(path, dtype=torch.float16)
+        load_stored(path, dtype=torch.float16)
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf")])
@@ -74,7 +74,7 @@ def test_non_finite_latents_are_refused_before_publication(
 
 def test_identity_collects_only_encoding_checkpoints() -> None:
     """Raw encoding depends on the encoder, not on decoding or normalization."""
-    identity = autoencoder_identity(rae_dinov2_base(), sample=True)
+    identity = autoencoder_identity(RAE.Config(), sample=True)
     encoding = from_plain(identity["encoding"], dict[str, object])
     assert "decoder" not in encoding
     assert "latent_norm" not in encoding
@@ -121,14 +121,14 @@ def test_interrupted_save_does_not_publish_partial_latent(
 
 def _interrupted_save(stream: BinaryIO, array: object) -> None:
     del array
-    _ = stream.write(b"\x93NUMPY")
+    stream.write(b"\x93NUMPY")
     raise OSError("interrupted")
 
 
 def test_a_matching_receipt_verifies(tmp_path: Path) -> None:
     autoencoder, codec_config = INVAE.Config(), FloatCodec.Config()
     codec = codec_config.make()
-    _ = write_receipt(
+    write_receipt(
         tmp_path,
         autoencoder=autoencoder,
         sample=True,
@@ -149,7 +149,7 @@ def test_a_matching_receipt_verifies(tmp_path: Path) -> None:
 
 def test_every_mismatched_identity_is_named(tmp_path: Path) -> None:
     codec_config = FloatCodec.Config()
-    _ = write_receipt(
+    write_receipt(
         tmp_path,
         autoencoder=INVAE.Config(),
         sample=True,
@@ -229,7 +229,7 @@ def test_a_receipt_of_another_format_is_refused(tmp_path: Path) -> None:
         details={},
     )
     receipt = json_loads(path.read_text(), dict[str, object])
-    _ = path.write_text(json.dumps({**receipt, "format": 1}))
+    path.write_text(json.dumps({**receipt, "format": 1}))
     with pytest.raises(CorpusMismatchError, match="format 1"):
         verify_receipt(
             tmp_path,
@@ -246,7 +246,7 @@ def test_a_lambda_cannot_identify_a_corpus() -> None:
     assert config.encoder is not None
     config.encoder.activation = lambda x: x
     with pytest.raises(ValueError, match="module-level function"):
-        _ = autoencoder_identity(config, sample=True)
+        autoencoder_identity(config, sample=True)
 
 
 def test_concurrent_writers_never_share_a_staging_file(tmp_path: Path) -> None:
@@ -259,12 +259,23 @@ def test_concurrent_writers_never_share_a_staging_file(tmp_path: Path) -> None:
 
 def _write_around(stream: BinaryIO, *, path: Path) -> None:
     write_atomically(path, write=lambda inner: inner.write(b"inner"))
-    _ = stream.write(b"outer")
+    stream.write(b"outer")
+
+
+def test_the_staging_file_is_a_hidden_partial_sibling(tmp_path: Path) -> None:
+    staged: list[str] = []
+    write_atomically(
+        tmp_path / "latent.npy",
+        write=lambda _: staged.extend(entry.name for entry in tmp_path.iterdir()),
+    )
+    [name] = staged
+    assert name.startswith(".latent.npy.")
+    assert name.endswith(".partial")
 
 
 def test_a_fitted_codec_without_its_table_is_refused(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="table"):
-        _ = load_table(tmp_path, codec=ScalarTableCodec.Config().make())
+        load_table(tmp_path, codec=ScalarTableCodec.Config().make())
 
 
 if __name__ == "__main__":

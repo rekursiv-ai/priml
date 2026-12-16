@@ -145,7 +145,7 @@ def test_ensemble_linear_sharded_equals_dense_tp2(warm_pools: WarmPoolGetter) ->
     with tempfile.TemporaryDirectory() as tmp:
         pool(functools.partial(_ensemble_tp_worker, tmp))
         results = {p.name: p.read_text() for p in Path(tmp).iterdir() if p.is_file()}
-    assert results == {"rank_0": "ok", "rank_1": "ok"}, results
+    assert results == {"rank_0": "ok", "rank_1": "ok"}
 
 
 @pytest.mark.network_huggingface
@@ -157,7 +157,7 @@ def test_meta_built_model_materializes_and_shards_tp2(
     with tempfile.TemporaryDirectory() as tmp:
         pool(functools.partial(_meta_tp_worker, tmp))
         results = {p.name: p.read_text() for p in Path(tmp).iterdir() if p.is_file()}
-    assert results == {"rank_0": "ok", "rank_1": "ok"}, results
+    assert results == {"rank_0": "ok", "rank_1": "ok"}
 
 
 class _ColwiseRowwisePair(nn.Module):
@@ -234,8 +234,7 @@ def _meta_tp_worker(result_dir_str: str, mesh: DeviceMesh) -> None:
 
 
 def _swiglu() -> tuple[nn.Module, Tensor]:
-    config = SwiGLU.Config(channels_in=32, shard="colwise")
-    return config.make(), torch.randn(2, 5, 32)
+    return SwiGLU.Config(channels_in=32, shard="colwise").make(), torch.randn(2, 5, 32)
 
 
 def _self_attention() -> tuple[nn.Module, Tensor]:
@@ -287,9 +286,6 @@ def _transformer() -> tuple[nn.Module, Tensor]:
 
 
 def _mla_replicated() -> tuple[nn.Module, Tensor]:
-    # MLA with shard="none": the applier leaves it replicated, so sharded ==
-    # dense holds trivially. The head-parallel style is covered separately in
-    # attention/mla_test.py.
     mla = MultiHeadLatentAttention.Config(channels_in=32, num_heads=4).make()
     return mla, torch.randn(2, 6, 32)
 
@@ -304,8 +300,6 @@ _CASES: Final[dict[str, Callable[[], tuple[nn.Module, Tensor]]]] = {
 }
 
 
-# Control cases that are SUPPOSED to stay replicated (shard="none"); the
-# silent-replication guard must not fire on them.
 # Each ``WorkerPool`` spawn is expensive and repeated spawns in a single process corrupt
 # the multiprocessing forkserver, so all cases share one pool. ``result_dir_str`` is
 # bound via ``functools.partial`` and pickled with the worker, so it survives a
@@ -364,8 +358,9 @@ def _fused_guard_outcome(attn: nn.Module, mesh: DeviceMesh) -> str:
     try:
         apply_tensor_parallel(attn, mesh)
     except RuntimeError as e:
-        ok = "DTensor-compatible attention kernel" in str(e)
-        return "ok" if ok else f"FAIL:{e!r}"
+        return (
+            "ok" if "DTensor-compatible attention kernel" in str(e) else f"FAIL:{e!r}"
+        )
     return "FAIL:no-raise"
 
 
@@ -380,22 +375,18 @@ def _record_fused_kernel_guard(result_dir: Path, rank: int, mesh: DeviceMesh) ->
         target.write_text(f"FAIL:{e!r}")
 
 
-def _run_all_cases(get_pool: WarmPoolGetter) -> dict[str, str]:
-    pool = get_pool({"dp": 1, "tp": 2})
-    with tempfile.TemporaryDirectory() as tmp:
-        pool(functools.partial(_all_cases_worker, tmp))
-        return {p.name: p.read_text() for p in Path(tmp).iterdir() if p.is_file()}
-
-
 @pytest.mark.network_huggingface
 def test_sharded_equals_dense_and_guard_tp2(warm_pools: WarmPoolGetter) -> None:
     """All TP cases produce sharded==dense; the fused-kernel guard fires."""
-    results = _run_all_cases(warm_pools)
-    expected_cases = [*_CASES, "fused_guard"]
-    expected = {
-        f"{case}_rank{rank}": "ok" for case in expected_cases for rank in (0, 1)
+    pool = warm_pools({"dp": 1, "tp": 2})
+    with tempfile.TemporaryDirectory() as tmp:
+        pool(functools.partial(_all_cases_worker, tmp))
+        results = {p.name: p.read_text() for p in Path(tmp).iterdir() if p.is_file()}
+    assert results == {
+        f"{case}_rank{rank}": "ok"
+        for case in [*_CASES, "fused_guard"]
+        for rank in (0, 1)
     }
-    assert results == expected, results
 
 
 if __name__ == "__main__":

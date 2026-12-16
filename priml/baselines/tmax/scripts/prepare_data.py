@@ -412,7 +412,6 @@ def _stage_upstream(directory: Path) -> None:
     try:
         upstream.verify_checkout(directory)
     except FileNotFoundError:
-        directory.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(  # noqa: S603 -- Fixed Git executable and repository URL.
             ["git", "clone", upstream.UPSTREAM_REPO, str(directory)],  # noqa: S607 -- Fixed Git executable.
             check=True,
@@ -478,10 +477,9 @@ def _extract_shard(archive: Path, target: Path) -> None:
         ]
     if len(payloads) != 1:
         raise ValueError(f"Expected one JSONL shard, found {len(payloads)}.")
-    payload = payloads[0]
     # Write to a temporary file so a failed extraction cannot look complete.
     partial = target.with_suffix(".jsonl.partial")
-    partial.write_bytes(payload)
+    partial.write_bytes(payloads[0])
     partial.replace(target)
 
 
@@ -505,12 +503,9 @@ def _zstd_tar(archive: Path) -> Generator[tarfile.TarFile]:
 
 def _verify_sha256(archive: Path) -> None:
     """Check the downloaded archive against its pinned SHA-256 hash."""
-    digest = hashlib.sha256()
-    with archive.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    if digest.hexdigest() != ARCHIVE_SHA256:
-        raise ValueError(f"{archive} is not the pinned archive: {digest.hexdigest()}")
+    digest = _sha256(archive)
+    if digest != ARCHIVE_SHA256:
+        raise ValueError(f"{archive} is not the pinned archive: {digest}")
 
 
 def _write_manifest(

@@ -87,7 +87,7 @@ def prepare_engine_identity(
     if batch_rows <= 0:
         raise ValueError("batch_rows must be positive.")
     destination = validated_output_path(output, protected=[input_path])
-    destination.mkdir(parents=True, exist_ok=False)
+    destination.mkdir(parents=True)
     chemistry = EngineKeyChemistry(version)
     schema = pa.schema([("smiles", pa.string()), ("key", pa.string())])
     count = 0
@@ -107,11 +107,13 @@ def prepare_engine_identity(
                 ),
             )
             count += len(strings)
-    manifest: dict[str, object] = {
-        "format_version": 1,
-        "rdkit": version,
-        "rows": count,
-        "inputs": input_digests([input_path]),
-        "generator": source_digests((_THIS, _THIS.with_name("rdkit_backend.py"))),
-    }
-    write_manifest(destination, manifest)
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "rdkit": version,
+            "rows": count,
+            "inputs": input_digests([input_path]),
+            "generator": source_digests((_THIS, _THIS.with_name("rdkit_backend.py"))),
+        },
+    )

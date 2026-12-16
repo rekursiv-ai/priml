@@ -15,6 +15,7 @@ import torch
 
 from priml.hub import load_torch_hub_distributed
 from priml.model.dinov2 import DinoV2Teacher
+from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
@@ -56,12 +57,25 @@ def test_rank_zero_populates_hub_before_other_ranks(
     assert events == ["load:0", "broadcast:0", "broadcast:1", "load:1"]
 
 
-def test_dino_teacher_requires_patch_aligned_image_size() -> None:
+@pytest.mark.parametrize("image_size", [0, 128, 384])
+def test_dino_teacher_requires_a_multiple_of_256(
+    image_size: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """384 is 16-aligned, but its 224-pixel input yields 16 patches, not 24."""
+
+    def load(repository: str, variant: str, *, skip_validation: bool) -> nn.Module:
+        del repository, variant, skip_validation
+        raise AssertionError("the size check must run before the hub load")
+
+    monkeypatch.setattr("priml.model.dinov2.load_torch_hub_distributed", load)
     config = DinoV2Teacher.Config()
-    config.image_size = 255
-    with pytest.raises(ValueError, match="image_size must be divisible by 16") as error:
+    config.image_size = image_size
+    with pytest.raises(
+        ValueError,
+        match=r"^image_size must be a positive multiple of 256$",
+    ):
         DinoV2Teacher(config)
-    assert str(error.value) == "image_size must be divisible by 16"
 
 
 def test_dino_teacher_repository_is_pinned_to_a_commit() -> None:
@@ -91,7 +105,6 @@ def test_dino_teacher_resizes_position_and_clamps_layers(
     class TinyEncoder(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            # DINO's learned position table is batch-one by production contract.
             # DINO's learned position table is [batch=1, tokens, channels].
             self.pos_embed = nn.Parameter(
                 torch.arange(30, dtype=torch.float32).reshape(1, 10, 3),
@@ -111,8 +124,8 @@ def test_dino_teacher_resizes_position_and_clamps_layers(
             assert return_class_token
             return tuple(
                 (
-                    torch.full((image.shape[0], 4, 3), float(index)),
-                    torch.full((image.shape[0], 3), float(index + 1)),
+                    image.new_full((image.shape[0], 4, 3), float(index)),
+                    image.new_full((image.shape[0], 3), float(index + 1)),
                 )
                 for index in n
             )
@@ -201,6 +214,7 @@ def test_dino_teacher_resizes_position_and_clamps_layers(
     with pytest.raises(ValueError, match="image size"):
         # The invalid square is intentional: the guard compares both axes.
         teacher(torch.zeros(2, 3, 128, 128, dtype=torch.uint8))
+    assert_forward_placed(teacher, torch.zeros(2, 3, 256, 256, dtype=torch.uint8))
 
 
 def test_rank_zero_hub_failure_reaches_other_ranks(

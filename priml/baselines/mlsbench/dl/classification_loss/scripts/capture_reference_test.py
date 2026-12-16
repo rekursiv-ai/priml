@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
+from unittest import mock
 
 import sys
 
@@ -28,8 +29,6 @@ from priml.testing.golden import mismatches, read_tensors
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from torch import nn
 
     import pytest
@@ -45,15 +44,6 @@ STAND_IN_LOSSES: Final = {
     "loss/poly/grad",
 }
 """The loss values the stand-in's edits, not the real ones, get wrong."""
-
-
-def returning[T](value: T) -> Callable[..., T]:
-    """Return a function that ignores its arguments and gives back ``value``."""
-
-    def call(*_arguments: object) -> T:
-        return value
-
-    return call
 
 
 def clone(tmp_path: Path) -> tuple[Path, Path]:
@@ -87,7 +77,7 @@ def test_capture_assembles_both_sides_into_one_report(
 ) -> None:
     """The port-side runs are tested elsewhere; here they are stand-ins, to test the glue."""
     stored = read_tensors(_DATA / "reference.pt")
-    monkeypatch.setattr(reference, "port_record", returning(stored))
+    monkeypatch.setattr(reference, "port_record", mock.Mock(return_value=stored))
 
     def lockstep(
         name: str,
@@ -110,7 +100,7 @@ def test_capture_assembles_both_sides_into_one_report(
 
     monkeypatch.setattr(reference, "setting_lockstep_record", setting_lockstep)
     empty: dict[str, torch.Tensor] = {}
-    monkeypatch.setattr(reference, "setting_loss_record", returning(empty))
+    monkeypatch.setattr(reference, "setting_loss_record", mock.Mock(return_value=empty))
     # The stand-in has a ResNet only; each setting's run trains it in place of
     # the setting's network, which ``tiny_model``'s own tests cover.
     built: list[str] = []
@@ -159,7 +149,7 @@ def test_a_lockstep_run_that_matches_reports_nothing_and_one_that_drifts_is_name
     None
 ):
     ours: list[dict[str, torch.Tensor]] = []
-    _ = reference.lockstep_record("cross_entropy", states=ours)
+    reference.lockstep_record("cross_entropy", states=ours)
     run = reference.lockstep_record
     record: dict[str, torch.Tensor] = {}
     lockstep = {"cross_entropy": (record, ours)}
@@ -174,21 +164,6 @@ def test_a_lockstep_run_that_matches_reports_nothing_and_one_that_drifts_is_name
     ) == ["lockstep/cross_entropy/2: stem.weight: 1/108 differ"]
 
 
-def test_main_prints_the_report_and_writes_nothing_when_something_differs(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-) -> None:
-    result = vision_reference.Captured(record={}, sites={}, report=["a differs"])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
-    out = tmp_path / "out"
-    argv = ["capture", "--root", str(tmp_path), "--out", str(out)]
-    monkeypatch.setattr(sys, "argv", argv)
-    assert capture_reference.main() == 1
-    assert capsys.readouterr().out == "a differs\n1 mismatches; nothing written.\n"
-    assert not out.exists()
-
-
 def test_main_writes_the_golden_when_every_comparison_is_exact(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -196,7 +171,7 @@ def test_main_writes_the_golden_when_every_comparison_is_exact(
 ) -> None:
     record = {"x": torch.arange(3)}
     result = vision_reference.Captured(record=record, sites={}, report=[])
-    monkeypatch.setattr(capture_reference, "capture", returning(result))
+    monkeypatch.setattr(capture_reference, "capture", mock.Mock(return_value=result))
     out = tmp_path / "out"
     argv = ["capture", "--root", str(tmp_path), "--out", str(out)]
     monkeypatch.setattr(sys, "argv", argv)

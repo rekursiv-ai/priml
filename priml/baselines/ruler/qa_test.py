@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
 import json
 
@@ -10,25 +9,18 @@ from treekle import ReadError
 import pytest
 
 from priml.baselines.ruler import qa as qa_module
+from priml.baselines.ruler.common_words_test import Probes, Returns, tokens
 from priml.baselines.ruler.data import PHI3_TEMPLATE, synthetic
-from priml.baselines.ruler.generation import (
-    HfTokenizer,
-    TokenCounter,
-    first_fitting,
-    stream,
-)
+from priml.baselines.ruler.generation import first_fitting, stream
 from priml.baselines.ruler.metrics import string_match_part
 from priml.baselines.ruler.qa import HotpotQa, Qa, Squad
+from priml.baselines.ruler.smoke import SMOKE
 from priml.testing.golden import assert_text_golden, expect_golden_mismatch
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-
-_CWD: Final[Path] = Path(__file__).resolve().parent
-
-SMOKE: Final[Path] = _CWD / "testdata" / "smoke"
+    from pathlib import Path
 
 
 def task(source: Squad.Config | HotpotQa.Config) -> Qa.Config:
@@ -36,36 +28,6 @@ def task(source: Squad.Config | HotpotQa.Config) -> Qa.Config:
     qa = Qa.Config()
     qa.source = source
     return qa
-
-
-def tokens() -> TokenCounter:
-    tokenizer = HfTokenizer.Config()
-    tokenizer.path = SMOKE / "tokenizer" / "tokenizer.json"
-    return tokenizer.make()
-
-
-class Probes:
-    """The smoke tokenizer, recording each count it returns: the search's path."""
-
-    def __init__(self) -> None:
-        self.tokens = tokens()
-        self.counts: list[int] = []
-
-    def count(self, text: str) -> int:
-        """Count ``text``'s tokens and record the count."""
-        self.counts.append(self.tokens.count(text))
-        return self.counts[-1]
-
-
-class Returns:
-    """A stand-in returning one value, whatever it is called with."""
-
-    def __init__(self, value: object) -> None:
-        self.value = value
-
-    def __call__(self, *args: object, **kwargs: object) -> object:
-        del args, kwargs
-        return self.value
 
 
 def rendered(qa: Qa.Config, length: int, *, seed: int = 42) -> str:

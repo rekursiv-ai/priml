@@ -57,14 +57,12 @@ def test_an_example_lists_its_pairs_then_queries_each_key_once() -> None:
     assert bool(((values >= VOCAB // 2) & (values < VOCAB)).all())
     for row in range(EXAMPLES):
         query = inputs[row, 2 * PAIRS :]
-        # Each query's label sits at the query's own position: the next token.
         positions = (labels[row] != -100).nonzero().flatten()
         assert len(positions) == PAIRS
         for position in positions:
             pair = (keys[row] == inputs[row, position]).nonzero().flatten()
             assert torch.equal(labels[row, position].reshape(1), values[row, pair])
         assert torch.equal(query[query != 0].sort().values, keys[row].sort().values)
-        # Every query lands on an even offset of the query region.
         assert bool(((positions - 2 * PAIRS) % 2 == 0).all())
 
 
@@ -134,7 +132,6 @@ def test_each_segment_is_batched_alone_in_order_every_pass() -> None:
     data = tiny_data().make()
     first, second = list(data.train_dataloader()), list(data.train_dataloader())
     sizes = [len(b["media"]) for b in first]
-    # Five examples in twos, then five more: no batch mixes two segments.
     assert sizes == [2, 2, 1, 2, 2, 1]
     assert [b["media"].shape[1] for b in first] == [LENGTH] * 3 + [LENGTH - 2] * 3
     for one, other in zip(first, second, strict=True):

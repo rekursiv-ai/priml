@@ -216,12 +216,10 @@ def test_ensure_builds_tiny_tree_and_sentinel(
     sentinel.write_text("null")
     assert not _params_match(root, {})
     sentinel.write_text(json.dumps(params))
-    # 6 source tasks, each <= 1 + num_aug identifiers, + the blank sentinel.
     n_ids = num_identifiers(root)
     assert 1 < n_ids <= 1 + 6 * 3
     identifiers = json_loads((root / "identifiers.json").read_text(), list[str])
     assert identifiers[0] == "<blank>"
-    # Only the evaluation2 tasks form the test split.
     test_puzzles = json_loads(
         (root / "test_puzzles.json").read_text(),
         dict[str, object],
@@ -353,7 +351,6 @@ def test_crashed_rebuild_invalidates_stale_sentinel(tmp_path: Path) -> None:
     prefix = write_tiny_kaggle_source(tmp_path)
     target = tmp_path / "arc2concept-tiny"
     ensure_arc2_dataset(target=target, num_aug=2, seed=7, input_file_prefix=prefix)
-    # Trigger a params-changing rebuild that fails partway (missing source).
     with pytest.raises(FileNotFoundError):
         ensure_arc2_dataset(
             target=target,

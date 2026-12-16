@@ -58,8 +58,6 @@ def test_working_dir_propagates_through_imagenet_pipelines(tmp_path: Path) -> No
 
     finalized = config.copy_tree().finalize()
 
-    # The dataset and pipeline are transparent scopes; the source owns the
-    # ``/datasets/imagenet`` root, so it resolves beneath the injected base_dir.
     assert finalized.working_dir == tmp_path
     for pipeline in (finalized.train_data_pipeline, finalized.eval_data_pipeline):
         assert isinstance(pipeline, DataPipeline.Config)
@@ -279,7 +277,6 @@ def test_deit_pipeline_configs_pin_augmentation_order_and_outputs() -> None:
     assert train_tensor.dtype is None
     assert eval_tensor.dtype == torch.int64
     assert isinstance(train.processors[-2], MixupCutmix.Config)
-    # Mixes the renamed ``image`` field, not the decoder's ``media_tensor``.
     assert train.processors[-2].field == "image"
     assert isinstance(train.processors[-3], AsTensor.Config)
     assert isinstance(evaluate.processors[-2], AsTensor.Config)
@@ -314,9 +311,7 @@ def test_deit_train_data_pipeline(tmp_path: Path, batch_size: int) -> None:
     image, label = batch["image"], batch["label"]
     assert isinstance(image, Tensor)
     assert isinstance(label, Tensor)
-    # (B, C, F, H, W): an image is one frame, resized to the crop's size.
     assert image.shape == (batch_size, 3, 1, *crop.size)
-    # MixUp with label smoothing emits soft float labels over the classes.
     assert label.shape == (batch_size, 1000)
     assert label.dtype == torch.float32
 

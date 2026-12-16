@@ -24,7 +24,6 @@ import contextlib
 import io
 import sys
 
-from PIL import Image
 from torch import Tensor, nn
 
 import numpy as np
@@ -44,6 +43,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Sequence
     from types import ModuleType
 
+    from PIL import Image
     from torch.utils.data import DataLoader, Dataset
 
 PRISTINE: Final = Path(
@@ -491,8 +491,10 @@ def pipelines(
     ):
         train_set, test_set, _ = script.get_dataset(dataset, "unused", augment=augment)
     with vision_reference.seeded(vision_reference.SEED):
-        train = torch.stack([train_set.transform(_pil(image)) for image in images])
-    test = torch.stack([test_set.transform(_pil(image)) for image in images])
+        train = torch.stack(
+            [train_set.transform(upstream.pil(image)) for image in images],
+        )
+    test = torch.stack([test_set.transform(upstream.pil(image)) for image in images])
     return train, test
 
 
@@ -539,7 +541,7 @@ class Served:
         return len(self.label)
 
     def __getitem__(self, index: int) -> tuple[Tensor, int]:
-        return self.transform(_pil(self.media[index])), int(self.label[index])
+        return self.transform(upstream.pil(self.media[index])), int(self.label[index])
 
 
 class _Splits:
@@ -621,7 +623,7 @@ class _Schedulers:
         self.trace.draws = rng_fingerprint()
         if self.stop:
             raise _Stopped
-        _ = optimizer.register_step_post_hook(_UpdateHook(self.trace, self.models[0]))
+        optimizer.register_step_post_hook(_UpdateHook(self.trace, self.models[0]))
         return scheduler
 
 
@@ -771,8 +773,3 @@ def _recorded(
         upstream.hidden_accelerators(),
     ):
         yield
-
-
-def _pil(image: Tensor) -> Image.Image:
-    """Return a ``(C, H, W)`` uint8 image as PIL holds it: RGB, or ``L`` for one channel."""
-    return Image.fromarray(image.permute(1, 2, 0).squeeze(-1).contiguous().numpy())

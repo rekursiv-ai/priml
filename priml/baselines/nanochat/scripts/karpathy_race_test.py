@@ -20,13 +20,6 @@ from priml.baselines.nanochat.scripts import karpathy_race
 from priml.lib.testing.checks import assert_help_without_docstring
 
 
-class _Flags(Protocol):
-    clone: Path
-    corpus: Path
-    rows: int
-    output: Path | None
-
-
 class _PrepareModule(Protocol):
     DATA_DIR: str
     TOKENIZER_DIR: str
@@ -55,14 +48,14 @@ def test_add_arguments_sets_machine_local_defaults() -> None:
     parser = argparse.ArgumentParser()
     karpathy_race._add_arguments(parser)
 
-    flags = cast(_Flags, parser.parse_args([]))
+    flags = cast(karpathy_race._Flags, parser.parse_args([]))
     assert flags.clone == Path("/opt/scratch/karpathy-autoresearch")
     assert flags.corpus == Path("/opt/scratch/datasets/nanochat")
     assert flags.rows == 32
     assert flags.output is None
 
     flags = cast(
-        _Flags,
+        karpathy_race._Flags,
         parser.parse_args(
             [
                 "--clone",
@@ -170,9 +163,6 @@ def test_main_executes_reference_script_and_reports_summary(
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setitem(sys.modules, "kernels", types.ModuleType("original"))
     output_path = tmp_path / "nested" / "summary.json"
-    if output_path.parent.exists():
-        output_path.unlink(missing_ok=True)
-        output_path.parent.rmdir()
     monkeypatch.setattr(
         sys,
         "argv",
@@ -217,12 +207,6 @@ def test_main_executes_reference_script_and_reports_summary(
     assert "rows/pass: 32 (theirs is 128; 45 GiB on H100)" in output
     assert "vocab:     17" in output
     assert "device:    CPU test" in output
-    assert '"device": "CPU test"' in output
-    assert '"rows_per_pass": 32' in output
-    assert '"steps": 3' in output
-    assert '"training_seconds": 4.5' in output
-    assert '"val_bpb": 1.25' in output
-    assert '"wall_seconds": 3.0' in output
     assert (
         '\nRESULT: {\n  "device": "CPU test",\n  "rows_per_pass": 32,\n  "steps": 3,\n  "training_seconds": 4.5,\n  "val_bpb": 1.25,\n  "wall_seconds": 3.0\n}'
         in output

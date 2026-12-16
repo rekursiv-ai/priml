@@ -16,10 +16,10 @@ if TYPE_CHECKING:
 
 def test_counts_a_sampler_by_api_and_calling_function() -> None:
     with recorded_draws() as counts:
-        _ = torch.randint(0, 5, (2,))
-        _ = torch.randint(0, 5, (2,))
-        _ = torch.rand(1)
-        _ = torch.randperm(3)
+        torch.randint(0, 5, (2,))
+        torch.randint(0, 5, (2,))
+        torch.rand(1)
+        torch.randperm(3)
     me = "vision/draws_test.py:test_counts_a_sampler_by_api_and_calling_function"
     assert counts == {f"randint@{me}": 2, f"rand@{me}": 1, f"randperm@{me}": 1}
 
@@ -39,8 +39,8 @@ def test_counts_a_tensor_method_called_on_an_instance_or_through_the_class() -> 
     tensor = torch.empty(3)
     with recorded_draws() as counts:
         assert tensor.uniform_() is tensor
-        _ = torch.Tensor.normal_(tensor)
-        _ = tensor.random_()
+        torch.Tensor.normal_(tensor)
+        tensor.random_()
     assert sorted(counts.values()) == [1, 1, 1]
     assert sorted(key.split("@")[0] for key in counts) == [
         "normal_",
@@ -80,7 +80,7 @@ def test_the_samplers_are_restored_afterwards() -> None:
 )
 def test_every_torch_sampler_is_counted(draw: Callable[[], object]) -> None:
     with recorded_draws() as counts:
-        _ = draw()
+        draw()
     assert sum(counts.values()) == 1
 
 

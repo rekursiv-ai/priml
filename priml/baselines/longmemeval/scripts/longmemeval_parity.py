@@ -438,7 +438,7 @@ class RecordingNotes:
         return note_reply(request["messages"][0]["content"])
 
 
-class CodePoints:
+class CodePoints(CharEncoding):
     """``CharEncoding`` as a slot."""
 
     class Config(Fig["CodePoints"]):
@@ -446,15 +446,6 @@ class CodePoints:
 
     def __init__(self, config: Config) -> None:
         del config
-        self.encoding = CharEncoding()
-
-    def encode(self, text: str, *, allowed_special: set[str]) -> list[int]:
-        """Return each character's code point."""
-        return self.encoding.encode(text, allowed_special=allowed_special)
-
-    def decode(self, tokens: list[int]) -> str:
-        """Return the characters of the code points."""
-        return self.encoding.decode(tokens)
 
 
 def reader_prompt(setting: PromptSetting) -> ReaderPrompt:

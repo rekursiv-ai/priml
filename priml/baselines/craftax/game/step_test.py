@@ -116,7 +116,6 @@ def _step(batch: step.Batch, pool: np.ndarray, action: int) -> None:
 def test_reset_draws_the_pool_world_from_the_seeded_stream() -> None:
     pool = small_worlds(4)
     batch = _batch(3, pool)
-    # Env i seeds rand_r with i and draws once for its world.
     worlds: list[int] = []
     for i in range(3):
         rng = np.array([i], dtype=np.uint32)
@@ -178,7 +177,6 @@ def test_a_strength_level_up_spends_one_point_on_one_level() -> None:
     _step(batch, pool, Action.LEVEL_UP_STRENGTH)
     assert (state.player_strength, state.player_xp) == (2, 0)
     assert (state.player_dexterity, state.player_intelligence) == (1, 1)
-    # Spent: a second level-up has no point to spend.
     _step(batch, pool, Action.LEVEL_UP_STRENGTH)
     assert state.player_strength == 2
 
@@ -216,7 +214,6 @@ def test_a_kill_feeds_the_player_only_when_the_creature_is_passive(
     assert creatures.mask[0] == 0
     assert state.mob_bits[0, row] == 0
     assert state.achievements[achievement] == 1
-    # The tick after the kill adds its one point of hunger.
     assert (state.player_food, state.player_hunger) == (food, hunger)
     assert state.monsters_killed[0] == 10 + (mob_class == MobType.MELEE)
 
@@ -253,8 +250,6 @@ def test_sleeping_ticks_until_the_player_wakes() -> None:
     state = env_state(batch.states, 0)
     _drowsy(state)
     _step(batch, pool, Action.SLEEP)
-    # The second tick lowers fatigue past -10 and restores a point of energy;
-    # with energy back at the cap the player wakes on the third, in one step.
     assert state.is_sleeping == 0
     assert state.player_energy == 9
     assert state.timestep == 3
@@ -272,7 +267,6 @@ def test_without_the_sleep_collapse_each_tick_is_a_step() -> None:
         assert env_state(ticking.states, 0).is_sleeping == 1
         assert env_state(ticking.states, 0).timestep == timestep
         assert env_stats(ticking.stats, 0).last_ticks == 1
-        # Asleep, the mask offers only the no-op every action plays as.
         assert ticking.masks[0, :].tolist() == [1] + [0] * (ATN_DIM - 1)
 
 
@@ -321,7 +315,6 @@ def test_achievement_bits_pack_every_flag_and_score_reads_both_words() -> None:
     low, high = step.achievement_bits_numba(state)
     assert int(low) == (1 << 0) | (1 << 1) | (1 << 63)
     assert int(high) == (1 << 0) | (1 << 2)
-    # A flag unlocked past bit 63 is paid, and one already set before is not.
     state.achievements[65] = 1
     assert _score(state, stats, low, high) == ACHIEVEMENT_REWARD_MAP[65]
     low, high = step.achievement_bits_numba(state)
@@ -350,7 +343,6 @@ def test_play_leaves_the_ended_world_for_restart_to_replace() -> None:
     assert done
     assert reward == -1.0
     assert env_stats(batch.stats, 0).log.n == 1.0
-    # The terminal world is still there: dead, one tick on.
     assert env_state(states, 0).player_health <= 0.0
     assert env_state(states, 0).timestep == 1
     drawn = rng.copy()
@@ -368,7 +360,6 @@ def test_the_original_reward_pays_a_tenth_per_health_point_and_no_death_penalty(
     _dying(batch)
     _step(batch, pool, Action.NOOP)
     assert batch.terminals[0] == 1.0
-    # Health 0.5 -> 0 (the clamp), times 0.1 in float32: the default reward pays -1 instead.
     assert batch.rewards[0] == (np.float32(0.0) - np.float32(0.5)) * np.float32(0.1)
     batch = _batch(1, pool, step.Rules(original_reward=True))
     _put_ahead(env_state(batch.states, 0), BlockType.TREE)
@@ -402,7 +393,6 @@ def test_armour_gained_pays_under_the_default_reward_only() -> None:
 def test_without_the_action_mask_every_action_is_offered() -> None:
     pool = small_worlds(1)
     masked = _batch(1, pool)
-    # Nothing to craft or place: the mask leaves most actions out.
     assert not masked.masks.all()
     batch = _batch(1, pool, step.Rules(action_mask=False))
     assert batch.masks.all()
@@ -441,7 +431,6 @@ def test_fresh_worlds_are_generated_from_the_environment_stream(
     template = new_states(1)
     batch = _batch(3, template, step.Rules(fresh_worlds=True))
     marked = small_worlds(MAP_SIZE)
-    # Environment i's stream starts at seed i, whose first draw marks world i.
     for i in range(3):
         drawn = np.array([i], dtype=np.uint32)
         world = rand_r_numba(drawn) % MAP_SIZE
@@ -470,7 +459,6 @@ def test_the_symbolic_rule_writes_original_craftaxs_one_hot_view() -> None:
     compute_observations_numba(state, packed, mask)
     assert batch.observations[0:1].tobytes() == symbolic.tobytes()
     assert batch.masks[0:1].tobytes() == mask.tobytes()
-    # The 843 packed floats would be a different row: block ids, not one-hots.
     assert batch.observations[0:1, :OBS_SIZE].tobytes() != packed.tobytes()
 
 
@@ -490,7 +478,6 @@ def test_a_stall_ends_the_episode_on_its_limit_step_as_a_terminal() -> None:
     for count in (1, 2, 3):
         _noop_alive(batch, pool)
         assert batch.terminals[0] == (1.0 if count == 3 else 0.0)
-    # An ordinary end: no death penalty, logged, and the next episode capped anew.
     assert batch.rewards[0] == 0.0
     assert env_stats(batch.stats, 0).log.n == 1.0
     assert env_stats(batch.stats, 0).log.episode_length == 3.0
@@ -527,7 +514,6 @@ def test_the_escape_draw_comes_from_its_own_stream(permille: int, limit: int) ->
         assert training_stats(capped.stats, i).stall_limit == limit
     assert capped.states.tobytes() == plain.states.tobytes()
     assert capped.rngs.tolist() == plain.rngs.tolist()
-    # A limit of 1 ends a capped episode on its first step, from its reset world.
     _step(capped, pool, Action.NOOP)
     assert capped.terminals.tolist() == [float(limit)] * 2
 
@@ -543,7 +529,6 @@ def test_the_previous_action_follows_the_packed_view_and_no_action_starts_episod
     _dying(plain)
     for batch in (marked, plain):
         _step(batch, pool, Action.UP)
-    # Environment 0 died, so its observation starts a new episode.
     assert marked.terminals.tolist() == [1.0, 0.0]
     assert marked.observations[:, OBS_SIZE].tolist() == [NO_ACTION, Action.UP]
     assert np.array_equal(marked.observations[:, :OBS_SIZE], plain.observations)
@@ -656,8 +641,6 @@ def test_the_stats_record_starts_without_an_undefined_event() -> None:
 
 
 def test_a_reset_starts_the_step_count_and_the_undefined_event_record_afresh() -> None:
-    # first_undefined_step counts steps since the reset: a record kept across
-    # it would name a step of the old run and hide the new run's first event.
     pool = small_worlds(1)
     batch = _batch(1, pool)
     _step(batch, pool, Action.NOOP)

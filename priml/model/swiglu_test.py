@@ -125,7 +125,7 @@ def test_an_activation_module_traces_and_follows_its_input_device(
     config.act = function
     value = torch.randn(2, 3, 4, requires_grad=True)
     assert cost(config, value).params == 0
-    assert_forward_placed(config.copy_tree().finalize().make(), value)
+    assert_forward_placed(config.make(), value)
 
 
 def test_elu_keeps_native_values() -> None:
@@ -134,10 +134,7 @@ def test_elu_keeps_native_values() -> None:
 
 
 def test_activation_round_trips_as_an_imported_function() -> None:
-    encoded = to_plain(silu)
-    decoded = from_plain(encoded, object, allow_imports=True)
-
-    assert decoded is silu
+    assert from_plain(to_plain(silu), object, allow_imports=True) is silu
 
 
 def test_projection_slots_infer_each_boundary_and_middle_width() -> None:
@@ -187,13 +184,19 @@ def test_only_channel_boundaries_are_positional(
 
 
 def test_swiglu_config_pprint() -> None:
-    config = SwiGLU.Config(channels_in=4, channels_hidden=4)
-    assert_pprint_golden(test_file=__file__, name="swiglu", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="swiglu",
+        config=SwiGLU.Config(channels_in=4, channels_hidden=4),
+    )
 
 
 def test_swiglu_relu_squared_config_pprint() -> None:
-    config = SwiGLUReluSquared.Config(channels_in=4, channels_hidden=4)
-    assert_pprint_golden(test_file=__file__, name="swiglu_relu_squared", config=config)
+    assert_pprint_golden(
+        test_file=__file__,
+        name="swiglu_relu_squared",
+        config=SwiGLUReluSquared.Config(channels_in=4, channels_hidden=4),
+    )
 
 
 def test_swiglu_bfb() -> None:
@@ -234,7 +237,6 @@ def test_ffn_no_gate() -> None:
 
 def test_ffn_custom_hidden() -> None:
     m = SwiGLU.Config(channels_in=64, channels_hidden=128).make()
-    # up_proj is fused: 2*128 when gated.
     assert m.up_proj.out_features == 256
 
 
@@ -334,11 +336,8 @@ def test_swiglu_sequence_mixer_can_change_hidden_width() -> None:
 
 
 def test_ffn_channels_infer() -> None:
-    cfg = SwiGLU.Config(channels_in=64).finalize()
-    assert cfg.channels_out == 64
-
-    cfg2 = SwiGLU.Config(channels_out=32).finalize()
-    assert cfg2.channels_in == 32
+    assert SwiGLU.Config(channels_in=64).finalize().channels_out == 64
+    assert SwiGLU.Config(channels_out=32).finalize().channels_in == 32
 
 
 def test_ffn_depth_scales_up_proj_init() -> None:
@@ -366,9 +365,8 @@ def test_ffn_depth_scales_up_proj_init() -> None:
     assert deep.up_proj.depth_index == ((3, 4),)
     assert deep.down_proj.depth_index == ((3, 4),)
     assert deep.depth_index == ((3, 4),)
-    # depth_index=((3, 4),) scales kaiming by 1/sqrt(4)=0.5 vs unscaled depth_index=().
     ratio = deep.up_proj.weight.std().item() / shallow.up_proj.weight.std().item()
-    assert abs(ratio - 0.5) < 0.05, f"ratio={ratio:.3f}"
+    assert abs(ratio - 0.5) < 0.05
 
 
 def test_ffn_reset() -> None:
@@ -485,7 +483,7 @@ def test_gate_norm_width_reset_and_forward_contract() -> None:
         norm=RMSNorm.Config(elementwise_affine=True),
         init_weight_out=nn.init.ones_,
     )
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalized()
     assert isinstance(finalized.norm, RMSNorm.Config)
     assert finalized.norm.channels_in == 6
 
@@ -728,7 +726,7 @@ def test_new_default_expansion(
     config.gate = gate
     config.expansion = expansion
     config.round_to = 1
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalize()
     expected = (8 / 3 if gate else 4) if expansion == -1 else expansion
     assert finalized.expansion == expected
     assert finalized.channels_hidden == int(3 * expected)
@@ -739,7 +737,7 @@ def test_new_default_initializers(config_type: type[SwiGLU.Config]) -> None:
     config = config_type()
     config.channels_in = 3
     config.pprint(hide_default_values=False)
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalize()
     assert finalized.init_weight is unit_fan_in_uniform
     assert finalized.init_weight_out is nn.init.zeros_
 
@@ -748,7 +746,7 @@ def test_new_default_initializers(config_type: type[SwiGLU.Config]) -> None:
 def test_new_default_rounded_width(config_type: type[SwiGLU.Config]) -> None:
     config = config_type()
     config.channels_in = 3
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalized()
     assert finalized.round_to == 256
     assert finalized.channels_hidden == 256
     assert config.make().channels_hidden == 256
@@ -861,7 +859,7 @@ def test_swiglu_traces_and_follows_its_input_device(
     config: SwiGLU.Config,
     shape: tuple[int, ...],
 ) -> None:
-    module = config.copy_tree().finalize().make()
+    module = config.make()
     tokens = torch.randn(*shape, requires_grad=True)
     assert cost(config, tokens).params == sum(p.numel() for p in module.parameters())
     assert_forward_placed(module, tokens)
@@ -894,7 +892,7 @@ def test_finalize_sizes_a_middle_that_derives_no_width_of_its_own() -> None:
     config.channels_in = 3
     config.channels_hidden = 4
     config.middle = FixedWidth.Config()
-    finalized = config.copy_tree().finalize()
+    finalized = config.finalize()
     assert isinstance(finalized.middle, FixedWidth.Config)
     assert (finalized.middle.channels_in, finalized.middle.channels_out) == (4, 4)
 

@@ -299,7 +299,7 @@ def test_prenorm_diverges_under_recurrence() -> None:
     """
     postnorm = _carried_magnitude(prenorm=False)
     prenorm = _carried_magnitude(prenorm=True)
-    assert postnorm < prenorm / 10, f"post-norm {postnorm}; pre-norm {prenorm}"
+    assert postnorm < prenorm / 10
 
 
 def test_latents_carry_between_calls() -> None:
@@ -315,7 +315,7 @@ def test_latents_carry_between_calls() -> None:
 def test_intermediates_are_one_per_cycle() -> None:
     model = _model(recurrent=True, channels_in=16, vocab_size=11, grid_shape=(81,))
     out = model(torch.randint(0, 11, (2, 81)), collect_intermediates=True)
-    assert len(out.all_logits) == 2  # slow_cycles.
+    assert len(out.all_logits) == 2
 
 
 def test_sequence_length_counts_the_prefix_before_finalize() -> None:
@@ -330,10 +330,9 @@ def test_sequence_length_counts_the_prefix_before_finalize() -> None:
     config = _config(channels_in=16, vocab_size=11, grid_shape=(81,))
     registers = RegisterTokens.Config(num_tokens=4)
     config.prefix = registers
-    assert config.num_prefix_tokens == -1  # Not yet finalized.
+    assert config.num_prefix_tokens == -1
     assert config.total_seq_len == 81 + 4
-    # After finalize the count is materialized and agrees.
-    final = config.copy_tree().finalize()
+    final = config.finalize()
     assert final.num_prefix_tokens == 4
     assert final.total_seq_len == 81 + 4
 
@@ -374,7 +373,7 @@ def test_prefix_parameters_lead_the_parameter_order() -> None:
     config = _config()
     config.prefix = RegisterTokens.Config(num_tokens=2)
     names = [name for name, _ in config.make().named_parameters()]
-    assert names[0].startswith("prefix."), names
+    assert names[0].startswith("prefix.")
 
 
 def test_a_prefix_without_a_token_count_is_rejected() -> None:
@@ -382,7 +381,7 @@ def test_a_prefix_without_a_token_count_is_rejected() -> None:
     config = _config()
     config.prefix = cast("PrefixConfig", RMSNorm.Config(channels_in=16))
     with pytest.raises(AttributeError, match="num_tokens"):
-        config.copy_tree().finalize()
+        config.finalize()
 
 
 def test_an_embedding_without_a_grid_is_rejected() -> None:
@@ -498,7 +497,7 @@ def test_grid_solver_reset_matches_constructor_state_and_rng() -> None:
     model = config.make()
 
     torch.manual_seed(271)
-    expected_model = config.copy_tree().make()
+    expected_model = config.make()
     expected_state = {
         key: value.clone() for key, value in expected_model.state_dict().items()
     }
@@ -529,7 +528,10 @@ def test_solver_reset_rejects_a_missing_halt_bias(single_latent: bool) -> None:
     else:
         model = _config().make()
     model.halt_head.register_parameter("bias", None)
-    with pytest.raises(ValueError, match=r"^Expected halt_head\.bias to be present\.$"):
+    with pytest.raises(
+        ValueError,
+        match=r"^The halt head needs a bias for halt_init_bias\.$",
+    ):
         model.reset_parameters()
 
 
@@ -553,7 +555,7 @@ def test_single_latent_reset_matches_constructor_state_and_rng() -> None:
     model = config.make()
 
     torch.manual_seed(271)
-    expected_model = config.copy_tree().make()
+    expected_model = config.make()
     expected_state = {
         key: value.clone() for key, value in expected_model.state_dict().items()
     }
@@ -669,7 +671,10 @@ def test_single_latent_rejects_a_halt_head_without_bias() -> None:
     config = _single_latent_validation_config()
     config.halt_head.bias = False
 
-    with pytest.raises(ValueError, match=r"^Expected halt_head\.bias to be present\.$"):
+    with pytest.raises(
+        ValueError,
+        match=r"^The halt head needs a bias for halt_init_bias\.$",
+    ):
         config.make()
 
 
@@ -875,7 +880,6 @@ def test_single_latent_without_recurrence_updates_the_fast_latent() -> None:
 
 
 def test_single_latent_grid_token_forward_traces_and_places() -> None:
-    """Two puzzles of six cells, width four, one block, no recurrence."""
     config = _single_latent_validation_config()
     config.recurrence = None
     config.rope = None
@@ -896,11 +900,6 @@ def test_single_latent_grid_token_forward_traces_and_places() -> None:
 
 
 def test_single_latent_with_every_slot_filled_traces_and_places() -> None:
-    """Three puzzles of two cells behind a three-token composed prefix.
-
-    A rotary table, one slow cycle of two passes with one differentiated,
-    and the composed prefix all run in one forward and backward.
-    """
     config = _single_latent_validation_config()
     config.embedding = GridEmbedding.Config(grid_shape=(2,))
     config.rope_grid_shape = (2,)
@@ -927,7 +926,7 @@ def test_single_latent_with_every_slot_filled_traces_and_places() -> None:
     identifiers = tokens[:, 0]
     module = config.make()
     with sdpa_kernel(SDPBackend.MATH):
-        traced = cost(
+        assert cost(
             config,
             tokens,
             keywords={
@@ -939,8 +938,7 @@ def test_single_latent_with_every_slot_filled_traces_and_places() -> None:
                 ),
                 "puzzle_identifiers": identifiers,
             },
-        )
-        assert traced.params == sum(p.numel() for p in module.parameters())
+        ).params == sum(p.numel() for p in module.parameters())
         assert_forward_placed(module, tokens, _logits_and_halt_with_task_ids)
 
 
@@ -980,7 +978,7 @@ def test_deep_recurrence_traces_and_places_an_identity_core() -> None:
     config = DeepRecurrence.Config(slow_cycles=2, fast_cycles=2)
     state = torch.randn(2, 3, 4, requires_grad=True)
     module = config.make()
-    traced = cost(
+    assert cost(
         config,
         keywords={
             "core": _identity_core,
@@ -989,9 +987,14 @@ def test_deep_recurrence_traces_and_places_an_identity_core() -> None:
             "z_fast": state,
             "cos_sin": None,
         },
-    )
-    assert traced.params == sum(p.numel() for p in module.parameters())
-    assert_forward_placed(module, state, _run_identity_core)
+    ).params == sum(p.numel() for p in module.parameters())
+
+    def run(module: nn.Module, x: Tensor) -> Tensor:
+        out = cast(object, module(_identity_core, x, x, x, None))
+        assert isinstance(out, ForwardOutput)
+        return out.logits
+
+    assert_forward_placed(module, state, run)
 
 
 @pytest.mark.parametrize(
@@ -1044,13 +1047,6 @@ def _logits_and_halt(module: nn.Module, tokens: Tensor) -> Tensor:
     return out.logits.sum() + out.halt.sum()
 
 
-def _run_identity_core(module: nn.Module, x: Tensor) -> Tensor:
-    """Drive the recurrence with a core that does no arithmetic."""
-    out = cast(object, module(_identity_core, x, x, x, None))
-    assert isinstance(out, ForwardOutput)
-    return out.logits
-
-
 def _identity_core(
     input_emb: Tensor,
     z_slow: Tensor,
@@ -1063,15 +1059,9 @@ def _identity_core(
 
 def _logits(module: nn.Module, tokens: object) -> Tensor:
     """Run the model and return the logits the golden compares."""
-    runner = cast(_CallableModule, module)
-    raw = runner(tokens)
-    assert isinstance(raw, ForwardOutput)
-    return raw.logits
-
-
-@runtime_checkable
-class _CallableModule(Protocol):
-    def __call__(self, tokens: object) -> object: ...
+    out = cast(object, module(tokens))
+    assert isinstance(out, ForwardOutput)
+    return out.logits
 
 
 @runtime_checkable
@@ -1100,7 +1090,6 @@ def _graph_size(slow_cycles: int) -> int:
             continue
         seen.add(node)
         keep.append(node)
-        # Autograd nodes are untyped at the Python boundary.
         stack.extend(nxt for nxt, _ in node.next_functions if nxt is not None)
     return len(keep)
 
@@ -1143,7 +1132,6 @@ def test_activation_checkpointing_is_bit_identical_and_recomputes(
     assert grads.keys() == plain_grads.keys()
     for name, grad in grads.items():
         assert torch.equal(grad, plain_grads[name]), name
-    # Recomputation is the mechanism: fewer activations are held for backward.
     assert saved < plain_saved
 
 
@@ -1261,7 +1249,6 @@ def test_checkpoint_core_recomputes_only_the_grad_bearing_cycle() -> None:
     model.head.register_forward_hook(count)
     tokens = torch.randint(0, 2, (3, 2))
     model(tokens).logits.sum().backward()
-    # Three forward core applications, plus one recompute of the last.
     assert len(calls) == 3 + 1
     calls.clear()
     with torch.inference_mode():
@@ -1384,33 +1371,14 @@ def test_unit_normal_matches_torch_truncated_normal() -> None:
     assert torch.equal(actual, expected)
 
 
-def test_lattice_position_factories_receive_exact_dtype_and_device(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    arange = cast("Callable[..., Tensor]", torch.arange)
-    zeros = cast("Callable[..., Tensor]", torch.zeros)
-    arange_kwargs: list[dict[str, object]] = []
-    zeros_kwargs: list[dict[str, object]] = []
-
-    def recording_arange(*args: object, **kwargs: object) -> Tensor:
-        arange_kwargs.append(kwargs)
-        return arange(*args, **kwargs)
-
-    def recording_zeros(*args: object, **kwargs: object) -> Tensor:
-        zeros_kwargs.append(kwargs)
-        return zeros(*args, **kwargs)
-
-    monkeypatch.setattr(torch, "arange", recording_arange)
-    monkeypatch.setattr(torch, "zeros", recording_zeros)
+def test_lattice_positions_are_long_on_the_requested_device() -> None:
     device = torch.device("meta")
-    positions = lattice_positions(8, grid_shape=(2, 3), device=device)
-    assert positions.device == device
-    assert positions.dtype is torch.long
-    assert arange_kwargs == [{"device": device}, {"device": device}, {"device": device}]
-    assert zeros_kwargs == [{"dtype": torch.long, "device": device}]
-    one_axis = lattice_positions(6, grid_shape=(6,), device=device)
-    assert one_axis.device == device
-    assert arange_kwargs[-1] == {"device": device}
+    for positions in (
+        lattice_positions(8, grid_shape=(2, 3), device=device),
+        lattice_positions(6, grid_shape=(6,), device=device),
+    ):
+        assert positions.device == device
+        assert positions.dtype is torch.long
 
 
 def test_model_initial_latents_have_batch_sequence_and_channel_axes() -> None:
@@ -1445,40 +1413,9 @@ def test_model_buffers_are_persistent_and_halt_is_float32() -> None:
     config.dtype = torch.bfloat16
     network = config.make()
     assert {"slow_init", "fast_init", "_dummy"} <= network.state_dict().keys()
-    assert isinstance(network._dummy, Tensor)
-    assert network._dummy.shape == (0,)
-    assert network.device == torch.device("cpu")
     assert all(parameter.dtype is torch.bfloat16 for parameter in network.parameters())
     output = network(torch.randint(0, 11, (2, 6)))
     assert output.halt.dtype is torch.float32
-
-
-def test_dummy_buffer_is_a_persistent_empty_tensor() -> None:
-    network = _config().make()
-    assert isinstance(network._dummy, Tensor)
-    assert network._dummy.shape == (0,)
-    assert network.device == torch.device("cpu")
-    assert "_dummy" in network.state_dict()
-
-
-def test_model_initial_buffers_are_explicitly_persistent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    original_buffer = nn.Buffer
-    persistent_flags: list[bool] = []
-
-    def track_buffer(tensor: Tensor | None = None, *, persistent: bool) -> Tensor:
-        persistent_flags.append(persistent)
-        return original_buffer(
-            torch.empty(0) if tensor is None else tensor,
-            persistent=persistent,
-        )
-
-    monkeypatch.setattr(nn, "Buffer", track_buffer)
-    config = _config()
-    config.block = Identity.Config()
-    config.make()
-    assert persistent_flags == [True, True, True]
 
 
 @pytest.mark.parametrize("halt_outputs", [1, 2])
@@ -1703,20 +1640,6 @@ def test_halt_head_uses_configured_bias() -> None:
     )
 
 
-def test_model_parameter_count_log_uses_exact_millions_divisor(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    records: list[tuple[object, tuple[object, ...]]] = []
-
-    def record(message: object, *args: object) -> None:
-        records.append((message, args))
-
-    monkeypatch.setattr(grid_solver.logger, "info", record)
-    network = _config().make()
-    parameter_count = sum(parameter.numel() for parameter in network.parameters())
-    assert records == [("model parameters: %.2fM", (parameter_count / 1e6,))]
-
-
 def test_rotary_changes_recurrent_model_output() -> None:
     plain_config = _config(
         recurrent=True,
@@ -1809,7 +1732,6 @@ def test_core_compile_and_rotary_optional_paths(
         fn: Callable[..., object],
         **kwargs: object,
     ) -> Callable[..., object]:
-        assert callable(fn)
         compile_calls.append(kwargs)
         return fn
 

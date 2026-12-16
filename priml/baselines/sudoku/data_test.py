@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 import json
 
 from torch import Tensor
-from treekle import from_plain
 
 import numpy as np
 import pytest
@@ -35,9 +35,8 @@ def dataset_dir(tmp_path: Path) -> Path:
         directory.mkdir()
         copies = 2
         rows = puzzles * copies
-        # Token 1 is the empty cell; 2..10 are digits, so a row of 2s is valid.
         inputs = np.full((rows, 81), 2, dtype=np.int64)
-        inputs[:, 0] = np.arange(rows) % 9 + 2  # `make` rows distinguishable.
+        inputs[:, 0] = np.arange(rows) % 9 + 2
         np.save(directory / "all__inputs.npy", inputs)
         np.save(directory / "all__labels.npy", inputs)
         np.save(
@@ -66,7 +65,6 @@ def test_batches_are_always_full_width(dataset_dir: Path) -> None:
     data = _data(dataset_dir, augment=False)
     batches = list(data.train_dataloader())
     assert all(b["media"].shape == (4, 81) for b in batches)
-    # 6 rows at batch 4: one full batch, one half batch padded up.
     assert [b["valid_count"] for b in batches] == [4, 2]
     tail = batches[-1]
     assert bool((tail["media"][2:] == 0).all())
@@ -74,9 +72,9 @@ def test_batches_are_always_full_width(dataset_dir: Path) -> None:
     assert sorted(
         row
         for batch in batches
-        for row in from_plain(
+        for row in cast(
+            Sequence[int],
             batch["media"][: batch["valid_count"], 0].tolist(),
-            list[int],
         )
     ) == list(range(2, 8))
     assert torch.equal(tail["media"][:2], tail["label"][:2])
@@ -360,13 +358,12 @@ def test_augmentation_uses_the_dataset_spec() -> None:
     )
     assert actual.shape == (2, 16)
     assert torch.equal(actual, labels)
-    assert set(from_plain(actual.flatten().tolist(), list[int])) == {2, 3, 4, 5}
+    assert set(cast(Sequence[int], actual.flatten().tolist())) == {2, 3, 4, 5}
 
 
 def test_augmentation_moves_the_label_with_the_input() -> None:
     """A transformed puzzle must keep a correct solution, or it teaches noise."""
     torch.manual_seed(0)
-    # A solved grid: input equals label, so the invariant is checkable directly.
     grid = torch.arange(162).reshape(2, 81) % 9 + 2
     inputs, labels = augment_sudoku(grid, grid.clone(), spec=SudokuSpec())
     assert torch.equal(inputs, labels)
@@ -398,10 +395,10 @@ def test_sudoku_augmentation_uses_all_dihedral_transforms() -> None:
 def test_augmentation_preserves_empties_and_padding() -> None:
     """Tokens 0 and 1 are not digits and must survive relabeling."""
     torch.manual_seed(0)
-    grid = torch.full((2, 81), 1, dtype=torch.long)  # Every cell empty.
-    grid[:, :5] = 0  # Padding.
+    grid = torch.full((2, 81), 1, dtype=torch.long)
+    grid[:, :5] = 0
     inputs, _ = augment_sudoku(grid, grid.clone(), spec=SudokuSpec())
-    assert set(from_plain(inputs.flatten().tolist(), list[int])) <= {0, 1}
+    assert set(cast(Sequence[int], inputs.flatten().tolist())) <= {0, 1}
 
 
 def test_augmentation_is_seedable() -> None:
@@ -471,9 +468,9 @@ def test_num_puzzles_keeps_a_prefix_of_whole_puzzles(dataset_dir: Path) -> None:
     assert sorted(
         value
         for batch in train_batches
-        for value in from_plain(
+        for value in cast(
+            Sequence[int],
             batch["media"][: batch["valid_count"], 0].tolist(),
-            list[int],
         )
     ) == [2, 3]
 
@@ -503,7 +500,6 @@ def test_prepared_data_must_match_the_spec(
     monkeypatch.setattr(data, "get_device", placed.append)
     with pytest.raises(ValueError, match="does not match") as error:
         sudoku.train_dataloader()
-    # The split is rejected before any of it is copied to the device.
     assert placed == []
     expected_message = (
         "Prepared vocabulary does not match dataset spec."
@@ -634,7 +630,7 @@ def test_epoch_order_reads_the_bounds_without_a_per_puzzle_sync(
     train._order(0)
     assert synced == []
     test._order(0)
-    assert len(synced) == 2  # Only the first and last bound.
+    assert len(synced) == 2
 
 
 def test_missing_data_names_the_preparer(tmp_path: Path) -> None:

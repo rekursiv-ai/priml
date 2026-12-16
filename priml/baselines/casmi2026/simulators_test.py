@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final, cast, override
 from unittest import mock
@@ -13,7 +15,9 @@ import warnings
 from configgle import traverse
 from pyarrow import Table, parquet
 from torch import Tensor, nn
-from treekle import from_plain, json_dumps
+from torch._subclasses.fake_tensor import FakeTensor
+from torch.utils._python_dispatch import TorchDispatchMode
+from treekle import json_dumps
 
 import numpy as np
 import pyarrow as pa
@@ -26,6 +30,7 @@ from priml.baselines.casmi2026.isolated import (
     GLACIER_ROOT_DIR,
     ICE_ROOT_DIR,
     IDENTITY_RDKIT,
+    SIMULATOR_ELECTRON_MASS,
     SIMULATOR_RDKIT,
     SIMULATOR_SYMBOLS,
 )
@@ -63,7 +68,6 @@ from priml.baselines.casmi2026.simulators import (
     SumReduction,
     _assemble,
     _components,
-    _ids,
     _prefix,
     collision_energy,
     condition_ids,
@@ -92,9 +96,10 @@ from priml.baselines.casmi2026.simulators import (
 )
 from priml.baselines.casmi2026.testing import set_heads
 from priml.model.attention.attention import Attention
-from priml.model.ggnn import GraphBatch
+from priml.model.ggnn import GraphBatch, count_edge_types
 from priml.model.special import Dropout
 from priml.testing.bfb import host_agnostic_numerics
+from priml.testing.devices import UncheckedPlacementError, fake_accelerator
 from priml.testing.golden import mismatches
 from priml.train.budget import WallBudget
 
@@ -102,6 +107,8 @@ from priml.train.budget import WallBudget
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
+
+    from torch._ops import OpOverload
 
     from priml.baselines.casmi2026.custom_types import (
         IceRow,
@@ -157,10 +164,10 @@ def test_staged_decisions_and_canonical_cache_need_no_chemistry_runtime(
         )
     for index in (-1, 16):
         with pytest.raises(IndexError) as error:
-            _ = table.row(index)
+            table.row(index)
         assert error.value.args == (index,)
     with pytest.raises(KeyError, match="unstaged"):
-        _ = table.ice("unstaged")
+        table.ice("unstaged")
     _write(tmp_path, [*rows, {**rows[0], "glacier_canonical": "later"}])
     assert SimulatorAdmissionTable(tmp_path).for_smiles("CCO") == rows[0]
     _write(tmp_path, [])
@@ -182,15 +189,15 @@ def test_admission_reader_rejects_inconsistent_versions_and_decisions(
     for invalid in invalid_rows:
         _write(tmp_path, [invalid])
         with pytest.raises(ValueError, match="admission decision"):
-            _ = SimulatorAdmissionTable(tmp_path)
+            SimulatorAdmissionTable(tmp_path)
     for header in (
         {"format_version": 2, "rdkit": SIMULATOR_RDKIT},
         {"format_version": 1, "rdkit": IDENTITY_RDKIT},
     ):
         _write(tmp_path, rows)
-        _ = (tmp_path / "manifest.json").write_text(json_dumps(header))
+        (tmp_path / "manifest.json").write_text(json_dumps(header))
         with pytest.raises(ValueError, match=r"format 1 and RDKit 2025\.03\.6"):
-            _ = SimulatorAdmissionTable(tmp_path)
+            SimulatorAdmissionTable(tmp_path)
 
 
 def admission_rows() -> list[SimulatorAdmissionRow]:
@@ -233,7 +240,7 @@ def admission_rows() -> list[SimulatorAdmissionRow]:
 
 
 def _write(directory: Path, rows: list[SimulatorAdmissionRow]) -> None:
-    _ = (directory / "manifest.json").write_text(
+    (directory / "manifest.json").write_text(
         json_dumps({"format_version": 1, "rdkit": SIMULATOR_RDKIT}),
     )
     schema = pa.schema(
@@ -344,13 +351,13 @@ def test_resident_groups_are_reused_and_the_least_recent_is_evicted(
     decoded: list[int] = []
     groups = _groups(tmp_path, (1, 1, 1), decoded)
     for index in (0, 1, 0, 2):
-        _ = groups.row(index)
+        groups.row(index)
     assert decoded == [0, 1, 2]
-    _ = groups.row(0)
+    groups.row(0)
     assert decoded == [0, 1, 2]
-    _ = groups.row(1)
+    groups.row(1)
     assert decoded == [0, 1, 2, 1]
-    _ = groups.row(2)
+    groups.row(2)
     assert decoded == [0, 1, 2, 1, 2]
     assert groups.resident == 2
 
@@ -358,11 +365,11 @@ def test_resident_groups_are_reused_and_the_least_recent_is_evicted(
 def test_release_forgets_every_decoded_group(tmp_path: Path) -> None:
     decoded: list[int] = []
     groups = _groups(tmp_path, (1, 1), decoded)
-    _ = groups.row(0)
-    _ = groups.row(1)
+    groups.row(0)
+    groups.row(1)
     groups.release()
     assert groups.resident == 0
-    _ = groups.row(0)
+    groups.row(0)
     assert decoded == [0, 1, 0]
 
 
@@ -535,7 +542,7 @@ def test_atomic_table_retains_complete_rows_with_bounded_graph_storage(
         tmp_path / "graphs.parquet",
         row_group_size=1,
     )
-    _ = (tmp_path / "manifest.json").write_text(
+    (tmp_path / "manifest.json").write_text(
         json_dumps({"format_version": 1, "rdkit": SIMULATOR_RDKIT, "raw": False}),
     )
     monkeypatch.setitem(sys.modules, "rdkit", None)
@@ -556,7 +563,7 @@ def test_atomic_table_retains_complete_rows_with_bounded_graph_storage(
     assert table.graph("0") is not None
     assert table.graph("0") is not None
     with pytest.raises(KeyError):
-        _ = table.graph("unprepared")
+        table.graph("unprepared")
 
 
 @pytest.mark.parametrize(
@@ -573,11 +580,11 @@ def test_atomic_table_requires_canonical_exact_version_data(
     format_version: int,
     raw: bool,
 ) -> None:
-    _ = (tmp_path / "manifest.json").write_text(
+    (tmp_path / "manifest.json").write_text(
         json_dumps({"format_version": format_version, "rdkit": version, "raw": raw}),
     )
     with pytest.raises(ValueError, match="Canonical graph data requires"):
-        _ = AtomicGraphTable(tmp_path)
+        AtomicGraphTable(tmp_path)
 
 
 def test_presence_sensitive_energy_coverage_and_instrument_conditions() -> None:
@@ -622,9 +629,9 @@ def test_condition_ids_follow_the_model_vocabularies_and_reject_uncovered_values
     assert condition_ids(jobs) == ([1, 0], [1, 0])
     assert (HYDROGEN_ROW, ADDUCT_ROWS) == (7, (7, 16))
     with pytest.raises(ValueError, match="not in tuple"):
-        _ = condition_ids([("A", "[M+K]+", "QTOF", 20.0)])
+        condition_ids([("A", "[M+K]+", "QTOF", 20.0)])
     with pytest.raises(ValueError, match="not in tuple"):
-        _ = condition_ids([("A", "[M+H]+", "TOF", 20.0)])
+        condition_ids([("A", "[M+H]+", "TOF", 20.0)])
 
 
 def test_peak_reduction_retains_distinct_mass_and_tie_semantics() -> None:
@@ -704,7 +711,6 @@ def test_plan_keeps_covered_queries_and_scores_average_their_similarities() -> N
         "far": 0.0,
         "absent": None,
     }
-    # A copy of the cleaned query scores 1 at 20 eV and a disjoint peak 0 at 40 eV.
     both = scoring.plan([base, {**base, "ce": 40.0}])
     cache["half", "[M+H]+", "Orbitrap", 20.0] = (
         np.array([10.0, 20.0, 50.0]),
@@ -729,8 +735,6 @@ def test_post_prediction_keeps_the_strongest_peaks_and_drops_empty_outputs() -> 
         empty = post_prediction(silent, reduction=reduction, max_peaks=2)
         assert empty[0].shape == empty[1].shape == (0,)
         assert empty[0].dtype == empty[1].dtype == np.float32
-    # Masses merge at four decimals: 10.0001 and 10.0002 stay apart, 20.00001
-    # and 20.00002 join.
     close = np.array(
         [[10.0001, 1], [10.0002, 3], [20.00001, 1], [20.00002, 1]],
         dtype=np.float32,
@@ -756,9 +760,9 @@ def test_aliases_rejections_and_bounded_prepared_root_cache(
     assert table.identity("other") == ("second", 3)
     assert table.identity("invalid") == (None, 0)
     with pytest.raises(KeyError):
-        _ = table.identity("absent")
+        table.identity("absent")
     with pytest.raises(ValueError, match="rejected prepared root"):
-        _ = table.batch(
+        table.batch(
             [("invalid", "[M+H]+", "Orbitrap", 20.0)],
             device=torch.device("cpu"),
         )
@@ -791,8 +795,8 @@ def test_aliases_rejections_and_bounded_prepared_root_cache(
     assert first.graph.bias[0, :, 3].tolist() == [-99_999.0] * 4
     assert first.adjacency[0].tolist() == [[0, 1.5, 0], [1.5, 0, 0], [0, 0, 0]]
     assert len(table._prepared) == 2
-    _ = first.atom_forms.fill_(100)
-    _ = first.root_forms.fill_(100)
+    first.atom_forms.fill_(100)
+    first.root_forms.fill_(100)
     again = table.batch(
         [("raw", "[M+H]+", "Orbitrap", 0.0)],
         device=torch.device("cpu"),
@@ -815,9 +819,9 @@ def test_the_prepared_root_cache_evicts_the_least_recently_used_root(
         root_cache=1,
     )
     cpu = torch.device("cpu")
-    _ = table.batch([("canonical", "[M+H]+", "Orbitrap", 1.0)], device=cpu)
+    table.batch([("canonical", "[M+H]+", "Orbitrap", 1.0)], device=cpu)
     assert list(table._prepared) == [0]
-    _ = table.batch([("second", "[M+H]+", "Orbitrap", 1.0)], device=cpu)
+    table.batch([("second", "[M+H]+", "Orbitrap", 1.0)], device=cpu)
     assert list(table._prepared) == [1]
 
 
@@ -829,12 +833,7 @@ def test_reader_rejects_invalid_walk_and_hop_geometry(
 ) -> None:
     _manifest(tmp_path)
     with pytest.raises(ValueError, match="Walk steps"):
-        _ = GlacierGraphTable(
-            tmp_path,
-            walk_steps=steps,
-            max_hops=hops,
-            spatial_limit=7,
-        )
+        GlacierGraphTable(tmp_path, walk_steps=steps, max_hops=hops, spatial_limit=7)
 
 
 @pytest.mark.parametrize(
@@ -848,7 +847,7 @@ def test_reader_requires_the_pinned_physical_data_format(
 ) -> None:
     _manifest(tmp_path, version=version, format_version=format_version)
     with pytest.raises(ValueError, match="GLACIER data requires"):
-        _ = GlacierGraphTable(tmp_path, walk_steps=0, max_hops=2, spatial_limit=7)
+        GlacierGraphTable(tmp_path, walk_steps=0, max_hops=2, spatial_limit=7)
 
 
 def test_reader_rejects_misaligned_atomic_rows_and_element_masses(
@@ -857,12 +856,12 @@ def test_reader_rejects_misaligned_atomic_rows_and_element_masses(
     _prepared(tmp_path)
     np.save(tmp_path / "element_masses.npy", np.arange(18, dtype=np.float32)[:, None])
     with pytest.raises(ValueError, match="float64 18-by-1"):
-        _ = GlacierGraphTable(tmp_path, walk_steps=0, max_hops=2, spatial_limit=7)
+        GlacierGraphTable(tmp_path, walk_steps=0, max_hops=2, spatial_limit=7)
     np.save(tmp_path / "element_masses.npy", np.arange(18, dtype=np.float64)[:, None])
     rows = parquet.read_table(tmp_path / "physical.parquet").to_pylist()
     parquet.write_table(Table.from_pylist(rows[::-1]), tmp_path / "physical.parquet")
     with pytest.raises(ValueError, match="same order"):
-        _ = GlacierGraphTable(tmp_path, walk_steps=0, max_hops=2, spatial_limit=7)
+        GlacierGraphTable(tmp_path, walk_steps=0, max_hops=2, spatial_limit=7)
 
 
 def _manifest(
@@ -871,7 +870,7 @@ def _manifest(
     version: str = SIMULATOR_RDKIT,
     format_version: int = 1,
 ) -> None:
-    _ = (directory / "manifest.json").write_text(
+    (directory / "manifest.json").write_text(
         json_dumps({"rdkit": version, "format_version": format_version, "raw": False}),
     )
 
@@ -1000,7 +999,7 @@ def test_prepared_numeric_backend_replays_the_released_model_inference(
             not parameter.requires_grad for parameter in backend.model.parameters()
         )
         with pytest.raises(KeyError, match="unprepared"):
-            _ = backend.predict([("unprepared", *jobs[0][1:])])
+            backend.predict([("unprepared", *jobs[0][1:])])
         released: list[bool] = []
         monkeypatch.setattr(torch.cuda, "empty_cache", lambda: released.append(True))
         backend.release_cache()
@@ -1087,6 +1086,15 @@ def test_segment_replication_preserves_every_node_edge_and_root_identity() -> No
     assert sizes.tolist() == [4, 5, 4]
     assert offsets.tolist() == [0, 4, 9]
     assert result.topology.node_counts.tolist() == [4, 5, 4]
+    assert result.topology.edge_type_counts == (0, 8, 6, 6)
+    _assert_counted(result.topology)
+    narrow = replace(
+        graph,
+        topology=replace(graph.topology, node_counts=graph.topology.node_counts.int()),
+    )
+    counted, narrow_sizes, _ = take_graphs(narrow, torch.tensor([1, 0, 1]))
+    assert narrow_sizes.dtype == torch.int32
+    assert counted.topology.edge_type_counts == (0, 8, 6, 6)
     index = torch.tensor([5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8])
     assert torch.equal(result.features, graph.features[index])
     assert result.node_ids.tolist() == [0, 1, 2, 3, 0, 1, 2, 3, 4, 0, 1, 2, 3]
@@ -1158,6 +1166,146 @@ def test_segment_replication_preserves_every_node_edge_and_root_identity() -> No
     ]
 
 
+def test_segment_replication_stays_on_the_accelerator_past_its_one_read() -> None:
+    indices = torch.tensor([1, 0, 1])
+    host, _, _ = take_graphs(_chains(), indices)
+    read = [int(host.topology.node_counts.sum()), *host.topology.edge_type_counts]
+    with (
+        fake_accelerator("take_graphs") as device,
+        mock.patch.object(FakeTensor, "tolist", return_value=read) as tolist,
+    ):
+        result, sizes, offsets = take_graphs(
+            _on_device(_chains(), device),
+            indices.to(device),
+        )
+    tolist.assert_called_once_with()
+    topology = result.topology
+    placed = (topology.source, topology.destination, topology.edge_type, sizes)
+    nodes = (offsets, result.features, result.node_ids)
+    assert {tensor.device.type for tensor in (*placed, *nodes)} == {device.type}
+
+
+def test_atom_removal_stays_on_the_accelerator_until_it_masks_the_cut_bonds() -> None:
+    indices = torch.tensor([0, 1])
+    host, _, _ = take_graphs(_chains(), indices)
+    read = [int(host.topology.node_counts.sum()), *host.topology.edge_type_counts]
+    with (
+        pytest.raises(UncheckedPlacementError) as caught,
+        fake_accelerator("remove_atoms") as device,
+        mock.patch.object(FakeTensor, "tolist", return_value=read),
+    ):
+        remove_atoms(
+            _on_device(_chains(), device),
+            indices.to(device),
+            torch.tensor([2, 1], device=device),
+            {},
+        )
+    assert caught.value.operation == "aten::nonzero"
+
+
+def test_atom_removal_reads_the_device_only_where_its_shapes_need_values() -> None:
+    read = Tensor.tolist
+    listed: list[Tensor] = []
+
+    def tolist(self: Tensor) -> object:
+        listed.append(self)
+        return read(self)
+
+    with mock.patch.object(Tensor, "tolist", tolist), _DeviceReads() as reads:
+        remove_atoms(
+            _chains(),
+            torch.tensor([0, 1]),
+            torch.tensor([2, 1]),
+            {"probability": torch.tensor([0.25, 0.75])},
+        )
+    assert len(listed) == 3
+    assert reads.counts == {
+        "aten::_local_scalar_dense": 1,
+        "aten::_unique2": 3,
+        "aten::bincount": 2,
+        "aten::index.Tensor": 12,
+        "aten::index_put_": 1,
+        "aten::nonzero": 2,
+    }
+
+
+class _DeviceReads(TorchDispatchMode):
+    """Count the operations whose result needs tensor values on the host."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.counts: Counter[str] = Counter()
+
+    @override
+    def __torch_dispatch__(
+        self,
+        func: OpOverload,
+        types: Sequence[type],
+        args: Sequence[object] = (),
+        kwargs: Mapping[str, object] | None = None,
+    ) -> object:
+        kwargs = kwargs or {}
+        name = func.name()
+        indices = (
+            cast("list[object]", args[1])
+            if len(args) > 1 and isinstance(args[1], list)
+            else []
+        )
+        if (
+            name
+            in {
+                "aten::_local_scalar_dense",
+                "aten::nonzero",
+                "aten::bincount",
+                "aten::_unique2",
+                "aten::unique_dim",
+                "aten::unique_consecutive",
+                "aten::masked_select",
+            }
+            or (
+                name == "aten::repeat_interleave.Tensor"
+                and kwargs.get("output_size") is None
+            )
+            or (
+                name in {"aten::index.Tensor", "aten::index_put_", "aten::index_put"}
+                and any(
+                    isinstance(index, Tensor) and index.dtype == torch.bool
+                    for index in indices
+                )
+            )
+        ):
+            self.counts[name] += 1
+        return cast(object, func(*args, **kwargs))
+
+
+def test_atom_removal_keeps_input_order_within_each_fragment() -> None:
+    # Removing node 0 leaves two chains whose nodes alternate: odd nodes form one,
+    # even nodes the other. CPU sorts are stable below 17 elements whatever the
+    # flag, so 18 retained nodes and 32 edges show an unstable grouping.
+    links = [(0, 1), (0, 2), *((node, node + 2) for node in range(1, 17))]
+    source = torch.tensor([*(a for a, _ in links), *(b for _, b in links)])
+    destination = torch.tensor([*(b for _, b in links), *(a for a, _ in links)])
+    graph = FragmentGraph(
+        topology=GraphBatch(
+            source=source,
+            destination=destination,
+            edge_type=torch.ones(36, dtype=torch.int64),
+            node_counts=torch.tensor([19]),
+            edge_type_counts=(0, 36),
+        ),
+        features=torch.arange(38, dtype=torch.float32).reshape(19, 2),
+        node_ids=torch.arange(19),
+    )
+    result, _, _ = remove_atoms(graph, torch.tensor([0]), torch.tensor([0]), {})
+    assert result is not None
+    assert result.node_ids.tolist() == [*range(1, 19, 2), *range(2, 19, 2)]
+    chain = [1, *(end for node in range(1, 8) for end in (node + 1, node - 1)), 7]
+    assert result.topology.source.tolist() == [
+        node for node in range(18) for _ in range(1 + (node % 9 not in (0, 8)))
+    ]
+    assert result.topology.destination.tolist() == chain + [end + 9 for end in chain]
+
+
 def test_atom_removal_splits_components_drops_singletons_and_maps_each_request() -> (
     None
 ):
@@ -1177,6 +1325,7 @@ def test_atom_removal_splits_components_drops_singletons_and_maps_each_request()
         result.features,
         graph.features[torch.tensor([0, 1, 3, 4, 7, 8])],
     )
+    _assert_counted(result.topology)
     assert result.topology.source.tolist() == [0, 1, 2, 3, 4, 5]
     assert result.topology.destination.tolist() == [1, 0, 3, 2, 5, 4]
     assert result.topology.edge_type.tolist() == [1, 1, 1, 1, 3, 3]
@@ -1190,6 +1339,8 @@ def test_atom_removal_splits_components_drops_singletons_and_maps_each_request()
     )
     assert pair.features.shape == (2, 32)
     assert pair.topology.node_counts.tolist() == [2, 0]
+    assert pair.topology.edge_type_counts == (0, 2, 0, 0)
+    _assert_counted(pair.topology)
     assert remove_atoms(pair, torch.tensor([0]), torch.tensor([0]), {}) == (
         None,
         None,
@@ -1199,7 +1350,7 @@ def test_atom_removal_splits_components_drops_singletons_and_maps_each_request()
         ValueError,
         match=r"^The retained nodes do not match their segment counts\.$",
     ):
-        _ = mask_nodes(graph, torch.ones(9, dtype=torch.bool), torch.tensor([8]))
+        mask_nodes(graph, torch.ones(9, dtype=torch.bool), torch.tensor([8]))
 
 
 def test_unrelated_disconnected_component_is_not_a_fragment_of_the_removed_atom() -> (
@@ -1212,6 +1363,7 @@ def test_unrelated_disconnected_component_is_not_a_fragment_of_the_removed_atom(
             destination=torch.tensor([1, 0, 2, 1, 4, 3]),
             edge_type=torch.ones(6, dtype=torch.int64),
             node_counts=torch.tensor([5]),
+            edge_type_counts=(0, 6),
         ),
         features=original.features[:5],
         node_ids=torch.arange(5),
@@ -1227,6 +1379,8 @@ def test_unrelated_disconnected_component_is_not_a_fragment_of_the_removed_atom(
     assert information is not None
     assert result.node_ids.tolist() == [1, 2]
     assert result.topology.node_counts.tolist() == [2]
+    assert result.topology.edge_type_counts == (0, 2)
+    _assert_counted(result.topology)
     assert broken.tolist() == [1.0]
     assert information["value"].tolist() == [7]
 
@@ -1237,9 +1391,9 @@ def test_hash_and_unique_preserve_weighted_messages_and_first_duplicate() -> Non
     for start, stop in ((0, 5), (5, 9)):
         states = torch.zeros_like(graph.features)
         for source, destination, kind in zip(
-            from_plain(graph.topology.source.tolist(), list[int]),
-            from_plain(graph.topology.destination.tolist(), list[int]),
-            from_plain(graph.topology.edge_type.tolist(), list[int]),
+            cast(Sequence[int], graph.topology.source.tolist()),
+            cast(Sequence[int], graph.topology.destination.tolist()),
+            cast(Sequence[int], graph.topology.edge_type.tolist()),
             strict=True,
         ):
             states[destination] += graph.features[source] * kind
@@ -1257,7 +1411,7 @@ def test_forms_replace_hydrogen_channel_and_mass_uses_the_formula_dtype() -> Non
     graph.features[:, 0] = 1
     graph.features[1, 0] = 0
     graph.features[1, 3] = 1
-    graph.features[:, 7] = 99  # The attached-H channels replace the elemental H slot.
+    graph.features[:, 7] = 99
     graph.features[:, 26:32] = torch.eye(6)[torch.arange(9).remainder(6)]
     forms = formula_counts(graph)
     expected = torch.zeros((2, 18))
@@ -1298,6 +1452,7 @@ def test_weighted_dense_and_sparse_walks_retain_isolated_atoms() -> None:
                 destination=torch.tensor([1, 0, 2, 1]),
                 edge_type=torch.tensor([1, 1, 3, 3]),
                 node_counts=torch.tensor([count]),
+                edge_type_counts=(0, 2, 0, 2),
             ),
             features=torch.zeros((count, 32)),
             node_ids=torch.arange(count),
@@ -1324,6 +1479,30 @@ def test_weighted_dense_and_sparse_walks_retain_isolated_atoms() -> None:
         assert torch.equal(actual, expected)
 
 
+def _assert_counted(topology: GraphBatch) -> None:
+    """Check the host per-type counts against the edge types they summarize."""
+    counts = topology.edge_type_counts
+    assert sum(counts) == len(topology.edge_type)
+    assert torch.bincount(topology.edge_type, minlength=len(counts)).tolist() == list(
+        counts,
+    )
+
+
+def _on_device(graph: FragmentGraph, device: torch.device) -> FragmentGraph:
+    topology = graph.topology
+    return FragmentGraph(
+        topology=replace(
+            topology,
+            source=topology.source.to(device),
+            destination=topology.destination.to(device),
+            edge_type=topology.edge_type.to(device),
+            node_counts=topology.node_counts.to(device),
+        ),
+        features=graph.features.to(device),
+        node_ids=graph.node_ids.to(device),
+    )
+
+
 def _chains() -> FragmentGraph:
     return FragmentGraph(
         topology=GraphBatch(
@@ -1331,6 +1510,7 @@ def _chains() -> FragmentGraph:
             destination=torch.tensor([1, 2, 3, 4, 0, 1, 2, 3, 6, 7, 8, 5, 6, 7]),
             edge_type=torch.tensor([1, 2, 3, 1, 1, 2, 3, 1, 1, 2, 3, 1, 2, 3]),
             node_counts=torch.tensor([5, 4]),
+            edge_type_counts=(0, 6, 4, 4),
         ),
         features=torch.arange(288, dtype=torch.float32).reshape(9, 32),
         node_ids=torch.tensor([0, 1, 2, 3, 4, 0, 1, 2, 3]),
@@ -1340,7 +1520,7 @@ def _chains() -> FragmentGraph:
 def test_indexed_root_rows_preserve_full_data_and_bound_cached_graph_groups(
     tmp_path: Path,
 ) -> None:
-    _ = (tmp_path / "manifest.json").write_text(
+    (tmp_path / "manifest.json").write_text(
         json_dumps({"rdkit": SIMULATOR_RDKIT, "format_version": 1}),
     )
     np.save(tmp_path / "element_masses.npy", np.arange(18, dtype=np.float64)[:, None])
@@ -1381,6 +1561,7 @@ def test_indexed_root_rows_preserve_full_data_and_bound_cached_graph_groups(
         assert root.graph.topology.destination.tolist() == [1, 0]
         assert root.graph.topology.edge_type.tolist() == [1, 1]
         assert root.graph.topology.node_counts.tolist() == [2]
+        assert root.graph.topology.edge_type_counts == (0, 2)
         assert root.graph.node_ids.tolist() == [0, 1]
         assert root.formula.tolist() == row["formula"]
         assert root.hydrogens.tolist() == [3, 1]
@@ -1391,7 +1572,7 @@ def test_indexed_root_rows_preserve_full_data_and_bound_cached_graph_groups(
     assert table.root("0") is not None
     assert table.root("0") is not None
     with pytest.raises(KeyError):
-        _ = table.root("unprepared")
+        table.root("unprepared")
     np.testing.assert_array_equal(table.element_masses, np.arange(18)[:, None])
 
 
@@ -1404,11 +1585,11 @@ def test_root_reader_rejects_incompatible_chemistry_and_schema(
     version: str,
     format_version: int,
 ) -> None:
-    _ = (tmp_path / "manifest.json").write_text(
+    (tmp_path / "manifest.json").write_text(
         json_dumps({"rdkit": version, "format_version": format_version}),
     )
     with pytest.raises(ValueError, match="ICE root data requires"):
-        _ = IceGraphTable(tmp_path)
+        IceGraphTable(tmp_path)
 
 
 @pytest.mark.parametrize("shape", [(18,), (18, 1)])
@@ -1416,7 +1597,7 @@ def test_root_reader_requires_complete_double_precision_element_masses(
     tmp_path: Path,
     shape: tuple[int, ...],
 ) -> None:
-    _ = (tmp_path / "manifest.json").write_text(
+    (tmp_path / "manifest.json").write_text(
         json_dumps({"rdkit": SIMULATOR_RDKIT, "format_version": 1}),
     )
     np.save(
@@ -1424,7 +1605,7 @@ def test_root_reader_requires_complete_double_precision_element_masses(
         np.zeros(shape, dtype=np.float64 if len(shape) == 1 else np.float32),
     )
     with pytest.raises(ValueError, match="float64 18-by-1"):
-        _ = IceGraphTable(tmp_path)
+        IceGraphTable(tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -1462,11 +1643,8 @@ def test_generation_stops_at_the_threshold_a_lone_atom_or_full_capacity(
     assert not generation["brokens"].any()
 
 
-def test_index_helpers_follow_the_device_of_their_reference_and_mark_prefixes() -> None:
-    meta = torch.empty(2, device="meta")
-    assert _ids(3, like=meta).device.type == "meta"
+def test_prefix_follows_the_device_of_its_counts_and_marks_prefixes() -> None:
     assert _prefix(torch.tensor([2, 0, 3], device="meta"), 3).device.type == "meta"
-    assert _ids(3, like=torch.zeros(1)).tolist() == [0, 1, 2]
     assert _prefix(torch.tensor([0, 2, 3]), 3).tolist() == [
         [False, False, False],
         [True, True, False],
@@ -1497,6 +1675,7 @@ def test_the_intensity_model_receives_exactly_the_generated_geometry(
         assert not model.training
         assert not any(parameter.requires_grad for parameter in model.parameters())
     received = cast("IntensityBatch", spy.call_args.args[0])
+    _assert_counted(received.fragments.topology)
     counts = prediction.generation["nfrags"]
     width = int(counts.max())
     assert width < 9
@@ -1525,8 +1704,8 @@ def _models() -> tuple[GraphGenerator, GraphIntensity]:
     intensity_config.encoder.messages.num_layers = 2
     intensity_config.num_layers = 2
     set_heads(intensity_config.block.attn, 2)
-    _ = without_dropout(generator_config)
-    _ = without_dropout(intensity_config)
+    without_dropout(generator_config)
+    without_dropout(intensity_config)
     generator = generator_config.make()
     intensity = intensity_config.make()
     with torch.no_grad():
@@ -1535,24 +1714,89 @@ def _models() -> tuple[GraphGenerator, GraphIntensity]:
                 if parameter.requires_grad:
                     values = torch.arange(parameter.numel(), dtype=torch.float32)
                     values = ((values + index * 3).remainder(29) - 14) / 101
-                    _ = parameter.copy_(values.reshape(parameter.shape))
+                    parameter.copy_(values.reshape(parameter.shape))
     return generator, intensity
 
 
-def _batch(record: dict[str, Tensor]) -> IceBatch:
+def test_packed_ice_inputs_all_land_on_the_accelerator() -> None:
+    inputs = _ice_roots()
+    roots = _root_graphs(inputs)
+    with fake_accelerator("pack_ice_batch") as device:
+        batch = pack_ice_batch(
+            roots,
+            root_forms=inputs["input/root_forms"],
+            element_masses=inputs["input/element_masses"],
+            jobs=[("a", "[M+H]+", "Orbitrap", 20.0), ("b", "[M+Na]+", "QTOF", 40.0)],
+            precursor=[61.065, 107.083],
+            device=device,
+        )
+    topology = batch.roots.topology
+    graph = (topology.source, topology.destination, topology.edge_type)
+    nodes = (topology.node_counts, batch.roots.features, batch.roots.node_ids)
+    conditions = (
+        batch.root_forms,
+        batch.collision_energy,
+        batch.precursor,
+        batch.adduct,
+        batch.instrument,
+        batch.adduct_mass,
+        batch.electron_shift,
+        batch.element_masses,
+    )
+    assert {tensor.device.type for tensor in (*graph, *nodes, *conditions)} == {
+        device.type,
+    }
+
+
+def test_packing_casts_whole_conditions_and_sums_type_counts_of_any_length() -> None:
+    inputs = _ice_roots()
+    chain, ring = _root_graphs(inputs)
+    ring = replace(
+        ring,
+        topology=replace(
+            ring.topology,
+            edge_type=torch.full((12,), 2),
+            edge_type_counts=(0, 0, 12),
+        ),
+    )
+    batch = pack_ice_batch(
+        [chain, ring],
+        root_forms=inputs["input/root_forms"],
+        element_masses=inputs["input/element_masses"],
+        jobs=[("a", "[M+H]+", "Orbitrap", 20), ("b", "[M+Na]+", "QTOF", 45)],
+        precursor=[61, 107],
+        device=torch.device("cpu"),
+    )
+    assert batch.roots.topology.edge_type_counts == (0, 6, 12)
+    assert batch.collision_energy.dtype == batch.precursor.dtype == torch.float32
+    assert batch.collision_energy.tolist() == [20.0, 45.0]
+    assert batch.precursor.tolist() == [61.0, 107.0]
+    assert batch.adduct.tolist() == batch.instrument.tolist() == [0, 1]
+    assert batch.adduct_mass.dtype == batch.electron_shift.dtype == torch.float64
+    assert batch.adduct_mass.tolist() == [
+        ELEMENT_MASSES[symbol] - SIMULATOR_ELECTRON_MASS for symbol in ("H", "Na")
+    ]
+    assert batch.electron_shift.tolist() == [-SIMULATOR_ELECTRON_MASS] * 2
+
+
+def _root_graphs(record: dict[str, Tensor]) -> list[FragmentGraph]:
     graph = FragmentGraph(
         topology=GraphBatch(
             source=record["root/source"].clone(),
             destination=record["root/destination"].clone(),
             edge_type=record["root/edges/e_ind"].clone(),
             node_counts=record["root/node_counts"].clone(),
+            edge_type_counts=count_edge_types(record["root/edges/e_ind"]),
         ),
         features=record["root/nodes/h"].clone(),
         node_ids=record["root/nodes/n_id"].clone(),
     )
-    roots = [take_graphs(graph, torch.tensor([index]))[0] for index in range(2)]
+    return [take_graphs(graph, torch.tensor([index]))[0] for index in range(2)]
+
+
+def _batch(record: dict[str, Tensor]) -> IceBatch:
     return pack_ice_batch(
-        roots,
+        _root_graphs(record),
         root_forms=record["input/root_forms"].clone(),
         element_masses=record["input/element_masses"].clone(),
         jobs=[
@@ -1617,6 +1861,7 @@ def _assert_roots(graph: FragmentGraph, inputs: dict[str, Tensor]) -> None:
     assert torch.equal(topology.destination, inputs["root/destination"])
     assert torch.equal(topology.edge_type, inputs["root/edges/e_ind"])
     assert torch.equal(topology.node_counts, inputs["root/node_counts"])
+    _assert_counted(topology)
     assert torch.equal(graph.features, inputs["root/nodes/h"])
     assert torch.equal(graph.node_ids, inputs["root/nodes/n_id"])
 
@@ -1637,9 +1882,9 @@ def test_complete_prediction_backend_without_a_chemistry_runtime(
         )
         assert backend.feature_failures == 0
         with pytest.raises(ValueError, match="Rejected prepared ICE root"):
-            _ = backend.predict([("invalid", "[M+H]+", "Orbitrap", 20.0)])
+            backend.predict([("invalid", "[M+H]+", "Orbitrap", 20.0)])
         with pytest.raises(KeyError):
-            _ = backend.predict([("unprepared", "[M+H]+", "Orbitrap", 20.0)])
+            backend.predict([("unprepared", "[M+H]+", "Orbitrap", 20.0)])
     assert len(predictions) == 2
     for prediction in predictions:
         assert prediction is not None
@@ -1666,7 +1911,7 @@ def test_checkpoint_reader_rejects_incomplete_released_state(tmp_path: Path) -> 
     config = _ice_backend_config(tmp_path)
     torch.save({"state_dict": {}}, config.generator_checkpoint)
     with pytest.raises(ValueError, match="Checkpoint keys differ"):
-        _ = config.make()
+        config.make()
 
 
 def _ice_backend_config(directory: Path) -> IceBackend.Config:
@@ -1682,7 +1927,7 @@ def _ice_backend_config(directory: Path) -> IceBackend.Config:
     config.intensity.encoder.messages.num_layers = 2
     config.intensity.num_layers = 2
     set_heads(config.intensity.block.attn, 2)
-    _ = without_dropout(config)
+    without_dropout(config)
     config.generator_checkpoint = directory / "generator.pt"
     config.intensity_checkpoint = directory / "intensity.pt"
     with torch.random.fork_rng(devices=[]), torch.no_grad(), host_agnostic_numerics():
@@ -1695,7 +1940,7 @@ def _ice_backend_config(directory: Path) -> IceBackend.Config:
                 if parameter.requires_grad:
                     values = torch.arange(parameter.numel(), dtype=torch.float32)
                     values = ((values + index * 3).remainder(29) - 14) / 101
-                    _ = parameter.copy_(values.reshape(parameter.shape))
+                    parameter.copy_(values.reshape(parameter.shape))
             _checkpoint(model, path)
     return config
 
@@ -1744,10 +1989,10 @@ def _prepared_roots(directory: Path) -> None:
                 "input_smiles": smiles,
                 "smiles": smiles,
                 "valid": True,
-                "features": from_plain(features.tolist(), list[list[float]]),
+                "features": list(cast(Sequence[list[float]], features.tolist())),
                 "bonds": bonds,
                 "bond_orders": [1] * len(bonds),
-                "formula": from_plain(formula.tolist(), list[float]),
+                "formula": list(cast(Sequence[float], formula.tolist())),
                 "hydrogens": hydrogens,
                 "atom_masses": masses,
                 "hydrogenated_masses": hydrogenated,
@@ -1760,7 +2005,7 @@ def _prepared_roots(directory: Path) -> None:
         directory / "element_masses.npy",
         np.array([[ELEMENT_MASSES[symbol]] for symbol in SIMULATOR_SYMBOLS]),
     )
-    _ = (directory / "manifest.json").write_text(
+    (directory / "manifest.json").write_text(
         json_dumps({"rdkit": SIMULATOR_RDKIT, "format_version": 1}),
     )
 
@@ -1824,7 +2069,6 @@ def test_glacier_reuses_canonical_predictions_and_orders_by_heavy_atoms() -> Non
             budget=_wall(_Clock(), float("inf")),
         )
     )
-    # GlacierScheduling admits 32 * 1600 // 100**2 = 5 molecules of 100 atoms.
     assert [len(call) for call in wide.calls] == [5, 2]
 
 
@@ -1838,7 +2082,7 @@ def test_glacier_aborts_once_its_first_sixty_four_predictions_all_fail() -> None
             r"RuntimeError\('prediction failure'\)$"
         ),
     ):
-        _ = (
+        (
             GlacierScheduling.Config()
             .make()
             .predict(
@@ -1850,7 +2094,6 @@ def test_glacier_aborts_once_its_first_sixty_four_predictions_all_fail() -> None
             )
         )
     assert state.predicted == state.failed == 64
-    # Out-of-memory batches halve the batch size, never below four.
     assert state.batch_size == 4
 
 
@@ -1873,7 +2116,6 @@ def test_glacier_stops_between_batches_once_its_budget_is_spent() -> None:
         )
     )
     assert backend.calls == [[("CCCC", *_CONDITION)]]
-    # Clock readings at 0, 0.25 and 0.5 admit one batch; 0.75 ends the stage.
     assert state.seconds == 0.75
 
 
@@ -1898,7 +2140,6 @@ def test_ice_batches_shrink_with_the_longest_smiles_and_charge_each_reading() ->
         )
         assert state.predicted == count
         sizes[length] = [len(call) for call in backend.calls]
-        # One reading starts the stage, one precedes each batch, one ends it.
         assert state.seconds == 7.0 + 0.25 * (len(backend.calls) + 1)
     assert sizes == {60: [9], 61: [8, 1], 90: [5], 91: [4, 1], 140: [4, 1], 141: [2, 1]}
 
@@ -2000,7 +2241,6 @@ def test_whole_molecule_chunks_publish_in_order_and_share_admission(
         chunk_jobs=2,
     )
     assert result.status == "ok"
-    # Initial nulls, molecule a's two jobs, then b with d's six, then the final map.
     assert len(boundary.publications) == 4
     assert all(value is None for value in boundary.publications[1]["d"].values())
     assert (result.covered, result.scored_molecules, result.bad_smiles) == (3, 3, 2)
@@ -2008,11 +2248,9 @@ def test_whole_molecule_chunks_publish_in_order_and_share_admission(
     assert a[""] is None
     assert b["*"] is None
     assert c == {"OCC": None}
-    # The backend predicts by SMILES length, so CCO and OCC score alike.
     assert a["CCO"] is not None
     assert a["CCO"] == a["OCC"] == b["CCO"]
     assert d["OCC"] is not None
-    # The C100 prediction shares no peak with the query.
     assert d["C" * 100] == 0.0
     assert boundary.publications[-1] == result.scores
 
@@ -2036,7 +2274,6 @@ def test_an_incomplete_chunk_stops_the_stage_before_later_molecules(
     )
     assert result.status == "budget"
     assert result.scored_molecules == 0
-    # Only molecule a passes admission; its empty SMILES is the one rejection.
     assert result.bad_smiles == 1
     assert len(boundary.publications) == 2
     assert boundary.publications[0] == boundary.publications[1]
@@ -2077,7 +2314,7 @@ def test_empty_input_geometry_and_load_failures_preserve_initial_publication(
             ValueError,
             match=r"^Simulator batch and chunk sizes must be positive\.$",
         ):
-            _ = run_simulator(
+            run_simulator(
                 (),
                 scheduling=_scheduling(False),
                 scoring=_SCORING,
@@ -2355,7 +2592,6 @@ def test_ice_isolates_a_failing_job_and_keeps_the_rest_of_its_batch() -> None:
             budget=_wall(_Clock(), float("inf")),
         )
     )
-    # The failing batch splits until the bad job fails alone.
     assert state.cache[("bad", *_CONDITION)] is None
     assert state.cache[("CCO", *_CONDITION)] is not None
     assert state.cache[("CCN", *_CONDITION)] is not None

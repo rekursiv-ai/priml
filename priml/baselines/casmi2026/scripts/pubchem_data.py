@@ -174,9 +174,8 @@ def prepare_pubchem(
     index = 0
     with parquet.ParquetWriter(destination / "molecules.parquet", schema) as writer:
         for batch in source.iter_batches(batch_size=batch_rows, columns=[column]):
-            strings = cast(Sequence[str], batch.column(0).to_pylist())
             metadata: list[dict[str, object]] = []
-            for value in strings:
+            for value in cast(Sequence[str], batch.column(0).to_pylist()):
                 parsed, partial, valid, full, key = chemistry.record(value)
                 ecfp4[index], raw_fp[index] = partial, full
                 metadata.append(
@@ -186,14 +185,16 @@ def prepare_pubchem(
             writer.write_table(Table.from_pylist(metadata, schema=schema))
     ecfp4.flush()
     raw_fp.flush()
-    manifest: dict[str, object] = {
-        "format_version": 1,
-        "rdkit": version,
-        "numpy": np.__version__,
-        "rows": index,
-        "raw_bits": 16_551,
-        "ecfp4_bits": 4096,
-        "inputs": input_digests([input_path]),
-        "generator": source_digests((_THIS, _THIS.with_name("rdkit_backend.py"))),
-    }
-    write_manifest(destination, manifest)
+    write_manifest(
+        destination,
+        {
+            "format_version": 1,
+            "rdkit": version,
+            "numpy": np.__version__,
+            "rows": index,
+            "raw_bits": 16_551,
+            "ecfp4_bits": 4096,
+            "inputs": input_digests([input_path]),
+            "generator": source_digests((_THIS, _THIS.with_name("rdkit_backend.py"))),
+        },
+    )

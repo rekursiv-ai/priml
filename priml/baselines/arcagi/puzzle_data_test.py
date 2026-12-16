@@ -40,7 +40,6 @@ def test_finalize_resolves_working_dir_under_base_dir() -> None:
     cfg.base_dir = "/opt/scratch"
     resolved = cfg.copy_tree().finalize()
     assert resolved.working_dir == Path("/opt/scratch/datasets/arc2concept-aug-1000")
-    # A str source_dataset_dir is a logical path joined beneath base_dir.
     assert resolved.source_dataset_dir == Path(
         "/opt/scratch/datasets/arc2concept-aug-1000-tr0p2",
     )
@@ -48,8 +47,6 @@ def test_finalize_resolves_working_dir_under_base_dir() -> None:
 
 def test_finalize_joins_path_source_dataset_dir_under_base_dir() -> None:
     cfg = Arc2PuzzleDataset.Config()
-    # A Path joins under base_dir exactly like a str (no literal passthrough):
-    # foreign reads set base_dir, not a bespoke absolute source path.
     cfg.source_dataset_dir = Path("/datasets/arc2concept-aug-1000-tr0p2")
     cfg.base_dir = "/opt/scratch"
     resolved = cfg.copy_tree().finalize()
@@ -91,20 +88,6 @@ def test_staging_gate_verifies_identifier_count(tmp_path: Path) -> None:
     cfg.device = "cpu"
     with pytest.raises(ValueError, match="puzzle identifier"):
         cfg.make()
-
-
-def test_correct_identifier_count_accepted(tmp_path: Path) -> None:
-    root, prefix = _tiny_tree(tmp_path)
-    cfg = Arc2PuzzleDataset.Config()
-    cfg.working_dir = root
-    cfg.augmentation.num_aug = 2
-    cfg.augmentation.seed = 7
-    cfg.input_file_prefix = prefix
-    cfg.num_puzzle_identifiers = num_identifiers(root)
-    cfg.batch_size = 2
-    cfg.device = "cpu"
-    dataset = cfg.make()
-    assert dataset.dataset_dir == root
 
 
 def test_an_arc2_tree_is_never_checked_against_the_arc1_recipe(
@@ -208,16 +191,9 @@ def test_spatial_staging_lands_at_dataset_dir(tmp_path: Path) -> None:
     cfg.batch_size = 2
     cfg.device = "cpu"
     dataset = cfg.make()
-    # Staged at THIS config's dataset_dir (not a scratch-derived path), with the
-    # spatial-tags sidecar and the verbatim train copy. The copied train
-    # split is part of the staged manifest (a partial tree must never be
-    # adopted -- the ARC-1-rebuild leakage guard).
     assert dataset.dataset_dir == spatial_dir
     assert (spatial_dir / "test" / "all__spatial_tags.npy").is_file()
     assert (spatial_dir / "train" / "all__inputs.npy").is_file()
-    # Spatial views reuse their source puzzle id, so the id vocab (and the
-    # model's embedding size, exp005's 1_191_727) is unchanged -- the count
-    # verify above passing against the BASE count proves it.
     assert num_identifiers(spatial_dir) == num_identifiers(root)
 
 

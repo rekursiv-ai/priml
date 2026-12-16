@@ -185,16 +185,3 @@ def verify_checkout(
             "the code that runs.",
         )
     return root
-
-
-def open_instruct(root: Path) -> Path:
-    """Return the Open-Instruct import root inside a verified checkout.
-
-    Args:
-      root: A verified checkout root.
-
-    Returns:
-      path: The directory holding the importable ``open_instruct`` package.
-
-    """
-    return root / OPEN_INSTRUCT

@@ -306,7 +306,6 @@ def test_a_window_and_is_causal_together_are_accepted() -> None:
     q, k, v = (torch.randn(2, 8, 3, 4) for _ in range(3))
     with sdpa_kernel(SDPBackend.MATH):
         windowed = SdpaFused()(q, k, v, is_causal=True, window=3)
-        # The mask is causal by construction, so the flag adds nothing.
         torch.testing.assert_close(
             windowed,
             SdpaFused()(q, k, v, is_causal=False, window=3),
@@ -337,7 +336,6 @@ def test_window_bfb(device: str) -> None:
 
 
 def test_a_segment_mask_is_causal_within_segments_only() -> None:
-    # Rows of 3: segments [0, 2) and [2, 3), then an empty one, [3, 5) and [5, 6).
     cu_seqlens = torch.tensor([0, 2, 3, 3, 5, 6], dtype=torch.int32)
     mask = segment_mask(cu_seqlens, rows=2, length=3)
     first = [[True, False, False], [True, True, False], [False, False, True]]

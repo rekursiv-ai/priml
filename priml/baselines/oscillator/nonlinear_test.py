@@ -541,7 +541,6 @@ def test_history_ablation_forwards_study_geometry_to_a_wrapped_network() -> None
     assert isinstance(wrapper, HistoryAblation.Config)
     assert isinstance(wrapper.method, NeuralForecast.Config)
     assert (wrapper.method.seq_len, wrapper.method.pred_len) == (5, 3)
-    # A wrapped method without a geometry is left untouched.
     kernel = HistoryAblation.Config(seq_len=5, pred_len=3).finalize()
     assert kernel.method == KernelCorrection.Config()
 
@@ -560,7 +559,6 @@ def test_network_batches_pass_through_the_step_preprocessor() -> None:
             synthetic=train,
             simulator=Oscillator.Config().make(),
         )
-    # Three training batches, then one validation forecast after each update.
     assert preprocess.call_count == 6
 
 

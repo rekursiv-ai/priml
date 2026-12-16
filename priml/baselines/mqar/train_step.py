@@ -59,11 +59,12 @@ class MqarTrainStep(TrainStep):
         loss: Makeable[Callable[..., LossOutput]] = field(
             default_factory=lambda: SimpleLoss.Config(
                 loss_fn=cross_entropy,
-                kwargs={"reduction": "mean"},
+                kwargs={"reduction": "none"},
             ),
         )
-        """Their ``nn.CrossEntropyLoss()``: the mean over labels other than ``-100``,
-        on logits flattened to ``[B * T, V]``."""
+        """Per-position cross-entropy on logits flattened to ``[B * T, V]``; zero
+        at labels of ``-100``. The step averages it over the scored labels, as
+        their ``nn.CrossEntropyLoss()`` does."""
 
         compile: (
             Makeable[Callable[[Callable[..., object]], Callable[..., object]]] | None
@@ -109,10 +110,16 @@ class MqarTrainStep(TrainStep):
         return {"loss": loss.reshape(1), "model": logits}
 
     def _scored_mean(self, logits: Tensor, label: Tensor) -> Tensor:
-        """Apply the configured loss to logits and labels flattened over positions."""
-        return self.loss(logits.reshape(-1, logits.size(-1)), label=label.flatten())[
+        """Average the per-position loss over the labels other than ``-100``."""
+        labels = label.flatten()
+        per_position = self.loss(logits.reshape(-1, logits.size(-1)), label=labels)[
             "loss"
         ]
+        # Summed in float64 and divided once: the gradient and every update keep
+        # their ``nn.CrossEntropyLoss()``'s bits; the reported mean may differ
+        # from its fused kernel in the last place.
+        total = per_position.double().sum() / (labels != -100).sum()
+        return total.to(per_position.dtype)
 
     @override
     def apply_learning_rate(self, *, schedule_step: int | None = None) -> None:

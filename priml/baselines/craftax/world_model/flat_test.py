@@ -56,14 +56,17 @@ from priml.testing.devices import assert_forward_placed
 SCHEMA: Final = small_schema()
 """The cut schema: frames of 3 cells and 4 scalars, 7 slots, not the full 150."""
 
-T_G = 10
+T_G: Final = 10
 """Global positions per test window."""
 
-CONTEXT = flat_positions(T_G, frame_slots=SCHEMA.frame_slots)
+CONTEXT: Final = flat_positions(T_G, frame_slots=SCHEMA.frame_slots)
 """Flat positions per test window: the most a window of ``T_G`` can need."""
 
-FRAME, JOB = SCHEMA.frame_slots, HEAD + SCHEMA.frame_slots
-"""A frame's flat positions, and a job's that generates one."""
+FRAME: Final = SCHEMA.frame_slots
+"""A frame's flat positions."""
+
+JOB: Final = HEAD + SCHEMA.frame_slots
+"""A job's flat positions when it generates a frame."""
 
 
 def _shrink_global(stack: Transformer.Config) -> None:
@@ -157,9 +160,6 @@ def _batch(windows: Sequence[Sequence[Segment]] | None = None) -> PackedBatch:
 
 def test_layout_places_each_job_after_the_frame_it_reads() -> None:
     layout = flat_layout(_batch(), context=CONTEXT)
-    # Window 0: a start (a job), an act (a job), a terminal act (a head); then a
-    # start and two acts, the last one generating the appended third frame.
-    # Window 1 opens with its first frame, which no job generates.
     second = 2 * JOB + HEAD
     assert layout.job_row.tolist() == [0] * 6 + [1] * 2
     assert layout.job_start.tolist() == [
@@ -173,7 +173,6 @@ def test_layout_places_each_job_after_the_frame_it_reads() -> None:
         *(second + HEAD, second + JOB + HEAD, second + 2 * JOB + HEAD),
         *(0, FRAME + HEAD, FRAME + JOB + HEAD),
     ]
-    # Window 0's last segment runs to the end of its window: the pad is its tail.
     window_0 = [0, second, CONTEXT, CONTEXT, CONTEXT]
     used = FRAME + 2 * JOB
     window_1 = [CONTEXT + used, 2 * CONTEXT, 2 * CONTEXT, 2 * CONTEXT]
@@ -212,7 +211,6 @@ def test_logits_match_the_plans_sequence_laid_out_by_hand(
         local = expected[row, start : start + slots] @ table.T
         torch.testing.assert_close(logits.local[job, :slots], local)
         if not batch.job_is_start[job]:
-            # The action is predicted from the last slot of the frame before it.
             global_at = int(batch.job_at[job]) - 1
             action = expected[row, start - 1] @ table[first : first + 43].T
             torch.testing.assert_close(logits.action.flatten(0, 1)[global_at], action)
@@ -233,8 +231,6 @@ def test_no_target_is_predicted_from_itself(field: str, job: int, slot: int) -> 
     changed = _perturb(batch, field=field, job=job, slot=slot)
     with torch.no_grad():
         before, after = model.logits(batch).local, model.logits(changed).local
-    # Everything up to the changed target's own prediction reads only earlier
-    # positions; the prediction right after it reads the change.
     torch.testing.assert_close(before[job, : slot + 1], after[job, : slot + 1])
     assert not torch.allclose(before[job, slot + 1], after[job, slot + 1])
 
@@ -291,8 +287,6 @@ def test_records_match_the_loss() -> None:
 
 
 def test_count_padding_moves_no_input_and_no_scored_target() -> None:
-    # The stream pads jobs with unscored start jobs at position 0, where window
-    # 0 here has its own start job, and frames with zero frames no job reads.
     batch = _batch()
     padded = _pad_counts(batch, 16)
     jobs, frames = len(batch.job_at), len(batch.aux)
@@ -310,8 +304,6 @@ def test_count_padding_moves_no_input_and_no_scored_target() -> None:
 
 
 def test_the_bound_is_reached_by_an_even_and_an_odd_window() -> None:
-    # A window cut mid-episode on both sides needs its lead frame and a block
-    # per act; an odd one can open an episode and end on a job's appended frame.
     even = pack_windows(
         [[_segment(6, frames=7, starts=False, terminal=False)]],
         t_g=12,
@@ -329,8 +321,6 @@ def test_the_bound_is_reached_by_an_even_and_an_odd_window() -> None:
 
 
 def test_a_window_past_the_bound_scores_nan_not_fewer_targets() -> None:
-    # Unfinished episodes back to back break the stream's contract: each needs
-    # two blocks for three global positions.
     short = _segment(1, frames=2, starts=True, terminal=False)
     windows = [[short, short], [_segment(3, frames=4, starts=True, terminal=False)]]
     batch = pack_windows(windows, t_g=6, s_max=2)
@@ -387,9 +377,7 @@ def test_default_model_is_the_plan_size_stack_over_craftax_ids() -> None:
     assert config.lm.transformer.num_layers == 20
     assert config.lm.transformer.channels_in == 1_152
     assert config.context == 8_192
-    # The longest replay window whose flat form fits 8,192 positions.
     assert flat_positions(105) <= 8_192 < flat_positions(106)
-    # A frame is Craftax's 150 slots unless told.
     assert flat_positions(105) == flat_positions(
         105,
         frame_slots=craftax_schema().frame_slots,

@@ -173,7 +173,7 @@ def test_gap_sdk_retains_atom_indices_isotope_ignorance_and_periodic_fallback(
     molecule.GetNumAtoms = lambda: 0
     assert chemistry.graph("empty") is None
     with pytest.raises(ValueError, match=r"^Gap graphs require RDKit 2026\.03\.3\.$"):
-        _ = fragment_gap_data.GapChemistry(SIMULATOR_RDKIT)
+        fragment_gap_data.GapChemistry(SIMULATOR_RDKIT)
 
 
 if __name__ == "__main__":

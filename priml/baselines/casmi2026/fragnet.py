@@ -692,24 +692,26 @@ def features(
       values: All fourteen source family columns in declared order.
 
     """
-    names = (
-        "fn_score",
-        "fn_score_max",
-        "fn_rank",
-        "fn_gap",
-        "fn_grp_rank",
-        "fn_grp_gap",
-        "fn_vs_lead",
-        "fn_raw_rank",
-        "fn_raw_gap",
-        "fn_raw_grp_gap",
-        "fn_raw_vs_lead",
-        "fn_pk_rank",
-        "fn_fc_rank",
-        "fn_sp_rank",
-    )
     count = len(records)
-    output = {name: np.zeros(count) for name in names}
+    output = {
+        name: np.zeros(count)
+        for name in (
+            "fn_score",
+            "fn_score_max",
+            "fn_rank",
+            "fn_gap",
+            "fn_grp_rank",
+            "fn_grp_gap",
+            "fn_vs_lead",
+            "fn_raw_rank",
+            "fn_raw_gap",
+            "fn_raw_grp_gap",
+            "fn_raw_vs_lead",
+            "fn_pk_rank",
+            "fn_fc_rank",
+            "fn_sp_rank",
+        )
+    }
     peaks = prepare_peaks(spectra) if count else None
     if peaks is None:
         return {name: array.astype(np.float32) for name, array in output.items()}

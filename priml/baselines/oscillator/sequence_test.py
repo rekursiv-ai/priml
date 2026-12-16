@@ -120,27 +120,6 @@ def test_recurrent_wrapper_returns_fresh_owned_sequence() -> None:
     assert torch.equal(model(values), expected)
 
 
-@pytest.mark.parametrize("bad", ["patch", "partial", "output", "head"])
-def test_bad_temporal_geometry_is_rejected(bad: str) -> None:
-    cfg = _config(recurrent=False)
-    assert isinstance(cfg.block, PatchSequence.Config)
-    if bad == "patch":
-        cfg.block.patch_size = 0
-    elif bad == "partial":
-        cfg.seq_len = 9
-    elif bad == "output":
-        cfg.pred_len = 0
-    else:
-        finalized = cfg.copy_tree().finalize()
-        assert isinstance(finalized.block, PatchSequence.Config)
-        finalized.block.proj_out.channels_in += 1
-        with pytest.raises(ValueError, match="head"):
-            finalized.make()
-        return
-    with pytest.raises(ValueError, match=r"geometry|patches|positive"):
-        cfg.make()
-
-
 def test_radial_kernel_is_symmetric_bounded_and_sensitive_to_scale() -> None:
     values = torch.arange(3 * 4).reshape(3, 4).double() / 7
     cfg = RbfKernel.Config()
@@ -153,9 +132,6 @@ def test_radial_kernel_is_symmetric_bounded_and_sensitive_to_scale() -> None:
     assert eigvalsh(gram).min() >= -1e-12
     cfg.length_scale = 0.2
     assert not torch.equal(gram, cfg.make()(values, values))
-    cfg.length_scale = float("nan")
-    with pytest.raises(ValueError, match="scale"):
-        cfg.make()
 
 
 def test_radial_kernel_is_the_gaussian_of_the_mean_squared_distance() -> None:

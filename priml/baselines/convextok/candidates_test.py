@@ -7,8 +7,7 @@ and breaks ties when rounding, so it must match upstream exactly.
 """
 
 from collections.abc import Callable, Iterable
-from pathlib import Path
-from typing import Final, Self
+from typing import Self
 
 from treekle import json_loads
 
@@ -17,9 +16,6 @@ import pytest
 from priml.baselines.convextok import candidates
 from priml.baselines.convextok.candidates import count_candidates
 from priml.baselines.convextok.testing import TESTDATA, Candidates, Pretokens
-
-
-_CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 def test_candidates_match_upstream_golden() -> None:

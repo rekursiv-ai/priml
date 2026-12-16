@@ -67,7 +67,7 @@ class PooledRMSE:
             include_target=True,
         )
         if rows.target is None:
-            raise ValueError("Expected rows.target is not None.")
+            raise ValueError("PooledRMSE needs target depths in the batch metadata.")
         self.predictions.append(torch.from_numpy(rows.tvt))
         self.labels.append(torch.from_numpy(rows.target))
 
