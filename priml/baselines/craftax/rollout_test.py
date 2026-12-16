@@ -17,8 +17,9 @@ seed: the torch sampler on any CPU, the kernel on the GPU.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final, cast, override
+from dataclasses import dataclass, field, replace
+from functools import partial
+from typing import TYPE_CHECKING, ClassVar, Final, cast, override
 
 import contextlib
 import ctypes
@@ -32,7 +33,16 @@ import numpy as np
 import pytest
 import torch
 
-from priml.baselines.craftax import rollout as rollout_module
+from priml.baselines.craftax import (
+    accelerator as accelerator_module,
+    rollout as rollout_module,
+)
+from priml.baselines.craftax.accelerator import (
+    CudaAccelerator,
+    CudaCalls,
+    HostAccelerator,
+    accelerator,
+)
 from priml.baselines.craftax.eager import eager, tiny_world
 from priml.baselines.craftax.game.state import OBS_SIZE
 from priml.baselines.craftax.lib import compat
@@ -51,7 +61,6 @@ from priml.baselines.craftax.rollout import (
     TorchPhiloxSampler,
     _accumulate_exp_triton,
     _emit_triton,
-    _graph_launcher,
     _ingest_triton,
     _kernels,
     _philox,
@@ -60,7 +69,6 @@ from priml.baselines.craftax.rollout import (
     _sample_triton,
     philox_uniform,
     philox_uniforms,
-    rollout_stream,
 )
 from priml.baselines.craftax.testing import (
     FakeEnv,
@@ -94,6 +102,8 @@ from priml.loss import policy_gradient_kernel
 from priml.loss.policy_gradient import TorchPPO
 from priml.model.linear import Linear
 from priml.testing.bfb import host_agnostic_numerics
+from priml.testing.devices import fake_accelerator
+from priml.testing.launches import DispatchLog, RecordingKernel
 from priml.testing.triton_interpreter import is_jit, triton_interpreter
 
 
@@ -103,9 +113,17 @@ if TYPE_CHECKING:
 
     from triton.runtime import jit
 
+    from priml.baselines.craftax.accelerator import (
+        Accelerator,
+        AcceleratorFactory,
+        Lane,
+        LaneGraph,
+        Launcher,
+    )
     from priml.baselines.craftax.rollout import FeatureStep
     from priml.baselines.craftax.world_model.feature import RecentDecisions
     from priml.baselines.craftax.world_model.model import WorldModel
+    from priml.kernel import Kernel
 
 
 def _rollout(
@@ -116,6 +134,7 @@ def _rollout(
     state_dtype: torch.dtype = torch.bfloat16,
     output_dtype: torch.dtype = torch.bfloat16,
     dtype: torch.dtype = torch.float32,
+    accelerator: AcceleratorFactory = accelerator,
 ) -> tuple[Rollout, FakeEnv, MinGRUPolicy]:
     config = tiny_policy()
     config.state_dtype = state_dtype
@@ -133,6 +152,7 @@ def _rollout(
         sampler=sampler.Config().make(),
         env=env,
         device=torch.device(device),
+        accelerator=accelerator,
     )
     return rollout, env, policy
 
@@ -278,10 +298,10 @@ def test_an_fp32_carry_advances_unrounded_through_the_rollout() -> None:
     rollout.close()
 
 
-def test_replay_without_a_stream_runs_eagerly_each_time() -> None:
+def test_replay_without_a_lane_runs_eagerly_each_time() -> None:
     rollout, _, _ = _rollout(horizon=2)
     graph = rollout.graphs[0][0]
-    assert graph.stream is None
+    assert graph.lane is None
     graph.replay()
     graph.replay()
     assert int(graph.step) == 2
@@ -309,10 +329,81 @@ def test_storage_allocate_matches_the_env_and_policy_geometry() -> None:
         env=env,
         storage=storage,
         buffer=2,
-        stream=None,
+        lane=None,
     )
     assert graph.rows == slice(4, 6)
     assert graph.state.shape == (2, 2, 8)
+
+
+@pytest.mark.parametrize(("extras", "saves", "actions"), [(False, 0, 0), (True, 2, 3)])
+def test_a_step_graph_puts_every_buffer_on_its_storages_device(
+    extras: bool,
+    saves: int,
+    actions: int,
+) -> None:
+    """Meta storage: a buffer the step made anywhere else lands off it."""
+    policy = tiny_policy().make()
+    env = FakeEnv.make(num_envs=6, num_buffers=2, seed=1)
+    env.actions = env.actions.double()
+    device = torch.device("meta")
+    storage = RolloutStorage.allocate(
+        horizon=4,
+        env=env,
+        policy=policy,
+        device=device,
+        dtype=torch.float64,
+    )
+    graph = StepGraph(
+        policy=policy,
+        sampler=TorchPhiloxSampler.Config().make(),
+        env=env,
+        storage=storage,
+        buffer=1,
+        lane=None,
+        saving=CarrySaves(
+            carries=storage.initial_states.new_zeros(4, 2, 8),
+            slots=torch.full((2,), -1, dtype=torch.int32),
+            rows=slice(0, 2),
+            dumps=torch.arange(2, 4),
+            histories={},
+        )
+        if extras
+        else None,
+        feature=_CountingStep(rows=3, device=device) if extras else None,
+    )
+    buffers = {
+        "step": (graph.step, (1,), torch.int64),
+        "state": (graph.state, (2, 3, 8), policy.state_dtype),
+        "observations": (
+            graph.uploaded_observations,
+            env.observations[3:].shape,
+            env.observations.dtype,
+        ),
+        "rewards": (graph.uploaded_rewards, (3,), env.rewards.dtype),
+        "terminals": (graph.uploaded_terminals, (3,), env.terminals.dtype),
+        "mask": (graph.uploaded_mask, env.action_mask[3:].shape, env.action_mask.dtype),
+        "saves": (graph.uploaded_saves, (saves,), torch.int32),
+        "actions": (graph.uploaded_actions, (actions,), torch.float64),
+        "zero": (graph.zero, (), policy.state_dtype),
+        "cast_observations": (
+            graph.observations,
+            env.observations[3:].shape,
+            storage.observations.dtype,
+        ),
+        "cast_mask": (
+            graph.mask,
+            env.action_mask[3:].shape,
+            storage.observations.dtype,
+        ),
+    }
+    assert {
+        name: (tensor.device, tuple(tensor.shape), tensor.dtype)
+        for name, (tensor, _, _) in buffers.items()
+    } == {
+        name: (device, tuple(shape), dtype)
+        for name, (_, shape, dtype) in buffers.items()
+    }
+    assert {d.device for d in graph.draws} == {device}
 
 
 def test_a_rollout_resumes_from_its_state_as_if_never_stopped() -> None:
@@ -391,7 +482,7 @@ def test_a_featured_step_refuses_storage_without_a_feature_store() -> None:
             env=env,
             storage=rollout.slots[0],
             buffer=0,
-            stream=None,
+            lane=None,
             feature=_CountingStep(rows=4, device=torch.device("cpu")),
         )
         with pytest.raises(ValueError, match="its slot stores none"):
@@ -410,7 +501,7 @@ def test_a_saving_step_with_histories_refuses_to_run_without_a_feature() -> None
             env=env,
             storage=storage,
             buffer=0,
-            stream=None,
+            lane=None,
             saving=CarrySaves(
                 carries=storage.initial_states.new_zeros(4, 2, 8),
                 slots=torch.full((2,), -1, dtype=torch.int32),
@@ -464,9 +555,7 @@ def _bound(
 
 
 @pytest.mark.usefixtures("interpreted_kernels")
-def test_the_interpreted_sampler_draws_as_the_torch_sampler(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_the_interpreted_sampler_draws_as_the_torch_sampler() -> None:
     """The kernel's streams, masked CDF and snap to the last legal action.
 
     Agent 0's last action is masked, so a fall-through snaps; 5 agents leave
@@ -474,22 +563,29 @@ def test_the_interpreted_sampler_draws_as_the_torch_sampler(
     one launch reads each stream at a different offset and advances it. The
     interpreter unrolls one step per action, so 7 actions keep it fast.
     """
-    monkeypatch.setattr(rollout_module, "_require_cuda", _accept_any_device)
     decoded, mask, draws = _portable_draw_inputs(5, actions=7)
     assert draws.unique().numel() == 5
-    config = PhiloxSampler.Config()
-    config.block = 8
-    config.num_warps = 1
+    assert decoded.is_contiguous()
+    assert mask.is_contiguous()
+    key = PhiloxSampler.Config().make().key(3)
     kernel_draws, torch_draws = draws.clone(), draws.clone()
+    kernel = Sampled(
+        actions=torch.empty(5),
+        logprobs=torch.empty(5),
+        values=torch.empty(5),
+    )
     # The logsumexp's ``where`` evaluates the rescale it discards, whose
     # ``exp`` overflows to inf on a GPU too; numpy would otherwise raise.
     with np.errstate(over="ignore"):
-        kernel = config.make()(
-            decoded,
-            mask,
+        rollout_module._launch_sample(
+            [decoded, mask],
             kernel_draws,
-            buffer=3,
-            dtype=torch.float32,
+            [kernel.actions, kernel.logprobs, kernel.values],
+            sampler=PhiloxSampler,
+            key_low=key & 0xFFFFFFFF,
+            key_high=key >> 32,
+            block=8,
+            num_warps=1,
         )
     reference = TorchPhiloxSampler.Config().make()(
         decoded,
@@ -507,65 +603,158 @@ def test_the_interpreted_sampler_draws_as_the_torch_sampler(
     torch.testing.assert_close(kernel.logprobs, reference.logprobs)
 
 
-@pytest.mark.usefixtures("interpreted_kernels")
-def test_the_interpreted_ingest_and_emit_store_as_the_torch_step(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A fused step's kernels store, reset and snapshot as the torch step does.
-
-    In fp32: the interpreter's bf16 store truncates where a GPU's rounds.
-    """
-    launched: list[str] = []
-    for name in ("_ingest_triton", "_emit_triton"):
-        monkeypatch.setattr(
-            StepGraph,
-            name,
-            functools.partialmethod(
-                _recorded,
-                launched=launched,
-                name=name,
-                method=getattr(StepGraph, name),
-            ),
-        )
-    rows: list[list[Tensor]] = []
-    for kernels in (False, True):
-        rollout, env = _fp32_rollout()
-        try:
-            graph = rollout.graphs[0][1]
-            assert not graph.fused
-            graph.state.copy_(torch.randn_like(graph.state))
-            env.terminals[graph.rows] = torch.tensor([1.0, 0.0, 0.0, 1.0])
-            graph.fused = kernels
-            for _ in range(2):
-                graph.replay()
-            assert launched == ["_ingest_triton", "_emit_triton"] * 2 * kernels
-            storage = rollout.slots[0]
-            rows.append(
-                [
-                    graph.state,
-                    graph.observations,
-                    graph.mask,
-                    *(
-                        cast("Tensor", getattr(storage, name))
-                        for name in (
-                            "observations",
-                            "action_mask",
-                            "rewards",
-                            "terminals",
-                            "initial_states",
-                            "actions",
-                            "logprobs",
-                            "values",
-                        )
-                    ),
-                ],
+def test_the_sampler_runs_its_own_op_with_its_key_on_cuda_rows() -> None:
+    """On a fake accelerator the sampler reaches its op, which writes what it allocated."""
+    config = PhiloxSampler.Config()
+    config.seed = (5 << 32) + 7
+    config.block = 8
+    config.num_warps = 1
+    decoded, mask, draws = _portable_draw_inputs(10, actions=7)
+    log = DispatchLog()
+    with fake_accelerator("PhiloxSampler") as cuda:
+        sampler = config.make()
+        with log:
+            sampled = sampler(
+                decoded.to(cuda),
+                mask.to(cuda),
+                draws.to(cuda),
+                buffer=3,
+                dtype=torch.float32,
             )
-        finally:
-            rollout.close()
-    torch_rows, kernel_rows = rows
-    assert bool(torch_rows[3][:2].any())
+    prefix = "priml_craftax::loop_priml_baselines_craftax_rollout_PhiloxSampler_"
+    assert [
+        (name.removeprefix(prefix), keywords)
+        for name, keywords in log.calls
+        if name.startswith("priml_craftax::")
+    ] == [("sample", {"key_low": 10, "key_high": 5, "block": 8, "num_warps": 1})]
+    for value, dtype in (
+        (sampled.actions, torch.float32),
+        (sampled.logprobs, torch.float32),
+        (sampled.values, torch.float32),
+    ):
+        assert (value.shape, value.dtype, value.device.type) == ((10,), dtype, "cuda")
+
+
+def test_the_sample_launch_hands_the_kernel_its_buffers_key_and_options() -> None:
+    """Ten agents at a block of eight make two programs."""
+    decoded, mask, draws = _portable_draw_inputs(10, actions=7)
+    outputs = [torch.empty(10), torch.empty(10), torch.empty(10)]
+    rollout_module._launch_sample(
+        [decoded, mask],
+        draws,
+        outputs,
+        sampler=_RecordedSampler,
+        key_low=10,
+        key_high=5,
+        block=8,
+        num_warps=1,
+    )
+    kernel = _recorded_sampler_kernel()
+    args, kwargs = kernel.calls[-1]
+    assert kernel.grids[-1] == (2,)
+    buffers, written = cast("tuple[tuple[Tensor, ...], tuple[Tensor, ...]]", args[:2])
+    assert [*map(id, buffers)] == [id(decoded), id(mask), id(draws)]
+    assert [*map(id, written)] == [*map(id, outputs)]
+    assert args[2:] == (10, 10, 5)
+    assert kwargs == {
+        "num_actions": 7,
+        "block": 8,
+        "num_warps": 1,
+        "enable_fp_fusion": False,
+    }
+
+
+@pytest.mark.usefixtures("interpreted_kernels")
+@pytest.mark.parametrize("step", [0, 1], ids=("snapshot", "later"))
+def test_the_interpreted_ingest_and_emit_store_as_the_torch_ops(step: int) -> None:
+    """The step's two launches store, reset and snapshot as its host ops do.
+
+    Each runs on its own copy of a buffer's tensors, the slot's rows as views
+    into the whole slot, as the step hands them over. In fp32: the
+    interpreter's bf16 store truncates where a GPU's rounds.
+    """
+    rollout, env = _fp32_rollout()
+    try:
+        graph = rollout.graphs[0][1]
+        env.terminals[graph.rows] = torch.tensor([1.0, 0.0, 0.0, 1.0])
+        graph.uploaded_observations.copy_(env.observations[graph.rows])
+        graph.uploaded_mask.copy_(env.action_mask[graph.rows])
+        graph.uploaded_rewards.copy_(torch.randn_like(graph.uploaded_rewards))
+        graph.uploaded_terminals.copy_(env.terminals[graph.rows])
+        graph.state.copy_(torch.randn_like(graph.state))
+        graph.step.fill_(step)
+        sampled = [torch.randn(4), torch.randn(4), torch.randn(4)]
+        stored = [
+            _stored_rows(graph, ingest=ingest, emit=emit, sampled=sampled)
+            for ingest, emit in (
+                (rollout_module._ingest_torch, rollout_module._emit_torch),
+                (rollout_module._launch_ingest, rollout_module._launch_emit),
+            )
+        ]
+    finally:
+        rollout.close()
+    torch_rows, kernel_rows = stored
+    assert not torch.equal(torch_rows[0], graph.state)
+    assert bool(torch_rows[3][step].any())
     for index, (want, got) in enumerate(zip(torch_rows, kernel_rows, strict=True)):
         assert torch.equal(got, want), index
+
+
+def _stored_rows(
+    graph: StepGraph,
+    *,
+    ingest: Callable[..., None],
+    emit: Callable[..., None],
+    sampled: list[Tensor],
+) -> list[Tensor]:
+    """Run ``ingest`` then ``emit`` on copies of ``graph``'s tensors; return them."""
+    rows = graph.rows
+    slot = {
+        name: cast("Tensor", getattr(graph.storage, name)).clone()
+        for name in (
+            "observations",
+            "action_mask",
+            "rewards",
+            "terminals",
+            "initial_states",
+            "actions",
+            "logprobs",
+            "values",
+        )
+    }
+    carried = [graph.state.clone(), graph.observations.clone(), graph.mask.clone()]
+    step = graph.step.clone()
+    agents_total = slot["observations"].shape[1]
+    ingest(
+        [
+            graph.uploaded_observations,
+            graph.uploaded_mask,
+            graph.uploaded_rewards,
+            graph.uploaded_terminals,
+            step,
+            graph.zero,
+        ],
+        [
+            *carried,
+            *(
+                slot[name][:, rows]
+                for name in (
+                    "observations",
+                    "action_mask",
+                    "rewards",
+                    "terminals",
+                    "initial_states",
+                )
+            ),
+        ],
+        agents_total=agents_total,
+    )
+    emit(
+        [*sampled, step],
+        [slot[name][:, rows] for name in ("actions", "logprobs", "values")],
+        agents_total=agents_total,
+    )
+    return [*carried, *slot.values()]
 
 
 def _fp32_rollout() -> tuple[Rollout, FakeEnv]:
@@ -585,20 +774,21 @@ def _fp32_rollout() -> tuple[Rollout, FakeEnv]:
     return rollout, env
 
 
-def _recorded(
-    graph: StepGraph,
-    *args: Sampled,
-    launched: list[str],
-    name: str,
-    method: Callable[[StepGraph, Sampled], None] | Callable[[StepGraph], None],
-) -> None:
-    """Record a kernel launch by name, then make it."""
-    launched.append(name)
-    method(graph, *args)
+class _RecordedSampler(PhiloxSampler):
+    """A sampler whose launch reaches a recording kernel, with a launch option of its own."""
+
+    launch_options: ClassVar[dict[str, bool]] = {"enable_fp_fusion": False}
+
+    @classmethod
+    @override
+    def kernel(cls) -> Kernel:
+        return _recorded_sampler_kernel()
 
 
-def _accept_any_device(decoded: Tensor) -> None:
-    del decoded
+@functools.cache
+def _recorded_sampler_kernel() -> RecordingKernel:
+    """Return :class:`_RecordedSampler`'s kernel, one for the process."""
+    return RecordingKernel()
 
 
 @pytest.fixture
@@ -871,7 +1061,7 @@ def test_a_one_step_capture_writes_no_row_past_the_horizon() -> None:
         env=env,
         storage=carved,
         buffer=0,
-        stream=rollout.streams[0],
+        lane=rollout.lanes[0],
     )
     graph.replay()
     torch.cuda.synchronize()
@@ -888,24 +1078,26 @@ def test_replay_runs_on_the_graphs_stream_whatever_the_callers_is() -> None:
     rollout, _, _ = _rollout(horizon=4, device="cuda")
     graph = rollout.graphs[0][0]
     graph.replay()
-    stream = graph.stream
-    assert stream is not None
-    stream.synchronize()
+    lane = graph.lane
+    assert lane is not None
+    lane.synchronize()
     graph.step.zero_()
     torch.cuda.synchronize()
     # Park the caller's stream; a replay issued there would wait behind it.
     torch.cuda._sleep(2_000_000_000)
     graph.replay()
-    stream.synchronize()
-    # Read on the graph's stream: the parked one would hold the copy back.
-    with torch.cuda.stream(stream):
+    lane.synchronize()
+    # Read on the graph's lane: the parked stream would hold the copy back.
+    with lane.enter():
         assert graph.step.item() == 1
     torch.cuda.synchronize()
     rollout.close()
 
 
 @eager(world=tiny_world)
-def test_the_tiny_pipelines_boot_rollout_matches_its_golden() -> None:
+def test_the_tiny_pipelines_boot_rollout_matches_its_golden(
+    regenerate_golden: bool,
+) -> None:
     """The tiny pipeline's boot rollout, frozen on every host.
 
     exp000's recipe in its torch forms (the scan, the Philox sampler at seed
@@ -920,7 +1112,12 @@ def test_the_tiny_pipelines_boot_rollout_matches_its_golden() -> None:
     config.rollout.horizon = 2
     with host_agnostic_pipeline():
         lines = _rollout_entries(config, device=torch.device("cpu"))
-    assert_golden(test_file=__file__, name="rollout_tiny", lines=lines)
+    assert_golden(
+        test_file=__file__,
+        name="rollout_tiny",
+        lines=lines,
+        regenerate=regenerate_golden,
+    )
 
 
 def _rollout_entries(
@@ -1028,6 +1225,7 @@ def _practising(
     *,
     carry_slots: int = 5,
     num_slots: int = 2,
+    accelerator: AcceleratorFactory = accelerator,
 ) -> tuple[Rollout, _PractisingEnv]:
     """Return a rollout whose donors save mid-rollout (row 5) and on its last step (row 4)."""
     env = _PractisingEnv(
@@ -1051,6 +1249,7 @@ def _practising(
         sampler=sampler.Config().make(),
         env=env,
         device=torch.device(device),
+        accelerator=accelerator,
     )
     env.carries = [graph.state for graph in rollout.graphs[0]]
     return rollout, env
@@ -1165,28 +1364,32 @@ def test_a_restored_row_starts_from_its_donors_saved_carry_on_the_gpu() -> None:
 
 
 @pytest.mark.gpu_triton
-def test_practice_adds_its_upload_and_its_save_to_the_saving_buffers_graph_alone(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_practice_adds_its_upload_and_its_save_to_the_saving_buffers_graph_alone() -> (
+    None
+):
     """A buffer without saving rows captures the plain step; the other adds two things.
 
     The save slots' upload, and the save's kernels. The ingest kernel is the
-    same in all three.
+    same in all three. The graphs keep their nodes, to be counted.
     """
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA device")
-    monkeypatch.setattr(
-        torch.cuda,
-        "CUDAGraph",
-        functools.partial(torch.cuda.CUDAGraph, keep_graph=True),
+    plain, _, _ = _rollout(
+        horizon=3,
+        device="cuda",
+        state_dtype=torch.float32,
+        accelerator=_keeping_graphs,
     )
-    plain, _, _ = _rollout(horizon=3, device="cuda", state_dtype=torch.float32)
-    practising, _ = _practising("cuda")
+    practising, _ = _practising("cuda", accelerator=_keeping_graphs)
     kinds: list[dict[int, int]] = []
     for graph in (plain.graphs[0][0], *practising.graphs[0]):
         graph.replay()
         assert list(graph.graphs) == [0]
-        kinds.append(_graph_node_kinds(graph.graphs[0].raw_cuda_graph()))
+        captured = graph.graphs[0]
+        assert isinstance(captured, accelerator_module._LaneGraph)
+        cuda_graph = cast("object", captured.graph)
+        assert isinstance(cuda_graph, torch.cuda.CUDAGraph)
+        kinds.append(_graph_node_kinds(cuda_graph.raw_cuda_graph()))
     plain.close()
     practising.close()
     kernel, memcpy = 0, 1  # ``CUgraphNodeType``: CU_GRAPH_NODE_TYPE_KERNEL, _MEMCPY.
@@ -1198,7 +1401,7 @@ def test_practice_adds_its_upload_and_its_save_to_the_saving_buffers_graph_alone
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _Event:
-    """One faked CUDA call: what it was, the stream it ran on, its particulars."""
+    """One lane call: what it was, the stream it ran on, its particulars."""
 
     kind: str
     stream: str
@@ -1206,174 +1409,105 @@ class _Event:
     """The replayed or captured graph's index."""
 
     other: str = ""
-    """What else the call names: the stream a wait waits on, a capture's mode."""
+    """The stream a wait waits on."""
 
     pool: object = None
-    """A capture's pool."""
-
-    buffer: int = -1
-    """An eager step's buffer."""
+    """A capture's pool: None, or the graph whose pool it shares."""
 
 
-class _FakeStream:
-    """A CUDA stream on the CPU: it records the waits and syncs made on it."""
+class _LaneGraph:
+    """A captured step: its capture ran nothing; each replay runs it."""
 
-    def __init__(self, cuda: _FakeCuda, name: str, priority: int) -> None:
-        self.cuda = cuda
-        self.name = name
-        self.priority = priority
-        self.device = torch.device("cpu")
-        self.cuda_stream = 0x5000 + len(cuda.streams)
-        cuda.streams.append(self)
+    def __init__(self, lanes: _Lanes, run: Callable[[], None]) -> None:
+        self.lanes = lanes
+        self.index = len(lanes.graphs)
+        self.run = run
+        lanes.graphs.append(self)
 
-    def wait_stream(self, other: _FakeStream) -> None:
-        self.cuda.log.append(_Event(kind="wait", stream=self.name, other=other.name))
-
-    def synchronize(self) -> None:
-        self.cuda.log.append(_Event(kind="sync", stream=self.name))
-
-    def priority_range(self) -> tuple[int, int]:
-        return (0, -5)
-
-
-class _FakeGraph:
-    """A captured graph whose replay runs the step its capture recorded."""
-
-    def __init__(self, cuda: _FakeCuda) -> None:
-        self.cuda = cuda
-        self.index = len(cuda.graphs)
-        self.captured: Callable[[], None] | None = None
-        cuda.graphs.append(self)
-
-    def pool(self) -> tuple[str, int]:
-        return ("pool", self.index)
-
-    def replay(self) -> None:
-        stream = self.cuda.current_stream().name
-        self.cuda.log.append(_Event(kind="replay", stream=stream, graph=self.index))
-        assert self.captured is not None
-        self.captured()
-
-    def raw_cuda_graph_exec(self) -> int:
+    @property
+    def handle(self) -> int:
         return 0x9000 + self.index
 
-
-@dataclass(slots=True, kw_only=True)
-class _FakeCapture:
-    """``torch.cuda.graph``: the enclosed step is recorded into the graph, not run."""
-
-    cuda: _FakeCuda
-    graph: _FakeGraph
-    pool: object
-    stream: _FakeStream
-    mode: str
-
-    def __enter__(self) -> None:
-        self.cuda.log.append(
-            _Event(
-                kind="capture",
-                stream=self.stream.name,
-                graph=self.graph.index,
-                other=self.mode,
-                pool=self.pool,
-            ),
-        )
-        self.cuda.local.capturing = self.graph
-
-    def __exit__(self, *args: object) -> None:
-        self.cuda.local.capturing = None
+    def replay(self) -> None:
+        self.lanes.record(kind="replay", graph=self.index)
+        self.run()
 
 
-class _ThreadState(threading.local):
-    """Each buffer's worker thread has its own current stream and capture."""
+class _ScriptedLane:
+    """A buffer's lane on the host: it records each call, its stream named."""
 
-    current: _FakeStream | None = None
-    capturing: _FakeGraph | None = None
-
-
-class _FakeCuda:
-    """Recording stand-ins for the ``torch.cuda`` calls the rollout makes."""
-
-    def __init__(self) -> None:
-        self.log: list[_Event] = []
-        self.streams: list[_FakeStream] = []
-        self.graphs: list[_FakeGraph] = []
-        self.local = _ThreadState()
-        self.devices: list[object] = []
-        self.default = _FakeStream(self, "default", 0)
-
-    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Patch the ``torch.cuda`` calls the rollout makes."""
-        monkeypatch.setattr(torch.cuda, "Stream", self.stream_factory)
-        monkeypatch.setattr(torch.cuda, "stream", self.enter)
-        monkeypatch.setattr(torch.cuda, "current_stream", self.current_stream)
-        monkeypatch.setattr(torch.cuda, "CUDAGraph", self.graph_factory)
-        monkeypatch.setattr(torch.cuda, "graph", self.capture)
-
-    def attach(self, rollout: Rollout, monkeypatch: pytest.MonkeyPatch) -> list[str]:
-        """Give each buffer a stream, as a CUDA rollout has; return their names.
-
-        Every slot's graph of a buffer shares its stream, and a capture of its
-        step records the step into the graph.
-        """
-        streams = [
-            self.stream_factory(priority=-5) for _ in range(rollout.env.num_buffers)
-        ]
-        monkeypatch.setattr(rollout, "streams", streams)
-        for graphs in rollout.graphs:
-            for graph, stream in zip(graphs, streams, strict=True):
-                monkeypatch.setattr(graph, "stream", stream)
-                monkeypatch.setattr(
-                    graph,
-                    "_step",
-                    functools.partial(self.step, graph, step=graph._step),
-                )
-        return [stream.name for stream in streams]
-
-    def step(self, graph: StepGraph, *, step: Callable[[], None]) -> None:
-        """Run ``_step``, or record it into the graph being captured, as CUDA does."""
-        capturing = self.local.capturing
-        if capturing is None:
-            stream = self.current_stream().name
-            self.log.append(_Event(kind="eager", stream=stream, buffer=graph.buffer))
-            step()
-            return
-        capturing.captured = step
-
-    def stream_factory(self, device: object = None, priority: int = 0) -> _FakeStream:
-        self.devices.append(device)
-        return _FakeStream(self, f"s{len(self.streams)}", priority)
-
-    def graph_factory(self) -> _FakeGraph:
-        return _FakeGraph(self)
-
-    def capture(
-        self,
-        graph: _FakeGraph,
-        *,
-        pool: object,
-        stream: _FakeStream,
-        capture_error_mode: str,
-    ) -> _FakeCapture:
-        return _FakeCapture(
-            cuda=self,
-            graph=graph,
-            pool=pool,
-            stream=stream,
-            mode=capture_error_mode,
-        )
+    def __init__(self, lanes: _Lanes) -> None:
+        self.lanes = lanes
+        self.name = f"s{len(lanes.lanes)}"
+        self.handle = 0x5000 + len(lanes.lanes)
+        lanes.lanes.append(self)
 
     @contextlib.contextmanager
-    def enter(self, stream: _FakeStream) -> Generator[None]:
-        previous, self.local.current = self.local.current, stream
+    def enter(self) -> Generator[None]:
+        previous, self.lanes.local.current = self.lanes.local.current, self.name
         try:
             yield
         finally:
-            self.local.current = previous
+            self.lanes.local.current = previous
 
-    def current_stream(self, device: object = None) -> _FakeStream:
-        del device
-        return self.local.current or self.default
+    def synchronize(self) -> None:
+        self.lanes.log.append(_Event(kind="sync", stream=self.name))
+
+    def follow_device(self) -> None:
+        self.lanes.log.append(_Event(kind="wait", stream=self.name, other="default"))
+
+    def lead_device(self) -> None:
+        self.lanes.log.append(_Event(kind="wait", stream="default", other=self.name))
+
+    def capture(
+        self,
+        run: Callable[[], None],
+        *,
+        pool_of: LaneGraph | None,
+    ) -> _LaneGraph:
+        graph = _LaneGraph(self.lanes, run)
+        pool = None
+        if pool_of is not None:
+            assert isinstance(pool_of, _LaneGraph)
+            pool = ("pool", pool_of.index)
+        self.lanes.log.append(
+            _Event(kind="capture", stream=self.name, graph=graph.index, pool=pool),
+        )
+        return graph
+
+    def launcher(self) -> Launcher:
+        return self.lanes.launch
+
+
+class _LaneThread(threading.local):
+    """Each buffer's worker thread has its own current stream."""
+
+    current: str = "default"
+
+
+class _Lanes:
+    """The lanes a scripted accelerator gives a rollout, and one log of their calls."""
+
+    def __init__(self) -> None:
+        self.log: list[_Event] = []
+        self.lanes: list[_ScriptedLane] = []
+        self.graphs: list[_LaneGraph] = []
+        self.local = _LaneThread()
+
+    def accelerator(self, device: torch.device) -> _LaneAccelerator:
+        """Return the host's accelerator, except that it gives lanes from here."""
+        return _LaneAccelerator(device, lanes=self)
+
+    def record(self, *, kind: str, graph: int) -> None:
+        self.log.append(_Event(kind=kind, stream=self.local.current, graph=graph))
+
+    def launch(self, graph_exec: np.uint64, stream: np.uint64) -> int:
+        """Launch a graph on a lane and wait for it, as the driver's launcher does."""
+        (lane,) = (lane for lane in self.lanes if lane.handle == stream)
+        with lane.enter():
+            self.graphs[int(graph_exec) - 0x9000].replay()
+        lane.synchronize()
+        return 0
 
     def on(self, stream: str) -> list[str]:
         """Return the kinds of the calls made on ``stream``, in order."""
@@ -1383,29 +1517,32 @@ class _FakeCuda:
         return [event for event in self.log if event.kind == kind]
 
 
-# Per (slot, buffer) and rollout, on the buffer's stream: the capture's two eager
-# warmups, a sync, the capture and a sync, then each of the 3 steps replays and is
-# waited on before the env steps.
-_CAPTURED_ROLLOUT: Final = [
-    "eager",
-    "eager",
-    "sync",
-    "capture",
-    "sync",
-    *["replay", "sync"] * 3,
-]
+class _LaneAccelerator(HostAccelerator):
+    """The host's accelerator with lanes: its rollouts capture and replay their steps."""
+
+    def __init__(self, device: torch.device, *, lanes: _Lanes) -> None:
+        super().__init__(device)
+        self.lanes = lanes
+
+    @override
+    def lane(self) -> Lane:
+        return _ScriptedLane(self.lanes)
 
 
-def _streamed(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    bootstrap: bool = False,
-) -> tuple[Rollout, FakeEnv, _FakeCuda, list[str]]:
-    """Return :func:`_twin`'s rollout on faked streams and graphs, and their names."""
-    cuda = _FakeCuda()
-    cuda.install(monkeypatch)
-    rollout, env = _twin(bootstrap=bootstrap)
-    return rollout, env, cuda, cuda.attach(rollout, monkeypatch)
+# Per (slot, buffer) and rollout, on the buffer's lane: the capture's warmups, a sync,
+# the capture and a sync, then each of the 3 steps replays and is waited on before the
+# env steps.
+_CAPTURED_ROLLOUT: Final = ["sync", "capture", "sync", *["replay", "sync"] * 3]
+
+
+# The log starts after construction, whose step graphs each order their lane after the
+# device's stream.
+def _streamed(*, bootstrap: bool = False) -> tuple[Rollout, FakeEnv, _Lanes, list[str]]:
+    """Return :func:`_twin`'s rollout on scripted lanes, and their names."""
+    lanes = _Lanes()
+    rollout, env = _twin(bootstrap=bootstrap, accelerator=lanes.accelerator)
+    lanes.log.clear()
+    return rollout, env, lanes, [lane.name for lane in lanes.lanes]
 
 
 # The faked rollout's tensors stay on the CPU, so its graphs replay the very torch ops
@@ -1414,6 +1551,7 @@ def _twin(
     *,
     bootstrap: bool = False,
     env: FakeEnv | None = None,
+    accelerator: AcceleratorFactory = accelerator,
 ) -> tuple[Rollout, FakeEnv]:
     """Return an eager rollout of 8 envs in 2 buffers, horizon 3, from seed 4."""
     torch.manual_seed(4)
@@ -1429,6 +1567,7 @@ def _twin(
         sampler=TorchPhiloxSampler.Config().make(),
         env=env,
         device=torch.device("cpu"),
+        accelerator=accelerator,
     )
     return rollout, env
 
@@ -1448,16 +1587,14 @@ def _assert_equal(actual: Sequence[Tensor], expected: Sequence[Tensor]) -> None:
         assert torch.equal(ours, theirs), index
 
 
-def test_a_captured_rollout_replays_the_eager_rollouts_rows(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Design A: each step replays its buffer's graph on its stream, then waits.
+def test_a_captured_rollout_replays_the_eager_rollouts_rows() -> None:
+    """Design A: each step replays its buffer's graph on its lane, then waits.
 
     Both slots, the carries and the draw counts equal an eager twin's, and the
     env took the same actions: the capture's warmups left no trace.
     """
     eager, eager_env = _twin()
-    rollout, env, cuda, names = _streamed(monkeypatch)
+    rollout, env, lanes, names = _streamed()
     try:
         expected = _collected(eager, (0, 1))
         actual = _collected(rollout, (0, 1))
@@ -1468,41 +1605,35 @@ def test_a_captured_rollout_replays_the_eager_rollouts_rows(
     for ours, theirs in zip(env.stepped, eager_env.stepped, strict=True):
         _assert_equal(ours, theirs)
     for name in names:
-        assert cuda.on(name) == _CAPTURED_ROLLOUT * 2, name
-    # Thread-local captures into fresh pools; each buffer's warmups are its own.
-    assert {(e.pool, e.other) for e in cuda.of("capture")} == {(None, "thread_local")}
-    assert {(e.stream, e.buffer) for e in cuda.of("eager")} == {
-        (names[0], 0),
-        (names[1], 1),
-    }
-    # Each rollout replays its slot's own graph, captured on the buffer's stream.
+        assert lanes.on(name) == _CAPTURED_ROLLOUT * 2, name
+    # Each slot's first capture takes a fresh pool.
+    assert {e.pool for e in lanes.of("capture")} == {None}
+    # Each rollout replays its slot's own graph, captured on the buffer's lane.
     for name in names:
-        captured = [e.graph for e in cuda.of("capture") if e.stream == name]
-        replayed = [e.graph for e in cuda.of("replay") if e.stream == name]
+        captured = [e.graph for e in lanes.of("capture") if e.stream == name]
+        replayed = [e.graph for e in lanes.of("replay") if e.stream == name]
         assert replayed == [captured[0]] * 3 + [captured[1]] * 3
 
 
-def test_a_replay_runs_on_its_graphs_stream_from_any_caller(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``CUDAGraph.replay`` launches on the current stream, so the step enters its own.
+def test_a_replay_runs_on_its_graphs_lane_from_any_caller() -> None:
+    """A graph replays on the current stream, so the step enters its own lane.
 
     The first replay captures from the caller's thread and leaves the env's
     actions as they were before the capture's warmups, which drew others.
     """
-    rollout, env, cuda, names = _streamed(monkeypatch)
+    rollout, env, lanes, names = _streamed()
     try:
         graph = rollout.graphs[0][0]
         played = env.actions.clone()
         graph.step.fill_(1)
         graph.replay()
-        replays = cuda.of("replay")
+        replays = lanes.of("replay")
         restored = env.actions.clone()
         graph.replay()
     finally:
         rollout.close()
     assert [e.stream for e in replays] == [names[0]]
-    assert cuda.on("default") == []
+    assert lanes.on("default") == []
     # The capture restored the actions the warmups overwrote; its replay then
     # drew this step's.
     sampled = rollout.slots[0].actions[1, graph.rows]
@@ -1511,12 +1642,10 @@ def test_a_replay_runs_on_its_graphs_stream_from_any_caller(
     assert torch.equal(played[4:], restored[4:])
 
 
-def test_a_captured_bootstrap_row_puts_back_the_carry_its_replay_advanced(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """After the horizon each stream replays once more, unstepped, and waits."""
+def test_a_captured_bootstrap_row_puts_back_the_carry_its_replay_advanced() -> None:
+    """After the horizon each lane replays once more, unstepped, and waits."""
     eager, _ = _twin(bootstrap=True)
-    rollout, env, cuda, names = _streamed(monkeypatch, bootstrap=True)
+    rollout, env, lanes, names = _streamed(bootstrap=True)
     try:
         expected = _collected(eager, (0,))
         actual = _collected(rollout, (0,))
@@ -1526,7 +1655,7 @@ def test_a_captured_bootstrap_row_puts_back_the_carry_its_replay_advanced(
     _assert_equal(actual, expected)
     assert all(len(rows) == 3 for rows in env.stepped)
     for name in names:
-        assert cuda.on(name) == [*_CAPTURED_ROLLOUT, "replay", "sync"], name
+        assert lanes.on(name) == [*_CAPTURED_ROLLOUT, "replay", "sync"], name
 
 
 @dataclass(slots=True, kw_only=True)
@@ -1548,68 +1677,32 @@ class _NogilEnv(FakeEnv):
             self.step_buffer(buffer)
 
 
-class _FakeDriver:
-    """libcuda's two entry points the launcher binds, as ctypes callbacks."""
+def test_a_nogil_env_launches_each_captured_step_through_its_lanes_launcher() -> None:
+    """Design B: the env's loop calls the lane's launcher, which replays and waits.
 
-    def __init__(self, cuda: _FakeCuda) -> None:
-        self.cuda = cuda
-        launch = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64)
-        synchronize = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64)
-        self.cuGraphLaunch = launch(self.launch)
-        self.cuStreamSynchronize = synchronize(self.synchronize)
-
-    def launch(self, graph_exec: int, stream: int) -> int:
-        assert self.cuda.current_stream().cuda_stream == stream
-        self.cuda.graphs[graph_exec - 0x9000].replay()
-        return 0
-
-    def synchronize(self, stream: int) -> int:
-        (owner,) = (s for s in self.cuda.streams if s.cuda_stream == stream)
-        owner.synchronize()
-        return 0
-
-
-def test_a_nogil_env_launches_each_captured_step_through_the_driver(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Design B: the env's loop calls the cfunc, which launches the graph and waits.
-
-    The launcher binds ``cuGraphLaunch`` and ``cuStreamSynchronize`` from
-    libcuda into one Numba ``cfunc``, which the env calls with the graph's
-    executable and stream handles. Its body runs here as Python, as the fake
-    env's loop does: compiling the ``cfunc`` took 0.2 s.
+    The env calls it with the graph's executable and the lane's stream handles;
+    the launcher itself is the accelerator's, tested with the driver there.
     """
-    cuda = _FakeCuda()
-    cuda.install(monkeypatch)
-    loaded: list[str] = []
-    monkeypatch.setattr(
-        ctypes,
-        "CDLL",
-        functools.partial(_load_driver, loaded=loaded, driver=_FakeDriver(cuda)),
-    )
-    monkeypatch.setattr("numba.cfunc", _python_cfunc)
-    _graph_launcher.cache_clear()
+    lanes = _Lanes()
     eager, eager_env = _twin()
     env = _NogilEnv.make(num_envs=8, num_buffers=2, seed=4)
     assert isinstance(env, _NogilEnv)
-    rollout, _ = _twin(env=env)
-    names = cuda.attach(rollout, monkeypatch)
+    rollout, _ = _twin(env=env, accelerator=lanes.accelerator)
+    lanes.log.clear()
+    names = [lane.name for lane in lanes.lanes]
     try:
         expected = _collected(eager, (0,))
         actual = _collected(rollout, (0,))
     finally:
         eager.close()
         rollout.close()
-        _graph_launcher.cache_clear()
     _assert_equal(actual, expected)
     for ours, theirs in zip(env.stepped, eager_env.stepped, strict=True):
         _assert_equal(ours, theirs)
-    # Each buffer's thread may miss the launcher's cache before the other fills it.
-    assert set(loaded) == {"libcuda.so.1"}
     for name in names:
-        assert cuda.on(name) == _CAPTURED_ROLLOUT, name
-    handles = {stream.name: stream.cuda_stream for stream in cuda.streams}
-    captured = {e.stream: e.graph for e in cuda.of("capture")}
+        assert lanes.on(name) == _CAPTURED_ROLLOUT, name
+    handles = {lane.name: lane.handle for lane in lanes.lanes}
+    captured = {e.stream: e.graph for e in lanes.of("capture")}
     assert sorted(env.launched, key=_first) == [
         (buffer, 3, np.uint64(0x9000 + captured[name]), np.uint64(handles[name]))
         for buffer, name in enumerate(names)
@@ -1620,30 +1713,17 @@ def _first(launch: tuple[object, ...]) -> str:
     return str(launch[0])
 
 
-def _load_driver(name: str, *, loaded: list[str], driver: _FakeDriver) -> _FakeDriver:
-    loaded.append(name)
-    return driver
-
-
-def _python_cfunc(signature: str) -> Callable[[Callable[..., int]], Callable[..., int]]:
-    """Stand in for ``numba.cfunc``: leave the function to run as Python."""
-    del signature
-    return lambda function: function
-
-
-def test_a_restore_and_a_save_order_their_work_between_the_buffers_streams(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Practice on streams: the restore waits for every buffer, which then waits on it.
+def test_a_restore_and_a_save_order_their_work_between_the_buffers_lanes() -> None:
+    """Practice on lanes: the restore waits for every buffer, which then waits on it.
 
     The saving buffer keeps its last step's saves through the tail on its own
-    stream and waits for it; the archive and the slots are the eager twin's.
+    lane and waits for it; the archive and the slots are the eager twin's.
     """
-    cuda = _FakeCuda()
-    cuda.install(monkeypatch)
+    lanes = _Lanes()
     eager, eager_env = _practising("cpu")
-    rollout, env = _practising("cpu")
-    names = cuda.attach(rollout, monkeypatch)
+    rollout, env = _practising("cpu", accelerator=lanes.accelerator)
+    lanes.log.clear()
+    names = [lane.name for lane in lanes.lanes]
     try:
         expected: list[Tensor] = []
         actual: list[Tensor] = []
@@ -1658,7 +1738,7 @@ def test_a_restore_and_a_save_order_their_work_between_the_buffers_streams(
     _assert_equal(actual, expected)
     # Each collect's restores: the current stream waits on every buffer's, then
     # each buffer's waits on it.
-    waits = [(e.stream, e.other) for e in cuda.of("wait")]
+    waits = [(e.stream, e.other) for e in lanes.of("wait")]
     between = [
         ("default", names[0]),
         ("default", names[1]),
@@ -1666,34 +1746,29 @@ def test_a_restore_and_a_save_order_their_work_between_the_buffers_streams(
         (names[1], "default"),
     ]
     assert waits == between * 2
-    # Each buffer's stream waits once for the restore; only the saving buffer (1)
+    # Each buffer's lane waits once for the restore; only the saving buffer (1)
     # then scatters its tail, and waits for it.
-    assert cuda.on(names[0]) == ["wait", *_CAPTURED_ROLLOUT] * 2
-    assert cuda.on(names[1]) == ["wait", *_CAPTURED_ROLLOUT, "sync"] * 2
+    assert lanes.on(names[0]) == ["wait", *_CAPTURED_ROLLOUT] * 2
+    assert lanes.on(names[1]) == ["wait", *_CAPTURED_ROLLOUT, "sync"] * 2
 
 
-def test_a_resume_makes_every_buffers_stream_wait_for_the_copies(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    rollout, _, cuda, names = _streamed(monkeypatch)
+def test_a_resume_makes_every_buffers_lane_wait_for_the_copies() -> None:
+    rollout, _, lanes, names = _streamed()
     try:
         state = {k: v.clone() for k, v in rollout.state_dict(slot=0).items()}
         rollout.load_state_dict(state, slot=0)
     finally:
         rollout.close()
-    assert cuda.log == [
+    assert lanes.log == [
         _Event(kind="wait", stream=name, other="default") for name in names
     ]
 
 
-def test_a_new_feature_plan_captures_its_graph_into_the_first_graphs_pool(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_new_feature_plan_captures_its_graph_into_the_first_graphs_pool() -> None:
     """A buffer replays one graph at a time, so its plans share one memory pool."""
-    cuda = _FakeCuda()
-    cuda.install(monkeypatch)
-    rollout, _, _ = _featured(horizon=3, hook=3)
-    names = cuda.attach(rollout, monkeypatch)
+    lanes = _Lanes()
+    rollout, _, _ = _featured(horizon=3, hook=3, accelerator=lanes.accelerator)
+    names = [lane.name for lane in lanes.lanes]
     try:
         rollout.collect(0)
         for engine in rollout.engines:
@@ -1703,42 +1778,31 @@ def test_a_new_feature_plan_captures_its_graph_into_the_first_graphs_pool(
     finally:
         rollout.close()
     for buffer, name in enumerate(names):
-        captures = [e for e in cuda.of("capture") if e.stream == name]
+        captures = [e for e in lanes.of("capture") if e.stream == name]
         first, second = (capture.graph for capture in captures)
         assert [capture.pool for capture in captures] == [None, ("pool", first)]
         assert rollout.graphs[0][buffer].graphs == {
-            0: cuda.graphs[first],
-            1: cuda.graphs[second],
+            0: lanes.graphs[first],
+            1: lanes.graphs[second],
         }
-        replays = [e.graph for e in cuda.of("replay") if e.stream == name]
+        replays = [e.graph for e in lanes.of("replay") if e.stream == name]
         assert replays == [first] * 3 + [second] * 3
 
 
-def test_a_mid_rollout_capture_feeds_the_feature_the_action_each_row_played(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_mid_rollout_capture_feeds_the_feature_the_action_each_row_played() -> None:
     """A plan captured mid-rollout puts back the actions its warmups drew.
 
     The env's actions are the previous action the next step's feature reads;
     a capture that left the warmup's draw there fed every row an action it
     never played. Each step's feature reads the action the step before stored.
     """
-    cuda = _FakeCuda()
-    cuda.install(monkeypatch)
-    rollout, env, _ = _featured(horizon=4, hook=2)
-    cuda.attach(rollout, monkeypatch)
+    lanes = _Lanes()
+    env = _ReplanningEnv.make(num_envs=8, num_buffers=2, seed=19)
+    assert isinstance(env, _ReplanningEnv)
+    rollout, _, _ = _featured(horizon=4, hook=2, accelerator=lanes.accelerator, env=env)
     try:
         engines = [_counting(engine) for engine in rollout.engines]
-        monkeypatch.setattr(
-            FakeEnv,
-            "step_buffer",
-            functools.partialmethod(
-                _replan,
-                step=FakeEnv.step_buffer,
-                engines=engines,
-                at=2,
-            ),
-        )
+        env.engines = engines
         storage = rollout.collect(0)
     finally:
         rollout.close()
@@ -1760,29 +1824,29 @@ def _counting(engine: FeatureStep) -> _CountingStep:
     return engine
 
 
-def _replan(
-    env: FakeEnv,
-    buffer: int,
-    *,
-    step: Callable[[FakeEnv, int], None],
-    engines: list[_CountingStep],
-    at: int,
-) -> None:
-    """Step the env, then switch the buffer's feature to plan 1 after ``at`` steps."""
-    step(env, buffer)
-    engine = engines[buffer]
-    if len(engine.seen) >= at + 2:
-        engine.plan = 1
+@dataclass(slots=True, kw_only=True)
+class _ReplanningEnv(FakeEnv):
+    """``FakeEnv`` that switches a buffer's feature to plan 1 after its second step.
+
+    The capture's two warmups count among the steps the feature has seen.
+    """
+
+    engines: list[_CountingStep] = field(default_factory=list)
+    """Each buffer's feature, set once the rollout has made them."""
+
+    @override
+    def step_buffer(self, buffer: int) -> None:
+        super(_ReplanningEnv, self).step_buffer(buffer)
+        engine = self.engines[buffer]
+        if len(engine.seen) >= 4:
+            engine.plan = 1
 
 
-def test_a_step_graph_on_a_stream_waits_for_its_zeroed_counters(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_step_graph_on_a_lane_waits_for_its_zeroed_counters() -> None:
     """The counter, carry and draws are zeroed on the building thread's stream."""
-    cuda = _FakeCuda()
-    cuda.install(monkeypatch)
+    lanes = _Lanes()
     rollout, env, policy = _rollout(horizon=2)
-    stream = cuda.stream_factory()
+    lane = _ScriptedLane(lanes)
     try:
         StepGraph(
             policy=policy,
@@ -1790,23 +1854,38 @@ def test_a_step_graph_on_a_stream_waits_for_its_zeroed_counters(
             env=env,
             storage=rollout.slots[0],
             buffer=0,
-            stream=cast("torch.cuda.Stream", stream),
+            lane=lane,
         )
     finally:
         rollout.close()
-    assert cuda.log == [_Event(kind="wait", stream=stream.name, other="default")]
+    assert lanes.log == [_Event(kind="wait", stream=lane.name, other="default")]
 
 
-def test_a_rollout_stream_takes_the_devices_highest_priority(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cuda = _FakeCuda()
-    cuda.install(monkeypatch)
-    device = torch.device("cuda", 1)
-    stream = rollout_stream(device)
-    assert isinstance(stream, _FakeStream)
-    assert stream.priority == -5
-    assert cuda.devices == [device]
+def test_a_rollout_takes_one_lane_per_buffer_from_its_accelerator() -> None:
+    """The host's gives none, so every step runs eagerly; a lane-giving one, one each."""
+    host, _, _ = _rollout(horizon=2)
+    lanes = _Lanes()
+    laned, _ = _twin(accelerator=lanes.accelerator)
+    try:
+        assert host.lanes == [None, None]
+        assert laned.lanes == lanes.lanes
+        for slot in laned.graphs:
+            assert [graph.lane for graph in slot] == lanes.lanes
+    finally:
+        host.close()
+        laned.close()
+
+
+def _keeping_graphs(device: torch.device) -> Accelerator:
+    """Return the device's accelerator, its graphs keeping their nodes after capture."""
+    made = accelerator(device)
+    assert isinstance(made, CudaAccelerator)
+    calls = cast(
+        "CudaCalls[torch.cuda.Stream, torch.cuda.CUDAGraph, tuple[int, int]]",
+        made.cuda,
+    )
+    keeping = partial(torch.cuda.CUDAGraph, keep_graph=True)
+    return CudaAccelerator(device, cuda=replace(calls, new_graph=keeping))
 
 
 def _graph_node_kinds(graph: int) -> dict[int, int]:
@@ -2036,7 +2115,7 @@ def test_the_torch_sampler_rounds_its_logprobs_and_values_to_the_dtype_asked() -
     _assert_rounded_once(exact, rounded)
 
 
-def test_the_torch_sampler_matches_its_golden() -> None:
+def test_the_torch_sampler_matches_its_golden(regenerate_golden: bool) -> None:
     """Twelve draws for 64 agents at exp000's seed, frozen on every host.
 
     Portable logits and masks inside ``host_agnostic_numerics``; each of the
@@ -2050,11 +2129,16 @@ def test_the_torch_sampler_matches_its_golden() -> None:
             mask,
             draws,
         )
-    assert_golden(test_file=__file__, name="sampler_tiny", lines=lines)
+    assert_golden(
+        test_file=__file__,
+        name="sampler_tiny",
+        lines=lines,
+        regenerate=regenerate_golden,
+    )
 
 
 @pytest.mark.gpu_triton
-def test_the_kernel_matches_its_golden_on_the_gpu() -> None:
+def test_the_kernel_matches_its_golden_on_the_gpu(regenerate_golden: bool) -> None:
     """Twelve draws for 64 agents at exp000's seed: the torch sampler's bits, on any GPU.
 
     The exact kernel draws, rounds and scores as the torch sampler does inside
@@ -2064,7 +2148,12 @@ def test_the_kernel_matches_its_golden_on_the_gpu() -> None:
         pytest.skip("needs a CUDA device")
     decoded, mask, draws = (value.cuda() for value in _portable_draw_inputs(64))
     lines = _sampler_entries(ExactPhiloxSampler.Config().make(), decoded, mask, draws)
-    assert_golden(test_file=__file__, name="sampler_tiny", lines=lines)
+    assert_golden(
+        test_file=__file__,
+        name="sampler_tiny",
+        lines=lines,
+        regenerate=regenerate_golden,
+    )
 
 
 @pytest.mark.gpu_triton
@@ -2093,8 +2182,8 @@ def test_the_step_graph_stores_fp32_rewards_logprobs_and_carries_unrounded() -> 
     env.rewards.fill_(0.1)
     graph = rollout.graphs[0][0]
     graph.replay()
-    assert graph.stream is not None
-    graph.stream.synchronize()
+    assert graph.lane is not None
+    graph.lane.synchronize()
     storage = rollout.slots[0]
     assert torch.equal(storage.rewards[0, :4].cpu(), torch.full((4,), 0.1))
     assert storage.logprobs.dtype == graph.state.dtype == torch.float32
@@ -2502,13 +2591,9 @@ def test_a_captured_joint_rollout_stores_and_rebuilds_as_the_eager_one(
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA device")
     runs: list[list[Tensor]] = []
-    for captured in (False, True):
-        rollout, env, source = _joint_rollout("cuda", sliding=sliding)
+    for made in (HostAccelerator, accelerator):
+        rollout, env, source = _joint_rollout("cuda", sliding=sliding, accelerator=made)
         try:
-            if not captured:
-                for graphs in rollout.graphs:
-                    for graph in graphs:
-                        graph.stream = None
             stored: list[Tensor] = []
             for slot in range(2):
                 if slot:
@@ -2543,7 +2628,7 @@ def test_a_captured_rollout_steps_a_world_model_feature_as_the_eager_one() -> No
     # One source for both rollouts: each makes engines of its own.
     source = _world_model_feature().make()
     runs: list[list[Tensor]] = []
-    for captured in (False, True):
+    for made in (HostAccelerator, accelerator):
         source_policy = tiny_policy()
         proj = source_policy.proj_feature = Linear.Config()
         proj.channels_in = 36
@@ -2559,12 +2644,9 @@ def test_a_captured_rollout_steps_a_world_model_feature_as_the_eager_one() -> No
             env=env,
             device=torch.device("cuda"),
             feature=source,
+            accelerator=made,
         )
         try:
-            if not captured:
-                for graphs in rollout.graphs:
-                    for graph in graphs:
-                        graph.stream = None
             stored: list[Tensor] = []
             for slot in range(rollout_config.num_slots):
                 storage = rollout.collect(slot)
@@ -2754,14 +2836,20 @@ class _FramedEnv:
         self.observations[rows] = self.frames[pick]
 
 
-def _featured(*, horizon: int, hook: int) -> tuple[Rollout, FakeEnv, MinGRUPolicy]:
+def _featured(
+    *,
+    horizon: int,
+    hook: int,
+    accelerator: AcceleratorFactory = accelerator,
+    env: FakeEnv | None = None,
+) -> tuple[Rollout, FakeEnv, MinGRUPolicy]:
     """Return a CPU rollout of the counting feature and a policy reading it."""
     config = tiny_policy()
     proj = config.proj_feature = Linear.Config()
     proj.channels_in = FEATURE_WIDTH
     torch.manual_seed(18)
     policy = config.make()
-    env = FakeEnv.make(num_envs=8, num_buffers=2, seed=19)
+    env = env or FakeEnv.make(num_envs=8, num_buffers=2, seed=19)
     rollout_config = Rollout.Config()
     rollout_config.horizon = horizon
     feature = _CountingFeature.Config()
@@ -2773,6 +2861,7 @@ def _featured(*, horizon: int, hook: int) -> tuple[Rollout, FakeEnv, MinGRUPolic
         env=env,
         device=torch.device("cpu"),
         feature=feature.make(),
+        accelerator=accelerator,
     )
     return rollout, env, policy
 
@@ -2793,6 +2882,7 @@ def _joint_rollout(
     device: str,
     *,
     sliding: bool,
+    accelerator: AcceleratorFactory = accelerator,
 ) -> tuple[Rollout, _PractisingEnv, WorldModelFeature]:
     """Return a joint feature's practising rollout: 2 of 4 rows save histories."""
     config = _world_model_feature()
@@ -2828,6 +2918,7 @@ def _joint_rollout(
         env=env,
         device=torch.device(device),
         feature=source,
+        accelerator=accelerator,
     )
     env.carries = [graph.state for graph in rollout.graphs[0]]
     return rollout, env, source

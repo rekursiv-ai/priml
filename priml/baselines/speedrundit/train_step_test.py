@@ -249,7 +249,7 @@ def test_train_and_eval_losses_report_every_term_without_updating() -> None:
 # Marked: an end-to-end freeze of three updates; three blocks are the fewest that
 # reach the dense encoder, the routed middle and the dense decoder.
 @pytest.mark.compute_training
-def test_exp_smoke_three_steps_bfb() -> None:
+def test_exp_smoke_three_steps_bfb(regenerate_b4b: bool) -> None:
     """Freeze initialization, three forward/backward passes, and weight updates."""
 
     def run(module: nn.Module, batch: dict[str, Tensor]) -> Tensor:
@@ -257,6 +257,7 @@ def test_exp_smoke_three_steps_bfb() -> None:
         return module(batch)
 
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="exp_smoke",
         build_module=_SmokeSteps,

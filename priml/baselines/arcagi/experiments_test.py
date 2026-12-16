@@ -181,8 +181,14 @@ def test_experiment_matches_its_full_config_golden(
         | experiments.Arc2TrainLoop
         | experiments.CharmTrainLoop.Config,
     ],
+    regenerate_golden: bool,
 ) -> None:
-    assert_pprint_golden(test_file=__file__, name=name, config=factory())
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name=name,
+        config=factory(),
+    )
 
 
 @pytest.mark.parametrize(("name", "factory"), CHARM, ids=[name for name, _ in CHARM])

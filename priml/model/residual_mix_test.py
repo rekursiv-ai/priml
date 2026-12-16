@@ -26,8 +26,9 @@ from priml.testing.golden import assert_pprint_golden
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-def test_residual_mix_config_pprint() -> None:
+def test_residual_mix_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="residual_mix",
         config=ResidualMix.Config(num_layers=2, running=0.5, original=0.25),
@@ -44,12 +45,13 @@ def test_residual_mix_forward_and_open_kwargs() -> None:
     assert torch.equal(output, torch.tensor([[3.0, 5.0]]))
 
 
-def test_residual_mix_bfb() -> None:
+def test_residual_mix_bfb(regenerate_b4b: bool) -> None:
     def run(module: nn.Module, inputs: tuple[Tensor, Tensor]) -> Tensor:
         assert isinstance(module, ResidualMix)
         return module(inputs[0], original=inputs[1], layer=1, message=object())
 
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="residual_mix",
         build_module=lambda: ResidualMix.Config(num_layers=2).make(),

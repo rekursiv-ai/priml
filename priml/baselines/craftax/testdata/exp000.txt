@@ -162,7 +162,8 @@ CraftaxTrainLoop(
         │   reward_scale=1.0,
         │   reward_clip=1.0,
         │   train_budget_steps=6_662,
-        │   parallelism=NoParallel.Config(device=None)
+        │   parallelism=NoParallel.Config(device=None),
+        │   accelerator=PartialConfig(priml.baselines.craftax.accelerator.accelerator)
         ),
         dataset=CraftaxRollouts.Config(),
         metrics_train={},

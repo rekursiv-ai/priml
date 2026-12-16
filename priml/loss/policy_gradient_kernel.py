@@ -33,22 +33,23 @@ References:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from functools import lru_cache
-from typing import TYPE_CHECKING, ClassVar, override
+from functools import lru_cache, partial
+from typing import TYPE_CHECKING, ClassVar, NoReturn, override
+
+import re
 
 from configgle import Makes
 from torch import Tensor
 
 import torch
 
-from priml.kernel import jit_kernel, require_power_of_two
+from priml.kernel import Kernel, jit_kernel, registered_once, require_power_of_two
 from priml.loss.policy_gradient import LogProbs, Loss, TorchPPO
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from triton import language
 
     import triton
@@ -57,6 +58,15 @@ else:
 
     triton = lazy_import("triton")
     language = lazy_import("triton.language")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RuleKernels:
+    """The kernels :class:`TritonPPO` launches, one per stage."""
+
+    cache: Kernel
+    advantage: Kernel
+    loss: Kernel
 
 
 class TritonPPO(TorchPPO):
@@ -122,6 +132,11 @@ class TritonPPO(TorchPPO):
             )
             raise ValueError(msg)
 
+    @classmethod
+    def kernels(cls) -> RuleKernels:
+        """Return the kernels every launch runs: this module's, jitted with :attr:`helpers`."""
+        return _kernels(**cls.helpers)
+
     @override
     def log_probs(
         self,
@@ -142,33 +157,21 @@ class TritonPPO(TorchPPO):
           result: The live values and log-probabilities.
 
         """
-        _require_cuda(decoded)
         rows, horizon, fused = decoded.shape
-        num_actions = fused - 1
-        count = rows * horizon
         values = torch.empty(rows, horizon, dtype=decoded.dtype, device=decoded.device)
         logps = torch.empty(
             rows,
             horizon,
-            num_actions,
+            fused - 1,
             dtype=torch.float32,
             device=decoded.device,
         )
         new_lp = torch.empty(rows, horizon, dtype=torch.float32, device=decoded.device)
-        _kernels(**self.helpers).cache[(triton.cdiv(count, self.block),)](
-            (
-                decoded.contiguous(),
-                actions.contiguous(),
-                action_mask.contiguous(),
-                values,
-                logps,
-                new_lp,
-            ),
-            count,
-            num_actions=num_actions,
+        _rule_ops(type(self)).log_probs(
+            [decoded.contiguous(), actions.contiguous(), action_mask.contiguous()],
+            [values, logps, new_lp],
             block=self.block,
             num_warps=self.num_warps,
-            **self.launch_options,
         )
         return LogProbs(values=values, logps=logps, new_lp=new_lp)
 
@@ -193,24 +196,15 @@ class TritonPPO(TorchPPO):
           returns: ``values + advantages``, likewise.
 
         """
-        _require_cuda(values)
-        rows, horizon = values.shape
-        self.check_horizon(horizon)
+        self.check_horizon(values.shape[-1])
         dtype = torch.promote_types(values.dtype, rewards.dtype)
         advantages = torch.empty_like(values, dtype=dtype)
         returns = torch.empty_like(values, dtype=dtype)
-        _kernels(**self.helpers).advantage[(triton.cdiv(rows, 64),)](
-            (values.contiguous(), rewards.contiguous(), terminals.contiguous()),
-            advantages,
-            returns,
-            rows,
-            horizon,
-            self.discount,
-            self.trace_decay,
-            block=64,
-            width=TritonPPO.Config.ADVANTAGE_WIDTH,
-            num_warps=2,
-            **self.launch_options,
+        _rule_ops(type(self)).advantage(
+            [values.contiguous(), rewards.contiguous(), terminals.contiguous()],
+            [advantages, returns],
+            discount=self.discount,
+            trace_decay=self.trace_decay,
         )
         return advantages, returns
 
@@ -242,21 +236,16 @@ class TritonPPO(TorchPPO):
           result: The gradients and the summed loss terms.
 
         """
-        _require_cuda(decoded)
-        rows, horizon = actions.shape
-        num_actions = logprobs.logps.shape[-1]
-        count = rows * horizon
-        blocks = triton.cdiv(count, self.block)
         grad_logits = torch.empty_like(logprobs.logps)
         grad_values = torch.empty_like(logprobs.new_lp)
         partials = torch.empty(
-            blocks,
+            triton.cdiv(actions.numel(), self.block),
             len(TorchPPO.Config.LOSS_NAMES),
             dtype=torch.float32,
             device=decoded.device,
         )
-        _kernels(**self.helpers).loss[(blocks,)](
-            (
+        _rule_ops(type(self)).loss(
+            [
                 logprobs.logps.contiguous(),
                 logprobs.new_lp.contiguous(),
                 decoded.contiguous(),
@@ -265,17 +254,14 @@ class TritonPPO(TorchPPO):
                 advantages.contiguous(),
                 values.contiguous(),
                 returns.contiguous(),
-            ),
-            (grad_logits, grad_values, partials),
-            count,
-            self.clip_epsilon,
-            self.value_clip_epsilon,
-            self.value_coefficient,
-            self.entropy_coefficient,
-            num_actions=num_actions,
+            ],
+            [grad_logits, grad_values, partials],
+            clip_epsilon=self.clip_epsilon,
+            value_clip_epsilon=self.value_clip_epsilon,
+            value_coefficient=self.value_coefficient,
+            entropy_coefficient=self.entropy_coefficient,
             block=self.block,
             num_warps=self.num_warps,
-            **self.launch_options,
         )
         return Loss(
             grad_logits=grad_logits,
@@ -351,25 +337,136 @@ def masked_logsumexp_triton(
     return add_log_triton(maximum, total)
 
 
-def _require_cuda(tensor: Tensor) -> None:
-    """Refuse a tensor off a CUDA device: the kernels have no bit-equal fallback."""
-    if not tensor.is_cuda:
-        msg = (
-            f"TritonPPO runs on a CUDA device, not {tensor.device}; select "
-            "TorchPPO to run the rule elsewhere"
-        )
-        raise ValueError(msg)
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
-class _Kernels:
-    cache: triton.JITFunction[..., object]
-    advantage: triton.JITFunction[..., object]
-    loss: triton.JITFunction[..., object]
+class _RuleOps:
+    log_probs: Callable[..., None]
+    advantage: Callable[..., None]
+    loss: Callable[..., None]
+
+
+# Torch's dispatcher, not the rule, tells the tensors apart: a CUDA tensor runs the
+# launch, a host tensor the refusal, and a fake tensor (``cost``'s trace) no kernel,
+# since every output is allocated before the op writes it. One set per rule class,
+# since a subclass's helpers and launch options are part of its arithmetic.
+@registered_once
+def _rule_ops(rule: type[TritonPPO]) -> _RuleOps:
+    """Register ``rule``'s three launches as torch custom ops."""
+    module = re.sub(r"\W", "_", f"{rule.__module__}.{rule.__qualname__}")
+    name = f"priml_ppo::{module}"
+    buffers = "Tensor[] inputs, Tensor(a!)[] outputs"
+    geometry = "int block, int num_warps"
+    log_probs = torch.library.custom_op(
+        f"{name}_log_probs",
+        partial(_launch_log_probs, rule=rule),
+        mutates_args=("outputs",),
+        schema=f"({buffers}, *, {geometry}) -> ()",
+    )
+    advantage = torch.library.custom_op(
+        f"{name}_advantage",
+        partial(_launch_advantage, rule=rule),
+        mutates_args=("outputs",),
+        schema=f"({buffers}, *, float discount, float trace_decay) -> ()",
+    )
+    loss = torch.library.custom_op(
+        f"{name}_loss",
+        partial(_launch_loss, rule=rule),
+        mutates_args=("outputs",),
+        schema=(
+            f"({buffers}, *, float clip_epsilon, float value_clip_epsilon, "
+            f"float value_coefficient, float entropy_coefficient, {geometry}) -> ()"
+        ),
+    )
+    for op in (log_probs, advantage, loss):
+        op.register_kernel("cpu", _refuse_host)
+    return _RuleOps(log_probs=log_probs, advantage=advantage, loss=loss)
+
+
+def _launch_log_probs(
+    inputs: list[Tensor],
+    outputs: list[Tensor],
+    *,
+    rule: type[TritonPPO],
+    block: int,
+    num_warps: int,
+) -> None:
+    """Launch the scoring kernel into the values, log-softmax and log-probabilities."""
+    rows, horizon, fused = inputs[0].shape
+    count = rows * horizon
+    rule.kernels().cache[(triton.cdiv(count, block),)](
+        (*inputs, *outputs),
+        count,
+        num_actions=fused - 1,
+        block=block,
+        num_warps=num_warps,
+        **rule.launch_options,
+    )
+
+
+def _launch_advantage(
+    inputs: list[Tensor],
+    outputs: list[Tensor],
+    *,
+    rule: type[TritonPPO],
+    discount: float,
+    trace_decay: float,
+) -> None:
+    """Launch the advantage kernel into the advantages and returns."""
+    rows, horizon = inputs[0].shape
+    advantages, returns = outputs
+    rule.kernels().advantage[(triton.cdiv(rows, 64),)](
+        tuple(inputs),
+        advantages,
+        returns,
+        rows,
+        horizon,
+        discount,
+        trace_decay,
+        block=64,
+        width=TritonPPO.Config.ADVANTAGE_WIDTH,
+        num_warps=2,
+        **rule.launch_options,
+    )
+
+
+def _launch_loss(
+    inputs: list[Tensor],
+    outputs: list[Tensor],
+    *,
+    rule: type[TritonPPO],
+    block: int,
+    num_warps: int,
+    **coefficients: float,
+) -> None:
+    """Launch the loss kernel into both gradients and the per-block loss sums."""
+    logps, _, _, actions, *_ = inputs
+    count = actions.numel()
+    rule.kernels().loss[(triton.cdiv(count, block),)](
+        tuple(inputs),
+        tuple(outputs),
+        count,
+        coefficients["clip_epsilon"],
+        coefficients["value_clip_epsilon"],
+        coefficients["value_coefficient"],
+        coefficients["entropy_coefficient"],
+        num_actions=logps.shape[-1],
+        block=block,
+        num_warps=num_warps,
+        **rule.launch_options,
+    )
+
+
+def _refuse_host(inputs: list[Tensor], *operands: object, **launch: object) -> NoReturn:
+    """Refuse host tensors, the launch ops' kernel on the CPU: no bit-equal fallback."""
+    del operands, launch
+    msg = (
+        f"TritonPPO runs on a CUDA device, not {inputs[0].device}; select "
+        "TorchPPO to run the rule elsewhere"
+    )
+    raise ValueError(msg)
 
 
 @lru_cache(maxsize=2)
-def _kernels(**helpers: Callable[..., object]) -> _Kernels:
+def _kernels(**helpers: Callable[..., object]) -> RuleKernels:
     """Jit the kernels once per helper set, on first use; importing needs no Triton."""
     device = {
         "add_log_triton": add_log_triton,
@@ -379,7 +476,7 @@ def _kernels(**helpers: Callable[..., object]) -> _Kernels:
         masked_logsumexp_triton,
         add_log_triton=jit_kernel(device["add_log_triton"]),
     )
-    return _Kernels(
+    return RuleKernels(
         cache=jit_kernel(_log_probs_triton, masked_logsumexp_triton=logsumexp),
         advantage=jit_kernel(
             _advantage_triton,

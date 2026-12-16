@@ -32,7 +32,6 @@ from priml.baselines.sudoku.testing import (
     write_dataset,
 )
 from priml.baselines.sudoku.verifier_fit import DenoisingLoss, VerifierLoss
-from priml.testing import regenerate
 from priml.testing.golden import assert_tensor_golden_part, mismatches, read_tensors
 
 
@@ -66,7 +65,11 @@ def test_owned_record_ignores_constructor_sampler_changes(
 
 
 @pytest.mark.parametrize("group", FIXTURE_GROUPS)
-def test_a_stored_fixture_is_what_training_writes(group: str, tmp_path: Path) -> None:
+def test_a_stored_fixture_is_what_training_writes(
+    group: str,
+    tmp_path: Path,
+    regenerate_b4b: bool,
+) -> None:
     """Each stored fixture equals a fresh training of it, bit for bit."""
     puzzle_data.dihedral_indices.cache_clear()
     store = read_tensors(FIXTURES)
@@ -75,17 +78,14 @@ def test_a_stored_fixture_is_what_training_writes(group: str, tmp_path: Path) ->
         FIXTURES,
         f"{group}/",
         train_fixture(group, tmp_path, known=store),
+        regenerate=regenerate_b4b,
     )
 
 
-@pytest.mark.parametrize("regenerating", [False, True])
 def test_a_stored_harvest_publishes_the_manifest_a_harvest_writes(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    regenerating: bool,
 ) -> None:
     """The stored shard's manifest names its source and rows, as a harvest's does."""
-    regenerate.override(monkeypatch, b4b=regenerating)
     harness = Harness(tmp_path, train=False)
     write_dataset(harness.data)
     source = harness.generator("gen_a", seed=0)

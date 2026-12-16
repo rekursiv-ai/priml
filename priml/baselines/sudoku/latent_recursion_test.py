@@ -60,9 +60,14 @@ def _config(
     return config
 
 
-def test_finalized_config_pprint() -> None:
+def test_finalized_config_pprint(regenerate_golden: bool) -> None:
     """Pins every recipe default the block factory sets, after propagation."""
-    assert_pprint_golden(test_file=__file__, name="latent_recursion", config=_config())
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="latent_recursion",
+        config=_config(),
+    )
 
 
 def test_config_finalizes_recipe_and_rejects_invalid_geometry() -> None:

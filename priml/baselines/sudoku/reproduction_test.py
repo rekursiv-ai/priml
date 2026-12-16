@@ -45,7 +45,6 @@ from priml.baselines.sudoku.testing import (
 from priml.baselines.sudoku.train_loop import SudokuTrainLoop
 from priml.baselines.sudoku.verifier import VerifierAcceptor
 from priml.baselines.sudoku.views import NINE_VIEWS
-from priml.testing import regenerate
 from priml.testing.golden import (
     assert_tensor_golden_part,
     locked_directory,
@@ -988,18 +987,25 @@ def test_the_refilled_generators_are_never_read(
     [(case, stage) for case, stages in _STAGES.items() for stage in stages],
 )
 def test_a_pipeline_stage_replays_bit_for_bit(
+    *,
     case: str,
     stage: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     pipeline_goldens: dict[str, dict[str, Tensor]],
+    regenerate_b4b: bool,
 ) -> None:
     """Each stage reproduces its part of the frozen pipeline with zero mismatches."""
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "torchinductor"))
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))
     golden = pipeline_goldens[case]
     record = _replay_stage(case, stage, golden, tmp_path / "replay", monkeypatch)
-    assert_tensor_golden_part(_CWD / "testdata" / f"{case}.pt", f"{stage}/", record)
+    assert_tensor_golden_part(
+        _CWD / "testdata" / f"{case}.pt",
+        f"{stage}/",
+        record,
+        regenerate=regenerate_b4b,
+    )
 
 
 @pytest.mark.parametrize("b4b", [False, True])
@@ -1014,8 +1020,7 @@ def test_the_pipeline_goldens_regenerate_only_under_the_flag(
         "_regenerate_pipeline",
         regenerated.append,
     )
-    regenerate.override(monkeypatch, b4b=b4b)
-    goldens = _pipeline_goldens(tmp_path)
+    goldens = _pipeline_goldens(tmp_path, regenerate=b4b)
     assert regenerated == ([tmp_path] if b4b else [])
     assert set(goldens) == set(_STAGES)
 
@@ -1023,14 +1028,22 @@ def test_the_pipeline_goldens_regenerate_only_under_the_flag(
 @pytest.fixture(scope="module")
 def pipeline_goldens(
     tmp_path_factory: pytest.TempPathFactory,
+    regenerate_b4b: bool,
 ) -> dict[str, dict[str, Tensor]]:
     """Return each pipeline's golden, regenerated once per module under the flag."""
-    return _pipeline_goldens(tmp_path_factory.mktemp("regenerate"))
+    return _pipeline_goldens(
+        tmp_path_factory.mktemp("regenerate"),
+        regenerate=regenerate_b4b,
+    )
 
 
-def _pipeline_goldens(scratch: Path) -> dict[str, dict[str, Tensor]]:
+def _pipeline_goldens(
+    scratch: Path,
+    *,
+    regenerate: bool,
+) -> dict[str, dict[str, Tensor]]:
     """Regenerate both pipelines under ``--regenerate-b4b``, then read each golden."""
-    if regenerate.b4b():
+    if regenerate:
         _regenerate_pipeline(scratch)
     return {case: read_tensors(_CWD / "testdata" / f"{case}.pt") for case in _STAGES}
 
@@ -1066,7 +1079,6 @@ def _regenerate_pipeline(scratch: Path) -> None:
     """Re-mint every stage of both pipelines in order and rewrite their goldens."""
     with (
         locked_directory(_CWD / "testdata"),
-        regenerate.suppressed(),
         pytest.MonkeyPatch.context() as monkeypatch,
     ):
         for case in ("exp012", "exp008"):

@@ -45,7 +45,7 @@ def rendered(length: int, *, seed: int = 42) -> str:
 
 # Below, at, and above 4096, where the noise step changes from 5 to 10.
 @pytest.mark.parametrize("golden", ["vt_1024", "vt_4096", "vt_4200"])
-def test_every_sample_matches_the_golden(golden: str) -> None:
+def test_every_sample_matches_the_golden(golden: str, regenerate_golden: bool) -> None:
     """Pin OUR vt samples, and both searches' paths, as text.
 
     Minted from this code after ``scripts/ruler_parity.py --smoke`` proved
@@ -53,12 +53,18 @@ def test_every_sample_matches_the_golden(golden: str) -> None:
     """
     task, length = golden.rsplit("_", 1)
     assert task in synthetic()
-    assert_text_golden(test_file=__file__, name=golden, rendered=rendered(int(length)))
+    assert_text_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name=golden,
+        rendered=rendered(int(length)),
+    )
 
 
 def test_the_golden_detects_another_seed() -> None:
     with expect_golden_mismatch("changed"):
         assert_text_golden(
+            regenerate=False,
             test_file=__file__,
             name="vt_1024",
             rendered=rendered(1024, seed=43),

@@ -370,12 +370,22 @@ def test_test_changes_cannot_change_the_fitted_delay_gain() -> None:
     assert torch.equal(before_rng, torch.get_rng_state())
 
 
-def test_task_configuration_is_fully_printable() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp009", config=exp009())
+def test_task_configuration_is_fully_printable(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp009",
+        config=exp009(),
+    )
 
 
-def test_four_way_configuration_is_fully_printable() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp019", config=exp019())
+def test_four_way_configuration_is_fully_printable(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp019",
+        config=exp019(),
+    )
 
 
 def test_fourth_order_kernel_and_known_equation_can_learn_the_four_way_response() -> (

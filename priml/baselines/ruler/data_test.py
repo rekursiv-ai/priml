@@ -26,9 +26,14 @@ def test_the_suite_is_their_thirteen_tasks_in_order() -> None:
     ]
 
 
-def test_the_benchmark_config_matches_the_golden() -> None:
+def test_the_benchmark_config_matches_the_golden(regenerate_golden: bool) -> None:
     """Pin every task's arguments (``synthetic.yaml``) and every default, finalized."""
-    assert_pprint_golden(test_file=__file__, name="ruler", config=Ruler.Config())
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="ruler",
+        config=Ruler.Config(),
+    )
 
 
 def test_the_benchmark_defaults_are_theirs() -> None:

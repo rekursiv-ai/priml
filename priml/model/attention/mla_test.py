@@ -62,9 +62,10 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 @pytest.mark.parametrize("name", ["latent_attention", "multi_head_latent_attention"])
-def test_mla_config_pprint(name: str) -> None:
+def test_mla_config_pprint(name: str, regenerate_golden: bool) -> None:
     config, latent = _mla_config()
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name=name,
         config=latent if name == "latent_attention" else config,
@@ -540,8 +541,9 @@ def test_mla_forwards_the_open_message_bus_through_both_kernels() -> None:
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
-def test_latent_attention_bfb(device: str) -> None:
+def test_latent_attention_bfb(device: str, regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="latent_attention",
         build_module=lambda: LatentAttention.Config().make().to(device),
@@ -558,8 +560,9 @@ def test_latent_attention_bfb(device: str) -> None:
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
-def test_mla_bfb(device: str) -> None:
+def test_mla_bfb(device: str, regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="multi_head_latent_attention",
         build_module=lambda: (

@@ -83,8 +83,9 @@ def _canonical_config() -> Transformer.Config:
     )
 
 
-def test_transformer_config_pprint() -> None:
+def test_transformer_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="transformer",
         config=_canonical_config(),
@@ -108,8 +109,9 @@ def test_load_state_dict_absorbs_legacy_projection_keys() -> None:
         assert torch.equal(fresh.state_dict()[k], v)
 
 
-def test_transformer_bfb() -> None:
+def test_transformer_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="transformer",
         build_module=_canonical_config().make,

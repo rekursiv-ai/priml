@@ -152,16 +152,18 @@ def test_a_global_pool_before_an_affine_traces_and_follows_its_input_device() ->
     assert cost(config, image).params == sum(p.numel() for p in module.parameters())
 
 
-def test_sequential_config_pprint() -> None:
+def test_sequential_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="sequential",
         config=Sequential.Config(elements=Linear.Config(4, 4), repeat=2),
     )
 
 
-def test_sequential_bfb() -> None:
+def test_sequential_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="sequential",
         build_module=lambda: Sequential.Config(

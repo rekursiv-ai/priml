@@ -336,8 +336,9 @@ def test_the_network_owns_every_layer_it_builds() -> None:
     )
 
 
-def test_resnet_bfb() -> None:
+def test_resnet_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="resnet",
         build_module=tiny().make,

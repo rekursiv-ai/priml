@@ -180,8 +180,9 @@ def test_reference_leaf_overrides_survive_make_and_reset(kind: str, tie: bool) -
     "kind",
     ["transformer", "mmdit", "moe", "mixer", "nanochat", "qwen", "kimi"],
 )
-def test_composite_forward_bfb(kind: str) -> None:
+def test_composite_forward_bfb(kind: str, regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name=f"consumer_init_{kind}",
         build_module=partial(_build_composite, kind=kind),

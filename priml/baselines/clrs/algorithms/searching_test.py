@@ -11,9 +11,15 @@ from priml.testing.golden import assert_text_golden
 
 
 @pytest.mark.parametrize("name", ["minimum", "binary_search", "quickselect"])
-def test_probes_match_the_golden(name: str) -> None:
-    assert_text_golden(test_file=__file__, name=name, rendered=render(name, (2, 5), 4))
+def test_probes_match_the_golden(name: str, regenerate_golden: bool) -> None:
     assert_text_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name=name,
+        rendered=render(name, (2, 5), 4),
+    )
+    assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name=f"ties_{name}",
         rendered=render_ties(name),

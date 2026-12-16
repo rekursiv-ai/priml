@@ -209,8 +209,9 @@ def test_state_dict_round_trip_restores_progress_and_scaler() -> None:
     assert "scaler" in step.state_dict()
 
 
-def test_three_train_steps_bfb() -> None:
+def test_three_train_steps_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="three_steps",
         build_module=lambda: _TrainStepModule(tiny_step()),

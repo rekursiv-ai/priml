@@ -204,8 +204,12 @@ def test_owned_batches_do_not_sample_random_inputs(
 
 
 @pytest.mark.parametrize("name", RUNGS)
-def test_the_rung_replays_bit_for_bit(name: str) -> None:
-    assert_tensor_golden(_CWD / "testdata" / f"{name}.pt", record(shrunk(RUNGS[name])))
+def test_the_rung_replays_bit_for_bit(name: str, regenerate_b4b: bool) -> None:
+    assert_tensor_golden(
+        _CWD / "testdata" / f"{name}.pt",
+        record(shrunk(RUNGS[name])),
+        regenerate=regenerate_b4b,
+    )
 
 
 @pytest.mark.parametrize("name", RUNGS)

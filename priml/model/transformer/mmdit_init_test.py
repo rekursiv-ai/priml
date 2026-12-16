@@ -18,7 +18,7 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
 @pytest.mark.parametrize("cond_dim", [0, 4])
-def test_mmdit_constructor_golden(cond_dim: int) -> None:
+def test_mmdit_constructor_golden(cond_dim: int, regenerate_b4b: bool) -> None:
     config = MMDiTBlock.Config()
     config.channels_in = 4
     config.cond_dim = cond_dim
@@ -35,6 +35,7 @@ def test_mmdit_constructor_golden(cond_dim: int) -> None:
             return golden.joined([*state.values(), golden.rng_fingerprint().float()])
 
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name=f"mmdit_constructor_cond_{cond_dim}",
         build_module=nn.Identity,

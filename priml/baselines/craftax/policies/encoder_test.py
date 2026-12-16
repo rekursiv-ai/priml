@@ -135,11 +135,12 @@ def test_an_mlp_infers_its_widths_and_applies_its_activation_between() -> None:
     assert torch.equal(mlp(inputs), expected)
 
 
-def test_the_tiny_encoder_matches_its_bfb_golden() -> None:
+def test_the_tiny_encoder_matches_its_bfb_golden(regenerate_b4b: bool) -> None:
     """The bf16 encoder's features and every weight's gradient, frozen on every host."""
     config = tiny_board_policy()
     encoder = _tiny_encoder(config)
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="board_encoder_tiny",
         build_module=lambda: encoder.make().to(torch.bfloat16),
@@ -227,7 +228,7 @@ def test_a_convnext_block_runs_the_reference_operation_order() -> None:
         assert torch.equal(block(board), expected)
 
 
-def test_the_tiny_c2_encoder_matches_its_bfb_golden() -> None:
+def test_the_tiny_c2_encoder_matches_its_bfb_golden(regenerate_b4b: bool) -> None:
     """The tiny encoder with a ConvNeXt trunk: features and every weight's gradient.
 
     One row of three frames, so the golden stays under the testdata size cap.
@@ -237,6 +238,7 @@ def test_the_tiny_c2_encoder_matches_its_bfb_golden() -> None:
     encoder.board.block = _tiny_trunk()
     encoder.board.num_layers = 1
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="board_encoder_c2_tiny",
         build_module=lambda: encoder.make().to(torch.bfloat16),

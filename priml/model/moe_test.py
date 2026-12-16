@@ -467,24 +467,27 @@ def test_group_topk_uses_the_two_largest_scores_per_group():
     )
 
 
-def test_router_config_pprint() -> None:
+def test_router_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="router",
         config=SoftmaxRouter.Config(channels_in=4, num_experts=2, top_k=1),
     )
 
 
-def test_sigmoid_router_config_pprint() -> None:
+def test_sigmoid_router_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="sigmoid_router",
         config=SigmoidRouter.Config(channels_in=4, num_experts=2, top_k=1),
     )
 
 
-def test_moe_config_pprint() -> None:
+def test_moe_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="moe",
         config=MoE.Config(
@@ -495,8 +498,9 @@ def test_moe_config_pprint() -> None:
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
-def test_router_bfb(device: str) -> None:
+def test_router_bfb(device: str, regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="router",
         build_module=lambda: (
@@ -511,8 +515,9 @@ def test_router_bfb(device: str) -> None:
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
-def test_moe_bfb(device: str) -> None:
+def test_moe_bfb(device: str, regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="moe",
         build_module=lambda: (

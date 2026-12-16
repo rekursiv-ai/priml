@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, is_dataclass
 from functools import cache, partial
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, override
 from unittest.mock import patch
 
 import copy
@@ -37,6 +37,7 @@ import numpy as np
 import pytest
 import torch
 
+from priml.baselines.craftax.accelerator import HostAccelerator
 from priml.baselines.craftax.env import CraftaxEnv, WorldPool
 from priml.baselines.craftax.experiments import exp000, exp009
 from priml.baselines.craftax.game.jit import jit
@@ -59,7 +60,6 @@ from priml.loss.policy_gradient import TorchPPO
 from priml.model.embedding import MultiHotEmbedding
 from priml.model.linear import Linear
 from priml.model.min_gru import TorchScan
-from priml.testing import regenerate
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import assert_text_golden
 
@@ -659,7 +659,13 @@ def require_cuda() -> None:
         pytest.skip("needs a CUDA device")
 
 
-def assert_golden(*, test_file: str, name: str, lines: Sequence[str]) -> None:
+def assert_golden(
+    *,
+    test_file: str,
+    name: str,
+    lines: Sequence[str],
+    regenerate: bool,
+) -> None:
     """Assert ``lines`` equal ``testdata/<name>.txt`` beside ``test_file``.
 
     A missing golden is minted and fails, for review, as ``assert_text_golden``
@@ -669,13 +675,14 @@ def assert_golden(*, test_file: str, name: str, lines: Sequence[str]) -> None:
       test_file: ``__file__`` of the test module.
       name: The golden's name.
       lines: The rendered values, one per line.
+      regenerate: Rewrite the golden; the ``regenerate_golden`` fixture.
 
     Raises:
       AssertionError: The golden differs; the message holds the diff.
 
     """
     path = _golden_path(test_file=test_file, name=name)
-    if not regenerate.golden() and path.exists():
+    if not regenerate and path.exists():
         # pragma: no mutate start -- Every test host's default codec is UTF-8.
         expected = path.read_text(encoding="utf-8").splitlines()
         # pragma: no mutate end
@@ -683,7 +690,12 @@ def assert_golden(*, test_file: str, name: str, lines: Sequence[str]) -> None:
             diff = difflib.unified_diff(expected, lines, "golden", "now", lineterm="")
             raise AssertionError(f"{path.stem} changed:\n" + "\n".join(diff))
         return
-    assert_text_golden(test_file=test_file, name=path.stem, rendered="\n".join(lines))
+    assert_text_golden(
+        regenerate=regenerate,
+        test_file=test_file,
+        name=path.stem,
+        rendered="\n".join(lines),
+    )
 
 
 def read_golden(*, test_file: str, name: str) -> list[str]:
@@ -810,6 +822,27 @@ class FakeEnv:
             torch.rand(count, ATN_DIM, generator=generator) > 0.2
         ).to(torch.uint8)
         self.action_mask[rows, 0] = 1
+
+
+class WaitedError(Exception):
+    """A step waited on its device, and :class:`StoppingAccelerator` stopped it there."""
+
+    def __init__(self, device: torch.device) -> None:
+        super().__init__(str(device))
+        self.device = device
+
+
+class StoppingAccelerator(HostAccelerator):
+    """The host's accelerator, except that a wait on the device stops the step.
+
+    A step built with it shows where its wait falls: whatever it had done
+    before the wait is done, and nothing after it has run.
+    """
+
+    @override
+    def synchronize(self) -> None:
+        """Stop the step: raise :class:`WaitedError` naming its device."""
+        raise WaitedError(self.device)
 
 
 def _shrink_pipeline(config: CraftaxTrainStep.Config) -> CraftaxTrainStep.Config:

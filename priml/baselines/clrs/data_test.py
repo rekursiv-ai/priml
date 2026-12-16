@@ -179,6 +179,7 @@ def test_batches_match_the_golden(
     lengths: list[int],
     val_length: int,
     monkeypatch: pytest.MonkeyPatch,
+    regenerate_golden: bool,
 ) -> None:
     """Pin the dummy batch, three training batches, and a validation batch.
 
@@ -205,13 +206,17 @@ def test_batches_match_the_golden(
         lines += render_batch(f"train {step}", data.next_train())
     lines += render_batch("val", next(data.eval_dataloader()))
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name=f"batches_{task}",
         rendered="\n".join(lines),
     )
 
 
-def test_the_test_set_matches_the_golden(tmp_path: Path) -> None:
+def test_the_test_set_matches_the_golden(
+    tmp_path: Path,
+    regenerate_golden: bool,
+) -> None:
     records = _records()
     # Hints [3 trajectories, 2 steps, 4 nodes]: a swapped axis changes the shape.
     records["hint_pi_h"] = np.arange(TEST_SAMPLES * 2 * 4.0).reshape(TEST_SAMPLES, 2, 4)
@@ -222,6 +227,7 @@ def test_the_test_set_matches_the_golden(tmp_path: Path) -> None:
     for index, batch in enumerate(data.eval_dataloader("test")):
         lines += render_batch(f"test {index}", batch)
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="batches_test",
         rendered="\n".join(lines),

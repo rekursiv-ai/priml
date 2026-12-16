@@ -347,6 +347,7 @@ def test_constructor_dummy_updates_every_batch_norm_running_buffer(
 )
 def test_model_init_and_forward_match_golden(
     model_type: type[MultiScaleEEGNet | ShallowConvNet | AttentionEEGNet],
+    regenerate_b4b: bool,
 ) -> None:
     with host_agnostic_numerics(), PinnedRandom():
         model = small_network(model_type).make()
@@ -360,6 +361,7 @@ def test_model_init_and_forward_match_golden(
         _CWD / "testdata" / f"{model_type.__name__.lower()}.pt",
         prefix="init/",
         record=record,
+        regenerate=regenerate_b4b,
     )
 
 

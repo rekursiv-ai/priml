@@ -369,10 +369,14 @@ def test_owned_record_ignores_constructor_sampler_changes(
     assert not mismatches(expected, actual)
 
 
-def test_nexus_family_training_golden() -> None:
+def test_nexus_family_training_golden(regenerate_b4b: bool) -> None:
     with host_agnostic_numerics():
         record = capture_training(recipe=_family_recipe("0803_V2"))
-    assert_tensor_golden(_CWD / "testdata" / "train_step.pt", record)
+    assert_tensor_golden(
+        _CWD / "testdata" / "train_step.pt",
+        record,
+        regenerate=regenerate_b4b,
+    )
 
 
 @pytest.mark.parametrize(

@@ -436,6 +436,15 @@ def test_placed_factories_pass_a_named_device_and_other_callers(
         assert torch.zeros(2).device.type == "cpu"
 
 
+def test_regenerate_flags_hold_this_runs_command_line(
+    regenerate_golden: bool,
+    regenerate_b4b: bool,
+    pytestconfig: pytest.Config,
+) -> None:
+    assert regenerate_golden is pytestconfig.getoption("--regenerate-golden")
+    assert regenerate_b4b is pytestconfig.getoption("--regenerate-b4b")
+
+
 if __name__ == "__main__":
     from priml.lib.testing.runner import test_main
 

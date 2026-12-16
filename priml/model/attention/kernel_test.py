@@ -39,9 +39,17 @@ class _Kernel(nn.Module):
 
 
 @pytest.mark.parametrize("config", [SdpaFused.Config(), SdpaNaive.Config()])
-def test_kernel_config_pprint(config: SdpaFused.Config | SdpaNaive.Config) -> None:
+def test_kernel_config_pprint(
+    config: SdpaFused.Config | SdpaNaive.Config,
+    regenerate_golden: bool,
+) -> None:
     name = "sdpa_fused" if isinstance(config, SdpaFused.Config) else "sdpa_naive"
-    assert_pprint_golden(test_file=__file__, name=name, config=config)
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name=name,
+        config=config,
+    )
 
 
 def test_sdpa_fused_forward():
@@ -214,8 +222,10 @@ def test_kernel_bfb(
     device: str,
     name: str,
     kernel: SdpaFused.Config | SdpaNaive.Config,
+    regenerate_b4b: bool,
 ) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name=name,
         build_module=lambda: _Kernel(kernel.make()).to(device),

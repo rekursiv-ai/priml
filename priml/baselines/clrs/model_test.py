@@ -58,13 +58,21 @@ def _initialized(*, nudge: bool = False) -> dict[str, Tensor]:
     return state
 
 
-def test_initialization_matches_the_golden() -> None:
-    assert_tensor_golden(_CWD / "testdata" / "model.pt", _initialized())
+def test_initialization_matches_the_golden(regenerate_b4b: bool) -> None:
+    assert_tensor_golden(
+        _CWD / "testdata" / "model.pt",
+        _initialized(),
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_the_initialization_golden_detects_a_weight_one_ulp_off() -> None:
     with expect_golden_mismatch("mismatches"):
-        assert_tensor_golden(_CWD / "testdata" / "model.pt", _initialized(nudge=True))
+        assert_tensor_golden(
+            _CWD / "testdata" / "model.pt",
+            _initialized(nudge=True),
+            regenerate=False,
+        )
 
 
 @pytest.mark.parametrize(("stddev", "scale"), [(None, 0.25), (0.5, 0.5)])

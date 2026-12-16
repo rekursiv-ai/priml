@@ -872,9 +872,10 @@ class _TrainStepModule(nn.Module):
 # cover the recipe: the DPPO mask, the loss, and AdamW all affect the compared
 # end state. Not compute_training: three tiny CPU updates, like imagenet's
 # three-step golden.
-def test_dppo_train_steps_bfb() -> None:
+def test_dppo_train_steps_bfb(regenerate_b4b: bool) -> None:
     """Pin three DPPO updates: losses and every resulting weight."""
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_TESTDATA,
         golden_name="dppo_three_steps",
         build_module=_TrainStepModule,

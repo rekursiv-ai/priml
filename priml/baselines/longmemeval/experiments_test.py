@@ -27,8 +27,17 @@ if TYPE_CHECKING:
         ("exp_smoke", experiments.exp_smoke),
     ],
 )
-def test_config_pprint(name: str, factory: Callable[[], Benchmark.Config]) -> None:
-    assert_pprint_golden(test_file=__file__, name=name, config=factory())
+def test_config_pprint(
+    name: str,
+    factory: Callable[[], Benchmark.Config],
+    regenerate_golden: bool,
+) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name=name,
+        config=factory(),
+    )
 
 
 def test_exp000_is_bm25_over_sessions_of_m() -> None:

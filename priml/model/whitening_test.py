@@ -147,8 +147,9 @@ def test_constructor_forwards_device_dtype_and_bias() -> None:
     assert not layer.weight.requires_grad
 
 
-def test_whitening_text() -> None:
+def test_whitening_text(regenerate_golden: bool) -> None:
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="whitening",
         rendered=repr(PCAWhiteningConv2d(2, 16, kernel_size=2, bias=False)),
@@ -156,13 +157,14 @@ def test_whitening_text() -> None:
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
-def test_whitening_bfb(device: str) -> None:
+def test_whitening_bfb(device: str, regenerate_b4b: bool) -> None:
     def run(module: nn.Module, inputs: tuple[Tensor, Tensor]) -> Tensor:
         assert isinstance(module, PCAWhiteningConv2d)
         module.init_whiten(inputs[0])
         return module(inputs[1])
 
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="whitening",
         build_module=lambda: PCAWhiteningConv2d(2, 16, kernel_size=2, bias=False).to(

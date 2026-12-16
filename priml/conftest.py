@@ -27,8 +27,13 @@ from priml.lib.testing.resources import (
     isolate_user_dirs,
     pytest_collection_modifyitems,
 )
-from priml.testing import regenerate
-from priml.testing.fixtures import cleanup_cuda, placed_factories
+from priml.testing.fixtures import (
+    cleanup_cuda,
+    placed_factories,
+    regenerate_b4b,
+    regenerate_golden,
+)
+from priml.testing.regenerate import add_options
 
 
 if TYPE_CHECKING:
@@ -65,8 +70,9 @@ class _TorchModule(Protocol):
 # directory of the conftest that names it, so binding it here is what points
 # every priml test's XDG lookups at a tmp dir instead of the developer's own,
 # and what reclaims CUDA memory around every priml test instead of only the
-# files that remembered to import ``cleanup_cuda``. ``placed_factories`` is opt-in,
-# re-exported so any priml test may request it.
+# files that remembered to import ``cleanup_cuda``. ``placed_factories``,
+# ``regenerate_golden`` and ``regenerate_b4b`` are opt-in, re-exported so any
+# priml test may request them.
 __all__ = [
     "cleanup_cuda",
     "isolate_user_dirs",
@@ -74,6 +80,8 @@ __all__ = [
     "pytest_addoption",
     "pytest_collection_modifyitems",
     "pytest_configure",
+    "regenerate_b4b",
+    "regenerate_golden",
     "seed_rng",
 ]
 
@@ -84,13 +92,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     Defined here so the exported package ships the flags; the repo-root
     conftest calls this rather than registering its own.
     """
-    regenerate.add_options(parser)
+    add_options(parser)
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Declare the ``real_user_dirs`` marker and read the regeneration flags."""
+    """Declare the ``real_user_dirs`` marker."""
     resources.pytest_configure(config)
-    regenerate.configure(config)
 
 
 cap_math_threads()

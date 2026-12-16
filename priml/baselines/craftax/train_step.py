@@ -33,8 +33,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -57,6 +58,7 @@ from treekle import from_plain
 import numpy as np
 import torch
 
+from priml.baselines.craftax.accelerator import AcceleratorFactory, Replay, accelerator
 from priml.baselines.craftax.env import CraftaxEnv
 from priml.baselines.craftax.evaluation import Evaluation
 from priml.baselines.craftax.game.state import LOG_DTYPE
@@ -990,6 +992,12 @@ class CraftaxTrainStep:
         parallelism: NoParallel.Config = field(default_factory=NoParallel.Config)
         """The one device the policy, the rollout and the learner run on."""
 
+        accelerator: Makeable[AcceleratorFactory] = field(
+            default_factory=lambda: PartialConfig(accelerator),
+        )
+        """Chooses from the device its waits, the learner's stream and graphs:
+        CUDA's, or the host's none."""
+
         @override
         def finalize(self) -> Self:
             if self.checkpoint is not None:
@@ -1070,6 +1078,8 @@ class CraftaxTrainStep:
         self.learner = config.learner.make()
         self.learner.prepare(config)
         self.device: torch.device = config.parallelism.make().device
+        self.accelerator = config.accelerator.make()(self.device)
+        """The device's waits, the learner's stream and its captured epochs."""
         self.model = config.model.make().to(self.device)
         self.schedule = config.schedule.make()
         self.total_steps = int(config.train_budget_steps)
@@ -1126,17 +1136,13 @@ class CraftaxTrainStep:
         self._stale = False
         """Whether the learner has trained the world model since the actor's
         feature histories were last built."""
-        cuda = self.device.type == "cuda"
-        self._stream = torch.cuda.Stream(device=self.device) if cuda else None
-        """The learner's stream: its first epoch warms it, the captures run on it."""
         self._rates = [
             torch.zeros((), dtype=torch.float32, device=self.device)
             for _ in self.optimizer.param_groups
         ]
         """Each group's rate as the optimizer reads it, refilled before every epoch."""
-        self._graphs: dict[int, _LearnerGraph] = {}
-        self._pool = torch.cuda.graph_pool_handle() if cuda else None
-        """The learner graphs' shared memory pool: they never replay at once."""
+        self._graphs: dict[int, Replay[tuple[Tensor, dict[str, Tensor]]]] = {}
+        """Each slot's captured learner epoch, replayed for its later epochs."""
         self._warm = False
 
     @property
@@ -1185,15 +1191,9 @@ class CraftaxTrainStep:
         prefetch = not synchronous and self.global_step + 1 < self.total_steps
         if prefetch:
             self._rollout_start(self.write)
-        learner_stream = (
-            nullcontext() if self._stream is None else torch.cuda.stream(self._stream)
-        )
-        with self.timer_step, learner_stream:
+        with self.timer_step, self.accelerator.stream():
             losses, learner_metrics, learning_rate = self._train_epoch(self.ready)
-            if self._stream is not None:
-                # The learner's own stream only: a device-wide sync would wait
-                # for the rollout in flight and report the epoch instead.
-                self._stream.synchronize()
+            self.accelerator.synchronize_stream()
             learner_seconds = time.perf_counter() - learning
         if prefetch:
             self._rollout_finish()
@@ -1379,7 +1379,7 @@ class CraftaxTrainStep:
             # pool: the old one is released with its last graph, and capturing
             # into it again fails torch's allocator assert.
             self._graphs.clear()
-            self._pool = torch.cuda.graph_pool_handle()
+            self.accelerator.release_graphs()
         self.timer_step.load_state_dict(state_dict["timer_step"])
         self.env.load_state_dict(state_dict["env"])
         self._logs_read = _log_sums(self.env)
@@ -1394,9 +1394,8 @@ class CraftaxTrainStep:
             # rollout's rows begin windows, so no history needs a rebuild.
             self.joint.publish()
             self._stale = False
-        if self._stream is not None:
-            # The learner reads the restored slot on its own stream.
-            self._stream.wait_stream(torch.cuda.current_stream(self.device))
+        # The learner reads the restored slot on its own stream.
+        self.accelerator.follow_device()
 
     def close(self) -> None:
         """Wait for a rollout in flight, then stop every thread.
@@ -1451,8 +1450,7 @@ class CraftaxTrainStep:
         started = time.perf_counter()
         if rebuilding:
             self.rollout.rebuild_features()
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+        self.accelerator.synchronize()
         # Timed through the one wait, which also lands the copies above: theirs
         # is a fraction of a millisecond beside a rebuild's seconds.
         self.rebuild_seconds = time.perf_counter() - started if rebuilding else 0.0
@@ -1510,49 +1508,27 @@ class CraftaxTrainStep:
         # A learner that trains the world model runs eagerly: its replay reads
         # each window's contexts to the host to plan its passes, whose count
         # and shapes change from epoch to epoch.
-        if self._stream is None or not self._warm or self.joint is not None:
+        if not self.accelerator.captures or not self._warm or self.joint is not None:
             losses, metrics = self._learn_epoch(storage)
             self._warm = True
             self._stale = self.joint is not None
             return losses, metrics, learning_rate
         if slot not in self._graphs:
-            graph = torch.cuda.CUDAGraph()
-            with (
-                CAPTURE_LOCK,
-                torch.cuda.graph(
-                    graph,
-                    pool=self._pool,
-                    stream=self._stream,
-                    capture_error_mode="thread_local",
-                ),
-            ):
-                losses, metrics = self._learn_epoch(storage)
-            self._graphs[slot] = _LearnerGraph(
-                graph=graph,
-                losses=losses,
-                metrics=metrics,
-            )
-        learner = self._graphs[slot]
-        learner.graph.replay()
+            with CAPTURE_LOCK:
+                self._graphs[slot] = self.accelerator.capture(
+                    partial(self._learn_epoch, storage),
+                )
+        losses, metrics = self._graphs[slot].replay()
         # Copies: the next replay rewrites the graph's own outputs.
         return (
-            learner.losses.clone(),
-            {name: value.clone() for name, value in learner.metrics.items()},
+            losses.clone(),
+            {name: value.clone() for name, value in metrics.items()},
             learning_rate,
         )
 
     def _learn_epoch(self, storage: RolloutStorage) -> tuple[Tensor, dict[str, Tensor]]:
         """Run the learner's minibatches and optimizer steps; return the mean terms."""
         return self.learner(self, self._learner_rollout(storage))
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class _LearnerGraph:
-    """One slot's captured learner epoch and the loss terms and metrics it writes."""
-
-    graph: torch.cuda.CUDAGraph
-    losses: Tensor
-    metrics: dict[str, Tensor]
 
 
 # Numpy, not torch: the logs are the Numba step's structured records, read in place.

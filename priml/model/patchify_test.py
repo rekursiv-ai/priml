@@ -19,24 +19,27 @@ from priml.testing.golden import assert_pprint_golden
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-def test_patchify_config_pprint() -> None:
+def test_patchify_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="patchify",
         config=Patchify.Config(channels_in=2, patch_size=[2, 3]),
     )
 
 
-def test_unpatchify_config_pprint() -> None:
+def test_unpatchify_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="unpatchify",
         config=Unpatchify.Config(channels_out=2, patch_size=[2, 3]),
     )
 
 
-def test_patchify_bfb() -> None:
+def test_patchify_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="patchify",
         build_module=lambda: Patchify.Config(channels_in=2, patch_size=[2, 3]).make(),
@@ -45,8 +48,9 @@ def test_patchify_bfb() -> None:
     )
 
 
-def test_unpatchify_bfb() -> None:
+def test_unpatchify_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="unpatchify",
         build_module=lambda: Unpatchify.Config(

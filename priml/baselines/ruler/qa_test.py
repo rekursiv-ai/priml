@@ -54,6 +54,7 @@ def test_every_sample_matches_the_golden(
     name: str,
     source: type[Squad.Config | HotpotQa.Config],
     length: str,
+    regenerate_golden: bool,
 ) -> None:
     """Pin OUR qa samples, and the search's path, as text.
 
@@ -61,6 +62,7 @@ def test_every_sample_matches_the_golden(
     every field of every sample, and every draw count, equal to RULER's.
     """
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name=f"{name}_{length}",
         rendered=rendered(task(source()), int(length)),
@@ -81,6 +83,7 @@ def test_the_goldens_are_their_qa_tasks_and_sources() -> None:
 def test_the_golden_detects_another_seed() -> None:
     with expect_golden_mismatch("changed"):
         assert_text_golden(
+            regenerate=False,
             test_file=__file__,
             name="qa_1_500",
             rendered=rendered(task(Squad.Config()), 500, seed=43),

@@ -294,8 +294,13 @@ def test_nonfinite_validation_candidate_cannot_be_selected() -> None:
     assert report["fitted_forces"] == []
 
 
-def test_discovery_config_is_fully_printable() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp005", config=exp005())
+def test_discovery_config_is_fully_printable(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp005",
+        config=exp005(),
+    )
 
 
 class _ScriptedSearch:

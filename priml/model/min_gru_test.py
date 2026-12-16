@@ -8,10 +8,9 @@ torch reference at torch's bf16 tolerance.
 
 from __future__ import annotations
 
+from functools import cache
 from pathlib import Path
-from types import FunctionType, SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar, Final, cast, override
-from unittest.mock import Mock, call
 
 from torch import Tensor
 
@@ -25,6 +24,7 @@ from priml.model.min_gru import (
     MinGRUBlock,
     ScanBackward,
     ScanForward,
+    ScanKernels,
     TorchScan,
     TritonScan,
     _check_layout,
@@ -33,12 +33,15 @@ from priml.model.min_gru import (
     _terminals_view,
 )
 from priml.testing.bfb import assert_bfb_against_golden
+from priml.testing.devices import fake_accelerator
 from priml.testing.golden import assert_pprint_golden
-from priml.testing.triton_interpreter import triton_interpreter
+from priml.testing.launches import DispatchLog, RecordingKernel
+from priml.testing.triton_interpreter import is_jit, triton_interpreter
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from triton import language
+    from triton.runtime.jit import JITFunction
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -57,50 +60,6 @@ def test_min_gru_hidden_width_defaults_to_the_input_width() -> None:
     config.channels_in = 3
 
     assert config.finalize().channels_hidden == 3
-
-
-def _allow_cpu_scan(combined: Tensor) -> None:
-    del combined
-
-
-def _cdiv(value: int, divisor: int) -> int:
-    return (value + divisor - 1) // divisor
-
-
-class _FakeKernel:
-    def __init__(self) -> None:
-        self.grid: tuple[int, ...] | None = None
-        self.calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
-
-    def __getitem__(self, grid: tuple[int, ...]) -> _FakeKernel:
-        self.grid = grid
-        return self
-
-    def __call__(self, *args: object, **kwargs: object) -> None:
-        self.calls.append((args, kwargs))
-
-
-class _FakeScanKernels:
-    def __init__(self) -> None:
-        self.forward = _FakeKernel()
-        self.backward = _FakeKernel()
-        self.step = _FakeKernel()
-
-
-class _LinearSpy(torch.nn.Linear):
-    bias_arguments: ClassVar[list[bool | None]] = []
-
-    def __init__(
-        self,
-        in_features: int,
-        out_features: int,
-        bias: bool | None = True,
-        device: torch.device | None = None,
-        dtype: torch.dtype | None = None,
-    ) -> None:
-        self.bias_arguments.append(bias)
-        assert bias is False
-        super().__init__(in_features, out_features, bias, device, dtype)
 
 
 def test_min_gru_matches_hand_forward_and_returns_layer_state() -> None:
@@ -147,15 +106,13 @@ def test_min_gru_matches_hand_forward_and_returns_layer_state() -> None:
     torch.testing.assert_close(final, expected_final)
 
 
-def test_min_gru_passes_false_for_each_projection_bias(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _LinearSpy.bias_arguments.clear()
-    monkeypatch.setattr(torch.nn, "Linear", _LinearSpy)
+def test_min_gru_builds_every_projection_without_a_bias() -> None:
+    model = _min_gru(3, 4, layers=2)
 
-    _min_gru(3, 4, layers=2)
-
-    assert _LinearSpy.bias_arguments == [False, False, False]
+    projections = [model.input_projection, *model.layers]
+    assert all(isinstance(layer, torch.nn.Linear) for layer in projections)
+    assert [layer.bias for layer in projections] == [None, None, None]
+    assert not [name for name, _ in model.named_parameters() if name.endswith("bias")]
 
 
 def test_min_gru_zero_hidden_uses_shifted_identity_gradient() -> None:
@@ -286,13 +243,8 @@ def test_min_gru_is_placed_and_traces(channels_in: int, *, highway: bool) -> Non
     assert traced.params == sum(p.numel() for p in module.parameters())
 
 
-def test_the_triton_scan_costs_what_the_torch_scan_traces(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_the_triton_scan_costs_what_the_torch_scan_traces() -> None:
     """The kernels' ops count as :class:`TorchScan`'s, silo by silo, both passes."""
-    monkeypatch.setattr(min_gru, "_require_cuda", _allow_cpu_scan)
-    monkeypatch.setattr(min_gru, "_runs_triton", Mock(return_value=True))
-    monkeypatch.setattr(min_gru, "_kernels", Mock(side_effect=AssertionError))
     values = (
         torch.randn(3, 5, 4, requires_grad=True),
         torch.zeros(3, 4),
@@ -337,34 +289,23 @@ def test_scan_block_traces_and_triton_cpu_dispatch() -> None:
         ValueError,
         match=r"\ATritonScan runs on a CUDA device, not cpu; select TorchScan to run the scan elsewhere\Z",
     ):
-        TritonScan.Config().make().step(torch.randn(2, 12), inputs[:, 0], state)
+        TritonScan.Config().make().step(torch.randn(2, 12), torch.randn(2, 4), state)
     output, final = block(inputs, state, terminals)
     assert output.shape == inputs.shape
     assert final.shape == state.shape
 
 
-def test_runs_triton_checks_cuda_and_every_tensor_dtype() -> None:
-    assert _runs_triton(
-        cast(Tensor, SimpleNamespace(is_cuda=True, dtype=torch.bfloat16)),
-        cast(Tensor, SimpleNamespace(is_cuda=True, dtype=torch.float32)),
-    )
-    assert not _runs_triton(
-        cast(Tensor, SimpleNamespace(is_cuda=False, dtype=torch.float32)),
-    )
-    assert not _runs_triton(
-        cast(Tensor, SimpleNamespace(is_cuda=True, dtype=torch.float64)),
-    )
-    assert not _runs_triton(
-        cast(Tensor, SimpleNamespace(is_cuda=True, dtype=torch.float32)),
-        cast(Tensor, SimpleNamespace(is_cuda=True, dtype=torch.float64)),
-    )
+def test_runs_triton_checks_every_tensor_dtype() -> None:
+    bf16, fp32 = torch.zeros(2, dtype=torch.bfloat16), torch.zeros(3)
+    assert _runs_triton(bf16, fp32)
+    assert not _runs_triton(fp32.double())
+    assert not _runs_triton(fp32, bf16, fp32.double())
 
 
 def test_scan_private_metadata_paths() -> None:
     decay = torch.full((2, 3, 4), 0.5)
     result = _scan_affine(decay, innovation=decay, initial=torch.zeros(2, 4))
     assert result.shape == decay.shape
-    assert not _runs_triton(decay)
     boolean_terminals = torch.ones(2, 3, dtype=torch.bool)
     assert _terminals_view(boolean_terminals).dtype == torch.uint8
     numeric_terminals = torch.ones(2, 3)
@@ -902,9 +843,11 @@ def test_the_triton_scan_refuses_cpu_tensors_rather_than_changing_their_bits() -
     with pytest.raises(ValueError, match="TorchScan"):
         scan(combined, inputs, initial, terminals)
     with pytest.raises(ValueError, match="TorchScan"):
-        scan.step(combined[:, 0], inputs[:, 0], initial)
+        scan.step(combined[:, 0].contiguous(), inputs[:, 0].contiguous(), initial)
     with pytest.raises(ValueError, match="TorchScan"):
         scan.backward(combined, inputs, forward.states, terminals, forward.outputs)
+    with pytest.raises(ValueError, match="TorchScan"):
+        scan(combined.double(), inputs, initial, terminals)
 
 
 @pytest.mark.parametrize("field", ["block", "num_warps"])
@@ -999,13 +942,18 @@ def test_a_blocks_step_is_its_forward_at_one_time_step() -> None:
     assert torch.equal(carry, state)
 
 
-def test_min_gru_block_config_pprint() -> None:
+def test_min_gru_block_config_pprint(regenerate_golden: bool) -> None:
     config = MinGRUBlock.Config()
     config.channels_hidden = 4
-    assert_pprint_golden(test_file=__file__, name="min_gru_block", config=config)
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="min_gru_block",
+        config=config,
+    )
 
 
-def test_min_gru_block_bfb() -> None:
+def test_min_gru_block_bfb(regenerate_b4b: bool) -> None:
     config = MinGRUBlock.Config()
     config.channels_hidden = 2
     _, inputs, initial, terminals = _inputs(dtype=torch.float32)
@@ -1015,6 +963,7 @@ def test_min_gru_block_bfb() -> None:
         return module(*values)[0]
 
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="min_gru_block",
         build_module=config.make,
@@ -1183,13 +1132,49 @@ def _kernels_only() -> TritonScan:
     return scan
 
 
-def test_triton_scan_traces_through_its_ops_on_fake_tensors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A fake tensor reaches the ops' fake kernels, never a launch."""
-    monkeypatch.setattr(min_gru, "_require_cuda", _allow_cpu_scan)
-    monkeypatch.setattr(min_gru, "_runs_triton", Mock(return_value=True))
-    monkeypatch.setattr(min_gru, "_kernels", Mock(side_effect=AssertionError))
+def _fake_cuda_inputs(cuda: torch.device) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Return :func:`_inputs` on the fake accelerator: bf16 gates, an fp32 carry."""
+    combined, inputs, initial, terminals = _inputs(batch=2, time=3, width=4)
+    return (
+        combined.to(cuda),
+        inputs.to(cuda),
+        initial.to(cuda).float(),
+        (terminals != 0).to(cuda),
+    )
+
+
+def _swapped(
+    values: tuple[Tensor, ...],
+    index: int,
+    value: Tensor,
+) -> tuple[Tensor, ...]:
+    """Return ``values`` with the one at ``index`` replaced by ``value``."""
+    return (*values[:index], value, *values[index + 1 :])
+
+
+class _RecordedScan(TritonScan):
+    """A scan whose launches reach recording kernels, with a launch option of its own."""
+
+    launch_options: ClassVar[dict[str, bool]] = {"enable_fp_fusion": False}
+
+    @classmethod
+    @override
+    def kernels(cls) -> ScanKernels:
+        return _recorded_kernels()
+
+
+@cache
+def _recorded_kernels() -> ScanKernels:
+    """Return :class:`_RecordedScan`'s kernels, one set for the process."""
+    return ScanKernels(
+        forward=RecordingKernel(),
+        backward=RecordingKernel(),
+        step=RecordingKernel(),
+    )
+
+
+def test_triton_scan_traces_through_its_ops_on_fake_tensors() -> None:
+    """``cost``'s fake host tensors reach the ops' fake kernels, never a launch."""
     config = MinGRUBlock.Config(channels_hidden=4)
     config.scan = TritonScan.Config()
     traced = cost(
@@ -1202,33 +1187,51 @@ def test_triton_scan_traces_through_its_ops_on_fake_tensors(
     assert traced["bytes", "adjoint"].sum() > 0
 
 
-def test_triton_scan_ops_launch_the_kernels_on_real_tensors() -> None:
-    """Called on real tensors, the ops run the kernels: here Triton's CPU interpreter.
+def test_triton_scan_launches_run_the_kernels_on_real_tensors() -> None:
+    """The ops' launches run the kernels: here on Triton's CPU interpreter.
 
-    Eight lanes at a block of four make two programs.
+    Eight lanes at a block of four make two programs. The step advances its
+    carry in place, as the rollout runs it.
     """
-    ops = min_gru._scan_ops(TritonScan)
     combined, inputs, initial, terminals = _inputs(batch=2, time=3, width=4)
     grad_outputs = torch.randn(inputs.shape).to(inputs.dtype)
+    flags = _terminals_view(terminals != 0)
+    step_combined, step_inputs = combined[:, 0].contiguous(), inputs[:, 0].contiguous()
+    outputs, carry = torch.empty_like(step_inputs), initial.clone()
     with triton_interpreter(min_gru._kernels):
-        forward = ops.forward(
+        forward = min_gru._launch_forward(
             combined,
             inputs,
             initial,
-            terminals,
+            flags,
+            scan=TritonScan,
             block=4,
             num_warps=2,
         )
-        backward = ops.backward(
+        backward = min_gru._launch_backward(
             combined,
             inputs,
             forward[2],
-            terminals,
+            flags,
             grad_outputs,
+            scan=TritonScan,
+            block=4,
+            num_warps=2,
+        )
+        min_gru._launch_step(
+            step_combined,
+            step_inputs,
+            carry,
+            outputs,
+            carry,
+            scan=TritonScan,
             block=4,
             num_warps=2,
         )
     reference = TorchScan.Config().make()
+    expected_step = reference.step(step_combined, step_inputs, initial)
+    torch.testing.assert_close(outputs, expected_step[0])
+    torch.testing.assert_close(carry, expected_step[1])
     expected = reference(combined, inputs, initial, terminals)
     for actual, want in zip(
         forward,
@@ -1251,171 +1254,166 @@ def test_triton_scan_ops_launch_the_kernels_on_real_tensors() -> None:
         torch.testing.assert_close(actual, want)
 
 
-def test_triton_scan_uses_fake_host_launches_on_cpu(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(min_gru, "_require_cuda", _allow_cpu_scan)
-    runs_triton = Mock(return_value=True)
-    layout = Mock()
-    monkeypatch.setattr(min_gru, "_runs_triton", runs_triton)
-    monkeypatch.setattr(min_gru, "_check_layout", layout)
-    monkeypatch.setattr(min_gru, "triton", SimpleNamespace(cdiv=_cdiv))
-    kernels = _FakeScanKernels()
-    monkeypatch.setattr(min_gru, "_kernels", Mock(return_value=kernels))
-    monkeypatch.setattr(TritonScan, "launch_options", {"enable_fp_fusion": False})
-    scan = TritonScan.Config(block=4, num_warps=2).make()
-    combined, inputs, initial, terminals = _inputs(batch=2, time=3, width=4)
-    initial = initial.float()
-    terminals = terminals.bool()
-    result = scan(combined, inputs, initial, terminals)
-    assert result.outputs.shape == inputs.shape
-    assert result.outputs.dtype == inputs.dtype
-    assert result.final.shape == initial.shape
-    assert result.final.dtype == initial.dtype
-    assert result.states.shape == inputs.shape
-    assert result.states.dtype == initial.dtype
-    runs_triton.assert_called_once_with(combined, inputs, initial)
-    layout.assert_called_once_with(combined, inputs, initial, terminals)
-    assert kernels.forward.grid == (2,)
-    forward_args, forward_options = kernels.forward.calls[0]
-    assert len(forward_args) == 10
-    assert all(
-        actual is expected
-        for actual, expected in zip(
-            forward_args[:3],
-            (combined, inputs, initial),
-            strict=True,
+def test_triton_scan_runs_its_ops_on_cuda_tensors_of_the_kernels_dtypes() -> None:
+    """On a fake accelerator: bf16 and fp32 reach the ops, fp64 the reference.
+
+    The ops' fake kernels allocate as the launches do; the kernels' own
+    arithmetic is the interpreter test's and the GPU tests'.
+    """
+    log = DispatchLog()
+    with fake_accelerator("TritonScan") as cuda:
+        combined, inputs, initial, terminals = _fake_cuda_inputs(cuda)
+        scan = _kernels_only()
+        with log:
+            forward = scan(combined, inputs, initial, terminals)
+            backward = scan.backward(
+                combined,
+                inputs,
+                forward.states,
+                terminals,
+                forward.outputs,
+            )
+            step_combined, step_inputs = combined[:, 0].contiguous(), inputs[:, 0]
+            step_inputs = step_inputs.contiguous()
+            outputs, state = scan.step(step_combined, step_inputs, initial)
+            carry = initial.clone()
+            carried = scan.step(step_combined, step_inputs, carry, carry=carry)
+        forward_args = (combined, inputs, initial, terminals)
+        for index in range(3):
+            wide = _swapped(forward_args, index, forward_args[index].double())
+            with pytest.raises(AssertionError, match="the scan fell back"):
+                scan(*wide)
+        backward_args = (combined, inputs, forward.states, terminals, forward.outputs)
+        for index in (0, 1, 2, 4):
+            wide = _swapped(backward_args, index, backward_args[index].double())
+            with pytest.raises(AssertionError, match="the backward fell back"):
+                scan.backward(*wide)
+        step_args = (step_combined, step_inputs, initial, carry)
+        for index in range(4):
+            wide = _swapped(step_args, index, step_args[index].double())
+            with pytest.raises(AssertionError, match="the step fell back"):
+                scan.step(wide[0], wide[1], wide[2], carry=wide[3])
+    prefix = "priml_min_gru::loop_priml_model_min_gru_TritonScan_"
+    assert [
+        name.removeprefix(prefix) for name in log.names if name.startswith("priml_")
+    ] == ["forward", "backward", "step", "step"]
+    for value, like, dtype in (
+        (forward.outputs, inputs, torch.bfloat16),
+        (forward.states, inputs, torch.float32),
+        (forward.final, initial, torch.float32),
+        (backward.grad_combined, combined, torch.bfloat16),
+        (backward.grad_inputs, inputs, torch.bfloat16),
+        (backward.grad_initial, initial, torch.float32),
+        (outputs, step_inputs, torch.bfloat16),
+        (state, initial, torch.float32),
+    ):
+        assert (value.shape, value.dtype, value.device) == (
+            like.shape,
+            dtype,
+            like.device,
         )
-    )
-    assert isinstance(forward_args[3], Tensor)
-    assert forward_args[3].dtype == torch.uint8
-    assert torch.equal(forward_args[3], terminals.view(torch.uint8))
-    assert forward_args[3].data_ptr() == terminals.data_ptr()
-    assert forward_args[4] is result.outputs
-    assert forward_args[5] is result.final
-    assert forward_args[6] is result.states
-    assert forward_args[7:] == (8, 3, 4)
-    assert forward_options == {"block": 4, "num_warps": 2, "enable_fp_fusion": False}
-    combined_step = combined[:, 0].contiguous()
-    inputs_step = inputs[:, 0].contiguous()
-    initial_step = initial.float()
-    output, state = scan.step(combined_step, inputs_step, initial_step)
-    assert output.shape == inputs_step.shape
-    assert output.dtype == inputs.dtype
-    assert state.shape == initial.shape
-    assert state.dtype == torch.float32
-    assert kernels.step.grid == (2,)
-    step_args, step_options = kernels.step.calls[0]
-    assert len(step_args) == 7
-    assert all(
-        actual is expected
-        for actual, expected in zip(
-            step_args[:5],
-            (combined_step, inputs_step, initial_step, output, state),
-            strict=True,
+    assert like.device.type == "cuda"
+    assert carried[1] is carry
+
+
+def test_the_triton_scan_hands_the_reference_every_argument() -> None:
+    """fp64 gates run :class:`TorchScan`, which reads all of the call's tensors."""
+    with fake_accelerator("TritonScan") as cuda:
+        combined, inputs, initial, terminals = _fake_cuda_inputs(cuda)
+        scan = TritonScan.Config().make()
+        wide = combined.double()
+        forward = scan(wide, inputs, initial, terminals)
+        backward = scan.backward(
+            wide,
+            inputs,
+            forward.states,
+            terminals,
+            forward.outputs,
         )
-    )
-    assert step_args[5:] == (8, 4)
-    assert step_options == {"block": 4, "num_warps": 2, "enable_fp_fusion": False}
-    carry = torch.full_like(initial_step, 9)
-    carried_output, carried_state = scan.step(
-        combined_step,
-        inputs_step,
-        initial_step,
-        carry=carry,
-    )
-    assert carried_state is carry
-    carried_args, carried_options = kernels.step.calls[1]
-    assert all(
-        actual is expected
-        for actual, expected in zip(
-            carried_args[:5],
-            (combined_step, inputs_step, initial_step, carried_output, carry),
-            strict=True,
-        )
-    )
-    assert carried_args[5:] == (8, 4)
-    assert carried_options == step_options
-    assert runs_triton.call_args_list == [
-        call(combined, inputs, initial),
-        call(combined_step, inputs_step, initial_step),
-        call(combined_step, inputs_step, initial_step, carry),
-    ]
-    assert layout.call_args_list == [
-        call(combined, inputs, initial, terminals),
-        call(combined_step, inputs_step, initial_step),
-        call(combined_step, inputs_step, initial_step, carry),
-    ]
-    states = result.states
-    grad_outputs = torch.ones_like(result.outputs)
-    backward = scan.backward(combined, inputs, states, terminals, grad_outputs)
-    assert backward.grad_combined.shape == combined.shape
-    assert backward.grad_combined.dtype == combined.dtype
-    assert backward.grad_combined.device == combined.device
-    assert backward.grad_inputs.shape == inputs.shape
-    assert backward.grad_inputs.dtype == inputs.dtype
-    assert backward.grad_inputs.device == inputs.device
+    assert forward.states.shape == inputs.shape
+    assert backward.grad_combined.dtype == torch.float64
     assert backward.grad_initial.shape == initial.shape
-    assert backward.grad_initial.dtype == states.dtype
-    assert backward.grad_initial.device == states.device
-    assert runs_triton.call_args_list == [
-        call(combined, inputs, initial),
-        call(combined_step, inputs_step, initial_step),
-        call(combined_step, inputs_step, initial_step, carry),
-        call(combined, inputs, states, grad_outputs),
-    ]
-    assert layout.call_args_list == [
-        call(combined, inputs, initial, terminals),
-        call(combined_step, inputs_step, initial_step),
-        call(combined_step, inputs_step, initial_step, carry),
-        call(combined, inputs, states, terminals, grad_outputs),
-    ]
-    assert kernels.backward.grid == (2,)
-    backward_args, backward_options = kernels.backward.calls[0]
-    assert len(backward_args) == 11
-    assert all(
-        actual is expected
-        for actual, expected in zip(
-            backward_args[:3],
-            (combined, inputs, states),
-            strict=True,
-        )
-    )
-    assert isinstance(backward_args[3], Tensor)
-    assert backward_args[3].dtype == torch.uint8
-    assert torch.equal(backward_args[3], terminals.view(torch.uint8))
-    assert backward_args[3].data_ptr() == terminals.data_ptr()
-    assert backward_args[4] is grad_outputs
-    assert backward_args[5] is backward.grad_combined
-    assert backward_args[6] is backward.grad_inputs
-    assert backward_args[7] is backward.grad_initial
-    assert backward_args[8:] == (8, 3, 4)
-    assert backward_options == {"block": 4, "num_warps": 2, "enable_fp_fusion": False}
 
 
-def test_triton_scan_uses_torch_reference_on_cpu(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(min_gru, "_require_cuda", _allow_cpu_scan)
-    scan = TritonScan.Config(block=4, num_warps=2).make()
+def test_the_triton_scan_refuses_a_strided_tensor_in_every_position() -> None:
+    with fake_accelerator("TritonScan") as cuda:
+        combined, inputs, initial, terminals = _fake_cuda_inputs(cuda)
+        scan = TritonScan.Config().make()
+        forward = scan(combined, inputs, initial, terminals)
+        forward_args = (combined, inputs, initial, terminals)
+        backward_args = (combined, inputs, forward.states, terminals, forward.outputs)
+        step_args = (combined[:, 0].contiguous(), inputs[:, 0].contiguous(), initial)
+        for call, arguments in (
+            (scan, forward_args),
+            (scan.backward, backward_args),
+            (scan.step, step_args),
+        ):
+            for index, value in enumerate(arguments):
+                with pytest.raises(ValueError, match="contiguous"):
+                    call(*_swapped(arguments, index, value.mT.contiguous().mT))
+        with pytest.raises(ValueError, match="contiguous"):
+            scan.step(*step_args, carry=initial.mT.contiguous().mT)
+
+
+def test_the_launches_hand_each_kernel_its_tensors_sizes_and_options() -> None:
+    """Eight lanes at a block of four make two programs; every launch adds the options."""
     combined, inputs, initial, terminals = _inputs(batch=2, time=3, width=4)
-    result = scan(combined, inputs, initial, terminals)
-    assert result.outputs.shape == inputs.shape
-    output, state = scan.step(
-        combined[:, 0].contiguous(),
-        inputs[:, 0].contiguous(),
-        initial,
-    )
-    assert output.shape == inputs[:, 0].shape
-    assert state.shape == initial.shape
-    backward = scan.backward(
+    flags = _terminals_view(terminals != 0)
+    outputs, final, states = min_gru._launch_forward(
         combined,
         inputs,
-        result.states,
-        terminals,
-        torch.ones_like(result.outputs),
+        initial,
+        flags,
+        scan=_RecordedScan,
+        block=4,
+        num_warps=2,
     )
-    assert backward.grad_combined.shape == combined.shape
+    gradients = min_gru._launch_backward(
+        combined,
+        inputs,
+        states,
+        flags,
+        outputs,
+        scan=_RecordedScan,
+        block=4,
+        num_warps=2,
+    )
+    step_combined, step_inputs = combined[:, 0], inputs[:, 0]
+    step_outputs, carry = torch.empty_like(step_inputs), initial.clone()
+    min_gru._launch_step(
+        step_combined,
+        step_inputs,
+        carry,
+        step_outputs,
+        carry,
+        scan=_RecordedScan,
+        block=4,
+        num_warps=2,
+    )
+    kernels = _recorded_kernels()
+    for kernel, tensors, sizes in (
+        (
+            kernels.forward,
+            (combined, inputs, initial, flags, outputs, final, states),
+            (8, 3, 4),
+        ),
+        (
+            kernels.backward,
+            (combined, inputs, states, flags, outputs, *gradients),
+            (8, 3, 4),
+        ),
+        (
+            kernels.step,
+            (step_combined, step_inputs, carry, step_outputs, carry),
+            (8, 4),
+        ),
+    ):
+        assert isinstance(kernel, RecordingKernel)
+        args, options = kernel.calls[-1]
+        assert kernel.grids[-1] == (2,)
+        assert [id(arg) for arg in args[: len(tensors)]] == [*map(id, tensors)]
+        assert args[len(tensors) :] == sizes
+        assert options == {"block": 4, "num_warps": 2, "enable_fp_fusion": False}
 
 
 def test_check_layout_accepts_a_single_contiguous_tensor() -> None:
@@ -1459,32 +1457,20 @@ def test_torch_scan_step_matches_the_explicit_three_gate_recurrence() -> None:
     assert next_state.dtype == state.dtype
 
 
-def test_triton_scan_step_fallback_reuses_requested_carry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(min_gru, "_require_cuda", _allow_cpu_scan)
-    runs_triton = Mock(return_value=False)
-    kernels = _FakeScanKernels()
-    monkeypatch.setattr(min_gru, "_runs_triton", runs_triton)
-    monkeypatch.setattr(min_gru, "_kernels", Mock(return_value=kernels))
-    scan = TritonScan.Config(block=4, num_warps=2).make()
+def test_triton_scan_step_fallback_reuses_requested_carry() -> None:
+    """An fp64 carry runs the reference step, which writes into that carry."""
     combined, inputs, state, _ = _inputs(batch=2, time=3, width=4)
-    combined_step = combined[:, 0].contiguous()
-    inputs_step = inputs[:, 0].contiguous()
-    carry = torch.full_like(state, 9)
-    expected = (
-        TorchScan.Config()
-        .make()
-        .step(combined_step, inputs_step, state.clone(), carry=carry.clone())
-    )
-
-    outputs, next_state = scan.step(combined_step, inputs_step, state, carry=carry)
-
-    runs_triton.assert_called_once_with(combined_step, inputs_step, state, carry)
+    with fake_accelerator("TritonScan") as cuda:
+        combined_step = combined[:, 0].contiguous().to(cuda)
+        inputs_step = inputs[:, 0].contiguous().to(cuda)
+        carry = torch.empty(state.shape, dtype=torch.float64, device=cuda)
+        outputs, next_state = (
+            TritonScan.Config()
+            .make()
+            .step(combined_step, inputs_step, state.to(cuda), carry=carry)
+        )
     assert next_state is carry
-    assert torch.equal(outputs, expected[0])
-    assert torch.equal(carry, expected[1])
-    assert kernels.step.calls == []
+    assert (outputs.shape, outputs.dtype) == (inputs_step.shape, inputs_step.dtype)
 
 
 def test_triton_scan_constructor_installs_torch_reference() -> None:
@@ -1505,32 +1491,53 @@ def test_triton_scan_constructor_installs_torch_reference() -> None:
     assert result.states.dtype == torch.float64
 
 
-def test_the_kernel_table_binds_each_helper_into_its_callers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Built once per helper set; an injected helper replaces the default."""
-    built: list[tuple[str, tuple[str, ...]]] = []
+def test_the_kernel_table_binds_each_helper_into_its_callers() -> None:
+    """Built once per helper set; an injected helper replaces the default.
 
-    def record(kernel: Callable[..., object], **helpers: object) -> str:
-        assert isinstance(kernel, FunctionType)
-        name = kernel.__name__
-        built.append((name, tuple(sorted(helpers))))
-        return name
+    Each jitted kernel names the body it compiles and the jitted helpers its
+    globals bind, down to the sigmoid every update calls.
+    """
+    kernels = min_gru._kernels(_sigmoid_triton=_sigmoid_stub)
+    assert min_gru._kernels(_sigmoid_triton=_sigmoid_stub) is kernels
+    for kernel, body, update, step in (
+        (kernels.forward, "_scan_forward_triton", "_forward_update_triton", "fwd"),
+        (kernels.backward, "_scan_backward_triton", "_backward_update_triton", "bwd"),
+    ):
+        assert _jitted(kernel).fn.__name__ == body, step
+        updating = _bound(kernel, update)
+        assert updating.fn.__name__ == update, step
+        assert _bound(updating, "_sigmoid_triton").fn is not min_gru._sigmoid_triton
+        assert _bound(updating, "_sigmoid_triton").fn.__code__ is (
+            _sigmoid_stub.__code__
+        ), step
+        candidate = _bound(updating, "_candidate_triton")
+        assert _bound(candidate, "_sigmoid_triton") is _bound(
+            updating,
+            "_sigmoid_triton",
+        ), step
+    assert _bound(kernels.step, "_sigmoid_triton").fn.__code__ is (
+        _sigmoid_stub.__code__
+    )
+    plain = min_gru._kernels()
+    assert _bound(plain.step, "_sigmoid_triton").fn.__code__ is (
+        min_gru._sigmoid_triton.__code__
+    )
 
-    def sigmoid_stub() -> None:
-        """Stand in for the default sigmoid helper."""
 
-    monkeypatch.setattr(min_gru, "jit_kernel", record)
-    min_gru._kernels.cache_clear()
-    try:
-        kernels = min_gru._kernels(_sigmoid_triton=sigmoid_stub)
-    finally:
-        min_gru._kernels.cache_clear()
-    assert built[0] == ("sigmoid_stub", ())
-    assert kernels.forward == "_scan_forward_triton"
-    assert kernels.backward == "_scan_backward_triton"
-    names = {name for name, _ in built}
-    assert {"_forward_update_triton", "_backward_update_triton"} <= names
+def _sigmoid_stub(x: language.tensor) -> language.tensor:
+    """Stand in for the default sigmoid helper."""
+    return x
+
+
+def _jitted(kernel: object) -> JITFunction[..., object]:
+    """Narrow a kernel to the jitted function it is."""
+    assert is_jit(kernel)
+    return kernel
+
+
+def _bound(kernel: object, name: str) -> JITFunction[..., object]:
+    """Return the jitted helper ``kernel`` binds under ``name``."""
+    return _jitted(cast("object", _jitted(kernel).fn.__globals__[name]))
 
 
 if __name__ == "__main__":

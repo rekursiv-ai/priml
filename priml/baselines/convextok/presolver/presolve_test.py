@@ -43,6 +43,7 @@ _CPU: Final = torch.device("cpu")
 
 def test_index_dtypes_hand_the_kernel_its_recorded_compiled_signature(
     monkeypatch: pytest.MonkeyPatch,
+    regenerate_golden: bool,
 ) -> None:
     # A second specialization of a cached kernel can segfault a later process.
     # Numba specializes by its arguments' types, so both index widths must type
@@ -69,6 +70,7 @@ def test_index_dtypes_hand_the_kernel_its_recorded_compiled_signature(
     assert len(signatures) == 2
     for signature in signatures:
         assert_text_golden(
+            regenerate=regenerate_golden,
             test_file=__file__,
             name="new_core_signature",
             rendered=signature,

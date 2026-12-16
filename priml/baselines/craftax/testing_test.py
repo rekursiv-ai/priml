@@ -34,12 +34,16 @@ from priml.baselines.craftax.policies.actor_critic import ActorCritic
 from priml.baselines.craftax.policies.encoder import MLP, BoardEncoder
 from priml.baselines.craftax.policies.rnn import ActorCriticRNN
 from priml.baselines.craftax.rollout import StepGraph, TorchPhiloxSampler
-from priml.baselines.craftax.testing import FakeEnv, _golden_path
+from priml.baselines.craftax.testing import (
+    FakeEnv,
+    StoppingAccelerator,
+    WaitedError,
+    _golden_path,
+)
 from priml.baselines.craftax.train_step import AgentWindows
 from priml.baselines.craftax.world_model.feature import InitialWeights, Refill
 from priml.loss.policy_gradient import TorchPPO
 from priml.model.min_gru import TorchScan
-from priml.testing import regenerate
 
 
 if TYPE_CHECKING:
@@ -80,34 +84,38 @@ def test_fake_env_buffers_are_as_wide_as_the_env_and_the_policy_read() -> None:
 
 
 def test_assert_golden_passes_a_matching_golden_and_fails_a_changed_one(
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     test_file = _golden_dir(tmp_path, minted=True)
-    regenerate.override(monkeypatch, golden=False)
-    testing.assert_golden(test_file=test_file, name="probe", lines=["value 1"])
+    testing.assert_golden(
+        test_file=test_file,
+        name="probe",
+        lines=["value 1"],
+        regenerate=False,
+    )
     with pytest.raises(AssertionError, match="probe changed"):
-        testing.assert_golden(test_file=test_file, name="probe", lines=["value 2"])
+        testing.assert_golden(
+            test_file=test_file,
+            name="probe",
+            lines=["value 2"],
+            regenerate=False,
+        )
 
 
-def test_assert_golden_fails_without_its_golden_on_any_host(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
+def test_assert_golden_fails_without_its_golden_on_any_host(tmp_path: Path) -> None:
     test_file = _golden_dir(tmp_path, minted=False)
-    regenerate.override(monkeypatch, golden=False)
     with pytest.raises(AssertionError, match="Missing golden regenerated"):
-        testing.assert_golden(test_file=test_file, name="probe", lines=["value 1"])
+        testing.assert_golden(
+            test_file=test_file,
+            name="probe",
+            lines=["value 1"],
+            regenerate=False,
+        )
 
 
 @pytest.mark.parametrize("minted", [False, True])
-def test_golden_overwrite_writes_the_golden(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    minted: bool,
-) -> None:
+def test_golden_overwrite_writes_the_golden(tmp_path: Path, minted: bool) -> None:
     test_file = _golden_dir(tmp_path, minted=minted)
-    regenerate.override(monkeypatch, golden=True)
     outcome = (
         nullcontext()
         if minted
@@ -118,25 +126,23 @@ def test_golden_overwrite_writes_the_golden(
             test_file=test_file,
             name="probe",
             lines=["value 2", "value 3"],
+            regenerate=True,
         )
     golden = tmp_path / "testdata" / "probe.txt"
     assert golden.read_text(encoding="utf-8") == "value 2\nvalue 3\n"
 
 
-def test_a_changed_golden_fails_with_its_name_and_unified_diff(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
+def test_a_changed_golden_fails_with_its_name_and_unified_diff(tmp_path: Path) -> None:
     """A golden is read from ``<name>.txt``; the message diffs it against now."""
     testdata = tmp_path / "testdata"
     testdata.mkdir()
     (testdata / "probe.txt").write_text("value 1\nvalue 2\n", encoding="utf-8")
-    regenerate.override(monkeypatch, golden=False)
     try:
         testing.assert_golden(
             test_file=str(tmp_path / "probe_test.py"),
             name="probe",
             lines=["value 1", "value 3"],
+            regenerate=False,
         )
     except AssertionError as changed:
         message = str(changed)
@@ -163,11 +169,11 @@ def test_assert_golden_reads_the_golden_as_utf8(
         return real_read_text(self, encoding=encoding)
 
     monkeypatch.setattr(Path, "read_text", spy)
-    regenerate.override(monkeypatch, golden=False)
     testing.assert_golden(
         test_file=str(tmp_path / "probe_test.py"),
         name="probe",
         lines=["calf\u00e9"],
+        regenerate=False,
     )
     assert reads == ["utf-8"]
     assert testing.read_golden(
@@ -214,7 +220,9 @@ def test_smoke_feature_is_a_float32_refill_over_the_smoke_world_model() -> None:
     assert (config.layers, config.hook_interval, config.dtype) == (1, 2, torch.float32)
 
 
-def test_a_portable_rollout_has_its_steps_geometry_and_draws_alike() -> None:
+def test_a_portable_rollout_has_its_steps_geometry_and_draws_alike(
+    regenerate_golden: bool,
+) -> None:
     # 2 agents, a horizon of 3 and its bootstrap row, 5 observation floats, 6
     # actions, and a carry of one layer of 7; the golden pins every draw.
     def initial_state(agents: int) -> Tensor:
@@ -245,7 +253,12 @@ def test_a_portable_rollout_has_its_steps_geometry_and_draws_alike() -> None:
         for field in fields(rollout)
         if getattr(rollout, field.name) is not None
     ]
-    testing.assert_golden(test_file=__file__, name="portable_rollout", lines=lines)
+    testing.assert_golden(
+        test_file=__file__,
+        name="portable_rollout",
+        lines=lines,
+        regenerate=regenerate_golden,
+    )
 
 
 def test_smoke_weights_copy_one_build_of_the_smoke_world_model() -> None:
@@ -449,12 +462,8 @@ def test_a_golden_is_named_for_itself_in_testdata_beside_its_test(
     assert path == tmp_path.resolve() / "testdata" / "probe.txt"
 
 
-def test_read_golden_returns_the_golden_assert_golden_compares(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
+def test_read_golden_returns_the_golden_assert_golden_compares(tmp_path: Path) -> None:
     test_file = _golden_dir(tmp_path, minted=True)
-    regenerate.override(monkeypatch, golden=False)
     assert testing.read_golden(test_file=test_file, name="probe") == ["value 1"]
 
 
@@ -752,6 +761,14 @@ def _golden_dir(tmp_path: Path, *, minted: bool) -> str:
     if minted:
         (testdata / "probe.txt").write_text("value 1\n", encoding="utf-8")
     return str(tmp_path / "probe_test.py")
+
+
+def test_the_stopping_accelerator_stops_at_the_wait_naming_its_device() -> None:
+    stopping = StoppingAccelerator(torch.device("cuda", 1))
+    stopping.synchronize_stream()
+    with pytest.raises(WaitedError, match=r"\Acuda:1\Z") as waited:
+        stopping.synchronize()
+    assert waited.value.device == torch.device("cuda", 1)
 
 
 if __name__ == "__main__":

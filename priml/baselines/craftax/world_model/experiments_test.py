@@ -438,8 +438,13 @@ def test_wandb_runs_are_named_after_their_experiment_and_seed(
 
 
 @pytest.mark.compute_large_fixture
-def test_exp001_matches_its_golden() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp001", config=exp001())
+def test_exp001_matches_its_golden(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp001",
+        config=exp001(),
+    )
 
 
 def test_module_docstring_lists_every_experiment() -> None:

@@ -107,16 +107,18 @@ class _PassthroughModule(nn.Module):
         return torch.cat((self.read(input), self.read_write(input)))
 
 
-def test_passthrough_text() -> None:
+def test_passthrough_text(regenerate_golden: bool) -> None:
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="passthrough",
         rendered=str(_PassthroughModule()),
     )
 
 
-def test_passthrough_bfb() -> None:
+def test_passthrough_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="passthrough",
         build_module=_PassthroughModule,

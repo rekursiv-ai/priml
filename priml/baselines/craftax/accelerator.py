@@ -1,0 +1,575 @@
+"""What the craftax actor and learner ask of their device beyond its tensors.
+
+Waits, streams and CUDA graphs. :func:`accelerator` chooses one from the device.
+:class:`CudaAccelerator` runs the learner on its own stream and captures its
+epochs as CUDA graphs that replay, and gives each rollout buffer a
+:class:`Lane`: a stream of its own on which the buffer's step is captured once
+and replayed. :class:`HostAccelerator` waits for nothing, captures nothing and
+has no lanes, so the host runs everything eagerly, in program order. A step or
+a rollout builds its accelerator from a factory, so a test hands it a scripted
+one, and a scripted ``torch.cuda`` (:class:`CudaCalls`) drives
+:class:`CudaAccelerator` without a GPU.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import dataclass
+from functools import cached_property, partial
+from typing import TYPE_CHECKING, Protocol, Self, cast
+
+import ctypes
+
+import numpy as np
+import torch
+
+from priml.kernel import registered_once
+
+
+if TYPE_CHECKING:
+    from types import TracebackType
+
+    from numba.core.ccallback import CFunc
+    from torch.cuda import _POOL_HANDLE
+
+    import numba
+else:
+    from wrapt import lazy_import
+
+    numba = lazy_import("numba")
+
+
+type Launcher = Callable[[np.uint64, np.uint64], int]
+"""``launch(graph_exec, stream)``: launch a captured graph on a stream and wait for
+it; the driver's status, 0 on success."""
+
+
+class DeviceContext(Protocol):
+    """A context that queues the work inside somewhere: on a stream, into a graph."""
+
+    def __enter__(self) -> None:
+        """Start queueing there."""
+        ...
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+        /,
+    ) -> bool | None:
+        """Stop queueing there."""
+        ...
+
+
+class Replay[T](Protocol):
+    """A captured run: each replay runs it again and returns its outputs."""
+
+    def replay(self) -> T:
+        """Run the captured work again; return the outputs it writes."""
+        ...
+
+
+class LaneGraph(Protocol):
+    """A step captured on a :class:`Lane`, replayed on whatever stream is current."""
+
+    @property
+    def handle(self) -> int:
+        """The graph's executable (``cudaGraphExec_t``), for the driver's launch."""
+        ...
+
+    def replay(self) -> None:
+        """Launch the captured step on the current stream."""
+        ...
+
+
+class Lane(Protocol):
+    """One rollout buffer's own stream, at the device's highest priority."""
+
+    @property
+    def handle(self) -> int:
+        """The stream (``cudaStream_t``), for the driver's launch."""
+        ...
+
+    def enter(self) -> DeviceContext:
+        """Queue the work inside on this lane."""
+        ...
+
+    def synchronize(self) -> None:
+        """Return once this lane has run its queued work."""
+        ...
+
+    def follow_device(self) -> None:
+        """Order this lane's later work after the device's current stream's."""
+        ...
+
+    def lead_device(self) -> None:
+        """Order the device's current stream's later work after this lane's."""
+        ...
+
+    def capture(
+        self,
+        run: Callable[[], None],
+        *,
+        pool_of: LaneGraph | None,
+    ) -> LaneGraph:
+        """Capture ``run`` on this lane, thread-locally, in ``pool_of``'s memory pool.
+
+        Args:
+          run: The step; it runs once, captured, and writes nothing until a
+            replay.
+          pool_of: A graph captured before on this lane whose pool the new one
+            shares, as graphs that never replay at once may; None takes a new
+            one.
+
+        Returns:
+          graph: The captured step.
+
+        """
+        ...
+
+    def launcher(self) -> Launcher:
+        """Return the driver's launch, which a ``nogil`` loop calls without Python."""
+        ...
+
+
+class Accelerator(Protocol):
+    """The device calls a train step or a rollout makes beside its tensors' own."""
+
+    @property
+    def captures(self) -> bool:
+        """Whether a learner epoch after the first is captured, then replayed."""
+        ...
+
+    def synchronize(self) -> None:
+        """Return once the device has run every stream's queued work."""
+        ...
+
+    def stream(self) -> DeviceContext:
+        """Queue the work inside on the learner's own stream."""
+        ...
+
+    def synchronize_stream(self) -> None:
+        """Return once the learner's stream has run its queued work."""
+        ...
+
+    def follow_device(self) -> None:
+        """Order the learner's stream after the work already queued on the device."""
+        ...
+
+    def capture[T](self, run: Callable[[], T]) -> Replay[T]:
+        """Capture ``run`` on the learner's stream; the replay runs it."""
+        ...
+
+    def release_graphs(self) -> None:
+        """Give up the captured graphs' memory; the next capture takes new."""
+        ...
+
+    def lane(self) -> Lane | None:
+        """Return a new rollout buffer's lane; None where every step runs eagerly."""
+        ...
+
+
+class AcceleratorFactory(Protocol):
+    """Chooses a step's accelerator from the device it runs on."""
+
+    def __call__(self, device: torch.device) -> Accelerator:
+        """Return the accelerator for ``device``."""
+        ...
+
+
+def accelerator(device: torch.device) -> Accelerator:
+    """Return :class:`CudaAccelerator` on a CUDA device, :class:`HostAccelerator` elsewhere.
+
+    Args:
+      device: Where the step's tensors live.
+
+    Returns:
+      accelerator: The device's calls; the CUDA one makes none until asked.
+
+    """
+    if device.type == "cuda":
+        return CudaAccelerator(device, cuda=cuda_calls())
+    return HostAccelerator(device)
+
+
+def cuda_calls() -> CudaCalls[torch.cuda.Stream, torch.cuda.CUDAGraph, _POOL_HANDLE]:
+    """Return ``torch.cuda``'s calls, each in its role.
+
+    Returns:
+      calls: What a CUDA accelerator or a graphed engine step calls.
+
+    """
+    cuda = torch.cuda
+    return CudaCalls(
+        device=cuda.device,
+        default_generator=_default_generator,
+        new_stream=cuda.Stream,
+        new_graph=cuda.CUDAGraph,
+        graph=cuda.graph,
+        new_pool=cuda.graph_pool_handle,
+        graph_pool=cuda.CUDAGraph.pool,
+        stream=cuda.stream,
+        current_stream=cuda.current_stream,
+        synchronize=cuda.synchronize,
+        driver=partial(ctypes.CDLL, "libcuda.so.1"),
+        compile_launcher=numba.cfunc,
+    )
+
+
+class HostAccelerator:
+    """The host's: its work runs in program order, so there is nothing to wait for."""
+
+    captures = False
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+
+    def synchronize(self) -> None:
+        """Return at once."""
+
+    def stream(self) -> DeviceContext:
+        """Run the work inside as it is: the host has one stream."""
+        return nullcontext()
+
+    def synchronize_stream(self) -> None:
+        """Return at once."""
+
+    def follow_device(self) -> None:
+        """Order nothing: the host already did."""
+
+    def capture[T](self, run: Callable[[], T]) -> Replay[T]:
+        """Refuse: the host captures no graphs; a step runs its epochs eagerly.
+
+        Args:
+          run: The work, which is not run.
+
+        Returns:
+          replay: Never.
+
+        Raises:
+          RuntimeError: Always.
+
+        """
+        del run
+        raise RuntimeError("the host captures no graphs; run the epoch eagerly")
+
+    def release_graphs(self) -> None:
+        """Give up nothing: the host captured none."""
+
+    def lane(self) -> Lane | None:
+        """Return None: a host buffer steps eagerly, on the one stream."""
+        return None
+
+
+class CudaStream(Protocol):
+    """A CUDA stream, as the accelerator uses one."""
+
+    @property
+    def cuda_stream(self) -> int:
+        """The ``cudaStream_t``."""
+        ...
+
+    def synchronize(self) -> None:
+        """Return once the stream has run its queued work."""
+        ...
+
+    def wait_stream(self, stream: Self) -> None:
+        """Order this stream's later work after ``stream``'s queued work."""
+        ...
+
+    def priority_range(self) -> tuple[int, int]:
+        """Return the device's lowest and highest stream priorities."""
+        ...
+
+
+class CudaGraph(Protocol):
+    """A CUDA graph, as the accelerator uses one."""
+
+    def replay(self) -> None:
+        """Launch the captured work again."""
+        ...
+
+    def raw_cuda_graph_exec(self) -> int:
+        """Return the ``cudaGraphExec_t``."""
+        ...
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CudaCalls[S: CudaStream, G: CudaGraph, P]:
+    """The ``torch.cuda`` calls :class:`CudaAccelerator` makes, each by its role."""
+
+    device: Callable[[torch.device], DeviceContext]
+    """``torch.cuda.device``: make a device the current one."""
+
+    default_generator: Callable[[torch.device], torch.Generator]
+    """A device's default generator, which a capture tracks without registration."""
+
+    new_stream: Callable[[torch.device, int], S]
+    """``torch.cuda.Stream``: make a stream on a device, at a priority."""
+
+    new_graph: Callable[[], G]
+    """``torch.cuda.CUDAGraph``: make an empty graph to capture into."""
+
+    graph: Callable[[G, P | None, S | None, str], DeviceContext]
+    """``torch.cuda.graph``: capture the work queued inside, by graph, pool,
+    stream and capture error mode."""
+
+    new_pool: Callable[[], P]
+    """``torch.cuda.graph_pool_handle``: a new memory pool for graphs to share."""
+
+    graph_pool: Callable[[G], P]
+    """``CUDAGraph.pool``: the memory pool a graph was captured into."""
+
+    stream: Callable[[S], DeviceContext]
+    """``torch.cuda.stream``: queue the work inside on a stream."""
+
+    current_stream: Callable[[torch.device], S]
+    """``torch.cuda.current_stream``: a device's current stream."""
+
+    synchronize: Callable[[torch.device], None]
+    """``torch.cuda.synchronize``: wait for every stream on a device."""
+
+    driver: partial[ctypes.CDLL]
+    """Load the CUDA driver library, whose graph launch a ``nogil`` loop calls."""
+
+    compile_launcher: Callable[[str], LauncherCompiler]
+    """``numba.cfunc``: compile a launch, by signature, into a C function."""
+
+
+class LauncherCompiler(Protocol):
+    """Compiles a launch into a C function a ``nogil`` loop calls."""
+
+    def __call__(self, launch: Launcher, /) -> CFunc[Launcher] | Launcher:
+        """Return ``launch``, callable without Python."""
+        ...
+
+
+class CudaAccelerator[S: CudaStream, G: CudaGraph, P]:
+    """CUDA's: the learner on its own stream, its epochs captured as graphs.
+
+    The stream is made on first use, so a step that only waits on the device
+    makes none. Every graph shares one memory pool until :meth:`release_graphs`,
+    since the graphs never replay at once.
+    """
+
+    captures = True
+
+    def __init__(self, device: torch.device, *, cuda: CudaCalls[S, G, P]) -> None:
+        """Keep the device and its calls; make nothing yet.
+
+        Args:
+          device: A CUDA device.
+          cuda: ``torch.cuda``, or a scripted stand-in.
+
+        """
+        self.device = device
+        self.cuda = cuda
+        self._pool: P | None = None
+
+    @cached_property
+    def learner_stream(self) -> S:
+        """The learner's stream: its first epoch warms it, the captures run on it."""
+        return self.cuda.new_stream(self.device, 0)
+
+    def synchronize(self) -> None:
+        """Return once the device has run every stream's queued work."""
+        self.cuda.synchronize(self.device)
+
+    def stream(self) -> DeviceContext:
+        """Queue the work inside on the learner's stream."""
+        return self.cuda.stream(self.learner_stream)
+
+    def synchronize_stream(self) -> None:
+        """Return once the learner's stream alone has run its queued work.
+
+        A device-wide wait would also wait for a rollout in flight.
+        """
+        self.learner_stream.synchronize()
+
+    def follow_device(self) -> None:
+        """Order the learner's stream after the device's current stream."""
+        self.learner_stream.wait_stream(self.cuda.current_stream(self.device))
+
+    def capture[T](self, run: Callable[[], T]) -> Replay[T]:
+        """Capture ``run`` as a graph on the learner's stream, in the shared pool.
+
+        Args:
+          run: The work; it runs once, captured, and writes the outputs it
+            returns, which every replay rewrites.
+
+        Returns:
+          replay: Launches the graph again and returns those outputs.
+
+        """
+        if self._pool is None:
+            self._pool = self.cuda.new_pool()
+        graph = self.cuda.new_graph()
+        with self.cuda.graph(graph, self._pool, self.learner_stream, "thread_local"):
+            outputs = run()
+        return _GraphReplay(graph=graph, outputs=outputs)
+
+    def release_graphs(self) -> None:
+        """Take a new pool for the next capture: capturing into a released one fails."""
+        self._pool = None
+
+    def lane(self) -> CudaLane[S, G, P]:
+        """Return a new rollout buffer's lane, at the device's highest priority.
+
+        A rollout's short kernels then do not queue behind the learner's long
+        ones.
+
+        Returns:
+          lane: Its own stream.
+
+        """
+        return CudaLane(self.device, cuda=self.cuda)
+
+
+class CudaLane[S: CudaStream, G: CudaGraph, P]:
+    """A rollout buffer's own stream on a CUDA device."""
+
+    def __init__(self, device: torch.device, *, cuda: CudaCalls[S, G, P]) -> None:
+        """Make the stream at the device's highest priority.
+
+        Args:
+          device: A CUDA device.
+          cuda: ``torch.cuda``, or a scripted stand-in.
+
+        """
+        self.device = device
+        self.cuda = cuda
+        highest = cuda.current_stream(device).priority_range()[1]
+        self.stream = cuda.new_stream(device, highest)
+
+    @property
+    def handle(self) -> int:
+        """The stream (``cudaStream_t``)."""
+        return self.stream.cuda_stream
+
+    def enter(self) -> DeviceContext:
+        """Queue the work inside on this lane's stream."""
+        return self.cuda.stream(self.stream)
+
+    def synchronize(self) -> None:
+        """Return once this lane's stream has run its queued work."""
+        self.stream.synchronize()
+
+    def follow_device(self) -> None:
+        """Order this lane's later work after the device's current stream's."""
+        self.stream.wait_stream(self.cuda.current_stream(self.device))
+
+    def lead_device(self) -> None:
+        """Order the device's current stream's later work after this lane's."""
+        self.cuda.current_stream(self.device).wait_stream(self.stream)
+
+    def capture(
+        self,
+        run: Callable[[], None],
+        *,
+        pool_of: LaneGraph | None,
+    ) -> _LaneGraph[G]:
+        """Capture ``run`` on this lane's stream, thread-locally.
+
+        Thread-local, so the other buffers' streams keep working while this
+        one records.
+
+        Args:
+          run: The step.
+          pool_of: A graph this lane captured before, whose pool the new one
+            shares; None takes a new one.
+
+        Returns:
+          graph: The captured step.
+
+        """
+        pool = None
+        if pool_of is not None:
+            assert isinstance(pool_of, _LaneGraph)
+            pool = self.cuda.graph_pool(cast("G", pool_of.graph))
+        graph = self.cuda.new_graph()
+        with self.cuda.graph(graph, pool, self.stream, "thread_local"):
+            run()
+        return _LaneGraph(graph)
+
+    def launcher(self) -> Launcher:
+        """Return the driver's launch, compiled once per process."""
+        return _graph_launcher(self.cuda.driver, self.cuda.compile_launcher)
+
+
+def cuda_calls_on(
+    device: torch.device,
+) -> CudaCalls[torch.cuda.Stream, torch.cuda.CUDAGraph, _POOL_HANDLE] | None:
+    """Return ``torch.cuda``'s calls on a CUDA device, None on any other.
+
+    Args:
+      device: Where the work runs.
+
+    Returns:
+      calls: :func:`cuda_calls`, or None where nothing is graphed.
+
+    """
+    return cuda_calls() if device.type == "cuda" else None
+
+
+def _default_generator(device: torch.device) -> torch.Generator:
+    """Return ``device``'s default CUDA generator."""
+    return torch.cuda.default_generators[device.index or 0]
+
+
+class _GraphReplay[T]:
+    """A captured graph and the outputs its replays write."""
+
+    def __init__(self, *, graph: CudaGraph, outputs: T) -> None:
+        self.graph = graph
+        self.outputs = outputs
+
+    def replay(self) -> T:
+        self.graph.replay()
+        return self.outputs
+
+
+class _LaneGraph[G: CudaGraph]:
+    """A step a :class:`CudaLane` captured."""
+
+    def __init__(self, graph: G) -> None:
+        self.graph = graph
+
+    @property
+    def handle(self) -> int:
+        return self.graph.raw_cuda_graph_exec()
+
+    def replay(self) -> None:
+        self.graph.replay()
+
+
+# The driver's entry points, bound through ctypes, so a ``nogil`` Numba loop calls them
+# without Python. Loaded on first use: only CUDA hosts have ``libcuda``. The calling
+# thread's current context is the primary one, which the torch calls before the loop
+# made current.
+@registered_once
+def _graph_launcher(
+    load_driver: Callable[[], ctypes.CDLL],
+    compile_launcher: Callable[[str], LauncherCompiler],
+) -> Launcher:
+    """Compile ``launch(graph_exec, stream)``: ``cuGraphLaunch``, then ``cuStreamSynchronize``."""
+    driver = load_driver()
+    cu_graph_launch = driver.cuGraphLaunch
+    cu_graph_launch.argtypes = (ctypes.c_uint64, ctypes.c_uint64)
+    cu_graph_launch.restype = ctypes.c_int
+    cu_stream_synchronize = driver.cuStreamSynchronize
+    cu_stream_synchronize.argtypes = (ctypes.c_uint64,)
+    cu_stream_synchronize.restype = ctypes.c_int
+    # Typed as the restype makes them: an int status.
+    graph_launch = cast("Launcher", cu_graph_launch)
+    stream_synchronize = cast("Callable[[np.uint64], int]", cu_stream_synchronize)
+
+    def launch(graph_exec: np.uint64, stream: np.uint64) -> int:
+        status = graph_launch(graph_exec, stream)
+        return status or stream_synchronize(stream)
+
+    # A ``cfunc``: the env's cached loop takes it as a first-class function. A
+    # jitted function holding these ctypes pointers would make that loop
+    # uncacheable ("dynamic globals"), which the test suite raises as an error.
+    return compile_launcher("int32(uint64, uint64)")(launch)

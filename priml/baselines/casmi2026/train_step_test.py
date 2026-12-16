@@ -81,7 +81,7 @@ def batch() -> SpectrumData.Batch:
     }
 
 
-def test_three_steps_match_every_state_tensor() -> None:
+def test_three_steps_match_every_state_tensor(regenerate_b4b: bool) -> None:
     with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
         torch.manual_seed(42)
         step = tiny_step().make()
@@ -113,7 +113,7 @@ def test_three_steps_match_every_state_tensor() -> None:
         actual["inference/logits"] = inference[0].detach().float()
         actual["inference/elements"] = inference[1].detach().float()
         actual["final/rng"] = rng_fingerprint()
-    assert_tensor_golden(GOLDEN, actual)
+    assert_tensor_golden(GOLDEN, actual, regenerate=regenerate_b4b)
 
 
 def test_native_eval_and_keyword_contract() -> None:

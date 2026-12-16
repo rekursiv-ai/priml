@@ -407,7 +407,7 @@ def test_calling_the_rule_runs_its_stages_and_backpropagates_their_gradient() ->
     assert torch.equal(decoded.grad, (2 * closed_form).bfloat16())
 
 
-def test_the_reference_rule_matches_its_golden() -> None:
+def test_the_reference_rule_matches_its_golden(regenerate_b4b: bool) -> None:
     """The torch rule on 2 rows of 3 steps with the default coefficients, frozen.
 
     Portable inputs inside ``host_agnostic_numerics``: every CPU computes the
@@ -416,7 +416,11 @@ def test_the_reference_rule_matches_its_golden() -> None:
     batch = portable_minibatch(rows=2, horizon=3)
     with host_agnostic_numerics():
         outputs = rule_outputs(TorchPPO.Config().make(), batch)
-    assert_tensor_golden(_CWD / "testdata" / "torch_ppo.pt", outputs)
+    assert_tensor_golden(
+        _CWD / "testdata" / "torch_ppo.pt",
+        outputs,
+        regenerate=regenerate_b4b,
+    )
 
 
 if __name__ == "__main__":

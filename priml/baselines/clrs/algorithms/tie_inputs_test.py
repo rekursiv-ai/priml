@@ -13,13 +13,18 @@ from priml.baselines.clrs.specs import CLRS_30_ALGS
 from priml.testing.golden import assert_text_golden
 
 
-def test_inputs_match_the_golden() -> None:
+def test_inputs_match_the_golden(regenerate_golden: bool) -> None:
     lines = [
         f"{name} {seed} {[np.asarray(arg).tolist() for arg in tie_inputs(name, seed)]}"
         for name in CLRS_30_ALGS
         for seed in range(TIE_SEEDS)
     ]
-    assert_text_golden(test_file=__file__, name="tie_inputs", rendered="\n".join(lines))
+    assert_text_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="tie_inputs",
+        rendered="\n".join(lines),
+    )
 
 
 def test_every_algorithm_has_tie_inputs() -> None:

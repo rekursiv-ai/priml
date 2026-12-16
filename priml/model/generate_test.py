@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-def test_generate_public_contract() -> None:
+def test_generate_public_contract(regenerate_golden: bool) -> None:
     prompt = torch.tensor([[0, 1]])
     generated = generate(
         model=_Transformer(),
@@ -36,6 +36,7 @@ def test_generate_public_contract() -> None:
     )
     tokens = cast(Sequence[Sequence[int]], generated.tolist())
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="generate",
         rendered="\n".join(
@@ -51,8 +52,9 @@ def test_generate_public_contract() -> None:
     )
 
 
-def test_generate_bfb() -> None:
+def test_generate_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="generate",
         build_module=_GenerateHarness,

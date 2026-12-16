@@ -247,6 +247,11 @@ Priml counts where compute is spent by tracing the model: `cost` builds it on
 fake tensors, runs one forward and one backward, and counts what torch
 dispatches, so no cost is written by hand.
 
+The same trace checks device placement. Host inputs are faked on `cpu:1`, so
+a forward or backward that makes a tensor on the host instead of its input's
+device raises `MixedDeviceError`, naming the model line. A test that calls
+`cost` needs no separate placement check for the forward it traces.
+
 For example,
 
 ```python
@@ -267,11 +272,13 @@ Cost(params=2776906, params_active=2776906, bytes_state=0)
                      flops  bytes  bytes bytes intensity
                       bf16   bf16    f32 int64      bf16
 primal  matmul      53.91G   157M      -     -     343.5
-primal  elementwise 81.79M 362.5M 11.91M   208    0.2256
+primal  elementwise 81.79M 356.5M  29.7K   208    0.2294
 primal  reduction   1.049M  2.13M      -     -    0.4923
+primal  copy             -  5.94M 11.88M     -         -
 adjoint matmul      107.6G 240.1M      -     -     448.1
-adjoint elementwise 85.98M 519.4M 11.13M     -    0.1656
+adjoint elementwise 85.98M 513.8M 37.12K     -    0.1673
 adjoint reduction      640   1.3K      -     -    0.4923
+adjoint copy             - 5.546M 11.09M     -         -
 total               161.7G 1.281G 23.04M   208     126.2
 
 
@@ -281,6 +288,7 @@ elementwise 104.8T 1.792T     58.48
 reduction   104.8T 1.792T     58.48
 selection   104.8T 1.792T     58.48
 sort        104.8T 1.792T     58.48
+copy        104.8T 1.792T     58.48
 
 
             flops bytes intensity
@@ -289,6 +297,7 @@ elementwise   67T 3.35T        20
 reduction     67T 3.35T        20
 selection     67T 3.35T        20
 sort          67T 3.35T        20
+copy          67T 3.35T        20
 ```
 
 The H100's BF16 matmul roofline knee is `295.2` FLOPs/byte. The ResNet's
@@ -325,10 +334,10 @@ prints,
 ```
                         bf16
 primal  matmul         1.163
-primal  elementwise  0.01128
+primal  elementwise  0.01147
 primal  reduction    0.02462
 adjoint matmul         1.518
-adjoint elementwise 0.008278
+adjoint elementwise 0.008367
 adjoint reduction    0.02462
 total                   2.75
 ```

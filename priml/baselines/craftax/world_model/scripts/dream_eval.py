@@ -50,6 +50,12 @@ from treekle import PlainTree, from_plain
 
 import torch
 
+from priml.baselines.craftax.accelerator import (
+    CudaCalls,
+    CudaGraph,
+    CudaStream,
+    cuda_calls_on,
+)
 from priml.baselines.craftax.game.state import ATN_DIM, Action, BlockType, ItemType
 from priml.baselines.craftax.world_model.archive import (
     Episode,
@@ -126,6 +132,12 @@ BLOCK_NAMES: Final = tuple(block.name.lower() for block in BlockType)
 
 ITEM_NAMES: Final = ("unseen", *(item.name.lower() for item in ItemType))
 """Item names by cell value: the observation writes ``item + 1``, 0 where unseen."""
+
+CHECKPOINTS: Final = (1, 8, 32, 128, 256, 512, 1024)
+"""Continued decisions at which divergence is measured, up to the continuation."""
+
+MAX_FRAMES: Final = 1_200
+"""Frames ``evaluate`` keeps per episode in ``episodes.json`` by default."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -911,12 +923,13 @@ def compare_ratio(
     return entry
 
 
-def sampling_engine(
+def sampling_engine[S: CudaStream, G: CudaGraph, P](
     model: WorldModel,
     *,
     rows: int,
     t_max: int,
     seed: int,
+    graphing: Callable[[torch.device], CudaCalls[S, G, P] | None],
 ) -> tuple[Engine, Step]:
     """Return an engine and its step: CUDA-graphed on a GPU, eager on the CPU.
 
@@ -926,14 +939,18 @@ def sampling_engine(
       t_max: Engine context in global positions.
       seed: Seed of every sample; on a GPU it seeds the device's default
         generator, the only one ``GraphedStep`` accepts.
+      graphing: The model device's CUDA calls, which graph the step; None
+        where it runs eagerly. ``cuda_calls_on`` gives ``torch.cuda``'s on a
+        CUDA device.
 
     Returns:
       engine: The engine.
-      step: ``GraphedStep(engine)`` on a GPU, else ``engine.step``.
+      step: ``GraphedStep(engine)`` where the device graphs, else ``engine.step``.
 
     """
     device = model.start.device
-    if device.type != "cuda":
+    cuda = graphing(device)
+    if cuda is None:
         engine = Engine(
             model,
             rows=rows,
@@ -942,9 +959,9 @@ def sampling_engine(
         )
         return engine, engine.step
     # Not ``torch.cuda.manual_seed``, which seeds the current device's generator.
-    generator = torch.cuda.default_generators[device.index or 0].manual_seed(seed)
+    generator = cuda.default_generator(device).manual_seed(seed)
     engine = Engine(model, rows=rows, t_max=t_max, generator=generator)
-    return engine, GraphedStep(engine)
+    return engine, GraphedStep(engine, cuda=cuda)
 
 
 def divergence(
@@ -1204,7 +1221,7 @@ def evaluate(
     resamples: int,
     permutations: int,
     arm: int = 3,
-    max_frames: int = 1_200,
+    max_frames: int = MAX_FRAMES,
     provenance: Mapping[str, PlainTree] | None = None,
 ) -> dict[str, PlainTree]:
     """Run every measurement and write ``stats.json``, ``episodes.json``, and bundles.
@@ -1251,7 +1268,13 @@ def evaluate(
             "decisions.",
         )
     output.mkdir(parents=True)
-    engine, step = sampling_engine(model, rows=rows, t_max=t_max, seed=seed)
+    engine, step = sampling_engine(
+        model,
+        rows=rows,
+        t_max=t_max,
+        seed=seed,
+        graphing=cuda_calls_on,
+    )
     seconds: dict[str, PlainTree] = {}
     clock = time.monotonic()
     free = rollout(engine, step, decisions=decisions).cpu()
@@ -1276,7 +1299,7 @@ def evaluate(
     model_rows = row_episodes(first, rows=range(half))
     real_rows = row_episodes(first, rows=range(half, 2 * half))
     resampled = row_episodes(second, rows=range(half, 2 * half))
-    checkpoints = [k for k in (1, 8, 32, 128, 256, 512, 1024) if k <= continuation]
+    checkpoints = [k for k in CHECKPOINTS if k <= continuation]
     measure = functools.partial(
         divergence,
         checkpoints=checkpoints,
@@ -1308,8 +1331,8 @@ def evaluate(
         first=first,
         windows=windows,
         firsts=[
-            _first_true(_pair(x, y)["frame_diff"])
-            for x, y in zip(real_rows, truth, strict=True)
+            _first_true(_pair(real_rows[i], w.real)["frame_diff"])
+            for i, w in enumerate(windows)
         ],
         origin=str((provenance or {}).get("checkpoint", "World model")),
     )

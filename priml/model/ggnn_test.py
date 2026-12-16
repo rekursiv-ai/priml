@@ -191,7 +191,9 @@ def test_construction_builds_the_children_then_resets_the_cell_and_edge_maps() -
     )
 
 
-def test_initialization_draws_match_the_recorded_state_and_generator_position() -> None:
+def test_initialization_draws_match_the_recorded_state_and_generator_position(
+    regenerate_b4b: bool,
+) -> None:
     config = tiny_graph()
     config.init_edge = partial(nn.init.xavier_normal_, gain=2**0.5)
     with host_agnostic_numerics():
@@ -199,7 +201,11 @@ def test_initialization_draws_match_the_recorded_state_and_generator_position() 
         model = config.make()
         state: dict[str, Tensor] = dict(model.state_dict())
         record = {**state, "rng": rng_fingerprint()}
-    assert_tensor_golden(_CWD / "testdata" / "ggnn_init.pt", record)
+    assert_tensor_golden(
+        _CWD / "testdata" / "ggnn_init.pt",
+        record,
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_pooling_averages_each_graph_and_returns_zero_for_an_empty_one() -> None:

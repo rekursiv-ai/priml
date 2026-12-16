@@ -102,21 +102,23 @@ References:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, fields
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import (
     TYPE_CHECKING,
     ClassVar,
     Final,
+    NoReturn,
     Protocol,
     cast,
     override,
     runtime_checkable,
 )
 
-import ctypes
+import re
 import threading
 
 from configgle import Fig, Makes
@@ -125,24 +127,29 @@ from torch import Tensor
 import numpy as np
 import torch
 
+from priml.baselines.craftax.accelerator import (
+    AcceleratorFactory,
+    Lane,
+    LaneGraph,
+    accelerator,
+)
 from priml.baselines.craftax.game.state import (
     INVENTORY_OBS_SIZE,
     OBS_COLS,
     OBS_ROWS,
     OBS_TILE_CHANNELS,
 )
-from priml.kernel import jit_kernel, require_power_of_two
+from priml.kernel import Kernel, jit_kernel, registered_once, require_power_of_two
 from priml.loss.policy_gradient import TorchPPO
 from priml.loss.policy_gradient_kernel import add_log_triton, masked_logsumexp_triton
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping
+    from collections.abc import Generator, Mapping
 
     from numpy.typing import NDArray
     from triton import language
 
-    import numba
     import triton
 
     from priml.baselines.craftax.model import Policy
@@ -150,7 +157,6 @@ if TYPE_CHECKING:
 else:
     from wrapt import lazy_import
 
-    numba = lazy_import("numba")
     triton = lazy_import("triton")
     language = lazy_import("triton.language")
 
@@ -593,8 +599,7 @@ class PhiloxSampler(TorchPhiloxSampler):
           ValueError: ``decoded`` is not on a CUDA device.
 
         """
-        _require_cuda(decoded)
-        agents, fused = decoded.shape
+        agents = decoded.shape[0]
         actions = torch.empty(agents, dtype=torch.float32, device=decoded.device)
         logprobs = torch.empty(
             agents,
@@ -603,18 +608,21 @@ class PhiloxSampler(TorchPhiloxSampler):
         )
         values = torch.empty_like(logprobs)
         key = self.key(buffer)
-        _sample_kernel(**self.helpers)[(triton.cdiv(agents, self.block),)](
-            (decoded.contiguous(), action_mask.contiguous(), draws),
-            (actions, logprobs, values),
-            agents,
-            key & 0xFFFFFFFF,
-            key >> 32,
-            num_actions=fused - 1,
+        _sample_op(type(self))(
+            [decoded.contiguous(), action_mask.contiguous()],
+            draws,
+            [actions, logprobs, values],
+            key_low=key & 0xFFFFFFFF,
+            key_high=key >> 32,
             block=self.block,
             num_warps=self.num_warps,
-            **self.launch_options,
         )
         return Sampled(actions=actions, logprobs=logprobs, values=values)
+
+    @classmethod
+    def kernel(cls) -> Kernel:
+        """Return the kernel every launch runs: this module's, jitted with :attr:`helpers`."""
+        return _sample_kernel(**cls.helpers)
 
 
 def philox_uniforms(seed: int, subsequence: int, count: int) -> NDArray[np.float32]:
@@ -831,8 +839,8 @@ class StepGraph:
       state: The buffer's carry, ``[layers, agents, width]``; advanced in
         place.
       draws: The buffer's sampler streams; advanced in place.
-      fused: Whether the ingest and the sampler's stores run as the Triton
-        kernels, as on a CUDA device, rather than as torch ops.
+      lane: The buffer's own stream, its step captured and replayed there;
+        None steps eagerly, on the caller's stream.
       saving: Where the buffer's saving rows put their carries; None when no
         row of it can save, and the graph is then practice's-off.
       feature: The buffer's feature, stepped between the ingest and the
@@ -851,7 +859,7 @@ class StepGraph:
         env: EnvBuffers,
         storage: RolloutStorage,
         buffer: int,
-        stream: torch.cuda.Stream | None,
+        lane: Lane | None,
         saving: CarrySaves | None = None,
         feature: FeatureStep | None = None,
     ) -> None:
@@ -860,12 +868,11 @@ class StepGraph:
         self.env = env
         self.storage = storage
         self.buffer = buffer
-        self.stream = stream
+        self.lane = lane
         self.saving = saving
         self.feature = feature
         self.rows = env.buffer_slice(buffer)
         device = storage.actions.device
-        self.fused = device.type == "cuda"
         agents = len(range(*self.rows.indices(env.num_envs)))
         self.step = torch.zeros(1, dtype=torch.int64, device=device)
         self.state = policy.initial_state(agents, device=device)
@@ -904,43 +911,40 @@ class StepGraph:
             device=device,
         )
         self.mask = torch.empty(self.uploaded_mask.shape, dtype=dtype, device=device)
-        self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        if stream is not None:
+        self.graphs: dict[int, LaneGraph] = {}
+        if lane is not None:
             # The counter, the carry and the draw counts above were zeroed on
             # this thread's stream. A replay stream that ran ahead read the
             # memory's stale values, and a stale counter stored rows past the
             # horizon: an illegal address under GPU load (measured).
-            stream.wait_stream(torch.cuda.current_stream(device))
+            lane.follow_device()
 
     def replay(self) -> None:
-        """Run the step: the captured graph on its stream on CUDA, the ops eagerly elsewhere."""
-        if self.stream is None:
+        """Run the step: the captured graph on its lane, or the ops eagerly without one."""
+        if self.lane is None:
             self._step()
             return
-        # ``CUDAGraph.replay`` launches on the CURRENT stream, which is the
-        # graph's only if the caller made it so.
-        with torch.cuda.stream(self.stream):
-            self._captured(self.stream).replay()
+        # A graph's replay launches on the CURRENT stream, which is the lane's
+        # only if the caller made it so.
+        with self.lane.enter():
+            self._captured(self.lane).replay()
 
     def launch_handles(self) -> tuple[np.uint64, np.uint64]:
-        """Return the captured graph's executable and its stream, for ``cuGraphLaunch``.
+        """Return the captured graph's executable and its lane's stream, for the driver.
 
         Returns:
           graph_exec: The ``cudaGraphExec_t``; the graph owns it.
           stream: The ``cudaStream_t`` the graph replays on.
 
         Raises:
-          ValueError: The step has no stream, so it runs eagerly and has no graph.
+          ValueError: The step has no lane, so it runs eagerly and has no graph.
 
         """
-        if self.stream is None:
+        if self.lane is None:
             raise ValueError("an eager step graph has nothing to launch")
-        graph = self._captured(self.stream)
+        graph = self._captured(self.lane)
         # ``np.uint64``: the env's Numba loop hands them to a uint64 cfunc.
-        return (
-            np.uint64(graph.raw_cuda_graph_exec()),
-            np.uint64(self.stream.cuda_stream),
-        )
+        return np.uint64(graph.handle), np.uint64(self.lane.handle)
 
     @torch.no_grad()
     def compute(self) -> Sampled:
@@ -954,10 +958,27 @@ class StepGraph:
 
         """
         storage, rows, step = self.storage, self.rows, self.step
-        if self.fused:
-            self._ingest_triton()
-        else:
-            self._ingest_torch()
+        _step_ops().ingest(
+            [
+                self.uploaded_observations,
+                self.uploaded_mask,
+                self.uploaded_rewards,
+                self.uploaded_terminals,
+                step,
+                self.zero,
+            ],
+            [
+                self.state,
+                self.observations,
+                self.mask,
+                storage.observations[:, rows],
+                storage.action_mask[:, rows],
+                storage.rewards[:, rows],
+                storage.terminals[:, rows],
+                storage.initial_states[:, rows],
+            ],
+            agents_total=storage.observations.shape[1],
+        )
         if self.saving is not None:
             _save_carries(self.saving, self.state, self.uploaded_saves)
             self._save_histories()
@@ -995,12 +1016,15 @@ class StepGraph:
             buffer=self.buffer,
             dtype=storage.logprobs.dtype,
         )
-        if self.fused:
-            self._emit_triton(sampled)
-        else:
-            storage.actions[:, rows].index_copy_(0, step, sampled.actions[None])
-            storage.logprobs[:, rows].index_copy_(0, step, sampled.logprobs[None])
-            storage.values[:, rows].index_copy_(0, step, sampled.values[None])
+        _step_ops().emit(
+            [sampled.actions, sampled.logprobs, sampled.values, step],
+            [
+                storage.actions[:, rows],
+                storage.logprobs[:, rows],
+                storage.values[:, rows],
+            ],
+            agents_total=storage.actions.shape[1],
+        )
         step.add_(1)
         return sampled
 
@@ -1035,13 +1059,13 @@ class StepGraph:
     # Every plan's graph shares the first one's pool: the buffer replays one graph at a
     # time, and no tensor a capture allocates outlives its replay -- each step writes
     # its results into tensors allocated before any capture.
-    def _captured(self, stream: torch.cuda.Stream) -> torch.cuda.CUDAGraph:
+    def _captured(self, lane: Lane) -> LaneGraph:
         """Return the feature plan's graph, capturing it on first use."""
         plan = 0 if self.feature is None else self.feature.plan
         graph = self.graphs.get(plan)
         if graph is None:
             with CAPTURE_LOCK:
-                graph = self.graphs[plan] = self._capture(stream)
+                graph = self.graphs[plan] = self._capture(lane)
         return graph
 
     # Each warmup step is the step the next replay takes -- its counter, the carry it
@@ -1054,11 +1078,10 @@ class StepGraph:
     # step's feature reads: left as the warmup's draw, a graph captured mid-episode
     # (the second slot's) fed every row an action it never played. The archive, shared
     # with the other buffers' running steps, cannot be put back without racing them.
-    def _capture(self, stream: torch.cuda.Stream) -> torch.cuda.CUDAGraph:
-        """Warm up on the stream, then capture; the warmup's side effects are undone."""
-        graph = torch.cuda.CUDAGraph()
-        pool = next(iter(self.graphs.values())).pool() if self.graphs else None
-        with torch.no_grad(), torch.cuda.stream(stream):
+    def _capture(self, lane: Lane) -> LaneGraph:
+        """Warm up on the lane, then capture; the warmup's side effects are undone."""
+        pool_of = next(iter(self.graphs.values())) if self.graphs else None
+        with torch.no_grad(), lane.enter():
             state = [self.step, self.state, self.draws]
             if self.feature is not None:
                 state += self.feature.capture_state()
@@ -1069,22 +1092,14 @@ class StepGraph:
                 for value, original in saved:
                     value.copy_(original)
                 self._step()
-            stream.synchronize()
-            # Thread-local capture: the other buffers' streams keep working
-            # while this one records.
-            with torch.cuda.graph(
-                graph,
-                pool=pool,
-                stream=stream,
-                capture_error_mode="thread_local",
-            ):
-                self._step()
+            lane.synchronize()
+            graph = lane.capture(self._step, pool_of=pool_of)
             for value, original in saved:
                 value.copy_(original)
             # A host copy, so it runs now: after the synchronize above, which
             # landed the warmup's downloads, and before any replay uploads it.
             actions.copy_(played)
-        stream.synchronize()
+        lane.synchronize()
         return graph
 
     @torch.no_grad()
@@ -1101,78 +1116,6 @@ class StepGraph:
             self.uploaded_actions.copy_(env.actions[rows, 0], non_blocking=True)
         sampled = self.compute()
         env.actions[rows].copy_(sampled.actions[:, None], non_blocking=True)
-
-    def _ingest_torch(self) -> None:
-        """Round the uploads into row ``step``, reset the carry, snapshot at t == 0."""
-        storage, rows, step = self.storage, self.rows, self.step
-        self.observations.copy_(self.uploaded_observations)
-        self.mask.copy_(self.uploaded_mask)
-        storage.observations[:, rows].index_copy_(0, step, self.observations[None])
-        storage.rewards[:, rows].index_copy_(
-            0,
-            step,
-            self.uploaded_rewards.to(storage.rewards.dtype)[None],
-        )
-        storage.terminals[:, rows].index_copy_(
-            0,
-            step,
-            self.uploaded_terminals.to(storage.terminals.dtype)[None],
-        )
-        storage.action_mask[:, rows].index_copy_(0, step, self.mask[None])
-        # ``zero_term_state``, then the t == 0 snapshot as a masked copy.
-        torch.where(
-            self.uploaded_terminals[None, :, None] != 0,
-            self.zero,
-            self.state,
-            out=self.state,
-        )
-        torch.where(
-            step[:, None, None] == 0,
-            self.state,
-            storage.initial_states[:, rows],
-            out=storage.initial_states[:, rows],
-        )
-
-    def _ingest_triton(self) -> None:
-        """Do what :meth:`_ingest_torch` does, in one launch."""
-        storage, rows = self.storage, self.rows
-        agents, obs_size = self.uploaded_observations.shape
-        num_actions = self.uploaded_mask.shape[1]
-        layers, _, width = self.state.shape
-        block = 1024
-        counts = [
-            -(-agents * obs_size // block),
-            -(-agents * num_actions // block),
-            -(-agents // block),
-            -(-layers * agents * width // block),
-        ]
-        _kernels().ingest[(sum(counts),)](
-            self.uploaded_observations,
-            self.uploaded_mask,
-            self.uploaded_rewards,
-            self.uploaded_terminals,
-            self.state,
-            self.step,
-            self.observations,
-            self.mask,
-            storage.observations[:, rows],
-            storage.action_mask[:, rows],
-            storage.rewards[:, rows],
-            storage.terminals[:, rows],
-            storage.initial_states[:, rows],
-            agents,
-            obs_size,
-            num_actions,
-            width,
-            layers,
-            counts[0],
-            counts[1],
-            counts[2],
-            storage.observations.shape[1],
-            storage.observations.shape[0],
-            block=block,
-            num_warps=4,
-        )
 
     def _store_inputs(self, feature: FeatureStep) -> None:
         """Store the step's frame, previous action and context, for a joint learner."""
@@ -1204,26 +1147,6 @@ class StepGraph:
             saving.rows,
             previous_action=self.uploaded_actions[saving.rows],
             fresh=self.uploaded_terminals[saving.rows],
-        )
-
-    def _emit_triton(self, sampled: Sampled) -> None:
-        """Store the sampler's three rows at ``step`` in one launch."""
-        storage, rows = self.storage, self.rows
-        agents = sampled.actions.shape[0]
-        block = 1024
-        _kernels().emit[(-(-agents // block),)](
-            sampled.actions,
-            sampled.logprobs,
-            sampled.values,
-            self.step,
-            storage.actions[:, rows],
-            storage.logprobs[:, rows],
-            storage.values[:, rows],
-            agents,
-            storage.actions.shape[1],
-            storage.actions.shape[0],
-            block=block,
-            num_warps=4,
         )
 
 
@@ -1264,8 +1187,9 @@ class Rollout:
         env: EnvBuffers,
         device: torch.device,
         feature: FeatureSource | None = None,
+        accelerator: AcceleratorFactory = accelerator,
     ) -> None:
-        """Allocate the slots, the streams and a step graph per (slot, buffer).
+        """Allocate the slots, the lanes and a step graph per (slot, buffer).
 
         Args:
           config: Slots, horizon and the stored dtype.
@@ -1276,6 +1200,8 @@ class Rollout:
           feature: A per-step feature each buffer's step computes from its
             observation and history, stores per step and hands the policy; it
             makes each buffer's step. None computes none.
+          accelerator: Chooses from ``device`` each buffer's lane, on which its
+            step is captured and replayed; the host's gives none.
 
         Raises:
           ValueError: ``num_slots`` or ``horizon`` is not positive, or a
@@ -1295,10 +1221,9 @@ class Rollout:
         self.horizon = config.horizon
         self.bootstrap = config.bootstrap
         self.env = env
-        cuda = device.type == "cuda"
-        self.streams = [
-            rollout_stream(device) if cuda else None for _ in range(env.num_buffers)
-        ]
+        made = accelerator(device)
+        self.lanes = [made.lane() for _ in range(env.num_buffers)]
+        """Each buffer's lane, shared by its slots' graphs; None on the host."""
         self.feature = feature
         """The rollout's feature source; None without a feature."""
         self.engines = (
@@ -1366,7 +1291,7 @@ class Rollout:
                     env=env,
                     storage=storage,
                     buffer=buffer,
-                    stream=self.streams[buffer],
+                    lane=self.lanes[buffer],
                     saving=savings[buffer],
                     feature=self.engines[buffer] if self.engines else None,
                 )
@@ -1472,11 +1397,7 @@ class Rollout:
         A feature begins an episode in every row.
         """
         for graph in self.graphs[0]:
-            with (
-                nullcontext()
-                if graph.stream is None
-                else torch.cuda.stream(graph.stream)
-            ):
+            with nullcontext() if graph.lane is None else graph.lane.enter():
                 graph.state.zero_()
                 graph.draws.zero_()
                 if graph.feature is not None:
@@ -1544,20 +1465,20 @@ class Rollout:
         # The copies ran on this thread's stream; the replays run on the
         # buffers', which would otherwise read stale values (the race
         # ``StepGraph.__init__`` guards against).
-        for stream in self.streams:
-            if stream is not None:
-                stream.wait_stream(torch.cuda.current_stream(stream.device))
+        for lane in self.lanes:
+            if lane is not None:
+                lane.follow_device()
 
-    # On CUDA with an env that has ``run_buffer`` (design B) the loop is one ``nogil``
-    # call per block: the env's loop launches the step graph and waits for it through
-    # ``_graph_launcher`` before every step, so no Python runs per step. Otherwise
-    # (design A) each step is three Python calls, each taking the GIL. Without a
-    # feature the horizon is one block.
+    # On a lane with an env that has ``run_buffer`` (design B) the loop is one
+    # ``nogil`` call per block: the env's loop launches the step graph and waits for it
+    # through the lane's launcher before every step, so no Python runs per step.
+    # Otherwise (design A) each step is three Python calls, each taking the GIL.
+    # Without a feature the horizon is one block.
     def _collect_buffer(self, slot: int, buffer: int) -> None:
         """Replay, wait, step the env; ``horizon`` times, then the bootstrap row's."""
         graph = self.graphs[slot][buffer]
-        stream = graph.stream
-        if stream is None:
+        lane = graph.lane
+        if lane is None:
             graph.step.zero_()
             for steps in self._blocks():
                 self._make_room(graph, buffer, steps)
@@ -1571,7 +1492,7 @@ class Rollout:
         # The reset goes on the replay's stream too. Issued on the thread's
         # default stream it raced the first replay, which then read the last
         # rollout's count and stored past the horizon.
-        with torch.cuda.stream(stream):
+        with lane.enter():
             graph.step.zero_()
             for steps in self._blocks():
                 self._make_room(graph, buffer, steps)
@@ -1579,22 +1500,22 @@ class Rollout:
                     self.env.run_buffer(
                         buffer,
                         steps,
-                        _graph_launcher(),
+                        lane.launcher(),
                         graph.launch_handles(),
                     )
                 else:
                     for _ in range(steps):
                         graph.replay()
-                        stream.synchronize()
+                        lane.synchronize()
                         self.env.step_buffer(buffer)
             if self.bootstrap:
                 # The env is not stepped: the actions this replay writes back
                 # are overwritten by the next rollout's first replay.
                 _replay_bootstrap(graph)
-                stream.synchronize()
+                lane.synchronize()
             if graph.saving is not None:
                 graph.scatter_tail()
-                stream.synchronize()
+                lane.synchronize()
 
     def _blocks(self) -> list[int]:
         """Return the horizon's steps in blocks of at most the feature's hook interval."""
@@ -1663,13 +1584,13 @@ class Rollout:
     @contextmanager
     def _between_steps(self) -> Generator[None]:
         """Order the enclosed work, on the current stream, between the buffers'."""
-        for stream in self.streams:
-            if stream is not None:
-                torch.cuda.current_stream(stream.device).wait_stream(stream)
+        for lane in self.lanes:
+            if lane is not None:
+                lane.lead_device()
         yield
-        for stream in self.streams:
-            if stream is not None:
-                stream.wait_stream(torch.cuda.current_stream(stream.device))
+        for lane in self.lanes:
+            if lane is not None:
+                lane.follow_device()
 
     # The env's actions were the last step's, which it has taken: the feature alone
     # reads them again, as the action that led to each row's next observation, which
@@ -1703,23 +1624,6 @@ class Rollout:
             if (entry.name != "branch_starts" or self.archive is not None)
             and getattr(storage, entry.name) is not None
         ]
-
-
-def rollout_stream(device: torch.device) -> torch.cuda.Stream:
-    """Return a stream at the device's highest priority, as every rollout's is.
-
-    A rollout's short kernels then do not queue behind the learner's long
-    ones.
-
-    Args:
-      device: A CUDA device.
-
-    Returns:
-      stream: A new stream on it.
-
-    """
-    greatest = torch.cuda.current_stream(device).priority_range()[1]
-    return torch.cuda.Stream(device=device, priority=greatest)
 
 
 def _learner_inputs(
@@ -1863,32 +1767,136 @@ class _StepKernels:
     emit: triton.JITFunction[..., object]
 
 
-# The driver's entry points, bound through ctypes, so a ``nogil`` Numba loop calls them
-# without Python. Loaded on first use: only CUDA hosts have ``libcuda``. The calling
-# thread's current context is the primary one, which the torch calls before the loop
-# made current.
-@lru_cache(maxsize=1)
-def _graph_launcher() -> Callable[[np.uint64, np.uint64], int]:
-    """Compile ``launch(graph_exec, stream)``: ``cuGraphLaunch``, then ``cuStreamSynchronize``."""
-    driver = ctypes.CDLL("libcuda.so.1")
-    cu_graph_launch = driver.cuGraphLaunch
-    cu_graph_launch.argtypes = (ctypes.c_uint64, ctypes.c_uint64)
-    cu_graph_launch.restype = ctypes.c_int
-    cu_stream_synchronize = driver.cuStreamSynchronize
-    cu_stream_synchronize.argtypes = (ctypes.c_uint64,)
-    cu_stream_synchronize.restype = ctypes.c_int
-    # Typed as the restype makes them: an int status.
-    graph_launch = cast("Callable[[np.uint64, np.uint64], int]", cu_graph_launch)
-    stream_synchronize = cast("Callable[[np.uint64], int]", cu_stream_synchronize)
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _StepOps:
+    ingest: Callable[..., None]
+    emit: Callable[..., None]
 
-    def launch(graph_exec: np.uint64, stream: np.uint64) -> int:
-        status = graph_launch(graph_exec, stream)
-        return status or stream_synchronize(stream)
 
-    # A ``cfunc``: the env's cached loop takes it as a first-class function. A
-    # jitted function holding these ctypes pointers would make that loop
-    # uncacheable ("dynamic globals"), which the test suite raises as an error.
-    return numba.cfunc("int32(uint64, uint64)")(launch)
+# Torch's dispatcher picks each op's implementation by device: a CUDA step's tensors
+# run one Triton launch, the host's the torch ops the launch is held to.
+@registered_once
+def _step_ops() -> _StepOps:
+    """Register the step's ingest and emit as custom ops: kernels on CUDA, torch elsewhere."""
+    schema = "(Tensor[] inputs, Tensor(a!)[] outputs, *, int agents_total) -> ()"
+    ingest = torch.library.custom_op(
+        "priml_craftax::step_ingest",
+        _launch_ingest,
+        mutates_args=("outputs",),
+        schema=schema,
+    )
+    ingest.register_kernel("cpu", _ingest_torch)
+    emit = torch.library.custom_op(
+        "priml_craftax::step_emit",
+        _launch_emit,
+        mutates_args=("outputs",),
+        schema=schema,
+    )
+    emit.register_kernel("cpu", _emit_torch)
+    return _StepOps(ingest=ingest, emit=emit)
+
+
+# ``inputs``: the four uploads, the step counter and the carry's zero; ``outputs``: the
+# carry, the rounded observations and mask, then the slot's five rows at ``step``.
+def _ingest_torch(
+    inputs: list[Tensor],
+    outputs: list[Tensor],
+    *,
+    agents_total: int,
+) -> None:
+    """Round the uploads into row ``step``, reset the carry, snapshot at t == 0."""
+    del agents_total
+    observations_in, mask_in, rewards_in, terminals_in, step, zero = inputs
+    state, observations, mask, *stored = outputs
+    stored_observations, stored_mask, rewards, terminals, initial_states = stored
+    observations.copy_(observations_in)
+    mask.copy_(mask_in)
+    stored_observations.index_copy_(0, step, observations[None])
+    rewards.index_copy_(0, step, rewards_in.to(rewards.dtype)[None])
+    terminals.index_copy_(0, step, terminals_in.to(terminals.dtype)[None])
+    stored_mask.index_copy_(0, step, mask[None])
+    # ``zero_term_state``, then the t == 0 snapshot as a masked copy.
+    torch.where(terminals_in[None, :, None] != 0, zero, state, out=state)
+    torch.where(step[:, None, None] == 0, state, initial_states, out=initial_states)
+
+
+def _launch_ingest(
+    inputs: list[Tensor],
+    outputs: list[Tensor],
+    *,
+    agents_total: int,
+) -> None:
+    """Do what :func:`_ingest_torch` does, in one launch."""
+    observations_in, mask_in, rewards_in, terminals_in, step, _ = inputs
+    state = outputs[0]
+    agents, obs_size = observations_in.shape
+    num_actions = mask_in.shape[1]
+    layers, _, width = state.shape
+    block = 1024
+    counts = [
+        -(-agents * obs_size // block),
+        -(-agents * num_actions // block),
+        -(-agents // block),
+        -(-layers * agents * width // block),
+    ]
+    _kernels().ingest[(sum(counts),)](
+        observations_in,
+        mask_in,
+        rewards_in,
+        terminals_in,
+        state,
+        step,
+        *outputs[1:],
+        agents,
+        obs_size,
+        num_actions,
+        width,
+        layers,
+        counts[0],
+        counts[1],
+        counts[2],
+        agents_total,
+        outputs[3].shape[0],
+        block=block,
+        num_warps=4,
+    )
+
+
+# ``inputs``: the sampler's actions, log-probabilities and values, then the step
+# counter; ``outputs``: the slot's three rows they are stored at.
+def _emit_torch(
+    inputs: list[Tensor],
+    outputs: list[Tensor],
+    *,
+    agents_total: int,
+) -> None:
+    """Store the sampler's three rows at ``step``."""
+    del agents_total
+    actions, log_probs, values, step = inputs
+    actions_out, log_probs_out, values_out = outputs
+    actions_out.index_copy_(0, step, actions[None])
+    log_probs_out.index_copy_(0, step, log_probs[None])
+    values_out.index_copy_(0, step, values[None])
+
+
+def _launch_emit(
+    inputs: list[Tensor],
+    outputs: list[Tensor],
+    *,
+    agents_total: int,
+) -> None:
+    """Store the sampler's three rows at ``step`` in one launch."""
+    agents = inputs[0].shape[0]
+    block = 1024
+    _kernels().emit[(-(-agents // block),)](
+        *inputs,
+        *outputs,
+        agents,
+        agents_total,
+        outputs[0].shape[0],
+        block=block,
+        num_warps=4,
+    )
 
 
 @lru_cache(maxsize=1)
@@ -1898,6 +1906,26 @@ def _kernels() -> _StepKernels:
         ingest=jit_kernel(_ingest_triton),
         emit=jit_kernel(_emit_triton),
     )
+
+
+# Torch's dispatcher, not the sampler, tells the rows apart: CUDA rows run the launch,
+# host rows the refusal. One op per sampler class, since a subclass's helpers and
+# launch options are part of its arithmetic.
+@registered_once
+def _sample_op(sampler: type[PhiloxSampler]) -> Callable[..., None]:
+    """Register ``sampler``'s launch as a torch custom op."""
+    module = re.sub(r"\W", "_", f"{sampler.__module__}.{sampler.__qualname__}")
+    op = torch.library.custom_op(
+        f"priml_craftax::{module}_sample",
+        partial(_launch_sample, sampler=sampler),
+        mutates_args=("draws", "outputs"),
+        schema=(
+            "(Tensor[] inputs, Tensor(a!) draws, Tensor(b!)[] outputs, *, "
+            "int key_low, int key_high, int block, int num_warps) -> ()"
+        ),
+    )
+    op.register_kernel("cpu", _refuse_host)
+    return op
 
 
 @lru_cache(maxsize=2)
@@ -2174,11 +2202,38 @@ def _accumulate_exp_triton(
     return total + language.exp(a)
 
 
-def _require_cuda(decoded: Tensor) -> None:
-    """Refuse rows off a CUDA device: the kernel has no bit-equal fallback."""
-    if not decoded.is_cuda:
-        msg = (
-            f"PhiloxSampler runs on a CUDA device, not {decoded.device}; "
-            "select TorchPhiloxSampler to sample elsewhere"
-        )
-        raise ValueError(msg)
+def _launch_sample(
+    inputs: list[Tensor],
+    draws: Tensor,
+    outputs: list[Tensor],
+    *,
+    sampler: type[PhiloxSampler],
+    key_low: int,
+    key_high: int,
+    block: int,
+    num_warps: int,
+) -> None:
+    """Launch the sampler into the actions, log-probabilities and values; advance ``draws``."""
+    decoded, action_mask = inputs
+    agents, fused = decoded.shape
+    sampler.kernel()[(triton.cdiv(agents, block),)](
+        (decoded, action_mask, draws),
+        tuple(outputs),
+        agents,
+        key_low,
+        key_high,
+        num_actions=fused - 1,
+        block=block,
+        num_warps=num_warps,
+        **sampler.launch_options,
+    )
+
+
+def _refuse_host(inputs: list[Tensor], *operands: object, **launch: object) -> NoReturn:
+    """Refuse host rows, the sampler op's kernel on the CPU: no bit-equal fallback."""
+    del operands, launch
+    msg = (
+        f"PhiloxSampler runs on a CUDA device, not {inputs[0].device}; "
+        "select TorchPhiloxSampler to sample elsewhere"
+    )
+    raise ValueError(msg)

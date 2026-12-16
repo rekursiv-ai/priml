@@ -46,7 +46,6 @@ from priml.baselines.arcagi.signal_dump import (
     write_signal_dump,
 )
 from priml.data.color_dihedral import ColorDihedral, dihedral_transform
-from priml.testing import regenerate
 from priml.testing.golden import read_tensors, stored, write_tensors
 
 
@@ -1438,9 +1437,12 @@ def save_golden(table: Mapping[str, Capture], *, spec: ArcSpec) -> None:
 
 
 @pytest.fixture(scope="module")
-def golden_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Capture]:
+def golden_fixture(
+    tmp_path_factory: pytest.TempPathFactory,
+    regenerate_b4b: bool,
+) -> dict[str, Capture]:
     """Decode the frozen CAPTURES, minting small inputs from the port on request."""
-    if regenerate.b4b():
+    if regenerate_b4b:
         spec = ArcSpec()
         spec.max_grid = 4
         backend = PortBackend(spec=spec)

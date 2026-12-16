@@ -246,8 +246,13 @@ def test_each_fork_names_its_parent_in_the_first_line() -> None:
             assert doc.startswith(f"{parent} "), child.__name__
 
 
-def test_exp000_matches_its_golden_config() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp000", config=exp000())
+def test_exp000_matches_its_golden_config(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=exp000(),
+    )
 
 
 if __name__ == "__main__":

@@ -35,8 +35,9 @@ from priml.testing.golden import assert_pprint_golden
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-def test_multi_stream_config_pprint() -> None:
+def test_multi_stream_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="multi_stream_attention",
         config=MultiStreamAttention.Config(
@@ -1046,8 +1047,9 @@ def test_multistream_attention_forwards_the_open_message_bus() -> None:
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
-def test_multi_stream_bfb(device: str) -> None:
+def test_multi_stream_bfb(device: str, regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="multi_stream_attention",
         build_module=lambda: (

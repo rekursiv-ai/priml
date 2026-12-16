@@ -53,18 +53,17 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
-from typing import TYPE_CHECKING, ClassVar, Protocol, Self, override
+from typing import TYPE_CHECKING, ClassVar, NoReturn, Protocol, Self, override
 
 import re
 
 from configgle import Fig, Makeable
 from torch import Tensor, nn
-from torch._subclasses.fake_tensor import FakeTensor
 
 import torch
 
 from priml.cost import register_reference
-from priml.kernel import jit_kernel, require_power_of_two
+from priml.kernel import Kernel, jit_kernel, registered_once, require_power_of_two
 from priml.model.linear import Linear
 
 
@@ -503,6 +502,15 @@ class TorchScan:
         )
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ScanKernels:
+    """The kernels :class:`TritonScan` launches, one per pass."""
+
+    forward: Kernel
+    backward: Kernel
+    step: Kernel
+
+
 class TritonScan:
     """The scan as Triton kernels on a CUDA device; :class:`TorchScan` for other dtypes.
 
@@ -540,6 +548,11 @@ class TritonScan:
         """The scan for CUDA tensors the kernels do not take: any neither bf16
         nor fp32."""
 
+    @classmethod
+    def kernels(cls) -> ScanKernels:
+        """Return the kernels every launch runs: this module's, jitted with :attr:`helpers`."""
+        return _kernels(**cls.helpers)
+
     def __call__(
         self,
         combined: Tensor,
@@ -559,15 +572,11 @@ class TritonScan:
           result: Outputs, final carry and the per-step carries.
 
         """
-        _require_cuda(combined)
         if not _runs_triton(combined, inputs, initial):
+            _require_cuda(combined)
             return self.reference(combined, inputs, initial, terminals)
         _check_layout(combined, inputs, initial, terminals)
-        scan = type(self)
-        launch = partial(_launch_forward, scan=scan)
-        if isinstance(combined, FakeTensor):
-            launch = _scan_ops(scan).forward
-        outputs, final, states = launch(
+        outputs, final, states = _scan_ops(type(self)).forward(
             combined,
             inputs,
             initial,
@@ -602,24 +611,20 @@ class TritonScan:
 
         """
         written = () if carry is None else (carry,)
-        _require_cuda(combined)
         if not _runs_triton(combined, inputs, state, *written):
+            _require_cuda(combined)
             return self.reference.step(combined, inputs, state, carry=carry)
         _check_layout(combined, inputs, state, *written)
         outputs = torch.empty_like(inputs)
         next_state = torch.empty_like(state) if carry is None else carry
-        count = inputs.numel()
-        _kernels(**self.helpers).step[(triton.cdiv(count, self.block),)](
+        _scan_ops(type(self)).step(
             combined,
             inputs,
             state,
             outputs,
             next_state,
-            count,
-            inputs.shape[1],
             block=self.block,
             num_warps=self.num_warps,
-            **self.launch_options,
         )
         return outputs, next_state
 
@@ -644,8 +649,8 @@ class TritonScan:
           result: Gradients of the gates, the input and the initial carry.
 
         """
-        _require_cuda(combined)
         if not _runs_triton(combined, inputs, states, grad_outputs):
+            _require_cuda(combined)
             return self.reference.backward(
                 combined,
                 inputs,
@@ -654,11 +659,7 @@ class TritonScan:
                 grad_outputs,
             )
         _check_layout(combined, inputs, states, terminals, grad_outputs)
-        scan = type(self)
-        launch = partial(_launch_backward, scan=scan)
-        if isinstance(combined, FakeTensor):
-            launch = _scan_ops(scan).backward
-        grad_combined, grad_inputs, grad_initial = launch(
+        grad_combined, grad_inputs, grad_initial = _scan_ops(type(self)).backward(
             combined,
             inputs,
             states,
@@ -765,6 +766,7 @@ __all__ = [
     "Scan",
     "ScanBackward",
     "ScanForward",
+    "ScanKernels",
     "SigmoidHighway",
     "TorchScan",
     "TritonScan",
@@ -857,15 +859,8 @@ def _scan_affine(decay: Tensor, *, innovation: Tensor, initial: Tensor) -> Tenso
     return coefficient * initial[:, None, :] + offset
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class _ScanKernels:
-    forward: triton.JITFunction[..., object]
-    backward: triton.JITFunction[..., object]
-    step: triton.JITFunction[..., object]
-
-
 @lru_cache(maxsize=2)
-def _kernels(**helpers: Callable[..., object]) -> _ScanKernels:
+def _kernels(**helpers: Callable[..., object]) -> ScanKernels:
     """Jit the kernels once per helper set, on first use; importing needs no Triton."""
     device = {
         "_sigmoid_triton": _sigmoid_triton,
@@ -881,7 +876,7 @@ def _kernels(**helpers: Callable[..., object]) -> _ScanKernels:
     }
     forward_update = jit_kernel(_forward_update_triton, **bound)
     backward_update = jit_kernel(_backward_update_triton, **bound)
-    return _ScanKernels(
+    return ScanKernels(
         forward=jit_kernel(
             _scan_forward_triton,
             _forward_update_triton=forward_update,
@@ -904,72 +899,53 @@ def _kernels(**helpers: Callable[..., object]) -> _ScanKernels:
 class _ScanOps:
     forward: Callable[..., tuple[Tensor, Tensor, Tensor]]
     backward: Callable[..., tuple[Tensor, Tensor, Tensor]]
+    step: Callable[..., None]
 
 
-# A raw Triton launch cannot take fake tensors, so ``cost``'s trace calls these ops,
-# whose fake kernels allocate the outputs; real tensors launch directly, and never
-# pay the op's dispatch. One pair per scan class, since a subclass's helpers and
-# launch options are part of its arithmetic.
-@lru_cache
+# Torch's dispatcher, not the scan, tells the tensors apart: a CUDA tensor runs the
+# launch, a host tensor the refusal, and a fake tensor (``cost``'s trace) the fake
+# kernel, which allocates the outputs. One set per scan class, since a subclass's
+# helpers and launch options are part of its arithmetic.
+@registered_once
 def _scan_ops(scan: type[TritonScan]) -> _ScanOps:
-    """Register ``scan``'s forward and backward launches as torch custom ops."""
-    name = re.sub(r"\W", "_", f"{scan.__module__}.{scan.__qualname__}")
-
-    def forward(
-        combined: Tensor,
-        inputs: Tensor,
-        initial: Tensor,
-        terminals: Tensor,
-        *,
-        block: int,
-        num_warps: int,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        return _launch_forward(
-            combined,
-            inputs,
-            initial,
-            terminals,
-            scan=scan,
-            block=block,
-            num_warps=num_warps,
-        )
-
-    def backward(
-        combined: Tensor,
-        inputs: Tensor,
-        states: Tensor,
-        terminals: Tensor,
-        grad_outputs: Tensor,
-        *,
-        block: int,
-        num_warps: int,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        return _launch_backward(
-            combined,
-            inputs,
-            states,
-            terminals,
-            grad_outputs,
-            scan=scan,
-            block=block,
-            num_warps=num_warps,
-        )
-
+    """Register ``scan``'s forward, backward and step launches as torch custom ops."""
+    module = re.sub(r"\W", "_", f"{scan.__module__}.{scan.__qualname__}")
+    name = f"priml_min_gru::{module}"
+    launch = "*, int block, int num_warps"
     forward_op = torch.library.custom_op(
-        f"priml_min_gru::{name}_forward",
-        forward,
+        f"{name}_forward",
+        partial(_launch_forward, scan=scan),
         mutates_args=(),
+        schema=(
+            "(Tensor combined, Tensor inputs, Tensor initial, Tensor terminals, "
+            f"{launch}) -> (Tensor, Tensor, Tensor)"
+        ),
     )
     forward_op.register_fake(_fake_forward)
     backward_op = torch.library.custom_op(
-        f"priml_min_gru::{name}_backward",
-        backward,
+        f"{name}_backward",
+        partial(_launch_backward, scan=scan),
         mutates_args=(),
+        schema=(
+            "(Tensor combined, Tensor inputs, Tensor states, Tensor terminals, "
+            f"Tensor grad_outputs, {launch}) -> (Tensor, Tensor, Tensor)"
+        ),
     )
     backward_op.register_fake(_fake_backward)
-    register_reference(f"priml_min_gru::{name}_forward", _reference_forward)
-    register_reference(f"priml_min_gru::{name}_backward", _reference_backward)
-    return _ScanOps(forward=forward_op, backward=backward_op)
+    step_op = torch.library.custom_op(
+        f"{name}_step",
+        partial(_launch_step, scan=scan),
+        mutates_args=("outputs", "next_state"),
+        schema=(
+            "(Tensor combined, Tensor inputs, Tensor state, Tensor(a!) outputs, "
+            f"Tensor(b!) next_state, {launch}) -> ()"
+        ),
+    )
+    for op in (forward_op, backward_op, step_op):
+        op.register_kernel("cpu", _refuse_host)
+    register_reference(f"{name}_forward", _reference_forward)
+    register_reference(f"{name}_backward", _reference_backward)
+    return _ScanOps(forward=forward_op, backward=backward_op, step=step_op)
 
 
 def _reference_forward(
@@ -1024,7 +1000,7 @@ def _launch_forward(
         num_warps=num_warps,
     )
     count = batch * width
-    _kernels(**scan.helpers).forward[(triton.cdiv(count, block),)](
+    scan.kernels().forward[(triton.cdiv(count, block),)](
         combined,
         inputs,
         initial,
@@ -1065,7 +1041,7 @@ def _launch_backward(
         num_warps=num_warps,
     )
     count = batch * width
-    _kernels(**scan.helpers).backward[(triton.cdiv(count, block),)](
+    scan.kernels().backward[(triton.cdiv(count, block),)](
         combined,
         inputs,
         states,
@@ -1082,6 +1058,33 @@ def _launch_backward(
         **scan.launch_options,
     )
     return grad_combined, grad_inputs, grad_initial
+
+
+def _launch_step(
+    combined: Tensor,
+    inputs: Tensor,
+    state: Tensor,
+    outputs: Tensor,
+    next_state: Tensor,
+    *,
+    scan: type[TritonScan],
+    block: int,
+    num_warps: int,
+) -> None:
+    """Launch the step kernel into ``outputs`` and ``next_state``, which may be ``state``."""
+    count = inputs.numel()
+    scan.kernels().step[(triton.cdiv(count, block),)](
+        combined,
+        inputs,
+        state,
+        outputs,
+        next_state,
+        count,
+        inputs.shape[1],
+        block=block,
+        num_warps=num_warps,
+        **scan.launch_options,
+    )
 
 
 def _fake_forward(
@@ -1124,20 +1127,24 @@ def _fake_backward(
 # Every floating tensor of a call is passed, so no argument's dtype escapes the rule;
 # the terminals, which may be of any dtype, are not.
 def _runs_triton(*values: Tensor) -> bool:
-    """Whether the kernels take these: every value bf16 or fp32, on a CUDA device."""
-    return values[0].is_cuda and all(
-        value.dtype in {torch.bfloat16, torch.float32} for value in values
-    )
+    """Whether the kernels take these: every value bf16 or fp32."""
+    return all(value.dtype in {torch.bfloat16, torch.float32} for value in values)
 
 
 def _require_cuda(tensor: Tensor) -> None:
     """Refuse a tensor off a CUDA device: the reference there has other bits."""
     if not tensor.is_cuda:
-        msg = (
-            f"TritonScan runs on a CUDA device, not {tensor.device}; select "
-            "TorchScan to run the scan elsewhere"
-        )
-        raise ValueError(msg)
+        _refuse_host(tensor)
+
+
+def _refuse_host(combined: Tensor, *operands: object, **launch: object) -> NoReturn:
+    """Refuse host tensors: the launch ops' kernel on the CPU."""
+    del operands, launch
+    msg = (
+        f"TritonScan runs on a CUDA device, not {combined.device}; select "
+        "TorchScan to run the scan elsewhere"
+    )
+    raise ValueError(msg)
 
 
 def _check_layout(*tensors: Tensor) -> None:

@@ -31,7 +31,7 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 # Marked: the golden was recorded against REG's own run at these sizes, so a
 # smaller model would need REG itself to re-mint it.
 @pytest.mark.compute_training
-def test_initial_and_three_updates_golden() -> None:
+def test_initial_and_three_updates_golden(regenerate_b4b: bool) -> None:
     """Initial state, three losses, and final state, bitwise."""
     generator = torch.Generator().manual_seed(7)
     # Reference parity fixture; dimensions are recorded by the upstream golden.
@@ -94,7 +94,11 @@ def test_initial_and_three_updates_golden() -> None:
         f"post_state/{name}": value.detach().clone()
         for name, value in model.state_dict().items()
     }
-    assert_tensor_golden(_CWD / "testdata" / "reg_source.pt", record=training)
+    assert_tensor_golden(
+        _CWD / "testdata" / "reg_source.pt",
+        record=training,
+        regenerate=regenerate_b4b,
+    )
 
 
 if __name__ == "__main__":

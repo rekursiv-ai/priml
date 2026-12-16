@@ -130,8 +130,13 @@ def test_experiment_ladder_has_twenty_five_rungs() -> None:
     }
 
 
-def test_exp022_matches_its_full_config_golden() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp022", config=experiments.exp022())
+def test_exp022_matches_its_full_config_golden(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp022",
+        config=experiments.exp022(),
+    )
 
 
 def test_exp023_changes_only_the_prepared_inputs() -> None:
@@ -979,8 +984,13 @@ def test_the_models_compile_switch_leaves_the_optimizers_alone() -> None:
                 assert member.compile is True, factory.__name__
 
 
-def test_exp000_matches_its_golden_config() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp000", config=experiments.exp000())
+def test_exp000_matches_its_golden_config(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=experiments.exp000(),
+    )
 
 
 @pytest.mark.parametrize(
@@ -1014,8 +1024,14 @@ def test_exp000_matches_its_golden_config() -> None:
 def test_experiment_matches_its_full_config_golden(
     name: str,
     factory: Callable[[], NanoChatLoop.Config],
+    regenerate_golden: bool,
 ) -> None:
-    assert_pprint_golden(test_file=__file__, name=name, config=factory())
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name=name,
+        config=factory(),
+    )
 
 
 if __name__ == "__main__":

@@ -255,12 +255,13 @@ def test_token_agreement_rejects_empty_streams(shape: tuple[int, int]) -> None:
         token_agreement(tokens, tokens)
 
 
-def test_greedy_decode_bfb() -> None:
+def test_greedy_decode_bfb(regenerate_b4b: bool) -> None:
     cfg = tiny_benchmark()
     # One layer: replay cost is per op under host_agnostic_numerics, and a
     # second layer repeats the first's code path.
     cfg.model.num_layers = 1
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="decode",
         build_module=cfg.model.make,

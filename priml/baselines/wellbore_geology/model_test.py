@@ -564,7 +564,7 @@ def test_complete_model_and_unet_trace_and_place_their_forward(heads: bool) -> N
     assert cost(chosen, value).params == sum(p.numel() for p in module.parameters())
 
 
-def test_whole_fresh_constructor_and_rng() -> None:
+def test_whole_fresh_constructor_and_rng(regenerate_b4b: bool) -> None:
     config = tiny_model_config(dropout=-1)
     torch.manual_seed(27)
     random.seed(31)
@@ -580,7 +580,11 @@ def test_whole_fresh_constructor_and_rng() -> None:
             random.getstate()[1],
             dtype=torch.int64,
         )
-    assert_tensor_golden(_CWD / "testdata" / "constructor.pt", actual)
+    assert_tensor_golden(
+        _CWD / "testdata" / "constructor.pt",
+        actual,
+        regenerate=regenerate_b4b,
+    )
 
 
 @pytest.mark.parametrize("dropout", [0.0, 0.05])

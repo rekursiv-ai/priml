@@ -44,9 +44,14 @@ if TYPE_CHECKING:
     from priml.train.custom_types import TrainStepOutput
 
 
-def test_exp000_matches_its_golden_config() -> None:
+def test_exp000_matches_its_golden_config(regenerate_golden: bool) -> None:
     """Pin the whole finalized ``exp000``: the control every fork is measured against."""
-    assert_pprint_golden(test_file=__file__, name="exp000", config=exp000())
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=exp000(),
+    )
 
 
 def test_exp000_is_train_shakespeare_char() -> None:

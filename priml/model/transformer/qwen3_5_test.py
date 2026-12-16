@@ -63,8 +63,9 @@ def _prepared_causal_mask(*, batch: int, queries: int, keys: int) -> torch.Tenso
     )
 
 
-def test_qwen35_config_pprint() -> None:
+def test_qwen35_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="qwen3_5",
         config=Qwen35.Config.from_hf(hf_config()),

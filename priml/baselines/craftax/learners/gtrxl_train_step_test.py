@@ -243,7 +243,7 @@ def test_the_windows_keep_no_state_and_refuse_anothers() -> None:
         learner.load_state_dict({"order": torch.zeros(2)})
 
 
-def test_one_epoch_matches_its_bfb_golden() -> None:
+def test_one_epoch_matches_its_bfb_golden(regenerate_b4b: bool) -> None:
     """The replay, the advantages, one minibatch of every window and Adam's step.
 
     One pass of one minibatch, not the recipe's four of eight: in host-agnostic
@@ -251,6 +251,7 @@ def test_one_epoch_matches_its_bfb_golden() -> None:
     minibatches' loops are the unit tests'.
     """
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="gtrxl_windows_tiny",
         build_module=_policy().make,

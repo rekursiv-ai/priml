@@ -212,8 +212,15 @@ def test_smoke_retains_every_architecture_and_all_numerical_choices() -> None:
     assert "Not a result" in (exp_smoke.__doc__ or "")
 
 
-def test_exp000_complete_config_matches_printable_golden() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp000", config=exp000())
+def test_exp000_complete_config_matches_printable_golden(
+    regenerate_golden: bool,
+) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=exp000(),
+    )
 
 
 if __name__ == "__main__":

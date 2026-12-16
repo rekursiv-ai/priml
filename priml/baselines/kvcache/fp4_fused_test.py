@@ -187,7 +187,9 @@ def test_the_recorded_sm80_tiles_are_the_ones_the_module_launches() -> None:
     assert {tile["name"] for tile in tiles} == {_fp4_attention_forward_triton.__name__}
 
 
-def test_interpreted_kernel_reads_query_strides_and_real_packed_rows() -> None:
+def test_interpreted_kernel_reads_query_strides_and_real_packed_rows(
+    regenerate_b4b: bool,
+) -> None:
     pytest.importorskip("triton")
     q, k, v = _cuda_case(device="cpu", batch=2, seq=2, heads=3, channels=16, length=3)
     storage = torch.empty((*q.shape[:-1], 2 * q.shape[-1]), dtype=q.dtype)
@@ -200,6 +202,7 @@ def test_interpreted_kernel_reads_query_strides_and_real_packed_rows() -> None:
     assert_tensor_golden(
         _CWD / "testdata" / "interpreted_strides.pt",
         {"q": q, "k": k, "v": v, "out": strided},
+        regenerate=regenerate_b4b,
     )
     assert torch.isfinite(strided).all()
 

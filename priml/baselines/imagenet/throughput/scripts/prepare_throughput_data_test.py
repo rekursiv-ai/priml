@@ -109,7 +109,7 @@ def test_link_subset_resolves_a_relative_source(
     assert _staged(tmp_path / "staged" / "train") == {"n00000000": [b"n00000000/0"]}
 
 
-def test_synthetic_pixels_are_pinned_by_the_seed() -> None:
+def test_synthetic_pixels_are_pinned_by_the_seed(regenerate_b4b: bool) -> None:
     rng = np.random.default_rng(0)
 
     record = {
@@ -119,7 +119,7 @@ def test_synthetic_pixels_are_pinned_by_the_seed() -> None:
         for i in range(2)
     }
 
-    assert_tensor_golden(GOLDEN, record)
+    assert_tensor_golden(GOLDEN, record, regenerate=regenerate_b4b)
 
 
 REAL_SYNTHETIC_PIXELS: Final = prepare_throughput_data.synthetic_pixels

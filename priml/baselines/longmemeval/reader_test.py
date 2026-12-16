@@ -172,8 +172,9 @@ def rendered(instances: list[Instance]) -> str:
     return text.removesuffix("\n")
 
 
-def test_every_setting_matches_the_golden() -> None:
+def test_every_setting_matches_the_golden(regenerate_golden: bool) -> None:
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="reader",
         rendered=rendered(tiny_instances()),

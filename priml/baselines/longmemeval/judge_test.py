@@ -18,7 +18,7 @@ from priml.baselines.longmemeval.testing import tiny_instances
 from priml.testing.golden import assert_text_golden
 
 
-def test_every_prompt_matches_the_golden() -> None:
+def test_every_prompt_matches_the_golden(regenerate_golden: bool) -> None:
     text = ""
     for instance in tiny_instances():
         for kind in [*judge.TEMPLATES, "abstention"]:
@@ -33,6 +33,7 @@ def test_every_prompt_matches_the_golden() -> None:
                 text += f"## {instance['question_id']} {kind} {response!r}\n"
                 text += json.dumps(judge_request(prompt), ensure_ascii=False) + "\n"
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="judge",
         rendered=text.removesuffix("\n"),

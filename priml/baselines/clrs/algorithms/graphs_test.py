@@ -21,9 +21,15 @@ from priml.testing.golden import assert_text_golden
         "strongly_connected_components",
     ],
 )
-def test_probes_match_the_golden(name: str) -> None:
-    assert_text_golden(test_file=__file__, name=name, rendered=render(name, (4, 7), 4))
+def test_probes_match_the_golden(name: str, regenerate_golden: bool) -> None:
     assert_text_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name=name,
+        rendered=render(name, (4, 7), 4),
+    )
+    assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name=f"ties_{name}",
         rendered=render_ties(name),

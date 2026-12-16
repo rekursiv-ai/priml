@@ -50,6 +50,7 @@ from torch.nn import functional
 
 import torch
 
+from priml.baselines.craftax.accelerator import CudaCalls, CudaGraph, CudaStream
 from priml.baselines.craftax.world_model.attention import VarlenAttention
 from priml.baselines.craftax.world_model.model import (
     DecoderBlock,
@@ -890,7 +891,7 @@ class Engine:
         state.count.add_(active.long())
 
 
-class GraphedStep:
+class GraphedStep[S: CudaStream, G: CudaGraph, P]:
     """``Engine.step`` as CUDA graphs: ``start`` or ``skip_start``, then ``decide``.
 
     Each call copies the control into static buffers, reads whether an active
@@ -898,13 +899,21 @@ class GraphedStep:
     the next call overwrites them.
     """
 
-    def __init__(self, engine: Engine, *, warmup: int = 3) -> None:
+    def __init__(
+        self,
+        engine: Engine,
+        *,
+        cuda: CudaCalls[S, G, P],
+        warmup: int = 3,
+    ) -> None:
         """Warm up on a side stream, then capture start, skip_start, and decide.
 
         Args:
           engine: A CUDA engine sampling from its device's default generator,
             whose state CUDA graph capture tracks without registration; its
             device need not be the current one.
+          cuda: ``torch.cuda``'s calls (``cuda_calls()``), or a scripted
+            stand-in.
           warmup: Idle steps run before capture.
 
         Raises:
@@ -912,11 +921,12 @@ class GraphedStep:
 
         """
         device = engine.state.length.device
-        if engine.generator is not torch.cuda.default_generators[device.index or 0]:
+        if engine.generator is not cuda.default_generator(device):
             raise ValueError(
                 "A graphed engine samples from its default CUDA generator.",
             )
         self._engine = engine
+        self._cuda = cuda
         self._control = engine.control()
         idle = engine.control()
         # Inactive rows keep their state, so warming up changes only the
@@ -924,22 +934,22 @@ class GraphedStep:
         idle.active.zero_()
         # Streams and graphs belong to the current device, and ``torch.cuda.graph``
         # otherwise captures on one side stream shared by every device.
-        with torch.cuda.device(device):
-            side = torch.cuda.Stream()
-            side.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(side):
+        with cuda.device(device):
+            side = cuda.new_stream(device, 0)
+            side.wait_stream(cuda.current_stream(device))
+            with cuda.stream(side):
                 for _ in range(warmup):
                     engine.start(idle)
                     engine.decide(idle)
-            torch.cuda.current_stream().wait_stream(side)
-            self._start_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self._start_graph, stream=side):
+            cuda.current_stream(device).wait_stream(side)
+            self._start_graph = cuda.new_graph()
+            with cuda.graph(self._start_graph, None, side, "global"):
                 self._start = engine.start(self._control)
-            self._skip_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self._skip_graph, stream=side):
+            self._skip_graph = cuda.new_graph()
+            with cuda.graph(self._skip_graph, None, side, "global"):
                 self._skip = engine.skip_start(self._control)
-            self._decide_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self._decide_graph, stream=side):
+            self._decide_graph = cuda.new_graph()
+            with cuda.graph(self._decide_graph, None, side, "global"):
                 self._decision = engine.decide(self._control)
 
     def __call__(self, control: Control) -> tuple[StartResult, Decision]:
@@ -949,7 +959,7 @@ class GraphedStep:
                 cast("Tensor", getattr(control, field.name)),
             )
         starting = self._engine.starting(self._control)
-        with torch.cuda.device(self._control.active.device):
+        with self._cuda.device(self._control.active.device):
             (self._start_graph if starting else self._skip_graph).replay()
             self._decide_graph.replay()
         return (self._start if starting else self._skip), self._decision

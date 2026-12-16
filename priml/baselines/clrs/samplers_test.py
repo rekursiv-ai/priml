@@ -92,7 +92,7 @@ def render_batch(label: str, batch: Feedback) -> list[str]:
         "topological_sort",
     ],
 )
-def test_draws_match_the_golden(name: str) -> None:
+def test_draws_match_the_golden(name: str, regenerate_golden: bool) -> None:
     """Pin a fixed dataset, a batch drawn from it, and an on-the-fly batch.
 
     ``scripts/clrs_parity.py data`` proved every batch equal to the
@@ -108,6 +108,7 @@ def test_draws_match_the_golden(name: str) -> None:
         f"max_steps {fly.max_steps}",
     ]
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name=f"draws_{name}",
         rendered="\n".join(lines),
@@ -528,7 +529,7 @@ def test_a_dataset_needs_a_sample_and_serves_a_batch_of_its_size() -> None:
         fly.next()
 
 
-def test_community_graphs_match_the_golden() -> None:
+def test_community_graphs_match_the_golden(regenerate_golden: bool) -> None:
     sampler = Sampler(
         sorting.insertion_sort,
         samplers.sorting_data,
@@ -540,7 +541,12 @@ def test_community_graphs_match_the_golden() -> None:
         f"k={k} p={p} eps={eps} {sampler.random_community_graph(6, k=k, p=p, eps=eps).tolist()}"
         for k, p, eps in [(2, 0.5, 0.5), (3, 1.0, 1.0), (6, 0.25, 0.75)]
     ]
-    assert_text_golden(test_file=__file__, name="community", rendered="\n".join(lines))
+    assert_text_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="community",
+        rendered="\n".join(lines),
+    )
 
 
 def test_collinearity_and_turns() -> None:

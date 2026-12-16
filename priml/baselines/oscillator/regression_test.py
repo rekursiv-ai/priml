@@ -44,9 +44,9 @@ class _RecordedUpdates:
         return output
 
 
-def test_model_matches_golden() -> None:
+def test_model_matches_golden(regenerate_b4b: bool) -> None:
     path = _CWD / "testdata" / "dlinear_model.pt"
-    assert_tensor_golden(path, _model_record())
+    assert_tensor_golden(path, _model_record(), regenerate=regenerate_b4b)
     assert path.stat().st_size <= MAX_GOLDEN_BYTES
 
 
@@ -56,31 +56,47 @@ def test_model_golden_detects_one_changed_bit() -> None:
     actual["output"] = actual["output"].contiguous()
     actual["output"].view(torch.int32).flatten()[0] += 1
     with expect_golden_mismatch("output"):
-        assert_tensor_golden(_CWD / "testdata" / "dlinear_model.pt", actual)
+        assert_tensor_golden(
+            _CWD / "testdata" / "dlinear_model.pt",
+            actual,
+            regenerate=False,
+        )
 
 
 @pytest.mark.parametrize("pretrain_updates", [0, 1])
 def test_fit_matches_golden(
     pretrain_updates: int,
     monkeypatch: pytest.MonkeyPatch,
+    regenerate_b4b: bool,
 ) -> None:
     cfg = exp_smoke()
     assert isinstance(cfg.method, DLinearForecast.Config)
     cfg.method.pretrain_updates = pretrain_updates
     path = _CWD / "testdata" / f"dlinear_fit{pretrain_updates}.pt"
-    assert_tensor_golden(path, _fit_record(cfg, monkeypatch=monkeypatch))
+    assert_tensor_golden(
+        path,
+        _fit_record(cfg, monkeypatch=monkeypatch),
+        regenerate=regenerate_b4b,
+    )
     assert path.stat().st_size <= MAX_GOLDEN_BYTES
 
 
-def test_network_model_matches_golden() -> None:
+def test_network_model_matches_golden(regenerate_b4b: bool) -> None:
     path = _CWD / "testdata" / "network_model.pt"
-    assert_tensor_golden(path, _network_model_record())
+    assert_tensor_golden(path, _network_model_record(), regenerate=regenerate_b4b)
     assert path.stat().st_size <= MAX_GOLDEN_BYTES
 
 
-def test_network_fit_matches_golden(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_network_fit_matches_golden(
+    monkeypatch: pytest.MonkeyPatch,
+    regenerate_b4b: bool,
+) -> None:
     path = _CWD / "testdata" / "network_fit.pt"
-    assert_tensor_golden(path, _fit_record(_network_config(), monkeypatch=monkeypatch))
+    assert_tensor_golden(
+        path,
+        _fit_record(_network_config(), monkeypatch=monkeypatch),
+        regenerate=regenerate_b4b,
+    )
     assert path.stat().st_size <= MAX_GOLDEN_BYTES
 
 
@@ -92,7 +108,11 @@ def test_fit_golden_detects_changed_recipe(monkeypatch: pytest.MonkeyPatch) -> N
     adam.lr = 2e-3
     actual = _fit_record(cfg, monkeypatch=monkeypatch)
     with expect_golden_mismatch("final/parameter/"):
-        assert_tensor_golden(_CWD / "testdata" / "dlinear_fit0.pt", actual)
+        assert_tensor_golden(
+            _CWD / "testdata" / "dlinear_fit0.pt",
+            actual,
+            regenerate=False,
+        )
 
 
 def _model_record() -> dict[str, Tensor]:

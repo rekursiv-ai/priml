@@ -141,8 +141,14 @@ def test_every_rung_finalizes_under_its_own_name(
 def test_experiment_matches_its_full_config_golden(
     name: str,
     factory: Callable[[], _Rung],
+    regenerate_golden: bool,
 ) -> None:
-    assert_pprint_golden(test_file=__file__, name=name, config=factory())
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name=name,
+        config=factory(),
+    )
 
 
 @pytest.mark.parametrize(

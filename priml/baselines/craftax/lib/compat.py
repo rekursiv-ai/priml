@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, ClassVar, Final, override
 from configgle import Makes, Makes2
 
 from priml.baselines.craftax.rollout import PhiloxSampler
-from priml.kernel import jit_kernel
+from priml.kernel import jit_kernel, registered_once
 from priml.loss.policy_gradient import TorchPPO
 from priml.loss.policy_gradient_kernel import TritonPPO
 from priml.model.min_gru import TritonScan
@@ -367,7 +367,8 @@ def sum_squares(values: Tensor) -> Tensor:
 
     On CUDA this is two Triton launches of that shape. Elsewhere the same tree
     runs as torch ops, one ``addcmul_`` per grid stride, which is the reference
-    the kernels are held to.
+    the kernels are held to. Torch's dispatcher picks between them: both are one
+    custom op's kernels.
 
     Args:
       values: Any shape and float dtype; read flat, in fp32.
@@ -376,8 +377,25 @@ def sum_squares(values: Tensor) -> Tensor:
       total: A 0-dim fp32 tensor.
 
     """
-    if values.is_cuda:
-        return _sum_squares_cuda(values)
+    return _sum_squares_op()(values)
+
+
+@registered_once
+def _sum_squares_op() -> Callable[[Tensor], Tensor]:
+    """Register the tree as a custom op: the kernels on CUDA, torch on the host."""
+    op = torch.library.custom_op(
+        "priml_craftax::sum_squares",
+        _sum_squares_cuda,
+        mutates_args=(),
+        schema="(Tensor values) -> Tensor",
+    )
+    op.register_kernel("cpu", _sum_squares_torch)
+    op.register_fake(_sum_squares_fake)
+    return op
+
+
+def _sum_squares_torch(values: Tensor) -> Tensor:
+    """Run the tree as torch ops, one ``addcmul_`` per grid stride."""
     values = values.reshape(-1).float()
     blocks = min((values.numel() + 255) // 256, 256)
     stride = blocks * 256
@@ -392,6 +410,11 @@ def sum_squares(values: Tensor) -> Tensor:
     for width in (128, 64, 32, 16, 8, 4, 2, 1):
         totals = totals[:width] + totals[width : 2 * width]
     return totals[0]
+
+
+def _sum_squares_fake(values: Tensor) -> Tensor:
+    """Allocate the 0-dim fp32 total."""
+    return values.new_empty((), dtype=torch.float32)
 
 
 def _sum_squares_cuda(values: Tensor, *, block: int = 256) -> Tensor:

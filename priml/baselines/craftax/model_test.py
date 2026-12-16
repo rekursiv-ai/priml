@@ -450,7 +450,7 @@ def test_the_dense_stage_defaults_to_the_symbolic_width() -> None:
     assert DenseObservation.Config().observation_size == SYMBOLIC_OBS_SIZE
 
 
-def test_the_tiny_policy_matches_its_golden() -> None:
+def test_the_tiny_policy_matches_its_golden(regenerate_golden: bool) -> None:
     """The bf16 policy at test size, frozen bit for bit on every host.
 
     Weights and inputs are portable draws and the arithmetic runs inside
@@ -473,7 +473,12 @@ def test_the_tiny_policy_matches_its_golden() -> None:
             grad_values,
             steps=4,
         )
-    assert_golden(test_file=__file__, name="model_tiny", lines=lines)
+    assert_golden(
+        test_file=__file__,
+        name="model_tiny",
+        lines=lines,
+        regenerate=regenerate_golden,
+    )
 
 
 def test_without_the_new_slots_the_policy_builds_what_it_built() -> None:
@@ -677,18 +682,22 @@ def test_a_window_of_one_step_scores_nothing() -> None:
     assert not features.grad.any()
 
 
-def test_the_tiny_board_policy_config_matches_its_golden() -> None:
+def test_the_tiny_board_policy_config_matches_its_golden(
+    regenerate_golden: bool,
+) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="board_policy_tiny",
         config=_tiny_board_policy_at_defaults(),
     )
 
 
-def test_the_tiny_board_policy_matches_its_bfb_golden() -> None:
+def test_the_tiny_board_policy_matches_its_bfb_golden(regenerate_b4b: bool) -> None:
     """The window, its loss, the trunk's gradients and an actor step, on every host."""
     config = _tiny_board_policy_at_defaults()
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="board_policy_tiny",
         build_module=config.make,
@@ -1229,18 +1238,24 @@ def test_a_policy_without_an_encoders_gradients_agree_with_float64_autograd() ->
     )
 
 
-def test_the_tiny_sole_feature_policy_config_matches_its_golden() -> None:
+def test_the_tiny_sole_feature_policy_config_matches_its_golden(
+    regenerate_golden: bool,
+) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="sole_feature_policy_tiny",
         config=_sole_feature_policy_at_defaults(),
     )
 
 
-def test_the_tiny_sole_feature_policy_matches_its_bfb_golden() -> None:
+def test_the_tiny_sole_feature_policy_matches_its_bfb_golden(
+    regenerate_b4b: bool,
+) -> None:
     """The window, its loss, every gradient and an actor step, on every host."""
     config = _sole_feature_policy_at_defaults()
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="sole_feature_policy_tiny",
         build_module=config.make,

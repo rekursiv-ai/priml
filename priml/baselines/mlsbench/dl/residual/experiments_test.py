@@ -207,8 +207,13 @@ def test_each_setting_names_exp000_as_its_parent() -> None:
         assert (inspect.getdoc(setting) or "").startswith("exp000 at the ")
 
 
-def test_exp000_matches_its_golden_config() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp000", config=exp000())
+def test_exp000_matches_its_golden_config(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=exp000(),
+    )
 
 
 if __name__ == "__main__":

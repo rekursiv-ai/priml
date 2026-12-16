@@ -733,14 +733,16 @@ def test_spectrum_preparation_keeps_every_allocation_on_the_input_device() -> No
     assert output.shape == (3, model.config.max_peaks + 1, 2)
 
 
-def test_dreams_initialization_and_forward_match_the_golden() -> None:
+def test_dreams_initialization_and_forward_match_the_golden(
+    regenerate_b4b: bool,
+) -> None:
     with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
         torch.manual_seed(42)
         model = tiny_dreams().make().eval()
         actual = released_record(model)
         with torch.inference_mode():
             actual["logits"], actual["elements"] = model.forward(*inputs())
-    assert_tensor_golden(DREAMS_GOLDEN, actual)
+    assert_tensor_golden(DREAMS_GOLDEN, actual, regenerate=regenerate_b4b)
 
 
 @pytest.mark.parametrize("damage", ["missing", "shape", "none"])
@@ -852,14 +854,16 @@ def second_inputs() -> tuple[Tensor, ...]:
     return mz, intensity, pad, precursor, adduct, torch.tensor([0, 2, 4]), ce, polarity
 
 
-def test_second_initialization_and_forward_match_the_golden() -> None:
+def test_second_initialization_and_forward_match_the_golden(
+    regenerate_b4b: bool,
+) -> None:
     with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
         torch.manual_seed(42)
         model = tiny_second().make().eval()
         actual = released_record(model)
         with torch.inference_mode():
             actual["logits"] = model.forward(*second_inputs())
-    assert_tensor_golden(SECOND_GOLDEN, actual)
+    assert_tensor_golden(SECOND_GOLDEN, actual, regenerate=regenerate_b4b)
 
 
 def test_second_traces_on_meta_and_keeps_its_devices() -> None:
@@ -1110,7 +1114,9 @@ def glacier_inference(model: Glacier, batch: GlacierBatch) -> GlacierOutput:
     return output
 
 
-def test_glacier_initialization_and_forward_match_the_golden() -> None:
+def test_glacier_initialization_and_forward_match_the_golden(
+    regenerate_b4b: bool,
+) -> None:
     with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
         torch.manual_seed(42)
         model = tiny_glacier().make().eval()
@@ -1122,7 +1128,7 @@ def test_glacier_initialization_and_forward_match_the_golden() -> None:
     actual["spectrum"] = output["inten_pred_end_to_end"]["output"]
     actual["fragments"] = output["frags_pred"]["fragments"]
     actual["fragment_count"] = output["frags_pred"]["fragment_count"]
-    assert_tensor_golden(GLACIER_GOLDEN, actual)
+    assert_tensor_golden(GLACIER_GOLDEN, actual, regenerate=regenerate_b4b)
 
 
 def test_complete_checkpoint_mapping_and_atomic_shape_rejection() -> None:
@@ -1275,14 +1281,16 @@ def generation_batch() -> GenerationBatch:
     )
 
 
-def test_generator_initialization_and_forward_match_the_golden() -> None:
+def test_generator_initialization_and_forward_match_the_golden(
+    regenerate_b4b: bool,
+) -> None:
     with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
         torch.manual_seed(42)
         model = tiny_generator().make().eval()
         actual = released_record(model)
         with torch.inference_mode():
             actual["output"] = model.forward(generation_batch())
-    assert_tensor_golden(GEN_GOLDEN, actual)
+    assert_tensor_golden(GEN_GOLDEN, actual, regenerate=regenerate_b4b)
 
 
 def test_generator_keeps_its_devices() -> None:
@@ -1407,7 +1415,9 @@ def intensity_batch() -> IntensityBatch:
     )
 
 
-def test_intensity_initialization_and_forward_match_the_golden() -> None:
+def test_intensity_initialization_and_forward_match_the_golden(
+    regenerate_b4b: bool,
+) -> None:
     with torch.random.fork_rng(devices=[]), host_agnostic_numerics():
         torch.manual_seed(42)
         model = tiny_intensity().make().eval()
@@ -1415,7 +1425,11 @@ def test_intensity_initialization_and_forward_match_the_golden() -> None:
         with torch.inference_mode():
             for name, value in model.forward(intensity_batch()).items():
                 actual[f"output/{name}"] = value.float()
-    assert_tensor_golden(INTENSITY_GOLDEN, float32_comparands(actual))
+    assert_tensor_golden(
+        INTENSITY_GOLDEN,
+        float32_comparands(actual),
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_intensity_keeps_its_devices() -> None:

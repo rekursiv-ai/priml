@@ -484,68 +484,81 @@ def test_norm_infers_the_missing_width_and_rejects_unequal_widths(
         config.make()
 
 
-def test_rms_norm_config_pprint() -> None:
-    assert_pprint_golden(test_file=__file__, name="rms_norm", config=RMSNorm.Config(4))
-
-
-def test_centered_rms_norm_config_pprint() -> None:
+def test_rms_norm_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="rms_norm",
+        config=RMSNorm.Config(4),
+    )
+
+
+def test_centered_rms_norm_config_pprint(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="centered_rms_norm",
         config=CenteredRMSNorm.Config(4),
     )
 
 
-def test_layer_norm_config_pprint() -> None:
+def test_layer_norm_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="layer_norm",
         config=LayerNorm.Config(4),
     )
 
 
-def test_batch_norm_config_pprint() -> None:
+def test_batch_norm_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="batch_norm",
         config=BatchNorm.Config(4),
     )
 
 
-def test_batch_renorm_config_pprint() -> None:
+def test_batch_renorm_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="batch_renorm",
         config=BatchRenorm.Config(channels_in=4),
     )
 
 
-def test_batch_norm2d_config_pprint() -> None:
+def test_batch_norm2d_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="batch_norm2d",
         config=BatchNorm2d.Config(4),
     )
 
 
-def test_group_norm2d_config_pprint() -> None:
+def test_group_norm2d_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="group_norm2d",
         config=GroupNorm2d.Config(4, num_groups=2),
     )
 
 
-def test_group_norm_config_pprint() -> None:
+def test_group_norm_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="group_norm",
         config=GroupNorm.Config(4, num_groups=2),
     )
 
 
-def test_rms_norm_bfb() -> None:
+def test_rms_norm_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="rms_norm",
         build_module=lambda: RMSNorm.Config(4).make(),
@@ -554,8 +567,9 @@ def test_rms_norm_bfb() -> None:
     )
 
 
-def test_centered_rms_norm_bfb() -> None:
+def test_centered_rms_norm_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="centered_rms_norm",
         build_module=lambda: CenteredRMSNorm.Config(4).make(),
@@ -564,8 +578,9 @@ def test_centered_rms_norm_bfb() -> None:
     )
 
 
-def test_layer_norm_bfb() -> None:
+def test_layer_norm_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="layer_norm",
         build_module=lambda: LayerNorm.Config(4).make(),
@@ -574,8 +589,9 @@ def test_layer_norm_bfb() -> None:
     )
 
 
-def test_batch_norm_bfb() -> None:
+def test_batch_norm_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="batch_norm",
         build_module=lambda: BatchNorm.Config(4).make(),
@@ -584,8 +600,9 @@ def test_batch_norm_bfb() -> None:
     )
 
 
-def test_batch_renorm_bfb() -> None:
+def test_batch_renorm_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="batch_renorm",
         build_module=lambda: BatchRenorm.Config(channels_in=4).make(),
@@ -594,8 +611,9 @@ def test_batch_renorm_bfb() -> None:
     )
 
 
-def test_batch_norm2d_bfb() -> None:
+def test_batch_norm2d_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="batch_norm2d",
         build_module=lambda: BatchNorm2d.Config(4).make(),
@@ -604,8 +622,9 @@ def test_batch_norm2d_bfb() -> None:
     )
 
 
-def test_group_norm2d_bfb() -> None:
+def test_group_norm2d_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="group_norm2d",
         build_module=lambda: GroupNorm2d.Config(4, num_groups=2).make(),
@@ -614,8 +633,9 @@ def test_group_norm2d_bfb() -> None:
     )
 
 
-def test_group_norm_bfb() -> None:
+def test_group_norm_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="group_norm",
         build_module=lambda: GroupNorm.Config(4, num_groups=2).make(),

@@ -82,9 +82,9 @@ dependencies = [
     # training infra
     "tqdm>=4.70.1",
     "wandb>=0.31.0",
-    # config; 1.4.1 first ships LateBound and Fig.finalized(), which priml imports,
-    # and 1.4.2 the pformat layout every baseline's config golden is minted in
-    "configgle>=1.4.4",
+    # config; 1.4.10 first ships Fig.is_finalized, which priml's oscillator and
+    # sequential models call
+    "configgle>=1.4.10",
     # containers
     "wrapt>=2.5.2",
     # misc

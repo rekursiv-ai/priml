@@ -259,9 +259,14 @@ def test_module_docstring_lists_every_experiment() -> None:
         assert factory.__name__ in documented
 
 
-def test_exp000_matches_its_golden_config() -> None:
+def test_exp000_matches_its_golden_config(regenerate_golden: bool) -> None:
     """Pin the WHOLE finalized ``exp000``: the control every fork is measured against."""
-    assert_pprint_golden(test_file=__file__, name="exp000", config=exp000())
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=exp000(),
+    )
 
 
 @pytest.mark.parametrize(

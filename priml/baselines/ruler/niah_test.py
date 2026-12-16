@@ -76,7 +76,11 @@ def rendered(config: Niah.Config, length: int, *, seed: int = 42) -> str:
         "niah_multiquery",
     ],
 )
-def test_every_sample_matches_the_golden(name: str, length: str) -> None:
+def test_every_sample_matches_the_golden(
+    name: str,
+    length: str,
+    regenerate_golden: bool,
+) -> None:
     """Pin OUR samples of every niah task, and the haystack search's path, as text.
 
     Minted from this code after ``scripts/ruler_parity.py --smoke`` proved
@@ -84,6 +88,7 @@ def test_every_sample_matches_the_golden(name: str, length: str) -> None:
     the same corpora, tokenizer, template, and lengths.
     """
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name=f"{name}_{length}",
         rendered=rendered(task(name), int(length)),
@@ -107,6 +112,7 @@ def test_the_goldens_are_every_niah_task_in_their_order() -> None:
 def test_the_golden_detects_another_seed() -> None:
     with expect_golden_mismatch("changed"):
         assert_text_golden(
+            regenerate=False,
             test_file=__file__,
             name="niah_single_1_1024",
             rendered=rendered(task("niah_single_1"), 1024, seed=43),

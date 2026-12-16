@@ -87,8 +87,13 @@ def rendered() -> str:
     return text.removesuffix("\n")
 
 
-def test_exp000_and_exp001_match_the_golden() -> None:
-    assert_text_golden(test_file=__file__, name="benchmark", rendered=rendered())
+def test_exp000_and_exp001_match_the_golden(regenerate_golden: bool) -> None:
+    assert_text_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="benchmark",
+        rendered=rendered(),
+    )
 
 
 def test_retrieve_ranks_and_scores_every_cutoff() -> None:

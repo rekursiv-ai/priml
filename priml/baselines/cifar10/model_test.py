@@ -186,8 +186,9 @@ def test_speednet_dirac_init_passes_input_through_each_block() -> None:
     assert torch.equal(weight, torch.nn.init.dirac_(torch.empty_like(weight)))
 
 
-def test_resnet_bfb() -> None:
+def test_resnet_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="resnet",
         build_module=tiny_resnet().make,
@@ -196,12 +197,13 @@ def test_resnet_bfb() -> None:
     )
 
 
-def test_speednet_bfb() -> None:
+def test_speednet_bfb(regenerate_b4b: bool) -> None:
     # Whitening gives 6x7, the block pool gives 3x3, and the final 3x3 pool gives 1x1.
     # ``init_whiten`` is deliberately not called -- the harness overwrites every
     # parameter, the whitening kernel included, so the golden pins the forward
     # arithmetic rather than the PCA fit.
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="speednet",
         build_module=tiny_speednet().make,

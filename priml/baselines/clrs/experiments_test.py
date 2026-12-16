@@ -128,9 +128,10 @@ class _Exp000(nn.Module):
         ).to(torch.float32)
 
 
-def test_exp000_small_matches_the_golden() -> None:
+def test_exp000_small_matches_the_golden(regenerate_b4b: bool) -> None:
     """Pin exp000 at small size: its data, five updates, and a validation pass."""
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="exp000",
         build_module=lambda: _Exp000(_small_exp000(), nudge=False),
@@ -150,6 +151,7 @@ def test_the_exp000_golden_detects_a_changed_recipe(
 ) -> None:
     with expect_golden_mismatch("bitwise comparison failed"):
         assert_bfb_against_golden(
+            regenerate=False,
             golden_dir=_CWD / "testdata",
             golden_name="exp000",
             build_module=lambda: _Exp000(_small_exp000(lr=lr), nudge=nudge),
@@ -173,12 +175,18 @@ def test_the_small_exp000_differs_from_exp000_in_size_only() -> None:
     }
 
 
-def test_exp000_matches_the_pprint_golden() -> None:
-    assert_pprint_golden(test_file=__file__, name="exp000", config=experiments.exp000())
-
-
-def test_exp_smoke_matches_the_pprint_golden() -> None:
+def test_exp000_matches_the_pprint_golden(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=experiments.exp000(),
+    )
+
+
+def test_exp_smoke_matches_the_pprint_golden(regenerate_golden: bool) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="exp_smoke",
         config=experiments.exp_smoke(),

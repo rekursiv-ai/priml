@@ -25,7 +25,7 @@ from collections.abc import Hashable
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, Final, cast, override
 
 import threading
 
@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 
 # Each reads a device value on the host (a sync) or sizes its output from one (a
 # data-dependent shape); CUDA refuses both while a stream captures.
-CAPTURE_BREAKING_OPS: frozenset[str] = frozenset(
+CAPTURE_BREAKING_OPS: Final = frozenset(
     {
         "aten::_local_scalar_dense",
         "aten::item",
@@ -63,7 +63,7 @@ CAPTURE_BREAKING_OPS: frozenset[str] = frozenset(
 
 
 # Each returns its input under another name without its schema saying so.
-_ALIASING_OPS: frozenset[str] = frozenset({"aten::_unsafe_view", "aten::lift_fresh"})
+_ALIASING_OPS: Final = frozenset({"aten::_unsafe_view", "aten::lift_fresh"})
 
 
 class CaptureError(RuntimeError):

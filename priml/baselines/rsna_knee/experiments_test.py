@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-def test_released_recipe_pins_every_finalized_field() -> None:
+def test_released_recipe_pins_every_finalized_field(regenerate_golden: bool) -> None:
     """Every field of the recipe, its networks shrunk by size alone.
 
     Each network keeps one stage of every block kind and two blocks per stage,
@@ -67,7 +67,12 @@ def test_released_recipe_pins_every_finalized_field() -> None:
     side.channels_hidden = side.channels_hidden[:1]
     side.blocks_per_stage = (2,)
 
-    assert_pprint_golden(test_file=__file__, name="exp000", config=config)
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=config,
+    )
 
 
 def test_second_raptor_arm_changes_only_its_released_choices() -> None:
@@ -107,8 +112,15 @@ def test_cold_training_tree_finalizes_without_source_data_or_a_gpu() -> None:
     assert "ColdStudies.Config" in config.pformat(hide_default_values=False)
 
 
-def test_training_recipe_pins_complete_model_optimizer_and_precision() -> None:
-    assert_pprint_golden(test_file=__file__, name="train_exp000", config=train_exp000())
+def test_training_recipe_pins_complete_model_optimizer_and_precision(
+    regenerate_golden: bool,
+) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="train_exp000",
+        config=train_exp000(),
+    )
 
 
 def test_training_recipe_declares_the_original_new_protocol_choices() -> None:
@@ -137,13 +149,19 @@ def test_batch_size_fork_changes_only_the_named_parent_choice() -> None:
     assert fork == base, fork.udiff(base)
 
 
-def test_optimizer_stack_replays_three_updates_bit_for_bit() -> None:
+def test_optimizer_stack_replays_three_updates_bit_for_bit(
+    regenerate_b4b: bool,
+) -> None:
     """Replay train_exp000's loss, optimizer and schedule on a minimum-size model.
 
     Only size shrinks, and autocast is dropped because CPU half-precision
     kernels are host-specific; the optimizer, loss and learning rate stay.
     """
-    assert_tensor_golden(_CWD / "testdata" / "train_exp000.pt", record_optimizer())
+    assert_tensor_golden(
+        _CWD / "testdata" / "train_exp000.pt",
+        record_optimizer(),
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_owned_record_ignores_constructor_sampler_changes(

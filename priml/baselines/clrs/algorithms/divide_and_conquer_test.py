@@ -9,13 +9,15 @@ from priml.baselines.clrs.algorithms.sorting_test import render, render_ties
 from priml.testing.golden import assert_text_golden
 
 
-def test_probes_match_the_golden() -> None:
+def test_probes_match_the_golden(regenerate_golden: bool) -> None:
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="find_maximum_subarray_kadane",
         rendered=render("find_maximum_subarray_kadane", (2, 6), 4),
     )
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="ties_find_maximum_subarray_kadane",
         rendered=render_ties("find_maximum_subarray_kadane"),

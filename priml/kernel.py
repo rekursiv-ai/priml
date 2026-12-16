@@ -11,14 +11,18 @@ names to the real modules first, so a kernel body reads exactly as it would
 with eager imports.
 
 :func:`require_power_of_two` checks a launch size when a config sets it,
-before the first compile.
+before the first compile. :func:`registered_once` makes each custom op a
+launch is wrapped in exactly once, whichever thread asks first.
 """
 
 from __future__ import annotations
 
+from functools import wraps
 from importlib import import_module
 from types import FunctionType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
+
+import threading
 
 
 if TYPE_CHECKING:
@@ -29,6 +33,42 @@ else:
     from wrapt import lazy_import
 
     triton = lazy_import("triton")
+
+
+class Kernel(Protocol):
+    """A Triton kernel: indexed by its launch grid, then called with its arguments."""
+
+    def __getitem__(self, grid: tuple[int, ...], /) -> Callable[..., object]:
+        """Return the launch of ``grid`` programs."""
+        ...
+
+
+def registered_once[*Ts, R](register: Callable[[*Ts], R]) -> Callable[[*Ts], R]:
+    """Cache ``register``'s result per arguments, making it once across threads.
+
+    A torch custom op is registered by name once per process: two threads that
+    both miss a plain cache register it twice, and the first registration's
+    library is destroyed under the op the other caches. A rollout's buffers
+    make their first launches on threads of their own.
+
+    Args:
+      register: Registers the custom ops for its arguments and returns them.
+
+    Returns:
+      registered: ``register``, cached, its calls one at a time.
+
+    """
+    made: dict[tuple[*Ts], R] = {}
+    lock = threading.Lock()
+
+    @wraps(register)
+    def registered(*args: *Ts) -> R:
+        with lock:
+            return (
+                made[args] if args in made else made.setdefault(args, register(*args))
+            )
+
+    return registered
 
 
 def jit_kernel(

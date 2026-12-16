@@ -116,8 +116,9 @@ def _published_layout(state: dict[str, Tensor]) -> dict[str, Tensor]:
     return out
 
 
-def test_vtp_round_trip_bfb() -> None:
+def test_vtp_round_trip_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_TESTDATA,
         golden_name="vtp",
         build_module=lambda: tiny().make(),
@@ -575,11 +576,16 @@ def test_round_trip_places_its_forward() -> None:
     ("name", "factory"),
     [("small", vtp_small), ("base", vtp_base), ("large", vtp_large)],
 )
-def test_vtp_config_pprint(name: str, factory: object) -> None:
+def test_vtp_config_pprint(name: str, factory: object, regenerate_golden: bool) -> None:
     assert callable(factory)
     config = factory()
     assert isinstance(config, VTP.Config)
-    assert_pprint_golden(test_file=__file__, name=f"vtp_{name}_pprint", config=config)
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name=f"vtp_{name}_pprint",
+        config=config,
+    )
 
 
 def test_config_needs_a_half() -> None:

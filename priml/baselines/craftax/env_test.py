@@ -1020,6 +1020,7 @@ def test_the_environments_play_their_golden(
     name: str,
     rules: dict[str, bool],
     fresh: bool,
+    regenerate_golden: bool,
 ) -> None:
     """exp000's and exp009's environments on generated worlds, frozen bit for bit.
 
@@ -1072,7 +1073,12 @@ def test_the_environments_play_their_golden(
         env.close()
     if not fresh:
         _assert_the_pool_is_worlds_generated_one_at_a_time(env.pool)
-    assert_golden(test_file=__file__, name=f"env_{name}", lines=lines)
+    assert_golden(
+        test_file=__file__,
+        name=f"env_{name}",
+        lines=lines,
+        regenerate=regenerate_golden,
+    )
 
 
 def _step_digest(env: CraftaxEnv) -> str:

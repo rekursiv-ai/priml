@@ -38,7 +38,6 @@ from priml.model.resnet import ResNet
 from priml.model.sequential import Sequential
 from priml.model.special import Dropout, Identity
 from priml.model.swiglu import SwiGLU, gelu
-from priml.testing import regenerate
 from priml.testing.bfb import fill_parameters, host_agnostic_numerics
 from priml.testing.devices import Unchecked, assert_forward_placed, saved_locations
 from priml.testing.golden import (
@@ -106,7 +105,7 @@ def _literal_weights(model: nn.Module) -> dict[str, Tensor]:
     return state
 
 
-def test_r7_forward_and_state_readout_match_their_golden() -> None:
+def test_r7_forward_and_state_readout_match_their_golden(regenerate_b4b: bool) -> None:
     records: list[dict[str, Tensor]] = []
     config = _r7_config()
     # Eight still pads the five real windows; deployment pads to 32.
@@ -131,7 +130,11 @@ def test_r7_forward_and_state_readout_match_their_golden() -> None:
             )
     # Chunking only splits the encoder batch, so both passes agree bit for bit.
     assert mismatches(records[0], records[1]) == []
-    assert_tensor_golden(_CWD / "testdata" / "r7_model.pt", records[0])
+    assert_tensor_golden(
+        _CWD / "testdata" / "r7_model.pt",
+        records[0],
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_r7_loads_released_head_norm_and_timm_encoder_names() -> None:
@@ -622,7 +625,9 @@ def _backbone(config: Raptor.Config) -> CoAtNet.Config:
     return config.backbone
 
 
-def test_raptor_chunked_and_whole_bag_forwards_match_their_golden() -> None:
+def test_raptor_chunked_and_whole_bag_forwards_match_their_golden(
+    regenerate_b4b: bool,
+) -> None:
     config = _raptor_config()
     _backbone(config).image_size = (32, 64)
     with host_agnostic_numerics():
@@ -636,7 +641,11 @@ def test_raptor_chunked_and_whole_bag_forwards_match_their_golden() -> None:
         whole = model(image.reshape(2, 5, 3, 32, 64))
     # Chunking only splits the encoder batch, so both passes agree bit for bit.
     assert torch.equal(chunked, whole)
-    assert_tensor_golden(_CWD / "testdata" / "raptor_model.pt", {"output": whole})
+    assert_tensor_golden(
+        _CWD / "testdata" / "raptor_model.pt",
+        {"output": whole},
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_raptor_loads_released_finding_head_names() -> None:
@@ -724,7 +733,9 @@ def _tiny_image() -> Tensor:
     ) / 127
 
 
-def test_tiny_constructor_state_draws_and_features_match_their_golden() -> None:
+def test_tiny_constructor_state_draws_and_features_match_their_golden(
+    regenerate_b4b: bool,
+) -> None:
     with torch.random.fork_rng(devices=[]), host_agnostic_numerics(), torch.no_grad():
         torch.manual_seed(19)
         with torch.random.fork_rng(devices=[]):
@@ -743,7 +754,11 @@ def test_tiny_constructor_state_draws_and_features_match_their_golden() -> None:
         model.set_submodule("head.proj_out", Identity.Config(5).make(), strict=True)
         record["constructor/features"] = model(_tiny_image())
     assert rates == [0.1 * index / 3.0 for index in range(4)]
-    assert_tensor_golden(_CWD / "testdata" / "tiny_model.pt", record)
+    assert_tensor_golden(
+        _CWD / "testdata" / "tiny_model.pt",
+        record,
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_checkpoint_mapping_is_complete_atomic_and_checks_source_gamma_shape() -> None:
@@ -1249,9 +1264,9 @@ def _initializer_state() -> dict[str, Tensor]:
 
 @pytest.mark.gpu_torch_cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-def test_the_gpu_initializer_fixture_is_minted_on_a_gpu() -> None:
+def test_the_gpu_initializer_fixture_is_minted_on_a_gpu(regenerate_b4b: bool) -> None:
     """Writes the fixture when missing or under ``--regenerate-b4b``, else checks it."""
-    if regenerate.b4b() or not _GPU_INITIALIZER.is_file():
+    if regenerate_b4b or not _GPU_INITIALIZER.is_file():
         state = {name: value.cuda() for name, value in _initializer_state().items()}
         torch.save(state, _GPU_INITIALIZER)
 
@@ -1310,7 +1325,7 @@ def _side_config() -> ResNet.Config:
     return config
 
 
-def test_resnet34_laterality_forward_matches_its_golden() -> None:
+def test_resnet34_laterality_forward_matches_its_golden(regenerate_b4b: bool) -> None:
     with host_agnostic_numerics():
         model = _side_config().make().eval()
         model.load_torchvision_state_dict(_literal_weights(model))
@@ -1320,7 +1335,11 @@ def test_resnet34_laterality_forward_matches_its_golden() -> None:
             / 101
         )
         output = model(image)
-    assert_tensor_golden(_CWD / "testdata" / "side_model.pt", {"output": output})
+    assert_tensor_golden(
+        _CWD / "testdata" / "side_model.pt",
+        {"output": output},
+        regenerate=regenerate_b4b,
+    )
 
 
 def _anatomy_config() -> ReleasedVNet.Config:
@@ -1329,14 +1348,18 @@ def _anatomy_config() -> ReleasedVNet.Config:
     return config
 
 
-def test_anatomy_forward_matches_its_golden() -> None:
+def test_anatomy_forward_matches_its_golden(regenerate_b4b: bool) -> None:
     with host_agnostic_numerics():
         model = _anatomy_config().make().eval()
         model.load_checkpoint(_literal_weights(model))
         # The released VNet reads one channel and halves both sides four times.
         x = torch.arange(2 * 1 * 16 * 32, dtype=torch.float32).reshape(2, 1, 16, 32)
         output = model(x / 101)
-    assert_tensor_golden(_CWD / "testdata" / "anatomy_model.pt", {"output": output})
+    assert_tensor_golden(
+        _CWD / "testdata" / "anatomy_model.pt",
+        {"output": output},
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_anatomy_traces_and_runs_on_its_input_s_device() -> None:

@@ -305,9 +305,10 @@ def test_kv_cache_update_uses_sequence_axis_with_multiple_leading_dims() -> None
     torch.testing.assert_close(result_values, values, rtol=0, atol=0)
 
 
-def test_kv_cache_text() -> None:
+def test_kv_cache_text(regenerate_golden: bool) -> None:
     output = _cache_contract(torch.arange(120, dtype=torch.float32).reshape(2, 3, 5, 4))
     assert_text_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="kv_cache",
         rendered=repr(output.tolist()),
@@ -315,8 +316,9 @@ def test_kv_cache_text() -> None:
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
-def test_kv_cache_bfb(device: str) -> None:
+def test_kv_cache_bfb(device: str, regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="kv_cache",
         build_module=lambda: _Cache().to(device),

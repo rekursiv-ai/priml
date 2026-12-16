@@ -96,8 +96,16 @@ def test_every_experiment_finalizes_under_its_own_name(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", ["exp000", "exp001", "exp002", "exp003", "exp_smoke"])
-def test_every_experiment_matches_its_golden(name: str) -> None:
-    assert_pprint_golden(test_file=__file__, name=name, config=LADDER[name]())
+def test_every_experiment_matches_its_golden(
+    name: str,
+    regenerate_golden: bool,
+) -> None:
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name=name,
+        config=LADDER[name](),
+    )
 
 
 @pytest.mark.parametrize("name", FORKS)

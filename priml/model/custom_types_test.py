@@ -44,7 +44,7 @@ from priml.testing.golden import assert_text_golden
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-def test_custom_types_public_contract() -> None:
+def test_custom_types_public_contract(regenerate_golden: bool) -> None:
     rendered = "\n".join(
         [
             "flatten_depth_index:",
@@ -53,11 +53,17 @@ def test_custom_types_public_contract() -> None:
             f"  nested ((1, 4), (3, 12)): {flatten_depth_index(((1, 4), (3, 12)))}",
         ],
     )
-    assert_text_golden(test_file=__file__, name="custom_types", rendered=rendered)
+    assert_text_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="custom_types",
+        rendered=rendered,
+    )
 
 
-def test_custom_types_bfb() -> None:
+def test_custom_types_bfb(regenerate_b4b: bool) -> None:
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="custom_types",
         build_module=_FlattenDepthIndex,

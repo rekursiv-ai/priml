@@ -34,7 +34,9 @@ from priml.loss import policy_gradient_kernel
 from priml.loss.policy_gradient import TorchPPO
 from priml.optimizers.fused_muon import FusedMuon, clip_coefficient
 from priml.testing.bfb import host_agnostic_numerics
+from priml.testing.devices import fake_accelerator
 from priml.testing.golden import assert_tensor_golden
+from priml.testing.launches import DispatchLog
 from priml.testing.policy_gradient import random_minibatch
 from priml.testing.triton_interpreter import is_jit, triton_interpreter
 
@@ -68,29 +70,22 @@ def test_the_cuda_kernels_sum_the_squares_in_the_torch_trees_order(count: int) -
     assert torch.equal(sum_squares(values.cuda()).cpu(), sum_squares(values))
 
 
-class _ReportsCuda(Tensor):
-    """A CPU tensor that reports itself on CUDA, to reach the kernels' dispatch."""
+def test_the_sum_of_squares_is_one_op_on_every_device() -> None:
+    """The host runs the op's torch tree; a CUDA tensor reaches the same op's kernels.
 
-    is_cuda = True
-
-
-def test_the_sum_of_squares_hands_a_cuda_tensor_to_the_kernels(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    launched: list[Tensor] = []
-    total = torch.tensor(5.0)
-
-    def kernels(values: Tensor) -> Tensor:
-        launched.append(values)
-        return total
-
-    monkeypatch.setattr(compat, "_sum_squares_cuda", kernels)
-    on_cuda = torch.ones(3).as_subclass(_ReportsCuda)
-    assert sum_squares(on_cuda) is total
-    assert len(launched) == 1
-    assert launched[0] is on_cuda
-    assert float(sum_squares(torch.ones(3))) == 3.0
-    assert len(launched) == 1
+    On the fake accelerator the op's fake kernel allocates the 0-dim total.
+    """
+    log = DispatchLog()
+    with log:
+        host = sum_squares(torch.ones(3))
+    with fake_accelerator("sum_squares") as cuda, log:
+        total = sum_squares(torch.ones(3, device=cuda))
+    assert float(host) == 3.0
+    assert (total.shape, total.dtype, total.device.type) == ((), torch.float32, "cuda")
+    assert [name for name in log.names if name.startswith("priml_")] == [
+        "priml_craftax::sum_squares",
+        "priml_craftax::sum_squares",
+    ]
 
 
 def test_the_exact_muon_takes_fused_muons_hyperparameters() -> None:
@@ -109,7 +104,7 @@ def test_the_exact_norm_is_the_tree_over_the_concatenation() -> None:
     assert float(optimizer.norm(tensors)) == float(torch.tensor(16_777_218.0).sqrt())
 
 
-def test_the_exact_muon_reproduces_its_golden() -> None:
+def test_the_exact_muon_reproduces_its_golden(regenerate_b4b: bool) -> None:
     """Three ExactMuon steps over square, tall, and wide matrices."""
     shapes = {
         "embedding.weight": (2, 2),
@@ -185,7 +180,11 @@ def test_the_exact_muon_reproduces_its_golden() -> None:
                 )
             for name, parameter in parameters.items():
                 record[f"step/{index}/parameter/{name}"] = parameter.detach().clone()
-    assert_tensor_golden(_CWD / "testdata" / "exact_muon_tiny.pt", record)
+    assert_tensor_golden(
+        _CWD / "testdata" / "exact_muon_tiny.pt",
+        record,
+        regenerate=regenerate_b4b,
+    )
 
 
 def test_the_sum_kernels_jit_their_bodies_once_with_the_shared_tree() -> None:

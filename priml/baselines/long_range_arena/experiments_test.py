@@ -31,9 +31,14 @@ from priml.testing.golden import (
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 
-def test_exp000_matches_its_golden_config() -> None:
+def test_exp000_matches_its_golden_config(regenerate_golden: bool) -> None:
     """Pin the whole finalized ``exp000``: the control every fork is measured against."""
-    assert_pprint_golden(test_file=__file__, name="exp000", config=exp000())
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp000",
+        config=exp000(),
+    )
 
 
 def test_exp000_is_their_listops_transformer() -> None:
@@ -236,7 +241,10 @@ def _exp000_record(cfg: ListOpsLoop.Config) -> dict[str, torch.Tensor]:
     return record
 
 
-def test_exp000_trains_five_updates_and_validates_as_its_golden(tmp_path: Path) -> None:
+def test_exp000_trains_five_updates_and_validates_as_its_golden(
+    tmp_path: Path,
+    regenerate_b4b: bool,
+) -> None:
     """Pin exp000 at smoke size, bit for bit: data, init, five AdamW updates, validation.
 
     Changed from exp000 are sizes only: positions, width, heads, head width, MLP
@@ -249,6 +257,7 @@ def test_exp000_trains_five_updates_and_validates_as_its_golden(tmp_path: Path) 
     assert_tensor_golden(
         _CWD / "testdata" / "exp000.pt",
         _exp000_record(_exp000_tiny(tmp_path)),
+        regenerate=regenerate_b4b,
     )
 
 
@@ -256,7 +265,11 @@ def test_the_exp000_golden_detects_a_changed_layer_norm_epsilon(tmp_path: Path) 
     cfg = _exp000_tiny(tmp_path)
     cfg.step.model.eps = 1e-5
     with expect_golden_mismatch("param/"):
-        assert_tensor_golden(_CWD / "testdata" / "exp000.pt", _exp000_record(cfg))
+        assert_tensor_golden(
+            _CWD / "testdata" / "exp000.pt",
+            _exp000_record(cfg),
+            regenerate=False,
+        )
 
 
 def test_the_exp000_golden_detects_a_changed_adam_beta(tmp_path: Path) -> None:
@@ -265,14 +278,22 @@ def test_the_exp000_golden_detects_a_changed_adam_beta(tmp_path: Path) -> None:
     assert isinstance(adam, PartialConfig)
     adam.betas = (0.9, 0.981)
     with expect_golden_mismatch("exp_avg/"):
-        assert_tensor_golden(_CWD / "testdata" / "exp000.pt", _exp000_record(cfg))
+        assert_tensor_golden(
+            _CWD / "testdata" / "exp000.pt",
+            _exp000_record(cfg),
+            regenerate=False,
+        )
 
 
 def test_the_exp000_golden_detects_reordered_token_ids(tmp_path: Path) -> None:
     cfg = _exp000_tiny(tmp_path)
     cfg.dataset.vocab = [*cfg.dataset.vocab[1:], cfg.dataset.vocab[0]]
     with expect_golden_mismatch("param/embed"):
-        assert_tensor_golden(_CWD / "testdata" / "exp000.pt", _exp000_record(cfg))
+        assert_tensor_golden(
+            _CWD / "testdata" / "exp000.pt",
+            _exp000_record(cfg),
+            regenerate=False,
+        )
 
 
 def test_the_loop_derives_the_model_s_vocabulary_from_the_data() -> None:

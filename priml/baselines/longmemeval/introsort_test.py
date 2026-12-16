@@ -95,13 +95,18 @@ def orders() -> dict[str, list[int]]:
     return found
 
 
-def test_argsort_matches_numpy_1_26_3_scalar_path() -> None:
+def test_argsort_matches_numpy_1_26_3_scalar_path(regenerate_golden: bool) -> None:
     found = orders()
     rendered = "\n".join(
         f"## {name}\n{json.dumps(values)}\n{json.dumps(found[name])}"
         for name, values in cases().items()
     )
-    assert_text_golden(test_file=__file__, name="introsort", rendered=rendered)
+    assert_text_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="introsort",
+        rendered=rendered,
+    )
 
 
 def test_the_adversaries_reach_heapsort(monkeypatch: pytest.MonkeyPatch) -> None:

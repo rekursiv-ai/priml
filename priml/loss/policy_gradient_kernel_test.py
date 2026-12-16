@@ -8,7 +8,8 @@ golden in ``policy_gradient_test.py``.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from functools import cache
+from typing import TYPE_CHECKING, ClassVar, cast, override
 
 import numpy as np
 import pytest
@@ -16,26 +17,36 @@ import torch
 
 from priml.loss import policy_gradient_kernel
 from priml.loss.policy_gradient import LogProbs, TorchPPO
-from priml.loss.policy_gradient_kernel import TritonPPO, _require_cuda
+from priml.loss.policy_gradient_kernel import RuleKernels, TritonPPO
+from priml.testing.devices import fake_accelerator
+from priml.testing.launches import DispatchLog, RecordingKernel
 from priml.testing.policy_gradient import random_minibatch
 from priml.testing.triton_interpreter import triton_interpreter
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from torch import Tensor
+
+
+WIDTH = TritonPPO.Config.ADVANTAGE_WIDTH
 
 
 def test_off_cuda_every_stage_is_refused() -> None:
     # The torch rule's precise ``exp`` lands a few ulp from the kernels', so a
     # fallback would give one config different bits on a CPU host.
-    batch = random_minibatch(rows=2, horizon=TritonPPO.Config.ADVANTAGE_WIDTH)
+    batch = random_minibatch(rows=2, horizon=WIDTH)
     rule = TritonPPO.Config().make()
     logprobs = (
         TorchPPO.Config()
         .make()
         .log_probs(batch["decoded"], batch["actions"], batch["action_mask"])
     )
-    with pytest.raises(ValueError, match="TorchPPO"):
+    with pytest.raises(
+        ValueError,
+        match=r"^TritonPPO runs on a CUDA device, not cpu; select TorchPPO to run the rule elsewhere$",
+    ):
         rule.log_probs(batch["decoded"], batch["actions"], batch["action_mask"])
     with pytest.raises(ValueError, match="TorchPPO"):
         rule.advantage(logprobs.values, batch["rewards"], batch["terminals"])
@@ -51,17 +62,12 @@ def test_off_cuda_every_stage_is_refused() -> None:
         )
 
 
-def test_invalid_horizon_and_cpu_tensor_are_refused_without_cuda() -> None:
+def test_invalid_horizon_is_refused_without_cuda() -> None:
     rule = TritonPPO.Config().make()
     with pytest.raises(ValueError, match="positive multiple"):
         rule.check_horizon(0)
     with pytest.raises(ValueError, match="positive multiple"):
-        rule.check_horizon(TritonPPO.Config.ADVANTAGE_WIDTH + 1)
-    with pytest.raises(
-        ValueError,
-        match=r"^TritonPPO runs on a CUDA device, not cpu; select TorchPPO to run the rule elsewhere$",
-    ):
-        _require_cuda(torch.zeros(2))
+        rule.check_horizon(WIDTH + 1)
 
 
 def test_loss_sums_are_added_across_program_blocks() -> None:
@@ -99,56 +105,188 @@ def test_a_launch_size_triton_cannot_tile_is_refused(
         config.make()
 
 
-@pytest.mark.parametrize(
-    "horizon",
-    [0, TritonPPO.Config.ADVANTAGE_WIDTH // 2, TritonPPO.Config.ADVANTAGE_WIDTH + 1],
-)
+@pytest.mark.parametrize("horizon", [0, WIDTH // 2, WIDTH + 1])
 def test_a_horizon_the_advantage_kernel_cannot_tile_is_refused(horizon: int) -> None:
     rule = TritonPPO.Config().make()
-    rule.check_horizon(2 * TritonPPO.Config.ADVANTAGE_WIDTH)
-    with pytest.raises(
-        ValueError,
-        match=f"multiple of {TritonPPO.Config.ADVANTAGE_WIDTH}",
-    ):
+    rule.check_horizon(2 * WIDTH)
+    with pytest.raises(ValueError, match=f"multiple of {WIDTH}"):
         rule.check_horizon(horizon)
 
 
-def test_the_kernels_match_the_torch_reference_under_the_triton_interpreter(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Triton's CPU interpreter runs each launch's host code and kernel body.
+def test_the_rule_runs_its_own_ops_with_its_coefficients_on_cuda_tensors() -> None:
+    """On a fake accelerator each stage reaches its op, which writes outputs it allocated.
+
+    The ops run no kernel on fake tensors; the kernels' arithmetic is the
+    interpreter test's and the GPU tests'.
+    """
+    batch = random_minibatch(rows=2, horizon=WIDTH, num_actions=3, seed=3)
+    config = _distinct_coefficients()
+    log = DispatchLog()
+    with fake_accelerator("TritonPPO") as cuda:
+        fake = {name: value.to(cuda) for name, value in batch.items()}
+        rule = config.make()
+        with log:
+            logprobs = rule.log_probs(
+                fake["decoded"],
+                fake["actions"],
+                fake["action_mask"],
+            )
+            advantages, returns = rule.advantage(
+                logprobs.values,
+                fake["rewards"].float(),
+                fake["terminals"],
+            )
+            loss = rule.loss(
+                logprobs,
+                decoded=fake["decoded"],
+                actions=fake["actions"],
+                old_logprobs=fake["old_logprobs"],
+                advantages=advantages,
+                values=fake["values"],
+                returns=returns,
+            )
+    prefix = "priml_ppo::loop_priml_loss_policy_gradient_kernel_TritonPPO_"
+    assert [
+        (name.removeprefix(prefix), keywords)
+        for name, keywords in log.calls
+        if name.startswith("priml_ppo::")
+    ] == [
+        ("log_probs", {"block": 16, "num_warps": 1}),
+        ("advantage", {"discount": 0.75, "trace_decay": 0.5}),
+        (
+            "loss",
+            {
+                "clip_epsilon": 0.125,
+                "value_clip_epsilon": 0.375,
+                "value_coefficient": 0.625,
+                "entropy_coefficient": 0.0625,
+                "block": 16,
+                "num_warps": 1,
+            },
+        ),
+    ]
+    rows, horizon = batch["actions"].shape
+    assert logprobs.values.dtype == batch["decoded"].dtype
+    assert logprobs.logps.shape == (rows, horizon, 3)
+    assert logprobs.new_lp.shape == (rows, horizon)
+    assert (advantages.dtype, returns.shape) == (torch.float32, (rows, horizon))
+    assert loss.grad_logits.shape == logprobs.logps.shape
+    assert loss.grad_values.shape == (rows, horizon)
+    assert loss.losses.shape == (len(TorchPPO.Config.LOSS_NAMES),)
+
+
+def test_the_launches_hand_each_kernel_its_buffers_sizes_and_options() -> None:
+    """Sixteen rows at a block of eight make two scoring and loss programs."""
+    batch = random_minibatch(rows=2, horizon=WIDTH, num_actions=3, seed=3)
+    rows, horizon = batch["actions"].shape
+    scored = [
+        torch.empty(rows, horizon, dtype=batch["decoded"].dtype),
+        torch.empty(rows, horizon, 3),
+        torch.empty(rows, horizon),
+    ]
+    scoring = [batch["decoded"], batch["actions"], batch["action_mask"]]
+    policy_gradient_kernel._launch_log_probs(
+        scoring,
+        scored,
+        rule=_RecordedPPO,
+        block=8,
+        num_warps=2,
+    )
+    walked = [torch.empty(rows, horizon), torch.empty(rows, horizon)]
+    walking = [scored[0], batch["rewards"], batch["terminals"]]
+    policy_gradient_kernel._launch_advantage(
+        walking,
+        walked,
+        rule=_RecordedPPO,
+        discount=0.75,
+        trace_decay=0.5,
+    )
+    gradients = [torch.empty(rows, horizon, 3), torch.empty(rows, horizon)]
+    partials = torch.empty(2, len(TorchPPO.Config.LOSS_NAMES))
+    losing = [
+        scored[1],
+        scored[2],
+        batch["decoded"],
+        batch["actions"],
+        batch["old_logprobs"],
+        *walked,
+        batch["values"],
+    ]
+    policy_gradient_kernel._launch_loss(
+        losing,
+        [*gradients, partials],
+        rule=_RecordedPPO,
+        block=8,
+        num_warps=2,
+        clip_epsilon=0.125,
+        value_clip_epsilon=0.375,
+        value_coefficient=0.625,
+        entropy_coefficient=0.0625,
+    )
+    kernels = _recorded_kernels()
+    options = {"enable_fp_fusion": False}
+    for kernel, grid, buffers, rest, keywords in (
+        (
+            kernels.cache,
+            (2,),
+            [(*scoring, *scored)],
+            (rows * horizon,),
+            {"num_actions": 3, "block": 8, "num_warps": 2},
+        ),
+        (
+            kernels.advantage,
+            (1,),
+            [tuple(walking), *walked],
+            (rows, horizon, 0.75, 0.5),
+            {"block": 64, "width": WIDTH, "num_warps": 2},
+        ),
+        (
+            kernels.loss,
+            (2,),
+            [tuple(losing), (*gradients, partials)],
+            (rows * horizon, 0.125, 0.375, 0.625, 0.0625),
+            {"num_actions": 3, "block": 8, "num_warps": 2},
+        ),
+    ):
+        assert isinstance(kernel, RecordingKernel)
+        args, kwargs = kernel.calls[-1]
+        assert kernel.grids[-1] == grid
+        assert _identities(args[: len(buffers)]) == _identities(buffers)
+        assert args[len(buffers) :] == rest
+        assert kwargs == keywords | options
+
+
+def test_the_kernels_match_the_torch_reference_under_the_triton_interpreter() -> None:
+    """Triton's CPU interpreter runs each launch's kernel body on host tensors.
 
     A two-by-eight minibatch exercises every Triton stage with distinct axes.
     """
-    monkeypatch.setattr(policy_gradient_kernel, "_require_cuda", _accept_any_device)
     # The logsumexp's ``where`` evaluates the rescale it discards, whose ``exp``
     # overflows to inf on a GPU as well; numpy would otherwise raise it.
     with (
         triton_interpreter(policy_gradient_kernel._kernels),
         np.errstate(over="ignore"),
     ):
-        _assert_kernels_match_reference()
+        _assert_launches_match_reference()
 
 
-def _accept_any_device(tensor: Tensor) -> None:
-    del tensor
-
-
-def _assert_kernels_match_reference() -> None:
-    batch = random_minibatch(
-        rows=2,
-        horizon=TritonPPO.Config.ADVANTAGE_WIDTH,
-        num_actions=2,
-        seed=3,
-    )
+def _assert_launches_match_reference() -> None:
+    batch = random_minibatch(rows=2, horizon=WIDTH, num_actions=2, seed=3)
     reference = TorchPPO.Config().make()
-    config = TritonPPO.Config()
-    config.block = 16
-    config.num_warps = 1
-    triton_ppo = config.make()
     inputs = (batch["decoded"], batch["actions"], batch["action_mask"])
     expected = reference.log_probs(*inputs)
-    actual = triton_ppo.log_probs(*inputs)
+    actual = LogProbs(
+        values=torch.empty_like(expected.values),
+        logps=torch.empty_like(expected.logps),
+        new_lp=torch.empty_like(expected.new_lp),
+    )
+    policy_gradient_kernel._launch_log_probs(
+        list(inputs),
+        [actual.values, actual.logps, actual.new_lp],
+        rule=TritonPPO,
+        block=16,
+        num_warps=1,
+    )
     assert torch.equal(actual.values, expected.values)
     torch.testing.assert_close(actual.logps, expected.logps, rtol=1e-5, atol=1e-4)
     torch.testing.assert_close(actual.new_lp, expected.new_lp, rtol=1e-5, atol=1e-4)
@@ -158,38 +296,66 @@ def _assert_kernels_match_reference() -> None:
         batch["rewards"],
         batch["terminals"],
     )
-    actual_adv, actual_ret = triton_ppo.advantage(
-        expected.values,
-        batch["rewards"],
-        batch["terminals"],
+    actual_adv, actual_ret = (
+        torch.empty_like(expected_adv),
+        torch.empty_like(expected_ret),
+    )
+    policy_gradient_kernel._launch_advantage(
+        [expected.values.contiguous(), batch["rewards"], batch["terminals"]],
+        [actual_adv, actual_ret],
+        rule=TritonPPO,
+        discount=reference.discount,
+        trace_decay=reference.trace_decay,
     )
     torch.testing.assert_close(actual_adv, expected_adv)
     torch.testing.assert_close(actual_ret, expected_ret)
 
-    loss_inputs = {
-        "decoded": batch["decoded"],
-        "actions": batch["actions"],
-        "old_logprobs": batch["old_logprobs"],
-        "advantages": expected_adv,
-        "values": batch["values"],
-        "returns": expected_ret,
-    }
-    expected_loss = reference.loss(expected, **loss_inputs)
-    actual_loss = triton_ppo.loss(expected, **loss_inputs)
+    expected_loss = reference.loss(
+        expected,
+        decoded=batch["decoded"],
+        actions=batch["actions"],
+        old_logprobs=batch["old_logprobs"],
+        advantages=expected_adv,
+        values=batch["values"],
+        returns=expected_ret,
+    )
+    grad_logits = torch.empty_like(expected.logps)
+    grad_values = torch.empty_like(expected.new_lp)
+    partials = torch.empty(1, len(TorchPPO.Config.LOSS_NAMES))
+    policy_gradient_kernel._launch_loss(
+        [
+            expected.logps,
+            expected.new_lp,
+            batch["decoded"],
+            batch["actions"],
+            batch["old_logprobs"],
+            expected_adv,
+            batch["values"],
+            expected_ret,
+        ],
+        [grad_logits, grad_values, partials],
+        rule=TritonPPO,
+        block=16,
+        num_warps=1,
+        clip_epsilon=reference.clip_epsilon,
+        value_clip_epsilon=reference.value_clip_epsilon,
+        value_coefficient=reference.value_coefficient,
+        entropy_coefficient=reference.entropy_coefficient,
+    )
     torch.testing.assert_close(
-        actual_loss.grad_logits,
+        grad_logits,
         expected_loss.grad_logits,
         rtol=1e-3,
         atol=1e-7,
     )
     torch.testing.assert_close(
-        actual_loss.grad_values,
+        grad_values,
         expected_loss.grad_values,
         rtol=1e-5,
         atol=1e-7,
     )
     torch.testing.assert_close(
-        actual_loss.losses,
+        partials.sum(0),
         expected_loss.losses,
         rtol=1e-3,
         atol=1e-5,
@@ -289,6 +455,51 @@ def test_the_advantage_kernel_stores_the_dtype_its_inputs_promote_to() -> None:
         assert ours.dtype == torch.float32
         assert low.dtype == torch.bfloat16
         torch.testing.assert_close(ours, theirs, rtol=1e-5, atol=1e-6)
+
+
+def _distinct_coefficients() -> TritonPPO.Config:
+    """Return a rule whose every coefficient and launch size differs from the others."""
+    config = TritonPPO.Config()
+    config.discount = 0.75
+    config.trace_decay = 0.5
+    config.clip_epsilon = 0.125
+    config.value_clip_epsilon = 0.375
+    config.value_coefficient = 0.625
+    config.entropy_coefficient = 0.0625
+    config.block = 16
+    config.num_warps = 1
+    return config
+
+
+def _identities(values: Sequence[object]) -> list[object]:
+    """Each tensor by identity, each tuple of them element by element."""
+    return [
+        tuple(map(id, cast("tuple[object, ...]", value)))
+        if isinstance(value, tuple)
+        else id(value)
+        for value in values
+    ]
+
+
+class _RecordedPPO(TritonPPO):
+    """A rule whose launches reach recording kernels, with a launch option of its own."""
+
+    launch_options: ClassVar[dict[str, bool]] = {"enable_fp_fusion": False}
+
+    @classmethod
+    @override
+    def kernels(cls) -> RuleKernels:
+        return _recorded_kernels()
+
+
+@cache
+def _recorded_kernels() -> RuleKernels:
+    """Return :class:`_RecordedPPO`'s kernels, one set for the process."""
+    return RuleKernels(
+        cache=RecordingKernel(),
+        advantage=RecordingKernel(),
+        loss=RecordingKernel(),
+    )
 
 
 if __name__ == "__main__":

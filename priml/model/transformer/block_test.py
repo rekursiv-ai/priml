@@ -46,8 +46,9 @@ def _canonical_config() -> TransformerBlock.Config:
     )
 
 
-def test_transformer_block_config_pprint() -> None:
+def test_transformer_block_config_pprint(regenerate_golden: bool) -> None:
     assert_pprint_golden(
+        regenerate=regenerate_golden,
         test_file=__file__,
         name="transformer_block",
         config=_canonical_config(),
@@ -448,7 +449,7 @@ def test_block_checkpoint_wraps_under_grad():
 # count. Narrowing the residual, attention, and FFN widths leaves every numerical
 # path intact and keeps the golden small.
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
-def test_transformer_block_bfb(device: str) -> None:
+def test_transformer_block_bfb(device: str, regenerate_b4b: bool) -> None:
     config = _canonical_config()
     config.channels_in = 4
     assert isinstance(config.attn, Attention.Config)
@@ -458,6 +459,7 @@ def test_transformer_block_bfb(device: str) -> None:
     config.ffn.channels_hidden = 2
     config.ffn.round_to = 1
     assert_bfb_against_golden(
+        regenerate=regenerate_b4b,
         golden_dir=_CWD / "testdata",
         golden_name="transformer_block",
         build_module=lambda: config.make().to(device),
