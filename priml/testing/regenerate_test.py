@@ -27,8 +27,8 @@ def test_each_flag_reads_from_the_command_line(
         "    regenerate.add_options(parser)\n",
     )
     config = pytester.parseconfig(argument)
-    assert config.getoption("--regenerate-golden") is golden
-    assert config.getoption("--regenerate-b4b") is b4b
+    assert regenerate.golden(config) is golden
+    assert regenerate.b4b(config) is b4b
 
 
 def test_options_register_once_per_parser() -> None:

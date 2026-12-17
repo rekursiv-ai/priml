@@ -13,7 +13,7 @@ from torch import Tensor, nn
 import pytest
 import torch
 
-from priml.optimizers.composite import CompositeOptimizer
+from priml.optimizers.composite import CompositeOptimizer, build_optimizer
 from priml.optimizers.lr import apply_lr_scale, remember_initial_lrs
 from priml.optimizers.muon import Muon
 from priml.optimizers.newton import Newton
@@ -72,6 +72,24 @@ def backward(model: nn.Module) -> None:
 def test_is_an_optimizer() -> None:
     # The whole point: a caller written for one optimizer takes a composite.
     assert isinstance(split_optimizer(split_model()), torch.optim.Optimizer)
+
+
+def test_build_optimizer_hands_a_router_the_module_and_torch_the_parameters() -> None:
+    model = nn.Linear(3, 4)
+    plain = build_optimizer(PartialConfig(torch.optim.SGD, lr=0.5).make(), model)
+    assert isinstance(plain, torch.optim.SGD)
+    assert plain.param_groups[0]["params"] == list(model.parameters())
+    routed = CompositeOptimizer.Config()
+    routed.optimizers = [PartialConfig(torch.optim.SGD, lr=0.5)]
+    assert isinstance(build_optimizer(routed.make(), model), CompositeOptimizer)
+
+
+def test_build_optimizer_surfaces_a_builders_own_type_error() -> None:
+    def refuses(params: object) -> torch.optim.Optimizer:
+        raise TypeError(f"refused {type(params).__name__}")
+
+    with pytest.raises(TypeError, match="refused list"):
+        build_optimizer(refuses, nn.Linear(3, 4))
 
 
 def test_exposes_every_members_parameter_groups() -> None:
@@ -359,7 +377,10 @@ def test_closure_is_withheld_from_first_order_members() -> None:
 
 
 def test_rejects_no_members() -> None:
-    with pytest.raises(ValueError, match="at least one optimizer"):
+    with pytest.raises(
+        ValueError,
+        match=r"^CompositeOptimizer requires at least one optimizer\.$",
+    ):
         _ = CompositeOptimizer([])
 
 

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Final, Self, assert_type, cast, override
 
 import math
 
-from configgle import Fig
+from configgle import Fig, Makes, PartialConfig
 from torch import Tensor, nn
 from torch._subclasses.fake_tensor import FakeTensorDeviceMismatchError, FakeTensorMode
 from torch.nn import functional
@@ -19,6 +19,8 @@ import torch
 
 from priml.cost import (
     MEASURES,
+    MEMORY,
+    Collective,
     Cost,
     Index,
     MixedDeviceError,
@@ -29,21 +31,30 @@ from priml.cost import (
     _kind,
     _si,
     cost,
+    duration,
     intensity,
     location,
     mixed_devices,
     nbytes,
+    occupancy,
     peak,
     register_reference,
     resolve_dtype,
+    ring_bytes,
     utilization,
 )
 from priml.model.linear import Linear
+from priml.optimizers.composite import CompositeOptimizer
 from priml.testing.bfb import host_agnostic_numerics
+from priml.train.parallelism import ManualDataParallel, NoParallel
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
+
+    from configgle import Makeable
+
+    from priml.train.custom_types import ParallelStrategyProtocol
 
 
 # -- Cost ------------------------------------------------------------------
@@ -310,10 +321,17 @@ def test_equality_ignores_explicit_zero_cells() -> None:
     assert Cost(cells={("flops", "primal", "matmul", BF): 0}) == Cost()
 
 
-def test_cost_is_one_table_and_three_owned_integers() -> None:
+def test_cost_is_one_table_three_owned_integers_and_its_memory() -> None:
     names = [f.name for f in fields(Cost)]
     # The table is its cells and the axis each key position holds.
-    assert names == ["cells", "axes", "params", "params_active", "bytes_state"]
+    assert names == [
+        "cells",
+        "axes",
+        "params",
+        "params_active",
+        "bytes_state",
+        "memory",
+    ]
 
 
 def test_cost_add_sums_cells_and_ownership() -> None:
@@ -523,15 +541,19 @@ def test_report_sum_totals_all_values_and_empty_report() -> None:
 
 
 def test_axis_kinds_and_column_orders_are_exact() -> None:
-    assert [_kind(axis) for axis in (BF, "flops", "primal", "matmul", "h100")] == [
+    axes = (BF, "flops", "capacity", "step", "matmul", "all_reduce", "h100")
+    assert [_kind(axis) for axis in axes] == [
         "dtype",
         "measure",
+        "measure",
         "phase",
+        "kernel",
         "kernel",
         "device",
     ]
     assert _column_order(BF) == (2, "torch.bfloat16")
-    assert _column_order("matmul") == (5, "matmul")
+    assert _column_order("matmul") == (9, "matmul")
+    assert _column_order("all_gather") == (16, "all_gather")
     assert _column_order("unlisted") == (-1, "unlisted")
 
 
@@ -1423,6 +1445,299 @@ def test_location_names_the_innermost_frame_outside_torch_and_the_harness() -> N
     assert location(caught.value, skip=()) == (
         f"{code.co_filename}:{code.co_firstlineno + 2} in _mix"
     )
+
+
+# -- optimizer step ------------------------------------------------------------
+
+
+WEIGHTS: Final = WIDTH_IN * WIDTH_OUT
+
+
+def test_an_optimizer_step_is_counted_in_its_own_phase() -> None:
+    config = Linear.Config(WIDTH_IN, WIDTH_OUT)
+    x = torch.randn(ROWS, WIDTH_IN)
+    plain = cost(config, x)
+    stepped = cost(config, x, optimizer=PartialConfig(torch.optim.SGD, lr=0.5))
+    # SGD writes ``w - lr * g``: one fused product-sum per weight, reading the
+    # weight and its gradient and writing the weight.
+    assert stepped["flops", "step", "elementwise", F32] == WEIGHTS
+    assert stepped["bytes", "step"].sum() == 4 * 3 * WEIGHTS
+    assert stepped.only("primal") + stepped.only("adjoint") == Cost(cells=plain.cells)
+    assert plain.only("step") == Cost()
+
+
+def test_the_counted_step_excludes_the_first_steps_state_initialization() -> None:
+    stepped = cost(
+        Linear.Config(WIDTH_IN, WIDTH_OUT),
+        torch.randn(ROWS, WIDTH_IN),
+        optimizer=PartialConfig(torch.optim.AdamW),
+    )
+    assert stepped["flops", "step"].sum() > 0
+    # The first step makes AdamW's moments with ``zeros_like``; a later one
+    # only updates them.
+    assert stepped["bytes", "step", "copy"].sum() == 0
+
+
+def test_a_module_routing_builder_is_handed_the_module() -> None:
+    composite = CompositeOptimizer.Config()
+    composite.optimizers = [PartialConfig(torch.optim.SGD, lr=0.5)]
+    stepped = cost(
+        Linear.Config(WIDTH_IN, WIDTH_OUT),
+        torch.randn(ROWS, WIDTH_IN),
+        optimizer=composite,
+    )
+    assert stepped["flops", "step", "elementwise", F32] == WEIGHTS
+
+
+# -- memory --------------------------------------------------------------------
+
+
+def test_memory_breaks_the_peak_down_by_what_holds_it() -> None:
+    table = cost(
+        Linear.Config(WIDTH_IN, WIDTH_OUT),
+        torch.randn(ROWS, WIDTH_IN),
+        optimizer=PartialConfig(torch.optim.AdamW),
+        memory=True,
+    )
+    # The peak is inside AdamW's step, where every gradient is live.
+    assert table.memory["parameter"] == table.memory["gradient"] == 4 * WEIGHTS
+    # Two moments per weight, and the two weight-sized temporaries of
+    # ``sqrt(v) / c`` live at once inside the step, which MemTracker files under
+    # the optimizer. The step counter lives on the host, which is not counted.
+    assert table.memory["optimizer"] == 4 * 4 * WEIGHTS
+    assert table.memory["input"] == 4 * ROWS * WIDTH_IN
+    assert set(table.memory) <= set(MEMORY)
+
+
+def test_memory_is_only_traced_when_asked_for() -> None:
+    assert (
+        cost(Linear.Config(WIDTH_IN, WIDTH_OUT), torch.randn(ROWS, WIDTH_IN)).memory
+        == {}
+    )
+
+
+def test_memory_needs_concrete_sizes() -> None:
+    with pytest.raises(ValueError, match="memory") as caught:
+        cost(
+            Linear.Config(WIDTH_IN, WIDTH_OUT),
+            torch.randn(ROWS, WIDTH_IN),
+            memory=True,
+            dynamic={"rows": (0, 0)},
+        )
+    assert str(caught.value) == "memory is traced at concrete sizes; omit dynamic."
+
+
+def test_memory_adds_what_both_hold_and_keeps_the_larger_temporary() -> None:
+    a = Cost(memory={"parameter": 2, "activation": 3, "temporary": 5})
+    b = Cost(memory={"parameter": 7, "temporary": 4})
+    assert (a + b).memory == {"parameter": 9, "activation": 3, "temporary": 5}
+
+
+def test_tile_scales_owned_memory_by_copies_and_activations_by_repetitions() -> None:
+    held = Cost(
+        memory={
+            "parameter": 2,
+            "buffer": 1,
+            "gradient": 2,
+            "optimizer": 4,
+            "activation": 3,
+            "input": 5,
+            "temporary": 7,
+        },
+    )
+    assert held.tile(3, copies=2).memory == {
+        "parameter": 4,
+        "buffer": 2,
+        "gradient": 4,
+        "optimizer": 8,
+        "activation": 9,
+        "input": 15,
+        "temporary": 7,
+    }
+    assert held.tile(0, copies=0).memory == {}
+
+
+def test_cost_rejects_an_unknown_or_negative_memory_category() -> None:
+    with pytest.raises(KeyError, match="'weights' is not a memory category"):
+        Cost(memory={"weights": 1})
+    with pytest.raises(ValueError, match="memory must be nonnegative"):
+        Cost(memory={"parameter": -1})
+
+
+def test_memory_takes_part_in_equality_and_hash() -> None:
+    assert Cost(memory={"parameter": 1}) != Cost()
+    assert hash(Cost(memory={"parameter": 1})) != hash(Cost())
+    assert Cost(memory={"parameter": 0}) == Cost()
+
+
+def test_repr_appends_the_memory_table() -> None:
+    lines = repr(Cost(memory={"activation": 3_000, "parameter": 2_000})).splitlines()
+    assert lines[1:] == [
+        "(empty)",
+        "           memory",
+        "parameter      2K",
+        "activation     3K",
+        "total          5K",
+    ]
+
+
+def test_peak_lists_each_devices_capacity_and_link() -> None:
+    h100 = peak()["h100"]
+    assert h100[BF, "capacity", "matmul"] == 80 * 2**30
+    assert h100[I64, "capacity", "all_reduce"] == 80 * 2**30
+    assert h100[BF, "bytes", "all_reduce"] == 450e9
+    assert h100[BF, "flops", "all_gather"] == 0
+    assert peak()["rtx5090", F32, "bytes", "reduce_scatter"] == 64e9
+    assert peak()["rtx5090", F32, "capacity", "sort"] == 32 * 2**30
+
+
+def test_occupancy_is_the_peak_over_each_devices_capacity() -> None:
+    report = occupancy(Cost(memory={"parameter": 2**30, "activation": 2**30}))
+    assert report.axes == ("device", "measure")
+    assert report.cells[("rtx5090", "memory")] == 2 * 2**30
+    assert report.cells[("rtx5090", "capacity")] == 32 * 2**30
+    assert report.cells[("rtx5090", "occupancy")] == 1 / 16
+    assert report.cells[("rtx5050", "occupancy")] == 1 / 4
+    assert not any(line.startswith("total") for line in repr(report).splitlines())
+
+
+# -- communication -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("collective", "size", "ranks", "sent"),
+    [
+        ("all_reduce", 12, 4, 18),
+        ("all_gather", 12, 4, 9),
+        ("reduce_scatter", 5, 4, 4),
+        ("all_reduce", 12, 1, 0),
+    ],
+)
+def test_ring_bytes_are_what_each_rank_sends(
+    collective: Collective,
+    size: int,
+    ranks: int,
+    sent: int,
+) -> None:
+    assert ring_bytes(collective, size, ranks=ranks) == sent
+
+
+class _Halves(NoParallel):
+    """Gathers every weight once and keeps half of each rank's parameters."""
+
+    class Config(Makes["_Halves"], NoParallel.Config):
+        pass
+
+    @override
+    @classmethod
+    def collectives(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        module: nn.Module,
+        mesh: Mapping[str, int],
+    ) -> Cost:
+        """All-gather the weights' bytes over the ``dp`` ranks."""
+        del config
+        held = sum(nbytes(p.numel(), p.dtype) for p in module.parameters())
+        return Cost(
+            cells={
+                ("bytes", "primal", "all_gather", F32): ring_bytes(
+                    "all_gather",
+                    held,
+                    ranks=mesh["dp"],
+                ),
+            },
+        )
+
+    @override
+    @classmethod
+    def rank_memory(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        module: nn.Module,
+        mesh: Mapping[str, int],
+        memory: Mapping[str, int],
+    ) -> dict[str, int]:
+        """Halve the parameters."""
+        del config, module, mesh
+        return {**memory, "parameter": memory["parameter"] // 2}
+
+    @override
+    @classmethod
+    def shards(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        mesh: Mapping[str, int],
+    ) -> int:
+        """Split each parameter in two."""
+        del config, mesh
+        return 2
+
+
+def test_a_strategy_adds_its_collectives_and_its_per_rank_memory() -> None:
+    table = cost(
+        Linear.Config(WIDTH_IN, WIDTH_OUT),
+        torch.randn(ROWS, WIDTH_IN),
+        optimizer=PartialConfig(torch.optim.SGD, lr=0.5),
+        memory=True,
+        parallelism=_Halves.Config(),
+        mesh={"dp": 4},
+    )
+    assert table["bytes", "primal", "all_gather", F32] == 3 * 4 * WEIGHTS // 4
+    assert table.memory["parameter"] == 4 * WEIGHTS // 2
+    # Each rank steps the half of every parameter it owns.
+    assert table["flops", "step", "elementwise", F32] == WEIGHTS // 2
+
+
+def test_a_strategy_without_a_communication_model_is_refused() -> None:
+    with pytest.raises(TypeError, match="ManualDataParallel") as caught:
+        cost(
+            Linear.Config(WIDTH_IN, WIDTH_OUT),
+            torch.randn(ROWS, WIDTH_IN),
+            parallelism=ManualDataParallel.Config(),
+            mesh={"dp": 4},
+        )
+    assert str(caught.value) == (
+        "ManualDataParallel has no collectives, rank_memory and shards; cost cannot "
+        "place it."
+    )
+
+
+def test_a_strategy_needs_a_mesh() -> None:
+    with pytest.raises(ValueError, match="mesh") as caught:
+        cost(
+            Linear.Config(WIDTH_IN, WIDTH_OUT),
+            torch.randn(ROWS, WIDTH_IN),
+            parallelism=_Halves.Config(),
+        )
+    assert str(caught.value) == "parallelism needs mesh, its dimension sizes."
+
+
+def test_duration_is_each_cells_roofline_seconds() -> None:
+    table = Cost(
+        cells={
+            ("flops", "primal", "matmul", BF): 989_000_000_000_000,
+            ("bytes", "primal", "matmul", BF): 1,
+            ("bytes", "adjoint", "all_reduce", F32): 900_000_000_000,
+            ("bytes", "primal", "copy", F32): 6_700_000_000_000,
+            ("flops", "primal", "matmul", I64): 1,
+            ("flops", "primal", "elementwise", F32): 67_000_000_000_000,
+            ("bytes", "primal", "elementwise", F32): 10_050_000_000_000,
+            ("bytes", "primal", "selection", torch.complex64): 1,
+        },
+    )
+    seconds = duration(table, device="h100")
+    assert seconds.axes == ("phase", "kernel", "dtype")
+    assert seconds["primal", "matmul", BF] == 1.0
+    assert seconds["adjoint", "all_reduce", F32] == 2.0
+    assert seconds["primal", "copy", F32] == pytest.approx(2.0)
+    # One second of compute, three of traffic: the slower bound wins.
+    assert seconds["primal", "elementwise", F32] == pytest.approx(3.0)
+    # No ceiling for the work or for the traffic.
+    assert seconds["primal", "matmul", I64] == math.inf
+    assert seconds["primal", "selection", torch.complex64] == math.inf
+    assert duration(table, device=peak()["h100"]) == seconds
+    assert duration(Cost()[BF], device="h100").axes == ("phase", "kernel")
 
 
 if __name__ == "__main__":

@@ -136,9 +136,7 @@ class CompositeOptimizer(Optimizer):
 
     def __init__(self, optimizers: Sequence[Optimizer]) -> None:
         if not optimizers:
-            raise ValueError(
-                "CompositeOptimizer requires at least one optimizer.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
-            )
+            raise ValueError("CompositeOptimizer requires at least one optimizer.")
         _reject_shared_parameters(optimizers)
         self.optimizers = list(optimizers)
         # The base installs the hook registries ``register_step_pre_hook`` and
@@ -146,7 +144,9 @@ class CompositeOptimizer(Optimizer):
         # once per entry -- which this class rejects. One empty placeholder
         # group satisfies its non-empty check; ``_initialized`` lets that single
         # call through and is what turns the rejection on afterwards.
-        self._initialized = False
+        self._initialized = (
+            False  # pragma: no mutate[truthiness] -- Only read as a truth value.
+        )
         # Torch's cycling schedulers read ``defaults`` to learn whether every
         # group carries momentum, so it names what all members share.
         first = cast("dict[str, object]", optimizers[0].defaults)
@@ -403,6 +403,31 @@ class CompositeOptimizer(Optimizer):
         self._groups[:] = groups
 
 
+def build_optimizer(build: Callable[..., Optimizer], model: nn.Module) -> Optimizer:
+    """Build an optimizer over ``model``, bridging the two calling conventions.
+
+    A name-routing builder (:class:`CompositeOptimizer`) needs the MODULE, since
+    the split is by parameter name and a list of tensors carries none. A torch
+    optimizer needs the parameters. Both are offered the module first, and the
+    ``TypeError`` torch raises when handed one is what selects the fallback --
+    so a caller supplies either without saying which, and a builder that raises
+    ``TypeError`` for its OWN reasons surfaces that error from the second call
+    rather than being swallowed.
+
+    Args:
+      build: What an optimizer slot's config makes.
+      model: The module whose parameters are optimized.
+
+    Returns:
+      optimizer: The built optimizer.
+
+    """
+    try:
+        return build(model)
+    except TypeError:
+        return build([{"params": model.parameters()}])
+
+
 def _route(
     model: nn.Module,
     *,
@@ -414,8 +439,7 @@ def _route(
     """Build the composite, each member over the trainable parameters it claims."""
     named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
     claimed: dict[int, int] = {}
-    groups: list[list[Parameter]] = []
-    kept: list[Callable[..., Optimizer]] = []
+    kept: list[tuple[Callable[..., Optimizer], list[Parameter]]] = []
     for index, select in enumerate(filters):
         group: list[Parameter] = []
         for name, parameter in named:
@@ -433,8 +457,7 @@ def _route(
             if drop_empty:
                 continue
             raise ValueError(f"Filter {index} claimed no parameters.")
-        groups.append(group)
-        kept.append(members[index])
+        kept.append((members[index], group))
     unclaimed = [(n, p) for n, p in named if id(p) not in claimed]
     if unclaimed and require_total:
         raise ValueError(
@@ -445,9 +468,7 @@ def _route(
     # every step and inflate the clip norm of the parameters that do train.
     for _, parameter in unclaimed:
         parameter.requires_grad = False
-    return CompositeOptimizer(
-        [member(group) for member, group in zip(kept, groups, strict=True)],
-    )
+    return CompositeOptimizer([member(group) for member, group in kept])
 
 
 def _reject_shared_parameters(optimizers: Sequence[Optimizer]) -> None:

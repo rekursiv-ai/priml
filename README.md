@@ -282,23 +282,32 @@ adjoint copy             - 5.546M 11.09M     -         -
 total               161.7G 1.281G 23.04M   208     126.2
 
 
-             flops  bytes intensity
-matmul      209.5T 1.792T     116.9
-elementwise 104.8T 1.792T     58.48
-reduction   104.8T 1.792T     58.48
-selection   104.8T 1.792T     58.48
-sort        104.8T 1.792T     58.48
-copy        104.8T 1.792T     58.48
+                flops  bytes intensity capacity
+matmul         209.5T 1.792T     116.9   34.36G
+elementwise    104.8T 1.792T     58.48   34.36G
+reduction      104.8T 1.792T     58.48   34.36G
+selection      104.8T 1.792T     58.48   34.36G
+sort           104.8T 1.792T     58.48   34.36G
+copy           104.8T 1.792T     58.48   34.36G
+all_reduce          -    64G         -   34.36G
+all_gather          -    64G         -   34.36G
+reduce_scatter      -    64G         -   34.36G
 
 
-            flops bytes intensity
-matmul       989T 3.35T     295.2
-elementwise   67T 3.35T        20
-reduction     67T 3.35T        20
-selection     67T 3.35T        20
-sort          67T 3.35T        20
-copy          67T 3.35T        20
+               flops bytes intensity capacity
+matmul          989T 3.35T     295.2    85.9G
+elementwise      67T 3.35T        20    85.9G
+reduction        67T 3.35T        20    85.9G
+selection        67T 3.35T        20    85.9G
+sort             67T 3.35T        20    85.9G
+copy             67T 3.35T        20    85.9G
+all_reduce         -  450G         -    85.9G
+all_gather         -  450G         -    85.9G
+reduce_scatter     -  450G         -    85.9G
 ```
+
+`capacity` is the device's memory in bytes. A collective's `bytes` is its
+one-way link bandwidth to peers: NVLink on SXM parts, PCIe on the rest.
 
 The H100's BF16 matmul roofline knee is `295.2` FLOPs/byte. The ResNet's
 forward matmul intensity is about 16% above this knee
@@ -349,6 +358,162 @@ These bytes are the operands of the ops torch dispatches. They are not
 measured HBM traffic: fusion and cache reuse can change physical memory
 transfers. The roofline comparisons above use that traffic model; they do not
 establish achieved hardware utilization.
+
+Three opt-in arguments cost a whole training step, so `cost` can decide
+placement. Plain `cost(model, x)` is unchanged.
+
+- `optimizer` takes a train step's optimizer slot and counts one step of it
+  in phase `step`, after a warm-up step that allocates its state.
+- `memory=True` records the bytes live at the step's peak, by what holds them,
+  through torch's `MemTracker` on the same fake run.
+- `parallelism` and `mesh` add the collectives a strategy implies per step
+  and turn the memory into one rank's.
+
+```python
+experiment = cifar10.exp000().finalize()
+adamw = experiment.step.optimizer
+step = theoretical.cost(
+    model,
+    torch.zeros(64, 3, 32, 32),
+    dtype=torch.bfloat16,
+    optimizer=adamw,
+    memory=True,
+)
+step
+```
+
+prints,
+
+```
+Cost(params=2776906, params_active=2776906, bytes_state=0)
+                     flops  flops  bytes  bytes bytes intensity intensity
+                      bf16    f32   bf16    f32 int64      bf16       f32
+primal  matmul      53.91G      -   157M      -     -     343.5         -
+primal  elementwise 81.79M      - 356.5M  29.7K   208    0.2294         -
+primal  reduction   1.049M      -  2.13M      -     -    0.4923         -
+primal  copy             -      -  5.94M 11.88M     -         -         -
+adjoint matmul      107.6G      - 240.1M      -     -     448.1         -
+adjoint elementwise 85.98M      - 513.8M 37.12K     -    0.1673         -
+adjoint reduction      640      -   1.3K      -     -    0.4923         -
+adjoint copy             -      - 5.546M 11.09M     -         -         -
+step    elementwise      - 22.22M      - 233.3M     -         -   0.09524
+total               161.7G 22.22M 1.281G 256.3M   208     126.2   0.08668
+           memory
+parameter  11.11M
+buffer     14.95K
+gradient   10.28K
+optimizer  22.22M
+activation 140.2M
+input      786.4K
+temporary  4.194M
+total      178.5M
+```
+
+The AdamW step is float32 elementwise work: 8 FLOPs per parameter. Only
+10.28K of gradient is live at the peak, so it falls early in the backward,
+while the activations are still held; `input` is the batch.
+
+`occupancy` divides that peak by each device's capacity: below one, it fits.
+
+```python
+theoretical.occupancy(step)
+```
+
+prints,
+
+```
+              memory capacity occupancy
+a100          178.5M    85.9G  0.002078
+a100-40g      178.5M   42.95G  0.004156
+a100-80g-pcie 178.5M    85.9G  0.002078
+b200          178.5M   193.3G 0.0009235
+h100          178.5M    85.9G  0.002078
+h100-pcie     178.5M    85.9G  0.002078
+h200          178.5M   151.4G  0.001179
+rtx5050       178.5M    8.59G   0.02078
+rtx5070       178.5M   12.88G   0.01385
+rtx5090       178.5M   34.36G  0.005195
+rtxpro6000    178.5M   103.1G  0.001732
+```
+
+A strategy's class prices its own placement: `collectives` gives the bytes
+each rank sends per step, `rank_memory` one rank's peak, and `shards` how many
+ranks split each parameter, so each rank steps only its shard. Bytes follow
+the ring bound, `2 (n - 1) / n` of the array for an all-reduce and
+`(n - 1) / n` for an all-gather or reduce-scatter. `duration` divides each
+cell by its ceiling: FLOPs by compute, bytes by HBM, collective bytes by the
+peer link. It omits each collective's per-step latency, which dominates
+only small messages. Here FSDP over 8 GPUs, one rank's batch of 64:
+
+```python
+from priml.train.parallelism import FullySharded
+
+sharded = theoretical.cost(
+    model,
+    torch.zeros(64, 3, 32, 32),
+    dtype=torch.bfloat16,
+    optimizer=adamw,
+    memory=True,
+    parallelism=FullySharded.Config(),
+    mesh={"dp": 8},
+)
+sharded
+theoretical.duration(sharded, device="h100")
+```
+
+prints,
+
+```
+Cost(params=2776906, params_active=2776906, bytes_state=0)
+                        flops  flops  bytes  bytes bytes intensity intensity
+                         bf16    f32   bf16    f32 int64      bf16       f32
+primal  matmul         53.91G      -   157M      -     -     343.5         -
+primal  elementwise    81.79M      - 356.5M  29.7K   208    0.2294         -
+primal  reduction      1.049M      -  2.13M      -     -    0.4923         -
+primal  copy                -      -  5.94M 11.88M     -         -         -
+primal  all_gather          -      -      - 9.719M     -         -         -
+adjoint matmul         107.6G      - 240.1M      -     -     448.1         -
+adjoint elementwise    85.98M      - 513.8M 37.12K     -    0.1673         -
+adjoint reduction         640      -   1.3K      -     -    0.4923         -
+adjoint copy                -      - 5.546M 11.09M     -         -         -
+adjoint all_gather          -      -      - 9.719M     -         -         -
+adjoint reduce_scatter      -      -      - 9.719M     -         -         -
+step    elementwise         - 2.777M      - 29.16M     -         -   0.09524
+total                  161.7G 2.777M 1.281G 81.35M   208     126.2   0.03413
+           memory
+parameter   12.5M
+buffer     14.95K
+gradient   11.11M
+optimizer  2.777M
+activation 140.2M
+input      786.4K
+temporary  4.194M
+total      171.5M
+
+
+                            bf16       f32     int64
+primal  matmul         5.451e-05         -         -
+primal  elementwise    0.0001064 8.864e-09 6.209e-11
+primal  reduction      6.358e-07         -         -
+primal  copy           1.773e-06 3.546e-06         -
+primal  all_gather             -  2.16e-05         -
+adjoint matmul         0.0001088         -         -
+adjoint elementwise    0.0001534 1.108e-08         -
+adjoint reduction      3.881e-10         -         -
+adjoint copy           1.656e-06 3.311e-06         -
+adjoint all_gather             -  2.16e-05         -
+adjoint reduce_scatter         -  2.16e-05         -
+step    elementwise            - 8.704e-06         -
+total                  0.0004272 8.038e-05 6.209e-11
+```
+
+The model is one FSDP unit, so each rank gathers it whole: 12.5M parameter
+bytes is an eighth of 11.11M plus all of it. The AdamW moments and step
+divide by 8. Each collective moves `7/8` of the 11.11M float32 parameters.
+
+`DataParallel`, `FullySharded`, `HybridSharded` and `RecursiveSharded` are
+priced; `TensorParallel` and `ManualDataParallel` are not, and `cost` refuses
+them. `duration`'s `total` sums bounds; overlap decides the step time.
 
 
 ## Install

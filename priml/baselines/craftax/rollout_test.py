@@ -621,7 +621,8 @@ def test_the_sampler_runs_its_own_op_with_its_key_on_cuda_rows() -> None:
                 buffer=3,
                 dtype=torch.float32,
             )
-    prefix = "priml_craftax::loop_priml_baselines_craftax_rollout_PhiloxSampler_"
+    module = PhiloxSampler.__module__.replace(".", "_")
+    prefix = f"priml_craftax::{module}_PhiloxSampler_"
     assert [
         (name.removeprefix(prefix), keywords)
         for name, keywords in log.calls
