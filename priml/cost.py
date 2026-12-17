@@ -34,15 +34,25 @@ and utilization.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, cast, overload, override
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Literal,
+    Protocol,
+    cast,
+    overload,
+    override,
+    runtime_checkable,
+)
 
 import math
 import traceback
 
+from configgle import Makeable
 from torch import Tensor, nn
 from torch._dynamo.source import LocalSource
 from torch._subclasses.fake_tensor import (
@@ -51,6 +61,7 @@ from torch._subclasses.fake_tensor import (
     FakeTensorDeviceMismatchError,
     FakeTensorMode,
 )
+from torch.distributed._tools.mem_tracker import MemTracker
 from torch.fx.experimental.symbolic_shapes import (
     DimDynamic,
     GuardOnDataDependentSymNode,
@@ -58,6 +69,7 @@ from torch.fx.experimental.symbolic_shapes import (
     StatelessSymbolicContext,
 )
 from torch.multiprocessing.reductions import StorageWeakRef
+from torch.optim import Optimizer
 from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode, _disable_current_modes
 from torch.utils._pytree import tree_leaves, tree_map
@@ -66,19 +78,24 @@ from torch.utils.flop_counter import flop_registry, shape_wrapper
 import sympy
 import torch
 
+from priml.optimizers.composite import build_optimizer
+
 
 if TYPE_CHECKING:
     from collections.abc import Generator
 
-    from configgle import Makeable
     from torch._ops import OpOverload
 
+    from priml.train.custom_types import ParallelStrategyProtocol
 
 __all__ = [
+    "COLLECTIVES",
     "KERNELS",
     "MEASURES",
+    "MEMORY",
     "PHASES",
     "Axis",
+    "Collective",
     "Cost",
     "CostFormula",
     "Device",
@@ -90,20 +107,24 @@ __all__ = [
     "Phase",
     "Report",
     "cost",
+    "duration",
     "intensity",
     "location",
     "mixed_devices",
     "nbytes",
+    "occupancy",
     "peak",
     "register_reference",
     "resolve_dtype",
+    "ring_bytes",
     "utilization",
 ]
 
 
 type Measure = Literal["flops", "bytes"]
-type Phase = Literal["primal", "adjoint"]
+type Phase = Literal["primal", "adjoint", "step"]
 type Kernel = Literal["matmul", "elementwise", "reduction", "selection", "sort", "copy"]
+type Collective = Literal["all_reduce", "all_gather", "reduce_scatter"]
 type Axis = str | torch.dtype
 type Key = tuple[Axis, Axis, Axis, Axis]
 """Every axis of a four-axis table named, in any order: reads one value."""
@@ -113,9 +134,21 @@ type Index = Axis | tuple[Axis] | tuple[Axis, Axis] | tuple[Axis, Axis, Axis]
 _COST_AXES: Final = ("measure", "phase", "kernel", "dtype")
 _REPORT_AXES: Final = ("phase", "kernel", "dtype")
 MEASURES: Final = ("flops", "bytes")
-_REPORT_MEASURES: Final = (*MEASURES, "intensity")
-PHASES: Final = ("primal", "adjoint")
+_REPORT_MEASURES: Final = (*MEASURES, "intensity", "memory", "capacity", "occupancy")
+PHASES: Final = ("primal", "adjoint", "step")
 KERNELS: Final = ("matmul", "elementwise", "reduction", "selection", "sort", "copy")
+COLLECTIVES: Final = ("all_reduce", "all_gather", "reduce_scatter")
+"""Kernel-axis values for traffic between ranks; they move bytes, not FLOPs."""
+MEMORY: Final = (
+    "parameter",
+    "buffer",
+    "gradient",
+    "optimizer",
+    "activation",
+    "input",
+    "temporary",
+)
+"""What holds a device's peak memory, in :attr:`Cost.memory`."""
 DTYPE_ALIASES: Final[Mapping[str, torch.dtype]] = {
     "bf16": torch.bfloat16,
     "f16": torch.float16,
@@ -143,7 +176,11 @@ class Cost:
     sub-table, whose count is its :meth:`sum`.
 
     The three ownership fields are not per cell: a slice owns nothing; they
-    add under ``+`` and scale only by ``copies`` in :meth:`tile`.
+    add under ``+`` and scale only by ``copies`` in :meth:`tile`. ``memory``
+    is not per cell either: under ``+`` every category adds but a temporary,
+    which is freed before the next invocation and so takes the larger; in
+    :meth:`tile` what is owned scales by ``copies``, what each execution
+    keeps for its backward by ``repetitions``, and a temporary not at all.
     """
 
     cells: Mapping[tuple[object, ...], int] = field(
@@ -163,6 +200,9 @@ class Cost:
     bytes_state: int = 0
     """Bytes of state carried to the next invocation."""
 
+    memory: Mapping[str, int] = field(default_factory=dict[str, int])
+    """Bytes live at the invocation's peak, by :data:`MEMORY` category."""
+
     def __post_init__(self) -> None:
         for key, value in self.cells.items():
             if "intensity" in key:
@@ -171,6 +211,12 @@ class Cost:
         _validate_nonnegative_integer("params", self.params)
         _validate_nonnegative_integer("params_active", self.params_active)
         _validate_nonnegative_integer("bytes_state", self.bytes_state)
+        for category, value in self.memory.items():
+            if category not in MEMORY:
+                raise KeyError(
+                    f"{category!r} is not a memory category; one of {MEMORY}.",
+                )
+            _validate_nonnegative_integer("memory", value)
         if not self.axes:
             object.__setattr__(self, "axes", _key_axes(self.cells, _COST_AXES))
         object.__setattr__(
@@ -178,6 +224,13 @@ class Cost:
             "cells",
             MappingProxyType(
                 {key: value for key, value in self.cells.items() if value != 0},
+            ),
+        )
+        object.__setattr__(
+            self,
+            "memory",
+            MappingProxyType(
+                {key: value for key, value in self.memory.items() if value != 0},
             ),
         )
 
@@ -264,11 +317,18 @@ class Cost:
         merged = dict(self.cells)
         for key, value in other.cells.items():
             merged[key] = merged.get(key, 0) + value
+        held = dict(self.memory)
+        for category, value in other.memory.items():
+            mine = held.get(category, 0)
+            held[category] = (
+                max(mine, value) if category == "temporary" else mine + value
+            )
         return Cost(
             cells=merged,
             params=self.params + other.params,
             params_active=self.params_active + other.params_active,
             bytes_state=self.bytes_state + other.bytes_state,
+            memory=held,
         )
 
     def tile(self, repetitions: int, *, copies: int = 1) -> Cost:
@@ -294,12 +354,21 @@ class Cost:
         _validate_integer("copies", copies)
         if repetitions < 0 or copies < 0:
             raise ValueError("repetitions and copies must be nonnegative.")
+        scale = {
+            "activation": repetitions,
+            "input": repetitions,
+            "temporary": min(repetitions, 1),
+        }
         return Cost(
             cells={key: value * repetitions for key, value in self.cells.items()},
             params=copies * self.params,
             params_active=copies * self.params_active,
             bytes_state=self.bytes_state * repetitions,
             axes=self.axes,
+            memory={
+                category: value * scale.get(category, copies)
+                for category, value in self.memory.items()
+            },
         )
 
     @override
@@ -310,14 +379,22 @@ class Cost:
                 self.params,
                 self.params_active,
                 self.bytes_state,
+                frozenset(self.memory.items()),
             ),
         )
 
     @override
     def __repr__(self) -> str:
+        held = (
+            "\n"
+            + _grid({(category, "memory"): v for category, v in self.memory.items()})
+            if self.memory
+            else ""
+        )
         return (
             f"Cost(params={self.params}, params_active={self.params_active}, "
             f"bytes_state={self.bytes_state})\n{_grid(self.cells, derive_intensity=True)}"
+            f"{held}"
         )
 
 
@@ -420,6 +497,10 @@ def cost(
     keywords: Mapping[str, object] | None = None,
     dtype: torch.dtype | None = None,
     dynamic: None = None,
+    optimizer: Makeable[Callable[..., Optimizer]] | None = None,
+    memory: bool = False,
+    parallelism: Makeable[ParallelStrategyProtocol] | None = None,
+    mesh: Mapping[str, int] | None = None,
 ) -> Cost: ...
 @overload
 def cost(
@@ -429,6 +510,10 @@ def cost(
     keywords: Mapping[str, object] | None = None,
     dtype: torch.dtype | None = None,
     dynamic: Mapping[str, tuple[int, int]],
+    optimizer: Makeable[Callable[..., Optimizer]] | None = None,
+    memory: bool = False,
+    parallelism: Makeable[ParallelStrategyProtocol] | None = None,
+    mesh: Mapping[str, int] | None = None,
 ) -> CostFormula: ...
 def cost(
     config: Makeable[nn.Module],
@@ -437,6 +522,10 @@ def cost(
     keywords: Mapping[str, object] | None = None,
     dtype: torch.dtype | None = None,
     dynamic: Mapping[str, tuple[int, int]] | None = None,
+    optimizer: Makeable[Callable[..., Optimizer]] | None = None,
+    memory: bool = False,
+    parallelism: Makeable[ParallelStrategyProtocol] | None = None,
+    mesh: Mapping[str, int] | None = None,
 ) -> Cost | CostFormula:
     """Count one forward and one backward of the module ``config`` makes.
 
@@ -459,6 +548,19 @@ def cost(
       dtype: The autocast dtype; ``None`` runs without autocast.
       dynamic: Size names, each the ``(input, dim)`` of a positional tensor it
         measures.
+      optimizer: An optimizer slot's config, as a train step holds it; one
+        step of it is counted in phase ``step``. A warm-up step runs first, so
+        the state its first step allocates is not counted, as the warm-up
+        forward already keeps lazy caches out of the count.
+      memory: Fill :attr:`Cost.memory` with the bytes live on the module's
+        device at the trace's peak, forward through ``step``, by torch's
+        ``MemTracker``; the host is not counted.
+      parallelism: A parallel strategy's config whose class is a
+        :class:`Placement`: its collectives join the cells, the ``step`` cells
+        shrink to the rank's shard, and the memory becomes one rank's.
+        ``inputs`` are then one rank's batch.
+      mesh: The mesh's dimension sizes, ``{"dp": 8}``; needed with
+        ``parallelism``.
 
     Returns:
       cost: The whole-invocation integer cost, or its formula.
@@ -466,12 +568,95 @@ def cost(
     Raises:
       MixedDeviceError: The forward or backward combined tensors on different
         devices.
+      ValueError: ``memory`` with ``dynamic``, or ``parallelism`` without
+        ``mesh``.
+      TypeError: ``parallelism`` makes no :class:`Placement`.
 
     """
+    if memory and dynamic is not None:
+        raise ValueError("memory is traced at concrete sizes; omit dynamic.")
+    if parallelism is None:
+        step = _Step(optimizer=optimizer, memory=memory)
+    else:
+        if mesh is None:
+            raise ValueError("parallelism needs mesh, its dimension sizes.")
+        strategy = parallelism.parent_class
+        if not isinstance(strategy, Placement):
+            name = strategy.__qualname__ if isinstance(strategy, type) else strategy
+            raise TypeError(
+                f"{name} has no collectives, rank_memory and shards; cost cannot "
+                "place it.",
+            )
+        step = _Step(
+            optimizer=optimizer,
+            memory=memory,
+            collectives=partial(strategy.collectives, parallelism, mesh=mesh),
+            rank_memory=lambda module, held: strategy.rank_memory(
+                parallelism,
+                module,
+                mesh,
+                held,
+            ),
+            shards=strategy.shards(parallelism, mesh),
+        )
     named = dict(keywords or {})
     if dynamic is None:
-        return _trace(config, inputs, named, dtype, {}).concrete()
-    return CostFormula(config, inputs, named, dtype, dynamic)
+        return _trace(config, inputs, named, dtype, {}, step=step).concrete()
+    return CostFormula(config, inputs, named, dtype, dynamic, step=step)
+
+
+@runtime_checkable
+class Placement(Protocol):
+    """A parallel strategy's per-step traffic and per-rank memory, from its config.
+
+    The strategy CLASS answers, through classmethods: building a strategy
+    needs a live device mesh, which costing a placement must not.
+    """
+
+    def collectives(
+        self,
+        config: Makeable[ParallelStrategyProtocol],
+        module: nn.Module,
+        mesh: Mapping[str, int],
+    ) -> Cost:
+        """Bytes each rank sends per step, at collective kernels."""
+        ...
+
+    def rank_memory(
+        self,
+        config: Makeable[ParallelStrategyProtocol],
+        module: nn.Module,
+        mesh: Mapping[str, int],
+        memory: Mapping[str, int],
+    ) -> Mapping[str, int]:
+        """One rank's peak memory, given one device's for the whole model."""
+        ...
+
+    def shards(
+        self,
+        config: Makeable[ParallelStrategyProtocol],
+        mesh: Mapping[str, int],
+    ) -> int:
+        """Ranks each parameter is split across, so each steps that fraction."""
+        ...
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Step:
+    """What a trace runs and records beyond one forward and backward."""
+
+    optimizer: Makeable[Callable[..., Optimizer]] | None
+    memory: bool
+    collectives: Callable[[nn.Module], Cost] | None = None
+    """A :class:`Placement`'s traffic, bound to its config and mesh."""
+
+    rank_memory: Callable[[nn.Module, Mapping[str, int]], Mapping[str, int]] | None = (
+        None
+    )
+    """A :class:`Placement`'s per-rank memory, bound to its config and mesh."""
+
+    shards: int = 1
+    """Ranks each parameter is split across."""
 
 
 class CostFormula:
@@ -490,13 +675,18 @@ class CostFormula:
         keywords: Mapping[str, object],
         dtype: torch.dtype | None,
         dynamic: Mapping[str, tuple[int, int]],
+        *,
+        step: _Step,
     ) -> None:
         self.config = config
         self.inputs = tuple(inputs)
         self.keywords = dict(keywords)
         self.dtype = dtype
         self.dynamic = dict(dynamic)
-        self.pieces = [_trace(config, inputs, self.keywords, dtype, self.dynamic)]
+        self.step = step
+        self.pieces = [
+            _trace(config, inputs, self.keywords, dtype, self.dynamic, step=step),
+        ]
 
     def __call__(self, **sizes: int) -> Cost:
         """Evaluate at ``sizes``, one integer per name in ``dynamic``.
@@ -526,7 +716,14 @@ class CostFormula:
             shape = list(tensor.shape)
             shape[dim] = sizes[name]
             inputs[index] = torch.empty(shape, dtype=tensor.dtype)
-        piece = _trace(self.config, inputs, self.keywords, self.dtype, self.dynamic)
+        piece = _trace(
+            self.config,
+            inputs,
+            self.keywords,
+            self.dtype,
+            self.dynamic,
+            step=self.step,
+        )
         if piece.measured:
             raise unknown
         self.pieces.append(piece)
@@ -549,11 +746,14 @@ class _Traced:
     measured: bool
     """Counted on a real run: the work depends on these inputs' values."""
 
+    memory: Mapping[str, int]
+
     def concrete(self) -> Cost:
         return Cost(
             cells={key: int(value) for key, value in self.cells.items()},
             params=self.params,
             params_active=self.params_active,
+            memory=self.memory,
         )
 
     def holds(self, sizes: Mapping[str, int]) -> bool:
@@ -807,7 +1007,24 @@ type Device = Literal[
 #   20 x 2.57 / (48 x 2.512) = 0.4263: FP4 493.9 x 0.4263 = 210.5, twice which
 #   is the published 421, so the scaling is consistent. FP32 is
 #   2 x 2560 x 2.57 GHz = 13.2.
-_DEVICES: Final[Mapping[Device, tuple[float, Mapping[torch.dtype, float], float]]] = {
+#
+# Link is each device's GB/s to its peers in ONE direction, the bus bandwidth a
+# ring collective is bounded by (nccl-tests doc/PERFORMANCE.md, "Bus
+# Bandwidth"). Datasheets quote both directions summed, so each is halved:
+# NVLink 600 (A100 SXM), 900 (H100/H200 SXM), 1800 (B200; the HGX page's
+# "NVLink GPU-to-GPU Bandwidth" https://www.nvidia.com/en-us/data-center/hgx/);
+# PCIe Gen4 x16 64 (A100 PCIe), Gen5 x16 128 (H100 PCIe, RTX 5070, 5090, PRO
+# 6000), Gen5 x8 64 (RTX 5050, TechPowerUp's "Bus Interface"). A PCIe board's
+# optional NVLink bridge is not assumed. Intra-node only: across nodes the NIC
+# binds instead.
+#
+# Capacity is the datasheet's memory in GiB, as NVIDIA's "GB" of HBM and GDDR
+# counts; the driver keeps some (an RTX 5090 here reports 33,733,804,032 bytes
+# of 32 GiB). B200 is DGX B200's 1,440 GB over 8 GPUs. The 40GB A100 entry is
+# the SXM part, whose NVLink a PCIe board lacks.
+_DEVICES: Final[
+    Mapping[Device, tuple[float, Mapping[torch.dtype, float], float, float, int]]
+] = {
     "a100": (
         2.039,
         {
@@ -818,6 +1035,8 @@ _DEVICES: Final[Mapping[Device, tuple[float, Mapping[torch.dtype, float], float]
             torch.int8: 624,
         },
         19.5,
+        300,
+        80,
     ),
     "a100-40g": (
         1.555,
@@ -829,6 +1048,8 @@ _DEVICES: Final[Mapping[Device, tuple[float, Mapping[torch.dtype, float], float]
             torch.int8: 624,
         },
         19.5,
+        300,
+        40,
     ),
     "a100-80g-pcie": (
         1.935,
@@ -840,6 +1061,8 @@ _DEVICES: Final[Mapping[Device, tuple[float, Mapping[torch.dtype, float], float]
             torch.int8: 624,
         },
         19.5,
+        32,
+        80,
     ),
     "h100": (
         3.35,
@@ -853,6 +1076,8 @@ _DEVICES: Final[Mapping[Device, tuple[float, Mapping[torch.dtype, float], float]
             torch.int8: 1979,
         },
         67,
+        450,
+        80,
     ),
     "h100-pcie": (
         2.0,
@@ -866,6 +1091,8 @@ _DEVICES: Final[Mapping[Device, tuple[float, Mapping[torch.dtype, float], float]
             torch.int8: 1513,
         },
         51,
+        64,
+        80,
     ),
     "h200": (
         4.8,
@@ -879,6 +1106,8 @@ _DEVICES: Final[Mapping[Device, tuple[float, Mapping[torch.dtype, float], float]
             torch.int8: 1979,
         },
         67,
+        450,
+        141,
     ),
     "b200": (
         8.0,
@@ -893,6 +1122,8 @@ _DEVICES: Final[Mapping[Device, tuple[float, Mapping[torch.dtype, float], float]
             torch.float4_e2m1fn_x2: 9000,
         },
         75,
+        900,
+        180,
     ),
     "rtx5050": (
         0.320,
@@ -906,6 +1137,8 @@ _DEVICES: Final[Mapping[Device, tuple[float, Mapping[torch.dtype, float], float]
             torch.float4_e2m1fn_x2: 210.5,
         },
         13.2,
+        32,
+        8,
     ),
     "rtx5070": (
         0.672,
@@ -919,6 +1152,8 @@ _DEVICES: Final[Mapping[Device, tuple[float, Mapping[torch.dtype, float], float]
             torch.float4_e2m1fn_x2: 493.9,
         },
         30.9,
+        64,
+        12,
     ),
     "rtx5090": (
         1.792,
@@ -932,6 +1167,8 @@ _DEVICES: Final[Mapping[Device, tuple[float, Mapping[torch.dtype, float], float]
             torch.float4_e2m1fn_x2: 1676,
         },
         104.8,
+        64,
+        32,
     ),
     "rtxpro6000": (
         1.792,
@@ -945,9 +1182,11 @@ _DEVICES: Final[Mapping[Device, tuple[float, Mapping[torch.dtype, float], float]
             torch.float4_e2m1fn_x2: 2015.2,
         },
         126.0,
+        64,
+        96,
     ),
 }
-"""``(TB/s, {dtype: tensor-core TFLOP/s}, CUDA-core TFLOP/s)`` per device."""
+"""``(TB/s, {dtype: TFLOP/s}, CUDA-core TFLOP/s, link GB/s, capacity GiB)`` per device."""
 
 
 def peak() -> Report:
@@ -967,14 +1206,24 @@ def peak() -> Report:
     A bare name is the SXM part for the datacenter GPUs, which is the form the
     table was sourced from.
 
+    Every cell also carries ``capacity``, the device's memory in bytes, which
+    :func:`occupancy` divides by. A collective kernel (``all_reduce``,
+    ``all_gather``, ``reduce_scatter``) has only ``bytes``: the B/s each rank
+    sends to its peers in one direction, which :func:`duration` divides
+    :func:`ring_bytes` by.
+
     Returns:
       peak: The floating datasheet table, owning nothing.
 
     """
     cells: dict[tuple[object, ...], float] = {}
-    for device, (bandwidth, tensor, vector) in _DEVICES.items():
+    for device, (bandwidth, tensor, vector, link, capacity) in _DEVICES.items():
         for dtype in (*tensor, torch.int64, torch.int32, torch.bool):
-            for kernel in KERNELS:
+            for kernel in (*KERNELS, *COLLECTIVES):
+                cells[(device, dtype, "capacity", kernel)] = capacity * 2**30
+                if kernel in COLLECTIVES:
+                    cells[(device, dtype, "bytes", kernel)] = link * 1e9
+                    continue
                 rate = tensor.get(dtype) if kernel == "matmul" else vector
                 if rate is None:
                     continue
@@ -1030,6 +1279,89 @@ def utilization(
         achieved = flops / duration_sec
         cells[key] = _div(achieved, min(compute, memory))
     return Report(cells=cells, axes=executed.axes)
+
+
+def ring_bytes(collective: Collective, size: int, *, ranks: int) -> int:
+    """Return the bytes each rank sends to move ``size`` bytes by ``collective``.
+
+    The bandwidth-optimal bound every point-to-point algorithm meets at best,
+    and a ring meets exactly: an all-reduce sends ``2 (n - 1) / n`` of the
+    array from each rank, an all-gather or reduce-scatter ``(n - 1) / n``.
+    Divided by the link's one-way B/s it is the collective's time without its
+    per-step latency.
+
+    References:
+      https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md
+        NVIDIA, NCCL tests, "Bus Bandwidth".
+      https://doi.org/10.1177/1094342005051521
+        Thakur, Rabenseifner & Gropp (2005), Optimization of collective
+        communication operations in MPICH.
+
+    Args:
+      collective: What the ranks do with the array.
+      size: Bytes of the whole array: every rank's input to an all-reduce, the
+        gathered output of an all-gather, the input of a reduce-scatter.
+      ranks: Ranks taking part.
+
+    Returns:
+      sent: Bytes one rank sends, rounded up to a whole byte.
+
+    """
+    factor = 2 if collective == "all_reduce" else 1
+    return -(-factor * (ranks - 1) * size // ranks)
+
+
+def duration(cost: Cost, *, device: str | Report) -> Report:
+    """Return each cell's roofline seconds on ``device``.
+
+    A cell takes the longer of its FLOPs over the compute ceiling and its bytes
+    over the bandwidth that moves them: HBM for a kernel, the peer link for a
+    collective. Cells overlap or serialize as the schedule decides, so the
+    total is a sum of bounds, not a step time.
+
+    Args:
+      cost: Whole-invocation cost at one concrete geometry.
+      device: Device name or a single-device peak report, as
+        :func:`utilization` takes.
+
+    Returns:
+      seconds: At ``(phase, kernel, dtype)`` keys, owning nothing; ``inf``
+        where the device lists no ceiling for work the cell does.
+
+    """
+    ceiling = (peak()[device] if isinstance(device, str) else device).cells
+    tables = {measure: cost[measure] for measure in MEASURES}
+    cells: dict[tuple[object, ...], float] = {}
+    for key in {key: None for table in tables.values() for key in table.cells}:
+        _, kernel, dtype = key
+        cells[key] = max(
+            _div(table.cells[key], ceiling.get((dtype, measure, kernel), 0.0))
+            for measure, table in tables.items()
+            if key in table.cells
+        )
+    return Report(cells=cells, axes=tables["flops"].axes)
+
+
+def occupancy(cost: Cost) -> Report:
+    """Return the peak memory over each device's capacity: below one, it fits.
+
+    Args:
+      cost: A cost traced with ``memory=True``; its categories are summed.
+
+    Returns:
+      occupancy: Keyed ``(device, measure)`` for every device :func:`peak`
+        lists, with ``memory`` (peak bytes), ``capacity`` (bytes), and
+        ``occupancy`` (their ratio). Two axes, so read a value from
+        ``.cells``; indexing names a sub-table.
+
+    """
+    held = sum(cost.memory.values())
+    cells: dict[tuple[object, ...], float] = {}
+    for device, (*_, capacity) in _DEVICES.items():
+        cells[(device, "memory")] = held
+        cells[(device, "capacity")] = capacity * 2**30
+        cells[(device, "occupancy")] = held / (capacity * 2**30)
+    return Report(cells=cells)
 
 
 class MixedDeviceError(ValueError):
@@ -1150,7 +1482,7 @@ def _kind(value: object) -> str:
         return "measure"
     if value in PHASES:
         return "phase"
-    if value in KERNELS:
+    if value in KERNELS or value in COLLECTIVES:
         return "kernel"
     if value in _DEVICES:
         return "device"
@@ -1194,7 +1526,7 @@ def _grid(
     )
     derive_intensity = derive_intensity and axis is not None
     if derive_intensity:
-        measures = list(_REPORT_MEASURES)
+        measures = [*MEASURES, "intensity"]
     others = [i for i in range(width) if i != axis]
     rows_only = axis is not None and len(others) == 1
     column_axis = None if rows_only or not others else others[-1]
@@ -1204,7 +1536,7 @@ def _grid(
         if column_axis is None
         else sorted({k[column_axis] for k in cells}, key=_column_order)
     )
-    order = (*PHASES, *KERNELS)
+    order = (*PHASES, *KERNELS, *COLLECTIVES, *MEMORY)
     labels = sorted(
         {tuple(str(k[i]) for i in row_axes) for k in cells},
         key=lambda label: tuple(
@@ -1239,7 +1571,8 @@ def _grid(
         ]
         totals = [total + values[i] for i, total in enumerate(totals)]
         values_by_row.append((label, values))
-    if len(labels) > 1 and (derive_intensity or "intensity" not in measures):
+    ratios = {"intensity", "occupancy"}.intersection(measures)
+    if len(labels) > 1 and (derive_intensity or not ratios):
         values_by_row.append((("total",), totals))
     for label, values in values_by_row:
         if derive_intensity:
@@ -1277,7 +1610,7 @@ def _key(
 def _column_order(axis: object) -> tuple[int, str]:
     if isinstance(axis, torch.dtype):
         return (axis.itemsize, str(axis))
-    order = (*_REPORT_MEASURES, *PHASES, *KERNELS)
+    order = (*_REPORT_MEASURES, *PHASES, *KERNELS, *COLLECTIVES)
     return (order.index(axis) if axis in order else -1, str(axis))
 
 
@@ -1344,8 +1677,10 @@ def _trace(
     keywords: Mapping[str, object],
     dtype: torch.dtype | None,
     dynamic: Mapping[str, tuple[int, int]],
+    *,
+    step: _Step,
 ) -> _Traced:
-    """Count one fake forward and backward of ``config`` on ``inputs``."""
+    """Count one fake forward and backward of ``config`` on ``inputs``, and ``step``."""
     shape_env = ShapeEnv() if dynamic else None
     # A module may hold a plain tensor attribute that is no parameter or buffer.
     mode = FakeTensorMode(shape_env=shape_env, allow_non_fake_inputs=True)
@@ -1396,6 +1731,7 @@ def _trace(
     module.train()
     cells: dict[tuple[object, ...], int | torch.SymInt] | None
     active = 0
+    held: dict[str, int] = {}
     with (
         mixed_devices(type(module).__qualname__, skip=(__file__,)),
         mode,
@@ -1403,10 +1739,13 @@ def _trace(
     ):
         _materialize(module, device=device)
         try:
-            cells, active = _count(
+            cells, active, held = _count(
                 lambda: cast(object, module(*fakes, **named)),
                 autocast,
-                list(module.parameters()),
+                module,
+                step,
+                inputs=_tensors((fakes, named)),
+                device=device,
             )
         except (
             DataDependentOutputException,
@@ -1429,10 +1768,13 @@ def _trace(
         # count; count this example's real run instead, valid at its sizes only.
         real = config.make().to(placed)
         real.train()
-        cells, active = _count(
+        cells, active, held = _count(
             lambda: cast(object, real(*inputs, **keywords)),
             autocast,
-            list(real.parameters()),
+            real,
+            step,
+            inputs=_tensors((inputs, keywords)),
+            device=placed,
         )
         symbols = {name: sympy.Symbol(name) for name in dynamic}
         guards: list[object] = [
@@ -1441,6 +1783,14 @@ def _trace(
         ]
     else:
         guards = [guard.expr for guard in shape_env.guards] if shape_env else []
+    for key, value in cells.items():
+        if "step" in key:
+            cells[key] = -(-value // step.shards)
+    if step.collectives is not None:
+        for key, value in step.collectives(module).cells.items():
+            cells[key] = cells.get(key, 0) + value
+    if step.rank_memory is not None and held:
+        held = dict(step.rank_memory(module, held))
     exprs = [v.node.expr if isinstance(v, torch.SymInt) else v for v in cells.values()]
     return _Traced(
         cells=cells,
@@ -1451,6 +1801,7 @@ def _trace(
         values=cast("Callable[..., Sequence[int]]", _compile(symbols, exprs)),
         guards=cast("Callable[..., Sequence[bool]]", _compile(symbols, guards)),
         measured=measured,
+        memory=held,
     )
 
 
@@ -1580,27 +1931,84 @@ class _MadeOn(TorchFunctionMode):
 def _count(
     forward: Callable[[], object],
     autocast: torch.autocast,
-    params: Sequence[Tensor],
-) -> tuple[dict[tuple[object, ...], int | torch.SymInt], int]:
-    """Tally one forward under ``autocast`` and the backward of its outputs."""
+    module: nn.Module,
+    step: _Step,
+    *,
+    inputs: Sequence[Tensor],
+    device: torch.device,
+) -> tuple[dict[tuple[object, ...], int | torch.SymInt], int, dict[str, int]]:
+    """Tally a forward under ``autocast``, its backward, and ``step``'s update."""
+    optimizer = (
+        None
+        if step.optimizer is None
+        else build_optimizer(step.optimizer.make(), module)
+    )
     # A first forward builds what a module caches lazily (fp4's memoized lookup
-    # tables), which one training step does not pay.
+    # tables), and a first step the optimizer's state, neither of which one
+    # training step pays.
     with autocast:
-        forward()
-    # A storage's identity is shared by every view of the parameter.
-    owned = {StorageWeakRef(p.untyped_storage()): p.numel() for p in params}
-    primal, adjoint = _Tally("primal", owned), _Tally("adjoint", owned)
-    with primal, autocast:
         output = forward()
+    if optimizer is not None:
+        _backward(output, nullcontext())
+        optimizer.step()
+        optimizer.zero_grad()
+    del output
+    # A storage's identity is shared by every view of the parameter.
+    owned = {
+        StorageWeakRef(p.untyped_storage()): p.numel() for p in module.parameters()
+    }
+    tallies = [_Tally(phase, owned) for phase in PHASES]
+    primal, adjoint, update = tallies
+    tracker = MemTracker()
+    if step.memory:
+        tracker.track_external(module, *inputs, *([optimizer] if optimizer else []))
+    with tracker if step.memory else nullcontext():
+        with primal, autocast:
+            output = forward()
+        _backward(output, adjoint)
+        if optimizer is not None:
+            with update:
+                optimizer.step()
+    cells: dict[tuple[object, ...], int | torch.SymInt] = {}
+    for tally in tallies:
+        for key, value in tally.cells.items():
+            cells[key] = cells.get(key, 0) + value
+    held = (
+        {
+            category: value
+            for label, value in tracker.get_tracker_snapshot("peak")
+            .get(device, {})
+            .items()
+            for name, category in _MEMORY_LABELS.items()
+            if label == name
+        }
+        if step.memory
+        else {}
+    )
+    return cells, sum(owned[key] for key in primal.read), held
+
+
+# The labels are a ``str`` enum whose hash is its member NAME, so a lookup by the
+# label's text misses; each is compared instead.
+_MEMORY_LABELS: Final[Mapping[str, str]] = {
+    "Parameter": "parameter",
+    "Buffer": "buffer",
+    "Gradient": "gradient",
+    "Optstate": "optimizer",
+    "Activation": "activation",
+    "Other": "input",
+    "Temp": "temporary",
+}
+"""``MemTracker``'s category labels, by the :data:`MEMORY` category each counts."""
+
+
+def _backward(output: object, tally: AbstractContextManager[object]) -> None:
+    """Backpropagate ones from every output needing a gradient, inside ``tally``."""
     leaves = [t for t in _tensors(output) if t.requires_grad]
     if leaves:
         seeds = [torch.ones_like(t) for t in leaves]
-        with adjoint:
+        with tally:
             torch.autograd.backward(leaves, seeds)
-    cells = dict(primal.cells)
-    for key, value in adjoint.cells.items():
-        cells[key] = cells.get(key, 0) + value
-    return cells, sum(owned[key] for key in primal.read)
 
 
 class _Tally(TorchDispatchMode):

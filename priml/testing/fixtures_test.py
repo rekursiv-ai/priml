@@ -32,6 +32,15 @@ def test_the_testing_helpers_leave_device_choice_to_the_runtime() -> None:
     assert not hasattr(fixtures, "get_device")
 
 
+def test_the_regenerate_fixtures_read_their_own_flag(
+    pytestconfig: pytest.Config,
+    regenerate_golden: bool,
+    regenerate_b4b: bool,
+) -> None:
+    assert regenerate_golden is bool(pytestconfig.getoption("--regenerate-golden"))
+    assert regenerate_b4b is bool(pytestconfig.getoption("--regenerate-b4b"))
+
+
 @pytest.mark.gpu_torch_cuda
 def test_cleanup_cuda_with_cuda():
     """Test cleanup_cuda when CUDA is available."""

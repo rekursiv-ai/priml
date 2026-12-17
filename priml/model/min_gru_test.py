@@ -1293,7 +1293,7 @@ def test_triton_scan_runs_its_ops_on_cuda_tensors_of_the_kernels_dtypes() -> Non
             wide = _swapped(step_args, index, step_args[index].double())
             with pytest.raises(AssertionError, match="the step fell back"):
                 scan.step(wide[0], wide[1], wide[2], carry=wide[3])
-    prefix = "priml_min_gru::loop_priml_model_min_gru_TritonScan_"
+    prefix = f"priml_min_gru::{TritonScan.__module__.replace('.', '_')}_TritonScan_"
     assert [
         name.removeprefix(prefix) for name in log.names if name.startswith("priml_")
     ] == ["forward", "backward", "step", "step"]

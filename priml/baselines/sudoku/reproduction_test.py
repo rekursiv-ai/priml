@@ -45,6 +45,7 @@ from priml.baselines.sudoku.testing import (
 from priml.baselines.sudoku.train_loop import SudokuTrainLoop
 from priml.baselines.sudoku.verifier import VerifierAcceptor
 from priml.baselines.sudoku.views import NINE_VIEWS
+from priml.testing import regenerate
 from priml.testing.golden import (
     assert_tensor_golden_part,
     locked_directory,
@@ -1028,12 +1029,12 @@ def test_the_pipeline_goldens_regenerate_only_under_the_flag(
 @pytest.fixture(scope="module")
 def pipeline_goldens(
     tmp_path_factory: pytest.TempPathFactory,
-    regenerate_b4b: bool,
+    pytestconfig: pytest.Config,
 ) -> dict[str, dict[str, Tensor]]:
     """Return each pipeline's golden, regenerated once per module under the flag."""
     return _pipeline_goldens(
         tmp_path_factory.mktemp("regenerate"),
-        regenerate=regenerate_b4b,
+        regenerate=regenerate.b4b(pytestconfig),
     )
 
 

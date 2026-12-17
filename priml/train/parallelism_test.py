@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, Final, cast, override
 
 import contextlib
 import functools
@@ -14,13 +14,18 @@ from torch import Tensor, nn
 from torch.distributed._composable.fsdp import MixedPrecisionPolicy
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
+from torch.distributed.tensor.debug import CommDebugMode
+from torch.testing._internal.distributed.fake_pg import FakeStore
 
 import pytest
 import torch
 import torch.distributed as dist
 
+from priml.cost import Cost, Placement, cost
 from priml.model.attention.gated_delta_net import GatedDeltaNet
+from priml.model.linear import Linear
 from priml.model.norm import CenteredRMSNorm
+from priml.testing.fixtures import single_rank_group
 from priml.train import parallelism
 from priml.train.parallelism import (
     DataParallel,
@@ -496,12 +501,16 @@ def test_sum_gradients_keeps_the_single_process_identity(
 
 
 def test_sum_gradients_requires_a_mesh_under_distributed_execution(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    monkeypatch.setattr(parallelism, "global_device_mesh", lambda: None)
-    monkeypatch.setattr(dist, "is_initialized", lambda: True)
-    with pytest.raises(RuntimeError, match="requires a device mesh"):
+    with (
+        single_rank_group(tmp_path),
+        pytest.raises(RuntimeError, match="device mesh") as caught,
+    ):
         SumGradients.Config().make()
+    assert str(caught.value) == (
+        "SumGradients requires a device mesh when distributed mode is initialized."
+    )
 
 
 def test_sum_gradients_reduces_different_local_gradient_masks(
@@ -604,6 +613,16 @@ def test_data_parallel_requires_distributed():
         config.make()
     assert str(exc_info.value) == (
         "DataParallel requires distributed mode. Initialize with MultiProcess runtime."
+    )
+
+
+def test_manual_data_parallel_requires_distributed() -> None:
+    config = ManualDataParallel.Config()
+    with pytest.raises(RuntimeError) as exc_info:
+        config.make()
+    assert str(exc_info.value) == (
+        "ManualDataParallel requires distributed mode. "
+        "Initialize with MultiProcess runtime."
     )
 
 
@@ -1025,6 +1044,29 @@ def test_fully_sharded_materializes_a_meta_model(
         assert torch.isfinite(local).all()
 
 
+@pytest.mark.filterwarnings("ignore:DTensor random operators:UserWarning")
+def test_the_initialization_check_reads_each_ranks_own_shard() -> None:
+    """Checking two ranks' shards for NaN adds no collective to sharing the errors.
+
+    Torch's fake group runs both ranks' collectives as no-ops in this process, so
+    the check runs where a mutation run attributes it to this test; a spawned rank
+    would run it unseen.
+    """
+    dist.init_process_group(backend="fake", store=FakeStore(), rank=0, world_size=2)
+    try:
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp",))
+        with torch.device("meta"):
+            model = nn.Linear(3, 4)
+        _shard(model, mesh=mesh, mp_policy=None, reshard_after_forward=True)
+        with CommDebugMode() as comm:
+            materialize_meta(model, torch.device("cpu"))
+    finally:
+        dist.destroy_process_group()
+    # ``all_gather_object`` gathers each rank's error: its size, then itself. A
+    # check of the whole DTensor would gather every shard besides.
+    assert comm.get_comm_counts() == {torch.ops.c10d._allgather_base_: 2}
+
+
 class _BNBlock(nn.Module):
     """A shardable block containing a BatchNorm whose stats must stay fp32."""
 
@@ -1139,7 +1181,7 @@ def test_strategies_train_after_an_inference_forward(
         x = torch.ones(2, 8)
         with torch.inference_mode():
             model(x)
-        cast(Tensor, model(x)).sum().backward()
+        cast("Tensor", model(x)).sum().backward()
         grads = [_whole_grad(p) for p in model.parameters()]
     assert all(grad is not None for grad in grads), "A parameter got no gradient."
 
@@ -1279,8 +1321,11 @@ def test_materialization_rejects_mixed_storage_before_discarding_weights() -> No
     model = _TwoLinear()
     before = model.fc1.weight.detach().clone()
     model.fc2 = nn.Linear(8, 8, device="meta")
-    with pytest.raises(ValueError, match="mixed"):
+    with pytest.raises(ValueError, match="mixed") as caught:
         NoParallel.Config(device="cpu").make()(model)
+    assert str(caught.value) == (
+        "Cannot materialize a module with mixed meta and eager state."
+    )
     assert torch.equal(model.fc1.weight, before)
     assert model.fc2.weight.is_meta
 
@@ -1425,6 +1470,205 @@ def test_materialization_failure_reaches_every_rank(
     with pytest.raises(RuntimeError, match="injected reset failure"):
         materialize_meta(model, torch.device("cpu"))
     assert observed == (["injected reset failure"] if rank == 0 else [None])
+
+
+# -- placement costing -----------------------------------------------------------
+
+RANKS: Final = 4
+F32: Final = torch.float32
+BF: Final = torch.bfloat16
+
+
+def _linear() -> nn.Module:
+    """Make a 3-to-4 linear with bias: 16 float32 parameters, 64 bytes."""
+    return nn.Linear(3, 4)
+
+
+def test_the_costed_strategies_are_placements_and_the_rest_are_not() -> None:
+    strategies: list[object] = [
+        NoParallel,
+        DataParallel,
+        FullySharded,
+        HybridSharded,
+        RecursiveSharded,
+        ManualDataParallel,
+    ]
+    assert [isinstance(strategy, Placement) for strategy in strategies] == [
+        True,
+        True,
+        True,
+        True,
+        True,
+        False,
+    ]
+
+
+def test_sharded_strategies_split_each_parameter_over_their_shard_dimension() -> None:
+    mesh = {"dp": 2, "tp": RANKS}
+    assert NoParallel.shards(NoParallel.Config(), {}) == 1
+    assert DataParallel.shards(DataParallel.Config(), mesh) == 1
+    assert FullySharded.shards(FullySharded.Config(), mesh) == 2
+    assert HybridSharded.shards(HybridSharded.Config(), mesh) == RANKS
+    assert RecursiveSharded.shards(RecursiveSharded.Config(), mesh) == 2
+    with pytest.raises(ValueError, match="no dimension 'dp'"):
+        DataParallel.shards(DataParallel.Config(), {"tp": RANKS})
+
+
+def test_no_parallel_sends_nothing_and_keeps_the_memory() -> None:
+    held = {"parameter": 64, "activation": 10}
+    assert NoParallel.collectives(NoParallel.Config(), _linear(), {}) == Cost()
+    assert NoParallel.rank_memory(NoParallel.Config(), _linear(), {}, held) == held
+
+
+def test_data_parallel_all_reduces_every_gradient_after_the_backward() -> None:
+    sent = DataParallel.collectives(DataParallel.Config(), _linear(), {"dp": RANKS})
+    assert sent == Cost(
+        cells={("bytes", "adjoint", "all_reduce", F32): 2 * 3 * 64 // RANKS},
+    )
+    # Each gradient travels at its own parameter's dtype.
+    halved = DataParallel.collectives(
+        DataParallel.Config(),
+        _linear().to(BF),
+        {"dp": RANKS},
+    )
+    assert halved == Cost(
+        cells={("bytes", "adjoint", "all_reduce", BF): 2 * 3 * 32 // RANKS},
+    )
+
+
+def test_data_parallel_holds_a_bucket_copy_of_the_gradients_unless_viewed() -> None:
+    held = {"parameter": 64, "gradient": 64}
+    config = DataParallel.Config()
+    assert DataParallel.rank_memory(config, _linear(), {"dp": RANKS}, held) == {
+        "parameter": 64,
+        "gradient": 2 * 64,
+    }
+    # The buckets exist whether or not the peak held any gradient.
+    assert DataParallel.rank_memory(
+        config,
+        _linear(),
+        {"dp": RANKS},
+        {"parameter": 64},
+    ) == {"parameter": 64, "gradient": 64}
+    config.gradient_as_bucket_view = True
+    assert DataParallel.rank_memory(config, _linear(), {"dp": RANKS}, held) == held
+
+
+def test_a_strategy_names_the_mesh_dimension_it_lacks() -> None:
+    with pytest.raises(ValueError, match="no dimension") as caught:
+        DataParallel.collectives(DataParallel.Config(), _linear(), {"tp": RANKS})
+    assert str(caught.value) == "mesh {'tp': 4} has no dimension 'dp'."
+
+
+def test_fully_sharded_gathers_before_each_pass_and_reduce_scatters_after() -> None:
+    sent = FullySharded.collectives(FullySharded.Config(), _linear(), {"dp": RANKS})
+    share = 3 * 64 // RANKS
+    assert sent == Cost(
+        cells={
+            ("bytes", "primal", "all_gather", F32): share,
+            ("bytes", "adjoint", "all_gather", F32): share,
+            ("bytes", "adjoint", "reduce_scatter", F32): share,
+        },
+    )
+
+
+def test_fully_sharded_kept_after_the_forward_gathers_once() -> None:
+    config = FullySharded.Config()
+    config.reshard_after_forward = False
+    sent = FullySharded.collectives(config, _linear(), {"dp": RANKS})
+    assert sent["bytes", "adjoint", "all_gather", F32] == 0
+    assert sent["bytes", "primal", "all_gather", F32] == 3 * 64 // RANKS
+
+
+def test_fully_sharded_moves_parameters_at_the_mixed_precision_dtype() -> None:
+    config = FullySharded.Config()
+    config.mp_param_dtype = BF
+    sent = FullySharded.collectives(config, _linear(), {"dp": RANKS})
+    assert sent["bytes", "primal", "all_gather", BF] == 3 * 32 // RANKS
+    # The reduction defaults to the parameter dtype, as FSDP2's does.
+    assert sent["bytes", "adjoint", "reduce_scatter", BF] == 3 * 32 // RANKS
+    assert sent[F32].sum() == 0
+
+
+def test_mixed_precision_keeps_batch_norm_in_float32() -> None:
+    config = FullySharded.Config()
+    config.mp_param_dtype = BF
+    model = nn.Sequential(nn.Linear(3, 4, bias=False), nn.BatchNorm1d(4))
+    sent = FullySharded.collectives(config, model, {"dp": RANKS})
+    # The linear's 12 weights gather in bfloat16; the norm's 8 in float32.
+    assert sent["bytes", "primal", "all_gather", BF] == 3 * 24 // RANKS
+    assert sent["bytes", "primal", "all_gather", F32] == 3 * 32 // RANKS
+
+
+def test_fully_sharded_divides_owned_memory_and_holds_one_whole_unit() -> None:
+    held = {"parameter": 64, "gradient": 64, "optimizer": 130, "activation": 10}
+    per_rank = FullySharded.rank_memory(
+        FullySharded.Config(),
+        _linear(),
+        {"dp": RANKS},
+        held,
+    )
+    # The one unit is the whole model, gathered to compute and to reduce; a
+    # shard that does not divide evenly rounds up to whole bytes.
+    assert per_rank == {
+        "parameter": 64 // RANKS + 64,
+        "gradient": 64 // RANKS + 64,
+        "optimizer": 33,
+        "activation": 10,
+    }
+
+
+def test_recursive_sharding_keeps_the_root_gathered_through_the_backward() -> None:
+    config = RecursiveSharded.Config()
+    config.module_types = (nn.Linear,)
+    model = nn.Sequential(nn.Linear(3, 4, bias=False), nn.LayerNorm(4))
+    sent = RecursiveSharded.collectives(config, model, {"dp": RANKS})
+    linear, norm = 48, 32
+    assert sent["bytes", "primal", "all_gather", F32] == 3 * (linear + norm) // RANKS
+    assert sent["bytes", "adjoint", "all_gather", F32] == 3 * linear // RANKS
+    held = RecursiveSharded.rank_memory(
+        config,
+        model,
+        {"dp": RANKS},
+        {"parameter": linear + norm},
+    )
+    # Each rank holds a quarter, plus the largest unit whole while it computes.
+    assert held == {"parameter": (linear + norm) // RANKS + linear, "gradient": linear}
+
+
+def test_hybrid_sharding_all_reduces_each_shard_across_replicas() -> None:
+    mesh = {"dp": 2, "tp": RANKS}
+    sent = HybridSharded.collectives(HybridSharded.Config(), _linear(), mesh)
+    assert sent["bytes", "adjoint", "reduce_scatter", F32] == 3 * 64 // RANKS
+    # Each replica holds a quarter of the gradients and halves the all-reduce.
+    assert sent["bytes", "adjoint", "all_reduce", F32] == 2 * (64 // RANKS) // 2
+    # Each unit reduces at its own dtype; units sharing one add up.
+    config = HybridSharded.Config()
+    config.mp_param_dtype = BF
+    two = nn.Sequential(nn.Linear(3, 4, bias=False), nn.BatchNorm1d(4))
+    sent = HybridSharded.collectives(config, two, mesh)
+    assert sent["bytes", "adjoint", "all_reduce", F32] == 2 * (32 // RANKS) // 2
+    assert sent["bytes", "adjoint", "all_reduce", BF] == 2 * (24 // RANKS) // 2
+    stacked = nn.Sequential(nn.BatchNorm1d(4), nn.BatchNorm1d(4))
+    sent = HybridSharded.collectives(config, stacked, mesh)
+    assert sent["bytes", "adjoint", "all_reduce", F32] == 2 * (64 // RANKS) // 2
+    held = HybridSharded.rank_memory(
+        HybridSharded.Config(),
+        _linear(),
+        mesh,
+        {"optimizer": 128},
+    )
+    assert held == {"optimizer": 128 // RANKS, "parameter": 64, "gradient": 64}
+
+
+def test_cost_adds_a_strategys_collectives_to_the_trace() -> None:
+    table = cost(
+        Linear.Config(3, 4),
+        torch.randn(2, 3),
+        parallelism=FullySharded.Config(),
+        mesh={"dp": RANKS},
+    )
+    assert table["bytes", "adjoint", "reduce_scatter", F32] == 3 * 48 // RANKS
 
 
 if __name__ == "__main__":

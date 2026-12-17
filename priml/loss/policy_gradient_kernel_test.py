@@ -145,7 +145,7 @@ def test_the_rule_runs_its_own_ops_with_its_coefficients_on_cuda_tensors() -> No
                 values=fake["values"],
                 returns=returns,
             )
-    prefix = "priml_ppo::loop_priml_loss_policy_gradient_kernel_TritonPPO_"
+    prefix = f"priml_ppo::{TritonPPO.__module__.replace('.', '_')}_TritonPPO_"
     assert [
         (name.removeprefix(prefix), keywords)
         for name, keywords in log.calls

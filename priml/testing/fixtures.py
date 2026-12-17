@@ -11,6 +11,8 @@ import traceback
 
 import pytest
 
+from priml.testing import regenerate
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -59,16 +61,16 @@ def cleanup_cuda(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
         _reclaim_cuda()
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def regenerate_golden(pytestconfig: pytest.Config) -> bool:
     """Return whether this run rewrites text goldens (``--regenerate-golden``)."""
-    return bool(pytestconfig.getoption("--regenerate-golden"))
+    return regenerate.golden(pytestconfig)
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def regenerate_b4b(pytestconfig: pytest.Config) -> bool:
     """Return whether this run rewrites tensor goldens (``--regenerate-b4b``)."""
-    return bool(pytestconfig.getoption("--regenerate-b4b"))
+    return regenerate.b4b(pytestconfig)
 
 
 @contextmanager

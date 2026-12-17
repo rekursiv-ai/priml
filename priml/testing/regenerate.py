@@ -20,7 +20,33 @@ if TYPE_CHECKING:
     import pytest
 
 
-__all__ = ["add_options"]
+__all__ = ["add_options", "b4b", "golden"]
+
+
+def golden(config: pytest.Config) -> bool:
+    """Return whether this run rewrites text goldens (``--regenerate-golden``).
+
+    Args:
+      config: The run's pytest config.
+
+    Returns:
+      rewrite: The flag's value.
+
+    """
+    return bool(config.getoption("--regenerate-golden"))
+
+
+def b4b(config: pytest.Config) -> bool:
+    """Return whether this run rewrites tensor goldens (``--regenerate-b4b``).
+
+    Args:
+      config: The run's pytest config.
+
+    Returns:
+      rewrite: The flag's value.
+
+    """
+    return bool(config.getoption("--regenerate-b4b"))
 
 
 def add_options(parser: pytest.Parser) -> None:

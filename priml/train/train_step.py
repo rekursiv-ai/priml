@@ -43,7 +43,7 @@ from priml.loss.simple_loss import SimpleLoss
 from priml.math.distributed import collective_device
 from priml.math.schedules import Schedule, constant
 from priml.model.special import Identity
-from priml.optimizers.composite import CompositeOptimizer
+from priml.optimizers.composite import CompositeOptimizer, build_optimizer
 from priml.optimizers.lr import apply_lr_scale, apply_lr_schedule, remember_initial_lrs
 from priml.optimizers.lr_schedule import AbsoluteRateSchedule
 from priml.runtime import global_device_mesh
@@ -446,15 +446,7 @@ class TrainStep:
         return self.timer_step.local_count
 
     def build_optimizer(self, model: nn.Module) -> OptimizerProtocol:
-        """Build the optimizer, bridging the two calling conventions.
-
-        A name-routing builder (``CompositeOptimizer``) needs the MODULE, since
-        the split is by parameter name and a list of tensors carries none. A
-        torch optimizer needs the parameters. Both are offered the module
-        first, and the ``TypeError`` torch raises when handed one is what
-        selects the fallback -- so a caller supplies either without saying
-        which, and a builder that raises ``TypeError`` for its OWN reasons
-        surfaces that error from the second call rather than being swallowed.
+        """Build the optimizer slot over ``model``; see :func:`build_optimizer`.
 
         Args:
           model: The placed, sharded module whose parameters are optimized.
@@ -463,11 +455,10 @@ class TrainStep:
           optimizer: The built optimizer.
 
         """
-        build = self.config.optimizer.make()
-        try:
-            return cast(OptimizerProtocol, build(model))
-        except TypeError:
-            return cast(OptimizerProtocol, build([{"params": model.parameters()}]))
+        return cast(
+            OptimizerProtocol,
+            build_optimizer(self.config.optimizer.make(), model),
+        )
 
     def bind_epoch_timer(self, timer: CheckpointableStepTimer) -> None:
         """Anneal against the loader's pass count rather than a private one.

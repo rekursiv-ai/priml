@@ -20,7 +20,8 @@ configured here. Pipeline parallelism has no strategy yet.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import logging
@@ -36,12 +37,16 @@ from torch.nn.modules.batchnorm import _BatchNorm
 import torch
 import torch.distributed as dist
 
+from priml.cost import Cost, nbytes, ring_bytes
 from priml.runtime import get_device, global_device_mesh
 
 
 if TYPE_CHECKING:
+    from configgle import Makeable
     from torch.distributed import ProcessGroup
     from torch.distributed.device_mesh import DeviceMesh
+
+    from priml.train.custom_types import ParallelStrategyProtocol
 
 
 logger = logging.getLogger(__name__)
@@ -82,6 +87,39 @@ class NoParallel:
     def __call__(self, model: nn.Module) -> nn.Module:
         """Apply to the input."""
         return place(model, self.device)
+
+    @classmethod
+    def collectives(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        module: nn.Module,
+        mesh: Mapping[str, int],
+    ) -> Cost:
+        """Send nothing: one device holds the whole step."""
+        del config, module, mesh
+        return Cost()
+
+    @classmethod
+    def rank_memory(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        module: nn.Module,
+        mesh: Mapping[str, int],
+        memory: Mapping[str, int],
+    ) -> dict[str, int]:
+        """Keep the memory: the one rank is the one device."""
+        del config, module, mesh
+        return dict(memory)
+
+    @classmethod
+    def shards(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        mesh: Mapping[str, int],
+    ) -> int:
+        """Split nothing: the one device steps every parameter."""
+        del config, mesh
+        return 1
 
 
 class DataParallel:
@@ -143,6 +181,82 @@ class DataParallel:
             self.gradient_as_bucket_view,
         )
         return model
+
+    @classmethod
+    def collectives(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        module: nn.Module,
+        mesh: Mapping[str, int],
+    ) -> Cost:
+        """All-reduce every gradient over ``mesh_dim`` after the backward.
+
+        References:
+          https://arxiv.org/abs/2006.15704
+            Li et al. (2020), PyTorch Distributed: Experiences on Accelerating
+            Data Parallel Training.
+
+        Args:
+          config: This strategy's config.
+          module: The model; only its parameters' sizes and dtypes are read.
+          mesh: Ranks along each mesh dimension.
+
+        Returns:
+          sent: Bytes each rank sends per step, at collective kernels.
+
+        """
+        assert isinstance(config, cls.Config)
+        ranks = _mesh_size(mesh, config.mesh_dim)
+        return Cost(
+            cells={
+                ("bytes", "adjoint", "all_reduce", dtype): ring_bytes(
+                    "all_reduce",
+                    size,
+                    ranks=ranks,
+                )
+                for dtype, size in _gradient_bytes(module).items()
+            },
+        )
+
+    @classmethod
+    def rank_memory(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        module: nn.Module,
+        mesh: Mapping[str, int],
+        memory: Mapping[str, int],
+    ) -> dict[str, int]:
+        """Replicate the memory, plus DDP's gradient buckets unless they are views.
+
+        Args:
+          config: This strategy's config.
+          module: The model; only its parameters' sizes and dtypes are read.
+          mesh: Ranks along each mesh dimension.
+          memory: One device's peak for the whole model, by category.
+
+        Returns:
+          held: One rank's peak, by category.
+
+        """
+        assert isinstance(config, cls.Config)
+        _mesh_size(mesh, config.mesh_dim)
+        held = dict(memory)
+        if not config.gradient_as_bucket_view:
+            held["gradient"] = held.get("gradient", 0) + sum(
+                _gradient_bytes(module).values(),
+            )
+        return held
+
+    @classmethod
+    def shards(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        mesh: Mapping[str, int],
+    ) -> int:
+        """Split nothing: every replica steps every parameter."""
+        assert isinstance(config, cls.Config)
+        _mesh_size(mesh, config.mesh_dim)
+        return 1
 
 
 class ManualDataParallel:
@@ -271,6 +385,75 @@ class FullySharded:
         )
         return model
 
+    @classmethod
+    def collectives(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        module: nn.Module,
+        mesh: Mapping[str, int],
+    ) -> Cost:
+        """Gather each unit before the forward (and backward), reduce-scatter after.
+
+        The ZeRO-3 schedule: ``1.5x`` the all-reduce's traffic when resharded
+        after the forward, ``1x`` when kept.
+
+        References:
+          https://arxiv.org/abs/1910.02054
+            Rajbhandari et al. (2020), ZeRO: Memory Optimizations Toward
+            Training Trillion Parameter Models, "Communication Analysis".
+
+        Args:
+          config: This strategy's config.
+          module: The model; only its parameters' sizes and dtypes are read.
+          mesh: Ranks along each mesh dimension.
+
+        Returns:
+          sent: Bytes each rank sends per step, at collective kernels.
+
+        """
+        assert isinstance(config, cls.Config)
+        return _sharded_collectives(
+            _sharding_units(config, module),
+            ranks=_mesh_size(mesh, config.mesh_dim),
+        )
+
+    @classmethod
+    def rank_memory(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        module: nn.Module,
+        mesh: Mapping[str, int],
+        memory: Mapping[str, int],
+    ) -> dict[str, int]:
+        """Shard what each rank owns, and hold the largest unit whole.
+
+        Args:
+          config: This strategy's config.
+          module: The model; only its parameters' sizes and dtypes are read.
+          mesh: Ranks along each mesh dimension.
+          memory: One device's peak for the whole model, by category.
+
+        Returns:
+          held: One rank's peak, by category.
+
+        """
+        assert isinstance(config, cls.Config)
+        return _sharded_memory(
+            _sharding_units(config, module),
+            ranks=_mesh_size(mesh, config.mesh_dim),
+            memory=memory,
+        )
+
+    @classmethod
+    def shards(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        mesh: Mapping[str, int],
+    ) -> int:
+        """Split each parameter over ``mesh_dim``."""
+        assert isinstance(config, cls.Config)
+        return _mesh_size(mesh, config.mesh_dim)
+
 
 class HybridSharded:
     """2D FSDP: shard within replicas, replicate across replicas (HSDP).
@@ -345,6 +528,84 @@ class HybridSharded:
             self.mesh.shape,
         )
         return model
+
+    @classmethod
+    def collectives(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        module: nn.Module,
+        mesh: Mapping[str, int],
+    ) -> Cost:
+        """Shard within a replica as :class:`FullySharded` does; all-reduce across.
+
+        Each rank all-reduces only its shard of the reduced gradients with the
+        same shard of every other replica.
+
+        Args:
+          config: This strategy's config.
+          module: The model; only its parameters' sizes and dtypes are read.
+          mesh: Ranks along each mesh dimension.
+
+        Returns:
+          sent: Bytes each rank sends per step, at collective kernels.
+
+        """
+        assert isinstance(config, cls.Config)
+        units = _sharding_units(config, module)
+        shards = _mesh_size(mesh, config.shard_dim)
+        replicas = _mesh_size(mesh, config.replicate_dim)
+        reduced: dict[torch.dtype, int] = {}
+        for unit in units:
+            for dtype, size in unit.reduced.items():
+                reduced[dtype] = reduced.get(dtype, 0) + size
+        return _sharded_collectives(units, ranks=shards) + Cost(
+            cells={
+                ("bytes", "adjoint", "all_reduce", dtype): ring_bytes(
+                    "all_reduce",
+                    -(-size // shards),
+                    ranks=replicas,
+                )
+                for dtype, size in reduced.items()
+            },
+        )
+
+    @classmethod
+    def rank_memory(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        module: nn.Module,
+        mesh: Mapping[str, int],
+        memory: Mapping[str, int],
+    ) -> dict[str, int]:
+        """Shard over ``shard_dim`` as :class:`FullySharded` does; replicas copy.
+
+        Args:
+          config: This strategy's config.
+          module: The model; only its parameters' sizes and dtypes are read.
+          mesh: Ranks along each mesh dimension.
+          memory: One device's peak for the whole model, by category.
+
+        Returns:
+          held: One rank's peak, by category.
+
+        """
+        assert isinstance(config, cls.Config)
+        _mesh_size(mesh, config.replicate_dim)
+        return _sharded_memory(
+            _sharding_units(config, module),
+            ranks=_mesh_size(mesh, config.shard_dim),
+            memory=memory,
+        )
+
+    @classmethod
+    def shards(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        mesh: Mapping[str, int],
+    ) -> int:
+        """Split each parameter over ``shard_dim``; replicas repeat the split."""
+        assert isinstance(config, cls.Config)
+        return _mesh_size(mesh, config.shard_dim)
 
 
 class RecursiveSharded:
@@ -431,6 +692,70 @@ class RecursiveSharded:
             self.mesh_dim,
         )
         return model
+
+    @classmethod
+    def collectives(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        module: nn.Module,
+        mesh: Mapping[str, int],
+    ) -> Cost:
+        """Gather and reduce per unit as :class:`FullySharded` does.
+
+        The root keeps its own parameters gathered after the forward, so only
+        the matched units gather again for the backward.
+
+        Args:
+          config: This strategy's config.
+          module: The model; only its parameters' sizes and dtypes are read.
+          mesh: Ranks along each mesh dimension.
+
+        Returns:
+          sent: Bytes each rank sends per step, at collective kernels.
+
+        """
+        assert isinstance(config, cls.Config)
+        return _sharded_collectives(
+            _sharding_units(config, module),
+            ranks=_mesh_size(mesh, config.mesh_dim),
+        )
+
+    @classmethod
+    def rank_memory(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        module: nn.Module,
+        mesh: Mapping[str, int],
+        memory: Mapping[str, int],
+    ) -> dict[str, int]:
+        """Shard what each rank owns, and hold the largest unit whole.
+
+        Args:
+          config: This strategy's config.
+          module: The model; only its parameters' sizes and dtypes are read.
+          mesh: Ranks along each mesh dimension.
+          memory: One device's peak for the whole model, by category.
+
+        Returns:
+          held: One rank's peak, by category.
+
+        """
+        assert isinstance(config, cls.Config)
+        return _sharded_memory(
+            _sharding_units(config, module),
+            ranks=_mesh_size(mesh, config.mesh_dim),
+            memory=memory,
+        )
+
+    @classmethod
+    def shards(
+        cls,
+        config: Makeable[ParallelStrategyProtocol],
+        mesh: Mapping[str, int],
+    ) -> int:
+        """Split each parameter over ``mesh_dim``."""
+        assert isinstance(config, cls.Config)
+        return _mesh_size(mesh, config.mesh_dim)
 
 
 def place(model: nn.Module, device: torch.device) -> nn.Module:
@@ -646,3 +971,133 @@ def _allocate_unshard_buffers(model: nn.Module) -> None:
         if isinstance(module, FSDPModule):
             module.unshard()
             module.reshard()
+
+
+def _mesh_size(mesh: Mapping[str, int], name: str) -> int:
+    """Return the ranks along mesh dimension ``name``."""
+    if name not in mesh:
+        raise ValueError(f"mesh {dict(mesh)} has no dimension {name!r}.")
+    return mesh[name]
+
+
+def _gradient_bytes(module: nn.Module) -> dict[torch.dtype, int]:
+    """Bytes of the gradients ``module``'s trainable parameters get, by dtype."""
+    sizes: dict[torch.dtype, int] = {}
+    for parameter in module.parameters():
+        if parameter.requires_grad:
+            sizes[parameter.dtype] = sizes.get(parameter.dtype, 0) + nbytes(
+                parameter.numel(),
+                parameter.dtype,
+            )
+    return sizes
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Unit:
+    """One ``fully_shard`` call's parameters, as its collectives move them."""
+
+    gathered: Mapping[torch.dtype, int]
+    """Bytes all-gathered to compute, by the dtype they travel in."""
+
+    reduced: Mapping[torch.dtype, int]
+    """Bytes of gradient reduce-scattered after the backward, by dtype."""
+
+    reshard: bool
+    """Freed after the forward, so gathered again for the backward."""
+
+
+# Mirrors ``_shard``: a matched module (or, under a mixed-precision policy, a
+# BatchNorm, kept in float32) is its own unit, innermost first, and the root takes
+# what no unit claimed. ``RecursiveSharded`` keeps its root gathered after the
+# forward whatever ``reshard_after_forward`` says.
+def _sharding_units(
+    config: FullySharded.Config | HybridSharded.Config | RecursiveSharded.Config,
+    model: nn.Module,
+) -> list[_Unit]:
+    """Split ``model``'s parameters into the units its FSDP strategy makes."""
+    policy = _create_mp_policy(
+        param_dtype=config.mp_param_dtype,
+        reduce_dtype=config.mp_reduce_dtype,
+        output_dtype=config.mp_output_dtype,
+    )
+    recursive = isinstance(config, RecursiveSharded.Config)
+    matched = tuple(config.module_types) if recursive else ()
+    claimed: set[int] = set()
+    units: list[_Unit] = []
+    for module in [*reversed(list(model.modules())[1:]), model]:
+        root = module is model
+        if not (
+            root
+            or isinstance(module, matched)
+            or (policy is not None and isinstance(module, _BatchNorm))
+        ):
+            continue
+        owned = [p for p in module.parameters() if id(p) not in claimed]
+        claimed.update(id(p) for p in owned)
+        unit_policy = _module_mp_policy(module, policy)
+        gathered: dict[torch.dtype, int] = {}
+        reduced: dict[torch.dtype, int] = {}
+        for parameter in owned:
+            gather = parameter.dtype
+            reduce = parameter.dtype
+            if unit_policy is not None:
+                gather = unit_policy.param_dtype or parameter.dtype
+                reduce = unit_policy.reduce_dtype or gather
+            gathered[gather] = gathered.get(gather, 0) + nbytes(
+                parameter.numel(),
+                gather,
+            )
+            if parameter.requires_grad:
+                reduced[reduce] = reduced.get(reduce, 0) + nbytes(
+                    parameter.numel(),
+                    reduce,
+                )
+        units.append(
+            _Unit(
+                gathered=gathered,
+                reduced=reduced,
+                reshard=config.reshard_after_forward and not (root and recursive),
+            ),
+        )
+    return units
+
+
+def _sharded_collectives(units: Sequence[_Unit], *, ranks: int) -> Cost:
+    """All-gather each unit before its passes and reduce-scatter its gradients."""
+    cells: dict[tuple[object, ...], int] = {}
+    for unit in units:
+        for dtype, size in unit.gathered.items():
+            sent = ring_bytes("all_gather", size, ranks=ranks)
+            for phase in ("primal", "adjoint") if unit.reshard else ("primal",):
+                key = ("bytes", phase, "all_gather", dtype)
+                cells[key] = cells.get(key, 0) + sent
+        for dtype, size in unit.reduced.items():
+            key = ("bytes", "adjoint", "reduce_scatter", dtype)
+            cells[key] = cells.get(key, 0) + ring_bytes(
+                "reduce_scatter",
+                size,
+                ranks=ranks,
+            )
+    return Cost(cells=cells)
+
+
+# ZeRO-3's per-rank memory: parameters, gradients and optimizer state divide by
+# the ranks; the largest unit is held whole while it computes and while its
+# gradient waits to be reduce-scattered. What the trace saw for activations,
+# inputs and temporaries belongs to one rank's batch already.
+def _sharded_memory(
+    units: Sequence[_Unit],
+    *,
+    ranks: int,
+    memory: Mapping[str, int],
+) -> dict[str, int]:
+    """Turn one device's whole-model peak into one sharded rank's."""
+    held = dict(memory)
+    largest = {
+        "parameter": max(sum(unit.gathered.values()) for unit in units),
+        "gradient": max(sum(unit.reduced.values()) for unit in units),
+        "optimizer": 0,
+    }
+    for category, whole in largest.items():
+        held[category] = -(-held.get(category, 0) // ranks) + whole
+    return {category: value for category, value in held.items() if value}
