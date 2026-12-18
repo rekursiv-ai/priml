@@ -17,6 +17,7 @@ world-model experiments, an experimental alternative to the main line, are
       |           +-- exp003     frontier practice, self-imitation, rewards / 8
       |           |     +-- exp004     fine-tuned for the boss fight, 3B more
       |           |     +-- exp008     a newly generated world at every reset
+      |           |     +-- exp016     the boss-fight reward from scratch
       |           +-- exp006     width 2,048 on 1,024 environments x 512 steps
       |                 +-- exp007     a ConvNeXt trunk on the board
       +-- exp005     the same recipe at 250M transitions, the qualification run
@@ -1325,6 +1326,54 @@ def exp015() -> CraftaxTrainLoop:
     cfg.step.rollout.horizon = 128
     epochs = 1_000_000_000 // (cfg.step.env.num_envs * cfg.step.rollout.horizon)
     cfg.max_steps = cfg.step.train_budget_steps = epochs
+    return cfg
+
+
+def exp016() -> CraftaxTrainLoop:
+    """exp003 with exp004's boss-fight reward, trained from scratch.
+
+    Training pays +1 per necromancer hit and +1.5 per kill on the final floor,
+    on top of the game's reward and before the learner's division by 8
+    (:class:`~priml.baselines.craftax.env.BossFightReward`), from the
+    first decision rather than in a fine-tune. Everything else is exp003's:
+    its 20B budget, schedule and discount. The evaluation pays the game's
+    reward alone.
+
+    Hypothesis:
+      exp004 shows the reward teaches the fight to a policy that already
+      reaches the final floor. Paid from the start, it lets a scratch run
+      both descend and win, with no fine-tune.
+
+    References:
+      exp004's.
+
+    Results:
+      H200 + 16 CPUs, 20B transitions: 40.95% median wins (5 seeds: 73-77).
+
+      Final evaluations over about 10,000 episodes each, ending on the
+      necromancer's fall:
+
+        | | seed 73 | seed 74 | seed 75 | seed 76 | seed 77 |
+        |---|---|---|---|---|---|
+        | wins | 40.95% | 58.82% | 31.62% | 0.06% | 53.37% |
+        | perf | 78.66% | 85.28% | 76.89% | 76.79% | 81.51% |
+        | first eval >= 20% wins | 13B | 11B | 15B | never | 10B |
+
+      Four seeds of five win without a fine-tune; seed 76 reaches the boss
+      floor (59% of episodes) but almost never wins.
+
+    Returns:
+      cfg: Configured CraftaxTrainLoop.
+
+    """
+    cfg = exp003()
+    cfg.experiment_name = "exp016"
+    trackers = cfg.tracker
+    assert isinstance(trackers, TrackerList.Config)
+    dashboard = unwrap_tracker_config(trackers.trackers["wandb"])
+    assert isinstance(dashboard, WandbTracker.Config)
+    dashboard.group = "exp016"
+    cfg.step.env.boss_fight_reward = BossFightReward.Config()
     return cfg
 
 
