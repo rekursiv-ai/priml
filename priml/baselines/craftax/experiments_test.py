@@ -45,6 +45,7 @@ from priml.baselines.craftax.experiments import (
     exp013,
     exp014,
     exp015,
+    exp016,
     exp_smoke,
 )
 from priml.baselines.craftax.game.state import ACTION_OBS_SIZE, SYMBOLIC_OBS_SIZE
@@ -123,6 +124,7 @@ _PORTED: Final[
     exp013,
     exp014,
     exp015,
+    exp016,
     exp_smoke,
 )
 """Every experiment with a recipe, each built and printed below."""
@@ -180,6 +182,7 @@ def test_every_experiment_is_named_for_its_factory(
         exp012,
         exp014,
         exp015,
+        exp016,
         exp_smoke,
     ],
 )
@@ -1163,6 +1166,25 @@ def test_exp004_fine_tunes_exp003s_final_run_for_the_boss_fight() -> None:
     assert (config.max_steps, config.max_steps * transitions) == (5_722, 2_999_975_936)
 
 
+def test_exp016_pays_exp003_the_boss_fight_reward_and_nothing_else() -> None:
+    """exp003 trained from scratch with exp004's reward; the evaluation pays none."""
+    assert {
+        name
+        for name in config_deltas(exp003(), exp016())
+        if not name.startswith("step.env.boss_fight_reward.")
+    } == {
+        "experiment_name",
+        # The W&B group, inside the tracker list's dict.
+        "tracker.trackers",
+        "step.env.boss_fight_reward",
+    }
+    final = exp016().copy_tree().finalize()
+    assert final.step.env.boss_fight_reward == BossFightReward.Config(hit=1.0, kill=1.5)
+    evaluation = final.step.evaluation.env
+    assert evaluation is not None
+    assert evaluation.boss_fight_reward is None
+
+
 def test_exp004_reads_the_file_exp003s_checkpointer_writes_last(tmp_path: Path) -> None:
     """exp003's run ends on a save at its last epoch; exp004 reads that file.
 
@@ -1232,6 +1254,7 @@ def test_exp004_starts_from_the_masters_of_an_exp003_steps_checkpoint(
         (exp006, "exp006"),
         (exp007, "exp007"),
         (exp008, "exp008"),
+        (exp016, "exp016"),
     ],
 )
 def test_the_dashboard_names_the_run_after_the_experiment_and_groups_its_seeds(
@@ -1257,7 +1280,7 @@ def test_the_q_learning_loops_defaults_finalize_and_print_without_a_warning() ->
         CraftaxPQNTrainLoop().pformat()
 
 
-# Only the two reference baselines and the headline recipe carry a config golden.
+# Only the two reference baselines, the headline recipe and exp016 carry a config golden.
 # Every other fork is pinned by its delta test against a parent that has one, and
 # each stack's class defaults by its tiny bit-for-bit golden or a stated config.
 def test_exp000_matches_its_golden_config(regenerate_golden: bool) -> None:
@@ -1287,6 +1310,16 @@ def test_exp003_matches_its_golden_config(regenerate_golden: bool) -> None:
         test_file=__file__,
         name="exp003",
         config=exp003(),
+    )
+
+
+def test_exp016_matches_its_golden_config(regenerate_golden: bool) -> None:
+    """Pin the whole finalized ``exp016`` as readable text, every default shown."""
+    assert_pprint_golden(
+        regenerate=regenerate_golden,
+        test_file=__file__,
+        name="exp016",
+        config=exp016(),
     )
 
 

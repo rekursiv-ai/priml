@@ -74,6 +74,7 @@ with 43.5% of its episodes defeating the necromancer.
 | [`exp002`](experiments.py) | Board encoder, injection, feasibility loss | 52.76% | 20B | 12 h | 73-76 |
 | [`exp003`](experiments.py) | Frontier practice, self-imitation, rewards / 8 | 72.48% | 20B | 11 h | 73-75 |
 | [`exp004`](experiments.py) | exp003 fine-tuned for the boss fight | 80.06% | +3B | -- | 73 |
+| [`exp016`](experiments.py) | exp003 with the boss-fight reward from scratch, 40.95% median wins | 79.83% | 20B | -- | 73-77 |
 
 - The original runs of `exp002` scored 66.83% (seed 73, the best of 15 runs of
   that family) and 49.90% (seed 74); those of `exp003`, 73.25% (seeds 73-80).
