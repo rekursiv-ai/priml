@@ -52,6 +52,7 @@ from priml.train.activation import DefaultActivationStorage
 from priml.train.custom_types import (
     ActivationMemoizationProtocol,
     EMAProtocol,
+    GradientClipProtocol,
     ModelOutput,
     ModelQuantizationProtocol,
     OptimizerProtocol,
@@ -60,7 +61,7 @@ from priml.train.custom_types import (
     TrainStepOutput,
 )
 from priml.train.ema import NoEMA
-from priml.train.grad_clip import total_grad_norm
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import NoParallel
 from priml.train.quantization import NoModelQuantization
 
@@ -86,7 +87,7 @@ class TrainStep:
           model=Mamba2DClassifier.Config(),
           loss=CrossEntropyLoss.Config(),
           parallelism=FullySharded.Config(mesh_dim="dp"),
-          gradient_clip_norm=1.0,
+          clip=GlobalNormClip.Config(max_norm=1.0),
           accumulate_grad_batches=4,
       )
       step = cfg.make()
@@ -231,8 +232,15 @@ class TrainStep:
         )
         """Weight-averaging shadow, applied after each optimizer update."""
 
-        gradient_clip_norm: float = math.inf
-        """Global gradient-norm ceiling; infinite disables clipping."""
+        clip: Makeable[GradientClipProtocol] | None = field(
+            default_factory=GlobalNormClip.Config,
+        )
+        """Clips the gradients before each update and reports their norm.
+
+        The default's infinite ceiling only measures, so ``last_grad_norm`` and
+        the non-finite skip still have a norm to read. ``None`` neither clips
+        nor measures -- no reduction at all -- and leaves ``last_grad_norm``
+        ``None``."""
 
         skip_step_on_nonfinite_grad: bool = False
         """Skip the optimizer update when the gradient norm is NaN or inf.
@@ -293,9 +301,10 @@ class TrainStep:
         """
         self.config = config  # pyrefly: ignore[invalid-type-var] -- Each subclass redeclares ``config`` with its own model config type.
 
-        if math.isnan(config.gradient_clip_norm) or config.gradient_clip_norm < 0:
+        if config.skip_step_on_nonfinite_grad and config.clip is None:
             raise ValueError(
-                f"gradient_clip_norm must be nonnegative, got {config.gradient_clip_norm}",
+                "skip_step_on_nonfinite_grad reads the gradient norm, which "
+                "clip=None never measures; set a clip.",
             )
         if config.accumulate_grad_batches <= 0:
             raise ValueError(
@@ -313,7 +322,9 @@ class TrainStep:
             if math.isnan(budget) or budget <= 0:
                 raise ValueError(f"{name} must be positive; got {budget}.")
 
-        self.gradient_clip_norm = config.gradient_clip_norm
+        self.clip: GradientClipProtocol | None = (
+            None if config.clip is None else config.clip.make()
+        )
         self.timer: PhaseTimerProtocol | None = None
         """The loop's phase timer, injected after construction.
 
@@ -595,17 +606,12 @@ class TrainStep:
         # reading a progress one step stale.
         with self.timer_step:
             self.last_grad_norm = (
-                torch.nn.utils.clip_grad_norm_(
-                    self.model.parameters(),
-                    self.gradient_clip_norm,
-                    foreach=True,  # pragma: no mutate -- Kernel choice; same norm.
-                )
-                if math.isfinite(self.gradient_clip_norm)
-                else total_grad_norm(self.model.parameters())
+                None if self.clip is None else self.clip(self.model.parameters())
             )
             # Still inside the tally: the skipped update counts toward
             # ``global_step`` so the schedule and stop conditions see it.
             if self.skip_step_on_nonfinite_grad:
+                assert isinstance(self.last_grad_norm, Tensor)
                 grad_norm = self.last_grad_norm.item()
                 if not math.isfinite(grad_norm):
                     self.skipped_steps += 1

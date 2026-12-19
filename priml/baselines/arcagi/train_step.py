@@ -31,8 +31,6 @@ from typing import (
     override,
 )
 
-import math
-
 from configgle import Fig, Makeable, Makes, PartialConfig
 from torch import Tensor, nn
 
@@ -63,8 +61,9 @@ from priml.optimizers import (
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.lr import HasParamGroups
 from priml.optimizers.muon import Muon
+from priml.train.custom_types import GradientClipProtocol
 from priml.train.ema import EMA
-from priml.train.grad_clip import clip_grad_norm_, total_grad_norm
+from priml.train.grad_clip import total_grad_norm
 from priml.train.parallelism import DataParallel, place
 from priml.train.train_step import TrainStep
 
@@ -345,8 +344,13 @@ class PooledActTrainStep(TrainStep):
         lr_min_ratio: float = 0.0
         """Cosine floor as a fraction of each base rate; 1 holds it constant."""
 
+        clip: Makeable[GradientClipProtocol] | None = None
+        """Clips the body's gradients before each update; ``None`` measures
+        them only at the logging interval."""
+
         grad_clip_foreach: bool | None = True
-        """Fused norm kernels; ``None`` or ``False`` on MPS, which has none."""
+        """Fused kernels of the logged norm when ``clip`` is empty; a clip
+        carries its own. ``None`` or ``False`` on MPS, which has none."""
 
         emulate_precision_casts: bool = False
         """Keep the compiled core at evaluation, with Inductor emulating casts.
@@ -946,12 +950,8 @@ class PooledActTrainStep(TrainStep):
             step == 1 or step % config.norm_log_interval == 0
         )
         grad_norm: Tensor | None = None
-        if math.isfinite(config.gradient_clip_norm):
-            grad_norm = clip_grad_norm_(
-                body,
-                config.gradient_clip_norm,
-                foreach=config.grad_clip_foreach,
-            )
+        if self.clip is not None:
+            grad_norm = self.clip(body)
         elif log_norms:
             grad_norm = total_grad_norm(body, foreach=config.grad_clip_foreach)
         if config.log_body_norms and grad_norm is not None:

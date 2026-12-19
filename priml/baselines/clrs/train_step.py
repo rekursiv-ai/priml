@@ -25,6 +25,8 @@ from priml.baselines.clrs.net import ClrsNet, postprocess
 from priml.baselines.clrs.probing import DataPoint
 from priml.baselines.clrs.specs import Location
 from priml.loss.custom_types import LossOutput
+from priml.train.custom_types import GradientClipProtocol
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.train_step import TrainStep
 
 
@@ -50,8 +52,10 @@ class ClrsTrainStep(TrainStep):
         )
         """Adam at ``--learning_rate`` (optax's ``adam``)."""
 
-        gradient_clip_norm: float = 1.0
-        """Global gradient-norm ceiling (``--grad_clip_max_norm``)."""
+        clip: Makeable[GradientClipProtocol] | None = field(
+            default_factory=lambda: GlobalNormClip.Config(max_norm=1.0),
+        )
+        """Clips the global gradient norm at 1 (``--grad_clip_max_norm``)."""
 
         loss: Makeable[Callable[..., LossOutput]] = field(
             default_factory=ClrsLoss.Config,

@@ -20,7 +20,7 @@ import math
 import time
 
 from configgle import Fig, Makeable, Makes, Makes2, PartialConfig
-from torch import Tensor, nn
+from torch import Tensor
 from torch.nn import functional
 from treekle import from_plain
 
@@ -40,6 +40,7 @@ from priml.optimizers import (
     apply_lr_scale,
 )
 from priml.optimizers.parameter_filter import excluding, matching
+from priml.train.custom_types import GradientClipProtocol
 from priml.train.train_step import TrainStep
 
 
@@ -227,6 +228,10 @@ class NanoChatTrainStep(TrainStep):
         compile under. Covers the forward only -- each optimizer member carries
         its own ``compile``, since a compiled step and an eager one differ
         numerically (measured, 2.9e-2 on one update)."""
+
+        clip: Makeable[GradientClipProtocol] | None = None
+        """Clips the gradients before each update; ``None`` skips the norm too,
+        whose reduction a timed budget would otherwise pay for."""
 
         # ---- This recipe's own. ----
 
@@ -648,15 +653,10 @@ class NanoChatTrainStep(TrainStep):
         return metrics
 
     def _clip_gradients(self) -> dict[str, float | Tensor]:
-        """Clip ordinary parameter gradients when the configured bound is finite."""
-        if not math.isfinite(self.config.gradient_clip_norm):
+        """Clip ordinary parameter gradients when a clip is configured."""
+        if self.clip is None:
             return {}
-        return {
-            "grad_norm": nn.utils.clip_grad_norm_(
-                self.model.parameters(),
-                self.config.gradient_clip_norm,
-            ).detach(),
-        }
+        return {"grad_norm": self.clip(self.model.parameters()).detach()}
 
     def _synchronize(self) -> None:
         """Wait for queued device work, so the clock measures this step alone."""
@@ -738,7 +738,7 @@ class NgramTrainStep(NanoChatTrainStep):
     @torch.no_grad()
     def _clip_gradients(self) -> dict[str, float | Tensor]:
         """Clip the gradients actually consumed, including persistent FP32 sinks."""
-        if not math.isfinite(self.config.gradient_clip_norm):
+        if self.clip is None:
             return {}
         members = (
             self.optimizer.optimizers
@@ -751,19 +751,13 @@ class NgramTrainStep(NanoChatTrainStep):
             if isinstance(member, BiasCorrectedRMSProp)
             for parameter, sink in member.gradient_sinks.items()
         }
-        gradients = [
-            gradient
+        # A clip reads each tensor's ``.grad``, and a sink is no parameter's
+        # gradient: an alias carrying it lets any clip reach what RMSProp reads.
+        consumed = [
+            _carrying(sinks[parameter]) if parameter in sinks else parameter
             for parameter in self.model.parameters()
-            if (gradient := sinks.get(parameter, parameter.grad)) is not None
         ]
-        total = nn.utils.get_total_norm(gradients)
-        coefficient = torch.clamp(
-            self.config.gradient_clip_norm / (total + 1e-6),
-            max=1.0,
-        )
-        for gradient in gradients:
-            gradient.mul_(coefficient.to(gradient.device))
-        return {"grad_norm": total.detach()}
+        return {"grad_norm": self.clip(consumed).detach()}
 
     def _bind_ngram_gradients(self, model: MemoryNanoChatLM) -> None:
         """Bind each persistent table sink to exactly its RMSProp owner."""
@@ -979,17 +973,13 @@ def _validate(config: NanoChatTrainStep.Config) -> None:
         if count < floor:
             raise ValueError(f"{name} must be at least {floor}; got {count}.")
     # NaN is excluded explicitly, not covered by ``<= 0``: every comparison against
-    # it is False, so a NaN here does not fail -- it silently DISABLES the guard.
-    # ``math.isfinite`` is false for NaN, so clipping would be skipped; ``loss >
-    # NaN`` is false, so divergence would never be detected.
-    for name, bound in (
-        ("gradient_clip_norm", config.gradient_clip_norm),
-        ("divergence_threshold", config.divergence_threshold),
-    ):
-        if math.isnan(bound) or bound <= 0:
-            raise ValueError(
-                f"{name} must be positive; got {bound}. Infinite disables it.",
-            )
+    # it is False, so a NaN here does not fail -- it silently DISABLES the guard:
+    # ``loss > NaN`` is false, so divergence would never be detected.
+    bound = config.divergence_threshold
+    if math.isnan(bound) or bound <= 0:
+        raise ValueError(
+            f"divergence_threshold must be positive; got {bound}. Infinite disables it.",
+        )
     for name, momentum in (
         ("momentum_start", config.momentum_start),
         ("momentum_end", config.momentum_end),
@@ -1037,6 +1027,13 @@ def _learning_rates(optimizer: HasParamGroups) -> dict[str, float]:
         for index, member in enumerate(optimizer.optimizers)
         if member.param_groups
     }
+
+
+def _carrying(gradient: Tensor) -> Tensor:
+    """Return a storage-sharing alias whose ``.grad`` is ``gradient`` itself."""
+    alias = gradient.detach()
+    alias.grad = gradient
+    return alias
 
 
 class _LossContext(Protocol):

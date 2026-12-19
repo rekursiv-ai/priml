@@ -30,6 +30,7 @@ from priml.optimizers.parameter_filter import everything
 from priml.runtime import CudnnSingleProcess, SingleProcess
 from priml.train.ema import EMA, average_floating_state, average_persistent_buffers
 from priml.train.epoch_loop import EarlyStopping, first_periodic_and_last
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import NoParallel
 
 
@@ -319,7 +320,8 @@ def _base_family() -> Family.Config:
     step.ema.select = everything
     step.ema.update_fn = average_floating_state
     step.ema.buffer_update_fn = average_persistent_buffers
-    step.gradient_clip_norm = 10.0
+    clip = step.clip = GlobalNormClip.Config()
+    clip.max_norm = 10.0
     step.dtype_autocast = torch.bfloat16
     step.autocast_cache_enabled = True
     step.compile = None

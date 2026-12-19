@@ -31,6 +31,8 @@ from priml.math.schedules import Schedule
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.lr_schedule import AbsoluteRateSchedule
 from priml.optimizers.parameter_filter import complement, trainable, with_ndim
+from priml.train.custom_types import GradientClipProtocol
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.train_step import TrainStep
 
 
@@ -185,8 +187,10 @@ class NanoGptTrainStep(TrainStep):
         )
         """The rate at each update (``get_lr``)."""
 
-        gradient_clip_norm: float = 1.0
-        """Clip the gradient norm to this (``grad_clip``)."""
+        clip: Makeable[GradientClipProtocol] | None = field(
+            default_factory=lambda: GlobalNormClip.Config(max_norm=1.0),
+        )
+        """Clips the gradient norm to 1 (``grad_clip``)."""
 
         dtype_autocast: torch.dtype | None = torch.bfloat16
         """Autocast dtype (``dtype``); ``None`` trains in full precision."""

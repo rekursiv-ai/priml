@@ -155,7 +155,7 @@ MazeTrainLoop(
         │       update_fn=None,
         │       buffer_update_fn=priml.train.ema.copy_buffers
         │   ),
-        │   gradient_clip_norm=inf,
+        │   clip=None,
         │   skip_step_on_nonfinite_grad=False,
         │   device_init='eager',
         │   dtype_autocast=torch.bfloat16,

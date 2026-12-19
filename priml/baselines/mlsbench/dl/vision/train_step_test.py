@@ -24,6 +24,7 @@ from priml.baselines.mlsbench.dl.vision.train_step import (
     cross_entropy,
 )
 from priml.train.ema import EMA
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import NoParallel
 
 
@@ -83,7 +84,7 @@ def built(config: VisionTrainStep.Config | None = None) -> VisionTrainStep:
         ("accumulate_grad_batches", 2),
         ("lr_schedule", PartialConfig(cosine_annealing)),
         ("ema", EMA.Config()),
-        ("gradient_clip_norm", 1.0),
+        ("clip", GlobalNormClip.Config(max_norm=1.0)),
         ("skip_step_on_nonfinite_grad", True),
     ],
 )

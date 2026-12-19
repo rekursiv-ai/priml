@@ -44,7 +44,8 @@ from priml.optimizers import CompositeOptimizer, FusedAdamW, Muon
 from priml.optimizers.lr_schedule import AbsoluteRateSchedule
 from priml.optimizers.muon import adjust_lr_match_rms_adamw
 from priml.optimizers.parameter_filter import complement, excluding, matching
-from priml.train.custom_types import TrainStepOutput
+from priml.train.custom_types import GradientClipProtocol, TrainStepOutput
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.train_step import TrainStep
 
 
@@ -162,8 +163,11 @@ class WorldModelTrainStep(TrainStep):
         )
         """Warmup-stable-decay over ``train_budget_steps``."""
 
-        gradient_clip_norm: float = 1.0
-        """Global gradient-norm ceiling."""
+        clip: Makeable[GradientClipProtocol] | None = field(
+            default_factory=lambda: GlobalNormClip.Config(max_norm=1.0),
+        )
+        """Global gradient-norm clip; a ``GlobalNormClip``, whose ceiling
+        ``clip_fraction`` counts against."""
 
         dtype_autocast: torch.dtype | None = torch.bfloat16
         """BF16 activations over FP32 master weights."""
@@ -185,6 +189,11 @@ class WorldModelTrainStep(TrainStep):
         """EMA coefficient of ``train/loss``, bias-corrected as nanochat does."""
 
     def __init__(self, config: Config) -> None:
+        if not isinstance(config.clip, GlobalNormClip.Config):
+            raise TypeError(
+                "clip must be a GlobalNormClip.Config: clip_fraction counts the "
+                f"updates whose norm exceeds its ceiling; got {config.clip!r}.",
+            )
         super().__init__(config)
         self.config: WorldModelTrainStep.Config = config  # pyrefly: ignore[bad-override-mutable-attribute] -- Narrowed to this class's own config; nothing assigns the base's.
         self.target_nll: TargetNllFn = config.target_nll_fn.make()
@@ -355,8 +364,9 @@ class WorldModelTrainStep(TrainStep):
         self._loss_ema = beta * self._loss_ema + (1 - beta) * loss
         assert isinstance(self.last_grad_norm, Tensor)
         grad_norm = self.last_grad_norm.detach()
+        assert isinstance(self.clip, GlobalNormClip)
         self._clipped_updates = (
-            self._clipped_updates + (grad_norm > self.gradient_clip_norm).float()
+            self._clipped_updates + (grad_norm > self.clip.max_norm).float()
         )
         if self.local_step > 1:
             self.total_training_time += dt

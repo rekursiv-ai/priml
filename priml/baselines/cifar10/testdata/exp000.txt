@@ -50,7 +50,7 @@ Cifar10TrainLoop(
         │   activation_memoization=DefaultActivationStorage.Config(),
         │   compile=PartialConfig(torch.compile, fullgraph=True),
         │   ema=NoEMA.Config(),
-        │   gradient_clip_norm=inf,
+        │   clip=None,
         │   skip_step_on_nonfinite_grad=False,
         │   device_init='eager',
         │   dtype_autocast=None,

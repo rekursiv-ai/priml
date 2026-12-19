@@ -10,7 +10,7 @@ at one gradient-accumulation step per update, as their run takes it. In order:
    position (no label is ignored in training), divided by the accumulation
    count, and backpropagated.
 3. Every group's rate is set to ``get_lr`` at this step, as a float32 tensor.
-4. The gradient norm is clipped to ``gradient_clip_norm``. A non-finite norm
+4. The gradient norm is clipped by the ``clip`` slot. A non-finite norm
    skips the update. So does the first step (``optimizer_step == 0``: theirs
    skips it "if compiling or autotuning"), which still counts as a step.
 5. Gradients are set to None.
@@ -38,6 +38,8 @@ from priml.math.schedules import Schedule
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.lr_schedule import AbsoluteRateSchedule
 from priml.optimizers.parameter_filter import complement, matching
+from priml.train.custom_types import GradientClipProtocol
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.train_step import TrainStep
 
 
@@ -154,8 +156,11 @@ class RecurrentDepthTrainStep(TrainStep):
         )
         """The rate at each step (``get_lr``); read as an absolute-rate schedule."""
 
-        gradient_clip_norm: float = 1.0
-        """Clip the gradient norm to this (``grad_clip``)."""
+        clip: Makeable[GradientClipProtocol] | None = field(
+            default_factory=lambda: GlobalNormClip.Config(max_norm=1.0, foreach=None),
+        )
+        """Clips the gradient norm (``grad_clip``); never ``None``, since a
+        non-finite norm skips the update."""
 
         loss: Makeable[Callable[..., LossOutput]] = field(
             default_factory=lambda: SimpleLoss.Config(
@@ -178,6 +183,11 @@ class RecurrentDepthTrainStep(TrainStep):
         """Label validation does not score; -1 inherits the dataset's pad id."""
 
     def __init__(self, config: Config) -> None:
+        if config.clip is None:
+            raise ValueError(
+                "clip must be set: a non-finite gradient norm skips the update, "
+                "and clip=None measures no norm.",
+            )
         super().__init__(config)
         self.loss_eval: Callable[..., LossOutput] = config.loss_eval.make()
         self.pad_label = config.pad_label
@@ -216,12 +226,8 @@ class RecurrentDepthTrainStep(TrainStep):
             rate = schedule.learning_rate(self._initial_lr, step=step)
             for group in self.optimizer.param_groups:
                 group["lr"] = torch.tensor(rate, dtype=torch.float32)
-            self.last_grad_norm = torch.nn.utils.clip_grad_norm_(
-                self.model.parameters(),
-                self.gradient_clip_norm,
-                norm_type=2.0,
-                error_if_nonfinite=False,
-            )
+            assert isinstance(self.clip, GradientClipProtocol)
+            self.last_grad_norm = self.clip(self.model.parameters())
             # Their first update is skipped ("if compiling or autotuning").
             if torch.isfinite(self.last_grad_norm) and step > 1:
                 self.optimizer.step()

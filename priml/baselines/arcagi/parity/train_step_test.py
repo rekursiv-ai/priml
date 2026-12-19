@@ -30,6 +30,7 @@ from priml.model.recurrence import DeepRecurrence
 from priml.model.swiglu import SwiGLU
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import joined, mismatches, put_steps
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import NoParallel
 
 
@@ -300,7 +301,7 @@ def run_port(
         slow_cycles=slow_cycles,
         fast_cycles=fast_cycles,
     )
-    config.gradient_clip_norm = clip
+    config.clip = GlobalNormClip.Config(max_norm=clip) if math.isfinite(clip) else None
     return record_trajectory(lambda: PortSubject(config), clip=clip)
 
 
@@ -325,7 +326,6 @@ def test_reference_training_trajectory(
 def test_reference_trajectory_bites() -> None:
     """A doubled sparse rate is reported, not absorbed."""
     config = training_config(4, None, slow_cycles=2, fast_cycles=2)
-    config.gradient_clip_norm = math.inf
     config.sparse_optimizer.lr *= 2
     record = record_trajectory(lambda: PortSubject(config), clip=math.inf)
     expected = load("train_step")[case_name(4, None, math.inf)]
@@ -334,7 +334,6 @@ def test_reference_trajectory_bites() -> None:
 
 def test_training_feeds_the_decoded_grid_back() -> None:
     config = training_config(4, None)
-    config.gradient_clip_norm = math.inf
     assert isinstance(config.model.embedding, GridEmbedding.Config)
     config.model.embedding.channels = [PredictionFeedback.Config()]
     assert config.pool is not None
@@ -362,7 +361,8 @@ def test_an_empty_eval_batch_scores_zero_and_keeps_padded_rows() -> None:
 
 def test_a_finite_clip_norm_bounds_the_dense_update() -> None:
     config = training_config(4, None)
-    config.gradient_clip_norm = 0.01
+    clip = config.clip = GlobalNormClip.Config()
+    clip.max_norm = 0.01
     torch.manual_seed(0)
     step = config.make()
     seen: dict[str, Tensor] = {}

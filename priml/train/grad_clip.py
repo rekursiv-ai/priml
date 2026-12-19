@@ -18,12 +18,18 @@ degrades to the standard computation, so it is correct in both regimes.
 Pipeline (PP) and expert (EP) parallelism need extra cross-stage reductions
 (see torchtitan); we do not use PP/EP, so they are intentionally omitted. If
 they are ever added, port torchtitan's ``pp_mesh`` / EP branches here.
+
+:class:`GlobalNormClip` packages the two as the configurable piece a train
+step's ``clip`` slot holds.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import math
+
+from configgle import Fig
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 
@@ -119,6 +125,31 @@ def total_grad_norm(
     if isinstance(total_norm, DTensor):
         total_norm = total_norm.full_tensor()
     return total_norm
+
+
+class GlobalNormClip:
+    """Clip every gradient by their one global L2 norm; a ``GradientClipProtocol``."""
+
+    class Config(Fig["GlobalNormClip"]):
+        """The ceiling and the norm kernels."""
+
+        max_norm: float = math.inf
+        """Global gradient-norm ceiling; infinite measures the norm without clipping."""
+
+        foreach: bool | None = True
+        """Fused kernels; ``None`` lets torch pick per device, as MPS needs."""
+
+    def __init__(self, config: Config) -> None:
+        if math.isnan(config.max_norm) or config.max_norm < 0:
+            raise ValueError(f"max_norm must be nonnegative, got {config.max_norm}")
+        self.max_norm = config.max_norm
+        self.foreach = config.foreach
+
+    def __call__(self, parameters: Iterable[Tensor]) -> Tensor:
+        """Clip ``parameters``' gradients in place; return their pre-clip norm."""
+        if math.isfinite(self.max_norm):
+            return clip_grad_norm_(parameters, self.max_norm, foreach=self.foreach)
+        return total_grad_norm(parameters, foreach=self.foreach)
 
 
 def total_param_norm(

@@ -27,10 +27,8 @@ from dataclasses import field
 from typing import TYPE_CHECKING, NotRequired, Self, cast, override
 from typing_extensions import TypedDict
 
-import math
-
 from configgle import Makeable, Makes, PartialConfig
-from torch import Tensor, nn
+from torch import Tensor
 from torch.nn import functional
 
 import torch
@@ -40,6 +38,7 @@ from priml.model.grid_solver import GridSolver
 from priml.optimizers import CompositeOptimizer, apply_lr_scale, learning_rate, lr_scale
 from priml.optimizers.muon import Muon
 from priml.optimizers.parameter_filter import complement, excluding
+from priml.train.custom_types import GradientClipProtocol
 from priml.train.ema import EMA, NoEMA
 from priml.train.train_step import TrainStep
 
@@ -99,6 +98,9 @@ class SudokuTrainStep(TrainStep):
 
         dtype_autocast: torch.dtype | None = torch.bfloat16
         """Autocast dtype; ``None`` trains in full precision."""
+
+        clip: Makeable[GradientClipProtocol] | None = None
+        """Clips the gradients before each update; ``None`` skips the norm too."""
 
         # ---- This recipe's own. ----
 
@@ -233,13 +235,9 @@ class SudokuTrainStep(TrainStep):
         self._advance_feedback(out.logits, metrics)
         loss.backward()
 
-        if math.isfinite(self.config.gradient_clip_norm):
-            grad_norm = nn.utils.clip_grad_norm_(
-                self.model.parameters(),
-                self.config.gradient_clip_norm,
-            )
-            metrics["grad_norm"] = grad_norm.detach()
-        # Not the inherited ``step``: the clip above is conditional and already
+        if self.clip is not None:
+            metrics["grad_norm"] = self.clip(self.model.parameters()).detach()
+        # Not the inherited ``step``: the clip above is optional and already
         # done, and the rate comes from ``lr_scale`` rather than a curve of
         # progress -- its cosine runs over warmup-SHIFTED progress, and
         # expressing that as a schedule of raw progress reorders the division

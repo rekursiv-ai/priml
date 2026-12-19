@@ -1455,7 +1455,7 @@ def test_the_evaluation_copies_training_env_less_its_training_only_options() -> 
         "lr_schedule",
         "compile",
         "ema",
-        "gradient_clip_norm",
+        "clip",
         "accumulate_grad_batches",
         "dtype_autocast",
         "skip_step_on_nonfinite_grad",

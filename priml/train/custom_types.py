@@ -17,7 +17,7 @@ from priml.custom_types import CheckpointableProtocol
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
     from contextlib import AbstractContextManager
 
     from torch import Tensor, nn
@@ -31,6 +31,7 @@ __all__ = [
     "Closeable",
     "CudaEventProtocol",
     "EMAProtocol",
+    "GradientClipProtocol",
     "LossFn",
     "ModelOutput",
     "ModelQuantizationProtocol",
@@ -177,6 +178,25 @@ class EMAProtocol(CheckpointableProtocol, Protocol):
 
         Returns:
           context: Context manager whose body sees shadow weights in ``model``.
+
+        """
+        ...
+
+
+@runtime_checkable
+class GradientClipProtocol(Protocol):
+    """Rescales gradients in place before an update and reports their norm."""
+
+    def __call__(self, parameters: Iterable[Tensor]) -> Tensor:
+        """Clip each parameter's ``.grad`` in place.
+
+        Args:
+          parameters: Tensors whose ``.grad`` is clipped; one without a
+            gradient is skipped.
+
+        Returns:
+          norm: The gradients' norm BEFORE clipping, as a tensor, so a caller
+            can log it or test it for finiteness without a host sync.
 
         """
         ...

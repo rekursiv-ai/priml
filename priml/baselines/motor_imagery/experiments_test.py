@@ -29,6 +29,7 @@ from priml.loss.simple_loss import SimpleLoss
 from priml.optimizers.lr_schedule import RecursiveCosine
 from priml.runtime import CudnnSingleProcess
 from priml.testing.golden import assert_pprint_golden
+from priml.train.grad_clip import GlobalNormClip
 
 
 if TYPE_CHECKING:
@@ -88,11 +89,11 @@ def test_exp000_states_the_recipe_that_baseline_class_defaults_leave_neutral() -
     step = MotorImageryStep.Config()
     assert MotorImageryLoop.Config().max_epochs == math.inf
     assert step.train_budget_epochs == math.inf
-    assert step.gradient_clip_norm == math.inf
+    assert step.clip == GlobalNormClip.Config()
     assert Preprocessing.Config().window_size == 0
     assert WindowData.Config().batch_size == 1
     assert MotorImageryCampaign.Config().ensemble == []
-    assert cfg.validation.step.gradient_clip_norm == 1.0
+    assert cfg.validation.step.clip == GlobalNormClip.Config(max_norm=1.0)
     assert cfg.validation.step.compile is None
     assert cfg.validation.dataset.preprocessing.window_size == 500
 

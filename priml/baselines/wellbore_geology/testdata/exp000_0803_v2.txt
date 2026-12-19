@@ -751,7 +751,7 @@ Family.Config(
         │   │       update_fn=priml.train.ema.average_floating_state,
         │   │       buffer_update_fn=priml.train.ema.average_persistent_buffers
         │   │   ),
-        │   │   gradient_clip_norm=10.0,
+        │   │   clip=GlobalNormClip.Config(max_norm=10.0, foreach=True),
         │   │   skip_step_on_nonfinite_grad=False,
         │   │   device_init='eager',
         │   │   dtype_autocast=torch.bfloat16,

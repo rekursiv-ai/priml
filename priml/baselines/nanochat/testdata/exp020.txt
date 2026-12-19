@@ -1100,7 +1100,7 @@ NgramTrainLoop.Config(
         │                   'max_autotune_gemm_backends': 'ATEN'}
         │   ),
         │   ema=NoEMA.Config(),
-        │   gradient_clip_norm=inf,
+        │   clip=None,
         │   skip_step_on_nonfinite_grad=False,
         │   device_init='meta',
         │   dtype_autocast=None,

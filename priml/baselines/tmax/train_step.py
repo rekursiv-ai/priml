@@ -46,6 +46,8 @@ from priml.model.transformer.qwen3_5 import Qwen35
 from priml.model.transformer.qwen3_5_weights import export_hf_state_dict
 from priml.paths import resolve_working_dir
 from priml.runtime import is_rank_zero
+from priml.train.custom_types import GradientClipProtocol
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.train_step import TrainStep
 
 
@@ -309,12 +311,14 @@ class TMaxDPPOTrainStep(TrainStep):
         remove the same token.
         """
 
-        gradient_clip_norm: float = 1.0
-        """The upstream trainer's global gradient clipping bound.
+        clip: Makeable[GradientClipProtocol] | None = field(
+            default_factory=lambda: GlobalNormClip.Config(max_norm=1.0),
+        )
+        """The upstream trainer's global gradient clip, at norm 1.
 
         The released 4B launcher passes no ``--max_grad_norm``, so the parser's
         default of 1.0 applies (``grpo_fast.py``'s ``set_defaults``). Set here
-        rather than inherited: ``TrainStep.Config``'s own default is unclipped,
+        rather than inherited: ``TrainStep.Config``'s own clip only measures,
         so a run that set nothing would silently train without the clipping
         the recipe used.
         """

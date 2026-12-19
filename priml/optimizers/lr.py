@@ -6,14 +6,13 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import math
 
-from torch import Tensor, nn
 from treekle import from_plain
-
-import torch
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
+
+    import torch
 
 
 @runtime_checkable
@@ -171,25 +170,6 @@ def zero_optimizers(
     """
     for optimizer in optimizers:
         optimizer.zero_grad(set_to_none=set_to_none)
-
-
-def clip_grad_norm(
-    parameters: Iterable[nn.Parameter],
-    max_norm: float | None,
-) -> Tensor | None:
-    """Clip gradient norm when enabled.
-
-    Args:
-      parameters: Parameters whose gradients should be clipped.
-      max_norm: Maximum norm, or None to disable clipping.
-
-    Returns:
-      grad_norm: Total norm before clipping, or None when disabled.
-
-    """
-    if max_norm is None:
-        return None
-    return torch.nn.utils.clip_grad_norm_(parameters, max_norm)
 
 
 def _remember_initial_lr(group: dict[str, object]) -> None:

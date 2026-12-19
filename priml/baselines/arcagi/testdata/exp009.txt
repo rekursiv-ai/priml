@@ -297,7 +297,7 @@ CharmTrainLoop.Config(
         │       update_fn=priml.baselines.arcagi.experiments._source_order_ema_update,
         │       buffer_update_fn=priml.train.ema.copy_buffers
         │   ),
-        │   gradient_clip_norm=inf,
+        │   clip=None,
         │   skip_step_on_nonfinite_grad=False,
         │   device_init='eager',
         │   dtype_autocast=None,

@@ -22,6 +22,7 @@ from priml.baselines.sudoku.verifier import row_column_positions
 from priml.baselines.sudoku.verifier_fit import DenoisingLoss, VerifierFit, VerifierLoss
 from priml.testing.bfb import portable_half_precision
 from priml.testing.golden import assert_tensor_golden
+from priml.train.grad_clip import GlobalNormClip
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -121,9 +122,12 @@ def test_golden_replays_bit_for_bit(
     )
 
 
-def test_verifier_fit_needs_a_positive_clip_norm() -> None:
-    with pytest.raises(ValueError, match="gradient_clip_norm"):
-        VerifierFit.Config(gradient_clip_norm=0.0).make()
+def test_verifier_fit_builds_its_clip_and_rejects_a_negative_ceiling() -> None:
+    config = VerifierFit.Config()
+    clip = config.clip = GlobalNormClip.Config()
+    clip.max_norm = -1.0
+    with pytest.raises(ValueError, match="max_norm must be nonnegative"):
+        config.make()
 
 
 def _stored_fit(scratch: Path) -> VerifierFit.Config:

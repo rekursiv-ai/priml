@@ -21,7 +21,7 @@ from typing import Self, override
 import json
 import logging
 
-from configgle import Fig, Makes
+from configgle import Fig, Makeable, Makes
 from torch import Tensor
 from torch.nn import functional
 from tqdm import tqdm
@@ -33,6 +33,8 @@ from priml.baselines.sudoku.verifier_data import VerifierData
 from priml.lib.files.atomic import write_atomically
 from priml.paths import resolve_working_dir
 from priml.runtime import get_device
+from priml.train.custom_types import GradientClipProtocol
+from priml.train.grad_clip import GlobalNormClip
 
 
 logger = logging.getLogger(__name__)
@@ -219,7 +221,9 @@ class VerifierFit:
         weight_decay: float = 0.01
         """AdamW weight decay."""
 
-        gradient_clip_norm: float = 1.0
+        clip: Makeable[GradientClipProtocol] = field(
+            default_factory=lambda: GlobalNormClip.Config(max_norm=1.0),
+        )
         """Global gradient-norm clip applied before every optimizer step."""
 
         dtype_autocast: torch.dtype | None = torch.bfloat16
@@ -240,11 +244,8 @@ class VerifierFit:
     def __init__(self, config: Config) -> None:
         if config.max_steps < 1:
             raise ValueError(f"max_steps must be >= 1, got {config.max_steps}.")
-        if config.gradient_clip_norm <= 0:
-            raise ValueError(
-                f"gradient_clip_norm must be positive, got {config.gradient_clip_norm}.",
-            )
         self.config = config
+        self.clip: GradientClipProtocol = config.clip.make()
         self.device = get_device(config.device)
         base = config.base_dir if config.base_dir is not None else Path("/opt/scratch")
         self.run_dir = resolve_working_dir(
@@ -340,11 +341,7 @@ class VerifierFit:
         for param in self.model.parameters():
             if param.grad is not None:
                 param.grad.div_(loss.numel())
-        torch.nn.utils.clip_grad_norm_(
-            self.model.parameters(),
-            cfg.gradient_clip_norm,
-            foreach=True,
-        )
+        self.clip(self.model.parameters())
         self.optimizer.step()
         self.optimizer.zero_grad(set_to_none=True)
         self.scheduler.step()

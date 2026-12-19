@@ -24,6 +24,7 @@ from priml.model.grid_embedding import GridEmbedding, PredictionFeedback
 from priml.model.prefix import SparsePuzzleEmbedding
 from priml.model.recurrence import DeepRecurrence
 from priml.model.transformer.block import TransformerBlock
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import NoParallel
 
 
@@ -303,7 +304,6 @@ def test_unclipped_step_and_no_ema() -> None:
     config.parallelism = NoParallel.Config(device="cpu")
     config.compile = None
     config.dtype_autocast = None
-    config.gradient_clip_norm = float("inf")
     config.use_ema = False
     config.model.channels_in = 16
     config.model.num_layers = 1
@@ -319,7 +319,8 @@ def test_a_finite_clip_reports_the_pre_clip_gradient_norm() -> None:
     config.parallelism = NoParallel.Config(device="cpu")
     config.compile = None
     config.dtype_autocast = None
-    config.gradient_clip_norm = 1e-6
+    clip = config.clip = GlobalNormClip.Config()
+    clip.max_norm = 1e-6
     config.model.channels_in = 16
     config.model.num_layers = 1
     config.model.vocab_size = 11
@@ -328,7 +329,7 @@ def test_a_finite_clip_reports_the_pre_clip_gradient_norm() -> None:
     step = config.make()
     grad_norm = step.train_step(**_batch()).get("metrics", {})["grad_norm"]
     assert isinstance(grad_norm, torch.Tensor)
-    assert float(grad_norm) > config.gradient_clip_norm
+    assert float(grad_norm) > clip.max_norm
 
 
 def test_a_pre_timer_checkpoint_is_refused() -> None:

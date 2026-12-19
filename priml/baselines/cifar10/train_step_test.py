@@ -6,9 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, Literal, cast, override
 
-import math
-
-from configgle import Makeable, PartialConfig
+from configgle import InlineConfig, Makeable, PartialConfig
 from torch import Tensor, nn
 
 import pytest
@@ -24,6 +22,7 @@ from priml.testing.bfb import assert_bfb_against_golden
 from priml.testing.devices import DeviceOnly
 from priml.timer import CheckpointableStepTimer
 from priml.train.custom_types import OptimizerProtocol
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import NoParallel
 
 
@@ -332,10 +331,12 @@ def test_gradient_clipping_shrinks_the_gradients() -> None:
     gradient scale, and a weight-space check would pass with clipping removed.
     """
 
-    def grad_norm(clip: float) -> float:
+    def grad_norm(max_norm: float | None) -> float:
         torch.manual_seed(0)
         config = tiny_step()
-        config.gradient_clip_norm = clip
+        if max_norm is not None:
+            clip = config.clip = GlobalNormClip.Config()
+            clip.max_norm = max_norm
         step = config.make()
         batch = tiny_batch()
         # Reproduce the step's forward and clip, stopping before the optimizer
@@ -343,8 +344,8 @@ def test_gradient_clipping_shrinks_the_gradients() -> None:
         media = step._augment(batch["media"])
         loss = step._loss(_model(step)(media), batch["label"])
         loss.sum().backward()
-        if math.isfinite(clip):
-            nn.utils.clip_grad_norm_(_model(step).parameters(), clip)
+        if step.clip is not None:
+            step.clip(_model(step).parameters())
         return float(
             torch.cat(
                 [
@@ -356,27 +357,23 @@ def test_gradient_clipping_shrinks_the_gradients() -> None:
         )
 
     assert grad_norm(1e-4) == pytest.approx(1e-4, rel=1e-3)
-    assert grad_norm(math.inf) > 1e-3
+    assert grad_norm(None) > 1e-3
 
 
-def test_train_step_clips_with_the_configured_norm(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    norms: list[float] = []
-    clip = nn.utils.clip_grad_norm_
+def test_train_step_clips_the_model_parameters_once() -> None:
+    seen: list[list[Tensor]] = []
 
-    def recording_clip(parameters: Iterable[Tensor], max_norm: float) -> Tensor:
-        norms.append(max_norm)
-        return clip(parameters, max_norm)
+    def recording_clip(parameters: Iterable[Tensor]) -> Tensor:
+        seen.append(list(parameters))
+        return torch.tensor(0.0)
 
-    monkeypatch.setattr(nn.utils, "clip_grad_norm_", recording_clip)
     config = tiny_step()
-    config.gradient_clip_norm = 0.5
+    config.clip = InlineConfig(lambda: recording_clip)
     step = config.make()
 
     step.train_step(**tiny_batch())
 
-    assert norms == [0.5]
+    assert seen == [list(_model(step).parameters())]
 
 
 def test_call_eval_rejects_positional_arguments() -> None:
@@ -413,9 +410,9 @@ def test_full_precision_is_the_default() -> None:
 
 
 def test_gradient_clipping_is_skipped_when_disabled() -> None:
-    # The default is infinite, so the clip call must not run at all; a finite
-    # default would silently rescale every baseline's updates.
-    assert tiny_step().gradient_clip_norm == math.inf
+    # The default is empty, so no clip and no norm runs at all; a filled default
+    # would silently rescale every baseline's updates or add a reduction.
+    assert tiny_step().clip is None
 
 
 def test_eval_loss_does_not_train() -> None:

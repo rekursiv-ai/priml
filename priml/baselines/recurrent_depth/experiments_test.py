@@ -42,6 +42,7 @@ from priml.testing.golden import (
     assert_tensor_golden,
     expect_golden_mismatch,
 )
+from priml.train.grad_clip import GlobalNormClip
 
 
 if TYPE_CHECKING:
@@ -89,7 +90,8 @@ def test_exp000_is_the_paper_s_run() -> None:
         determinism_check="none",
     )
     step = cfg.step
-    assert (step.gradient_clip_norm, step.dtype_autocast) == (1.0, torch.bfloat16)
+    assert step.clip == GlobalNormClip.Config(max_norm=1.0, foreach=None)
+    assert step.dtype_autocast == torch.bfloat16
     assert cfg.copy_tree().finalize().step.pad_label == cfg.dataset.pad_id == 65_509
     assert step.lr_schedule == Trapezoid.Config()
     optimizer = step.optimizer

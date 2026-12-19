@@ -6,7 +6,6 @@ import torch
 
 from priml.optimizers import (
     apply_lr_scale,
-    clip_grad_norm,
     lr_scale,
     remember_initial_lrs,
     step_optimizers,
@@ -65,26 +64,6 @@ def test_step_and_zero_multiple_optimizers() -> None:
     torch.testing.assert_close(param_b, torch.tensor([1.8]))
     assert param_a.grad is None
     assert param_b.grad is None
-
-
-def test_clip_grad_norm_can_be_disabled() -> None:
-    param = torch.nn.Parameter(torch.tensor([1.0]))
-    param.grad = torch.tensor([2.0])
-
-    grad_norm = clip_grad_norm([param], None)
-
-    assert grad_norm is None
-    torch.testing.assert_close(param.grad, torch.tensor([2.0]))
-
-
-def test_clip_grad_norm_returns_norm() -> None:
-    param = torch.nn.Parameter(torch.tensor([1.0]))
-    param.grad = torch.tensor([2.0])
-
-    grad_norm = clip_grad_norm([param], 1.0)
-
-    assert grad_norm is not None
-    torch.testing.assert_close(grad_norm, torch.tensor(2.0))
 
 
 if __name__ == "__main__":

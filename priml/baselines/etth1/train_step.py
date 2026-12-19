@@ -6,8 +6,6 @@ from collections.abc import Callable
 from dataclasses import field
 from typing import TYPE_CHECKING, NotRequired, Self, cast, override
 
-import math
-
 from configgle import Makeable, Makes, PartialConfig
 from torch import Tensor
 
@@ -18,6 +16,7 @@ from priml.baselines.etth1.model import DLinear
 from priml.loss.custom_types import LossOutput
 from priml.loss.simple_loss import SimpleLoss, mse
 from priml.train.ema import NoEMA
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.train_loop import TrainLoop
 from priml.train.train_step import TrainStep
 
@@ -66,7 +65,7 @@ class Etth1TrainStep(TrainStep):
         """Initialize with the reference DLinear Torch RNG stream."""
         unsupported = {
             "accumulate_grad_batches": config.accumulate_grad_batches != 1,
-            "gradient_clip_norm": config.gradient_clip_norm != math.inf,
+            "clip": config.clip != GlobalNormClip.Config(),
             "compile": config.compile is not None,
             "dtype_autocast": config.dtype_autocast is not None,
             "autocast_cache_enabled": config.autocast_cache_enabled,

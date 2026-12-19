@@ -35,6 +35,7 @@ from priml.testing.golden import PinnedDropout
 from priml.timer import CheckpointableStepTimer
 from priml.train.ema import EMA
 from priml.train.epoch_loop import EarlyStopping
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import NoParallel
 
 
@@ -466,7 +467,8 @@ def probe_recipe() -> WellboreFoldLoop.Config:
     config.step.dtype_autocast = None
     config.step.compile = None
     config.step.accumulate_grad_batches = 2
-    config.step.gradient_clip_norm = 0.2
+    clip = config.step.clip = GlobalNormClip.Config()
+    clip.max_norm = 0.2
     config.step.ema = EMA.Config()
     config.step.optimizer = CompositeOptimizer.Config(
         optimizers=[PartialConfig(torch.optim.AdamW, lr=0.002, weight_decay=0.02)],

@@ -79,6 +79,7 @@ from priml.optimizers.lr_schedule import RecursiveCosine
 from priml.runtime import SingleProcess, runtime_initialized
 from priml.train.budget import WallBudget
 from priml.train.epoch_loop import EarlyStopping, first_periodic_and_last
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.profiler import PhaseTimer
 
 
@@ -101,7 +102,7 @@ def test_flattened_fold_settings_retain_all_native_numerics() -> None:
         50,
     )
     assert actual.step.accumulate_grad_batches == 1
-    assert actual.step.gradient_clip_norm == 10
+    assert actual.step.clip == GlobalNormClip.Config(max_norm=10.0)
     assert actual.step.dtype_autocast is torch.bfloat16
     assert actual.eval_epochs == PartialConfig(first_periodic_and_last, every=5)
     assert actual.dataset.loader.seed == 11_008

@@ -21,6 +21,7 @@ from priml.baselines.wellbore_geology.train_step import WellboreTrainStep
 from priml.optimizers.composite import CompositeOptimizer
 from priml.testing.golden import mismatches
 from priml.train.ema import NoEMA
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import NoParallel
 
 
@@ -89,7 +90,8 @@ def test_update_order_and_final_partial_accumulation(
 def test_no_ema_cpu_precision_and_zero_clip_are_real_slots() -> None:
     config = probe_recipe().step
     config.ema = NoEMA.Config()
-    config.gradient_clip_norm = 0
+    clip = config.clip = GlobalNormClip.Config()
+    clip.max_norm = 0
     config.dtype_autocast = torch.bfloat16
     config.accumulate_grad_batches = 1
     step = config.make()
@@ -144,10 +146,8 @@ def test_unequal_microbatches_weight_each_sample_once() -> None:
     for parameter in reference.model.parameters():
         assert parameter.grad is not None
         parameter.grad.div_(5)
-    torch.nn.utils.clip_grad_norm_(
-        reference.model.parameters(),
-        config.gradient_clip_norm,
-    )
+    assert isinstance(config.clip, GlobalNormClip.Config)
+    torch.nn.utils.clip_grad_norm_(reference.model.parameters(), config.clip.max_norm)
     reference.apply_learning_rate()
     reference.optimizer.step()
     assert actual.global_step == 1
