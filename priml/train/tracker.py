@@ -24,7 +24,7 @@ from priml.train.custom_types import TrackerProtocol
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterator, Mapping
     from typing import Self
 
     from wandb.sdk.wandb_run import Run
@@ -605,6 +605,28 @@ def unwrap_tracker_config(
     return config.tracker
 
 
+def wandb_tracker_configs(
+    config: Makeable[TrackerProtocol] | None,
+) -> Iterator[WandbTracker.Config]:
+    """Yield every W&B tracker config in a tree of tracker lists and wrappers, in order.
+
+    Args:
+      config: Root of the tree; a wrapper is any config forwarding to one child
+        through its ``tracker`` field: ``AsyncTracker`` here, or a baseline's own.
+
+    Yields:
+      dashboard: Each ``WandbTracker.Config`` in the tree, depth first.
+
+    """
+    if isinstance(config, WandbTracker.Config):
+        yield config
+    elif isinstance(config, TrackerList.Config):
+        for child in config.trackers.values():
+            yield from wandb_tracker_configs(child)
+    elif isinstance(config, _ForwardingTrackerConfig):
+        yield from wandb_tracker_configs(config.tracker)
+
+
 def default_metrics_tracker(
     working_dir: Path | str = "/metrics.json",
 ) -> TrackerList.Config:
@@ -623,3 +645,10 @@ def default_metrics_tracker(
     tracker = TrackerList.Config()
     tracker.trackers = {"metrics": metrics}
     return tracker
+
+
+@runtime_checkable
+class _ForwardingTrackerConfig(Protocol):
+    """A tracker config forwarding to one child tracker config."""
+
+    tracker: Makeable[TrackerProtocol] | None

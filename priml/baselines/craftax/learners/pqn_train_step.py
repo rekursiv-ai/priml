@@ -74,7 +74,7 @@ from priml.timer import CheckpointableStepTimer
 from priml.train.checkpointer import Checkpointer
 from priml.train.custom_types import CheckpointerProtocol
 from priml.train.parallelism import NoParallel
-from priml.train.tracker import AsyncTracker, TrackerList, WandbTracker
+from priml.train.tracker import wandb_tracker_configs
 from priml.train.train_loop import TrainLoop
 
 
@@ -684,9 +684,8 @@ class CraftaxPQNTrainLoop(
     @override
     def finalize(self) -> Self:
         # Unnamed, W&B makes a name up, and a board of seeds cannot be told apart.
-        dashboard = _dashboard(self.tracker)
-        if dashboard is not None and not dashboard.name:
-            dashboard.name = self.experiment_name
+        for dashboard in wandb_tracker_configs(self.tracker):
+            dashboard.name = dashboard.name or self.experiment_name
         return super().finalize()
 
 
@@ -723,17 +722,3 @@ def _log_sums(env: TrainingEnv) -> np.ndarray:
     """Return every environment's episode-log fields as float64 ``[num_envs, LOG_FIELDS]``."""
     logs = np.ascontiguousarray(env.stats["log"])
     return logs.view(np.float32).reshape(len(logs), LOG_FIELDS).astype(np.float64)
-
-
-def _dashboard(tracker: object) -> WandbTracker.Config | None:
-    """Return the W&B tracker in a tree of tracker lists and async wrappers, if any."""
-    if isinstance(tracker, WandbTracker.Config):
-        return tracker
-    if isinstance(tracker, AsyncTracker.Config):
-        return _dashboard(tracker.tracker)
-    if isinstance(tracker, TrackerList.Config):
-        for member in tracker.trackers.values():
-            found = _dashboard(member)
-            if found is not None:
-                return found
-    return None

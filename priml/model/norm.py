@@ -77,6 +77,27 @@ class RMSNorm(nn.Module):
         return functional.rms_norm(input, self.normalized_shape, self.weight, self.eps)
 
 
+class QwenRMSNorm(RMSNorm):
+    """Preserve Qwen's float32 operation boundaries with Priml's RMS parameters."""
+
+    class Config(Makes["QwenRMSNorm"], RMSNorm.Config):
+        """The existing RMSNorm fields and parameter layout."""
+
+    @override
+    def forward(self, input: Tensor, **kwargs: object) -> Tensor:
+        del kwargs
+        if input.shape[-1:] != self.normalized_shape:
+            raise RuntimeError(
+                f"Input width {input.shape[-1]} differs from normalized_shape "
+                f"{self.normalized_shape}.",
+            )
+        value = input.float()
+        eps = torch.finfo(input.dtype).eps if self.eps is None else self.eps
+        inverse_rms = torch.rsqrt(value.pow(2).mean(dim=-1, keepdim=True) + eps)
+        normalized = (value * inverse_rms).to(input.dtype)
+        return normalized if self.weight is None else self.weight * normalized
+
+
 class CenteredRMSNorm(nn.Module):
     """RMSNorm with ``(1 + weight)`` scaling (weight initialized to zeros).
 

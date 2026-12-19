@@ -106,6 +106,7 @@ from priml.train.tracker import (
     TrackerList,
     WandbTracker,
     unwrap_tracker_config,
+    wandb_tracker_configs,
 )
 from priml.train.train_loop import TrainLoop
 
@@ -148,9 +149,8 @@ class CraftaxTrainLoop(
     @override
     def finalize(self) -> Self:
         # Unnamed, W&B makes a name up, and a board of seeds cannot be told apart.
-        dashboard = _dashboard(self.tracker)
-        if dashboard is not None and not dashboard.name:
-            dashboard.name = self.experiment_name
+        for dashboard in wandb_tracker_configs(self.tracker):
+            dashboard.name = dashboard.name or self.experiment_name
         if self.step.base_dir is None:
             self.step.base_dir = self.base_dir
         return super().finalize()
@@ -1410,17 +1410,3 @@ def exp_smoke() -> CraftaxTrainLoop:
     cfg.step.evaluation.num_episodes = 1
     cfg.tracker = FileTracker.Config()
     return cfg
-
-
-def _dashboard(tracker: object) -> WandbTracker.Config | None:
-    """Return the W&B tracker in a tree of tracker lists and async wrappers, if any."""
-    if isinstance(tracker, WandbTracker.Config):
-        return tracker
-    if isinstance(tracker, AsyncTracker.Config):
-        return _dashboard(tracker.tracker)
-    if isinstance(tracker, TrackerList.Config):
-        for member in tracker.trackers.values():
-            found = _dashboard(member)
-            if found is not None:
-                return found
-    return None
