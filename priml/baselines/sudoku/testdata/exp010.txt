@@ -184,7 +184,7 @@ SudokuTrainLoop(
         │       update_fn=None,
         │       buffer_update_fn=priml.train.ema.copy_buffers
         │   ),
-        │   gradient_clip_norm=1.0,
+        │   clip=GlobalNormClip.Config(max_norm=1.0, foreach=True),
         │   skip_step_on_nonfinite_grad=False,
         │   device_init='eager',
         │   dtype_autocast=torch.bfloat16,

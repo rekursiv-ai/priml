@@ -66,6 +66,7 @@ from priml.testing.golden import (
     stored,
 )
 from priml.train.ema import EMA
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import NoParallel
 
 
@@ -1734,7 +1735,8 @@ def test_pooled_step_rejects_two_ignored_label_owners() -> None:
 
 def test_a_finite_clip_norm_bounds_the_body_update() -> None:
     config = port_config("exp000")
-    config.gradient_clip_norm = 1e-3
+    clip = config.clip = GlobalNormClip.Config()
+    clip.max_norm = 1e-3
     torch.manual_seed(0)
     step = PortSubject.from_config(config).step
     clipped: list[Tensor] = []

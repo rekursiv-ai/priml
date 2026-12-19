@@ -35,6 +35,7 @@ from priml.model.sequential import Sequential
 from priml.model.special import Identity
 from priml.model.swiglu import SwiGLU
 from priml.train.ema import EMA
+from priml.train.grad_clip import GlobalNormClip
 
 
 if TYPE_CHECKING:
@@ -237,7 +238,8 @@ def test_training_honors_accumulation_clipping_ema_and_best_checkpoint() -> None
     cfg.validation_every = 2
     cfg.batch_size = 4
     cfg.step.accumulate_grad_batches = 2
-    cfg.step.gradient_clip_norm = 1e-5
+    clip = cfg.step.clip = GlobalNormClip.Config()
+    clip.max_norm = 1e-5
     cfg.step.ema = EMA.Config(decay=0.5)
     method = cfg.make()
     with (
@@ -248,13 +250,13 @@ def test_training_honors_accumulation_clipping_ema_and_best_checkpoint() -> None
         ) as train,
         mock.patch.object(
             torch.nn.utils,
-            "clip_grad_norm_",
-            wraps=torch.nn.utils.clip_grad_norm_,
-        ) as clip,
+            "clip_grads_with_norm_",
+            wraps=torch.nn.utils.clip_grads_with_norm_,
+        ) as rescale,
     ):
         fit = method.fit(windows, validation=windows, dynamics=data.dynamics)
     assert train.call_count == 6
-    assert clip.call_count == 3
+    assert rescale.call_count == 3
     assert fit["attempted_updates"] == 3
     assert fit["skipped_updates"] == 0
     assert method.step.global_step == fit["best_update"]

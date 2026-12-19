@@ -71,7 +71,7 @@ ClrsLoop.Config(
         │   activation_memoization=DefaultActivationStorage.Config(),
         │   compile=None,
         │   ema=NoEMA.Config(),
-        │   gradient_clip_norm=1.0,
+        │   clip=GlobalNormClip.Config(max_norm=1.0, foreach=True),
         │   skip_step_on_nonfinite_grad=False,
         │   device_init='eager',
         │   dtype_autocast=None,

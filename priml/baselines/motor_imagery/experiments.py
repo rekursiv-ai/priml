@@ -30,6 +30,7 @@ from priml.loss.simple_loss import SimpleLoss
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.lr_schedule import RecursiveCosine
 from priml.runtime import CudnnSingleProcess
+from priml.train.grad_clip import GlobalNormClip
 
 
 def exp000() -> MotorImageryCampaign.Config:
@@ -88,7 +89,8 @@ def exp000() -> MotorImageryCampaign.Config:
     schedule.T_max = 18
     schedule.eta_min = 1e-5
     validation.step.train_budget_epochs = validation.max_epochs
-    validation.step.gradient_clip_norm = 1.0
+    clip = validation.step.clip = GlobalNormClip.Config()
+    clip.max_norm = 1.0
     validation.step.compile = None
 
     # Copied before the validation-only slots below, so the ensemble loop

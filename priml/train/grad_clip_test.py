@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
+import math
+
 from torch import Tensor
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
@@ -19,7 +21,13 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from priml.train.grad_clip import clip_grad_norm_, total_grad_norm, total_param_norm
+from priml.testing.golden import tensor_bits_equal
+from priml.train.grad_clip import (
+    GlobalNormClip,
+    clip_grad_norm_,
+    total_grad_norm,
+    total_param_norm,
+)
 
 
 if TYPE_CHECKING:
@@ -190,6 +198,98 @@ def test_total_grad_norm_forwards_default_options(
     assert norm_type == 2.0
     assert error_if_nonfinite is False
     assert foreach is True
+
+
+def _random_grad_params(seed: int) -> list[torch.nn.Parameter]:
+    """Two CPU parameters of distinct shapes, carrying gradients with norm ~10."""
+    generator = torch.Generator().manual_seed(seed)
+    params: list[torch.nn.Parameter] = []
+    for shape in ((2, 3), (4,)):
+        param = torch.nn.Parameter(torch.zeros(shape))
+        param.grad = 3 * torch.randn(shape, generator=generator)
+        params.append(param)
+    return params
+
+
+@pytest.mark.parametrize("foreach", [True, None])
+def test_global_norm_clip_is_bitwise_torch_clip_grad_norm(foreach: bool | None) -> None:
+    """A finite ceiling reproduces ``torch.nn.utils.clip_grad_norm_`` exactly."""
+    config = GlobalNormClip.Config()
+    config.max_norm = 1.5
+    config.foreach = foreach
+    clip = config.make()
+    actual = _random_grad_params(seed=7)
+    expected = _random_grad_params(seed=7)
+
+    norm = clip(actual)
+    expected_norm = torch.nn.utils.clip_grad_norm_(expected, 1.5, foreach=foreach)
+
+    assert tensor_bits_equal(norm, expected_norm)
+    assert float(norm) > 1.5
+    for got, want in zip(actual, expected, strict=True):
+        assert got.grad is not None
+        assert want.grad is not None
+        assert tensor_bits_equal(got.grad, want.grad)
+
+
+def test_infinite_global_norm_clip_measures_without_clipping() -> None:
+    """The default ceiling reports the pre-clip norm and leaves gradients alone."""
+    clip = GlobalNormClip.Config().make()
+    params = _random_grad_params(seed=3)
+    before = [p.grad.clone() for p in params if p.grad is not None]
+
+    norm = clip(params)
+
+    assert tensor_bits_equal(norm, total_grad_norm(params))
+    after = [p.grad for p in params if p.grad is not None]
+    assert all(tensor_bits_equal(a, b) for a, b in zip(after, before, strict=True))
+
+
+def test_zero_ceiling_zeroes_every_gradient() -> None:
+    config = GlobalNormClip.Config()
+    config.max_norm = 0.0
+    params = _random_grad_params(seed=5)
+
+    norm = config.make()(params)
+
+    assert float(norm) > 0
+    assert all(p.grad is not None and not p.grad.any() for p in params)
+
+
+@pytest.mark.parametrize("max_norm", [-1.0, math.nan])
+def test_global_norm_clip_rejects_a_negative_or_nan_ceiling(max_norm: float) -> None:
+    config = GlobalNormClip.Config()
+    config.max_norm = max_norm
+    with pytest.raises(ValueError, match="max_norm must be nonnegative"):
+        config.make()
+
+
+@pytest.mark.parametrize("max_norm", [1.0, math.inf])
+def test_global_norm_clip_forwards_foreach(
+    monkeypatch: pytest.MonkeyPatch,
+    max_norm: float,
+) -> None:
+    """``foreach=None`` reaches torch on both paths, so MPS can run either one."""
+    seen: list[bool | None] = []
+
+    def get_total_norm(
+        grads: list[Tensor],
+        norm_type: float,
+        error_if_nonfinite: bool,
+        foreach: bool | None,
+    ) -> Tensor:
+        del grads, norm_type, error_if_nonfinite
+        seen.append(foreach)
+        return torch.tensor(5.0)
+
+    monkeypatch.setattr(torch.nn.utils, "get_total_norm", get_total_norm)
+    config = GlobalNormClip.Config()
+    config.max_norm = max_norm
+    config.foreach = None
+
+    config.make()(_random_grad_params(seed=1))
+
+    assert seen == [None]
 
 
 @pytest.fixture

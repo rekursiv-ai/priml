@@ -40,6 +40,7 @@ from priml.optimizers.fused_adamw import FusedAdamW
 from priml.testing.bfb import assert_bfb_against_golden
 from priml.testing.devices import DeviceOnly
 from priml.testing.golden import assert_pprint_golden
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import NoParallel
 
 
@@ -424,7 +425,10 @@ def test_ngram_updates_clip_both_parameter_gradients_and_persistent_sinks(
     limit: float,
 ) -> None:
     """The update policy must not bypass the configured global gradient norm."""
-    step = _step(config=train_step.NgramTrainStep.Config(), gradient_clip_norm=limit)
+    step = _step(
+        config=train_step.NgramTrainStep.Config(),
+        clip=GlobalNormClip.Config(max_norm=limit) if math.isfinite(limit) else None,
+    )
     assert isinstance(step, train_step.NgramTrainStep)
     parameters = list(step.model.parameters())
     optimizer = BiasCorrectedRMSProp.Config().make()(parameters)
@@ -532,9 +536,7 @@ def test_checkpoint_refuses_a_partial_token_batch() -> None:
         ("rows_per_pass", -1),
         ("tokens_per_optimizer_step", 0),
         ("tokens_per_optimizer_step", -1),
-        ("gradient_clip_norm", -1.0),
         ("divergence_threshold", 0.0),
-        ("gradient_clip_norm", float("nan")),
         ("divergence_threshold", float("nan")),
         ("momentum_start", 1.0),
         ("momentum_end", 1.5),
@@ -965,9 +967,9 @@ def test_no_pending_divergence_and_gradient_clipping_paths() -> None:
     step._model = torch.nn.Linear(2, 3)
     step._pending_worst = None
     step._assert_not_diverged()
-    step.config.gradient_clip_norm = float("inf")
+    step.clip = None
     assert step._clip_gradients() == {}
-    step.config.gradient_clip_norm = 1.0
+    step.clip = GlobalNormClip.Config(max_norm=1.0).make()
     parameter = next(step.model.parameters())
     parameter.grad = torch.ones_like(parameter)
     result = step._clip_gradients()
@@ -1191,11 +1193,6 @@ def test_bounded_cross_entropy_masks_ignored_targets_and_has_gradients() -> None
             "tokens_per_optimizer_step",
             0,
             "tokens_per_optimizer_step must be at least 1; got 0.",
-        ),
-        (
-            "gradient_clip_norm",
-            0.0,
-            "gradient_clip_norm must be positive; got 0.0. Infinite disables it.",
         ),
         (
             "divergence_threshold",

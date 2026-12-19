@@ -22,6 +22,7 @@ from priml.baselines.clrs.samplers import (
 )
 from priml.baselines.clrs.specs import CATEGORIES, Type
 from priml.baselines.clrs.train_step import ClrsTrainStep
+from priml.train.grad_clip import GlobalNormClip
 
 
 if TYPE_CHECKING:
@@ -62,7 +63,8 @@ def test_the_recipe_is_adam_at_one_thousandth_clipped_at_norm_one() -> None:
     assert isinstance(step.optimizer, torch.optim.Adam)
     (group,) = step.optimizer.param_groups
     assert (group["lr"], group["betas"], group["eps"]) == (1e-3, (0.9, 0.999), 1e-8)
-    assert step.gradient_clip_norm == 1.0
+    assert isinstance(step.clip, GlobalNormClip)
+    assert step.clip.max_norm == 1.0
 
 
 def test_an_update_returns_its_loss_and_moves_the_weights() -> None:

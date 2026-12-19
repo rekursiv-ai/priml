@@ -20,8 +20,6 @@ from dataclasses import field
 from pathlib import Path
 from typing import TYPE_CHECKING, cast, override
 
-import math
-
 from configgle import Makeable, Makes, PartialConfig
 from torch import Tensor, nn
 from torch.nn import functional
@@ -34,6 +32,7 @@ from priml.math.custom_types import TensorFn
 from priml.math.schedules import Schedule, cosine
 from priml.math.stats import PcaDecompose, pca_eigh
 from priml.optimizers import CompositeOptimizer, apply_lr_scale
+from priml.train.custom_types import GradientClipProtocol
 from priml.train.train_step import TrainStep
 
 
@@ -73,6 +72,9 @@ class Cifar10TrainStep(TrainStep):
             ),
         )
         """Builds the optimizer from the model."""
+
+        clip: Makeable[GradientClipProtocol] | None = None
+        """Clips the gradients before each update; ``None`` skips the norm too."""
 
         # ---- This recipe's own. ----
 
@@ -165,13 +167,10 @@ class Cifar10TrainStep(TrainStep):
 
         # Not the inherited ``step``: the rate is scaled from a schedule this
         # recipe owns (a step-indexed warmup the snapshots freeze), the clip is
-        # unconditional there and gated here, and the counters advance on the
-        # step timer either way.
-        if math.isfinite(self.config.gradient_clip_norm):
-            nn.utils.clip_grad_norm_(
-                self.model.parameters(),
-                self.config.gradient_clip_norm,
-            )
+        # measured there whatever the slot holds and skipped here when it is
+        # empty, and the counters advance on the step timer either way.
+        if self.clip is not None:
+            self.clip(self.model.parameters())
         with self.timer_step:
             self._apply_schedule()
             self.optimizer.step()

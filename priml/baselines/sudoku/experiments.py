@@ -70,6 +70,7 @@ from priml.optimizers.parameter_filter import complement, excluding, with_ndim
 from priml.runtime import SingleProcess
 from priml.train.checkpointer import Checkpointer
 from priml.train.ema import EMA
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.tracker import FileTracker
 
 
@@ -151,7 +152,8 @@ def exp000() -> SudokuTrainLoop:
         with_ndim(on_muon, 3),
     ]
     optimizer.drop_empty = True
-    step.gradient_clip_norm = 1.0
+    clip = step.clip = GlobalNormClip.Config()
+    clip.max_norm = 1.0
     token_loss = step.token_loss = PartialConfig(token_cross_entropy)
     token_loss.label_smoothing = 0.2
     ema = step.ema = EMA.Config()

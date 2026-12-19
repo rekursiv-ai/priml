@@ -107,7 +107,7 @@ RecurrentDepthLoop.Config(
         │       mode='max-autotune-no-cudagraphs'
         │   ),
         │   ema=NoEMA.Config(),
-        │   gradient_clip_norm=1.0,
+        │   clip=GlobalNormClip.Config(max_norm=1.0, foreach=None),
         │   skip_step_on_nonfinite_grad=False,
         │   device_init='eager',
         │   dtype_autocast=torch.bfloat16,

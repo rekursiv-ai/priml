@@ -21,6 +21,7 @@ from priml.baselines.mlsbench.opt.gradient_compression.train_step import (
     CompressedTrainStep,
     warmup_cosine,
 )
+from priml.train.grad_clip import GlobalNormClip
 
 
 if TYPE_CHECKING:
@@ -99,8 +100,9 @@ def test_a_stateless_compressor_checkpoints_nothing() -> None:
 
 def test_settings_the_bare_update_bypasses_are_refused() -> None:
     cfg = config()
-    cfg.gradient_clip_norm = 1.0
-    with pytest.raises(ValueError, match="gradient_clip_norm"):
+    clip = cfg.clip = GlobalNormClip.Config()
+    clip.max_norm = 1.0
+    with pytest.raises(ValueError, match="clip"):
         cfg.make()
 
 

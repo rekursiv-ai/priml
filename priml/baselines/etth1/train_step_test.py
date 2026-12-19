@@ -24,6 +24,7 @@ from priml.baselines.etth1.train_step import Etth1TrainLoop
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import mismatches, read_tensors
 from priml.train.ema import EMA
+from priml.train.grad_clip import GlobalNormClip
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -72,7 +73,7 @@ def test_eval_does_not_change_weights_and_uses_mse() -> None:
     ("name", "value"),
     [
         ("accumulate_grad_batches", 3),
-        ("gradient_clip_norm", 1e-12),
+        ("clip", GlobalNormClip.Config(max_norm=1e-12)),
         ("compile", PartialConfig(torch.compile)),
         ("dtype_autocast", torch.bfloat16),
         ("autocast_cache_enabled", True),

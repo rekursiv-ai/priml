@@ -28,6 +28,7 @@ from priml.baselines.mlsbench.dl.vision.train_step_test import (
     batch,
     tiny_config,
 )
+from priml.train.grad_clip import GlobalNormClip
 
 
 if TYPE_CHECKING:
@@ -96,8 +97,9 @@ def test_the_term_is_added_to_the_loss_and_sees_the_batch() -> None:
 
 def test_settings_the_bare_update_bypasses_are_refused() -> None:
     cfg = config()
-    cfg.gradient_clip_norm = 1.0
-    with pytest.raises(ValueError, match="gradient_clip_norm"):
+    clip = cfg.clip = GlobalNormClip.Config()
+    clip.max_norm = 1.0
+    with pytest.raises(ValueError, match="clip"):
         cfg.make()
 
 

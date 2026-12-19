@@ -216,7 +216,7 @@ def test_published_charm_recipe_is_explicit_and_io_free(
         config.step.optimizer_lr_policy
         is apply_direct_schedule_to_body_and_sparse_optimizer_lrs
     )
-    assert config.step.gradient_clip_norm == float("inf")
+    assert config.step.clip is None
     assert config.step.dtype_autocast is None
     assert config.step.compile is None
     assert config.step.total_train_steps == (

@@ -17,8 +17,9 @@ from priml.baselines.speedrundit.optimizers import speedrundit_optimizer
 from priml.custom_types import TakesClosure
 from priml.model.ae.latent_norm import LatentNormalizer
 from priml.model.dinov2 import DinoV2Teacher
-from priml.train.custom_types import EMAProtocol
+from priml.train.custom_types import EMAProtocol, GradientClipProtocol
 from priml.train.ema import EMA
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.train_step import TrainStep, _assert_uniform_microbatch_count
 
 
@@ -65,8 +66,10 @@ class SpeedrunTrainStep(TrainStep):
         composable distributed model.
         """
 
-        gradient_clip_norm: float = 1.0
-        """Global gradient norm clipping threshold."""
+        clip: Makeable[GradientClipProtocol] | None = field(
+            default_factory=lambda: GlobalNormClip.Config(max_norm=1.0),
+        )
+        """Clips the global gradient norm at 1."""
 
         latent_norm: Makeable[LatentNormalizer] | None = None
         """Maps decoded raw latents into diffusion space.

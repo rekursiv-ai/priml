@@ -12,8 +12,6 @@ from collections.abc import Callable
 from dataclasses import field
 from typing import TYPE_CHECKING, override
 
-import math
-
 from configgle import Makeable, Makes, Makes2
 from torch import Tensor
 from treekle import from_plain
@@ -35,7 +33,6 @@ from priml.model.grid_solver import GridConfig, GridSolver
 from priml.model.prefix import PrefixConfig, SparsePuzzleEmbedding
 from priml.model.recurrence import DeepRecurrence, RecurrenceConfig
 from priml.optimizers import AdamATan2, SignSGD, apply_lr_scale, learning_rate, lr_scale
-from priml.train.grad_clip import clip_grad_norm_
 
 
 if TYPE_CHECKING:
@@ -273,11 +270,8 @@ class ArcTrainStep(SudokuTrainStep):
         )
         self._advance_feedback(output.logits, metrics)
         loss.backward()
-        if math.isfinite(self.config.gradient_clip_norm):
-            self.last_grad_norm = clip_grad_norm_(
-                self.model.parameters(),
-                self.config.gradient_clip_norm,
-            )
+        if self.clip is not None:
+            self.last_grad_norm = self.clip(self.model.parameters())
             metrics["grad_norm"] = self.last_grad_norm.detach()
         with self.timer_step:
             scale = lr_scale(

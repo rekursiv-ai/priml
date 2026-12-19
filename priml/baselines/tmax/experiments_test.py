@@ -20,6 +20,7 @@ from priml.runtime import MultiProcess, SingleProcess
 from priml.testing.golden import assert_pprint_golden
 from priml.train.activation import SelectiveActivationCheckpointing
 from priml.train.checkpointer import Checkpointer
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import FullySharded, NoParallel
 
 
@@ -135,7 +136,7 @@ def test_exp000_names_the_artifact_backed_cluster_recipe() -> None:
     assert config.max_epochs == 1
     assert config.step.train_budget_steps == 500
     assert config.dataset.runner.num_updates == 500
-    assert config.step.gradient_clip_norm == 1.0
+    assert config.step.clip == GlobalNormClip.Config(max_norm=1.0)
     # The cluster recipe limits memory with recomputation and chunked scoring.
     assert config.step.head_chunk_size == 2_048
     assert config.step.fp32_head is True

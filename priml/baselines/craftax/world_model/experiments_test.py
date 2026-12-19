@@ -80,6 +80,7 @@ from priml.runtime import MultiProcess, SingleProcess
 from priml.testing.golden import assert_pprint_golden
 from priml.train.activation import DefaultActivationStorage
 from priml.train.custom_types import TrainStepOutput
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import DataParallel, NoParallel
 from priml.train.tracker import AsyncTracker, FileTracker, TrackerList, WandbTracker
 
@@ -199,7 +200,7 @@ def test_exp000_pins_the_plan_recipe() -> None:
     assert cfg.max_steps == cfg.step.train_budget_steps
     decisions = cfg.max_steps * 8 * cfg.dataset.t_g // 2
     assert 49_000_000 < decisions <= 50_000_000
-    assert cfg.step.gradient_clip_norm == 1.0
+    assert cfg.step.clip == GlobalNormClip.Config(max_norm=1.0)
     assert cfg.step.dtype_autocast is torch.bfloat16
     model = cfg.step.model
     assert isinstance(model, WorldModel.Config)

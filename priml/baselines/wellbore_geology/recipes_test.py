@@ -24,6 +24,7 @@ from priml.baselines.wellbore_geology.recipes import (
 from priml.baselines.wellbore_geology.testing import ProbeModel
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.lr_schedule import RecursiveCosine
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.train_loop import TrainLoop
 from priml.train.train_step import TrainStep
 
@@ -114,7 +115,7 @@ def test_family_owns_printable_shared_training_slots() -> None:
     assert isinstance(family.training.step, TrainStep.Config)
     assert isinstance(family.training.step.optimizer, CompositeOptimizer.Config)
     assert family.training.step.accumulate_grad_batches == 1
-    assert family.training.step.gradient_clip_norm == 10
+    assert family.training.step.clip == GlobalNormClip.Config(max_norm=10.0)
     assert family.training.step.dtype_autocast is torch.bfloat16
     assert family.training.max_epochs == 200
 

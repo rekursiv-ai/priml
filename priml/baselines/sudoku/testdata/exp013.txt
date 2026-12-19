@@ -41,7 +41,7 @@ FittedSieve.Config(
         │       learning_rate=0.0003,
         │       learning_rate_min=3e-05,
         │       weight_decay=0.01,
-        │       gradient_clip_norm=1.0,
+        │       clip=GlobalNormClip.Config(max_norm=1.0, foreach=True),
         │       dtype_autocast=torch.bfloat16,
         │       device='cuda'
         │   ),
@@ -84,7 +84,7 @@ FittedSieve.Config(
         │       learning_rate=0.0003,
         │       learning_rate_min=3e-05,
         │       weight_decay=0.01,
-        │       gradient_clip_norm=1.0,
+        │       clip=GlobalNormClip.Config(max_norm=1.0, foreach=True),
         │       dtype_autocast=torch.bfloat16,
         │       device='cuda'
         │   ),
@@ -127,7 +127,7 @@ FittedSieve.Config(
         │       learning_rate=0.0003,
         │       learning_rate_min=3e-05,
         │       weight_decay=0.01,
-        │       gradient_clip_norm=1.0,
+        │       clip=GlobalNormClip.Config(max_norm=1.0, foreach=True),
         │       dtype_autocast=torch.bfloat16,
         │       device='cuda'
         │   )

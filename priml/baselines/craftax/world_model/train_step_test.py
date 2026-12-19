@@ -44,6 +44,7 @@ from priml.optimizers import CompositeOptimizer, FusedAdamW, Muon
 from priml.optimizers.muon import adjust_lr_match_rms_adamw
 from priml.testing.devices import DeviceOnly
 from priml.train.custom_types import TrainStepOutput
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import NoParallel
 
 
@@ -221,7 +222,7 @@ def test_training_lowers_the_loss_and_reports_nanochat_series(
         "total_training_flops",
         "total_training_time",
     }
-    assert step.gradient_clip_norm == 1.0
+    assert step.config.clip == GlobalNormClip.Config(max_norm=1.0)
     progress = (updates - 1) / step.config.train_budget_steps
     assert metrics["lrm"] == pytest.approx(wsd(progress, warmup=0.1, decay=0.1))
     flops = cost(config.model, batch["media"])["flops", "matmul"].sum()
@@ -337,16 +338,25 @@ def test_total_training_time_excludes_the_first_update() -> None:
 
 def test_clip_fraction_is_the_share_of_clipped_updates() -> None:
     step = _step_config().make()
+    clip = step.clip
+    assert isinstance(clip, GlobalNormClip)
     batches = _batches()
     fractions: list[float] = []
     for ceiling in (1e9, 1e-9, 1e-9):
-        step.gradient_clip_norm = ceiling
+        clip.max_norm = ceiling
         metrics = _metrics(step.train_step(**next(batches)))
         fractions.append(float(metrics["clip_fraction"]))
     assert fractions == pytest.approx([0.0, 1 / 2, 2 / 3])
     step.last_grad_norm = torch.tensor(2.0)
-    step.gradient_clip_norm = 2.0
+    clip.max_norm = 2.0
     assert float(step._update_metrics()["clip_fraction"]) == pytest.approx(2 / 3)
+
+
+def test_a_clip_without_a_ceiling_is_refused() -> None:
+    config = _step_config()
+    config.clip = None
+    with pytest.raises(TypeError, match=r"clip must be a GlobalNormClip\.Config"):
+        config.make()
 
 
 def test_lrm_is_the_schedule_multiplier_of_a_one_group_optimizer() -> None:

@@ -263,7 +263,7 @@ def test_evaluation_reads_the_shadow_only_past_the_warmup_boundary() -> None:
 
 def test_an_unclipped_step_still_reports_the_gradient_norm(tmp_path: Path) -> None:
     config = port_config("exp000", tmp_path)
-    config.step.gradient_clip_norm = float("inf")
+    config.step.clip = None
     write_dataset(tmp_path / "data")
     loop = config.make()
     metrics = loop.step.train_step(**loop._get_next_batch()).get("metrics", {})

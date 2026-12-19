@@ -36,6 +36,7 @@ from priml.paths import resolve_working_dir
 from priml.runtime import SingleProcess
 from priml.testing.golden import assert_pprint_golden
 from priml.train.checkpointer import Checkpointer
+from priml.train.grad_clip import GlobalNormClip
 
 
 if TYPE_CHECKING:
@@ -74,7 +75,7 @@ def test_exp000_is_train_shakespeare_char() -> None:
     rate = cfg.step.lr_schedule
     assert isinstance(rate, NanoGptRate.Config)
     assert (rate.warmup_steps, rate.decay_steps, rate.min_lr) == (100, 5000, 1e-4)
-    assert cfg.step.gradient_clip_norm == 1.0
+    assert cfg.step.clip == GlobalNormClip.Config(max_norm=1.0)
     assert cfg.step.dtype_autocast == torch.bfloat16
     runtime = cfg.runtime
     assert isinstance(runtime, SingleProcess.Config)

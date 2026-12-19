@@ -192,7 +192,7 @@ Reproduction.Config(
         │   │       update_fn=None,
         │   │       buffer_update_fn=priml.train.ema.copy_buffers
         │   │   ),
-        │   │   gradient_clip_norm=1.0,
+        │   │   clip=GlobalNormClip.Config(max_norm=1.0, foreach=True),
         │   │   skip_step_on_nonfinite_grad=False,
         │   │   device_init='eager',
         │   │   dtype_autocast=torch.bfloat16,
@@ -485,7 +485,7 @@ Reproduction.Config(
             learning_rate=0.0003,
             learning_rate_min=3e-05,
             weight_decay=0.01,
-            gradient_clip_norm=1.0,
+            clip=GlobalNormClip.Config(max_norm=1.0, foreach=True),
             dtype_autocast=torch.bfloat16,
             device='cuda'
         ),

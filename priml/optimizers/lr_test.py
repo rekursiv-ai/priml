@@ -11,7 +11,6 @@ import torch
 from priml.optimizers.lr import (
     apply_lr_scale,
     apply_lr_schedule,
-    clip_grad_norm,
     cosine_warmup_lr,
     learning_rate,
     lr_scale,
@@ -101,14 +100,11 @@ def test_learning_rate_rejects_a_non_numeric_group_value() -> None:
         learning_rate(optimizer)
 
 
-def test_optimizer_helpers_step_zero_and_clip_gradients() -> None:
+def test_optimizer_helpers_step_and_zero_gradients() -> None:
     parameter = nn.Parameter(torch.tensor([3.0, 4.0]))
     optimizer = torch.optim.SGD([parameter], lr=0.1)
-    parameter.grad = torch.tensor([3.0, 4.0])
+    parameter.grad = torch.tensor([1.5, 2.0])
 
-    assert clip_grad_norm([parameter], None) is None
-    assert clip_grad_norm([parameter], 2.5) == pytest.approx(5.0)
-    assert torch.linalg.vector_norm(parameter.grad) == pytest.approx(2.5)
     step_optimizers([optimizer])
     assert torch.allclose(parameter, torch.tensor([2.85, 3.8]))
     zero_optimizers([optimizer])

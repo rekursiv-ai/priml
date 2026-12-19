@@ -37,7 +37,7 @@ UNSUPPORTED: Final = (
     "accumulate_grad_batches",
     "lr_schedule",
     "ema",
-    "gradient_clip_norm",
+    "clip",
     "skip_step_on_nonfinite_grad",
 )
 """Inherited settings the base applies in ``step``, which this update bypasses."""

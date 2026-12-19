@@ -30,6 +30,7 @@ from priml.model.sequential import Sequential
 from priml.model.swiglu import SwiGLU
 from priml.testing.devices import fake_accelerator
 from priml.testing.golden import assert_pprint_golden
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.train_step import TrainStep
 
 
@@ -217,7 +218,8 @@ def test_network_uses_common_updates_and_restores_the_selected_full_state(
 ) -> None:
     cfg = _neural_config()
     cfg.step.accumulate_grad_batches = accumulate
-    cfg.step.gradient_clip_norm = 0.1
+    clip = cfg.step.clip = GlobalNormClip.Config()
+    clip.max_norm = 0.1
     method = cfg.make()
     train = _windows()
     report = method.fit(

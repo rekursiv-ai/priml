@@ -41,6 +41,7 @@ from priml.optimizers.newton import Newton
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import PinnedRandom, assert_tensor_golden_part
 from priml.timer import CheckpointableStepTimer
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.train_step import TrainStep
 
 
@@ -124,7 +125,8 @@ def test_step_honors_compiler_and_forward_evaluation_timers() -> None:
 def test_step_honors_configured_clipping() -> None:
     cfg = RecordingStep.Config()
     cfg.update(linear_step_config())
-    cfg.gradient_clip_norm = 1e-20
+    clip = cfg.clip = GlobalNormClip.Config()
+    clip.max_norm = 1e-20
     step = cfg.make()
     step.train_step(media=torch.ones(2, 3), label=torch.tensor([0, 1]))
     assert all(parameter.grad is None for parameter in step.model.parameters())
@@ -182,7 +184,7 @@ def test_schedule_clock_is_the_bound_epoch_timer() -> None:
 
 def test_shared_update_does_not_clip_when_disabled_and_the_norm_overflows() -> None:
     cfg = linear_step_config()
-    cfg.gradient_clip_norm = float("inf")
+    cfg.clip = GlobalNormClip.Config()
     cfg.optimizer = PartialConfig(torch.optim.SGD, lr=0.1)
     step = cfg.make()
     before = [parameter.detach().clone() for parameter in step.model.parameters()]
@@ -535,7 +537,7 @@ def _large_linear_loss(logits: Tensor, **batch: object) -> LossOutput:
 def test_disabled_clipping_keeps_large_finite_gradients_unchanged() -> None:
     config = RecordingStep.Config()
     config.update(linear_step_config())
-    config.gradient_clip_norm = float("inf")
+    config.clip = GlobalNormClip.Config()
     config.loss = PartialConfig(_large_linear_loss)
     config.optimizer = PartialConfig(torch.optim.SGD, lr=0.1)
     step = config.make()

@@ -40,8 +40,6 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, NamedTuple, NotRequired, Self, cast, override
 
-import math
-
 from configgle import Fig, Makeable, Makes, PartialConfig
 from torch import Tensor, nn
 
@@ -54,8 +52,9 @@ from priml.baselines.sudoku.routing import Routing, SingleChain
 from priml.optimizers import SignSGD, apply_lr_scale, learning_rate, lr_scale
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.muon import Muon
+from priml.train.custom_types import GradientClipProtocol
 from priml.train.ema import EMA
-from priml.train.grad_clip import clip_grad_norm_, total_grad_norm
+from priml.train.grad_clip import total_grad_norm
 from priml.train.train_step import TrainStep
 
 
@@ -151,8 +150,13 @@ class RoutedActTrainStep(TrainStep):
         lr_min_ratio: float = 0.0
         """Cosine floor as a fraction of each base rate."""
 
+        clip: Makeable[GradientClipProtocol] | None = None
+        """Clips the body's gradients before each update; ``None`` measures
+        them only at the logging interval."""
+
         grad_clip_foreach: bool | None = True
-        """Fused norm kernels; ``None`` or ``False`` on MPS, which has none."""
+        """Fused kernels of the logged norm when ``clip`` is empty; a clip
+        carries its own. ``None`` or ``False`` on MPS, which has none."""
 
         emulate_precision_casts: bool = True
         """Keep evaluation compiled, with Inductor emulating autocast's casts.
@@ -629,12 +633,8 @@ class RoutedActTrainStep(TrainStep):
             step == 1 or step % config.norm_log_interval == 0
         )
         grad_norm: Tensor | None = None
-        if math.isfinite(config.gradient_clip_norm):
-            grad_norm = clip_grad_norm_(
-                self._body_params,
-                config.gradient_clip_norm,
-                foreach=config.grad_clip_foreach,
-            )
+        if self.clip is not None:
+            grad_norm = self.clip(self._body_params)
         elif log_norms:
             grad_norm = total_grad_norm(
                 self._body_params,

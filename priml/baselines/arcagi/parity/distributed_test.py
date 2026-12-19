@@ -40,6 +40,7 @@ from priml.model.grid_embedding import GridEmbedding
 from priml.runtime import MultiProcess
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import joined, mismatches, put_steps
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import DataParallel, NoParallel
 
 
@@ -270,7 +271,9 @@ class GeometrySubject(PortSubject):
 def port_training_config(*, clip: float, fault: Fault) -> ArcTrainStep.Config:
     """Return the port's two-rank recipe, one mechanism removed under ``fault``."""
     candidate = training_config(4, torch.bfloat16)
-    candidate.gradient_clip_norm = clip
+    candidate.clip = (
+        GlobalNormClip.Config(max_norm=clip) if math.isfinite(clip) else None
+    )
     candidate.parallelism = ArcDataParallel.Config(gradient_as_bucket_view=True)
     if fault == "broadcast":
         candidate.parallelism = DataParallel.Config(gradient_as_bucket_view=True)
@@ -279,7 +282,7 @@ def port_training_config(*, clip: float, fault: Fault) -> ArcTrainStep.Config:
     elif fault == "sparse":
         candidate.sparse_optimizer.aggregate_distributed = False
     elif fault == "clipping":
-        candidate.gradient_clip_norm = math.inf
+        candidate.clip = None
     return candidate
 
 

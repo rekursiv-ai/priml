@@ -45,6 +45,7 @@ from priml.model.transformer.qwen3_5_weights import export_hf_state_dict
 from priml.testing.bfb import assert_bfb_against_golden
 from priml.testing.qwen3_5 import hf_config, native_qwen35_config
 from priml.train import parallelism
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import FullySharded, NoParallel
 
 
@@ -95,7 +96,7 @@ def _step() -> TMaxDPPOTrainStep:
     config.model = tiny_qwen35_config()
     config.parallelism = NoParallel.Config(device="cpu")
     config.dtype_autocast = None
-    config.gradient_clip_norm = float("inf")
+    config.clip = GlobalNormClip.Config()
     return config.make()
 
 

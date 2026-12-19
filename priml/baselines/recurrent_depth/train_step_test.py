@@ -149,6 +149,13 @@ def test_a_non_finite_gradient_skips_the_update() -> None:
     assert step.global_step == 2
 
 
+def test_an_empty_clip_is_refused_since_the_skip_reads_its_norm() -> None:
+    config = tiny_step()
+    config.clip = None
+    with pytest.raises(ValueError, match="clip must be set"):
+        config.make()
+
+
 def test_validation_scores_every_label_but_their_pad() -> None:
     config = tiny_step()
     config.pad_label = 2

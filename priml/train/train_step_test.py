@@ -29,12 +29,13 @@ from priml.optimizers.weight_programming import UpdateOutput, WeightProgramming
 from priml.testing.golden import tensor_bits_equal
 from priml.timer import CheckpointableStepTimer
 from priml.train.ema import EMA
+from priml.train.grad_clip import GlobalNormClip
 from priml.train.parallelism import NoParallel
 from priml.train.train_step import TrainStep, _assert_uniform_microbatch_count
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from torch.distributed.device_mesh import DeviceMesh
 
@@ -160,7 +161,6 @@ def test_disabled_clipping_preserves_finite_gradients_when_the_norm_overflows(
     config = TrainStep.Config(model=Linear.Config(3, 2, bias=True, dtype=dtype))
     config.compile = None
     config.optimizer = PartialConfig(torch.optim.SGD, lr=0.1)
-    config.gradient_clip_norm = math.inf
     config.skip_step_on_nonfinite_grad = False
     step = config.make()
     before = [parameter.detach().clone() for parameter in step.model.parameters()]
@@ -234,7 +234,8 @@ class _DeclinedStep(TrainStep):
 def test_declined_update_still_clips_zeros_and_counts_attempt() -> None:
     config = _DeclinedStep.Config(model=Linear.Config(3, 2))
     config.compile = None
-    config.gradient_clip_norm = 0.5
+    clip = config.clip = GlobalNormClip.Config()
+    clip.max_norm = 0.5
     config.ema = EMA.Config()
     step = config.make()
     before = {name: value.clone() for name, value in step.model.state_dict().items()}
@@ -255,7 +256,8 @@ def test_declined_update_still_clips_zeros_and_counts_attempt() -> None:
 def test_zero_gradient_clip_matches_native_adamw_update() -> None:
     config = TrainStep.Config(model=Linear.Config(3, 2))
     config.compile = None
-    config.gradient_clip_norm = 0
+    clip = config.clip = GlobalNormClip.Config()
+    clip.max_norm = 0
     config.optimizer = PartialConfig(torch.optim.AdamW, lr=0.002, weight_decay=0.03)
     step = config.make()
     model = step.model
@@ -940,21 +942,55 @@ def _linear_step(**overrides: object) -> TrainStep:
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
-        ("gradient_clip_norm", -1.0, "gradient_clip_norm must be nonnegative"),
-        ("gradient_clip_norm", math.nan, "gradient_clip_norm must be nonnegative"),
         ("accumulate_grad_batches", 0, "accumulate_grad_batches must be positive"),
         ("train_budget_steps", 0.0, "train_budget_steps must be positive"),
         ("train_budget_sec", -1.0, "train_budget_sec must be positive"),
         ("train_budget_epochs", math.nan, "train_budget_epochs must be positive"),
     ],
 )
-def test_construction_rejects_a_non_positive_budget_or_clip(
+def test_construction_rejects_a_non_positive_budget(
     field: str,
     value: float,
     message: str,
 ) -> None:
     with pytest.raises(ValueError, match=message):
         _linear_step(**{field: value})
+
+
+def test_construction_rejects_a_skip_with_no_norm_to_read() -> None:
+    with pytest.raises(ValueError, match="clip=None never measures"):
+        _linear_step(clip=None, skip_step_on_nonfinite_grad=True)
+
+
+def test_no_clip_leaves_gradients_and_measures_nothing() -> None:
+    step = _linear_step(clip=None, optimizer=PartialConfig(torch.optim.SGD, lr=0.1))
+    before = [parameter.detach().clone() for parameter in step.model.parameters()]
+    for parameter in step.model.parameters():
+        parameter.grad = torch.full_like(parameter, 1e3)
+
+    step.step()
+
+    assert step.last_grad_norm is None
+    for old, parameter in zip(before, step.model.parameters(), strict=True):
+        expected = old.add(torch.full_like(old, 1e3), alpha=-0.1)
+        assert tensor_bits_equal(parameter, expected)
+    assert step.global_step == 1
+
+
+def test_step_hands_the_model_parameters_to_the_clip_slot() -> None:
+    seen: list[list[Tensor]] = []
+
+    def record(parameters: Iterable[Tensor]) -> Tensor:
+        seen.append(list(parameters))
+        return torch.tensor(3.0)
+
+    step = _linear_step(clip=InlineConfig(lambda: record))
+
+    step.step()
+
+    assert [list(step.model.parameters())] == seen
+    assert step.last_grad_norm is not None
+    assert step.last_grad_norm.item() == 3.0
 
 
 def test_local_step_counts_this_process_only() -> None:
