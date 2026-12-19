@@ -11,12 +11,13 @@ import json
 import sys
 import tempfile
 
-from configgle import Fig, Makes
+from configgle import Fig, Makeable, Makes
 
 import pytest
 import torch
 
 from priml.train import tracker
+from priml.train.custom_types import TrackerProtocol
 from priml.train.tracker import (
     AsyncTracker,
     FileTracker,
@@ -27,6 +28,7 @@ from priml.train.tracker import (
     default_metrics_tracker,
     flush_tracker,
     unwrap_tracker_config,
+    wandb_tracker_configs,
 )
 
 
@@ -1205,6 +1207,33 @@ def test_unwrap_requires_a_child_beneath_the_wrapper() -> None:
     with pytest.raises(ValueError, match="requires a child tracker config") as exc_info:
         unwrap_tracker_config(AsyncTracker.Config())
     assert str(exc_info.value) == "AsyncTracker requires a child tracker config."
+
+
+class _Forwarding(_RecordingChild):
+    """A wrapper priml does not know, forwarding to one child tracker."""
+
+    class Config(Makes["_Forwarding"], _RecordingChild.Config):
+        tracker: Makeable[TrackerProtocol] | None = None
+        """Child tracker."""
+
+
+def test_wandb_tracker_configs_reach_through_lists_and_any_wrapper() -> None:
+    first = WandbTracker.Config(name="first")
+    second = WandbTracker.Config(name="second")
+    wrapper = _Forwarding.Config()
+    wrapper.tracker = AsyncTracker.Config(tracker=second)
+    config = TrackerList.Config()
+    config.trackers = {
+        "metrics": FileTracker.Config(),
+        "first": first,
+        "empty": _Forwarding.Config(),
+        "second": wrapper,
+    }
+    found = list(wandb_tracker_configs(config))
+    assert [dashboard.name for dashboard in found] == ["first", "second"]
+    assert found[0] is first
+    assert found[1] is second
+    assert list(wandb_tracker_configs(None)) == []
 
 
 def test_async_tracker_forwards_images_and_notes_to_the_child() -> None:

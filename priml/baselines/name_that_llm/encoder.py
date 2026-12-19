@@ -5,11 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import field
 from pathlib import Path
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, cast
 
 import gc
 
-from configgle import Fig, Makeable, Makes
+from configgle import Fig, Makeable
 from torch import Tensor
 from treekle import from_plain
 
@@ -21,7 +21,7 @@ from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaFused
 from priml.model.attention.rope import RoPE, rotate_activation_dtype
 from priml.model.custom_types import AttentionKernel, TensorModule
-from priml.model.norm import RMSNorm
+from priml.model.norm import QwenRMSNorm, RMSNorm
 from priml.model.sequential import Sequential
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
@@ -36,27 +36,6 @@ else:
     from wrapt import lazy_import
 
     tokenization_auto = lazy_import("transformers.models.auto.tokenization_auto")
-
-
-class QwenRMSNorm(RMSNorm):
-    """Preserve Qwen's float32 operation boundaries with Priml's RMS parameters."""
-
-    class Config(Makes["QwenRMSNorm"], RMSNorm.Config):
-        """The existing RMSNorm fields and parameter layout."""
-
-    @override
-    def forward(self, input: Tensor, **kwargs: object) -> Tensor:
-        del kwargs
-        if input.shape[-1:] != self.normalized_shape:
-            raise RuntimeError(
-                f"Input width {input.shape[-1]} differs from normalized_shape "
-                f"{self.normalized_shape}.",
-            )
-        value = input.float()
-        eps = torch.finfo(input.dtype).eps if self.eps is None else self.eps
-        inverse_rms = torch.rsqrt(value.pow(2).mean(dim=-1, keepdim=True) + eps)
-        normalized = (value * inverse_rms).to(input.dtype)
-        return normalized if self.weight is None else self.weight * normalized
 
 
 class FrozenQwen:

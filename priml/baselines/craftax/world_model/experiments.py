@@ -49,7 +49,6 @@ Launch on one 8-GPU node, or ``exp001`` on one GPU::
     uv --quiet run --frozen python -m priml priml.baselines.craftax.world_model.experiments.exp001
 """
 
-from collections.abc import Iterator
 from dataclasses import field
 from typing import Final, Self, override
 
@@ -84,7 +83,13 @@ from priml.optimizers import CompositeOptimizer, FusedAdamW
 from priml.runtime import MultiProcess, SingleProcess
 from priml.train.custom_types import TrackerProtocol
 from priml.train.parallelism import DataParallel, NoParallel
-from priml.train.tracker import AsyncTracker, FileTracker, TrackerList, WandbTracker
+from priml.train.tracker import (
+    AsyncTracker,
+    FileTracker,
+    TrackerList,
+    WandbTracker,
+    wandb_tracker_configs,
+)
 from priml.train.train_loop import TrainLoop
 
 
@@ -971,17 +976,6 @@ def _name_wandb_runs(config: TrainLoop.Config) -> None:
     name = config.experiment_name
     if config.seed is not None:
         name = f"{name}-s{config.seed}"
-    for tracker in _wandb_trackers(config.tracker):
+    for tracker in wandb_tracker_configs(config.tracker):
         tracker.name = tracker.name or name
         tracker.group = tracker.group or config.experiment_name
-
-
-def _wandb_trackers(tracker: object) -> Iterator[WandbTracker.Config]:
-    """Yield every W&B tracker config under ``tracker``."""
-    if isinstance(tracker, WandbTracker.Config):
-        yield tracker
-    elif isinstance(tracker, TrackerList.Config):
-        for child in tracker.trackers.values():
-            yield from _wandb_trackers(child)
-    elif isinstance(tracker, NanochatSeries.Config | AsyncTracker.Config):
-        yield from _wandb_trackers(tracker.tracker)

@@ -24,6 +24,7 @@ from priml.model.norm import (
     GroupNorm2d,
     LayerNorm,
     LayerNorm2d,
+    QwenRMSNorm,
     RMSNorm,
 )
 from priml.testing.bfb import assert_bfb_against_golden
@@ -83,6 +84,34 @@ def test_rmsnorm():
     x = torch.randn(2, 8, 64)
     assert m(x).shape == (2, 8, 64)
     assert cfg.channels_in == 64
+
+
+def test_qwen_rms_norm_traces_and_stays_on_its_input_device() -> None:
+    config = QwenRMSNorm.Config()
+    config.channels_in = 3
+    inputs = torch.randn(2, 4, 3, requires_grad=True)
+    module = config.make()
+    assert cost(config, inputs).params == sum(p.numel() for p in module.parameters())
+
+
+def test_unweighted_qwen_norm_keeps_dtype_and_dtype_default_epsilon() -> None:
+    config = QwenRMSNorm.Config()
+    config.channels_in = 5
+    config.eps = None
+    value = torch.ones(2, 3, 5, dtype=torch.float16)
+    actual = config.make()(value)
+    assert actual.dtype == torch.float16
+    expected = torch.rsqrt(torch.tensor(1 + torch.finfo(torch.float16).eps)).half()
+    assert torch.equal(actual, expected.expand_as(value))
+
+
+@pytest.mark.parametrize("affine", argvalues=[False, True])
+def test_qwen_norm_rejects_an_incorrect_normalized_width(affine: bool) -> None:
+    config = QwenRMSNorm.Config()
+    config.channels_in = 5
+    config.elementwise_affine = affine
+    with pytest.raises(RuntimeError, match="normalized_shape"):
+        config.make()(torch.ones(2, 3, 7))
 
 
 def test_layernorm():
