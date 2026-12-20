@@ -13,9 +13,9 @@ decisions a win's time map keeps (``sets.PROGRESS``). The record is first checke
 hash it carries (``replay.verify``), and the extraction's own replay against
 the last one, so a ghost is the trajectory capture played.
 
-A sleep is one decision: the capture's rules (``replay.archived_rules``, ``collapse_sleep``)
-play every tick of it in that decision's step. For each sleep the kernel also
-plays the step a tick at a time, on a copy of the world taken before it, by the
+A sleep is one decision: the capture's rules (the defaults but for
+``end_on_boss_defeat``, with ``collapse_sleep``) play every tick of it in that
+decision's step. For each sleep the kernel also plays the step a tick at a time, on a copy of the world taken before it, by the
 same game code with ``collapse_sleep`` off (a NOOP each tick while the player
 sleeps or rests, as the collapsed loop plays), and keeps every ``SLEEP_STRIDE``-th
 tick's creatures on the player's floor and the tiles of that floor and floor 0
@@ -228,7 +228,7 @@ def extract(
     if record.origin:
         raise ValueError(
             f"World seed {receipt.world_seed}: a ghost starts at its world's "
-            "reset, not at a branch's origin.",
+            "reset, not at a branch's origin.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
         )
     status = replay.verify(record)
     if status != replay.MATCHED:
@@ -236,7 +236,7 @@ def extract(
             f"World seed {receipt.world_seed}, sampling seed "
             f"{receipt.sampling_seed}: replay status {status} (replay.verify).",
         )
-    actions = np.ascontiguousarray(record.actions.numpy(), dtype=np.uint8)
+    actions = record.actions.contiguous().numpy()
     states, rng = replay.reset_world(receipt.world_seed)
     trace = _new_trace(
         states,
@@ -244,11 +244,11 @@ def extract(
         stride=stride,
         sleeps=int(np.count_nonzero(np.equal(actions, Action.SLEEP.value))),
     )
-    stats = new_stats(1)
+    stats = new_stats(1)  # pragma: no mutate -- The kernel reads only row 0.
     first = 0
     raw = states.view(np.uint8)
     copy = _Copy(states=states.copy(), rng=rng.copy(), stats=stats.copy())
-    played = replay.archived_rules(end_on_boss_defeat=receipt.end_on_boss_defeat)
+    played = Rules(end_on_boss_defeat=receipt.end_on_boss_defeat)
     while first < len(actions):
         first = _trace_numba(
             states,
@@ -256,21 +256,28 @@ def extract(
             rng,
             stats,
             actions,
-            (played, played._replace(collapse_sleep=False)),
+            (
+                played,
+                played._replace(
+                    collapse_sleep=False,  # pragma: no mutate[truthiness] -- Only its truth value is read.
+                ),
+            ),
             trace,
             copy,
             first,
             stride,
             win,
         )
-        if first < 0:
+        if first in _FAULTS:
             raise ValueError(_FAULTS[first])
         if first < len(actions):
             trace = _grown(trace)
     if int(replay.fnv1a_numba(states.view(np.uint8))) != int(record.hashes[-1]) % (
         1 << 64
     ):
-        raise ValueError("The extraction's replay ends off the record's last hash.")
+        raise ValueError(
+            "The extraction's replay ends off the record's last hash.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+        )
     return _ghost(trace, record=record, ordinal=ordinal, stride=stride)
 
 

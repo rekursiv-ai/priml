@@ -26,7 +26,8 @@ here from its record alone, with that library's semantics:
   State. A branch starts from its ``origin`` instead, the XOR of its start
   state's snapshot with that reset world's;
 - every step plays the game's default rules, ending at the necromancer's fall
-  when the receipt says the episode did (:func:`archived_rules`);
+  when the receipt says the episode did
+  (``Rules(end_on_boss_defeat=receipt.end_on_boss_defeat)``);
 - before decisions 0, 256, 512, ... the FNV-1a hash of the State's bytes must
   equal the recorded one;
 - each decision's token frame is taken from the State before its step, and its
@@ -224,23 +225,6 @@ def fnv1a_numba(data: Array1[int]) -> np.uint64:
         value ^= np.uint64(byte)
         value *= prime
     return value
-
-
-def archived_rules(*, end_on_boss_defeat: bool) -> Rules:
-    """Return the rules an archived episode played, the only ones replay plays.
-
-    The game's defaults, ending at the necromancer's fall when the episode's
-    receipt says so: a record holds no other rule, so capture refuses any
-    other (``capture.env``).
-
-    Args:
-      end_on_boss_defeat: ``Receipt.end_on_boss_defeat``.
-
-    Returns:
-      rules: What every step of the episode played by.
-
-    """
-    return Rules(end_on_boss_defeat=end_on_boss_defeat)
 
 
 def reset_world(world_seed: int) -> tuple[NDArray[np.void], NDArray[np.uint32]]:
@@ -708,7 +692,7 @@ def _status(
         episode.truncated,
         outputs is not None,
         *_arrays(empty if outputs is None else outputs),
-        archived_rules(end_on_boss_defeat=episode.receipt.end_on_boss_defeat),
+        Rules(end_on_boss_defeat=episode.receipt.end_on_boss_defeat),
     )
     if status == REJECTED:
         raise ValueError(

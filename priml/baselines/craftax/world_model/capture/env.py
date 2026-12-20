@@ -2,8 +2,8 @@
 
 :class:`CaptureEnv` has ``CraftaxEnv``'s five buffers (``rollout.EnvBuffers``),
 so the port's ``Rollout`` drives it with any policy, and it plays the rules an
-archive records (``replay.archived_rules``: the game's defaults, ending at the
-necromancer's fall or not, as each receipt says), which replay reproduces. A
+archive records (the game's defaults, ending at the necromancer's fall or not,
+as each receipt says), which replay reproduces. A
 buffer steps in one ``nogil`` kernel (``step.record_rows_numba``), so buffers step
 in parallel on the rollout's threads; Python handles only the rows whose
 episode ended or whose chunk filled.
@@ -81,7 +81,11 @@ from priml.baselines.craftax.game.state import (
     new_states,
     new_stats,
 )
-from priml.baselines.craftax.game.step import observe_numba, write_previous_action_numba
+from priml.baselines.craftax.game.step import (
+    Rules,
+    observe_numba,
+    write_previous_action_numba,
+)
 from priml.baselines.craftax.game.world_gen import (
     DUNGEON_LEVEL_CONFIGS,
     SMOOTH_LEVEL_CONFIGS,
@@ -107,7 +111,6 @@ from priml.baselines.craftax.world_model.capture.step import (
     record_rows_numba,
 )
 from priml.baselines.craftax.world_model.replay import (
-    archived_rules,
     load,
     reset_world,
     save,
@@ -229,8 +232,8 @@ class CaptureEnv:
 
         rules: GameRules.Config = field(default_factory=GameRules.Config)
         """The rules the game plays and the observation layout the policy
-        reads. Replay plays only ``replay.archived_rules``, so besides the
-        layout (``previous_action``, ``symbolic_observation``) only
+        reads. Replay plays only the defaults but for ``end_on_boss_defeat``,
+        so besides the layout (``previous_action``, ``symbolic_observation``) only
         ``end_on_boss_defeat`` may differ from its default."""
 
         epsilon: float = 0.0
@@ -291,11 +294,12 @@ class CaptureEnv:
                 f"num_envs={config.num_envs} must divide among "
                 f"num_buffers={config.num_buffers} > 0.",
             )
+        # pragma: no mutate[diagnostic-text] start -- Only a person reads these messages.
         if config.epsilon < 0 or config.epsilon_high > 1 or config.max_decisions <= 0:
             raise ValueError(
                 "Expected 0 <= epsilon, epsilon_high <= 1 and max_decisions > 0.",
             )
-        if config.chunk_decisions <= 0 or config.chunk_decisions % HASH_STRIDE:
+        if config.chunk_decisions < HASH_STRIDE or config.chunk_decisions % HASH_STRIDE:
             raise ValueError(
                 f"chunk_decisions={config.chunk_decisions} is not a positive "
                 "multiple of 256.",
@@ -310,12 +314,12 @@ class CaptureEnv:
         config = config.copy_tree().finalize()
         self.rules = config.rules.make()
         game = self.rules._replace(previous_action=None, symbolic_observation=None)
-        if game != archived_rules(end_on_boss_defeat=game.end_on_boss_defeat):
+        if game != Rules(end_on_boss_defeat=game.end_on_boss_defeat):
             raise ValueError(
-                "Capture plays only the rules replay reproduces "
-                "(replay.archived_rules); only the observation layout and "
-                "end_on_boss_defeat may change.",
+                "Capture plays only the rules replay reproduces: only the "
+                "observation layout and end_on_boss_defeat may change.",
             )
+        # pragma: no mutate end
         self.config = config
         self.schedule = schedule
         self.num_envs = config.num_envs

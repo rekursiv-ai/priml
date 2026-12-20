@@ -10,6 +10,7 @@ in advance.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING, Final
 
@@ -117,7 +118,7 @@ def record() -> Record:
         return scripted([int(a) for a in _SCRIPT], world_seed=_WORLD)
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def ghost(record: Record) -> Ghost:
     with eager(world=_SCRIPTED):
         return extract(record, ordinal=7)
@@ -257,7 +258,7 @@ def test_a_branch_is_refused(record: Record) -> None:
 
 
 def test_a_truncated_record_stops_where_it_was_cut(ghost: Ghost) -> None:
-    cut = 4
+    cut = 5
     with eager(world=_SCRIPTED):
         truncated = scripted(
             [int(a) for a in _SCRIPT[:cut]],
@@ -269,6 +270,8 @@ def test_a_truncated_record_stops_where_it_was_cut(ghost: Ghost) -> None:
             extract(dataclasses.replace(truncated, truncated=False), ordinal=1)
     assert (stopped.outcome, stopped.decisions) == ("truncated", cut)
     assert stopped.players == ghost.players[:cut]
+    # Decisions 0 and 4: the default stride samples the cut's last decision.
+    assert ints(stopped.samples) == [0, 5, 10]
 
 
 def test_a_creature_off_its_byte_is_a_fault_of_the_extraction() -> None:
@@ -294,7 +297,8 @@ def test_a_record_replay_passed_is_checked_again_by_the_extraction(
 ) -> None:
     monkeypatch.setattr(replay, "verify", _matched)
     if damage == "hash":
-        hashes = record.hashes.clone()
+        # Only the last of the hashes is off the extraction's final State.
+        hashes = record.hashes[[0, 1, 1]].clone()
         hashes[-1] ^= 1
         damaged = dataclasses.replace(record, hashes=hashes)
     else:
@@ -303,6 +307,26 @@ def test_a_record_replay_passed_is_checked_again_by_the_extraction(
         damaged = dataclasses.replace(cut, truncated=False)
     with eager(world=_SCRIPTED), pytest.raises(ValueError, match=message):
         extract(damaged, ordinal=1)
+
+
+def test_a_ghost_plays_the_rules_its_receipt_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # At the necromancer's fall a sleep under rules that end there plays one
+    # tick, not the twelve the default rules recorded.
+    def fallen(state: EnvState, rng: Array1[np.uint32]) -> None:
+        _sleepy(state, rng)
+        state.boss_progress = NUM_LEVELS - 1
+
+    monkeypatch.setattr(replay, "verify", _matched)
+    with eager(world=fallen):
+        record = scripted([Action.SLEEP], world_seed=_WORLD, truncated=True)
+        ending = dataclasses.replace(
+            record,
+            receipt=dataclasses.replace(record.receipt, end_on_boss_defeat=True),
+        )
+        with pytest.raises(ValueError, match="last hash"):
+            extract(ending, ordinal=1)
 
 
 def test_a_hit_and_a_kill_are_fights_and_a_despawn_is_not() -> None:
@@ -413,10 +437,18 @@ def test_a_change_on_an_untracked_floor_fails_the_extraction() -> None:
     assert status == extract_module._UNTRACKED
 
 
-def test_a_sleep_played_a_tick_at_a_time_is_sampled_every_fourth_tick() -> None:
+def test_a_sleep_played_a_tick_at_a_time_is_sampled_every_fourth_tick(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buffers = _Buffers(new_trace=extract_module._new_trace, grown=extract_module._grown)
+    monkeypatch.setattr(extract_module, "_new_trace", buffers.sized)
+    monkeypatch.setattr(extract_module, "_grown", buffers.grow)
     with eager(world=_sleepy):
         record = scripted([Action.SLEEP, Action.NOOP], world_seed=_WORLD)
         ghost = extract(record, ordinal=0)
+    # The ripened plant leaves less than a decision's room of map rows, so the
+    # kernel stops once before the last decision; the trace grows that once.
+    assert (buffers.sleeps, buffers.growths) == ([1], 1)
     assert ghost.outcome == "timeout"
     assert int_rows(ghost.sleeps) == [(0, 12)]
     assert ints(ghost.sleep_samples) == [0, 5, 10]
@@ -429,7 +461,7 @@ def test_a_sleep_whose_ticks_end_elsewhere_fails_the_extraction() -> None:
     with eager(world=_sleepy):
         record = scripted([Action.SLEEP, Action.NOOP], world_seed=_WORLD)
         states, rng = replay.reset_world(_WORLD)
-        actions = np.ascontiguousarray(record.actions.numpy(), dtype=np.uint8)
+        actions = record.actions.contiguous().numpy()
         trace = extract_module._new_trace(
             states,
             decisions=len(actions),
@@ -457,6 +489,31 @@ def test_a_sleep_whose_ticks_end_elsewhere_fails_the_extraction() -> None:
             49,
         )
     assert status == extract_module._SLEPT_ELSEWHERE
+
+
+@dataclasses.dataclass(slots=True, kw_only=True)
+class _Buffers:
+    """Stand in front of ``_new_trace`` and ``_grown``, keeping what each was asked."""
+
+    new_trace: Callable[..., extract_module._Trace]
+    grown: Callable[[extract_module._Trace], extract_module._Trace]
+    sleeps: list[int] = dataclasses.field(default_factory=list)
+    growths: int = 0
+
+    def sized(
+        self,
+        states: NDArray[np.void],
+        *,
+        decisions: int,
+        stride: int,
+        sleeps: int = 0,
+    ) -> extract_module._Trace:
+        self.sleeps.append(sleeps)
+        return self.new_trace(states, decisions=decisions, stride=stride, sleeps=sleeps)
+
+    def grow(self, trace: extract_module._Trace) -> extract_module._Trace:
+        self.growths += 1
+        return self.grown(trace)
 
 
 def _matched(record: Record) -> int:
