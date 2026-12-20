@@ -7,6 +7,7 @@ is a few decisions long.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING, Final
 
@@ -89,10 +90,11 @@ def test_a_capture_without_buffers_is_refused() -> None:
         )
 
 
-def test_a_chunk_off_the_hash_stride_is_refused() -> None:
+@pytest.mark.parametrize("chunk", [0, 100])
+def test_a_chunk_off_the_hash_stride_is_refused(chunk: int) -> None:
     with pytest.raises(ValueError, match="multiple of 256"):
         CaptureEnv(
-            CaptureEnv.Config(num_envs=2, chunk_decisions=100),
+            CaptureEnv.Config(num_envs=2, chunk_decisions=chunk),
             schedule=Schedule(budget=1),
         )
 
@@ -103,6 +105,66 @@ def test_a_stall_limit_of_zero_is_refused() -> None:
             CaptureEnv.Config(num_envs=2, stall_limit=0),
             schedule=Schedule(budget=1),
         )
+
+
+@pytest.mark.parametrize(("name", "value"), [("epsilon_high", 1.0), ("stall_limit", 1)])
+def test_a_setting_at_its_bound_is_accepted(
+    short: None,
+    name: str,
+    value: float,
+) -> None:
+    del short
+    config = CaptureEnv.Config(num_envs=2)
+    setattr(config, name, value)
+    env = CaptureEnv(config, schedule=Schedule(budget=1))
+    assert env.failure == ""
+
+
+def test_the_buffers_have_the_documented_shapes_and_types(short: None) -> None:
+    del short
+    config = CaptureEnv.Config(num_envs=2)
+    config.rules.symbolic_observation = True
+    env = CaptureEnv(config, schedule=Schedule(budget=1))
+    buffers = (
+        env.observations,
+        env.action_mask,
+        env.rewards,
+        env.terminals,
+        env.actions,
+    )
+    assert [(tuple(b.shape), b.dtype) for b in buffers] == [
+        ((2, SYMBOLIC_OBS_SIZE), torch.float32),
+        ((2, 43), torch.uint8),
+        ((2,), torch.float32),
+        ((2,), torch.float32),
+        ((2, 1), torch.float32),
+    ]
+    assert env.rngs.dtype == np.uint32
+
+
+def test_the_buffers_are_pinned_on_a_cuda_host(
+    short: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del short
+    zeros = _UnpinnedZeros(pins=[], zeros=torch.zeros)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch, "zeros", zeros)
+    CaptureEnv(CaptureEnv.Config(num_envs=2), schedule=Schedule(budget=1))
+    assert zeros.pins == [True] * 5
+
+
+def test_a_budget_counts_the_decisions_of_ended_episodes(short: None) -> None:
+    del short
+    env = CaptureEnv(
+        CaptureEnv.Config(num_envs=1),
+        schedule=Schedule(budget=_DECISIONS + 1),
+    )
+    (first,) = _play(env, decisions=_DECISIONS)
+    assert len(first.actions) == _DECISIONS
+    assert env.receipt(0) is not None
+    _play(env, decisions=_DECISIONS)
+    assert env.finished()
 
 
 def test_rules_replay_cannot_reproduce_are_refused() -> None:
@@ -623,6 +685,23 @@ class _Starts:
 
     def start(self, ordinal: int) -> BranchStart | None:
         return self.starts[ordinal] if ordinal < len(self.starts) else None
+
+
+@dataclasses.dataclass(slots=True, kw_only=True)
+class _UnpinnedZeros:
+    """Stand in for ``torch.zeros`` on a host without CUDA, keeping each pin asked for."""
+
+    pins: list[bool | None]
+    zeros: Callable[..., torch.Tensor]
+
+    def __call__(
+        self,
+        *size: int,
+        dtype: torch.dtype | None = None,
+        pin_memory: bool | None = None,
+    ) -> torch.Tensor:
+        self.pins.append(pin_memory)
+        return self.zeros(*size, dtype=dtype)
 
 
 def _replayed(episode: Captured) -> Episode:
