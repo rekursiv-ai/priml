@@ -1,4 +1,4 @@
-"""FlashAttention backends for ``Sdpa``: FA4, and FA2 over pages.
+"""FlashAttention backends for ``Sdpa``: FA4, and a Triton decode over pages.
 
 ``Sdpa`` (``kernel.py``) is the one attention kernel; it calls ``attention`` and
 ``paged_attention`` here where ``capability`` says FA4 runs and the call is one
@@ -16,8 +16,10 @@ of flash-attn-4 4.0.0b32, and a later release may rename one, which fails at
 the first backward.
 
 ``flash-attn-4`` installs only on Linux, so it is imported at first use, and
-importing this module needs nothing. A paged decode runs flash-attn 2's own
-extension where it is installed, else torch's FA2 or FA4.
+importing this module needs nothing. A paged decode on SM90 and SM120 runs
+``paged_decode``'s Triton kernel, faster there than FA4, torch's FA2 and
+flash-attn 2's own paged decode at every batch measured; flash-attn 2 would also
+have to be built against each torch.
 
 FA4 trains on SM90 and SM100. On SM120 and SM121 its forward is right and its
 key and value gradients are not; ``trains`` says which, and a forward that
@@ -27,7 +29,7 @@ would record gradients there is refused.
 # each op's schema from its annotations, which that import would make strings.
 
 from collections.abc import Callable
-from typing import Final, Protocol, cast, runtime_checkable
+from typing import Final, Protocol, runtime_checkable
 
 import functools
 import importlib
@@ -38,6 +40,8 @@ from torch.utils.flop_counter import register_flop_formula
 
 import torch
 
+from priml.model.attention.paged_decode import paged_decode
+
 
 _TRAINING_CAPABILITIES: Final = frozenset({(9, 0), (10, 0)})
 """Devices where FA4's forward and every gradient match masked SDPA."""
@@ -45,6 +49,10 @@ _TRAINING_CAPABILITIES: Final = frozenset({(9, 0), (10, 0)})
 _FORWARD_CAPABILITIES: Final = frozenset({(12, 0), (12, 1)})
 """Devices where FA4's forward and query gradients match masked SDPA while its key
 and value gradients do not."""
+
+_TRITON_DECODE_CAPABILITIES: Final = frozenset({(9, 0), (12, 0), (12, 1)})
+"""Devices where ``paged_decode`` beat FA4 at every decode batch measured (H200,
+RTX 5090); SM100 is unmeasured."""
 
 
 class Flash4UnavailableError(RuntimeError):
@@ -147,7 +155,7 @@ def paged_attention(
     window: int,
     scale: float | None,
 ) -> Tensor:
-    """Attend each sequence's pages causally, through FA4 or torch's FA2.
+    """Attend each sequence's pages causally, through FA4 or the Triton decode.
 
     Args:
       q: Queries ``[..., S, H, D]``, flattened to tokens.
@@ -167,19 +175,31 @@ def paged_attention(
     """
     flat = q.reshape(-1, *q.shape[-2:])
     bound = flat.shape[0] if max_seqlen_q == -1 else max_seqlen_q
-    # flash-attn 2's own decode, nano-vllm's, needs no copy of the queries or the
-    # output: 1-3% faster than torch's FA2 at 256-1,024 sequences (RTX 5090).
-    if bound == 1 and k.shape[1] % 256 == 0 and _flash2_extension() is not None:
-        return _flash2_decode(flat, k, v, seqused_k, page_table, window, scale).view(
-            q.shape,
+    if (
+        bound == 1
+        and torch.cuda.get_device_capability(q.device) in _TRITON_DECODE_CAPABILITIES
+    ):
+        out = paged_decode(
+            flat,
+            k,
+            v,
+            seqused_k,
+            page_table,
+            window=window,
+            scale=scale,
         )
-    args = (flat, k, v, cu_seqlens, seqused_k, page_table, bound, window, scale)
-    splits = _flash2_splits(flat, k, page_table, bound)
-    out = (
-        _flash4_paged_forward(*args)
-        if splits is None
-        else _flash2_paged_forward(*args, num_splits=splits)
-    )
+    else:
+        out = _flash4_paged_forward(
+            flat,
+            k,
+            v,
+            cu_seqlens,
+            seqused_k,
+            page_table,
+            bound,
+            window,
+            scale,
+        )
     return out.view(q.shape)
 
 
@@ -428,139 +448,6 @@ def _flash4_paged_forward_fake(  # noqa: PLR0917 -- A custom op's schema is posi
     return torch.empty_like(q, memory_format=torch.contiguous_format)
 
 
-# FA4 on SM120 refuses ``num_splits > 1``: it runs one block per sequence and key head,
-# each streaming every key alone. Below half the SMs busy, FA2 splitting a page per
-# block wins at any key count (RTX 5090, 8 key heads, 8 sequences: 25 us against FA4's
-# 34 at 200-1,100 keys, 40 against 66 at 1,000-2,048). FA2's own split count sizes
-# splits by the table's width rather than the keys held, and loses there. From 16 blocks
-# per SM FA2 wins again: 384 sequences of 600 keys take 559 us against FA4's 582, 512
-# take 694 against 771; at 256 the winner turns on key count, so FA4 keeps it. FA2
-# pages hold a multiple of 256 tokens.
-def _flash2_splits(
-    q: Tensor,
-    k: Tensor,
-    page_table: Tensor,
-    max_seqlen_q: int,
-) -> int | None:
-    """Return FA2's key splits for a paged decode it runs faster than FA4; else None."""
-    if max_seqlen_q != 1 or k.shape[1] % 256:
-        return None
-    if torch.cuda.get_device_capability(q.device) not in _FORWARD_CAPABILITIES:
-        return None
-    sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-    blocks = q.shape[0] * k.shape[2]
-    if 2 * blocks <= sms:
-        return page_table.shape[1]
-    return 0 if blocks >= 16 * sms else None
-
-
-def _flash2_paged_forward(  # noqa: PLR0917 -- ``_flash4_paged_forward``'s arguments.
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    cu_seqlens_q: Tensor,
-    seqused_k: Tensor,
-    page_table: Tensor,
-    max_seqlen_q: int,
-    window: int,
-    scale: float | None,
-    *,
-    num_splits: int,
-) -> Tensor:
-    """Run torch's own FlashAttention 2 forward of ``[T, H, D]`` queries over pages."""
-    out = cast(
-        tuple[Tensor, ...],
-        torch.ops.aten._flash_attention_forward(  # noqa: SLF001 -- torch's paged FA2 entry point.
-            q,
-            k,
-            v,
-            cu_seqlens_q,
-            # Paged keys take their counts from seqused_k and their places from the
-            # table, so any offsets serve; summing seqused_k here cost 3.5 us a call.
-            cu_seqlens_q,
-            max_seqlen_q,
-            page_table.shape[1] * k.shape[1],
-            0.0,
-            True,
-            False,
-            scale=scale,
-            window_size_left=None if window < 0 else window,
-            window_size_right=None if window < 0 else 0,
-            seqused_k=seqused_k,
-            block_table=page_table,
-            num_splits=num_splits,
-        ),
-    )
-    return out[0]
-
-
-# Forward-only, as ``_flash4_paged_forward`` is.
-@torch.library.custom_op("priml::flash2_decode", mutates_args=())
-def _flash2_decode(  # noqa: PLR0917 -- A custom op's schema is positional.
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    seqused_k: Tensor,
-    page_table: Tensor,
-    window: int,
-    scale: float | None,
-) -> Tensor:
-    """Run flash-attn 2's paged decode of ``[B, H, D]`` queries, one per sequence."""
-    extension = _flash2_extension()
-    assert isinstance(extension, _Flash2Extension)
-    out = extension.fwd_kvcache(
-        q.unsqueeze(1),
-        k,
-        v,
-        None,
-        None,
-        seqused_k,
-        None,
-        None,
-        None,
-        None,
-        page_table,
-        None,
-        None,
-        cast(float, q.shape[-1] ** -0.5) if scale is None else scale,
-        True,
-        window if window >= 0 else -1,
-        0 if window >= 0 else -1,
-        0.0,
-        False,
-        0,
-    )[0]
-    return out.squeeze(1)
-
-
-@_flash2_decode.register_fake
-def _flash2_decode_fake(  # noqa: PLR0917 -- A custom op's schema is positional.
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    seqused_k: Tensor,
-    page_table: Tensor,
-    window: int,
-    scale: float | None,
-) -> Tensor:
-    del k, v, seqused_k, page_table, window, scale
-    return torch.empty_like(q, memory_format=torch.contiguous_format)
-
-
-# ``Sdpa`` asks every paged call, inside compiled forwards too.
-@torch.compiler.assume_constant_result
-@functools.cache
-def _flash2_extension() -> "_Flash2Extension | None":
-    """Import flash-attn 2's CUDA extension, nano-vllm's decode kernel; None without it."""
-    try:
-        module = importlib.import_module("flash_attn_2_cuda")
-    except ImportError:
-        return None
-    if not isinstance(module, _Flash2Extension):  # pyrefly: ignore[unsafe-overlap] -- pyrefly reads a module's attributes as read-only and a protocol's members as read-write.
-        raise TypeError("flash-attn 2's extension must provide fwd_kvcache.")
-    return module
-
-
 @functools.cache
 def _interface() -> "_Flash4Interface":
     """Import FA4's CuTe interface and check its entry points."""
@@ -576,11 +463,6 @@ def _interface() -> "_Flash4Interface":
             "_flash_attn_bwd.",
         )
     return module
-
-
-@runtime_checkable
-class _Flash2Extension(Protocol):
-    def fwd_kvcache(self, *args: object) -> list[Tensor]: ...
 
 
 class _Flash4Context(Protocol):

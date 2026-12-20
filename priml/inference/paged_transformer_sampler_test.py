@@ -9,6 +9,8 @@ from functools import partial
 from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import Mock
 
+import itertools
+
 from torch import Tensor, nn
 from torch._dynamo.utils import counters
 from torch.fx.experimental import _config as fx_config
@@ -17,6 +19,7 @@ import pytest
 import torch
 
 from priml.inference import paged_transformer_sampler
+from priml.inference.page_pool import PagePool
 from priml.inference.paged_transformer_sampler import (
     PagedTransformerSampler,
     _Graphs,
@@ -61,6 +64,66 @@ def test_preempted_sequences_recompute_and_keep_their_tokens() -> None:
     assert sampler.num_preemptions > 0
 
 
+def test_a_readmitted_sequence_prefills_only_the_tokens_its_pages_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At 1,024 sequences 42% of prefilled tokens recomputed evicted ones (Qwen3-0.6B)."""
+    paged, dense = _models()
+    prefills: list[tuple[int, int]] = []
+    forward = paged_transformer_sampler._Bound.forward
+
+    def recorded(bound: paged_transformer_sampler._Bound, step: _Step) -> Tensor:
+        if step.max_seqlen_q > 1:
+            keys = cast(Sequence[int], step.seqused_k.tolist())
+            prefills.append((len(step.tokens), sum(keys)))
+        return forward(bound, step)
+
+    monkeypatch.setattr(paged_transformer_sampler._Bound, "forward", recorded)
+    sampler = _sampler(num_pages=7)
+    budgets = (6, 6, 6)
+    assert _sample(sampler, paged, budgets) == _generate(dense, budgets)
+    assert sampler.num_preemptions > 0
+    assert any(computed < held for computed, held in prefills[2:])
+
+
+def test_each_decode_launches_before_the_tokens_of_the_last_are_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The host lays out and launches step N+1 while step N runs, then reads N's tokens:
+    at 1,024 sequences the GPU otherwise waited 2.2% of the run between steps.
+    """
+    paged, dense = _models()
+    events: list[str] = []
+    launch = PagedTransformerSampler._launch
+    land = PagedTransformerSampler._land
+
+    def launched(
+        self: PagedTransformerSampler,
+        bound: paged_transformer_sampler._Bound,
+        batch: list[_Sequence],
+        *,
+        drawn: Tensor | None = None,
+    ) -> paged_transformer_sampler._Pending:
+        events.append("launch")
+        return launch(self, bound, batch, drawn=drawn)
+
+    def landed(
+        self: PagedTransformerSampler,
+        bound: paged_transformer_sampler._Bound,
+        pending: paged_transformer_sampler._Pending,
+        running: list[_Sequence],
+    ) -> None:
+        events.append("land")
+        land(self, bound, pending, running)
+
+    monkeypatch.setattr(PagedTransformerSampler, "_launch", launched)
+    monkeypatch.setattr(PagedTransformerSampler, "_land", landed)
+    budgets = (6, 6, 6)
+    assert _sample(_sampler(num_pages=32), paged, budgets) == _generate(dense, budgets)
+    assert "launch,launch,land,launch,land" in ",".join(events)
+    assert events.count("launch") == events.count("land")
+
+
 def test_a_stop_token_ends_its_sequence_and_is_kept() -> None:
     paged, dense = _models()
     expected = _generate(dense)
@@ -71,6 +134,97 @@ def test_a_stop_token_ends_its_sequence_and_is_kept() -> None:
     for got, want in zip(actual, expected, strict=True):
         cut = want.index(stop) + 1 if stop in want else len(want)
         assert got == want[:cut]
+
+
+def test_a_stop_token_drawn_with_a_step_in_flight_drops_that_step_s_token() -> None:
+    """The step after a stop is already queued when the stop is read; its token goes."""
+    paged, dense = _models()
+    budgets = (6, 6, 6)
+    expected = _generate(dense, budgets)
+    stop = expected[0][2]
+    sampler = _sampler(num_pages=32, eos_tokens=[stop])
+    actual = _sample(sampler, paged, budgets)
+    assert actual[0] == expected[0][:3]
+    for got, want in zip(actual, expected, strict=True):
+        cut = want.index(stop) + 1 if stop in want else len(want)
+        assert got == want[:cut]
+
+
+def test_a_sequence_admitted_while_others_decode_prefills_in_their_decode_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Four sequences decode at once; the fifth prefills beside three of them when the
+    first ends, its step still in flight.
+
+    At 1,024 sequences 618 of 625 prefills held one re-admitted sequence and ran at
+    8.3 us a token against 5.3 for a full step, while every decode waited for them
+    (Qwen3-0.6B, RTX 5090). vLLM schedules prefill and decode tokens as one batch.
+    """
+    paged, dense = _models()
+    sampler = _sampler(num_pages=32)
+    sampler._bind(paged)
+    queries = _queries(monkeypatch)
+    prompts = (*PROMPTS, (2, 7), (4, 4, 1))
+    # The first ends in a decode, so the step queued behind it is in flight when the
+    # fifth is admitted; a budget of 1 would end it in the prefill, with none queued.
+    budgets = (2, 6, 6, 6, 6)
+    outputs = sampler(
+        paged,
+        [torch.tensor(prompt) for prompt in prompts],
+        max_new_tokens=budgets,
+    )
+    for prompt, budget, output in zip(prompts, budgets, outputs, strict=True):
+        want = generate(
+            dense,
+            torch.tensor([prompt]),
+            max_new_tokens=budget,
+            temperature=0.0,
+            max_seq_len=16,
+        )[0, len(prompt) :]
+        assert torch.equal(output, want)
+    assert queries[0] == [3, 5, 2, 2]
+    assert [1, 1, 1, 3] in queries
+
+
+def test_a_prefill_beside_decodes_spends_only_the_tokens_they_leave(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 14-token prompt waits while three rows decode, 17 tokens in a 16-token step,
+    and prefills beside the two left.
+    """
+    paged, _ = _models()
+    sampler = _sampler(num_pages=32)
+    sampler._bind(paged)
+    queries = _queries(monkeypatch)
+    prompts = ((3, 1), (1, 5), (5, 3), tuple(range(14)))
+    sampler(
+        paged,
+        [torch.tensor(prompt) for prompt in prompts],
+        max_new_tokens=[2, 3, 4, 2],
+    )
+    assert max(sum(query) for query in queries) <= 16
+    assert [1, 1, 14] in queries
+
+
+def test_a_cuda_step_records_when_its_tokens_reach_the_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reading the tokens waits for their copy alone, not for the step queued after."""
+    recorded: list[str] = []
+
+    class _Event:
+        def record(self) -> None:
+            recorded.append("record")
+
+        def synchronize(self) -> None:
+            recorded.append("synchronize")
+
+    monkeypatch.setattr(torch.cuda, "Event", _Event)
+    ready = paged_transformer_sampler._ready(torch.device("cuda", 0))
+    ready.synchronize()
+    assert recorded == ["record", "synchronize"]
+    paged_transformer_sampler._ready(torch.device("cpu")).synchronize()
+    assert recorded == ["record", "synchronize"]
 
 
 def test_padding_rows_attend_no_keys_and_write_to_page_0() -> None:
@@ -113,12 +267,19 @@ def test_graphed_decode_matches_eager_decode(monkeypatch: pytest.MonkeyPatch) ->
     assert pools == [torch.cuda.graph_pool_handle()] * 3
 
 
-def test_default_graphs_span_one_to_the_most_sequences_in_seven_sizes() -> None:
-    """Padding rows attend no keys and small matmuls cost the same at 2 rows as at 8,
-    so seven sizes run within 1.5% of ten and capture 28 s faster (RTX 5090, cold).
+def test_default_graphs_step_by_16_rows_up_to_1024_sequences() -> None:
+    """Captured eagerly, a graph costs milliseconds, and a step padded from 300 rows to
+    512 does 70% more decode work: every 16 rows runs 1,024 sequences 0.6% faster
+    than seven sizes, for 0.4 s more setup (RTX 5090, Qwen3-0.6B).
+
+    1,024 sequences at once, as vLLM decodes on a device of 70 GB or more, ran 1,024
+    requests 15% faster than 512 on an H200 (29,500 against 25,600 tok/s), graphs to
+    1,024 adding 2.5% of that for 1 s more setup; the RTX 5090, whose pool holds
+    fewer, ran alike under both.
     """
     config = PagedTransformerSampler.Config()
-    assert config.graph_batch_sizes == [1, 8, 32, 64, 128, 256, 512]
+    assert config.max_num_seqs == 1_024
+    assert config.graph_batch_sizes == [1, 2, 4, 8, *range(16, 1_025, 16)]
     assert config.graph_batch_sizes[-1] == config.max_num_seqs
 
 
@@ -131,10 +292,13 @@ def test_binding_warms_each_shape_no_graph_holds(
     graph_batch_sizes: list[int],
     decodes: list[tuple[int, int]],
 ) -> None:
-    """Rows and tokens of each warm step: many prompts, one, then the decodes no
-    graph takes, all of it before the first request, writing only page 0.
+    """Rows and tokens of each warm step: many prompts, one, the decodes no graph
+    takes, then a prompt beside a full batch of decodes, all of it before the first
+    request, writing only page 0.
 
-    Pages of 8 tokens make the widest prefill two 9-token prompts.
+    Pages of 8 tokens make the widest prefill two 9-token prompts. FA4 picks its
+    kernel by the batch: from 262 sequences it compiled a second one, which cost
+    1.4 s in the middle of a 1,024-sequence run (Qwen3-0.6B, RTX 5090).
     """
     paged, _ = _models()
     steps: list[tuple[int, int]] = []
@@ -151,7 +315,7 @@ def test_binding_warms_each_shape_no_graph_holds(
     monkeypatch.setattr(paged_transformer_sampler._Bound, "forward", recorded)
     sampler = _sampler(num_pages=32, graph_batch_sizes=graph_batch_sizes, page_size=8)
     sampler._bind(paged)
-    assert steps == [(2, 18), (1, 9), *decodes]
+    assert steps == [(2, 18), (1, 9), *decodes, (4, 3 + 9)]
 
 
 def test_capturing_writes_only_the_never_used_page_0(
@@ -175,8 +339,9 @@ def test_only_draws_of_more_than_the_eager_rows_compile_and_only_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Binding draws 5 rows from the widest prefill (16 tokens hold five 3-token
-    prompts); the run's prefill and first decode draw 3; draws of 2 or fewer run
-    eagerly. The forward is the model's, never compiled here.
+    prompts) and 4 from a prompt beside a full batch of decodes; the run's prefill
+    and first decode draw 3; draws of 2 or fewer run eagerly. The forward is the
+    model's, never compiled here.
     """
     paged, dense = _models()
     draw = _RecordingCompiler()
@@ -189,7 +354,12 @@ def test_only_draws_of_more_than_the_eager_rows_compile_and_only_once(
     )
     assert _sample(sampler, paged) == _generate(dense)
     assert draw.compiled == 1
-    assert draw.calls == [(0, "draw", 5), (0, "draw", 3), (0, "draw", 3)]
+    assert draw.calls == [
+        (0, "draw", 5),
+        (0, "draw", 4),
+        (0, "draw", 3),
+        (0, "draw", 3),
+    ]
 
 
 def test_default_draws_up_to_32_rows_eagerly() -> None:
@@ -353,16 +523,38 @@ def test_a_prefill_admits_in_order_up_to_its_tokens_pages_and_sequences(
     paged, _ = _models()
     sampler = _sampler(num_pages=20)
     bound = sampler._bind(paged)
-    bound.free = list(range(free, 0, -1))
+    bound.pages = PagePool(free + 1, page_size=2)
     waiting = deque(
         _Sequence(tokens=[0] * length, prompt_length=length, budget=1)
         for length in lengths
     )
     active = [_Sequence(tokens=[0], prompt_length=1, budget=1) for _ in range(running)]
-    batch = sampler._admit(bound, waiting, active)
+    batch = sampler._admit(bound, waiting, active, budget=16)
     assert [len(sequence.tokens) for sequence in batch] == admitted
     assert [len(sequence.pages) for sequence in batch] == [n // 2 for n in admitted]
-    assert len(bound.free) == free - sum(n // 2 for n in admitted)
+    assert bound.pages.free == free - sum(n // 2 for n in admitted)
+
+
+def test_a_prefill_spends_its_token_budget_only_on_tokens_it_computes() -> None:
+    """10 tokens, 8 of them cached, cost 2 of the 16: a 14-token prompt still fits."""
+    paged, _ = _models()
+    sampler = _sampler(num_pages=20)
+    bound = sampler._bind(paged)
+    bound.pages = PagePool(20, page_size=2)
+    cached = list(range(10))
+    held = bound.pages.admit(cached, budget=16)
+    assert held is not None
+    bound.pages.seal(held[0], cached, sealed=0, computed=10)
+    bound.pages.release(held[0])
+    waiting = deque(
+        _Sequence(tokens=list(tokens), prompt_length=len(tokens), budget=1)
+        for tokens in (cached, range(20, 34))
+    )
+    batch = sampler._admit(bound, waiting, [], budget=16)
+    assert [(len(s.tokens), s.computed, s.sealed) for s in batch] == [
+        (10, 8, 4),
+        (14, 0, 0),
+    ]
 
 
 def test_a_model_without_an_embedding_is_refused() -> None:
@@ -396,6 +588,20 @@ def _sample(
         max_new_tokens=budgets,
     )
     return [list(cast(Sequence[int], output.tolist())) for output in outputs]
+
+
+def _queries(monkeypatch: pytest.MonkeyPatch) -> list[list[int]]:
+    """Record from now on the tokens each forward computes for each sequence."""
+    queries: list[list[int]] = []
+    forward = paged_transformer_sampler._Bound.forward
+
+    def recorded(bound: paged_transformer_sampler._Bound, step: _Step) -> Tensor:
+        bounds = cast(Sequence[int], step.cu_seqlens.tolist())
+        queries.append([end - start for start, end in itertools.pairwise(bounds)])
+        return forward(bound, step)
+
+    monkeypatch.setattr(paged_transformer_sampler._Bound, "forward", recorded)
+    return queries
 
 
 def _generate(model: Qwen3, budgets: tuple[int, ...] = MAX_NEW) -> list[list[int]]:

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import contextmanager
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from typing import TYPE_CHECKING, Final, cast
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import functools
 import itertools
@@ -59,22 +59,18 @@ would fail the test. Scoped by module, a warning from priml still fails it."""
 def fake_flash4(monkeypatch: pytest.MonkeyPatch) -> Iterator[_FakeInterface]:
     """Serve ``_FakeInterface`` as FA4 and route every ``Sdpa`` call to it.
 
-    The device reads as SM90, one FA4 runs on, whatever the host has, and
-    flash-attn 2's extension is absent unless a test serves one; the imports
-    and Dynamo cache start fresh.
+    The device reads as SM90, one FA4 runs on, whatever the host has; the
+    import and Dynamo cache start fresh.
     """
     module = _FakeInterface()
     monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", module)
-    monkeypatch.setitem(sys.modules, "flash_attn_2_cuda", None)
     monkeypatch.setattr(torch.cuda, "get_device_capability", _sm90)
     monkeypatch.setattr(kernel, "_backend", _flash_backend)
     flash._interface.cache_clear()
-    flash._flash2_extension.cache_clear()
     torch.compiler.reset()
     yield module
     torch.compiler.reset()
     flash._interface.cache_clear()
-    flash._flash2_extension.cache_clear()
 
 
 def test_fa4_runs_only_on_a_cuda_device_it_supports_with_it_installed(
@@ -234,208 +230,57 @@ def test_seq_packing_over_pages_refuses_what_it_cannot_do(
         )
 
 
-@pytest.mark.usefixtures("fake_flash4")
 @pytest.mark.parametrize(
-    ("window", "scale", "left", "right", "logit_scale"),
-    [(-1, None, -1, -1, 8**-0.5), (3, 0.5, 3, 0, 0.5)],
-)
-def test_flash_attn_2_decodes_every_paged_step_of_one_query_a_sequence(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    window: int,
-    scale: float | None,
-    left: int,
-    right: int,
-    logit_scale: float,
-) -> None:
-    """nano-vllm's decode kernel, where installed: 1-3% faster than torch's FA2 at
-    256-1,024 sequences (RTX 5090), which copies the queries and the output.
-    """
-    # ``_flash2_decode`` squeezes each sequence's one query out of ``[B, 1, H, D]``.
-    out = torch.randn(3, 1, 4, 8)
-    fwd_kvcache = Mock(return_value=[out, torch.empty(0)])
-    monkeypatch.setitem(sys.modules, "flash_attn_2_cuda", _FakeFlash2(fwd_kvcache))
-    flash._flash2_extension.cache_clear()
-    q, pool = torch.randn(3, 4, 8), torch.randn(5, 256, 2, 8)
-    cu_seqlens = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
-    seqused_k = torch.tensor([5, 300, 0], dtype=torch.int32)
-    page_table = torch.tensor([[1, 0], [2, 3], [0, 0]], dtype=torch.int32)
-    paged = functools.partial(
-        flash.paged_attention,
-        q,
-        pool,
-        pool,
-        cu_seqlens=cu_seqlens,
-        seqused_k=seqused_k,
-        page_table=page_table,
-        window=window,
-        scale=scale,
-    )
-    assert torch.equal(paged(max_seqlen_q=1), out.squeeze(1))
-    (args,) = [cast(tuple[object, ...], c.args) for c in fwd_kvcache.call_args_list]
-    head, rest = args[:3], args[3:]
-    assert torch.equal(cast(Tensor, head[0]), q.unsqueeze(1))
-    assert head[1:] == (pool, pool)
-    assert rest[:3] == (None, None, seqused_k)
-    assert rest[3:7] == (None,) * 4
-    assert rest[7] is page_table
-    assert rest[8:] == (None, None, logit_scale, True, left, right, 0.0, False, 0)
-    paged(max_seqlen_q=2)
-    assert fwd_kvcache.call_count == 1
-    flash._flash2_extension.cache_clear()
-
-
-def test_flash_attn_2_is_used_only_when_its_extension_has_the_decode(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setitem(sys.modules, "flash_attn_2_cuda", None)
-    flash._flash2_extension.cache_clear()
-    assert flash._flash2_extension() is None
-    monkeypatch.setitem(
-        sys.modules,
-        "flash_attn_2_cuda",
-        ModuleType("flash_attn_2_cuda"),
-    )
-    flash._flash2_extension.cache_clear()
-    with pytest.raises(TypeError, match="must provide fwd_kvcache"):
-        flash._flash2_extension()
-    flash._flash2_extension.cache_clear()
-
-
-def test_the_flash_attn_2_decode_fake_declares_a_contiguous_output() -> None:
-    q = torch.empty(8, 3, 4).transpose(0, 1)
-    pool = torch.empty(5, 256, 2, 4)
-    out = flash._flash2_decode_fake(
-        q,
-        pool,
-        pool,
-        torch.empty(3),
-        torch.empty(3, 2),
-        -1,
-        None,
-    )
-    assert out.shape == q.shape
-    assert out.is_contiguous()
-
-
-def test_without_flash_attn_2_a_small_sm120_decode_splits_its_pages_in_torchs_fa2(
-    fake_flash4: _FakeInterface,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """3 sequences of 8 key heads fill under half of 170 SMs: one split a page."""
-    capability = Mock(return_value=(12, 0))
-    properties = Mock(return_value=SimpleNamespace(multi_processor_count=170))
-    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
-    out = torch.randn(3, 16, 4)
-    forward = Mock(return_value=out)
-    monkeypatch.setattr(flash, "_flash2_paged_forward", forward)
-    q, pool = torch.randn(3, 16, 4), torch.randn(5, 256, 8, 4)
-    cu_seqlens = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
-    seqused_k = torch.tensor([5, 300, 0], dtype=torch.int32)
-    page_table = torch.tensor([[1, 0], [2, 3], [0, 0]], dtype=torch.int32)
-    paged = functools.partial(
-        flash.paged_attention,
-        q,
-        pool,
-        pool,
-        cu_seqlens=cu_seqlens,
-        seqused_k=seqused_k,
-        page_table=page_table,
-        window=2,
-        scale=0.5,
-    )
-    paged(max_seqlen_q=-1)
-    assert forward.call_count == 0
-    assert fake_flash4.paged == [3]
-    assert torch.equal(paged(max_seqlen_q=1), out)
-    (args,) = [cast(tuple[object, ...], c.args) for c in forward.call_args_list]
-    assert torch.equal(cast(Tensor, args[0]), q)
-    assert args[1:] == (pool, pool, cu_seqlens, seqused_k, page_table, 1, 2, 0.5)
-    assert forward.call_args.kwargs == {"num_splits": 2}
-
-
-@pytest.mark.parametrize(
-    ("window", "left", "right"),
-    [(-1, None, None), (0, 0, 0), (3, 3, 0)],
-)
-def test_torch_fa2_reads_the_pages_each_sequence_holds(
-    monkeypatch: pytest.MonkeyPatch,
-    window: int,
-    left: int | None,
-    right: int | None,
-) -> None:
-    """FA2 bounds keys by their counts, and its capacity by the table's width."""
-    out = torch.randn(2, 4, 6)
-    forward = Mock(return_value=(out, torch.empty(0)))
-    monkeypatch.setattr(torch.ops.aten, "_flash_attention_forward", forward)
-    q, pool = torch.randn(2, 4, 6), torch.randn(9, 3, 2, 6)
-    cu_seqlens = torch.tensor([0, 1, 2], dtype=torch.int32)
-    seqused_k = torch.tensor([5, 11], dtype=torch.int32)
-    page_table = torch.tensor([[4, 0, 7, 2], [5, 1, 6, 3]], dtype=torch.int32)
-    got = flash._flash2_paged_forward(
-        q,
-        pool,
-        pool,
-        cu_seqlens,
-        seqused_k,
-        page_table,
-        1,
-        window,
-        0.5,
-        num_splits=3,
-    )
-    assert got is out
-    args = cast(tuple[object, ...], forward.call_args.args)
-    kwargs = cast(dict[str, object], forward.call_args.kwargs)
-    assert args[:5] == (q, pool, pool, cu_seqlens, cu_seqlens)
-    assert args[5:] == (1, 4 * 3, 0.0, True, False)
-    assert kwargs["seqused_k"] is seqused_k
-    assert kwargs["block_table"] is page_table
-    assert (
-        kwargs["scale"],
-        kwargs["window_size_left"],
-        kwargs["window_size_right"],
-        kwargs["num_splits"],
-    ) == (0.5, left, right, 3)
-
-
-@pytest.mark.parametrize(
-    ("capability", "sequences", "page_size", "max_seqlen_q", "expected"),
+    ("capability", "max_seqlen_q", "decoded"),
     [
-        ((12, 0), 4, 256, 1, 3),
-        ((12, 1), 1, 512, 1, 3),
-        ((12, 0), 10, 256, 1, 3),
-        ((12, 0), 11, 256, 1, None),
-        ((12, 0), 319, 256, 1, None),
-        ((12, 0), 320, 256, 1, 0),
-        ((12, 0), 320, 128, 1, None),
-        ((12, 0), 1, 128, 1, None),
-        ((12, 0), 1, 256, 3, None),
-        ((9, 0), 1, 256, 1, None),
-        ((9, 0), 320, 256, 1, None),
+        ((12, 0), 1, True),
+        ((12, 1), 1, True),
+        ((9, 0), 1, True),
+        ((12, 0), -1, False),
+        ((9, 0), -1, False),
+        ((10, 0), 1, False),
     ],
 )
-def test_small_and_large_decodes_on_sm120_go_through_torch_fa2(
+def test_a_measured_device_decodes_in_triton_and_the_rest_in_fa4(
+    fake_flash4: _FakeInterface,
     monkeypatch: pytest.MonkeyPatch,
     *,
     capability: tuple[int, int],
-    sequences: int,
-    page_size: int,
     max_seqlen_q: int,
-    expected: int | None,
+    decoded: bool,
 ) -> None:
-    """160 SMs, 8 key heads: FA2 splits by page to 10 sequences, by itself from 320."""
+    """One query a sequence splits its keys in Triton where that was measured to win:
+    one layer of a Qwen3-0.6B decode at 1 sequence took 3.6 us against FA4's 20.6
+    (RTX 5090) and 4.5 against 12.5 (H200), and 1,024 sequences ran 23% faster on
+    the H200. SM100 is unmeasured, so FA4 keeps it.
+    """
     found = Mock(return_value=capability)
-    properties = Mock(return_value=SimpleNamespace(multi_processor_count=160))
     monkeypatch.setattr(torch.cuda, "get_device_capability", found)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
-    q = torch.empty(sequences * max_seqlen_q, 16, 4)
-    pool = torch.empty(5, page_size, 8, 4)
-    page_table = torch.zeros(sequences, 3, dtype=torch.int32)
-    assert flash._flash2_splits(q, pool, page_table, max_seqlen_q) == expected
-    for probe in (found, properties):
-        assert all(c == call(q.device) for c in probe.call_args_list)
+    out = torch.randn(3, 16, 4)
+    decode = Mock(return_value=out)
+    monkeypatch.setattr(flash, "paged_decode", decode)
+    q, pool = torch.randn(3, 16, 4), torch.randn(5, 2, 8, 4)
+    seqused_k = torch.tensor([3, 4, 0], dtype=torch.int32)
+    page_table = torch.tensor([[1, 2], [3, 4], [0, 0]], dtype=torch.int32)
+    got = flash.paged_attention(
+        q,
+        pool,
+        pool,
+        cu_seqlens=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        seqused_k=seqused_k,
+        page_table=page_table,
+        max_seqlen_q=max_seqlen_q,
+        window=2,
+        scale=0.5,
+    )
+    assert torch.equal(got, out) == decoded
+    assert fake_flash4.paged == ([] if decoded else [3 if max_seqlen_q < 0 else 1])
+    if decoded:
+        (args,) = [cast(tuple[object, ...], c.args) for c in decode.call_args_list]
+        assert torch.equal(cast(Tensor, args[0]), q)
+        assert args[1:] == (pool, pool, seqused_k, page_table)
+        assert decode.call_args.kwargs == {"window": 2, "scale": 0.5}
+        found.assert_called_once_with(q.device)
 
 
 @pytest.mark.parametrize("window", [-1, 0, 1, 5, 16])
@@ -1088,14 +933,6 @@ def _sm90(device: object = None) -> tuple[int, int]:
     """Stand in for ``get_device_capability``; CUDA's lazy init passes a device."""
     del device
     return 9, 0
-
-
-class _FakeFlash2(ModuleType):
-    """A stand-in flash-attn 2 extension: its paged decode, recorded."""
-
-    def __init__(self, fwd_kvcache: Mock) -> None:
-        super().__init__("flash_attn_2_cuda")
-        self.fwd_kvcache = fwd_kvcache
 
 
 class _FakeInterface(ModuleType):

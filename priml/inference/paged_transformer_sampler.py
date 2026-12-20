@@ -36,6 +36,7 @@ from torch.fx.experimental import _config as fx_config
 
 import torch
 
+from priml.inference.page_pool import PagePool
 from priml.model.attention.paged_kvcache import (
     PagedKVCache,
     PageSlots,
@@ -86,7 +87,7 @@ class PagedTransformerSampler:
         memory_fraction: float = 0.9
         """Share of the device's memory the pool may bring the total to."""
 
-        max_num_seqs: int = 512
+        max_num_seqs: int = 1_024
         """Most sequences decoding at once."""
 
         max_num_batched_tokens: int = 16_384
@@ -96,13 +97,12 @@ class PagedTransformerSampler:
         """Longest prompt plus continuation."""
 
         graph_batch_sizes: list[int] = field(
-            default_factory=lambda: [1, 8, 32, 64, 128, 256, 512],
+            default_factory=lambda: [1, 2, 4, 8, *range(16, 1_025, 16)],
         )
         """Decode batch sizes replayed from a CUDA graph; a step pads up to the
-        next one, and a larger one runs without a graph. Padding rows
-        attend no keys, and a matmul of few rows reads its weights in the same
-        time as one of a few more, so sparse sizes cost little throughput and
-        each saves a compile. Empty graphs nothing."""
+        next one, and a larger one runs without a graph. Padding rows attend no
+        keys but still cost their matmuls and launches, so sizes step by 16
+        rows, as nano-vllm's do. Empty graphs nothing."""
 
         temperature: float = 1.0
         """Softmax temperature; 0 picks the likeliest token."""
@@ -191,19 +191,9 @@ class PagedTransformerSampler:
             for sequence in sequences:
                 self._check(sequence)
             waiting, running = deque(sequences), list[_Sequence]()
+            pending: _Pending | None = None
             while waiting or running:
-                admitted = self._admit(bound, waiting, running)
-                if admitted:
-                    running.extend(admitted)
-                    self._advance(bound, admitted, running, fresh=True)
-                else:
-                    self._reserve(bound, waiting, running)
-                    self._advance(
-                        bound,
-                        list(running),
-                        running,
-                        fresh=False,  # pragma: no mutate[truthiness] -- Read only as a condition.
-                    )
+                pending = self._advance(bound, waiting, running, pending)
         return [torch.tensor(seq.tokens[seq.prompt_length :]) for seq in sequences]
 
     def draw(self, model: TransformerLike, hidden: Tensor) -> Tensor:
@@ -253,7 +243,19 @@ class PagedTransformerSampler:
             ),
             slots=slots,
             device=device,
-            free=[],
+            pages=PagePool(0, page_size=self.config.page_size),
+            readback=(
+                torch.empty(
+                    self.config.max_num_seqs,
+                    dtype=torch.long,
+                    pin_memory=device.type == "cuda",
+                ),
+                torch.empty(
+                    self.config.max_num_seqs,
+                    dtype=torch.long,
+                    pin_memory=device.type == "cuda",
+                ),
+            ),
         )
         if self.config.num_pages < 0:
             self.num_pages = self._fitting_pages(bound)
@@ -263,7 +265,7 @@ class PagedTransformerSampler:
             page_size=self.config.page_size,
             slots=slots,
         )
-        bound.free = list(range(self.num_pages - 1, 0, -1))
+        bound.pages = PagePool(self.num_pages, page_size=self.config.page_size)
         if self.config.graph_batch_sizes:
             bound.graphs = self._capture(bound)
         self._warm(bound)
@@ -271,8 +273,10 @@ class PagedTransformerSampler:
         return bound
 
     # A compiler fixes a size of 1 as a constant, so one row and many rows are two
-    # compiles each, made here rather than mid-run. Every row reads and writes the
-    # never-used page 0.
+    # compiles each, made here rather than mid-run. FA4 picks its kernel by the batch:
+    # a prompt beside a full batch of decodes compiled a second one, 1.4 s in the
+    # middle of a 1,024-sequence run (Qwen3-0.6B, RTX 5090). Every row reads and
+    # writes the never-used page 0.
     def _warm(self, bound: _Bound) -> None:
         """Compile, against the real pool, every step shape the model's pieces see."""
         config = self.config
@@ -287,14 +291,19 @@ class PagedTransformerSampler:
             decoded = [2]
         else:
             decoded = list[int]()
-        shapes = [(rows, 0), (1, 0)] + [(count, length - 1) for count in decoded]
-        for count, start in shapes:
+        shapes = [
+            [0] * rows,
+            [0],
+            *([length - 1] * count for count in decoded),
+            [length - 1] * (config.max_num_seqs - 1) + [0],
+        ]
+        for starts in shapes:
             # Token ids and page numbers alike are zeros: the steps write page 0.
             zeros = [0] * length
             step = _step(
-                [zeros] * count,
-                [zeros[: -(-length // config.page_size)]] * count,
-                [start] * count,
+                [zeros] * len(starts),
+                [zeros[: -(-length // config.page_size)]] * len(starts),
+                starts,
                 page_size=config.page_size,
                 width=self._width,
                 device=bound.device,
@@ -337,25 +346,29 @@ class PagedTransformerSampler:
                 f"{self.num_pages - 1}.",
             )
 
+    # A sequence's leading pages that still hold its keys, from an eviction or a prompt
+    # another shares, are reused, and only the rest is computed.
     def _admit(
         self,
         bound: _Bound,
         waiting: deque[_Sequence],
         running: list[_Sequence],
+        *,
+        budget: int,
     ) -> list[_Sequence]:
-        """Give pages to the waiting sequences that fit this prefill, in order."""
+        """Give pages to the waiting sequences whose tokens fit ``budget``, in order."""
         config = self.config
         admitted: list[_Sequence] = []
-        budget = config.max_num_batched_tokens
         while waiting and len(running) + len(admitted) < config.max_num_seqs:
             sequence = waiting[0]
-            pages = -(-len(sequence.tokens) // config.page_size)
-            if len(sequence.tokens) > budget or pages > len(bound.free):
+            held = bound.pages.admit(sequence.tokens, budget=budget)
+            if held is None:
                 break
             waiting.popleft()
-            sequence.pages = [bound.free.pop() for _ in range(pages)]
+            sequence.pages, sequence.computed = held
+            sequence.sealed = sequence.computed // config.page_size
             admitted.append(sequence)
-            budget -= len(sequence.tokens)
+            budget -= len(sequence.tokens) - sequence.computed
         return admitted
 
     def _reserve(
@@ -372,49 +385,151 @@ class PagedTransformerSampler:
                 sequence.pages,
             ):
                 index += 1
-            elif bound.free:
-                sequence.pages.append(bound.free.pop())
+            elif bound.pages.free:
+                sequence.pages.append(bound.pages.take())
                 index += 1
             else:
                 evicted = running.pop()
-                bound.free.extend(evicted.pages)
+                bound.pages.release(evicted.pages)
                 evicted.pages = []
                 waiting.appendleft(evicted)
                 self.num_preemptions += 1
 
+    # Each decode step is launched before the last one's tokens are read, so the
+    # host lays out the next step while the device runs this one: at 1,024
+    # sequences the device otherwise waited 2.2% of the run between steps
+    # (Qwen3-0.6B, RTX 5090). vLLM schedules asynchronously and SGLang overlaps
+    # its scheduler the same way.
+    # A step in flight feeds the next its drawn tokens on the device. The next drops the
+    # sequences ``pending`` ends by budget; one a stop token ends runs one step more,
+    # whose token is dropped. Evicting for pages needs the tokens on the host, so it
+    # lands ``pending`` first.
+    # Admitted sequences prefill in the decode step, as vLLM batches prefill and decode
+    # tokens: at 1,024 sequences 618 of 625 prefills held one re-admitted sequence, at
+    # 8.3 us a token against 5.3 for a full step, and every decode waited for them.
     def _advance(
         self,
         bound: _Bound,
-        batch: list[_Sequence],
+        waiting: deque[_Sequence],
         running: list[_Sequence],
+        pending: _Pending | None,
+    ) -> _Pending | None:
+        """Launch running's decodes and the prefills that fit; then land ``pending``."""
+        drawn = None
+        if pending is None:
+            self._reserve(bound, waiting, running)
+            batch = list(running)
+        else:
+            kept = [
+                index
+                for index, sequence in enumerate(pending.batch)
+                if not sequence.finished
+                and len(sequence.tokens) + 1 - sequence.prompt_length < sequence.budget
+            ]
+            batch = [pending.batch[index] for index in kept]
+            if not self._reserve_ahead(bound, batch):
+                self._land(bound, pending, running)
+                return None
+            if len(kept) == len(pending.batch):
+                drawn = pending.drawn
+            elif kept:
+                drawn = pending.drawn[torch.tensor(kept, device=bound.device)]
+        admitted = self._admit(
+            bound,
+            waiting,
+            running,
+            budget=self.config.max_num_batched_tokens - len(batch),
+        )
+        running.extend(admitted)
+        batch += admitted
+        launched = self._launch(bound, batch, drawn=drawn) if batch else None
+        if pending is not None:
+            self._land(bound, pending, running)
+        return launched
+
+    def _reserve_ahead(self, bound: _Bound, batch: list[_Sequence]) -> bool:
+        """Give each sequence a page for the token in flight; False if one has none."""
+        for sequence in batch:
+            if len(sequence.tokens) // self.config.page_size < len(sequence.pages):
+                continue
+            if not bound.pages.free:
+                return False
+            sequence.pages.append(bound.pages.take())
+        return True
+
+    # ``drawn`` holds the newest token of ``batch``'s leading sequences, drawn on the
+    # device by a step still in flight.
+    def _launch(
+        self,
+        bound: _Bound,
+        batch: list[_Sequence],
         *,
-        fresh: bool,
-    ) -> None:
-        """Run one step over ``batch``, append a token to each, and retire the done."""
+        drawn: Tensor | None = None,
+    ) -> _Pending:
+        """Queue one step over ``batch`` and the copy of its drawn tokens to the host."""
+        held = 0 if drawn is None else len(drawn)
+        decode = all(
+            len(sequence.tokens) - sequence.computed == 1 for sequence in batch[held:]
+        )
         graphs = bound.graphs
-        if fresh or graphs is None or len(batch) > graphs.largest:
+        if not decode or graphs is None or len(batch) > graphs.largest:
             graphs = None
         step = _step(
             [sequence.tokens for sequence in batch],
             [sequence.pages for sequence in batch],
-            [0 if fresh else len(sequence.tokens) - 1 for sequence in batch],
+            [
+                len(sequence.tokens) if index < held else sequence.computed
+                for index, sequence in enumerate(batch)
+            ],
             page_size=self.config.page_size,
             width=self._width,
             device=bound.device,
             shared=graphs is not None,
+            pending=held,
         )
+        if drawn is not None:
+            step = replace(
+                step,
+                tokens=drawn
+                if held == len(step.tokens)
+                else torch.cat((drawn, step.tokens[held:])),
+            )
         hidden = (
             bound.forward(step) if graphs is None else graphs.replay(step, len(batch))
         )
+        tokens = self._draw(bound.model, hidden)
+        bound.flip = not bound.flip
+        host = bound.readback[bound.flip][: len(batch)]
+        host.copy_(tokens, non_blocking=True)
+        return _Pending(
+            batch=batch,
+            drawn=tokens,
+            host=host,
+            ready=_ready(bound.device),
+        )
+
+    def _land(self, bound: _Bound, pending: _Pending, running: list[_Sequence]) -> None:
+        """Read a step's tokens, append one to each live sequence, retire the done."""
+        pending.ready.synchronize()
         eos = self.config.eos_tokens
-        tokens = cast(Sequence[int], self._draw(bound.model, hidden).tolist())
-        for sequence, token in zip(batch, tokens, strict=True):
+        tokens = cast(Sequence[int], pending.host.tolist())
+        for sequence, token in zip(pending.batch, tokens, strict=True):
+            if sequence.finished:
+                continue
+            sequence.computed = len(sequence.tokens)
+            sequence.sealed = bound.pages.seal(
+                sequence.pages,
+                sequence.tokens,
+                sealed=sequence.sealed,
+                computed=sequence.computed,
+            )
             sequence.tokens.append(token)
             if len(sequence.tokens) - sequence.prompt_length == sequence.budget or (
                 token in eos
             ):
-                bound.free.extend(sequence.pages)
+                bound.pages.release(sequence.pages)
                 sequence.pages = []
+                sequence.finished = True
                 running.remove(sequence)
 
     def _capture(self, bound: _Bound) -> _Graphs:
@@ -458,6 +573,24 @@ class _Sequence:
     prompt_length: int
     budget: int
     pages: list[int] = field(default_factory=list)
+    computed: int = 0
+    """Leading tokens whose keys its pages hold."""
+
+    sealed: int = 0
+    """Leading pages the pool can reuse for another sequence with these tokens."""
+
+    finished: bool = False
+    """Ended by budget or stop token; a step already in flight drops its token."""
+
+
+@dataclass(slots=True, kw_only=True)
+class _Pending:
+    """A step queued on the device, its drawn tokens on their way to the host."""
+
+    batch: list[_Sequence]
+    drawn: Tensor
+    host: Tensor
+    ready: _Ready
 
 
 @dataclass(slots=True, kw_only=True)
@@ -543,15 +676,20 @@ class _Graphs:
 
 @dataclass(slots=True, kw_only=True)
 class _Bound:
-    """What the sampler keeps for one model: its pool, free pages and graphs."""
+    """What the sampler keeps for one model: its pool, its pages and graphs."""
 
     model: SampledTransformer
     proj_in: TensorModule
     cache: dict[DepthIndex, PagedKVCache]
     slots: PageSlots
     device: torch.device
-    free: list[int]
+    pages: PagePool
+    readback: tuple[Tensor, Tensor]
+    """Two host buffers for drawn tokens: a step in flight copies into one while
+    the host reads the last step's from the other."""
+
     graphs: _Graphs | None = None
+    flip: bool = False
 
     def forward(self, step: _Step) -> Tensor:
         """Run the blocks over a step's tokens; the head runs apart, on the result.
@@ -584,6 +722,26 @@ class _Bound:
         )[step.last]
 
 
+class _Ready(Protocol):
+    def synchronize(self) -> None: ...
+
+
+class _Done:
+    """Readiness of work a host device finished as it ran."""
+
+    def synchronize(self) -> None:
+        """Return at once."""
+
+
+def _ready(device: torch.device) -> _Ready:
+    """Mark where the work queued on ``device`` stands, to wait for it alone later."""
+    if device.type != "cuda":
+        return _Done()
+    event = torch.cuda.Event()
+    event.record()
+    return event
+
+
 def _warmup(config: PagedTransformerSampler.Config, *, device: torch.device) -> _Step:
     """Lay out the widest prefill: page-long prompts filling a step, all on page 1."""
     length = min(config.page_size, config.max_num_batched_tokens)
@@ -600,6 +758,8 @@ def _warmup(config: PagedTransformerSampler.Config, *, device: torch.device) -> 
 
 # Every page-table row is ``width`` pages, padded with page 0: a compiled step would
 # otherwise compile again for each new widest sequence.
+# The first ``pending`` sequences each hold one more token than ``tokens``, drawn on
+# the device by a step still in flight; its id here is a placeholder.
 def _step(
     tokens: list[list[int]],
     pages: list[list[int]],
@@ -609,14 +769,22 @@ def _step(
     width: int,
     device: torch.device,
     shared: bool = False,
+    pending: int = 0,
 ) -> _Step:
     """Lay out each sequence's tokens from its start on: its keys before are cached."""
-    spans = [range(start, len(row)) for row, start in zip(tokens, starts, strict=True)]
+    lengths = [len(row) + (index < pending) for index, row in enumerate(tokens)]
+    spans = [
+        range(start, length) for start, length in zip(starts, lengths, strict=True)
+    ]
     bounds = [0]
     for span in spans:
         bounds.append(bounds[-1] + len(span))
     longs = [
-        [row[p] for row, span in zip(tokens, spans, strict=True) for p in span],
+        [
+            row[p] if p < len(row) else 0
+            for row, span in zip(tokens, spans, strict=True)
+            for p in span
+        ],
         [p for span in spans for p in span],
         [
             row[p // page_size] * page_size + p % page_size
@@ -627,7 +795,7 @@ def _step(
     ]
     ints = [
         bounds,
-        [len(row) for row in tokens],
+        lengths,
         [page for row in pages for page in row + [0] * (width - len(row))],
     ]
     tokens_in, positions, slot_mapping, last, cu_seqlens, seqused_k, page_table = [

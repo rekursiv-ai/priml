@@ -10,9 +10,11 @@ Each point samples N prompts of 100 to 1024 random token ids, each continued by
 nano-vllm's bench.py. Repeat r draws its requests from seed r, so the first
 repeat at N=256 is that benchmark request for request, and no repeat sends a
 prompt an earlier one sent: nano-vllm caches prompt prefixes, and a repeated
-prompt would skip its prefill. Both engines take the same requests and the
-same limits: 256-token pages, 90% of the device, 512 sequences and 16,384
-prompt tokens a step, 4,096 tokens a sequence, and decode graphs up to 512.
+prompt would skip its prefill. Both engines take the same requests and run
+their defaults: 256-token pages, 90% of the device, 16,384 prompt tokens a
+step and 4,096 tokens a sequence for both; nano-vllm decodes at most 512
+sequences at once, with graphs to 512, and the sampler 1,024, with graphs to
+1,024.
 Throughput is generated tokens over wall time; the table reports the median
 repeat's. nano-vllm runs first, in its own interpreter, and exits before the
 sampler loads, so neither holds memory the other needs.

@@ -41,9 +41,10 @@ class Sdpa(nn.Module):
     packed      FlashAttention 4        FA4; SDPA under a segment   SDPA under
                                         mask when recording         a segment
                                         gradients                   mask
-    paged       FlashAttention 4        torch FA2 for few or many   SDPA over
-                                        sequences, FA4 between      gathered
-                                                                    pages
+    paged       Triton split-key        Triton split-key decode     SDPA over
+                decode for one query a  for one query a sequence,   gathered
+                sequence on SM90, FA4   FA4 otherwise               pages
+                otherwise
     ==========  ======================  ==========================  ==========
 
     FlashAttention runs only half-precision, causal calls without a mask or
@@ -265,8 +266,8 @@ class SdpaNaive(nn.Module):
 
 # Measured on an RTX 5090 (SM120): FA4 refuses to split keys there and its key and
 # value gradients are wrong, so rows stay on SDPA, which wins or ties, and a forward
-# that records gradients never reaches FA4. ``flash.paged_attention`` picks FA4 or
-# torch's FA2 per decode.
+# that records gradients never reaches FA4. ``flash.paged_attention`` sends a decode to
+# the Triton decode there and on SM90.
 def _backend(
     q: Tensor,
     k: Tensor,
