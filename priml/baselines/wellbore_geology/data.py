@@ -2414,7 +2414,7 @@ FORMATIONS: Final = (
     "ASTNL",
     "EGFDU",
     "EGFDL",
-    "BUDA",  # codespell:ignore buda -- Required ROGII horizontal CSV formation key.
+    "BUDA",  # Required ROGII horizontal CSV formation key.
 )
 
 

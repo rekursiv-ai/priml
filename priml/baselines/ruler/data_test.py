@@ -20,7 +20,7 @@ def test_the_suite_is_their_thirteen_tasks_in_order() -> None:
         "niah_multiquery",
         "vt",
         "cwe",
-        "fwe",  # codespell:ignore fwe
+        "fwe",  # spellchecker:disable-line
         "qa_1",
         "qa_2",
     ]

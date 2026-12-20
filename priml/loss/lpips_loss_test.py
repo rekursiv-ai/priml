@@ -185,7 +185,7 @@ class _TinyLPIPS(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.net = _TinyTrunk()
-        self.lins = nn.ModuleList(  # codespell:ignore lins
+        self.lins = nn.ModuleList(  # spellchecker:disable-line
             [nn.Conv2d(2, 1, 1, bias=False)],
         )
 
@@ -194,7 +194,7 @@ class _TinyLPIPS(nn.Module):
         a, b = self.net(x)[0], self.net(xhat)[0]
         a = a / (a.square().sum(dim=1, keepdim=True).sqrt() + 1e-10)
         b = b / (b.square().sum(dim=1, keepdim=True).sqrt() + 1e-10)
-        head = self.lins[0]  # codespell:ignore lins
+        head = self.lins[0]  # spellchecker:disable-line
         return head((a - b).square()).mean(dim=(2, 3), keepdim=True)
 
 

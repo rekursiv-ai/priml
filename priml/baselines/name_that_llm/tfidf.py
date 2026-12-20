@@ -122,7 +122,7 @@ def english_words() -> WordNgrams.Config:
         "am",
         "among",
         "amongst",
-        "amoungst",  # codespell:ignore amoungst
+        "amoungst",  # spellchecker:disable-line
         "amount",
         "an",
         "and",
@@ -162,11 +162,11 @@ def english_words() -> WordNgrams.Config:
         "call",
         "can",
         "cannot",
-        "cant",  # codespell:ignore cant
+        "cant",
         "co",
         "con",
         "could",
-        "couldnt",  # codespell:ignore couldnt
+        "couldnt",
         "cry",
         "de",
         "describe",
@@ -216,7 +216,7 @@ def english_words() -> WordNgrams.Config:
         "go",
         "had",
         "has",
-        "hasnt",  # codespell:ignore hasnt
+        "hasnt",
         "have",
         "he",
         "hence",
@@ -280,7 +280,7 @@ def english_words() -> WordNgrams.Config:
         "no",
         "nobody",
         "none",
-        "noone",  # codespell:ignore noone
+        "noone",
         "nor",
         "not",
         "nothing",
