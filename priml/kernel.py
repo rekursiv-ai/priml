@@ -17,7 +17,8 @@ launch is wrapped in exactly once, whichever thread asks first.
 
 from __future__ import annotations
 
-from functools import wraps
+from collections.abc import Callable
+from dataclasses import dataclass
 from importlib import import_module
 from types import FunctionType
 from typing import TYPE_CHECKING, Protocol
@@ -26,8 +27,6 @@ import threading
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     import triton
 else:
     from wrapt import lazy_import
@@ -43,7 +42,7 @@ class Kernel(Protocol):
         ...
 
 
-def registered_once[*Ts, R](register: Callable[[*Ts], R]) -> Callable[[*Ts], R]:
+def registered_once[**P, R](register: Callable[P, R]) -> Registered[P, R]:
     """Cache ``register``'s result per arguments, making it once across threads.
 
     A torch custom op is registered by name once per process: two threads that
@@ -58,17 +57,35 @@ def registered_once[*Ts, R](register: Callable[[*Ts], R]) -> Callable[[*Ts], R]:
       registered: ``register``, cached, its calls one at a time.
 
     """
-    made: dict[tuple[*Ts], R] = {}
-    lock = threading.Lock()
+    return Registered(register=register, made={}, lock=threading.Lock())
 
-    @wraps(register)
-    def registered(*args: *Ts) -> R:
-        with lock:
-            return (
-                made[args] if args in made else made.setdefault(args, register(*args))
-            )
 
-    return registered
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Registered[**P, R]:
+    """A registration made once per arguments; see :func:`registered_once`."""
+
+    register: Callable[P, R]
+    made: dict[tuple[object, ...], R]
+    lock: threading.Lock
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
+        """Return the registration for these arguments, making it on the first call."""
+        key = (*args, *sorted(kwargs.items()))
+        with self.lock:
+            if key not in self.made:
+                self.made[key] = self.register(*args, **kwargs)
+            return self.made[key]
+
+    def cache_clear(self) -> None:
+        """Forget every registration, so the next call for its arguments makes it again.
+
+        Registering a torch custom op again destroys the first registration's
+        library, so a test that must run ``register`` itself clears the cache
+        rather than calling it around the cache: every later call then gets the
+        live registration, not the destroyed one.
+        """
+        with self.lock:
+            self.made.clear()
 
 
 def jit_kernel(
