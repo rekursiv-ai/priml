@@ -711,6 +711,37 @@ def test_the_interpreted_ingest_and_emit_store_as_the_torch_ops(step: int) -> No
         assert torch.equal(got, want), index
 
 
+def test_registering_the_step_ops_gives_host_rows_the_torch_ops() -> None:
+    # The registration is cached per process, so in a shared worker another file's
+    # test may run it first; cleared, it runs here, where its coverage counts. Calling
+    # it around the cache would destroy the cached ops every later test launches.
+    rollout_module._step_ops("priml_craftax")
+    rollout_module._step_ops.cache_clear()
+    ops = rollout_module._step_ops("priml_craftax")
+    rollout, env = _fp32_rollout()
+    try:
+        graph = rollout.graphs[0][1]
+        env.terminals[graph.rows] = torch.tensor([1.0, 0.0, 0.0, 1.0])
+        graph.uploaded_observations.copy_(env.observations[graph.rows])
+        graph.uploaded_mask.copy_(env.action_mask[graph.rows])
+        graph.uploaded_rewards.copy_(torch.randn_like(graph.uploaded_rewards))
+        graph.uploaded_terminals.copy_(env.terminals[graph.rows])
+        graph.state.copy_(torch.randn_like(graph.state))
+        sampled = [torch.randn(4), torch.randn(4), torch.randn(4)]
+        torch_rows, op_rows = (
+            _stored_rows(graph, ingest=ingest, emit=emit, sampled=sampled)
+            for ingest, emit in (
+                (rollout_module._ingest_torch, rollout_module._emit_torch),
+                (ops.ingest, ops.emit),
+            )
+        )
+    finally:
+        rollout.close()
+    assert not torch.equal(torch_rows[0], graph.state)
+    for index, (want, got) in enumerate(zip(torch_rows, op_rows, strict=True)):
+        assert torch.equal(got, want), index
+
+
 def _stored_rows(
     graph: StepGraph,
     *,

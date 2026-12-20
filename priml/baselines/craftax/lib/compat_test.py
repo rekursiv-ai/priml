@@ -88,6 +88,16 @@ def test_the_sum_of_squares_is_one_op_on_every_device() -> None:
     ]
 
 
+def test_registering_the_sum_of_squares_gives_the_host_its_torch_tree() -> None:
+    # The registration is cached per process, so in a shared worker another file's
+    # test may run it first; cleared, it runs here, where its coverage counts. Calling
+    # it around the cache would destroy the cached op every later test launches.
+    compat._sum_squares_op()
+    compat._sum_squares_op.cache_clear()
+    op = compat._sum_squares_op()
+    assert float(op(torch.tensor([4096.0, 1.0, 1.0, 1.0]))) == 16_777_218.0
+
+
 def test_the_exact_muon_takes_fused_muons_hyperparameters() -> None:
     config = ExactMuon.Config()
     config.lr = 0.25

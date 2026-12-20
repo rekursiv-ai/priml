@@ -99,6 +99,19 @@ def test_a_registration_runs_once_per_arguments_whatever_the_threads() -> None:
     assert made == ["a", "b"]
 
 
+def test_a_cleared_registration_is_made_again_and_served_from_then_on() -> None:
+    made: list[str] = []
+    crowded = threading.Event()
+    crowded.set()
+    registered = registered_once(partial(_register, made, crowded))
+    first = registered("a")
+    registered.cache_clear()
+    again = registered("a")
+    assert made == ["a", "a"]
+    assert again is not first
+    assert registered("a") is again
+
+
 def _register(made: list[str], crowded: threading.Event, name: str) -> list[str]:
     """Register ``name``; hold the first call until four have entered, or 50 ms pass."""
     made.append(name)
