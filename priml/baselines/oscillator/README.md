@@ -13,6 +13,10 @@ adds frozen sensor bursts, a pre-forecast outage and up to four changes in
 [Part six](docs/PART_SIX.md) traces part five's ambiguity to fit bounds outside the
 training ranges, checks solvability inside them, and lengthens the outage to
 24–32 readings in `exp055`–`exp056`.
+[Part seven](docs/PART_SEVEN.md) gives part six to Claude agents through
+`scripts/agent_eval.py`; with or without the equations they beat the zero forecast.
+[Part eight](docs/PART_EIGHT.md) tries to harden part six until blind agents fail; no variant
+that keeps the future pinned down stops them.
 
 This is a preliminary comparison for the proposed forecasting benchmark. It
 establishes ordinary forecasting controls before adding an agent that chooses
