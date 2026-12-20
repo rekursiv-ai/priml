@@ -31,7 +31,7 @@ from priml.baselines.craftax.game.observation import (
     compute_observations_numba,
     compute_symbolic_observations_numba,
 )
-from priml.baselines.craftax.game.rng import rand_r_numba
+from priml.baselines.craftax.game.rng import rand_r_numba, rng_f32_numba
 from priml.baselines.craftax.game.state import (
     ACHIEVEMENT_REWARD_MAP,
     ACTION_OBS_SIZE,
@@ -447,6 +447,79 @@ def test_fresh_worlds_are_generated_from_the_environment_stream(
     assert template.tobytes() == new_states(1).tobytes()
 
 
+def test_a_generated_world_never_starts_from_an_excluded_seed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stream skips every excluded state, and only those, before generating.
+
+    The generator stands in as a recorder of the seed it starts from, its
+    stream's state. Environments start on each edge of the range ``[5, 9)``:
+    below it, its first and last seed, and its stop.
+    """
+    seeds: list[int] = []
+
+    def generate(
+        state: EnvState,
+        rng: Array1[np.uint32],
+        smooth: object,
+        dungeon: object,
+    ) -> None:
+        seeds.append(int(rng[0]))
+        generate_small_world(state, rng, smooth, dungeon)
+
+    monkeypatch.setattr(step, "generate_world_numba", generate)
+    template = new_states(1)
+    rules = step.Rules(fresh_worlds=True, excluded_worlds=((5, 9), (20, 21)))
+    starts = [4, 5, 8, 9]
+    batch = _batch(len(starts), template, rules)
+    seeds.clear()
+    for i, start in enumerate(starts):
+        batch.rngs[i] = start
+        step.restart_numba(batch.states, i, batch.rngs[i : i + 1], template, rules)
+    skipped: list[int] = []
+    for start in (5, 8):
+        stream = np.array([start], dtype=np.uint32)
+        while 5 <= stream[0] < 9 or stream[0] == 20:
+            rand_r_numba(stream)
+        skipped.append(stream.item())
+    assert seeds == [4, *skipped, 9]
+    assert not any(5 <= seed < 9 or seed == 20 for seed in seeds)
+
+
+@pytest.mark.parametrize("fraction", [0.0, 0.5, 1.0])
+def test_a_mixed_restart_draws_its_share_then_a_world(
+    monkeypatch: pytest.MonkeyPatch,
+    fraction: float,
+) -> None:
+    """One ``rng_f32`` draw below the share generates; the rest copy a pool world.
+
+    The pool's last world is the zeroed template, which a pool draw never
+    picks. The expected worlds are worked out from the same streams here.
+    """
+    monkeypatch.setattr(step, "generate_world_numba", generate_small_world)
+    pool = np.concatenate([small_worlds(2), new_states(1)])
+    rules = step.Rules(fresh_worlds=True, fresh_fraction=np.float32(fraction))
+    num_envs = 5
+    batch = _batch(num_envs, pool, rules)
+    marked = small_worlds(MAP_SIZE)
+    generated = 0
+    for i in range(num_envs):
+        drawn = np.array([i], dtype=np.uint32)
+        if rng_f32_numba(drawn) < np.float32(fraction):
+            generated += 1
+            index = int(rand_r_numba(drawn) % MAP_SIZE)
+            world: bytes = marked[index : index + 1].tobytes()
+        else:
+            index = int(rand_r_numba(drawn) % 2)
+            world = pool[index : index + 1].tobytes()
+        assert batch.states[i : i + 1].tobytes() == world
+        assert batch.rngs[i] == drawn[0]
+    if fraction == 0.5:
+        assert 0 < generated < num_envs
+    else:
+        assert generated == fraction * num_envs
+
+
 def test_the_symbolic_rule_writes_original_craftaxs_one_hot_view() -> None:
     pool = small_worlds(1)
     batch = _batch(1, pool, step.Rules(symbolic_observation=True))
@@ -658,7 +731,9 @@ def test_a_reset_starts_the_step_count_and_the_undefined_event_record_afresh() -
 @pytest.mark.parametrize(
     ("kernel", "arguments", "option", "code"),
     [
-        (step._restart_numba, 5, 4, "generate_world_numba"),
+        (step._restart_numba, 7, 4, "generate_world_numba"),
+        (step._generates_numba, 2, 1, "rng_f32_numba"),
+        (step._skip_excluded_numba, 2, 1, "_excluded_numba"),
         (step._write_observation_numba, 4, 3, "compute_symbolic_observations_numba"),
         (step._step_layout_numba, 6, 4, "SYMBOLIC_OBSERVATION_RECORD"),
         (step._step_layout_numba, 6, 5, "ACTION_OBSERVATION_RECORD"),
@@ -668,6 +743,8 @@ def test_a_reset_starts_the_step_count_and_the_undefined_event_record_afresh() -
     ],
     ids=[
         "fresh-worlds",
+        "fresh-share",
+        "excluded-worlds",
         "symbolic-view",
         "step-symbolic-rows",
         "step-action-rows",
@@ -735,6 +812,8 @@ def test_the_options_play_never_reads_reach_it_as_none(
         uncapped_permille=9,
         practice=True,
         boss_fight_reward=_BOSS_FIGHT,
+        fresh_fraction=np.float32(0.25),
+        excluded_worlds=((3, 4),),
     )
     pool = small_worlds(1)
     _step(_batch(1, pool, rules), pool, Action.NOOP)

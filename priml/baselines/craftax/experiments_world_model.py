@@ -19,6 +19,8 @@ change.
             +-- exp005     trained with the policy
             |     +-- exp008     stopped after 1B
             +-- exp007     stopped after 1B
+    experiments.exp002    the board-encoder recipe, 20B
+      +-- exp009     the Lean student, reading the encoder world-model exp021
 
 Not yet reproducible: exp003 to exp008 read a world model the original runs
 fitted, which no experiment here trains. Their factories raise
@@ -40,21 +42,32 @@ import math
 
 from configgle import PartialConfig
 
+from priml.baselines.craftax.env import MixedWorlds
 from priml.baselines.craftax.experiments import (
     CraftaxTrainLoop,
+    exp002 as experiments_exp002,
     exp007 as experiments_exp007,
 )
+from priml.baselines.craftax.game.state import ATN_DIM
 from priml.baselines.craftax.model import MinGRUPolicy
-from priml.baselines.craftax.train_step import ProgressSchedule
-from priml.baselines.craftax.world_model.experiments import exp001 as world_model_exp001
+from priml.baselines.craftax.train_step import AgentWindows, ProgressSchedule
+from priml.baselines.craftax.world_model.capture.seeds import FINAL_BANK_ENVELOPE
+from priml.baselines.craftax.world_model.experiments import (
+    exp001 as world_model_exp001,
+    exp021,
+)
 from priml.baselines.craftax.world_model.feature import (
     Flash4CacheAttention,
     InitialWeights,
+    LegalActionProbabilities,
     TrainedWeights,
     WorldModelFeature,
 )
-from priml.math.schedules import warmup
+from priml.baselines.craftax.world_model.model import WorldModel
+from priml.math.schedules import cosine, warmup
 from priml.model.linear import Linear
+from priml.runtime import MultiProcess
+from priml.train.parallelism import ManualDataParallel, SumGradients
 from priml.train.tracker import TrackerList, WandbTracker, unwrap_tracker_config
 
 
@@ -481,3 +494,111 @@ def exp008() -> CraftaxTrainLoop:
     """
     msg = "TODO: exp008 builds once exp003 does; see exp003's docstring."  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
     raise NotImplementedError(msg)
+
+
+def linear_warmup_cosine(progress: float, *, warmup_fraction: float) -> float:
+    """Ramp linearly from zero, then anneal along a half cosine over the rest.
+
+    Args:
+      progress: Fraction of the budget spent.
+      warmup_fraction: Share of the run spent ramping, in ``[0, 1)``.
+
+    Returns:
+      multiplier: The rate's share of its peak value.
+
+    """
+    # Each factor is 1 on the other's leg: the cosine clamps progress before the peak.
+    return warmup(progress, fraction=warmup_fraction) * cosine(
+        (progress - warmup_fraction) / (1.0 - warmup_fraction),
+    )
+
+
+def exp009() -> CraftaxTrainLoop:
+    """experiments.exp002 as the Lean student, reading the encoder world-model exp021.
+
+    The Lean students' run configuration (s321-s323) as one treatment:
+    rewards / 8, unclamped, ending at the necromancer's fall, no aids; 1,907
+    rollouts of 524,288 (1B) inside exp002's 20B schedule, its first 250M a
+    linear ramp; four ranks summing gradients, two buffers each; restarts
+    from the 8,192 pool worlds or 20% fresh, never a FINAL bank seed; the
+    frozen encoder's ``[s p_legal, z]`` through a zero-init projection.
+
+    Hypothesis:
+      Each of seeds 73-75 wins at least ~43% of the FINAL bank's first
+      episodes, as the Lean students won 42.4, 42.7 and 44.4%.
+
+    References:
+      The original runs' Lean students s321-s323.
+
+    Results:
+      H200 x 4 per seed: 42.5, 46.8 and 48.6% of the FINAL bank.
+
+    Returns:
+      cfg: Configured CraftaxTrainLoop; launch it with ``torchrun --nproc-per-node 4``.
+
+    """
+    cfg = experiments_exp002()
+    cfg.study_name = "craftax-world-model-rl"
+    cfg.experiment_name = "exp009"
+    trackers = cfg.tracker
+    assert isinstance(trackers, TrackerList.Config)
+    dashboard = unwrap_tracker_config(trackers.trackers["wandb"])
+    assert isinstance(dashboard, WandbTracker.Config)
+    dashboard.project = "craftax-world-model-rl"
+    dashboard.group = "exp009"
+    cfg.step.env.rules.end_on_boss_defeat = True
+    cfg.step.reward_scale = 0.125
+    cfg.step.reward_clip = math.inf
+    # The Lean students' 1,907 rollouts of 524,288 transitions, exp002's epoch.
+    cfg.max_steps = 1_907
+    schedule = cfg.step.schedule
+    assert isinstance(schedule, ProgressSchedule.Config)
+    schedule.curve = PartialConfig(
+        linear_warmup_cosine,
+        warmup_fraction=250_000_000 / 20_000_000_000,
+    )
+
+    feature = cfg.step.feature = WorldModelFeature.Config()
+    assert isinstance(feature.weights, TrainedWeights.Config)
+    world_model = exp021()
+    feature.weights.experiment = f"{exp021.__module__}.{exp021.__name__}"
+    feature.weights.checkpoint = Path(
+        f"/runs/{world_model.study_name}/{world_model.experiment_name}/checkpoints/"
+        f"step_{int(world_model.max_steps):08d}.pt",
+    )
+    world = world_model.step.model
+    assert isinstance(world, WorldModel.Config)
+    feature.layers = world.transformer.num_layers
+    feature.attention = Flash4CacheAttention.Config()
+    feature.compile = PartialConfig(
+        torch.compile,
+        fullgraph=True,
+        dynamic=False,
+        mode="max-autotune-no-cudagraphs",
+    )
+    tap = feature.tap = LegalActionProbabilities.Config()
+    # RMS(z) / RMS(p_legal) over exp016 s74 and s77's play, 6.3M decisions.
+    tap.scale = 7.359476704874182
+    model = cfg.step.model
+    assert isinstance(model, MinGRUPolicy.Config)
+    proj = model.proj_feature = Linear.Config()
+    proj.channels_in = world.transformer.channels_in + ATN_DIM
+    proj.init_weight = nn.init.zeros_
+
+    mixed = cfg.step.env.restart = MixedWorlds.Config()
+    mixed.fresh.excluded_worlds = [
+        (FINAL_BANK_ENVELOPE.start, FINAL_BANK_ENVELOPE.stop),
+    ]
+    runtime = cfg.runtime = MultiProcess.Config()
+    runtime.device = "cuda"
+    runtime.mesh_topology = {"dp": 4, "pp": 1, "tp": 1}
+    cfg.step.parallelism = ManualDataParallel.Config()
+    cfg.step.gradient_reduction = SumGradients.Config()
+    # Lean's 1,024 x 512 rollout, a quarter per rank: 524,288 transitions, as exp002's.
+    cfg.step.env.num_envs = 256
+    cfg.step.env.num_buffers = 2
+    cfg.step.rollout.horizon = 512
+    windows = cfg.step.learner
+    assert isinstance(windows, AgentWindows.Config)
+    windows.minibatch_size //= runtime.mesh_topology["dp"]
+    return cfg

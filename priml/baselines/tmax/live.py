@@ -10,7 +10,7 @@ weights back to vLLM before asking for the next update.
 from __future__ import annotations
 
 from dataclasses import asdict, field
-from typing import TYPE_CHECKING, Protocol, override, runtime_checkable
+from typing import TYPE_CHECKING, override
 
 from configgle import Makes
 from treekle import from_plain
@@ -29,12 +29,11 @@ from priml.baselines.tmax.scripts.runner import (
 )
 from priml.baselines.tmax.scripts.weight_sync import WeightSync
 from priml.runtime import is_rank_zero
+from priml.train.custom_types import ExportsHFState
 
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
-
-    from torch import Tensor
 
     import torch
 
@@ -44,15 +43,6 @@ else:
 
     # ~1050 ms; only the rank-zero broadcasts reach it.
     torch = lazy_import("torch")
-
-
-@runtime_checkable
-class ExportsHFState(Protocol):
-    """A train step that gathers its policy in Hugging Face names."""
-
-    def hf_state_dict(self) -> dict[str, Tensor]:
-        """Return full policy tensors keyed by Hugging Face name."""
-        ...
 
 
 class LiveTMaxRolloutData(TMaxRolloutData):

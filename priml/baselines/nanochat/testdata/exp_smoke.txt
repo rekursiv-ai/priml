@@ -53,7 +53,8 @@ NanoChatLoop.Config(
         │   │   │           up_proj=None,
         │   │   │           middle=None,
         │   │   │           down_proj=None,
-        │   │   │           shard='colwise'
+        │   │   │           shard='colwise',
+        │   │   │           compiler=None
         │   │   │       ),
         │   │   │       norm1=RMSNorm.Config(
         │   │   │           channels_in=32,
@@ -73,7 +74,8 @@ NanoChatLoop.Config(
         │   │   │       ),
         │   │   │       prenorm=True,
         │   │   │       checkpoint=False,
-        │   │   │       depth_index=((0, 2),)
+        │   │   │       depth_index=((0, 2),),
+        │   │   │       compiler=None
         │   │   │   ),
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=32,
@@ -117,7 +119,8 @@ NanoChatLoop.Config(
         │   │   │           up_proj=None,
         │   │   │           middle=None,
         │   │   │           down_proj=None,
-        │   │   │           shard='colwise'
+        │   │   │           shard='colwise',
+        │   │   │           compiler=None
         │   │   │       ),
         │   │   │       norm1=RMSNorm.Config(
         │   │   │           channels_in=32,
@@ -137,7 +140,8 @@ NanoChatLoop.Config(
         │   │   │       ),
         │   │   │       prenorm=True,
         │   │   │       checkpoint=False,
-        │   │   │       depth_index=((1, 2),)
+        │   │   │       depth_index=((1, 2),),
+        │   │   │       compiler=None
         │   │   │   )
         │   │   ],
         │   │   value_embedding_stride=2,

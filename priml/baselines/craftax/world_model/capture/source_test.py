@@ -15,18 +15,23 @@ import pytest
 import torch
 
 from priml.baselines.craftax.eager import eager, tiny_world
+from priml.baselines.craftax.env import WorldPool
+from priml.baselines.craftax.experiments import exp016
 from priml.baselines.craftax.game.state import DEFAULT_MAX_TIMESTEPS
+from priml.baselines.craftax.game.step import Rules
 from priml.baselines.craftax.rollout import TorchPhiloxSampler
 from priml.baselines.craftax.testing import tiny_board_policy, tiny_policy
 from priml.baselines.craftax.train_step import CraftaxTrainStep
 from priml.baselines.craftax.world_model import replay
 from priml.baselines.craftax.world_model.capture.branches import BranchFeeder
-from priml.baselines.craftax.world_model.capture.env import Schedule
+from priml.baselines.craftax.world_model.capture.env import CaptureEnv, Schedule
 from priml.baselines.craftax.world_model.capture.source import (
+    TRAINING_ONLY,
     CaptureError,
     PolicySource,
     RandomSource,
     make_source,
+    teacher_rules,
 )
 
 
@@ -98,6 +103,45 @@ def test_a_policy_source_writes_its_policys_observation_layout(
     finally:
         source.close()
     assert len(episodes) == source.env.num_envs
+
+
+def test_capture_plays_the_teachers_rules_without_its_training_options(
+    short: None,
+) -> None:
+    del short
+    # The teacher's own environment, shrunk to two worlds of a two-world pool.
+    teacher = exp016().step.env
+    teacher.num_envs = 2
+    teacher.num_buffers = 1
+    teacher.threads_per_buffer = 1
+    teacher.spin_seconds = 0.0
+    assert isinstance(teacher.restart, WorldPool.Config)
+    teacher.restart.num_worlds = 2
+    assert teacher.practice is not None
+    teacher.practice.num_donors = 1
+    played = teacher.make()
+    trained = played._batch.rules
+    played.close()
+    env = CaptureEnv(
+        teacher_rules(CaptureEnv.Config(num_envs=2), policy=exp016().step),
+        schedule=Schedule(budget=1),
+    )
+    defaults = Rules()
+    assert env.rules == trained._replace(
+        **{name: getattr(defaults, name) for name in TRAINING_ONLY},
+    )
+    changed = {
+        name
+        for name in Rules._fields
+        if getattr(trained, name) != getattr(env.rules, name)
+    }
+    assert changed == {
+        "stall_limit",
+        "uncapped_permille",
+        "practice",
+        "boss_fight_reward",
+    }
+    assert env.rules.end_on_boss_defeat
 
 
 def test_policy_provenance_identifies_the_loaded_checkpoint(tmp_path: Path) -> None:
@@ -176,8 +220,28 @@ def test_a_source_polled_before_its_start_is_refused(tmp_path: Path) -> None:
     ]
     for source in sources:
         assert not source.finished()
-        with pytest.raises(ValueError, match="Start first"):
+        with pytest.raises(ValueError, match=r"^Start first\.$"):
             source.poll()
+        source.close()
+
+
+def test_random_play_takes_action_0_where_no_action_is_legal(
+    tmp_path: Path,
+    short: None,
+) -> None:
+    del short
+    config = RandomSource.Config(steps_per_poll=1)
+    config.env.num_envs = 2
+    source = config.make()
+    source.start(schedule=Schedule(budget=10**9), run_dir=tmp_path)
+    try:
+        env = source.env
+        assert env is not None
+        env.action_mask.zero_()
+        env.actions.fill_(7)
+        source.poll()
+        assert env.actions[:, 0].tolist() == [0, 0]
+    finally:
         source.close()
 
 

@@ -13,7 +13,7 @@ per-layer list. Each layer receives its own depth index.
 from __future__ import annotations
 
 from dataclasses import KW_ONLY, field
-from typing import Self, cast, override
+from typing import Self, override
 
 from configgle import Fig, Makeable
 from torch import Tensor, nn
@@ -25,8 +25,11 @@ from priml.model.custom_types import (
     HasDepthIndex,
     HasResetParameters,
     LayerCache,
+    RotaryFactors,
     TensorModule,
+    chain,
     propagate_attr,
+    stream,
 )
 from priml.model.legacy_keys import absorb_legacy_keys
 from priml.model.sequential import Sequential
@@ -60,6 +63,10 @@ class Transformer(nn.Module):
             default_factory=TransformerBlock.Config,
         )
         """Block template or explicit per-layer list of length num_layers."""
+
+        rope: Makeable[RotaryFactors] | None = None
+        """Rotary every block shares: computed once from the bus's ``positions``
+        and handed on as ``cos_sin``; None leaves each attention its own."""
 
         proj_out: Makeable[TensorModule] | None = None
         """Head applied after the last block; None returns hidden states.
@@ -164,6 +171,7 @@ class Transformer(nn.Module):
                 raise TypeError("A Transformer block config must build an nn.Module.")
             blocks.append(block)
         self.blocks = nn.ModuleList(blocks)
+        self.rope = None if config.rope is None else config.rope.make()
         self.proj_out = config.proj_out.make() if config.proj_out is not None else None
         # Absorb checkpoints minted before the ``proj_in`` / ``proj_out`` rename.
         absorb_legacy_keys(self, {"in_proj": "proj_in", "out_proj": "proj_out"})
@@ -199,9 +207,25 @@ class Transformer(nn.Module):
         """Apply input projection, blocks, and head."""
         if self.proj_in is not None:
             x = self.proj_in(x)
-        for block in self.blocks:
-            x = cast(Tensor, block(x, cache=cache, **kwargs))
+        bus = {**rotation(self.rope, kwargs.get("positions")), **kwargs}
+        x = stream(chain(self.blocks, x, cache=cache, **bus))
         return self.project_to_logits(x, **kwargs)
+
+
+def rotation(rope: RotaryFactors | None, positions: object) -> dict[str, object]:
+    """Return the ``cos_sin`` message a shared rotary sends; none without positions.
+
+    Args:
+      rope: The stack's shared rotary, if it has one.
+      positions: The bus's ``positions``, if any.
+
+    Returns:
+      messages: ``{"cos_sin": rope(positions)}``, or empty.
+
+    """
+    if rope is None or not isinstance(positions, Tensor):
+        return {}
+    return {"cos_sin": rope(positions)}
 
 
 def head_is_tied(config: Transformer.Config) -> bool:

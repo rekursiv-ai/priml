@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import KW_ONLY, field
 from functools import partial
-from typing import Self, cast, override
+from typing import TYPE_CHECKING, Self, cast, override
 
 from configgle import Fig, Makeable
 from torch import Tensor, nn
@@ -16,6 +16,7 @@ from priml.model.attention.attention import Attention
 from priml.model.custom_types import (
     ChannelsIn,
     ChannelsOut,
+    Compiler,
     DepthIndex,
     HasDepthIndex,
     HeadGeometry,
@@ -28,6 +29,10 @@ from priml.model.custom_types import (
 from priml.model.norm import RMSNorm
 from priml.model.passthrough import attribute_target
 from priml.model.swiglu import SwiGLU
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class TransformerBlock(nn.Module):
@@ -71,6 +76,10 @@ class TransformerBlock(nn.Module):
 
         depth_index: DepthIndex = ()
         """Block depth index for depth-scaled init (empty = no scaling)."""
+
+        compiler: Compiler | None = None
+        """Compiles each residual add with the norm that reads it, into one
+        kernel; None runs them apart."""
 
         @property
         def num_heads(self) -> int:
@@ -136,6 +145,9 @@ class TransformerBlock(nn.Module):
         self.ffn = config.ffn.make()
         self.norm1 = config.norm1.make()
         self.norm2 = config.norm2.make()
+        self._join: Callable[..., tuple[Tensor, Tensor]] = (
+            _join if config.compiler is None else config.compiler(_join)
+        )
 
     def reset_parameters(self) -> None:
         """Initialize every parameter in place."""
@@ -146,33 +158,81 @@ class TransformerBlock(nn.Module):
     def forward(
         self,
         x: Tensor,
+        /,
         *,
+        residual: Tensor | None = None,
         cache: LayerCache | None = None,
         **kwargs: object,
-    ) -> Tensor:
+    ) -> tuple[Tensor, dict[str, Tensor | None]]:
+        """Transform the stream ``x + residual``; send the skip it defers as ``residual``.
+
+        A prenorm block leaves its last residual add to the next block, which
+        adds it right before its first norm, where a compiler fuses the two.
+        The end of a chain adds it back with ``stream``.
+
+        Args:
+          x: The previous block's output, or the stream itself.
+          residual: The skip the previous block deferred; None when ``x`` is
+            the stream.
+          cache: Key-value cache for decoding.
+          **kwargs: Messages for the norms, attention and feed-forward.
+
+        Returns:
+          y: The feed-forward output (prenorm), or the whole stream (postnorm).
+          messages: ``residual``, what ``y`` is to be added to; None for
+            postnorm, whose every add already sits before a norm.
+
+        """
         if cache is not None:
             # In-place cache updates must not be checkpointed: backward
             # recomputation would append the same keys and values twice.
-            return self._forward(x, cache=cache, **kwargs)
+            return self._forward(x, residual, cache=cache, **kwargs)
         # Only a decoding call names a cache: a mixer without a cache slot (a
         # recurrent or value-gated layer) forwards its kwargs to a kernel that
         # rejects one.
         if self.checkpoint and torch.is_grad_enabled():
+            # Checkpointing keeps its inputs, so it is handed the one stream.
             return torch_checkpoint(
                 partial(self._forward, **kwargs),
-                x,
+                x if residual is None else x + residual,
+                None,
                 use_reentrant=False,
             )
-        return self._forward(x, **kwargs)
+        return self._forward(x, residual, **kwargs)
 
-    def _forward(self, x: Tensor, **kwargs: object) -> Tensor:
+    def _forward(
+        self,
+        x: Tensor,
+        residual: Tensor | None,
+        /,
+        **kwargs: object,
+    ) -> tuple[Tensor, dict[str, Tensor | None]]:
         # Handed the memory a stack sends its cross-attending blocks, this
         # block's ``Attention`` would attend to it instead of to ``x``.
         kwargs.pop("memory", None)
         cache = kwargs.pop("cache", None)
         attn_kwargs = kwargs if cache is None else {**kwargs, "cache": cache}
         if self.prenorm:
-            x = x + self.attn(self.norm1(x, **kwargs), **attn_kwargs)
-            return x + self.ffn(self.norm2(x, **kwargs), **kwargs)
-        x = self.norm1(x + self.attn(x, **attn_kwargs), **kwargs)
-        return self.norm2(x + self.ffn(x, **kwargs), **kwargs)
+            r, normed = (
+                (x, self.norm1(x, **kwargs))
+                if residual is None
+                else self._join(self.norm1, x, residual, **kwargs)
+            )
+            attended = self.attn(normed, **attn_kwargs)
+            r, normed = self._join(self.norm2, attended, r, **kwargs)
+            return self.ffn(normed, **kwargs), {"residual": r}
+        r = x if residual is None else x + residual
+        _, x = self._join(self.norm1, r, self.attn(r, **attn_kwargs), **kwargs)
+        _, x = self._join(self.norm2, x, self.ffn(x, **kwargs), **kwargs)
+        return x, {"residual": None}
+
+
+def _join(
+    norm: nn.Module,
+    x: Tensor,
+    residual: Tensor,
+    **kwargs: object,
+) -> tuple[Tensor, Tensor]:
+    """Return ``x + residual`` and its norm."""
+    total = x + residual
+    return total, cast(TensorModule, norm)(total, **kwargs)

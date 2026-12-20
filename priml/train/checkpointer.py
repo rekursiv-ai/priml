@@ -14,6 +14,12 @@ it is decided per save by the state's shape inside ``StateDictStorer``:
 scan producing the ``Checkpoint`` inventory that every selection/retention/
 collision decision reads -- so no consumer re-derives "what exists" with a
 divergent definition.
+
+``MultiCheckpointer`` fills the training loop's one ``checkpointer`` slot with
+several checkpointers -- resumable state on a cadence and a Hugging Face export,
+say. Every call reaches every part, and by default at most one part may resume:
+two parts each rewinding the loop to their own step would leave a run no
+checkpoint describes.
 """
 
 from __future__ import annotations
@@ -67,8 +73,10 @@ else:
 from configgle import Fig, Makeable
 from treekle import from_plain, json_dumps, json_loads
 
+from priml.custom_types import HasNormalizedWorkingDirPattern
 from priml.paths import resolve_working_dir, validated_output_path
 from priml.runtime import is_rank_zero
+from priml.train.custom_types import CheckpointerProtocol
 
 
 logger = logging.getLogger(__name__)
@@ -1061,6 +1069,127 @@ class Checkpointer:
                 )
             except OSError as e:
                 logger.warning("Failed to delete checkpoint %s: %s", doomed.path, e)
+
+
+class MultiCheckpointer:
+    """Drives several checkpointers as one.
+
+    Args:
+      config: The parts, in the order every call reaches them.
+
+    Raises:
+      ValueError: ``parts`` is empty.
+
+    """
+
+    class Config(Fig["MultiCheckpointer"]):
+        parts: list[Makeable[CheckpointerProtocol]] = field(
+            default_factory=list[Makeable[CheckpointerProtocol]],
+        )
+        """The checkpointers, e.g. ``[Checkpointer.Config(), HfExport.Config()]``."""
+
+        allow_multiple_resumes: bool = False
+        """Let more than one part resume the run; by default a second raises."""
+
+        base_dir: Path | str | None = None
+        """The run's directory; the training loop fills it."""
+
+        working_dir: Path | str = "."
+        """The parts' shared directory beneath ``base_dir``; each part's own
+        ``working_dir`` lies beneath it."""
+
+        @override
+        def finalize(self) -> Self:
+            self.working_dir = resolve_working_dir(self.base_dir, self.working_dir)
+            # A standalone multi has no run directory; pushing its "." down would
+            # re-root a part's absolute path beneath the current directory.
+            if self.base_dir is not None:
+                for part in self.parts:
+                    if (
+                        isinstance(part, HasNormalizedWorkingDirPattern)
+                        and part.base_dir is None
+                    ):
+                        part.base_dir = self.working_dir
+            return super().finalize()
+
+    def __init__(self, config: Config) -> None:
+        if not config.parts:
+            raise ValueError("MultiCheckpointer needs at least one part.")
+        self.parts: list[CheckpointerProtocol] = [part.make() for part in config.parts]
+        self.allow_multiple_resumes = config.allow_multiple_resumes
+
+    def maybe_save(self, target: CheckpointableProtocol, step: int) -> bool:
+        """Offer update ``step`` to every part; return whether any saved."""
+        # A list, not a generator: ``any`` would stop at the first part that saved.
+        saved = [part.maybe_save(target, step) for part in self.parts]
+        return any(saved)
+
+    def save(self, target: CheckpointableProtocol, step: int) -> None:
+        """Save ``target`` at ``step`` in every part."""
+        for part in self.parts:
+            part.save(target, step)
+
+    def on_eval(
+        self,
+        target: CheckpointableProtocol,
+        step: int,
+        metrics: Mapping[str, float],
+    ) -> bool:
+        """Offer an eval result to every part; return whether any saved."""
+        saved = [part.on_eval(target, step, metrics) for part in self.parts]
+        return any(saved)
+
+    def load(
+        self,
+        target: CheckpointableProtocol,
+        *,
+        max_steps: float,
+        guard: bool = True,
+    ) -> bool:
+        """Let every part resume and guard what it owns; return whether any resumed.
+
+        Args:
+          target: Stateful object a part may load its checkpoint into.
+          max_steps: Step limit for each part's collision prediction.
+          guard: Enable each part's overwrite guard; False for eval-only runs.
+
+        Returns:
+          loaded: True if a part restored a checkpoint.
+
+        Raises:
+          ValueError: More than one part resumed and ``allow_multiple_resumes``
+            is off.
+
+        """
+        resumed = [
+            part.load(target, max_steps=max_steps, guard=guard) for part in self.parts
+        ]
+        if sum(resumed) > 1 and not self.allow_multiple_resumes:
+            raise ValueError(
+                f"{sum(resumed)} checkpointers resumed this run, each to its own "
+                "step; keep one resuming part or set allow_multiple_resumes=True.",
+            )
+        return any(resumed)
+
+    def available_steps(self) -> list[int]:
+        """Return every part's complete checkpoint steps, ascending."""
+        return sorted({step for part in self.parts for step in part.available_steps()})
+
+    def close(self) -> None:
+        """Close every part, then raise the first part's failure, if any.
+
+        Raises:
+          Exception: The first exception a part's ``close`` raised.
+
+        """
+        failure: Exception | None = None
+        for part in self.parts:
+            try:
+                part.close()
+            except Exception as error:  # noqa: BLE001 -- Held, then re-raised below once every part closed.
+                failure = failure or error
+        if failure is not None:
+            raise failure
 
 
 def _dir_size_mb(path: Path) -> float:

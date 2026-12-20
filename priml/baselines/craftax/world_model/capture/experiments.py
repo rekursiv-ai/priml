@@ -22,8 +22,8 @@ of the longest episodes, and its own mix differs; ``freeze_corpus.py
 worker 0; a launch picks the worker with ``--override worker=N`` and names
 itself with ``--override launch=ID``, an id no other launch uses. Each arm
 plays its policy exactly as trained, with learning, practice and auxiliary
-objectives off, on the game's default rules: exp003's episodes, which ended at
-the necromancer's fall in training, play on.
+objectives off, under its experiment's game rules (``source.teacher_rules``):
+exp003's episodes end at the necromancer's fall, as in training.
 
 Each arm reads its policy experiment's final ``TrainLoop`` checkpoint, at the
 path that experiment's run writes beneath ``base_dir``, so the experiment
@@ -45,13 +45,35 @@ arguments are unrecorded):
 
 Validation episodes are never cut, and branches are training episodes only,
 so the validation split is natural play.
+
+The Lean-prime teachers, Lean's recording of R73 and R74, each 524,288,000
+decisions as arm 0 of an archive of its own, on its training pool's 8,192
+worlds split by world (``seeds.world_split``):
+
+| Factory | Policy | Generation | Archive |
+| --- | --- | ---: | --- |
+| ``lean_teacher0`` | experiments.exp016 at 20B, seed 74, sampled | 1 | ``exp016-v2-exp016_s74`` |
+| ``lean_teacher1`` | experiments.exp016 at 20B, seed 77, sampled | 4 | ``exp016-v2-exp016_s77`` |
+
+Both are arm 0, so the generation, ``seed - 73``, is what keeps the two
+recordings' action streams and sampling seeds apart (``seeds.rollout_seed``,
+``seeds.sampling_seed``).
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from priml.baselines.craftax.experiments import exp000, exp002, exp003, exp_smoke
+from priml.baselines.craftax.env import WorldPool
+from priml.baselines.craftax.experiments import (
+    exp000,
+    exp002,
+    exp003,
+    exp016,
+    exp_smoke,
+)
+from priml.baselines.craftax.rollout import TorchPhiloxSampler
+from priml.baselines.craftax.world_model.capture.seeds import world_split
 from priml.baselines.craftax.world_model.capture.source import PolicySource
 from priml.baselines.craftax.world_model.capture.verify import ReplayVerifier
 from priml.baselines.craftax.world_model.capture.worker import CaptureWorker
@@ -309,4 +331,46 @@ def smoke() -> CaptureWorker.Config:
         f"step_{int(policy.max_steps):08d}.pt",
     )
     source.env.num_envs = 16
+    return config
+
+
+def lean_teacher0() -> CaptureWorker.Config:
+    """Capture the first Lean-prime teacher: exp016's seed-74 run at 20B, sampled."""
+    config = arm0()
+    config.root = Path("/datasets/craftax/world-model/exp016-v2-exp016_s74")
+    config.generation = 1
+    config.decisions = 131_072_000  # A quarter of 524,288,000 per worker.
+    source = config.source
+    assert isinstance(source, PolicySource.Config)
+    policy = exp016()
+    source.policy = policy.step
+    sampler = source.policy.sampler
+    assert isinstance(sampler, TorchPhiloxSampler.Config)
+    sampler.seed = 74
+    source.checkpoint = Path(
+        f"/runs/{policy.study_name}/{policy.experiment_name}_s74/checkpoints/"
+        f"step_{int(policy.max_steps):08d}.pt",
+    )
+    pool = policy.step.env.restart
+    assert isinstance(pool, WorldPool.Config)
+    source.env.world_seeds = tuple(range(pool.num_worlds))
+    source.env.world_split = world_split
+    return config
+
+
+def lean_teacher1() -> CaptureWorker.Config:
+    """Capture the second Lean-prime teacher: exp016's seed-77 run, as lean_teacher0."""
+    config = lean_teacher0()
+    config.root = Path("/datasets/craftax/world-model/exp016-v2-exp016_s77")
+    config.generation = 4
+    source = config.source
+    assert isinstance(source, PolicySource.Config)
+    sampler = source.policy.sampler
+    assert isinstance(sampler, TorchPhiloxSampler.Config)
+    sampler.seed = 77
+    policy = exp016()
+    source.checkpoint = Path(
+        f"/runs/{policy.study_name}/{policy.experiment_name}_s77/checkpoints/"
+        f"step_{int(policy.max_steps):08d}.pt",
+    )
     return config

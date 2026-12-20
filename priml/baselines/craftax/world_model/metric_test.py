@@ -183,6 +183,23 @@ def test_a_full_decision_is_898_bytes() -> None:
     assert len(canonical_records(batch)) == 894 + 3 * 898
 
 
+def test_a_metric_built_and_restored_under_another_device_scores_on_the_host() -> None:
+    """The loop builds metrics under its runtime's device; ``meta`` stands in."""
+    batch = _one_episode()
+    with torch.device("meta"):
+        metric = CraftaxBitsPerByte.Config().make()
+        restored = CraftaxBitsPerByte.Config().make()
+    metric.update(_ones(batch), media=batch, stratum=torch.zeros(WINDOW).long())
+    with torch.device("meta"):
+        restored.load_state_dict(metric.state_dict())
+    expected = CraftaxBitsPerByte.Config().make()
+    expected.update(_ones(batch), media=batch, stratum=torch.zeros(WINDOW).long())
+    expected.measure_reference = False
+    assert metric.compute() == expected.compute()
+    assert restored.state_dict() == expected.state_dict()
+    assert {t.device.type for t in (metric.natural_decisions, restored.nats)} == {"cpu"}
+
+
 def test_bits_per_byte_divides_nats_by_canonical_bytes() -> None:
     batch = _one_episode()
     metric = CraftaxBitsPerByte.Config().make()

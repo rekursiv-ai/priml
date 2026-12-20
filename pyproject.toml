@@ -193,8 +193,8 @@ hub = [
     "safetensors>=0.8.0",
     "transformers>=5.24.0",
 ]
-# CUDA attention kernels. Flash4Attention and Flash4Varlen raise without
-# flash-attn-4; GatedDeltaNet needs flash-linear-attention on CUDA tensors only.
+# CUDA attention kernels. Sdpa reaches FlashAttention 4 only with flash-attn-4;
+# GatedDeltaNet needs flash-linear-attention on CUDA tensors only.
 cuda = [
     "flash-attn-4>=4.0.0b37 ; sys_platform == 'linux'",
     "flash-linear-attention>=0.6.0",
@@ -850,7 +850,7 @@ default-groups = ["dev", "default-cuda"]
 conflicts = [[
     {extra = "cpu"},
     {extra = "cu126"},
-    # {extra = "cu128"},  # Retired in the root pyproject.toml.
+    {extra = "cu128"},  # Not Recommended; see project.optional-dependencies.
     {extra = "cu130"},
     {extra = "cu132"},
     {extra = "cu134"},
@@ -858,7 +858,7 @@ conflicts = [[
     {group = "default-cuda"},
     {extra = "cpu"},
     {extra = "cu126"},
-    # {extra = "cu128"},  # Retired in the root pyproject.toml.
+    {extra = "cu128"},  # Not Recommended; see project.optional-dependencies.
     {extra = "cu130"},
     {extra = "cu134"},
 ]]

@@ -27,11 +27,14 @@ from priml.model.custom_types import (
     RotaryFactors,
     RotaryRotation,
     TensorModule,
+    chain,
     flatten_depth_index,
+    handed_on,
     has_weight,
     infer_same_width,
     is_cached_attention,
     propagate_attr,
+    stream,
     validate_same_width,
 )
 from priml.model.moe import SoftmaxRouter
@@ -399,6 +402,48 @@ def _channel_config_violations(root: Path) -> list[str]:
                             f"{name} default is not -1",
                         )
     return violations
+
+
+def test_a_module_s_messages_update_the_bus_and_a_tensor_leaves_it() -> None:
+    x, y = torch.randn(2, 3), torch.randn(2, 3)
+    bus = {"cache": "kept", "residual": x}
+    assert handed_on(y, bus) == (y, bus)
+    out, updated = handed_on((y, {"residual": None}), bus)
+    assert out is y
+    assert updated == {"cache": "kept", "residual": None}
+    assert bus["residual"] is x
+
+
+def test_a_chain_hands_each_module_the_bus_the_ones_before_left() -> None:
+    seen: list[object] = []
+
+    class _Sends(nn.Module):
+        @override
+        def forward(
+            self,
+            x: Tensor,
+            **kwargs: object,
+        ) -> tuple[Tensor, dict[str, object]]:
+            seen.append(kwargs.get("note"))
+            return x + 1, {"note": "sent"}
+
+    class _Reads(nn.Module):
+        @override
+        def forward(self, x: Tensor, **kwargs: object) -> Tensor:
+            seen.append(kwargs.get("note"))
+            return x * 2
+
+    out, bus = chain([_Sends(), _Reads(), _Sends()], torch.zeros(2), note="given")
+    assert seen == ["given", "sent", "sent"]
+    assert torch.equal(out, torch.full((2,), 3.0))
+    assert bus == {"note": "sent"}
+
+
+def test_the_stream_adds_a_pending_residual_and_nothing_else() -> None:
+    x, r = torch.randn(2, 3), torch.randn(2, 3)
+    assert stream(x) is x
+    assert stream((x, {"residual": None})) is x
+    assert torch.equal(stream((x, {"residual": r, "cache": r})), x + r)
 
 
 if __name__ == "__main__":

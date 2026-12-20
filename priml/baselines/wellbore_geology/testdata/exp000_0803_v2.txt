@@ -236,7 +236,8 @@ Family.Config(
         │   │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │   │       │       ),
         │   │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │   │       │       drop_path=0.0
@@ -344,7 +345,8 @@ Family.Config(
         │   │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │   │       │       ),
         │   │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │   │       │       drop_path=0.0

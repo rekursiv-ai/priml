@@ -61,7 +61,7 @@ from priml.optimizers import (
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.lr import HasParamGroups
 from priml.optimizers.muon import Muon
-from priml.train.custom_types import GradientClipProtocol
+from priml.train.custom_types import GradientClipProtocol, GradientReduction
 from priml.train.ema import EMA
 from priml.train.grad_clip import total_grad_norm
 from priml.train.parallelism import DataParallel, place
@@ -192,14 +192,6 @@ def apply_direct_schedule_to_body_and_sparse_optimizer_lrs(
     if sparse is not None:
         remember_initial_lrs([sparse])
         apply_lr_schedule([sparse], schedule)
-
-
-class GradientReduction(Protocol):
-    """Reduce dense gradients after backward and before the optimizer."""
-
-    def __call__(self, model: nn.Module) -> None:
-        """Apply the configured replica reduction to ``model`` gradients."""
-        ...
 
 
 class MetricReporter(Protocol):

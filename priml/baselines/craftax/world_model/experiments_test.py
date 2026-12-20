@@ -49,6 +49,7 @@ from priml.baselines.craftax.world_model.experiments import (
     exp014,
     exp015,
     exp020,
+    exp021,
     exp_smoke,
 )
 from priml.baselines.craftax.world_model.grid_encoder import GridConvEncoder
@@ -70,7 +71,7 @@ from priml.baselines.craftax.world_model.train_step import (
     WorldModelTrainStep,
     muon_adamw,
 )
-from priml.model.attention.flash4 import Flash4Varlen
+from priml.model.attention.kernel import Sdpa
 from priml.model.custom_types import ChannelsInOutConfig
 from priml.model.linear import Linear
 from priml.model.swiglu import SwiGLU
@@ -105,6 +106,7 @@ ALL_EXPERIMENTS: Final[list[_Experiment]] = [
     exp011,
     exp012,
     exp013,
+    exp021,
     exp_smoke,
 ]
 
@@ -208,7 +210,7 @@ def test_exp000_pins_the_plan_recipe() -> None:
     block = model.transformer.block
     assert isinstance(block, TransformerBlock.Config)
     assert isinstance(block.attn, VarlenAttention.Config)
-    assert isinstance(block.attn.attn_kernel, Flash4Varlen.Config)
+    assert isinstance(block.attn.attn_kernel, Sdpa.Config)
     assert isinstance(cfg.metrics_eval["val"], CraftaxBitsPerByte.Config)
 
 
@@ -401,6 +403,28 @@ def test_exp013_trains_and_validates_on_exp012s_decisions() -> None:
     schedule = fork.step.lr_schedule
     assert isinstance(schedule, PartialConfig)
     assert from_plain(cast("object", schedule.warmup), float) == 0.1
+
+
+def test_exp021_is_exp012_compact_on_the_exp016_teachers_corpus() -> None:
+    fork = exp021()
+    model = fork.step.model
+    assert isinstance(model, WorldModel.Config)
+    assert (model.transformer.channels_in, model.transformer.num_layers) == (512, 6)
+    block = model.transformer.block
+    assert isinstance(block, TransformerBlock.Config)
+    assert isinstance(block.attn, VarlenAttention.Config)
+    assert isinstance(block.ffn, SwiGLU.Config)
+    assert (block.attn.num_heads, block.attn.num_heads_kv) == (4, 2)
+    assert block.ffn.channels_hidden == 1_728
+    # Twice exp012's decisions, at its 16,384 per update: 100M / 16,384.
+    assert fork.max_steps == fork.step.train_budget_steps == 6_103
+    expected = exp012()
+    expected.experiment_name = "exp021"
+    expected.step.model = model
+    expected.max_steps = expected.step.train_budget_steps = 6_103
+    expected.dataset.working_dir = "/datasets/craftax/world-model/exp016-v3-top2"
+    expected.dataset.corpus = "corpora/teachers.json"
+    _assert_same(fork, expected)
 
 
 def test_the_grid_encoders_depthwise_kernels_train_with_adamw_matrices_with_muon() -> (

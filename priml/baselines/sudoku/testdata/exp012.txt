@@ -70,7 +70,8 @@ Reproduction.Config(
         │   │   │   │       proj_out=None,
         │   │   │   │       init_weight=priml.baselines.sudoku.latent_recursion.truncated_normal_corrected,
         │   │   │   │       depth_index=(),
-        │   │   │   │       attn_kernel=SdpaFused.Config()
+        │   │   │   │       attn_kernel=Sdpa.Config(),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   ffn=SwiGLU.Config(
         │   │   │   │       channels_in=512,
@@ -96,7 +97,8 @@ Reproduction.Config(
         │   │   │   │       up_proj=None,
         │   │   │   │       middle=None,
         │   │   │   │       down_proj=None,
-        │   │   │   │       shard='colwise'
+        │   │   │   │       shard='colwise',
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   norm1=RMSNorm.Config(
         │   │   │   │       channels_in=512,
@@ -116,7 +118,8 @@ Reproduction.Config(
         │   │   │   │   ),
         │   │   │   │   prenorm=False,
         │   │   │   │   checkpoint=False,
-        │   │   │   │   depth_index=()
+        │   │   │   │   depth_index=(),
+        │   │   │   │   compiler=None
         │   │   │   )
         │   │   ),
         │   │   optimizer=CompositeOptimizer.Config(
@@ -382,7 +385,8 @@ Reproduction.Config(
         │   │   │       proj_out=None,
         │   │   │       init_weight=priml.baselines.sudoku.latent_recursion.truncated_normal_corrected,
         │   │   │       depth_index=(),
-        │   │   │       attn_kernel=SdpaFused.Config()
+        │   │   │       attn_kernel=Sdpa.Config(),
+        │   │   │       compiler=None
         │   │   │   ),
         │   │   │   ffn=SwiGLU.Config(
         │   │   │       channels_in=512,
@@ -408,7 +412,8 @@ Reproduction.Config(
         │   │   │       up_proj=None,
         │   │   │       middle=None,
         │   │   │       down_proj=None,
-        │   │   │       shard='colwise'
+        │   │   │       shard='colwise',
+        │   │   │       compiler=None
         │   │   │   ),
         │   │   │   norm1=RMSNorm.Config(
         │   │   │       channels_in=512,
@@ -428,7 +433,8 @@ Reproduction.Config(
         │   │   │   ),
         │   │   │   prenorm=False,
         │   │   │   checkpoint=False,
-        │   │   │   depth_index=()
+        │   │   │   depth_index=(),
+        │   │   │   compiler=None
         │   │   )
         │   ),
         │   base_dir=None,
@@ -565,7 +571,8 @@ Reproduction.Config(
         │   │   │       proj_out=None,
         │   │   │       init_weight=priml.baselines.sudoku.latent_recursion.truncated_normal_corrected,
         │   │   │       depth_index=(),
-        │   │   │       attn_kernel=SdpaFused.Config()
+        │   │   │       attn_kernel=Sdpa.Config(),
+        │   │   │       compiler=None
         │   │   │   ),
         │   │   │   ffn=SwiGLU.Config(
         │   │   │       channels_in=512,
@@ -591,7 +598,8 @@ Reproduction.Config(
         │   │   │       up_proj=None,
         │   │   │       middle=None,
         │   │   │       down_proj=None,
-        │   │   │       shard='colwise'
+        │   │   │       shard='colwise',
+        │   │   │       compiler=None
         │   │   │   ),
         │   │   │   norm1=RMSNorm.Config(
         │   │   │       channels_in=512,
@@ -611,7 +619,8 @@ Reproduction.Config(
         │   │   │   ),
         │   │   │   prenorm=False,
         │   │   │   checkpoint=False,
-        │   │   │   depth_index=()
+        │   │   │   depth_index=(),
+        │   │   │   compiler=None
         │   │   )
         │   ),
         │   dataset=PuzzleDataset.Config(

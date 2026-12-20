@@ -1,7 +1,7 @@
 """Model building blocks."""
 
 from priml.model.attention.attention import Attention
-from priml.model.attention.kernel import SdpaFused, SdpaNaive
+from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.model.attention.kvcache import KVCache
 from priml.model.attention.mla import MultiHeadLatentAttention
 from priml.model.attention.multi_stream import MultiStreamAttention
@@ -67,7 +67,7 @@ __all__ = [
     "RoPE",
     "RoPEMixed",
     "Router",
-    "SdpaFused",
+    "Sdpa",
     "SdpaNaive",
     "Sequential",
     "SigmoidRouter",

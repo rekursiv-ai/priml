@@ -10,13 +10,15 @@ math threads before torch imports. Minting from bare Python skips that setup.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Final, override
+from typing import Final, cast, override
 from unittest.mock import Mock, patch
 
 import warnings
 
 from configgle import Fig
+from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint as real_checkpoint
 
 import pytest
@@ -27,6 +29,7 @@ from priml.math.probability import weyl_randn
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.kvcache import KVCache, alloc_layer_cache
+from priml.model.custom_types import stream
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
 from priml.model.special import Skip
@@ -62,7 +65,7 @@ def test_transformer_block_prenorm():
         prenorm=True,
     ).make()
     x = torch.randn(2, 8, 64)
-    out = m(x)
+    out = _stream(m, x)
     assert out.shape == (2, 8, 64)
 
 
@@ -73,8 +76,9 @@ def test_transformer_block_postnorm():
         prenorm=False,
     ).make()
     x = torch.randn(2, 8, 64)
-    out = m(x)
+    out, messages = m(x)
     assert out.shape == (2, 8, 64)
+    assert messages == {"residual": None}
 
 
 @pytest.mark.parametrize("prenorm", [True, False])
@@ -89,13 +93,13 @@ def test_transformer_block_cached(prenorm: bool) -> None:
     cache = alloc_layer_cache(m, batch=2, max_seq=8)
     x = torch.randn(2, 8, 64)
 
-    out = m(x, cache=cache, window=3)
+    out = _stream(m, x, cache=cache, window=3)
 
     assert out.shape == (2, 8, 64)
     state = cache[m.depth_index]
     assert isinstance(state, KVCache)
     assert state.length == 8
-    assert torch.equal(out, m(x, window=3))
+    assert torch.equal(out, _stream(m, x, window=3))
 
 
 def test_a_checkpointed_block_with_a_cache_writes_each_key_once() -> None:
@@ -109,7 +113,7 @@ def test_a_checkpointed_block_with_a_cache_writes_each_key_once() -> None:
     cache = alloc_layer_cache(block, batch=2, max_seq=8)
     x = torch.randn(2, 3, 16, requires_grad=True)
 
-    block(x, cache=cache).sum().backward()
+    _stream(block, x, cache=cache).sum().backward()
 
     state = cache[block.depth_index]
     assert isinstance(state, KVCache)
@@ -119,7 +123,7 @@ def test_a_checkpointed_block_with_a_cache_writes_each_key_once() -> None:
 def test_transformer_block_forwards_cache_to_open_attention_kwargs() -> None:
     model = TransformerBlock.Config(channels_in=16, attn=Linear.Config(16, 16)).make()
 
-    output = model(torch.randn(2, 3, 16), cache={})
+    output = _stream(model, torch.randn(2, 3, 16), cache={})
     assert output.shape == (2, 3, 16)
 
 
@@ -161,7 +165,7 @@ def test_transformer_block_cached_forwards_kwargs_and_residuals(prenorm: bool) -
     model.ffn = _MarkerModule(3)
     x = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
 
-    output = model(x, cache={}, marker="forwarded")
+    output = _stream(model, x, cache={}, marker="forwarded")
 
     if prenorm:
         expected = 2 * x + 14
@@ -189,7 +193,7 @@ def test_an_uncached_call_sends_no_cache_to_a_mixer_without_one(
     model.ffn = _MarkerModule(3)
     x = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4).requires_grad_()
 
-    output = model(x, marker="forwarded")
+    output = _stream(model, x, marker="forwarded")
 
     torch.testing.assert_close(output, 4 * x + 24)
 
@@ -208,7 +212,113 @@ def test_transformer_block_leaves_a_memory_to_the_blocks_that_cross_attend(
         prenorm=prenorm,
     ).make()
     x, memory = torch.randn(3, 4, 12), torch.randn(3, 5, 12)
-    torch.testing.assert_close(block(x, memory=memory), block(x))
+    torch.testing.assert_close(_stream(block, x, memory=memory), _stream(block, x))
+
+
+@pytest.mark.parametrize("prenorm", [True, False])
+def test_a_block_handed_a_residual_attends_the_sum(prenorm: bool) -> None:
+    """``block(x, r)`` is ``block(x + r)``: the residual is the skip deferred to it."""
+    block = TransformerBlock.Config(
+        channels_in=6,
+        attn=Attention.Config(num_heads=2),
+        prenorm=prenorm,
+    ).make()
+    x, r = torch.randn(2, 3, 6), torch.randn(2, 3, 6)
+    assert torch.equal(_stream(block, x, residual=r), _stream(block, x + r))
+
+
+def test_chained_blocks_match_summing_the_stream_between_them() -> None:
+    """Handing the residual on changes no bit: the next block adds the same two."""
+    first, second = (
+        TransformerBlock.Config(
+            channels_in=6,
+            attn=Attention.Config(num_heads=2),
+        ).make()
+        for _ in range(2)
+    )
+    x = torch.randn(2, 3, 6)
+    y, messages = first(x)
+    assert isinstance(messages["residual"], Tensor)
+    assert torch.equal(
+        _stream(second, y, **messages),
+        _stream(second, _stream(first, x)),
+    )
+
+
+@pytest.mark.parametrize("prenorm", [True, False])
+def test_the_compiler_runs_each_add_and_its_norm_as_one_function(prenorm: bool) -> None:
+    """Each norm reads a sum the block just formed: compiled together, one kernel."""
+    calls: list[int] = []
+
+    def compiler[FunctionT: Callable[..., object]](function: FunctionT, /) -> FunctionT:
+        def counted(*args: object, **kwargs: object) -> object:
+            calls.append(len(args))
+            return function(*args, **kwargs)
+
+        return cast(FunctionT, counted)
+
+    plain, compiled = (
+        TransformerBlock.Config(
+            channels_in=6,
+            attn=Attention.Config(num_heads=2),
+            prenorm=prenorm,
+        )
+        for _ in range(2)
+    )
+    compiled.compiler = compiler
+    reference, block = plain.make(), compiled.make()
+    block.load_state_dict(reference.state_dict())
+    x, r = torch.randn(2, 3, 6), torch.randn(2, 3, 6)
+    assert torch.equal(_stream(block, x, residual=r), _stream(reference, x, residual=r))
+    assert calls == [3, 3]  # Norm, sum, residual: twice per block.
+
+
+def test_the_compiled_join_always_sums_two_tensors() -> None:
+    """A ``None`` residual would compile the join a second time for every shape it
+    sees (Qwen3-0.6B: 2 of 10 graphs); the first block norms its input apart.
+    """
+    residuals: list[object] = []
+
+    def compiler[FunctionT: Callable[..., object]](function: FunctionT, /) -> FunctionT:
+        def recorded(*args: object, **kwargs: object) -> object:
+            residuals.append(args[2])
+            return function(*args, **kwargs)
+
+        return cast(FunctionT, recorded)
+
+    config = TransformerBlock.Config(channels_in=6, attn=Attention.Config(num_heads=2))
+    config.compiler = compiler
+    block = config.make()
+    block(torch.randn(2, 3, 6))
+    assert len(residuals) == 1
+    assert all(isinstance(residual, Tensor) for residual in residuals)
+
+
+def test_a_postnorm_block_clears_the_residual_it_consumed() -> None:
+    """It sends ``None``, or the bus would hand the next block the residual twice."""
+    block = TransformerBlock.Config(
+        channels_in=6,
+        attn=Attention.Config(num_heads=2),
+        prenorm=False,
+    ).make()
+    _, messages = block(torch.randn(2, 3, 6), residual=torch.randn(2, 3, 6))
+    assert messages == {"residual": None}
+
+
+def test_a_checkpointed_block_keeps_one_input_for_a_handed_residual() -> None:
+    """Checkpointing keeps its inputs; the sum is one tensor where ``x, r`` are two."""
+    block = TransformerBlock.Config(
+        channels_in=6,
+        attn=Attention.Config(num_heads=2),
+        checkpoint=True,
+    ).make()
+    x, r = torch.randn(2, 3, 6, requires_grad=True), torch.randn(2, 3, 6)
+    spy = Mock(wraps=real_checkpoint)
+    with patch("priml.model.transformer.block.torch_checkpoint", spy):
+        _stream(block, x, residual=r).sum().backward()
+    _, kept, deferred = cast(tuple[object, Tensor, None], spy.call_args.args)
+    assert torch.equal(kept, x + r)
+    assert deferred is None
 
 
 def test_transformer_block_cached_leaves_a_memory_alone() -> None:
@@ -219,12 +329,13 @@ def test_transformer_block_cached_leaves_a_memory_alone() -> None:
     ).make()
     assert isinstance(block.attn, Attention)
     x, memory = torch.randn(3, 4, 12), torch.randn(3, 5, 12)
-    with_memory = block(
+    with_memory = _stream(
+        block,
         x,
         cache=alloc_layer_cache(block, batch=3, max_seq=7),
         memory=memory,
     )
-    without = block(x, cache=alloc_layer_cache(block, batch=3, max_seq=7))
+    without = _stream(block, x, cache=alloc_layer_cache(block, batch=3, max_seq=7))
     torch.testing.assert_close(with_memory, without)
 
 
@@ -273,7 +384,7 @@ def test_transformer_block_infers_input_width_from_output() -> None:
         attn=Attention.Config(num_heads=2, channels_head=8),
     ).make()
 
-    assert model(torch.randn(2, 4, 16)).shape == (2, 4, 16)
+    assert _stream(model, torch.randn(2, 4, 16)).shape == (2, 4, 16)
 
 
 def test_transformer_block_rejects_width_changing_config() -> None:
@@ -425,7 +536,7 @@ def test_block_checkpoint_skipped_under_eval():
 
     for ctx in (torch.no_grad, torch.inference_mode):
         with patch("priml.model.transformer.block.torch_checkpoint", _boom), ctx():
-            out = m(x)
+            out = _stream(m, x)
             assert out.shape == (2, 8, 64)
 
 
@@ -440,7 +551,7 @@ def test_block_checkpoint_wraps_under_grad():
     spy = Mock(wraps=real_checkpoint)
 
     with patch("priml.model.transformer.block.torch_checkpoint", spy):
-        out = m(x)
+        out = _stream(m, x)
         out.sum().backward()
     assert spy.call_count > 0
 
@@ -465,6 +576,7 @@ def test_transformer_block_bfb(device: str, regenerate_b4b: bool) -> None:
         build_module=lambda: config.make().to(device),
         build_input=lambda: move_to_device(weyl_randn(2, 3, 4), device),
         seed=0,
+        run=_stream,
     )
 
 
@@ -482,6 +594,11 @@ def test_block_traces_on_meta_and_places_on_the_accelerator() -> None:
     module = config.make()
     x = torch.randn(2, 8, 16)
     assert cost(config, x).params == sum(p.numel() for p in module.parameters())
+
+
+def _stream(block: nn.Module, x: Tensor, **kwargs: object) -> Tensor:
+    """Return the stream a block hands on: its output plus the residual it defers."""
+    return stream(cast(tuple[Tensor, Mapping[str, object]], block(x, **kwargs)))
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ import torch
 from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.attention.attention import Attention, AttentionProjections
-from priml.model.attention.kernel import SdpaFused, SdpaNaive
+from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.model.attention.kvcache import KVCache
 from priml.model.attention.multi_stream import MultiStreamAttention
 from priml.model.attention.rope import RoPE, RoPEMixed
@@ -1078,7 +1078,7 @@ def test_tensor_parallel_fused_attention_rejects_dtensor_weights(
         num_heads=2,
         channels_head=4,
         num_streams=2,
-        attn_kernel=SdpaFused.Config(),
+        attn_kernel=Sdpa.Config(),
     )
     if explicit_streams:
         config.streams = [AttentionProjections.Config(), AttentionProjections.Config()]

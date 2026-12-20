@@ -21,6 +21,7 @@ from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.rope import RoPE
+from priml.model.custom_types import stream
 from priml.model.grid_embedding import GridEmbedding
 from priml.model.grid_solver import GridSolver
 from priml.model.norm import RMSNorm
@@ -233,7 +234,7 @@ def test_rotary_block_without_rope_uses_the_callers_cos_sin() -> None:
     assert bare.factors(3, device=x.device) is None
     with pytest.raises(ValueError, match="needs cos_sin"):
         bare(x)
-    assert torch.equal(bare(x, cos_sin=cos_sin), owned(x))
+    assert torch.equal(stream(bare(x, cos_sin=cos_sin)), stream(owned(x)))
 
 
 def test_rotary_block_traces_and_places_through_a_naive_kernel() -> None:

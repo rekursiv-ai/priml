@@ -20,6 +20,7 @@ from priml.baselines.tmax.scripts.weight_sync import WeightSync
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
+    from pathlib import Path
 
     from priml.train.custom_types import TrainStepProtocol
 
@@ -486,6 +487,10 @@ class _ExportingStep:
         self.pad_token_id = 0
         self.global_step = global_step
         self.gathers = 0
+        self.hf_source: Path | None = None
+
+    def hf_config(self) -> dict[str, object]:
+        return {}
 
     def hf_state_dict(self) -> dict[str, torch.Tensor]:
         self.gathers += 1

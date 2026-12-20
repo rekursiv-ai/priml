@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
-from typing import Final, cast, override
+from typing import TYPE_CHECKING, Final, cast, override
 
 import re
 
@@ -12,6 +13,7 @@ from configgle import Fig, Makes, PartialConfig
 from torch import Tensor, nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Replicate, distribute_tensor
+from torch.utils._python_dispatch import TorchDispatchMode
 from treekle import from_plain, to_plain
 
 import pytest
@@ -21,11 +23,12 @@ from priml.cost import cost
 from priml.math.linear import cast_parameters_to_input
 from priml.math.probability import weyl_randn
 from priml.model.attention.attention import Attention, AttentionProjections
-from priml.model.attention.kernel import SdpaFused, SdpaNaive
+from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.model.attention.kvcache import KVCache, alloc_layer_cache
 from priml.model.attention.multi_stream import MultiStreamAttention
 from priml.model.attention.rope import RoPE
 from priml.model.attention.window import causal_chunk_mask, window_mask
+from priml.model.custom_types import MultiTensorModule, stream
 from priml.model.embedding import Embedding
 from priml.model.linear import EnsembleLinear, Linear
 from priml.model.norm import RMSNorm
@@ -36,6 +39,10 @@ from priml.testing.bfb import assert_bfb_against_golden, bfb_devices
 from priml.testing.devices import assert_forward_placed
 from priml.testing.fixtures import single_rank_group
 from priml.testing.golden import assert_pprint_golden
+
+
+if TYPE_CHECKING:
+    from torch._ops import OpOverload
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -269,6 +276,47 @@ def test_attention_accepts_flat_qkv_projection() -> None:
     assert torch.equal(unbatched_values, unbatched_expected[2])
 
 
+def test_the_fused_projection_hands_its_heads_on_without_copying_them() -> None:
+    """Queries, keys and values are views of one projection: a copy of each costs
+    three eager kernels a layer (Qwen3-0.6B, 64-row decode: 135 of 2,447 us).
+    """
+    attention = Attention.Config(channels_in=12, num_heads=3, num_heads_kv=1).make()
+    assert isinstance(attention.proj_qkv, EnsembleLinear)
+    with _CountCopies() as copies:
+        attention(torch.randn(2, 5, 12))
+    assert copies.count == 0
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_the_compiled_prepare_reads_the_fused_projection_whole(split: bool) -> None:
+    """Handed one projection, a compiler writes keys and values in one kernel; handed
+    three views, two (Qwen3-0.6B, 8 sequences: 2% of a decode run's GPU time).
+    """
+    handed: list[object] = []
+
+    def compiler[FunctionT: Callable[..., object]](function: FunctionT, /) -> FunctionT:
+        def recorded(*args: object) -> object:
+            handed.append(args[1])
+            return function(*args)
+
+        return cast(FunctionT, recorded)
+
+    config = Attention.Config(channels_in=12, num_heads=3, num_heads_kv=1)
+    config.split_qkv_projection = split
+    plain = config.copy_tree().make()
+    config.compiler = compiler
+    attention = config.make()
+    attention.load_state_dict(plain.state_dict())
+    x = torch.randn(2, 5, 12)
+    assert torch.equal(attention(x), plain(x))
+    (heads,) = handed
+    if split:
+        assert isinstance(heads, tuple)
+    else:
+        assert isinstance(heads, Tensor)
+        assert heads.shape[-2:] == (3 + 2 * 1, attention.channels_head)
+
+
 def test_attention_infers_head_count_and_injected_projection_widths() -> None:
     config = Attention.Config(
         channels_in=12,
@@ -368,6 +416,77 @@ def test_self_attention_with_rope_and_cache():
     x2 = torch.randn(2, 3, 64)
     out2 = m.forward(x2, cache={m.depth_index: cache})
     assert out2.shape == (2, 3, 64)
+
+
+def test_the_compiler_runs_norms_rotation_and_cache_write_and_changes_no_bit() -> None:
+    """Between the projection and the kernel one compiled function runs a forward."""
+    calls: list[int] = []
+
+    def compiler[FunctionT: Callable[..., object]](function: FunctionT, /) -> FunctionT:
+        def counted(*args: object) -> object:
+            calls.append(len(args))
+            return function(*args)
+
+        return cast(FunctionT, counted)
+
+    config = Attention.Config(
+        channels_in=12,
+        num_heads=3,
+        channels_head=4,
+        causal=True,
+        rope=RoPE.Config(channels_head=4),
+        norm_qk=RMSNorm.Config(elementwise_affine=True),
+    )
+    eager = config.make()
+    assert isinstance(eager.norm_q, RMSNorm)
+    assert eager.norm_q.weight is not None
+    nn.init.normal_(eager.norm_q.weight)
+    config.compiler = compiler
+    compiled = config.make()
+    compiled.load_state_dict(eager.state_dict())
+    caches = [m.alloc_kv_cache(batch=2, max_seq=9) for m in (eager, compiled)]
+    for x in (torch.randn(2, 5, 12), torch.randn(2, 3, 12)):
+        want = eager(x, cache={eager.depth_index: caches[0]})
+        got = compiled(x, cache={compiled.depth_index: caches[1]})
+        assert torch.equal(got, want)
+    assert calls == [5, 5]
+
+
+class _Store:
+    """A cache that keeps nothing: it returns what it is handed, noting its shape."""
+
+    def __init__(self) -> None:
+        self.shapes: list[tuple[int, ...]] = []
+
+    def update(self, k: Tensor, v: Tensor, /) -> tuple[Tensor, Tensor]:
+        self.shapes += [tuple(k.shape), tuple(v.shape)]
+        return k, v
+
+
+def test_unbatched_keys_reach_the_cache_head_first_and_the_kernel_head_last() -> None:
+    """The cache takes ``[H, S, D]`` and returns that layout; the kernel takes
+    ``[S, H, D]``.
+    """
+    m = Attention.Config(channels_in=12, num_heads=3, channels_head=4).make()
+    store = _Store()
+    out = m(torch.randn(5, 12), cache={m.depth_index: store})
+    assert out.shape == (5, 12)
+    assert store.shapes == [(3, 5, 4)] * 2
+
+
+def test_a_rotary_cache_that_counts_no_positions_needs_them_passed() -> None:
+    m = Attention.Config(
+        channels_in=12,
+        num_heads=3,
+        channels_head=4,
+        rope=RoPE.Config(channels_head=4),
+    ).make()
+    with pytest.raises(
+        ValueError,
+        match=r"^Only a dense KVCache counts positions; pass positions with any "
+        r"other cache\.$",
+    ):
+        m(torch.randn(5, 12), cache={m.depth_index: _Store()})
 
 
 def test_self_attention_with_norm_qk():
@@ -474,7 +593,7 @@ def test_tensor_parallel_refuses_only_the_fused_kernel_on_a_dtensor_weight(
     config.channels_in = 8
     config.num_heads = 2
     config.channels_head = 4
-    config.attn_kernel = SdpaFused.Config() if fused else SdpaNaive.Config()
+    config.attn_kernel = Sdpa.Config() if fused else SdpaNaive.Config()
     attention = config.make()
     projection = attention.proj_qkv
     assert isinstance(projection, EnsembleLinear)
@@ -793,74 +912,75 @@ def test_the_kernel_receives_the_training_dropout_unless_the_caller_names_one(
     assert [call["dropout_p"] for call in calls] == [0.25, 0.0, 0.5, 0.5]
 
 
-def test_a_cached_chunk_hands_the_kernel_its_window_and_the_mask_it_built(
+def test_cached_chunks_hand_the_kernel_the_causal_policy_and_window_unmasked(
     recorded: tuple[Attention, list[dict[str, object]]],
 ) -> None:
+    """The kernel aligns causality to the cache's end, so Attention builds no mask."""
     module, calls = recorded
-    x = torch.randn(2, 5, 8)
-    cache = module.alloc_kv_cache(batch=2, max_seq=5)
+    x = torch.randn(2, 6, 8)
+    cache = module.alloc_kv_cache(batch=2, max_seq=6)
     module(x[:, :2], cache={module.depth_index: cache})
-    module(x[:, 2:], cache={module.depth_index: cache}, window=1)
-    prefill, chunk = calls
-    assert prefill["is_causal"] is True
-    assert prefill["attn_mask"] is None
-    assert prefill["window"] == -1
-    q, k = chunk["q"], chunk["k"]
-    assert isinstance(q, Tensor)
-    assert isinstance(k, Tensor)
-    assert k.shape[-3] == 5
-    built = chunk["attn_mask"]
-    assert isinstance(built, Tensor)
-    expected = window_mask(q, k, window=1)
-    assert expected is not None
-    assert torch.equal(built, expected)
-    unwindowed = causal_chunk_mask(q, k)
-    assert isinstance(unwindowed, Tensor)
-    assert not torch.equal(built, unwindowed)
-    assert chunk["is_causal"] is False
-    assert chunk["window"] == 1
+    module(x[:, 2:4], cache={module.depth_index: cache}, window=1)
+    module(x[:, 4:5], cache={module.depth_index: cache})
+    mask = torch.zeros(2, 6)
+    module(x[:, 5:], cache={module.depth_index: cache}, attn_mask=mask)
+    assert [call["is_causal"] for call in calls] == [True] * 4
+    assert [call["window"] for call in calls] == [-1, 1, -1, -1]
+    assert [call["attn_mask"] for call in calls[:3]] == [None] * 3
+    assert calls[3]["attn_mask"] is mask
+    keys = [call["k"] for call in calls]
+    assert all(isinstance(k, Tensor) for k in keys)
+    assert [cast(Tensor, k).shape[-3] for k in keys] == [2, 4, 5, 6]
 
 
-def test_a_cached_chunk_without_a_window_gets_the_causal_chunk_mask(
-    recorded: tuple[Attention, list[dict[str, object]]],
-) -> None:
-    module, calls = recorded
-    x = torch.randn(2, 5, 8)
-    cache = module.alloc_kv_cache(batch=2, max_seq=5)
-    module(x[:, :2], cache={module.depth_index: cache})
-    module(x[:, 2:], cache={module.depth_index: cache})
-    chunk = calls[1]
-    q, k = chunk["q"], chunk["k"]
-    assert isinstance(q, Tensor)
-    assert isinstance(k, Tensor)
-    built = chunk["attn_mask"]
-    expected = causal_chunk_mask(q, k)
-    assert isinstance(built, Tensor)
-    assert isinstance(expected, Tensor)
-    assert torch.equal(built, expected)
-
-
-def test_a_cached_single_token_builds_no_mask_and_a_callers_mask_keeps_the_flag(
-    recorded: tuple[Attention, list[dict[str, object]]],
-) -> None:
-    """With one key head per query head the kernel reads the cache, uncopied."""
-    module, calls = recorded
-    x = torch.randn(2, 5, 8)
-    cache = module.alloc_kv_cache(batch=2, max_seq=5)
-    module(x[:, :2], cache={module.depth_index: cache})
-    # `Attention._forward` masks only a chunk of several tokens; one token is
-    # the decode step it leaves to the kernel.
-    module(x[:, 2:3], cache={module.depth_index: cache})
-    mask = torch.zeros(2, 5)
-    module(x[:, 3:], cache={module.depth_index: cache}, attn_mask=mask)
-    step, masked = calls[1], calls[2]
-    assert step["attn_mask"] is None
-    assert step["is_causal"] is False
-    keys = step["k"]
+@pytest.mark.parametrize("num_heads_kv", [2, 1])
+def test_the_kernel_reads_the_cached_key_heads_uncopied(num_heads_kv: int) -> None:
+    """Grouped key heads reach the kernel as the cache holds them; it groups them."""
+    config = Attention.Config()
+    config.channels_in = 8
+    config.num_heads = 2
+    config.num_heads_kv = num_heads_kv
+    config.channels_head = 4
+    config.causal = True
+    config.attn_kernel = _RecordingKernel.Config()
+    module = config.make()
+    kernel = module.attn_kernel
+    assert isinstance(kernel, _RecordingKernel)
+    cache = module.alloc_kv_cache(batch=2, max_seq=3)
+    module(torch.randn(2, 3, 8), cache={module.depth_index: cache})
+    keys = kernel.calls[0]["k"]
     assert isinstance(keys, Tensor)
+    assert keys.shape[-2] == num_heads_kv
     assert keys.untyped_storage().data_ptr() == cache.k.untyped_storage().data_ptr()
-    assert masked["attn_mask"] is mask
-    assert masked["is_causal"] is True
+
+
+def test_rotary_positions_are_required_beside_a_store_that_does_not_count_them() -> (
+    None
+):
+    """Only a dense KVCache knows where its rows stand; a page pool holds many."""
+    config = Attention.Config()
+    config.channels_in = 8
+    config.num_heads = 2
+    config.channels_head = 4
+    config.causal = True
+    config.rope = RoPE.Config()
+    config.rope.channels_head = 4
+    module = config.make()
+    cache = {module.depth_index: _UncountedStore()}
+    x = torch.randn(2, 3, 8)
+    with pytest.raises(ValueError, match="pass positions"):
+        module(x, cache=cache)
+    torch.testing.assert_close(
+        module(x, cache=cache, positions=torch.arange(3)),
+        module(x),
+    )
+
+
+class _UncountedStore:
+    """A key-value store that keeps no count of the positions it has seen."""
+
+    def update(self, k: Tensor, v: Tensor, /) -> tuple[Tensor, Tensor]:
+        return k, v
 
 
 def test_rotary_positions_count_from_the_cache_offset_on_the_inputs_device() -> None:
@@ -1068,7 +1188,7 @@ def test_self_attention_decode_respects_configured_window() -> None:
         num_heads=2,
         channels_head=8,
         causal=True,
-        attn_kernel=SdpaFused.Config(),
+        attn_kernel=Sdpa.Config(),
     ).make()
     module.eval()
     x = torch.randn(2, 7, 16)
@@ -1119,7 +1239,7 @@ def test_self_attention_cached_chunk_respects_configured_window() -> None:
         num_heads=2,
         channels_head=8,
         causal=True,
-        attn_kernel=SdpaFused.Config(),
+        attn_kernel=Sdpa.Config(),
     ).make()
     module.eval()
     x = torch.randn(2, 8, 16)
@@ -1238,7 +1358,7 @@ def test_self_attention_forwards_the_open_message_bus() -> None:
 
 
 def test_self_attention_kernel_injection():
-    """SdpaNaive and SdpaFused produce numerically close results."""
+    """SdpaNaive and Sdpa produce numerically close results."""
     torch.manual_seed(0)
     m_fused = Attention.Config(
         channels_in=64,
@@ -1411,9 +1531,9 @@ def test_each_query_reads_only_its_own_rows_memory() -> None:
     assert not torch.allclose(moved[1], out[1])
 
 
-@pytest.mark.parametrize("kernel", [SdpaFused.Config(), SdpaNaive.Config()])
+@pytest.mark.parametrize("kernel", [Sdpa.Config(), SdpaNaive.Config()])
 def test_a_mask_leaves_out_the_memory_it_excludes(
-    kernel: SdpaFused.Config | SdpaNaive.Config,
+    kernel: Sdpa.Config | SdpaNaive.Config,
 ) -> None:
     attention = Attention.Config(channels_in=8, num_heads=2, attn_kernel=kernel).make()
     x, memory = torch.randn(2, 4, 8), torch.randn(2, 6, 8)
@@ -1604,7 +1724,7 @@ def _greedy_decode(
     assert proj_in is not None
     x = proj_in(prompt)
     for block in blocks:
-        x = block.forward(x, cache=cache)
+        x = stream(block.forward(x, cache=cache))
     logits = model.project_to_logits(x[:, -1:, :])
 
     tokens: list[int] = []
@@ -1624,7 +1744,7 @@ def _greedy_decode(
                         torch.empty(state.seen + 1, 2, 3, dtype=x.dtype),
                     )
                     extra = {"is_causal": False, "attn_mask": mask}
-                x = block.forward(x, cache=cache, **extra)
+                x = stream(cast(MultiTensorModule, block)(x, cache=cache, **extra))
             logits = model.project_to_logits(x)
     return tokens
 
@@ -1635,6 +1755,26 @@ def _step_after_cache(module: nn.Module, x: Tensor, *, context_len: int) -> Tens
     state = module.alloc_kv_cache(batch=x.shape[0], max_seq=context_len + x.shape[-2])
     state.length = state.seen = context_len
     return module(x, cache={module.depth_index: state})
+
+
+class _CountCopies(TorchDispatchMode):
+    """Counts the tensor copies an operation makes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.count = 0
+
+    @override
+    def __torch_dispatch__(
+        self,
+        func: OpOverload,
+        types: Sequence[type],
+        args: Sequence[object] = (),
+        kwargs: Mapping[str, object] | None = None,
+    ) -> object:
+        if func.overloadpacket in {torch.ops.aten.clone, torch.ops.aten.copy_}:
+            self.count += 1
+        return cast(object, func(*args, **(kwargs or {})))
 
 
 if __name__ == "__main__":

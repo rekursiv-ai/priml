@@ -62,6 +62,7 @@ from priml.model.linear import Linear
 from priml.model.min_gru import TorchScan
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import assert_text_golden
+from priml.train.parallelism import NoParallel
 
 
 if TYPE_CHECKING:
@@ -325,7 +326,7 @@ def tiny_exp000_step() -> CraftaxTrainStep.Config:
     model.channels_hidden = 8
     model.num_layers = 2
     config.env = tiny_env()
-    config.parallelism.device = "cuda"
+    config.parallelism = NoParallel.Config(device="cuda")
     windows = config.learner
     assert isinstance(windows, AgentWindows.Config)
     windows.minibatch_size = 16
@@ -852,7 +853,7 @@ def _shrink_pipeline(config: CraftaxTrainStep.Config) -> CraftaxTrainStep.Config
     model.channels_hidden = 8
     model.num_layers = 2
     model.block.scan = TorchScan.Config()
-    config.parallelism.device = "cpu"
+    config.parallelism = NoParallel.Config(device="cpu")
     windows = config.learner
     assert isinstance(windows, AgentWindows.Config)
     windows.objective = TorchPPO.Config().update(windows.objective, skip_missing=True)

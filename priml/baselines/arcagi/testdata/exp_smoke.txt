@@ -39,7 +39,8 @@ Arc1TrainLoop(
         │   │   │       proj_out=None,
         │   │   │       init_weight=functools.partial(priml.model.init.fan_in_truncated_normal, variance_correction=True),
         │   │   │       depth_index=(),
-        │   │   │       attn_kernel=SdpaFused.Config()
+        │   │   │       attn_kernel=Sdpa.Config(),
+        │   │   │       compiler=None
         │   │   │   ),
         │   │   │   ffn=SwiGLU.Config(
         │   │   │       channels_in=32,
@@ -58,7 +59,8 @@ Arc1TrainLoop(
         │   │   │       up_proj=None,
         │   │   │       middle=None,
         │   │   │       down_proj=None,
-        │   │   │       shard='colwise'
+        │   │   │       shard='colwise',
+        │   │   │       compiler=None
         │   │   │   ),
         │   │   │   norm1=RMSNorm.Config(
         │   │   │       channels_in=32,
@@ -79,6 +81,7 @@ Arc1TrainLoop(
         │   │   │   prenorm=False,
         │   │   │   checkpoint=False,
         │   │   │   depth_index=(),
+        │   │   │   compiler=None,
         │   │   │   rope=RoPE.Config(
         │   │   │       channels_head=16,
         │   │   │       reduction_mode='cat',

@@ -60,6 +60,7 @@ from priml.baselines.craftax.world_model.testing import (
 from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.rope import HuggingFaceFrequencies, RoPE
+from priml.model.custom_types import stream
 from priml.model.embedding import Embedding
 from priml.model.norm import RMSNorm
 from priml.model.swiglu import SwiGLU
@@ -386,8 +387,8 @@ def test_decoder_block_cross_attends_to_memory() -> None:
     block = config.make()
     x = torch.randn(2, 3, 8)
     memory = torch.randn(2, 5, 8)
-    out = block(x, memory=memory)
-    assert not torch.allclose(block(x, memory=memory + 1), out)
+    out = stream(block(x, memory=memory))
+    assert not torch.allclose(stream(block(x, memory=memory + 1)), out)
 
 
 # Eager CPU RMSNorm of a bfloat16 input under a float32 scale takes torch's
@@ -956,7 +957,7 @@ def test_a_decoder_block_adds_each_sublayers_output_to_its_stream() -> None:
         assert isinstance(sublayer, nn.Module)
         sublayer.register_forward_hook(keep_output)
     x = torch.randn(2, 3, 16)
-    out = block(x, memory=torch.randn(2, 5, 16))
+    out = stream(block(x, memory=torch.randn(2, 5, 16)))
     attended, crossed, fed = outputs
     assert all(bool(output.any()) for output in outputs)
     assert torch.equal(out, x + attended + crossed + fed)

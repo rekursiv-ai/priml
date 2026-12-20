@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import field
 from pathlib import Path
 from typing import TYPE_CHECKING, cast, override
@@ -21,12 +21,15 @@ from priml.custom_types import TakesClosure
 from priml.loss.custom_types import LossOutput
 from priml.loss.simple_loss import SimpleLoss
 from priml.optimizers.composite import CompositeOptimizer
-from priml.train.budget import BudgetedRun, Export
+from priml.train.budget import BudgetedRun
+from priml.train.checkpointer import Checkpointer, MultiCheckpointer
+from priml.train.custom_types import CheckpointerProtocol
 from priml.train.train_loop import TrainLoop
 from priml.train.train_step import TrainStep
 
 
 if TYPE_CHECKING:
+    from priml.custom_types import CheckpointableProtocol
     from priml.train.custom_types import OptimizerProtocol, TrainStepOutput
 
 
@@ -124,6 +127,82 @@ class FingerprintFineTune(TrainStep):
         }
 
 
+class FpnetExport:
+    """Publish the evaluated EMA weights with the geometry that rebuilds them.
+
+    A checkpointer that writes only at the end of training and never resumes.
+    """
+
+    class Config(Fig["FpnetExport"]):
+        """Declare the FPNet export; it has no tunables."""
+
+    def __init__(self, config: Config) -> None:
+        del config
+
+    def maybe_save(self, target: CheckpointableProtocol, step: int) -> bool:
+        """Write nothing mid-run: the export is the evaluated, finished model."""
+        del target, step
+        return False
+
+    def save(self, target: CheckpointableProtocol, step: int) -> None:
+        """Write ``fpnet.pt`` into the run directory.
+
+        Args:
+          target: The trained loop, whose step is a fingerprint fine-tune.
+          step: Optimizer updates behind the weights.
+
+        """
+        loop = target
+        assert isinstance(loop, TrainLoop)
+        train_step = loop.step
+        assert isinstance(train_step, FingerprintFineTune)
+        model = train_step.config.model
+        assert isinstance(model, FPNet.Config)
+        assert isinstance(model.block.attn, PeakAttention.Config)
+        with train_step.ema.apply_to(train_step.model):
+            torch.save(
+                {
+                    "model": train_step.model.state_dict(),
+                    "config": to_plain(model),
+                    "step": step,
+                    "nbits": model.channels_out,
+                    "d": model.channels_hidden,
+                    "layers": model.num_layers,
+                    "heads": model.block.attn.attention.num_heads,
+                    "note": "New training recipe; not public-best training parity.",
+                },
+                Path(loop.working_dir) / "fpnet.pt",
+            )
+
+    def on_eval(
+        self,
+        target: CheckpointableProtocol,
+        step: int,
+        metrics: Mapping[str, float],
+    ) -> bool:
+        """Write nothing on an eval: the end of training writes the export."""
+        del target, step, metrics
+        return False
+
+    def load(
+        self,
+        target: CheckpointableProtocol,
+        *,
+        max_steps: float,
+        guard: bool = True,
+    ) -> bool:
+        """Resume nothing: the export is not training state."""
+        del target, max_steps, guard
+        return False
+
+    def available_steps(self) -> list[int]:
+        """Return no steps: the export is not a checkpoint a run resumes from."""
+        return []
+
+    def close(self) -> None:
+        """Release nothing: ``save`` finishes its write before returning."""
+
+
 class CasmiTrainLoop(
     Makes["TrainLoop"],
     TrainLoop.Config[FingerprintFineTune.Config, SpectrumData.Config],
@@ -136,43 +215,12 @@ class CasmiTrainLoop(
     dataset: SpectrumData.Config = field(default_factory=SpectrumData.Config)
     """Official-identity-disjoint spectra from the prepared public CSR store."""
 
-
-class FpnetExport:
-    """Publish the evaluated EMA weights with the geometry that rebuilds them."""
-
-    class Config(Fig["FpnetExport"]):
-        """Declare the FPNet export; it has no tunables."""
-
-    def __init__(self, config: Config) -> None:
-        del config
-
-    def __call__(self, loop: TrainLoop, output: Path) -> None:
-        """Write ``fpnet.pt`` under ``output``.
-
-        Args:
-          loop: The trained loop, whose step is a fingerprint fine-tune.
-          output: The run directory.
-
-        """
-        step = loop.step
-        assert isinstance(step, FingerprintFineTune)
-        model = step.config.model
-        assert isinstance(model, FPNet.Config)
-        assert isinstance(model.block.attn, PeakAttention.Config)
-        with step.ema.apply_to(step.model):
-            torch.save(
-                {
-                    "model": step.model.state_dict(),
-                    "config": to_plain(model),
-                    "step": step.global_step,
-                    "nbits": model.channels_out,
-                    "d": model.channels_hidden,
-                    "layers": model.num_layers,
-                    "heads": model.block.attn.attention.num_heads,
-                    "note": "New training recipe; not public-best training parity.",
-                },
-                output / "fpnet.pt",
-            )
+    checkpointer: Makeable[CheckpointerProtocol] | None = field(
+        default_factory=lambda: MultiCheckpointer.Config(
+            parts=[Checkpointer.Config(), FpnetExport.Config()],
+        ),
+    )
+    """Resumable state on its cadence, and the evaluated weights at the end."""
 
 
 class CasmiRun(Makes["BudgetedRun"], BudgetedRun.Config):
@@ -180,9 +228,6 @@ class CasmiRun(Makes["BudgetedRun"], BudgetedRun.Config):
 
     loop: TrainLoop.Config = field(default_factory=CasmiTrainLoop)
     """Native dataset, training, final metrics and fresh checkpoint policy."""
-
-    export: Makeable[Export] | None = field(default_factory=FpnetExport.Config)
-    """Publication of the evaluated weights, charged to the budget."""
 
 
 def casmi_loop(run: BudgetedRun.Config) -> CasmiTrainLoop:

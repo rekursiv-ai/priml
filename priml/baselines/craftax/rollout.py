@@ -268,6 +268,8 @@ class FeatureStep(Protocol):
         observation: Tensor,
         terminals: Tensor,
         previous_action: Tensor,
+        *,
+        action_mask: Tensor,
     ) -> Tensor:
         """Take one env step for every row of the buffer; return ``[agents, width]``.
 
@@ -275,6 +277,8 @@ class FeatureStep(Protocol):
           observation: The fp32 observations the step uploaded ``[agents, size]``.
           terminals: Nonzero where the observation begins an episode ``[agents]``.
           previous_action: The action that led to it, fp32 ``[agents]``.
+          action_mask: The legal actions at the observation, nonzero where
+            legal ``[agents, num_actions]``: the policy's own mask.
 
         """
         ...
@@ -958,7 +962,7 @@ class StepGraph:
 
         """
         storage, rows, step = self.storage, self.rows, self.step
-        _step_ops().ingest(
+        _step_ops("priml_craftax").ingest(
             [
                 self.uploaded_observations,
                 self.uploaded_mask,
@@ -990,6 +994,7 @@ class StepGraph:
                 self.uploaded_observations,
                 self.uploaded_terminals,
                 self.uploaded_actions,
+                action_mask=self.mask,
             )
             # The store rounds to the policy's dtype, as its forward does: the
             # learner reads exactly what the actor read.
@@ -1016,7 +1021,7 @@ class StepGraph:
             buffer=self.buffer,
             dtype=storage.logprobs.dtype,
         )
-        _step_ops().emit(
+        _step_ops("priml_craftax").emit(
             [sampled.actions, sampled.logprobs, sampled.values, step],
             [
                 storage.actions[:, rows],
@@ -1776,18 +1781,18 @@ class _StepOps:
 # Torch's dispatcher picks each op's implementation by device: a CUDA step's tensors
 # run one Triton launch, the host's the torch ops the launch is held to.
 @registered_once
-def _step_ops() -> _StepOps:
+def _step_ops(library: str) -> _StepOps:
     """Register the step's ingest and emit as custom ops: kernels on CUDA, torch elsewhere."""
     schema = "(Tensor[] inputs, Tensor(a!)[] outputs, *, int agents_total) -> ()"
     ingest = torch.library.custom_op(
-        "priml_craftax::step_ingest",
+        f"{library}::step_ingest",
         _launch_ingest,
         mutates_args=("outputs",),
         schema=schema,
     )
     ingest.register_kernel("cpu", _ingest_torch)
     emit = torch.library.custom_op(
-        "priml_craftax::step_emit",
+        f"{library}::step_emit",
         _launch_emit,
         mutates_args=("outputs",),
         schema=schema,

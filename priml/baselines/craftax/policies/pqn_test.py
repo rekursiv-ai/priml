@@ -640,7 +640,12 @@ def test_the_previous_action_feature_is_the_uploaded_action_as_a_column() -> Non
     assert source.history_archive(4, device=torch.device("cpu")) is None
     step = source.make_engine(rows=3, device=torch.device("cpu"))
     actions = torch.tensor([4.0, 0.0, 2.0])
-    feature = step(torch.zeros(3, OBSERVATION), torch.tensor([1.0, 0.0, 0.0]), actions)
+    feature = step(
+        torch.zeros(3, OBSERVATION),
+        torch.tensor([1.0, 0.0, 0.0]),
+        actions,
+        action_mask=torch.ones(3, 43, dtype=torch.uint8),
+    )
     # Carried over the first row's episode start, as the reference does.
     assert feature.tolist() == [[4.0], [0.0], [2.0]]
 

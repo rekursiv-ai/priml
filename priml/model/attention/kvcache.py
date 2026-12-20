@@ -15,6 +15,8 @@ from priml.model.custom_types import DepthIndex, HasDepthIndex, is_cached_attent
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from priml.model.custom_types import CachedAttention
+
 
 class HasModules(Protocol):
     """A module tree, walked to find every cached attention."""
@@ -193,7 +195,34 @@ def alloc_layer_cache(
       cache: Mutable state keyed by each attention's full depth index.
 
     """
-    result: dict[DepthIndex, object] = {}
+    return {
+        key: module.alloc_kv_cache(
+            batch=batch,
+            max_seq=max_seq,
+            device=device,
+            dtype=dtype,
+        )
+        for key, module in cached_attentions(model)
+    }
+
+
+def cached_attentions(
+    model: HasModules,
+) -> Iterator[tuple[DepthIndex, CachedAttention[object]]]:
+    """Yield every cached attention in ``model`` with its full depth index.
+
+    Args:
+      model: Module tree containing cached attentions.
+
+    Yields:
+      key: The attention's full depth index.
+      module: The attention.
+
+    Raises:
+      TypeError: A cached attention has no ``depth_index``.
+      ValueError: A ``depth_index`` is empty, or two attentions share one.
+
+    """
     owners: dict[DepthIndex, str] = {}
     for module_index, module in enumerate(model.modules()):
         name = f"{type(module).__name__}[{module_index}]"
@@ -204,18 +233,12 @@ def alloc_layer_cache(
         key = module.depth_index
         if not key:
             raise ValueError(f"Cached attention {name} has an empty depth_index.")
-        if key in result:
+        if key in owners:
             raise ValueError(
                 f"Duplicate depth_index {key}: {owners[key]!r} and {name!r}.",
             )
-        result[key] = module.alloc_kv_cache(
-            batch=batch,
-            max_seq=max_seq,
-            device=device,
-            dtype=dtype,
-        )
         owners[key] = name
-    return result
+        yield key, module
 
 
 class _FrozenKVCache(KVCache):

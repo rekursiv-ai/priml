@@ -1,13 +1,15 @@
-"""Tests for attention module."""
+"""Tests for the attention kernels: Sdpa and the SdpaNaive reference."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Final, cast, override
+from unittest.mock import Mock
 
 import itertools
 
 from torch import Tensor, nn
+from torch.nn import functional
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 import pytest
@@ -15,7 +17,8 @@ import torch
 
 from priml.cost import cost
 from priml.math.probability import weyl_randn
-from priml.model.attention.kernel import SdpaFused, SdpaNaive, SdpaVarlen
+from priml.model.attention import flash, kernel
+from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.testing.bfb import assert_bfb_against_golden, bfb_devices
 from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
@@ -25,6 +28,14 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 
 CU_SEQLENS: Final = (0, 3, 7, 8, 8, 8, 12, 16)
 """Two rows of 8: segments of 3, 4 and 1, two empty ones, then 4 and 4."""
+
+PAGES: Final = 9
+PAGE_SIZE: Final = 3
+PAGE_TABLE: Final = ((4, 0, 7, 2), (5, 1, 6, 3))
+"""Two sequences of four 3-token pages, scattered over the pool."""
+
+SEQUSED_K: Final = (5, 11)
+"""Keys each sequence holds: a partial second page, and a partial fourth."""
 
 
 class _Kernel(nn.Module):
@@ -38,12 +49,12 @@ class _Kernel(nn.Module):
         return cast(Tensor, self.inner(q, k, v, is_causal=True, window=2))
 
 
-@pytest.mark.parametrize("config", [SdpaFused.Config(), SdpaNaive.Config()])
+@pytest.mark.parametrize("config", [Sdpa.Config(), SdpaNaive.Config()])
 def test_kernel_config_pprint(
-    config: SdpaFused.Config | SdpaNaive.Config,
+    config: Sdpa.Config | SdpaNaive.Config,
     regenerate_golden: bool,
 ) -> None:
-    name = "sdpa_fused" if isinstance(config, SdpaFused.Config) else "sdpa_naive"
+    name = "sdpa" if isinstance(config, Sdpa.Config) else "sdpa_naive"
     assert_pprint_golden(
         regenerate=regenerate_golden,
         test_file=__file__,
@@ -52,8 +63,8 @@ def test_kernel_config_pprint(
     )
 
 
-def test_sdpa_fused_forward():
-    kernel = SdpaFused.Config().make()
+def test_sdpa_forward():
+    kernel = Sdpa.Config().make()
     q = torch.randn(2, 4, 8, 16)
     k = torch.randn(2, 4, 8, 16)
     v = torch.randn(2, 4, 8, 16)
@@ -70,22 +81,22 @@ def test_sdpa_naive_forward():
     assert out.shape == (2, 4, 8, 16)
 
 
-def test_naive_matches_fused_noncausal():
+def test_naive_matches_sdpa_noncausal():
     torch.manual_seed(0)
     q = torch.randn(2, 4, 8, 16)
     k = torch.randn(2, 4, 8, 16)
     v = torch.randn(2, 4, 8, 16)
-    sdp = SdpaFused()(q, k, v)
+    sdp = Sdpa()(q, k, v)
     eager = SdpaNaive()(q, k, v)
     assert torch.allclose(sdp, eager, atol=1e-6)
 
 
-def test_naive_matches_fused_causal():
+def test_naive_matches_sdpa_causal():
     torch.manual_seed(0)
     q = torch.randn(2, 4, 8, 16)
     k = torch.randn(2, 4, 8, 16)
     v = torch.randn(2, 4, 8, 16)
-    sdp = SdpaFused()(q, k, v, is_causal=True)
+    sdp = Sdpa()(q, k, v, is_causal=True)
     eager = SdpaNaive()(q, k, v, is_causal=True)
     assert torch.allclose(sdp, eager, atol=1e-6)
 
@@ -104,8 +115,8 @@ def test_naive_causal_masking() -> None:
     assert torch.equal(out_full[:, 0, :, :], out_mod[:, 0, :, :])
 
 
-def test_naive_matches_fused_causal_non_square() -> None:
-    """Match SdpaFused's non-square causal masking against SdpaNaive's reference.
+def test_naive_matches_sdpa_causal_non_square() -> None:
+    """Match Sdpa's non-square causal masking against SdpaNaive's reference.
 
     Asserts a 3-token query against a 5-token key cache produces numerically
     close output for both kernels under ``is_causal=True``.
@@ -114,15 +125,18 @@ def test_naive_matches_fused_causal_non_square() -> None:
     q = torch.randn(2, 3, 4, 16)
     k = torch.randn(2, 5, 4, 16)
     v = torch.randn(2, 5, 4, 16)
-    sdp = SdpaFused()(q, k, v, is_causal=True)
+    sdp = Sdpa()(q, k, v, is_causal=True)
     eager = SdpaNaive()(q, k, v, is_causal=True)
     assert torch.allclose(sdp, eager, atol=1e-6)
 
 
-@pytest.mark.parametrize("config", [SdpaFused.Config(), SdpaNaive.Config()])
+@pytest.mark.parametrize("config", [Sdpa.Config(), SdpaNaive.Config()])
 @pytest.mark.parametrize(
     ("query_length", "window", "expected"),
     [
+        (1, -1, (8.0,)),
+        (1, 0, (20.0,)),
+        (1, 1, (16.0,)),
         (2, -1, (4.0, 8.0)),
         (2, 0, (12.0, 20.0)),
         (2, 1, (6.0, 16.0)),
@@ -132,7 +146,7 @@ def test_naive_matches_fused_causal_non_square() -> None:
     ],
 )
 def test_cached_kernel_matches_independent_prefix_means(
-    config: SdpaFused.Config | SdpaNaive.Config,
+    config: Sdpa.Config | SdpaNaive.Config,
     query_length: int,
     window: int,
     expected: tuple[float, ...],
@@ -164,15 +178,15 @@ def test_the_kernels_agree_when_causality_and_a_mask_are_both_supplied() -> None
     # every query keeps at least one admissible key.
     mask = torch.zeros(6, 6)
     mask[:, 1] = float("-inf")
-    fused = SdpaFused()(q, k, v, is_causal=True, attn_mask=mask)
+    fused = Sdpa()(q, k, v, is_causal=True, attn_mask=mask)
     naive = SdpaNaive()(q, k, v, is_causal=True, attn_mask=mask)
     torch.testing.assert_close(fused, naive, rtol=1e-5, atol=1e-5)
     k2, v2 = k.clone(), v.clone()
     k2[:, -1] = 999.0
     v2[:, -1] = 999.0
     assert torch.equal(
-        SdpaFused()(q, k, v, is_causal=True, attn_mask=mask)[:, :-1],
-        SdpaFused()(q, k2, v2, is_causal=True, attn_mask=mask)[:, :-1],
+        Sdpa()(q, k, v, is_causal=True, attn_mask=mask)[:, :-1],
+        Sdpa()(q, k2, v2, is_causal=True, attn_mask=mask)[:, :-1],
     )
 
 
@@ -183,23 +197,77 @@ def test_the_kernels_agree_on_a_windowed_forward() -> None:
     """
     torch.manual_seed(0)
     q, k, v = (torch.randn(2, 16, 4, 8) for _ in range(3))
-    fused = SdpaFused()(q, k, v, is_causal=True, window=3)
+    fused = Sdpa()(q, k, v, is_causal=True, window=3)
     naive = SdpaNaive()(q, k, v, is_causal=True, window=3)
     torch.testing.assert_close(fused, naive, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("config", [SdpaNaive.Config(), SdpaFused.Config()])
-def test_kernel_traces_on_fake_tensors(
-    config: SdpaNaive.Config | SdpaFused.Config,
+@pytest.mark.parametrize("config", [Sdpa.Config(), SdpaNaive.Config()])
+@pytest.mark.parametrize("query_length", [1, 3])
+def test_the_kernels_group_key_heads_as_copied_heads(
+    config: Sdpa.Config | SdpaNaive.Config,
+    query_length: int,
 ) -> None:
+    """Query head ``h`` reads key head ``h // groups``, as a head-major copy pairs them."""
+    torch.manual_seed(0)
+    q = torch.randn(3, query_length, 4, 8)
+    k, v = (torch.randn(3, 5, 2, 8) for _ in range(2))
+    copied = (t.repeat_interleave(2, dim=-2) for t in (k, v))
+    kernel = config.make()
+    torch.testing.assert_close(
+        kernel(q, k, v, is_causal=True),
+        kernel(q, *copied, is_causal=True),
+    )
+
+
+def test_a_single_causal_query_takes_sdpas_unmasked_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A decode query is the cache's last position, so no mask keeps flash eligible."""
+    calls: list[tuple[Tensor | None, bool, bool]] = []
+    sdpa = functional.scaled_dot_product_attention
+
+    def spy(
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        *,
+        attn_mask: Tensor | None,
+        dropout_p: float,
+        is_causal: bool,
+        scale: float | None,
+        enable_gqa: bool,
+    ) -> Tensor:
+        calls.append((attn_mask, is_causal, enable_gqa))
+        return sdpa(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            scale=scale,
+            enable_gqa=enable_gqa,
+        )
+
+    monkeypatch.setattr(functional, "scaled_dot_product_attention", spy)
+    # One query: the case Sdpa.forward sends down SDPA's unmasked path.
+    q = torch.randn(3, 1, 4, 8)
+    k, v = (torch.randn(3, 5, 2, 8) for _ in range(2))
+    Sdpa()(q, k, v, is_causal=True)
+    assert calls == [(None, False, True)]
+
+
+@pytest.mark.parametrize("config", [SdpaNaive.Config(), Sdpa.Config()])
+def test_kernel_traces_on_fake_tensors(config: SdpaNaive.Config | Sdpa.Config) -> None:
     q, k, v = (torch.randn(2, 8, 3, 5, requires_grad=True) for _ in range(3))
     assert cost(config, q, k, v).params == 0
 
 
-@pytest.mark.parametrize("config", [SdpaNaive.Config(), SdpaFused.Config()])
+@pytest.mark.parametrize("config", [SdpaNaive.Config(), Sdpa.Config()])
 @pytest.mark.parametrize("window", [-1, 0, 1, 4, 8, 12])
 def test_kernel_places_its_masks_on_the_inputs_device(
-    config: SdpaNaive.Config | SdpaFused.Config,
+    config: SdpaNaive.Config | Sdpa.Config,
     window: int,
 ) -> None:
     inputs = tuple(torch.randn(2, 8, 3, 5, requires_grad=True) for _ in range(3))
@@ -216,12 +284,12 @@ def test_kernel_places_its_masks_on_the_inputs_device(
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
 @pytest.mark.parametrize(
     ("name", "kernel"),
-    [("sdpa_fused", SdpaFused.Config()), ("sdpa_naive", SdpaNaive.Config())],
+    [("sdpa", Sdpa.Config()), ("sdpa_naive", SdpaNaive.Config())],
 )
 def test_kernel_bfb(
     device: str,
     name: str,
-    kernel: SdpaFused.Config | SdpaNaive.Config,
+    kernel: Sdpa.Config | SdpaNaive.Config,
     regenerate_b4b: bool,
 ) -> None:
     assert_bfb_against_golden(
@@ -235,26 +303,26 @@ def test_kernel_bfb(
 
 
 @pytest.mark.parametrize("window", [-1, 0, 2])
-def test_sdpa_varlen_attends_within_each_segment_with_grouped_heads(
+def test_sdpa_segments_attends_within_each_segment_with_grouped_heads(
     window: int,
 ) -> None:
     cu_seqlens = torch.tensor(CU_SEQLENS, dtype=torch.int32)
     q = torch.randn(2, 8, 6, 4)
     k, v = torch.randn(2, 8, 3, 4), torch.randn(2, 8, 3, 4)
-    out = SdpaVarlen.Config().make()(q, k, v, cu_seqlens=cu_seqlens, window=window)
+    out = Sdpa.Config().make()(q, k, v, cu_seqlens=cu_seqlens, window=window)
     torch.testing.assert_close(out, _segment_reference(q, k, v, window=window))
 
 
-def test_sdpa_varlen_flattens_any_leading_axes_into_rows() -> None:
+def test_sdpa_segments_flattens_any_leading_axes_into_rows() -> None:
     cu_seqlens = torch.tensor(CU_SEQLENS, dtype=torch.int32)
     q, k, v = (torch.randn(2, 8, 3, 4) for _ in range(3))
-    kernel = SdpaVarlen.Config().make()
+    kernel = Sdpa.Config().make()
     rows = kernel(q, k, v, cu_seqlens=cu_seqlens)
     nested = kernel(*(t.unflatten(0, (1, 2)) for t in (q, k, v)), cu_seqlens=cu_seqlens)
     torch.testing.assert_close(nested, rows.unflatten(0, (1, 2)))
 
 
-def test_sdpa_varlen_records_the_exact_max_logit_of_admitted_pairs() -> None:
+def test_sdpa_segments_records_the_exact_max_logit_of_admitted_pairs() -> None:
     cu_seqlens = torch.tensor(CU_SEQLENS, dtype=torch.int32)
     q = torch.randn(2, 8, 6, 4)
     k = torch.randn(2, 8, 3, 4)
@@ -265,7 +333,7 @@ def test_sdpa_varlen_records_the_exact_max_logit_of_admitted_pairs() -> None:
     # Query head 1 reads KV head 0 (SDPA's grouping), not KV head 1 (a tiling).
     k[0, 4, 0] = 5 * q[0, 5, 1]
     v = torch.randn(2, 8, 3, 4)
-    kernel = SdpaVarlen.Config().make()
+    kernel = Sdpa.Config().make()
     assert kernel.max_logit is None
     kernel(q, k, v, cu_seqlens=cu_seqlens)
     assert kernel.max_logit is None
@@ -278,11 +346,66 @@ def test_sdpa_varlen_records_the_exact_max_logit_of_admitted_pairs() -> None:
     torch.testing.assert_close(kernel.max_logit, expected)
 
 
+@pytest.mark.parametrize("window", [-1, 3])
+@pytest.mark.parametrize("query_lengths", [(1, 1), (2, 4)])
+def test_sdpa_segments_attends_each_sequence_over_its_pages(
+    query_lengths: tuple[int, int],
+    window: int,
+) -> None:
+    """Each sequence's queries are its last positions; its keys are scattered pages."""
+    torch.manual_seed(0)
+    k_pool, v_pool = (torch.randn(PAGES, PAGE_SIZE, 2, 6) for _ in range(2))
+    q = torch.randn(sum(query_lengths), 4, 6)
+    out = Sdpa.Config().make()(
+        q,
+        k_pool,
+        v_pool,
+        cu_seqlens=torch.tensor(
+            [0, *itertools.accumulate(query_lengths)],
+            dtype=torch.int32,
+        ),
+        seqused_k=torch.tensor(SEQUSED_K, dtype=torch.int32),
+        page_table=torch.tensor(PAGE_TABLE, dtype=torch.int32),
+        window=window,
+    )
+    bounds = itertools.pairwise([0, *itertools.accumulate(query_lengths)])
+    for pages, used, (start, end) in zip(PAGE_TABLE, SEQUSED_K, bounds, strict=True):
+        k, v = (pool[list(pages)].flatten(0, 1)[:used] for pool in (k_pool, v_pool))
+        torch.testing.assert_close(
+            out[start:end],
+            Sdpa()(q[start:end], k, v, is_causal=True, window=window),
+        )
+
+
+@pytest.mark.parametrize(
+    ("record_max_logit", "paged", "message"),
+    [(True, True, "max_logit"), (False, False, "seqused_k, page_table and cu_seqlens")],
+)
+def test_sdpa_segments_over_pages_refuses_what_it_cannot_do(
+    *,
+    record_max_logit: bool,
+    paged: bool,
+    message: str,
+) -> None:
+    pool = torch.randn(PAGES, PAGE_SIZE, 2, 6)
+    page_table = torch.tensor(PAGE_TABLE, dtype=torch.int32)
+    with pytest.raises(ValueError, match=message):
+        Sdpa.Config().make()(
+            torch.randn(2, 4, 6),
+            pool,
+            pool,
+            cu_seqlens=torch.tensor([0, 1, 2], dtype=torch.int32),
+            seqused_k=torch.tensor(SEQUSED_K, dtype=torch.int32),
+            page_table=page_table if paged else None,
+            record_max_logit=record_max_logit,
+        )
+
+
 @pytest.mark.parametrize(
     ("is_causal", "attn_mask", "dropout_p"),
     [(False, None, 0.0), (True, torch.zeros(2, 3), 0.0), (True, None, 0.1)],
 )
-def test_sdpa_varlen_refuses_what_its_segments_cannot_express(
+def test_sdpa_segments_refuses_what_its_segments_cannot_express(
     *,
     is_causal: bool,
     attn_mask: Tensor | None,
@@ -290,7 +413,7 @@ def test_sdpa_varlen_refuses_what_its_segments_cannot_express(
 ) -> None:
     q = torch.randn(2, 8, 3, 4)
     with pytest.raises(ValueError, match="causal"):
-        SdpaVarlen.Config().make()(
+        Sdpa.Config().make()(
             q,
             q,
             q,
@@ -301,6 +424,144 @@ def test_sdpa_varlen_refuses_what_its_segments_cannot_express(
         )
 
 
+@pytest.mark.parametrize(
+    ("capability", "dtype", "records", "call", "expected"),
+    [
+        (None, torch.bfloat16, False, "rows", "sdpa"),
+        (None, torch.bfloat16, False, "segments", "segments"),
+        (None, torch.bfloat16, False, "pages", "gather"),
+        ((9, 0), torch.bfloat16, True, "rows", "flash"),
+        ((9, 0), torch.float16, True, "segments", "flash"),
+        ((9, 0), torch.bfloat16, False, "pages", "flash"),
+        ((9, 0), torch.float32, False, "rows", "sdpa"),
+        ((9, 0), torch.float32, False, "segments", "segments"),
+        ((9, 0), torch.bfloat16, False, "masked rows", "sdpa"),
+        ((12, 0), torch.bfloat16, False, "rows", "sdpa"),
+        ((12, 0), torch.bfloat16, False, "segments", "flash"),
+        ((12, 0), torch.bfloat16, True, "segments", "segments"),
+        ((12, 0), torch.bfloat16, False, "pages", "flash"),
+        ((12, 1), torch.bfloat16, True, "pages", "gather"),
+    ],
+)
+def test_each_call_runs_where_it_is_fastest_and_its_gradients_are_right(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    capability: tuple[int, int] | None,
+    dtype: torch.dtype,
+    records: bool,
+    call: str,
+    expected: str,
+) -> None:
+    """FlashAttention takes half-precision causal calls without a mask, on SM90
+    and SM100 always, and on SM120 segments and pages that record no gradients.
+    """
+    monkeypatch.setattr(flash, "capability", Mock(return_value=capability))
+    q, k, v = (
+        torch.randn(2, 3, 4, 5, dtype=dtype, requires_grad=records) for _ in range(3)
+    )
+    assert (
+        kernel._backend(
+            q,
+            k,
+            v,
+            packed=call in {"segments", "pages"},
+            paged=call == "pages",
+            plain=call != "masked rows",
+        )
+        == expected
+    )
+
+
+def test_recording_gradients_needs_autograd_on() -> None:
+    """Under ``no_grad`` a leaf that requires gradients records none."""
+    q = torch.randn(2, 3, 4, 5, dtype=torch.bfloat16, requires_grad=True)
+    with torch.no_grad(), pytest.MonkeyPatch.context() as patch:
+        patch.setattr(flash, "capability", Mock(return_value=(12, 0)))
+        assert kernel._backend(q, q, q, packed=True, paged=False, plain=True) == "flash"
+
+
+def test_the_kernel_names_the_backend_each_call_ran() -> None:
+    attention = Sdpa()
+    q = torch.randn(2, 8, 3, 4)
+    attention(q, q, q, is_causal=True)
+    assert attention.backend == "sdpa"
+    attention(q, q, q, cu_seqlens=torch.tensor(CU_SEQLENS, dtype=torch.int32))
+    assert attention.backend == "segments"
+
+
+def test_flash_calls_reach_its_backend_with_their_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rows and segments go to ``flash.attention``, pages to ``flash.paged_attention``."""
+    calls: list[tuple[object, ...]] = []
+
+    def attention(
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        *,
+        cu_seqlens: Tensor | None,
+        window: int,
+        scale: float | None,
+    ) -> tuple[Tensor, Tensor]:
+        del k, v
+        calls.append(("attention", cu_seqlens is None, window, scale))
+        return q + 1, torch.tensor([2.0, 3.0])
+
+    def paged_attention(
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        *,
+        cu_seqlens: Tensor,
+        seqused_k: Tensor,
+        page_table: Tensor,
+        max_seqlen_q: int,
+        window: int,
+        scale: float | None,
+    ) -> Tensor:
+        del k, v, cu_seqlens, seqused_k, page_table
+        calls.append(("pages", max_seqlen_q, window, scale))
+        return q - 1
+
+    monkeypatch.setattr(kernel, "_backend", Mock(return_value="flash"))
+    monkeypatch.setattr(flash, "attention", attention)
+    monkeypatch.setattr(flash, "paged_attention", paged_attention)
+    q = torch.randn(2, 8, 3, 4)
+    attn = Sdpa()
+    torch.testing.assert_close(
+        attn(q, q, q, is_causal=True, window=2, scale=0.5),
+        q + 1,
+    )
+    assert attn.max_logit is None
+    segments = torch.tensor(CU_SEQLENS, dtype=torch.int32)
+    attn(q, q, q, cu_seqlens=segments, record_max_logit=True)
+    assert attn.max_logit is not None
+    assert float(attn.max_logit) == 3.0
+    pool = torch.randn(PAGES, PAGE_SIZE, 3, 4)
+    out = attn(
+        q[0, :2],
+        pool,
+        pool,
+        cu_seqlens=torch.tensor([0, 1, 2], dtype=torch.int32),
+        seqused_k=torch.tensor(SEQUSED_K, dtype=torch.int32),
+        page_table=torch.tensor(PAGE_TABLE, dtype=torch.int32),
+        max_seqlen_q=1,
+    )
+    torch.testing.assert_close(out, q[0, :2] - 1)
+    assert calls == [
+        ("attention", True, 2, 0.5),
+        ("attention", False, -1, None),
+        ("pages", 1, -1, None),
+    ]
+
+
+def test_sdpa_records_no_max_logit_over_rows() -> None:
+    q = torch.randn(2, 8, 3, 4)
+    with pytest.raises(ValueError, match="no max_logit over pages or SDPA rows"):
+        Sdpa()(q, q, q, is_causal=True, record_max_logit=True)
+
+
 def test_sdpa_naive_full_dropout_zeroes_the_output() -> None:
     q, k, v = (torch.randn(2, 3, 4, 5) for _ in range(3))
     out = SdpaNaive.Config().make()(q, k, v, dropout_p=1.0)
@@ -308,10 +569,10 @@ def test_sdpa_naive_full_dropout_zeroes_the_output() -> None:
 
 
 def _segment_reference(q: Tensor, k: Tensor, v: Tensor, *, window: int) -> Tensor:
-    """Attend inside each segment of ``CU_SEQLENS`` alone, through ``SdpaFused``."""
+    """Attend inside each segment of ``CU_SEQLENS`` alone, through ``Sdpa``."""
     flat = [t.flatten(0, 1) for t in (q, k, v)]
     groups = q.shape[-2] // k.shape[-2]
-    fused = SdpaFused.Config().make()
+    fused = Sdpa.Config().make()
     out = torch.zeros_like(flat[0])
     for start, end in itertools.pairwise(CU_SEQLENS):
         if end > start:

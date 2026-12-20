@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import KW_ONLY, field
-from typing import Self, cast, override
+from typing import Self, override
 
 from configgle import Fig, Makeable, Maker
 from torch import Tensor, nn
@@ -15,8 +15,10 @@ from priml.model.custom_types import (
     HasDepthIndex,
     HasOutputGrid,
     HasResetParameters,
-    TensorModule,
+    MultiTensorModule,
+    chain,
     propagate_attr,
+    stream,
 )
 
 
@@ -55,8 +57,8 @@ class Sequential(nn.Sequential):
 
         _: KW_ONLY
 
-        elements: Makeable[TensorModule] | list[Makeable[TensorModule]] = field(
-            default_factory=list[Makeable[TensorModule]],
+        elements: Makeable[MultiTensorModule] | list[Makeable[MultiTensorModule]] = (
+            field(default_factory=list[Makeable[MultiTensorModule]])
         )
         """Module config(s) to compose sequentially."""
 
@@ -69,10 +71,10 @@ class Sequential(nn.Sequential):
         @override
         def finalize(self) -> Self:
             elements = self.elements
-            base: list[Makeable[TensorModule]] = (
+            base: list[Makeable[MultiTensorModule]] = (
                 list(elements) if isinstance(elements, list) else [elements]
             )
-            expanded: list[Makeable[TensorModule]] = []
+            expanded: list[Makeable[MultiTensorModule]] = []
             for index in range(self.repeat):
                 for element in base:
                     copied = element.copy_tree()
@@ -152,6 +154,4 @@ class Sequential(nn.Sequential):
 
     @override
     def forward(self, input: Tensor, **kwargs: object) -> Tensor:
-        for module in self:
-            input = cast(Tensor, module(input, **kwargs))
-        return input
+        return stream(chain(self, input, **kwargs))

@@ -30,6 +30,7 @@ from priml.baselines.rsna_knee.train_loop import (
     SELECTED_FILES,
     VERIFIED_FILES,
     BudgetReceipt,
+    ColdExport,
     ColdRun,
     ColdStudies,
     DicomPreparation,
@@ -935,6 +936,18 @@ def test_budget_requires_a_file_tracker() -> None:
     config.cold_loop.tracker = TrackerList.Config()
     with pytest.raises(TypeError, match="file tracker"):
         config.make()
+
+
+def test_the_cold_export_is_a_checkpointer_that_never_resumes(tmp_path: Path) -> None:
+    loop = _training_fixture(tmp_path).cold_loop.make()
+    export = ColdExport.Config().make()
+    assert export.maybe_save(loop, 1) is False
+    assert export.on_eval(loop, 1, {"macro_auc": 0.5}) is False
+    assert export.load(loop, max_steps=3) is False
+    assert export.available_steps() == []
+    export.close()
+    loop.close()
+    assert not (tmp_path / "run" / "model.pt").exists()
 
 
 if __name__ == "__main__":

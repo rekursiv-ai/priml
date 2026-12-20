@@ -37,7 +37,8 @@ MoE.Config(
             up_proj=None,
             middle=None,
             down_proj=None,
-            shard='colwise'
+            shard='colwise',
+            compiler=None
         ),
         num_shared_experts=0,
         shared_expert=SwiGLU.Config(
@@ -57,7 +58,8 @@ MoE.Config(
             up_proj=None,
             middle=None,
             down_proj=None,
-            shard='colwise'
+            shard='colwise',
+            compiler=None
         ),
         aux_loss_weight=0.01,
         depth_index=()

@@ -397,7 +397,10 @@ def test_alloc_layer_cache_rejects_a_cached_attention_without_a_depth_index() ->
 def test_alloc_layer_cache_rejects_a_duplicate_depth_index() -> None:
     model = nn.Sequential(_attention(((0, 1),)), _attention(((0, 1),)))
 
-    with pytest.raises(ValueError, match="Duplicate depth_index"):
+    with pytest.raises(
+        ValueError,
+        match=r"Duplicate depth_index \(\(0, 1\),\): 'Attention\[1\]' and 'Attention\[\d+\]'",
+    ):
         alloc_layer_cache(model, batch=2, max_seq=5)
 
 

@@ -10,6 +10,7 @@ import json
 import math
 import os
 import platform
+import select
 import signal
 import stat
 import time
@@ -25,15 +26,16 @@ from priml.data.dummy import DummyDataset
 from priml.runtime import SingleProcess
 from priml.train.budget import BudgetedRun, WallBudget, provenance
 from priml.train.parallelism import NoParallel
+from priml.train.train_loop import TrainLoop
 from priml.train.train_step import TrainStep
 
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Mapping
     from types import FrameType
 
+    from priml.custom_types import CheckpointableProtocol
     from priml.loss.custom_types import LossOutput
-    from priml.train.train_loop import TrainLoop
 
 
 class Clock:
@@ -458,21 +460,52 @@ def _cross_entropy(output: Tensor, *, label: Tensor, **_kwargs: object) -> LossO
 
 
 class _Export:
-    """Record what the run left for an export to see."""
+    """A checkpointer recording what the run left for an end-of-run export."""
 
     class Config(Fig["_Export"]): ...
 
     def __init__(self, config: Config) -> None:
         del config
 
-    def __call__(self, loop: TrainLoop, output: Path) -> None:
+    def maybe_save(self, target: CheckpointableProtocol, step: int) -> bool:
+        del target, step
+        return False
+
+    def save(self, target: CheckpointableProtocol, step: int) -> None:
+        loop = target
+        assert isinstance(loop, TrainLoop)
         assert isinstance(loop.step, TrainStep)
         seen = {
             "max_time": loop.max_time,
             "horizon": loop.step.config.train_budget_sec,
-            "steps": loop.step.global_step,
+            "steps": step,
         }
-        (output / "seen.json").write_text(json.dumps(seen))
+        (Path(loop.working_dir) / "seen.json").write_text(json.dumps(seen))
+
+    def on_eval(
+        self,
+        target: CheckpointableProtocol,
+        step: int,
+        metrics: Mapping[str, float],
+    ) -> bool:
+        del target, step, metrics
+        return False
+
+    def load(
+        self,
+        target: CheckpointableProtocol,
+        *,
+        max_steps: float,
+        guard: bool = True,
+    ) -> bool:
+        del target, max_steps, guard
+        return False
+
+    def available_steps(self) -> list[int]:
+        return []
+
+    def close(self) -> None:
+        pass
 
 
 class _Preparation:
@@ -536,7 +569,7 @@ def _run_config(
 @pytest.mark.usefixtures("alarm_scope")
 def test_budgeted_run_trains_exports_and_seals_the_receipt(tmp_path: Path) -> None:
     config = _run_config(tmp_path, train_budget_sec=90)
-    config.export = _Export.Config()
+    config.loop.checkpointer = _Export.Config()
     config.budget.reserve_evaluation_sec = 40
 
     resolved = config.copy_tree().finalize()
@@ -547,9 +580,44 @@ def test_budgeted_run_trains_exports_and_seals_the_receipt(tmp_path: Path) -> No
     receipt = _json(tmp_path / "run" / "budget.json")
     assert receipt["status"] == "complete"
     assert receipt["metadata"] == {"completed": True, "steps": 3}
-    assert "max_steps" in (tmp_path / "run" / "config.txt").read_text()
+    assert (tmp_path / "run" / "config.txt").read_text() == (
+        resolved.pformat(hide_default_values=False) + "\n"
+    )
     seen = _json(tmp_path / "run" / "seen.json")
     assert seen == {"max_time": 60, "horizon": 60, "steps": 3}
+
+
+@pytest.mark.usefixtures("alarm_scope")
+def test_budgeted_run_creates_a_nested_run_directory(tmp_path: Path) -> None:
+    config = _run_config(tmp_path)
+    config.loop.working_dir = "study/run"
+    config.make().run()
+    assert _json(tmp_path / "study" / "run" / "budget.json")["status"] == "complete"
+
+
+def test_budgeted_run_refuses_to_write_over_a_protected_input(tmp_path: Path) -> None:
+    config = _run_config(tmp_path)
+    config.protected = [tmp_path / "run"]
+    with pytest.raises(ValueError, match="protected input"):
+        config.make().run()
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.usefixtures("alarm_scope")
+def test_a_failed_preparation_seals_a_receipt_with_no_steps(tmp_path: Path) -> None:
+    config = _run_config(tmp_path)
+    preparation = config.preparation = _Preparation.Config()
+    # The marker's directory does not exist, so building the cache fails.
+    preparation.marker = tmp_path / "missing" / "cache"
+    with pytest.raises(FileNotFoundError):
+        config.make().run()
+    receipt = _json(tmp_path / "run" / "budget.json")
+    assert receipt["status"] == "failed"
+    assert receipt["metadata"] == {
+        "completed": False,
+        "steps": 0,
+        "cache_reused": False,
+    }
 
 
 @pytest.mark.usefixtures("alarm_scope")
@@ -557,7 +625,7 @@ def test_budgeted_run_adds_no_seconds_horizon_the_recipe_did_not_declare(
     tmp_path: Path,
 ) -> None:
     config = _run_config(tmp_path)
-    config.export = _Export.Config()
+    config.loop.checkpointer = _Export.Config()
 
     config.make().run()
 
@@ -617,8 +685,22 @@ def test_budgeted_run_fails_its_receipt_when_no_update_ran(tmp_path: Path) -> No
 
 def _pause_until_signalled() -> NoReturn:
     """Block until a signal handler raises; a handler that returns is waited past."""
-    while True:
-        signal.pause()
+    # Not ``signal.pause``: a signal landing just before it blocks leaves its handler
+    # pending, and the one-shot timer the handler would re-arm never fires again, so
+    # the test hangs. The wakeup fd records every signal, so a poll cannot miss one.
+    read, write = os.pipe()
+    os.set_blocking(write, False)
+    previous = signal.set_wakeup_fd(write)
+    poller = select.poll()
+    poller.register(read, select.POLLIN)
+    try:
+        while True:
+            poller.poll()
+            os.read(read, 64)
+    finally:
+        signal.set_wakeup_fd(previous)
+        os.close(read)
+        os.close(write)
 
 
 if __name__ == "__main__":

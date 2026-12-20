@@ -183,7 +183,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           proj_out=None,
         │   │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │   │           depth_index=((0, 4),),
-        │   │   │   │   │           attn_kernel=SdpaFused.Config()
+        │   │   │   │   │           attn_kernel=Sdpa.Config(),
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │   │           channels_in=512,
@@ -202,7 +203,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           up_proj=None,
         │   │   │   │   │           middle=None,
         │   │   │   │   │           down_proj=None,
-        │   │   │   │   │           shard='colwise'
+        │   │   │   │   │           shard='colwise',
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │   │           channels_in=512,
@@ -223,6 +225,7 @@ WorldModelLoop.Config(
         │   │   │   │   │       prenorm=True,
         │   │   │   │   │       checkpoint=False,
         │   │   │   │   │       depth_index=((0, 4),),
+        │   │   │   │   │       compiler=None,
         │   │   │   │   │       recompute_policy=None
         │   │   │   │   │   ),
         │   │   │   │   │   EncoderBlock.Config(
@@ -254,7 +257,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           proj_out=None,
         │   │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │   │           depth_index=((1, 4),),
-        │   │   │   │   │           attn_kernel=SdpaFused.Config()
+        │   │   │   │   │           attn_kernel=Sdpa.Config(),
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │   │           channels_in=512,
@@ -273,7 +277,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           up_proj=None,
         │   │   │   │   │           middle=None,
         │   │   │   │   │           down_proj=None,
-        │   │   │   │   │           shard='colwise'
+        │   │   │   │   │           shard='colwise',
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │   │           channels_in=512,
@@ -294,6 +299,7 @@ WorldModelLoop.Config(
         │   │   │   │   │       prenorm=True,
         │   │   │   │   │       checkpoint=False,
         │   │   │   │   │       depth_index=((1, 4),),
+        │   │   │   │   │       compiler=None,
         │   │   │   │   │       recompute_policy=None
         │   │   │   │   │   ),
         │   │   │   │   │   EncoderBlock.Config(
@@ -325,7 +331,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           proj_out=None,
         │   │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │   │           depth_index=((2, 4),),
-        │   │   │   │   │           attn_kernel=SdpaFused.Config()
+        │   │   │   │   │           attn_kernel=Sdpa.Config(),
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │   │           channels_in=512,
@@ -344,7 +351,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           up_proj=None,
         │   │   │   │   │           middle=None,
         │   │   │   │   │           down_proj=None,
-        │   │   │   │   │           shard='colwise'
+        │   │   │   │   │           shard='colwise',
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │   │           channels_in=512,
@@ -365,6 +373,7 @@ WorldModelLoop.Config(
         │   │   │   │   │       prenorm=True,
         │   │   │   │   │       checkpoint=False,
         │   │   │   │   │       depth_index=((2, 4),),
+        │   │   │   │   │       compiler=None,
         │   │   │   │   │       recompute_policy=None
         │   │   │   │   │   ),
         │   │   │   │   │   EncoderBlock.Config(
@@ -396,7 +405,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           proj_out=None,
         │   │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │   │           depth_index=((3, 4),),
-        │   │   │   │   │           attn_kernel=SdpaFused.Config()
+        │   │   │   │   │           attn_kernel=Sdpa.Config(),
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │   │           channels_in=512,
@@ -415,7 +425,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           up_proj=None,
         │   │   │   │   │           middle=None,
         │   │   │   │   │           down_proj=None,
-        │   │   │   │   │           shard='colwise'
+        │   │   │   │   │           shard='colwise',
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │   │           channels_in=512,
@@ -436,9 +447,11 @@ WorldModelLoop.Config(
         │   │   │   │   │       prenorm=True,
         │   │   │   │   │       checkpoint=False,
         │   │   │   │   │       depth_index=((3, 4),),
+        │   │   │   │   │       compiler=None,
         │   │   │   │   │       recompute_policy=None
         │   │   │   │   │   )
         │   │   │   │   ],
+        │   │   │   │   rope=None,
         │   │   │   │   proj_out=RMSNorm.Config(
         │   │   │   │       channels_in=512,
         │   │   │   │       channels_out=512,
@@ -493,7 +506,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((0, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -512,7 +525,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -532,7 +546,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((0, 20),)
+        │   │   │   │       depth_index=((0, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -570,7 +585,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((1, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -589,7 +604,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -609,7 +625,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((1, 20),)
+        │   │   │   │       depth_index=((1, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -647,7 +664,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((2, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -666,7 +683,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -686,7 +704,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((2, 20),)
+        │   │   │   │       depth_index=((2, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -724,7 +743,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((3, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -743,7 +762,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -763,7 +783,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((3, 20),)
+        │   │   │   │       depth_index=((3, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -801,7 +822,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((4, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -820,7 +841,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -840,7 +862,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((4, 20),)
+        │   │   │   │       depth_index=((4, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -878,7 +901,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((5, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -897,7 +920,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -917,7 +941,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((5, 20),)
+        │   │   │   │       depth_index=((5, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -955,7 +980,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((6, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -974,7 +999,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -994,7 +1020,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((6, 20),)
+        │   │   │   │       depth_index=((6, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -1032,7 +1059,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((7, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -1051,7 +1078,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -1071,7 +1099,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((7, 20),)
+        │   │   │   │       depth_index=((7, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -1109,7 +1138,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((8, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -1128,7 +1157,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -1148,7 +1178,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((8, 20),)
+        │   │   │   │       depth_index=((8, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -1186,7 +1217,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((9, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -1205,7 +1236,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -1225,7 +1257,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((9, 20),)
+        │   │   │   │       depth_index=((9, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -1263,7 +1296,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((10, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -1282,7 +1315,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -1302,7 +1336,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((10, 20),)
+        │   │   │   │       depth_index=((10, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -1340,7 +1375,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((11, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -1359,7 +1394,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -1379,7 +1415,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((11, 20),)
+        │   │   │   │       depth_index=((11, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -1417,7 +1454,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((12, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -1436,7 +1473,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -1456,7 +1494,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((12, 20),)
+        │   │   │   │       depth_index=((12, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -1494,7 +1533,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((13, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -1513,7 +1552,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -1533,7 +1573,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((13, 20),)
+        │   │   │   │       depth_index=((13, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -1571,7 +1612,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((14, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -1590,7 +1631,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -1610,7 +1652,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((14, 20),)
+        │   │   │   │       depth_index=((14, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -1648,7 +1691,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((15, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -1667,7 +1710,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -1687,7 +1731,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((15, 20),)
+        │   │   │   │       depth_index=((15, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -1725,7 +1770,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((16, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -1744,7 +1789,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -1764,7 +1810,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((16, 20),)
+        │   │   │   │       depth_index=((16, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -1802,7 +1849,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((17, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -1821,7 +1868,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -1841,7 +1889,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((17, 20),)
+        │   │   │   │       depth_index=((17, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -1879,7 +1928,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((18, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -1898,7 +1947,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -1918,7 +1968,8 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((18, 20),)
+        │   │   │   │       depth_index=((18, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   ),
         │   │   │   │   TransformerBlock.Config(
         │   │   │   │       channels_in=1_152,
@@ -1956,7 +2007,7 @@ WorldModelLoop.Config(
         │   │   │   │           proj_out=None,
         │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │           depth_index=((19, 20),),
-        │   │   │   │           attn_kernel=Flash4Varlen.Config()
+        │   │   │   │           attn_kernel=Sdpa.Config()
         │   │   │   │       ),
         │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │           channels_in=1_152,
@@ -1975,7 +2026,8 @@ WorldModelLoop.Config(
         │   │   │   │           up_proj=None,
         │   │   │   │           middle=None,
         │   │   │   │           down_proj=None,
-        │   │   │   │           shard='colwise'
+        │   │   │   │           shard='colwise',
+        │   │   │   │           compiler=None
         │   │   │   │       ),
         │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │           channels_in=1_152,
@@ -1995,9 +2047,11 @@ WorldModelLoop.Config(
         │   │   │   │       ),
         │   │   │   │       prenorm=True,
         │   │   │   │       checkpoint=False,
-        │   │   │   │       depth_index=((19, 20),)
+        │   │   │   │       depth_index=((19, 20),),
+        │   │   │   │       compiler=None
         │   │   │   │   )
         │   │   │   ],
+        │   │   │   rope=None,
         │   │   │   proj_out=RMSNorm.Config(
         │   │   │       channels_in=1_152,
         │   │   │       channels_out=1_152,
@@ -2045,7 +2099,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           proj_out=None,
         │   │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │   │           depth_index=(),
-        │   │   │   │   │           attn_kernel=SdpaFused.Config()
+        │   │   │   │   │           attn_kernel=Sdpa.Config(),
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       cross_attn=Attention.Config(
         │   │   │   │   │           channels_in=512,
@@ -2073,7 +2128,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           proj_out=None,
         │   │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │   │           depth_index=(),
-        │   │   │   │   │           attn_kernel=SdpaFused.Config()
+        │   │   │   │   │           attn_kernel=Sdpa.Config(),
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │   │           channels_in=512,
@@ -2092,7 +2148,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           up_proj=None,
         │   │   │   │   │           middle=None,
         │   │   │   │   │           down_proj=None,
-        │   │   │   │   │           shard=None
+        │   │   │   │   │           shard=None,
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │   │           channels_in=512,
@@ -2150,7 +2207,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           proj_out=None,
         │   │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │   │           depth_index=(),
-        │   │   │   │   │           attn_kernel=SdpaFused.Config()
+        │   │   │   │   │           attn_kernel=Sdpa.Config(),
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       cross_attn=Attention.Config(
         │   │   │   │   │           channels_in=512,
@@ -2178,7 +2236,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           proj_out=None,
         │   │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │   │           depth_index=(),
-        │   │   │   │   │           attn_kernel=SdpaFused.Config()
+        │   │   │   │   │           attn_kernel=Sdpa.Config(),
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │   │           channels_in=512,
@@ -2197,7 +2256,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           up_proj=None,
         │   │   │   │   │           middle=None,
         │   │   │   │   │           down_proj=None,
-        │   │   │   │   │           shard=None
+        │   │   │   │   │           shard=None,
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │   │           channels_in=512,
@@ -2255,7 +2315,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           proj_out=None,
         │   │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │   │           depth_index=(),
-        │   │   │   │   │           attn_kernel=SdpaFused.Config()
+        │   │   │   │   │           attn_kernel=Sdpa.Config(),
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       cross_attn=Attention.Config(
         │   │   │   │   │           channels_in=512,
@@ -2283,7 +2344,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           proj_out=None,
         │   │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │   │           depth_index=(),
-        │   │   │   │   │           attn_kernel=SdpaFused.Config()
+        │   │   │   │   │           attn_kernel=Sdpa.Config(),
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │   │           channels_in=512,
@@ -2302,7 +2364,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           up_proj=None,
         │   │   │   │   │           middle=None,
         │   │   │   │   │           down_proj=None,
-        │   │   │   │   │           shard=None
+        │   │   │   │   │           shard=None,
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │   │           channels_in=512,
@@ -2360,7 +2423,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           proj_out=None,
         │   │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │   │           depth_index=(),
-        │   │   │   │   │           attn_kernel=SdpaFused.Config()
+        │   │   │   │   │           attn_kernel=Sdpa.Config(),
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       cross_attn=Attention.Config(
         │   │   │   │   │           channels_in=512,
@@ -2388,7 +2452,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           proj_out=None,
         │   │   │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │   │   │           depth_index=(),
-        │   │   │   │   │           attn_kernel=SdpaFused.Config()
+        │   │   │   │   │           attn_kernel=Sdpa.Config(),
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │   │           channels_in=512,
@@ -2407,7 +2472,8 @@ WorldModelLoop.Config(
         │   │   │   │   │           up_proj=None,
         │   │   │   │   │           middle=None,
         │   │   │   │   │           down_proj=None,
-        │   │   │   │   │           shard=None
+        │   │   │   │   │           shard=None,
+        │   │   │   │   │           compiler=None
         │   │   │   │   │       ),
         │   │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │   │           channels_in=512,
@@ -2437,6 +2503,7 @@ WorldModelLoop.Config(
         │   │   │   │   │       recompute_policy=None
         │   │   │   │   │   )
         │   │   │   │   ],
+        │   │   │   │   rope=None,
         │   │   │   │   proj_out=RMSNorm.Config(
         │   │   │   │       channels_in=512,
         │   │   │   │       channels_out=512,

@@ -51,8 +51,13 @@ from priml.metrics.utilization import Utilization
 from priml.runtime import SingleProcess, runtime_initialized
 from priml.timer import CheckpointableStepTimer
 from priml.train import train_loop
-from priml.train.checkpointer import Checkpointer, _agreed_across_ranks
+from priml.train.checkpointer import (
+    Checkpointer,
+    MultiCheckpointer,
+    _agreed_across_ranks,
+)
 from priml.train.custom_types import Closeable
+from priml.train.hf_export import HfExport
 from priml.train.parallelism import NoParallel
 from priml.train.profiler import PhaseTimer, TorchProfiler
 from priml.train.tracker import FileTracker
@@ -5729,6 +5734,157 @@ def test_loader_length_is_zero_for_a_loader_over_a_stream() -> None:
     assert _loader_length(torch.utils.data.DataLoader(_Stream())) == 0
     assert _loader_length(torch.utils.data.DataLoader(list(range(3)))) == 3
     assert _loader_length(iter(range(3))) == 0
+
+
+class _HfLinearStep(TrainStep):
+    """The simple loop's step, exportable as a Hugging Face checkpoint."""
+
+    class Config(Makes["_HfLinearStep"], TrainStep.Config[_LinearModel.Config]):
+        source: Path = Path()
+        """A local checkpoint holding ``config.json``."""
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.source = config.source
+        self.gathers: list[int] = []
+        """The update at each gather of the weights."""
+
+    @property
+    def hf_source(self) -> Path:
+        """The checkpoint whose files an export carries."""
+        return self.source
+
+    def hf_config(self) -> dict[str, object]:
+        """Return a minimal ``config.json``."""
+        return {"model_type": "toy"}
+
+    def hf_state_dict(self) -> dict[str, Tensor]:
+        """Return the weights, recording the update they were gathered at."""
+        self.gathers.append(self.global_step)
+        return {name: p.detach().clone() for name, p in self.model.named_parameters()}
+
+
+def _hf_loop_config(
+    tmp_path: Path,
+    *,
+    max_steps: float,
+    max_epochs: float,
+) -> TrainLoop.Config[_HfLinearStep.Config, Makeable[DatasetProtocol]]:
+    """Build a loop over eight samples in batches of two: four updates an epoch."""
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.json").write_text("{}")
+    step = _HfLinearStep.Config()
+    step.source = source
+    step.model = _LinearModel.Config(in_features=2, out_features=2)
+    step.optimizer = PartialConfig(torch.optim.Adam, lr=0.1)
+    step.loss = PartialConfig(_cross_entropy)
+    step.parallelism = NoParallel.Config(device="cpu")
+    step.compile = None
+    config: TrainLoop.Config[_HfLinearStep.Config, Makeable[DatasetProtocol]] = (
+        TrainLoop.Config(
+            step=step,
+            dataset=DummyDataset.Config(
+                input_shape=(2,),
+                num_classes=2,
+                num_samples=8,
+                batch_size=2,
+                device="cpu",
+            ),
+        )
+    )
+    config.runtime = SingleProcess.Config(device="cpu")
+    config.metrics_eval = {}
+    config.max_steps = max_steps
+    config.max_epochs = max_epochs
+    config.num_steps_eval = 0
+    config.eval_every_epoch = False
+    config.base_dir = tmp_path
+    config.working_dir = "/run"
+    return config
+
+
+def _exported(tmp_path: Path) -> list[str]:
+    """Return each export directory under the run's ``export``, relative to it."""
+    root = tmp_path / "run" / "export"
+    return sorted(
+        str(path.parent.relative_to(root)) for path in root.rglob("config.json")
+    )
+
+
+@pytest.mark.parametrize(
+    ("max_steps", "max_epochs", "every", "written", "gathers"),
+    [
+        # Capped by max_steps, as chorus is: the end writes the last update.
+        (5, math.inf, 2, ["checkpoint-2", "checkpoint-4", "checkpoint-5"], [2, 4, 5]),
+        (5, math.inf, None, ["."], [5]),
+        # The loader runs out after four updates: update 4 is written once.
+        (math.inf, 1, 2, ["checkpoint-2", "checkpoint-4"], [2, 4]),
+        (math.inf, 1, None, ["."], [4]),
+    ],
+    ids=["steps-periodic", "steps-end-only", "epoch-periodic", "epoch-end-only"],
+)
+def test_hf_export_as_the_checkpointer_on_both_exit_paths(
+    tmp_path: Path,
+    *,
+    max_steps: float,
+    max_epochs: float,
+    every: int | None,
+    written: list[str],
+    gathers: list[int],
+) -> None:
+    config = _hf_loop_config(tmp_path, max_steps=max_steps, max_epochs=max_epochs)
+    export = config.checkpointer = HfExport.Config()
+    export.every = every
+    loop = config.make()
+    loop.train()
+    assert isinstance(loop.step, _HfLinearStep)
+    assert loop.step.gathers == gathers
+    assert _exported(tmp_path) == written
+
+
+def test_a_multi_checkpointer_saves_state_and_exports_once_the_loader_runs_out(
+    tmp_path: Path,
+) -> None:
+    """The tmax shape: state on a cadence, one export at the end of the epoch."""
+    config = _hf_loop_config(tmp_path, max_steps=math.inf, max_epochs=1)
+    state = Checkpointer.Config()
+    state.save_every = 2
+    multi = config.checkpointer = MultiCheckpointer.Config()
+    multi.parts = [state, HfExport.Config()]
+    loop = config.make()
+    loop.train()
+    assert isinstance(loop.step, _HfLinearStep)
+    assert loop.step.gathers == [4]
+    assert _exported(tmp_path) == ["."]
+    assert sorted(p.name for p in (tmp_path / "run" / "checkpoints").iterdir()) == [
+        "step_00000002.pt",
+        "step_00000004.pt",
+    ]
+
+
+def test_finalize_roots_an_export_checkpointer_in_the_run_directory() -> None:
+    config = TrainLoop.Config()
+    config.checkpointer = HfExport.Config()
+    config.study_name = "study"
+    config.experiment_name = "exp000"
+    export = config.copy_tree().finalize().checkpointer
+    assert isinstance(export, HfExport.Config)
+    assert Path(export.working_dir) == Path("/opt/scratch/runs/study/exp000/export")
+
+
+def test_hf_export_refuses_a_step_without_hf_state_after_one_update(
+    tmp_path: Path,
+) -> None:
+    config = _make_simple_loop_config(str(tmp_path / "checkpoints"))
+    config.max_steps = 3
+    config.base_dir = tmp_path
+    config.working_dir = "/run"
+    config.checkpointer = HfExport.Config()
+    loop = config.make()
+    with pytest.raises(TypeError, match="ExportsHFState"):
+        loop.train()
+    assert loop.step.global_step == 1
 
 
 if __name__ == "__main__":

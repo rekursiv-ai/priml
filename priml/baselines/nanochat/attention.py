@@ -1,7 +1,7 @@
 """Causal attention and fused normalization/rotary kernels.
 
-The attention kernel itself is priml's: ``Flash4Attention`` in
-``priml.model.attention.flash4``.
+The attention kernel itself is priml's: ``Sdpa`` in
+``priml.model.attention.kernel``.
 
 Triton parses source annotations as device code. Keep tuple annotations quoted
 and omit future annotations, which makes the formatter remove those quotes.

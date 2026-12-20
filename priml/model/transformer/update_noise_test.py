@@ -13,6 +13,7 @@ import torch
 from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
+from priml.model.custom_types import stream
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.update_noise import (
@@ -84,22 +85,22 @@ def test_the_default_noise_is_the_plain_block_to_rounding() -> None:
     assert NoisyUpdateBlock.Config().noise == UpdateDropout.Config(dropout=0.0)
     noisy, plain = _pair(UpdateDropout.Config())
     x = torch.randn(BATCH, SEQ, WIDTH)
-    torch.testing.assert_close(noisy(x), plain(x))
+    torch.testing.assert_close(stream(noisy(x)), stream(plain(x)))
 
 
 def test_a_noisy_block_returns_its_input_plus_the_noised_update() -> None:
     noisy, plain = _pair(Doubling.Config())
     x = torch.randn(BATCH, SEQ, WIDTH)
-    torch.testing.assert_close(noisy(x), x + 2 * (plain(x) - x))
+    torch.testing.assert_close(stream(noisy(x)), x + 2 * (stream(plain(x)) - x))
 
 
 def test_the_block_s_train_and_eval_reach_its_noise() -> None:
     noisy, plain = _pair(UpdateDropout.Config(dropout=0.5))
     x = torch.randn(BATCH, SEQ, WIDTH)
-    assert (noisy(x) - plain(x)).abs().max() > 0.1
+    assert (stream(noisy(x)) - stream(plain(x))).abs().max() > 0.1
     noisy.eval()
     plain.eval()
-    torch.testing.assert_close(noisy(x), plain(x))
+    torch.testing.assert_close(stream(noisy(x)), stream(plain(x)))
 
 
 def test_update_dropout_drops_elements_in_training_only() -> None:

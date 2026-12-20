@@ -5,6 +5,7 @@ import torch
 
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
+from priml.model.custom_types import stream
 from priml.model.embedding import Embedding
 from priml.model.generate import generate
 from priml.model.linear import Linear
@@ -33,7 +34,7 @@ def test_optional_projections_accept_hidden_states() -> None:
     hidden = torch.randn(2, 3, 8)
     block = model.blocks[0]
     assert isinstance(block, TransformerBlock)
-    assert torch.equal(model(hidden), block(hidden))
+    assert torch.equal(model(hidden), stream(block(hidden)))
 
 
 def test_configurable_linear_projections() -> None:
@@ -87,7 +88,7 @@ def test_tied_projection_reuses_input_weight() -> None:
     tokens = torch.tensor([[1, 2, 3]])
     block = model.blocks[0]
     assert isinstance(block, TransformerBlock)
-    hidden = block(model.proj_in(tokens))
+    hidden = stream(block(model.proj_in(tokens)))
     assert torch.equal(model(tokens), hidden @ model.proj_in.weight.T)
     assert "proj_in.weight" in model.state_dict()
     assert not any(key.startswith("proj_out.") for key in model.state_dict())

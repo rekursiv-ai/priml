@@ -71,7 +71,8 @@ CharmTrainLoop.Config(
         │   │   │       ),
         │   │   │       init_weight=functools.partial(priml.model.init.fan_in_truncated_normal, variance_correction=True),
         │   │   │       depth_index=(),
-        │   │   │       attn_kernel=SdpaFused.Config()
+        │   │   │       attn_kernel=Sdpa.Config(),
+        │   │   │       compiler=None
         │   │   │   ),
         │   │   │   ffn=SwiGLU.Config(
         │   │   │   │   channels_in=512,
@@ -131,7 +132,8 @@ CharmTrainLoop.Config(
         │   │   │   │       linear_fn=priml.math.linear.cast_parameters_to_input,
         │   │   │   │       shard=None
         │   │   │   │   ),
-        │   │   │   │   shard='colwise'
+        │   │   │   │   shard='colwise',
+        │   │   │   │   compiler=None
         │   │   │   ),
         │   │   │   norm1=RMSNorm.Config(
         │   │   │       channels_in=512,
@@ -151,7 +153,8 @@ CharmTrainLoop.Config(
         │   │   │   ),
         │   │   │   prenorm=False,
         │   │   │   checkpoint=False,
-        │   │   │   depth_index=()
+        │   │   │   depth_index=(),
+        │   │   │   compiler=None
         │   │   ),
         │   │   recurrence=SingleLatentRecurrence.Config(
         │   │       slow_cycles=1,

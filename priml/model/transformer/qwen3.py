@@ -46,6 +46,7 @@ from priml.model.attention.rope import HuggingFaceFrequencies, RoPE, YarnScaling
 from priml.model.custom_types import (
     ChannelsIn,
     ChannelsInOutConfig,
+    RotaryFactors,
     TensorModule,
     propagate_attr,
 )
@@ -151,6 +152,15 @@ class Qwen3(Transformer):
             ),
         )
         """Block template (broadcast ``num_layers`` times), or a list."""
+
+        rope: Makeable[RotaryFactors] | None = field(
+            default_factory=lambda: RoPE.Config(
+                frequencies=HuggingFaceFrequencies.Config(base=1e6),
+            ),
+        )
+        """Rotary every layer shares, computed once a forward as HF's
+        ``rotary_emb`` is; each attention keeps its own for a call without
+        ``positions``."""
 
         @classmethod
         def from_hf(cls, config: Mapping[str, object]) -> Self:
@@ -264,6 +274,7 @@ class Qwen3(Transformer):
                 proj_in=Embedding.Config(init_weight=init_weight, shard="vocab"),
                 proj_out=Sequential.Config(elements=[norm.copy_tree(), head]),
                 block=block,
+                rope=rope.copy_tree(),
             )
 
         @override
@@ -274,6 +285,14 @@ class Qwen3(Transformer):
                 self.block = [self.block.copy_tree() for _ in range(self.num_layers)]
             for block in self.block:
                 self._size_block(block)
+            attentions = [
+                block.attn
+                for block in self.block
+                if isinstance(block, TransformerBlock.Config)
+                and isinstance(block.attn, Attention.Config)
+            ]
+            if isinstance(self.rope, RoPE.Config) and attentions:
+                self.rope.channels_head = attentions[0].channels_head
             # The vocabulary is stated once, as the output width; the table's
             # row count follows from it.
             propagate_attr(
@@ -300,6 +319,34 @@ class Qwen3(Transformer):
                 block.ffn.channels_in = self.channels_in
 
     @classmethod
+    def from_checkpoint(
+        cls,
+        config: Config,
+        hf_state_dict: Mapping[str, Tensor],
+    ) -> Qwen3:
+        """Build ``config`` with an HF checkpoint's tensors as its weights.
+
+        Args:
+          config: The architecture, as ``Config.from_hf`` parses it and a caller
+            edits it (a kernel, a compiler).
+          hf_state_dict: The checkpoint's tensors, by HF name.
+
+        Returns:
+          model: The model, its weights the checkpoint's own, on their device.
+
+        """
+        config = config.copy_tree().finalize()
+        # The checkpoint supplies every parameter, so built on meta nothing is
+        # drawn only to be overwritten: random init was most of a 0.6B load.
+        with torch.device("meta"):
+            model = config.make()
+        for module in model.modules():
+            if isinstance(module, RoPE):
+                module.to_empty(device="cpu")
+        model.load_state_dict(remap_hf_state_dict(hf_state_dict, config), assign=True)
+        return model
+
+    @classmethod
     def load(
         cls,
         path_or_repo: Path | str,
@@ -321,15 +368,7 @@ class Qwen3(Transformer):
 
         """
         hf_config, hf_sd = hub.load_hf_checkpoint(path_or_repo, dtype=dtype)
-        config = cls.Config.from_hf(hf_config).finalize()
-        # The checkpoint supplies every parameter, so built on meta nothing is
-        # drawn only to be overwritten: random init was most of a 0.6B load.
-        with torch.device("meta"):
-            model = config.make()
-        for module in model.modules():
-            if isinstance(module, RoPE):
-                module.to_empty(device="cpu")
-        model.load_state_dict(remap_hf_state_dict(hf_sd, config), assign=True)
+        model = cls.from_checkpoint(cls.Config.from_hf(hf_config), hf_sd)
         model = model.to(
             dtype=dtype
             or hub.resolve_hf_dtype(str(hf_config.get("torch_dtype", "bfloat16"))),
@@ -359,7 +398,7 @@ def _reject_unsupported(config: Mapping[str, object]) -> None:
 
 
 def remap_hf_state_dict(
-    hf_sd: dict[str, Tensor],
+    hf_sd: Mapping[str, Tensor],
     config: Qwen3.Config,
 ) -> dict[str, Tensor]:
     """Convert an HF Qwen3 ``state_dict`` to loop-native parameter names.

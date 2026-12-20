@@ -92,7 +92,7 @@ from priml.baselines.nanochat.train_step import (
 from priml.math.schedules import trapezoidal
 from priml.metrics.bits_per_byte import BitsPerByte
 from priml.model import softcap
-from priml.model.attention.flash4 import Flash4Attention
+from priml.model.attention.kernel import Sdpa
 from priml.model.attention.rope import HuggingFaceFrequencies
 from priml.model.attention.value_gated_attention import SdpaCausal, ValueGatedAttention
 from priml.model.embedding import Embedding
@@ -227,10 +227,11 @@ def exp000() -> NanoChatLoop.Config:
 
     # Originally FA3, as the reference ran. FA3 builds only against Torch 2.9.1,
     # which needed a separate uv runtime; FA4 installs with the monorepo's own
-    # dependencies. Forks exp004-exp015 inherit this, so they now run FA4 too.
+    # dependencies, and ``Sdpa`` runs it wherever it trains (SM90, SM100). Forks
+    # exp004-exp015 inherit this, so they now run FA4 too.
     block = cfg.step.model.template
     assert isinstance(block.attn, ValueGatedAttention.Config)
-    block.attn.kernel = Flash4Attention.Config()
+    block.attn.kernel = Sdpa.Config()
 
     # The reference normalizes with a bare ``F.rms_norm(x, shape)``, which
     # leaves eps to torch -- the dtype's own epsilon, ~1.19e-7 in float32.
@@ -972,7 +973,7 @@ def exp016() -> NgramTrainLoop.Config:
     assert isinstance(cfg.step.model.block, list)
     for block in cfg.step.model.block:
         assert isinstance(block.attn, CausalAttention.Config)
-        block.attn.kernel = Flash4Attention.Config()
+        block.attn.kernel = Sdpa.Config()
     return cfg
 
 

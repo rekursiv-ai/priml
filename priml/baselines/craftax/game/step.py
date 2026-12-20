@@ -44,7 +44,7 @@ from priml.baselines.craftax.game.observation import (
     compute_observations_numba,
     compute_symbolic_observations_numba,
 )
-from priml.baselines.craftax.game.rng import rand_r_numba
+from priml.baselines.craftax.game.rng import rand_r_numba, rng_f32_numba
 from priml.baselines.craftax.game.rules import (
     abilities_numba,
     craft_numba,
@@ -139,9 +139,19 @@ class Rules(NamedTuple):
         player earns none of it. The stall clock and the episode log count
         achievements alone, so neither sees it. float32, as the step
         computes: a Python float types the compiled step float64.
+      fresh_fraction: With ``fresh_worlds``, the share of restarts that
+        generate a world: one ``rng_f32`` draw below it generates, as Lean's
+        mixed resets drew, and the rest copy a pool world. The pool's last
+        world is then the zeroed template, never drawn. None generates every
+        restart and draws no share.
+      excluded_worlds: Seed ranges ``(start, stop)`` no generated world starts
+        from. A world's seed is its stream's state as generation begins, so
+        the stream is advanced past each excluded state before generating;
+        a training run then never plays an evaluation's worlds.
 
     ``fresh_worlds``, ``symbolic_observation``, ``previous_action``,
-    ``stall_limit``, ``practice`` and ``boss_fight_reward`` default to None,
+    ``stall_limit``, ``practice``, ``boss_fight_reward``, ``fresh_fraction``
+    and ``excluded_worlds`` default to None,
     which plays as off and also keeps the option's code out of the compiled
     step: each is passed on as an argument, and Numba prunes a branch on an
     argument typed None, so the step compiles neither world generation nor the
@@ -164,6 +174,8 @@ class Rules(NamedTuple):
     uncapped_permille: int = 0
     practice: bool | None = None
     boss_fight_reward: tuple[np.float32, np.float32] | None = None
+    fresh_fraction: np.float32 | None = None
+    excluded_worlds: tuple[tuple[int, int], ...] | None = None
 
 
 class Batch(NamedTuple):
@@ -604,18 +616,28 @@ def restart_numba(
     """Start ``states[index]`` over: the pool world one ``rand_r`` draw picks, or a new one.
 
     With ``rules.fresh_worlds`` the world is generated from the environment's
-    own stream into a copy of ``pool[0]``, a zeroed world, as the C does
-    without a pool (its ``generate_world_numba`` begins with a ``memset``).
+    own stream into a copy of the pool's last world, a zeroed one, as the C
+    does without a pool (its ``generate_world_numba`` begins with a
+    ``memset``); with ``rules.fresh_fraction`` too, only that share of
+    restarts is generated. A generated world skips ``rules.excluded_worlds``.
 
     Args:
       states: The ``STATE_DTYPE`` batch.
       index: Which environment.
       rng: Its stream, advanced by the draws.
-      pool: The worlds to draw from, or the zeroed template.
-      rules: Whether worlds are fresh.
+      pool: The worlds to draw from, then the zeroed template if any is fresh.
+      rules: Whether, and how often, worlds are fresh, and the seeds they skip.
 
     """
-    _restart_numba(states, index, rng, pool, rules.fresh_worlds)
+    _restart_numba(
+        states,
+        index,
+        rng,
+        pool,
+        rules.fresh_worlds,
+        rules.fresh_fraction,
+        rules.excluded_worlds,
+    )
 
 
 @jit
@@ -842,16 +864,19 @@ def _reset_rows_numba(  # noqa: PLR0917 -- Numba nopython rejects keyword-only p
 
 
 @jit
-def _restart_numba(
+def _restart_numba(  # noqa: PLR0917 -- Numba nopython rejects keyword-only parameters (measured).
     states: Records[EnvState],
     index: int,
     rng: Array1[np.uint32],
     pool: Records[EnvState],
     fresh: bool | None,
+    fraction: np.float32 | None,
+    excluded: tuple[tuple[int, int], ...] | None,
 ) -> None:
-    """:func:`restart_numba` on ``Rules.fresh_worlds`` as an argument, so None prunes the generator."""
-    if fresh is not None and fresh:
-        states[index] = pool[0]
+    """:func:`restart_numba` on its options as arguments, so None prunes the generator."""
+    if fresh is not None and fresh and _generates_numba(rng, fraction):
+        _skip_excluded_numba(rng, excluded)
+        states[index] = pool[pool.shape[0] - 1]
         generate_world_numba(
             states[index],
             rng,
@@ -859,7 +884,47 @@ def _restart_numba(
             DUNGEON_LEVEL_CONFIGS,
         )
     else:
-        states[index] = pool[rand_r_numba(rng) % pool.shape[0]]
+        states[index] = pool[rand_r_numba(rng) % _pooled_numba(pool, fresh, fraction)]
+
+
+@jit
+def _generates_numba(rng: Array1[np.uint32], fraction: np.float32 | None) -> bool:
+    """Draw whether a fresh restart generates; every one does, drawing nothing, under None."""
+    if fraction is None:
+        return True
+    return bool(rng_f32_numba(rng) < fraction)
+
+
+@jit
+def _pooled_numba(
+    pool: Records[EnvState],
+    fresh: bool | None,
+    fraction: np.float32 | None,
+) -> int:
+    """Return how many pool worlds a draw picks from: all but the template when mixed."""
+    if fresh is not None and fresh and fraction is not None:
+        return pool.shape[0] - 1
+    return pool.shape[0]
+
+
+@jit
+def _skip_excluded_numba(
+    rng: Array1[np.uint32],
+    excluded: tuple[tuple[int, int], ...] | None,
+) -> None:
+    """Advance ``rng`` until its state, the next world's seed, is in no excluded range."""
+    if excluded is not None:
+        while _excluded_numba(rng[0], excluded):
+            rand_r_numba(rng)
+
+
+@jit
+def _excluded_numba(seed: np.uint32, excluded: tuple[tuple[int, int], ...]) -> bool:
+    """Return whether ``seed`` lies in one of the ``[start, stop)`` ranges."""
+    inside = False
+    for bounds in excluded:
+        inside |= bool(bounds[0] <= seed < bounds[1])
+    return inside
 
 
 # The cap reads the step's achievement flags where its reward is known and before the
@@ -1075,6 +1140,8 @@ def _played_numba(rules: Rules) -> Rules:
         0,
         rules.practice,
         rules.boss_fight_reward,
+        None,
+        None,
     )
 
 

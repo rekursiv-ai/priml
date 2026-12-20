@@ -44,6 +44,7 @@ from priml.baselines.craftax.train_step import AgentWindows
 from priml.baselines.craftax.world_model.feature import InitialWeights, Refill
 from priml.loss.policy_gradient import TorchPPO
 from priml.model.min_gru import TorchScan
+from priml.train.parallelism import NoParallel
 
 
 if TYPE_CHECKING:
@@ -360,7 +361,7 @@ def test_tiny_exp000_step_is_exp000_on_the_gpu_at_test_size() -> None:
     assert isinstance(windows, AgentWindows.Config)
     assert config.checkpoint is None
     assert (model.channels_hidden, model.num_layers) == (8, 2)
-    assert config.parallelism.device == "cuda"
+    assert config.parallelism == NoParallel.Config(device="cuda")
     assert windows.minibatch_size == 16
     assert (config.rollout.horizon, config.train_budget_steps) == (8, 4)
     assert config.env.num_envs == testing.tiny_env().num_envs
@@ -697,7 +698,7 @@ def test_a_tiny_step_is_its_recipe_in_torch_forms_at_test_size(
 ) -> None:
     config, reference = tiny(), recipe().step
     assert config.checkpoint is None
-    assert config.parallelism.device == "cpu"
+    assert config.parallelism == NoParallel.Config(device="cpu")
     assert (config.rollout.horizon, config.train_budget_steps) == (4, 3)
     model = config.model
     assert isinstance(model, MinGRUPolicy.Config)

@@ -19,13 +19,13 @@ from treekle import ReadError, json_loads
 from priml.baselines.tmax.rollouts import (
     PackedRow,
     RolloutRecord,
-    centered_advantages,
     group_advantages,
     pack_rollouts,
     parse_json_integer,
     parse_json_integer_array,
     read_rollout_records,
 )
+from priml.math.advantage import centered_group_advantage
 from priml.math.custom_types import TensorFn
 from priml.paths import resolve_working_dir
 from priml.runtime import global_device_mesh
@@ -104,7 +104,7 @@ class TMaxRolloutData:
         num_samples_per_prompt: int = 32
         """Group size used by the centered reward baseline."""
 
-        advantage_fn: TensorFn = centered_advantages
+        advantage_fn: TensorFn = centered_group_advantage
         """Group reward baseline; the released 4B recipe centers."""
 
         pack_length: int = 67_584

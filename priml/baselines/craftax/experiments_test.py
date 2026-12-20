@@ -98,6 +98,7 @@ from priml.optimizers.fused_muon import FusedMuon
 from priml.runtime import SingleProcess
 from priml.testing.golden import assert_pprint_golden
 from priml.train.checkpointer import Checkpointer
+from priml.train.parallelism import NoParallel
 from priml.train.tracker import AsyncTracker, FileTracker, TrackerList, WandbTracker
 
 
@@ -288,6 +289,7 @@ def test_exp009_changes_the_setup_and_what_its_observation_needs() -> None:
         "step.env.rules.symbolic_observation",
         "step.env.restart",
         "step.env.restart.num_worlds",
+        "step.env.restart.excluded_worlds",
         "step.model.embedding",
         "step.model.embedding.channels_in",
         "step.model.embedding.channels_out",
@@ -1348,7 +1350,7 @@ def _builds_and_evaluates(config: CraftaxTrainLoop | CraftaxPQNTrainLoop) -> Non
 def _tiny_recipe_step(config: CraftaxTrainLoop) -> CraftaxTrainStep.Config:
     """Shrink a board recipe's step to the CPU."""
     step = config.step
-    step.parallelism.device = "cpu"
+    step.parallelism = NoParallel.Config(device="cpu")
     env = step.env
     env.num_envs = 2
     env.num_buffers = 1
@@ -1382,7 +1384,7 @@ def _tiny_recipe_step(config: CraftaxTrainLoop) -> CraftaxTrainStep.Config:
 def _tiny_baseline_step(config: CraftaxTrainLoop) -> CraftaxTrainStep.Config:
     """Shrink a Craftax_Baselines PPO recipe's step to the CPU and one epoch of one pass."""
     step = config.step
-    step.parallelism.device = "cpu"
+    step.parallelism = NoParallel.Config(device="cpu")
     model = step.model
     assert isinstance(model, ActorCritic.Config)
     model.channels_hidden = 8

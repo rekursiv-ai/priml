@@ -73,7 +73,7 @@ def _shrink_global(stack: Transformer.Config) -> None:
     assert isinstance(block, TransformerBlock.Config)
     assert isinstance(block.attn, VarlenAttention.Config)
     assert isinstance(block.ffn, SwiGLU.Config)
-    # SdpaVarlen's dense mask costs more with every head: over the full schema's
+    # Sdpa's dense mask costs more with every head: over the full schema's
     # ~900 positions the design's 9:3 made each forward 4x slower, and the
     # layout these tests check does not depend on the head count.
     block.attn.num_heads = 2

@@ -149,7 +149,8 @@ KimiK2.Config(
         │           up_proj=None,
         │           middle=None,
         │           down_proj=None,
-        │           shard='colwise'
+        │           shard='colwise',
+        │           compiler=None
         │       ),
         │       norm1=RMSNorm.Config(
         │           channels_in=16,
@@ -169,7 +170,8 @@ KimiK2.Config(
         │       ),
         │       prenorm=True,
         │       checkpoint=False,
-        │       depth_index=((0, 2),)
+        │       depth_index=((0, 2),),
+        │       compiler=None
         │   ),
         │   TransformerBlock.Config(
         │       channels_in=16,
@@ -331,7 +333,8 @@ KimiK2.Config(
         │       │       up_proj=None,
         │       │       middle=None,
         │       │       down_proj=None,
-        │       │       shard='colwise'
+        │       │       shard='colwise',
+        │       │       compiler=None
         │       │   ),
         │       │   num_shared_experts=1,
         │       │   shared_expert=SwiGLU.Config(
@@ -351,7 +354,8 @@ KimiK2.Config(
         │       │       up_proj=None,
         │       │       middle=None,
         │       │       down_proj=None,
-        │       │       shard='colwise'
+        │       │       shard='colwise',
+        │       │       compiler=None
         │       │   ),
         │       │   aux_loss_weight=0.01,
         │       │   depth_index=((1, 2),)
@@ -374,9 +378,11 @@ KimiK2.Config(
         │       ),
         │       prenorm=True,
         │       checkpoint=False,
-        │       depth_index=((1, 2),)
+        │       depth_index=((1, 2),),
+        │       compiler=None
         │   )
         ],
+        rope=None,
         proj_out=Sequential.Config(
             channels_in=16,
             channels_out=32,

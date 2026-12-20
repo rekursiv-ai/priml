@@ -33,10 +33,10 @@ from priml.baselines.casmi2026.simulators import (
     GlacierScheduling,
     IceBackend,
 )
-from priml.baselines.casmi2026.train_step import CasmiRun, casmi_loop
+from priml.baselines.casmi2026.train_step import CasmiRun, FpnetExport, casmi_loop
 from priml.model.ae.checkpoint import LocalFile
 from priml.runtime import SingleProcess
-from priml.train.checkpointer import Checkpointer
+from priml.train.checkpointer import Checkpointer, MultiCheckpointer
 from priml.train.tracker import FileTracker
 
 
@@ -231,8 +231,10 @@ def train_exp000() -> CasmiRun:
     runtime = loop.runtime = SingleProcess.Config()
     runtime.device = "cuda"
     loop.tracker = FileTracker.Config()
-    checkpointer = loop.checkpointer = Checkpointer.Config()
-    checkpointer.resume = False
+    state = Checkpointer.Config()
+    state.resume = False
+    multi = loop.checkpointer = MultiCheckpointer.Config()
+    multi.parts = [state, FpnetExport.Config()]
     return config
 
 

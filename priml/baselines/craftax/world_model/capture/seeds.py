@@ -26,6 +26,10 @@ from typing import Final
 TRAIN: Final = 0
 VALIDATION: Final = 1
 
+FINAL_BANK_ENVELOPE: Final = range(15_000_000, 15_002_145)
+"""World seeds of the common FINAL bank's envelope (bank.sha256 25e2f739...): the
+worlds students are scored on, which their training never generates."""
+
 _MASK64: Final = (1 << 64) - 1
 
 
@@ -66,6 +70,25 @@ def episode_seed(
     return split, (
         base + 400_000_000 * generation + 40_000_000 * arm + 10_000_000 * worker + index
     )
+
+
+def world_split(world_seed: int) -> int:
+    """Return the split of a fixed-worlds capture's episodes on one world.
+
+    Lean's collection split by world, not by episode: a hash of the world, in
+    twenty buckets, held out two, its validation and test worlds, about 10% of
+    worlds and none of them ever trained on. Both held-out buckets are
+    ``VALIDATION`` here.
+
+    Args:
+      world_seed: The world's seed.
+
+    Returns:
+      split: ``VALIDATION`` for the held-out worlds, else ``TRAIN``.
+
+    """
+    _, draw = splitmix64(world_seed)
+    return VALIDATION if draw % 20 >= 18 else TRAIN
 
 
 def sampling_seed(

@@ -19,6 +19,7 @@ from priml.custom_types import CheckpointableProtocol
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
     from contextlib import AbstractContextManager
+    from pathlib import Path
 
     from torch import Tensor, nn
 
@@ -31,6 +32,7 @@ __all__ = [
     "Closeable",
     "CudaEventProtocol",
     "EMAProtocol",
+    "ExportsHFState",
     "GradientClipProtocol",
     "LossFn",
     "ModelOutput",
@@ -514,6 +516,14 @@ class ParallelStrategyProtocol(Protocol):
         ...
 
 
+class GradientReduction(Protocol):
+    """Reduce dense gradients after backward and before the optimizer."""
+
+    def __call__(self, model: nn.Module) -> None:
+        """Apply the configured replica reduction to ``model`` gradients."""
+        ...
+
+
 class ModelQuantizationProtocol(Protocol):
     """Protocol for model quantization."""
 
@@ -528,6 +538,35 @@ class Closeable(Protocol):
 
     def close(self) -> None:
         """Release them; a second call is a no-op."""
+        ...
+
+
+@runtime_checkable
+class ExportsHFState(Protocol):
+    """A train step whose policy can be written as a Hugging Face checkpoint."""
+
+    @property
+    def hf_source(self) -> Path | str | None:
+        """The checkpoint the policy came from, local or a Hub repo; None if none.
+
+        Its tokenizer and generation files ship beside each export.
+        """
+        ...
+
+    def hf_config(self) -> dict[str, object]:
+        """Return the ``config.json`` an export of the policy carries."""
+        ...
+
+    def hf_state_dict(self) -> dict[str, Tensor]:
+        """Return the policy's full tensors keyed by Hugging Face name.
+
+        Collective under sharding: every rank calls it and each holds the
+        whole policy after.
+
+        Returns:
+          state: Every tensor in Hugging Face names, in Hugging Face order.
+
+        """
         ...
 
 

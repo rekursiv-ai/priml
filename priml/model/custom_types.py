@@ -9,6 +9,7 @@ from typing import (
     Protocol,
     Self,
     TypeGuard,
+    cast,
     runtime_checkable,
 )
 from typing_extensions import ParamSpec, TypeVar
@@ -22,7 +23,7 @@ from priml.model.passthrough import attribute_target
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable, Mapping
 
     from torch.utils.hooks import RemovableHandle
 
@@ -35,6 +36,7 @@ __all__ = [
     "ChannelsInOut",
     "ChannelsInOutConfig",
     "ChannelsOut",
+    "Compiler",
     "CoreFn",
     "CoreOutput",
     "DeepModelConfig",
@@ -48,11 +50,13 @@ __all__ = [
     "HasOutputGrid",
     "HasResetParameters",
     "HeadGeometry",
+    "KeyValueStore",
     "LatentAttentionKernel",
     "LayerCache",
     "LinearProjection",
     "LookupTable",
     "MixFn",
+    "MultiTensorModule",
     "NonspatialGrid",
     "NumHeads",
     "PreservesGrid",
@@ -62,11 +66,14 @@ __all__ = [
     "Shardable",
     "TensorModule",
     "WeightedTensorModule",
+    "chain",
     "flatten_depth_index",
+    "handed_on",
     "has_weight",
     "infer_same_width",
     "is_cached_attention",
     "propagate_attr",
+    "stream",
     "validate_same_width",
 ]
 
@@ -106,6 +113,18 @@ class ForwardOutput(NamedTuple):
     """Per-cycle logits when the caller asked for intermediates."""
 
 
+class Compiler(Protocol):
+    """Turn a function into a faster one with the same signature."""
+
+    def __call__[FunctionT: Callable[..., object]](
+        self,
+        function: FunctionT,
+        /,
+    ) -> FunctionT:
+        """Return the compiled ``function``."""
+        ...
+
+
 class CoreFn(Protocol):
     """One application of a reasoning core."""
 
@@ -139,11 +158,11 @@ rejects a kernel that names its own keywords (``window: int = -1``).
 
 _ModuleT_co = TypeVar(
     "_ModuleT_co",
-    bound="TensorModule",
-    default="TensorModule",
+    bound="MultiTensorModule",
+    default="MultiTensorModule",
     covariant=True,
 )
-"""The module a width-configurable config builds; a plain tensor module by default."""
+"""The module a width-configurable config builds; any tensor module by default."""
 
 type DepthIndex = tuple[tuple[int, int], ...]
 """Global-to-local ``(index, count)`` pairs; empty means unspecified."""
@@ -233,6 +252,101 @@ class TensorModule(HasResetParameters, Protocol[_Kwargs]):
     ) -> R:
         """Dispatch to ``forward``, exactly as ``nn.Module.__call__`` does."""
         ...
+
+
+class MultiTensorModule(HasResetParameters, Protocol[_Kwargs]):
+    """A module that maps a Tensor to a Tensor, or to a Tensor and messages.
+
+    The messages update the keyword bus its container hands the next element,
+    taking precedence over what the container was given. A transformer block
+    sends its deferred ``residual`` this way; a chain's end adds it back with
+    :func:`stream`. Every ``TensorModule`` is one, sending nothing.
+    """
+
+    def forward(
+        self,
+        x: Tensor,
+        /,
+        *args: _Kwargs.args,
+        **kwargs: _Kwargs.kwargs,
+    ) -> Tensor | tuple[Tensor, Mapping[str, object]]:
+        """Apply to the input."""
+        ...
+
+    def __call__[**P, R](
+        self: HasForward[P, R],
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> R:
+        """Dispatch to ``forward``, exactly as ``nn.Module.__call__`` does."""
+        ...
+
+
+def chain(
+    modules: Iterable[nn.Module],
+    x: Tensor,
+    /,
+    **kwargs: object,
+) -> tuple[Tensor, Mapping[str, object]]:
+    """Run ``modules`` in order, each handed the bus as the ones before it left it.
+
+    Args:
+      modules: ``MultiTensorModule`` s, each fed the one before's tensor.
+      x: The first module's input.
+      **kwargs: The bus.
+
+    Returns:
+      x: The last module's tensor.
+      bus: ``kwargs`` updated by every module's messages, later ones winning.
+
+    """
+    bus: Mapping[str, object] = kwargs
+    for module in modules:
+        x, bus = handed_on(cast(MultiTensorModule, module)(x, **bus), bus)
+    return x, bus
+
+
+def handed_on(
+    output: Tensor | tuple[Tensor, Mapping[str, object]],
+    bus: Mapping[str, object],
+    /,
+) -> tuple[Tensor, Mapping[str, object]]:
+    """Return a module's tensor and the bus it leaves for the next one.
+
+    Args:
+      output: What a ``MultiTensorModule`` returned.
+      bus: The keyword bus it was handed.
+
+    Returns:
+      x: Its tensor.
+      bus: ``bus`` updated by its messages, theirs winning; unchanged for a
+        plain tensor.
+
+    """
+    if not isinstance(output, tuple):
+        return output, bus
+    x, messages = output
+    updated = dict(bus)
+    updated.update(messages)
+    return x, updated
+
+
+def stream(output: Tensor | tuple[Tensor, Mapping[str, object]], /) -> Tensor:
+    """Return the stream a module's output stands for: its tensor plus any ``residual``.
+
+    Args:
+      output: What a ``MultiTensorModule`` returned, or the last element of a
+        chain with the bus it built.
+
+    Returns:
+      stream: The tensor, plus the ``residual`` message when one is pending.
+
+    """
+    if not isinstance(output, tuple):
+        return output
+    x, messages = output
+    residual = messages.get("residual")
+    return x + residual if isinstance(residual, Tensor) else x
 
 
 class WeightedTensorModule(TensorModule[_Kwargs], Protocol[_Kwargs]):
@@ -345,6 +459,15 @@ class LayerCache(Protocol):
 
     def __contains__(self, key: object, /) -> bool:
         """Return whether state exists for a layer."""
+        ...
+
+
+@runtime_checkable
+class KeyValueStore(Protocol):
+    """One attention layer's key-value storage: dense rows, quantized rows, or pages."""
+
+    def update(self, k: Tensor, v: Tensor, /) -> tuple[Tensor, Tensor]:
+        """Store ``[..., H_kv, S, D]`` keys and values; return what the kernel reads."""
         ...
 
 

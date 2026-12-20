@@ -31,9 +31,9 @@ skipped ``ensure_room``, writes only its own scratch position, never the next
 row's cache; its own samples are then meaningless.
 
 The engine runs its own attention in place of each attention's kernel slot: a
-masked SDPA, the function of ``SdpaVarlen`` (and of ``Flash4Varlen``, rounding
-apart) in the global stack and of ``SdpaFused`` in the decoder, so a model
-whose slots hold any other kernel is refused rather than decoded differently.
+masked SDPA, the function of ``Sdpa`` (rounding apart where it runs
+FlashAttention), so a model whose slots hold any other kernel is refused rather
+than decoded differently.
 
 Between decisions, ``ensure_room`` re-prefills every row that has no room for
 another decision from its last ``T_max / 4`` decisions at position 0, exactly
@@ -59,8 +59,7 @@ from priml.baselines.craftax.world_model.model import (
 )
 from priml.math.probability import gumbel_max, random_gumbel
 from priml.model.attention.attention import Attention
-from priml.model.attention.flash4 import Flash4Varlen
-from priml.model.attention.kernel import SdpaFused, SdpaVarlen
+from priml.model.attention.kernel import Sdpa
 from priml.model.attention.rope import RoPE
 from priml.model.transformer.block import TransformerBlock
 
@@ -992,11 +991,11 @@ def _global_layer(block: object) -> tuple[TransformerBlock, VarlenAttention]:
             "The engine decodes pre-norm global blocks with a fused QKV projection "
             "and no output norm.",
         )
-    # FA4 is SdpaVarlen's function, rounded otherwise: ``scoring.load_trained`` keeps
-    # it on CUDA, and fidelity dreams from that model (engine_checks measures the gap).
-    if type(attn.attn_kernel) not in {SdpaVarlen, Flash4Varlen}:
+    # On CUDA ``Sdpa`` runs FA4, the same function rounded otherwise: fidelity
+    # dreams from that model (engine_checks measures the gap).
+    if type(attn.attn_kernel) is not Sdpa:
         raise ValueError(
-            "The engine decodes global attention as SdpaVarlen computes it; got "
+            "The engine decodes global attention as Sdpa computes it; got "
             f"{type(attn.attn_kernel).__name__}.",
         )
     return block, attn
@@ -1019,9 +1018,9 @@ def _local_layer(block: object) -> _LocalLayer:
             "heads and no output norm.",
         )
     kernels = (type(attn.attn_kernel), type(cross.attn_kernel))
-    if kernels != (SdpaFused, SdpaFused):
+    if kernels != (Sdpa, Sdpa):
         raise ValueError(
-            "The engine decodes decoder attention as SdpaFused computes it; got "
+            "The engine decodes decoder attention as Sdpa computes it; got "
             f"{kernels[0].__name__} and {kernels[1].__name__}.",
         )
     return _LocalLayer(block=block, attn=attn, cross=cross)

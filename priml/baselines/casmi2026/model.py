@@ -20,13 +20,16 @@ import torch
 
 from priml.baselines.casmi2026.isolated import SIMULATOR_HYDROGEN_MASS
 from priml.model.attention.attention import Attention, AttentionProjections
-from priml.model.attention.kernel import SdpaFused
+from priml.model.attention.kernel import Sdpa
 from priml.model.custom_types import (
     AttentionKernel,
     ChannelsInOutConfig,
     ChannelsOut,
+    MultiTensorModule,
     TensorModule,
+    chain,
     infer_same_width,
+    stream,
 )
 from priml.model.embedding import Embedding
 from priml.model.ggnn import GGNN, GraphBatch
@@ -490,8 +493,7 @@ class FPNet(ReleasedModel):
             [torch.zeros(mz.shape[0], 1, dtype=torch.bool, device=pad.device), pad],
             1,
         )
-        for block in self.blocks:
-            x = block(x, attn_mask=(~pad)[:, None, None, :])
+        x = stream(chain(self.blocks, x, attn_mask=(~pad)[:, None, None, :]))
         return self.norm(x), pad
 
     @override
@@ -581,7 +583,7 @@ def rectified_stack(
       stack: Elements whose first input and last output widths the owner pushes.
 
     """
-    elements: list[Makeable[TensorModule]] = []
+    elements: list[Makeable[MultiTensorModule]] = []
     for index in range(num_layers):
         last = index == num_layers - 1
         elements.append(
@@ -669,7 +671,7 @@ class DreamKernel(nn.Module):
         """Arithmetic dtype the operands are promoted to, apart from projection
         autocast; None keeps them in the projection dtype."""
 
-        kernel: Makeable[AttentionKernel] = field(default_factory=SdpaFused.Config)
+        kernel: Makeable[AttentionKernel] = field(default_factory=Sdpa.Config)
         """Shared sequence/head kernel, including its independent implementation."""
 
     def __init__(self, config: Config) -> None:
@@ -852,7 +854,10 @@ def released_ffn() -> Sequential.Config:
       config: The second-pass feed-forward, then one dropout on the update.
 
     """
-    elements: list[Makeable[TensorModule]] = [DreamFFN.Config(), Dropout.Config(p=0.1)]
+    elements: list[Makeable[MultiTensorModule]] = [
+        DreamFFN.Config(),
+        Dropout.Config(p=0.1),
+    ]
     return Sequential.Config(elements=elements)
 
 
@@ -1538,9 +1543,9 @@ class SecondFPNet(ReleasedModel):
             dim=1,
         )
         valid = torch.cat([torch.ones_like(pad[:, :1]), ~pad], dim=1)
-        for block in self.blocks:
-            tokens = block(tokens, attn_mask=valid[:, None, None])
-        tokens = self.norm(tokens)
+        tokens = self.norm(
+            stream(chain(self.blocks, tokens, attn_mask=valid[:, None, None])),
+        )
         weight = valid[:, 1:].float()[..., None]
         pooled = (tokens[:, 1:] * weight).sum(1) / weight.sum(1).clamp(min=1)
         return self.head(torch.cat([tokens[:, 0], pooled], dim=-1))
@@ -3201,8 +3206,7 @@ class GraphIntensity(SharedRootModel):
             dim=-1,
         )
         hidden = self.intermediate(hidden)
-        for block in self.blocks:
-            hidden = block(hidden, padding=~valid)
+        hidden = stream(chain(self.blocks, hidden, padding=~valid))
         shifts = torch.arange(
             2 * self.config.max_hydrogen_shift + 1,
             device=counts.device,

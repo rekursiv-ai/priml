@@ -39,7 +39,8 @@ MazeTrainLoop(
         │   │   │       proj_out=None,
         │   │   │       init_weight=functools.partial(priml.model.init.fan_in_truncated_normal, variance_correction=True),
         │   │   │       depth_index=(),
-        │   │   │       attn_kernel=SdpaFused.Config()
+        │   │   │       attn_kernel=Sdpa.Config(),
+        │   │   │       compiler=None
         │   │   │   ),
         │   │   │   ffn=ConvSwiGLU.Config(
         │   │   │       channels_in=512,
@@ -72,7 +73,8 @@ MazeTrainLoop(
         │   │   │   ),
         │   │   │   prenorm=False,
         │   │   │   checkpoint=False,
-        │   │   │   depth_index=()
+        │   │   │   depth_index=(),
+        │   │   │   compiler=None
         │   │   ),
         │   │   recurrence=SingleLatentRecurrence.Config(
         │   │       slow_cycles=2,

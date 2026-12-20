@@ -200,15 +200,18 @@ class CraftaxBitsPerByte:
         schema: FrameSchema = field(default_factory=craftax_schema)
         """Local slot layout of the scored jobs."""
 
+    # Host tensors throughout, as ``update`` reads its batch on the host: the loop
+    # builds a metric under its runtime's device, a GPU's, which a bare factory
+    # would follow, and ``update`` would then mix devices.
     def __init__(self, config: Config) -> None:
         self.schema = config.schema
-        self.natural_decisions = torch.zeros(0, dtype=torch.float64)
+        self.natural_decisions = torch.zeros(0, dtype=torch.float64, device="cpu")
         """Decisions per stratum in the natural validation distribution.
 
         ``WorldModelLoop`` sets it from the stream's ``eval_sampler.counts``;
         empty skips the ``*_natural`` keys."""
         self.modality, self.width = _record_columns(config.schema)
-        self.reference = torch.zeros(2, dtype=torch.float64)
+        self.reference = torch.zeros(2, dtype=torch.float64, device="cpu")
         """Compressed and raw bytes of the canonical records of this process's
         first evaluation, each micro-batch compressed alone; the validation
         windows are fixed, so later evaluations repeat it."""
@@ -220,9 +223,10 @@ class CraftaxBitsPerByte:
 
     def reset(self) -> None:
         """Zero the sums; the zstd reference survives, as the records repeat."""
-        self.nats = torch.zeros(len(MODALITIES), STRATA, dtype=torch.float64)
-        self.bytes = torch.zeros(len(MODALITIES), STRATA, dtype=torch.float64)
-        self.decisions = torch.zeros(STRATA, dtype=torch.float64)
+        shape = (len(MODALITIES), STRATA)
+        self.nats = torch.zeros(shape, dtype=torch.float64, device="cpu")
+        self.bytes = torch.zeros(shape, dtype=torch.float64, device="cpu")
+        self.decisions = torch.zeros(STRATA, dtype=torch.float64, device="cpu")
 
     def update(self, logits: Tensor, **batch: object) -> None:
         """Accumulate one micro-batch under each job's decision stratum and weight.
@@ -264,7 +268,7 @@ class CraftaxBitsPerByte:
         records = canonical_records(media) if self.measure_reference else b""
         if records:
             compressed = len(zstd_compat.compress(records, level=ZSTD_LEVEL))
-            self.reference += torch.tensor([compressed, len(records)])
+            self.reference += torch.tensor([compressed, len(records)], device="cpu")
 
     def compute(self) -> dict[str, float]:
         """Return bits per byte overall, per modality, and per stratum.
@@ -347,7 +351,11 @@ class CraftaxBitsPerByte:
 
         """
         nats, size, decisions = (
-            torch.tensor(from_plain(state_dict[name], list[float]), dtype=torch.float64)
+            torch.tensor(
+                from_plain(state_dict[name], list[float]),
+                dtype=torch.float64,
+                device="cpu",
+            )
             for name in ("nats", "bytes", "decisions")
         )
         self.nats = nats.view(len(MODALITIES), STRATA)
@@ -468,7 +476,10 @@ def _record_columns(schema: FrameSchema) -> tuple[Tensor, Tensor]:
     width = [HEAD_BYTES[name] for name in heads]
     width += [len(schema.cell_fields)] * schema.cell_slots
     width += [SCALAR_BYTES] * len(schema.scalar_ranges)
-    return torch.tensor(modality), torch.tensor(width, dtype=torch.float64)
+    return (
+        torch.tensor(modality, device="cpu"),
+        torch.tensor(width, dtype=torch.float64, device="cpu"),
+    )
 
 
 def _little(values: Tensor) -> np.ndarray:

@@ -285,7 +285,7 @@ def record_rows_numba(  # noqa: PLR0917 -- Numba nopython rejects keyword-only p
       max_decisions: Longest episode recorded.
       max_timesteps: The timeout, which a truncated episode's row is set to
         reach on its next decision.
-      played: The rules the game plays, its defaults.
+      played: The rules the game plays, an archive's (``replay.archived_rules``).
       rules: The rules the observation is written by.
 
     """

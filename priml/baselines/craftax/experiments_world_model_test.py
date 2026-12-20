@@ -17,7 +17,7 @@ import torch
 
 from priml.baselines.craftax import experiments, experiments_world_model
 from priml.baselines.craftax.eager import eager, tiny_world
-from priml.baselines.craftax.env import WorldPool
+from priml.baselines.craftax.env import MixedWorlds, WorldPool
 from priml.baselines.craftax.experiments_world_model import (
     exp000,
     exp001,
@@ -28,6 +28,8 @@ from priml.baselines.craftax.experiments_world_model import (
     exp006,
     exp007,
     exp008,
+    exp009,
+    linear_warmup_cosine,
 )
 from priml.baselines.craftax.learners.imitation import BranchImitation
 from priml.baselines.craftax.model import MinGRUPolicy, NoEncoder
@@ -43,6 +45,7 @@ from priml.baselines.craftax.world_model.feature import (
     Flash4CacheAttention,
     FreshWindow,
     InitialWeights,
+    LegalActionProbabilities,
     MaskedCacheAttention,
     Refill,
     Sliding,
@@ -51,9 +54,11 @@ from priml.baselines.craftax.world_model.feature import (
 )
 from priml.loss.policy_gradient import TorchPPO
 from priml.math.schedules import warmup
-from priml.model.attention.kernel import SdpaVarlen
+from priml.model.attention.kernel import Sdpa
 from priml.model.linear import Linear
 from priml.model.min_gru import TorchScan
+from priml.runtime import MultiProcess
+from priml.train.parallelism import ManualDataParallel, NoParallel, SumGradients
 from priml.train.tracker import AsyncTracker, TrackerList, WandbTracker
 
 
@@ -68,6 +73,7 @@ _BUILT: Final[tuple[ExperimentFactory[CraftaxTrainLoop], ...]] = (
     exp000,
     exp001,
     exp002,
+    exp009,
 )
 """Experiments whose inputs a step here produces, each built and printed below."""
 
@@ -280,6 +286,98 @@ def test_exp002_swaps_only_the_feature_weights_for_a_seeded_init() -> None:
     )
 
 
+def test_linear_warmup_cosine_ramps_straight_then_anneals_from_the_peak() -> None:
+    rates = [
+        linear_warmup_cosine(p, warmup_fraction=0.25)
+        for p in (0.0, 0.125, 0.25, 0.625, 1.0)
+    ]
+    assert rates == pytest.approx([0.0, 0.5, 1.0, 0.5, 0.0], abs=1e-15)
+
+
+def test_exp009_trains_exp002_as_the_lean_student_for_1b_of_20b() -> None:
+    # Slots exp009 replaces whole: their own fields differ beneath them.
+    replaced = (
+        "step.feature",
+        "step.model.proj_feature",
+        "step.env.restart",
+        "runtime",
+        "step.parallelism",
+        "step.gradient_reduction",
+    )
+    assert {
+        name
+        for name in config_deltas(experiments.exp002(), exp009())
+        if not name.startswith(tuple(f"{path}." for path in replaced))
+    } == {
+        *replaced,
+        "study_name",
+        "experiment_name",
+        # The W&B project and group, inside the tracker list's dict.
+        "tracker.trackers",
+        "max_steps",
+        "step.env.rules.end_on_boss_defeat",
+        "step.env.num_envs",
+        "step.env.num_buffers",
+        "step.reward_scale",
+        "step.reward_clip",
+        "step.schedule.curve",
+        "step.rollout.horizon",
+        "step.learner.minibatch_size",
+    }
+    config = exp009().copy_tree().finalize()
+    assert (config.study_name, _dashboard(config).project) == (
+        "craftax-world-model-rl",
+        "craftax-world-model-rl",
+    )
+    assert isinstance(config.runtime, MultiProcess.Config)
+    assert (str(config.runtime.device), config.runtime.mesh_topology) == (
+        "cuda",
+        {"dp": 4, "pp": 1, "tp": 1},
+    )
+    assert isinstance(config.step.parallelism, ManualDataParallel.Config)
+    assert isinstance(config.step.gradient_reduction, SumGradients.Config)
+    env = config.step.env
+    # Lean's 1,024 x 512 rollout, a quarter per rank, two buffers each.
+    assert (env.num_envs, env.num_buffers, config.step.rollout.horizon) == (256, 2, 512)
+    assert config.max_steps == 1_907
+    windows = config.step.learner
+    assert isinstance(windows, AgentWindows.Config)
+    recipe = experiments.exp002().step.learner
+    assert isinstance(recipe, AgentWindows.Config)
+    assert type(windows.minibatch_size) is int
+    assert windows.minibatch_size * 4 == recipe.minibatch_size
+    schedule = config.step.schedule
+    assert isinstance(schedule, ProgressSchedule.Config)
+    assert schedule.curve == PartialConfig(
+        linear_warmup_cosine,
+        warmup_fraction=250_000_000 / 20_000_000_000,
+    )
+    assert isinstance(env.restart, MixedWorlds.Config)
+    assert env.restart.fresh.excluded_worlds == [(15_000_000, 15_002_145)]
+    assert (config.step.reward_scale, config.step.reward_clip) == (0.125, math.inf)
+    assert env.rules.end_on_boss_defeat
+    assert (env.practice, env.stall_cap) == (None, None)
+    expected = _frozen_feature(
+        TrainedWeights.Config(
+            experiment="priml.baselines.craftax.world_model.experiments.exp021",
+            # 100M decisions / 16,384.
+            checkpoint=Path(
+                "/opt/scratch/runs/craftax-world-model/exp021/checkpoints/step_00006103.pt",
+            ),
+            overrides=[],
+        ),
+    )
+    expected.layers = 6
+    expected.tap = LegalActionProbabilities.Config(scale=7.359476704874182)
+    assert config.step.feature == expected
+    model = config.step.model
+    assert isinstance(model, MinGRUPolicy.Config)
+    proj = model.proj_feature
+    assert proj is not None
+    assert (proj.channels_in, proj.channels_out, proj.bias) == (43 + 512, 1_024, False)
+    assert proj.init_weight is torch.nn.init.zeros_
+
+
 @eager(world=tiny_world)
 def test_a_sole_feature_step_archives_the_features_its_actor_stored_for_branches() -> (
     None
@@ -320,7 +418,7 @@ def test_a_joint_step_on_exact_windows_trains_beside_imitation() -> None:
     """
     step_config = _tiny_sole_feature_step(_sole_feature_recipe())
     replay = step_config.feature_training = ContextReplay.Config()
-    replay.attention = SdpaVarlen.Config()
+    replay.attention = Sdpa.Config()
     replay.compile = None
     replay.bin_tokens = 1
     # The default micro-batches, padded full, would be nearly all the replay's work.
@@ -401,7 +499,7 @@ def _sole_feature_recipe() -> CraftaxTrainLoop:
 def _tiny_sole_feature_step(config: CraftaxTrainLoop) -> CraftaxTrainStep.Config:
     """Shrink a sole-feature recipe's step to the CPU and put it on exact windows."""
     step = config.step
-    step.parallelism.device = "cpu"
+    step.parallelism = NoParallel.Config(device="cpu")
     env = step.env
     env.num_envs = 2
     env.num_buffers = 1

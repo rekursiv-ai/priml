@@ -14,7 +14,7 @@ import pytest
 import torch
 
 from priml.math.probability import weyl_randn
-from priml.model.attention.kernel import SdpaFused
+from priml.model.attention.kernel import Sdpa
 from priml.model.attention.window import (
     causal_chunk_mask,
     combined_mask,
@@ -305,10 +305,10 @@ def test_a_window_and_is_causal_together_are_accepted() -> None:
     torch.manual_seed(0)
     q, k, v = (torch.randn(2, 8, 3, 4) for _ in range(3))
     with sdpa_kernel(SDPBackend.MATH):
-        windowed = SdpaFused()(q, k, v, is_causal=True, window=3)
+        windowed = Sdpa()(q, k, v, is_causal=True, window=3)
         torch.testing.assert_close(
             windowed,
-            SdpaFused()(q, k, v, is_causal=False, window=3),
+            Sdpa()(q, k, v, is_causal=False, window=3),
             rtol=0,
             atol=0,
         )
@@ -365,8 +365,8 @@ def test_window_sizes_rejects_empty_stack(num_layers: int) -> None:
 def test_window_causality_does_not_depend_on_context_coverage() -> None:
     query = torch.randn(2, 4, 3, 5)
     with sdpa_kernel(SDPBackend.MATH):
-        limited = SdpaFused()(query, query, query, is_causal=False, window=3)
-        full = SdpaFused()(query, query, query, is_causal=False, window=4)
+        limited = Sdpa()(query, query, query, is_causal=False, window=3)
+        full = Sdpa()(query, query, query, is_causal=False, window=4)
     torch.testing.assert_close(limited, full, rtol=0, atol=0)
 
 

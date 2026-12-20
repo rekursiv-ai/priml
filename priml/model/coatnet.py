@@ -18,6 +18,7 @@ from priml.model.custom_types import (
     ChannelsOut,
     HasOutputGrid,
     HasResetParameters,
+    MultiTensorModule,
     TensorModule,
     propagate_attr,
     validate_same_width,
@@ -767,7 +768,7 @@ class CoAtNet(CoAtModule):
         _validate_geometry(config)
         super().__init__()
         self.stem = config.stem.make()
-        elements: list[Makeable[TensorModule]] = list(config.stage)
+        elements: list[Makeable[MultiTensorModule]] = list(config.stage)
         self.stages = Sequential.Config(elements=elements).make()
         self.norm = config.norm.make()
 

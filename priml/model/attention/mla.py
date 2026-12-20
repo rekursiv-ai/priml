@@ -66,7 +66,7 @@ from torch.distributed.tensor.parallel import (
 
 import torch
 
-from priml.model.attention.kernel import SdpaFused, SdpaNaive
+from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.model.attention.kvcache import KVCache
 from priml.model.attention.rope import RoPE
 from priml.model.attention.window import causal_chunk_mask
@@ -719,7 +719,7 @@ class MultiHeadLatentAttention(nn.Module):
         # in the dispatcher rather than here, naming a stride.
         if isinstance(self.attn_kernel, LatentAttention) and isinstance(
             self.attn_kernel.attn_kernel,
-            SdpaFused,
+            Sdpa,
         ):
             raise ValueError(  # noqa: TRY004 -- The configuration is invalid for this kernel, not invalid because of a caller type.
                 "Tensor parallelism requires a DTensor-compatible attention "

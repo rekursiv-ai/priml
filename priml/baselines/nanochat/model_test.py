@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import field
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Self, override
+from typing import TYPE_CHECKING, Final, Self, cast, override
 
 import re
 
@@ -33,7 +34,7 @@ from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.output_gate import OutputGate
 from priml.model.attention.rope import RoPE
 from priml.model.attention.value_gated_attention import ValueGatedAttention
-from priml.model.custom_types import DepthIndex, TensorModule
+from priml.model.custom_types import DepthIndex, TensorModule, stream
 from priml.model.embedding import Embedding
 from priml.model.linear import Linear
 from priml.model.narrow_embedding import NarrowEmbedding
@@ -1017,7 +1018,7 @@ def test_source_reuse_transformer_reads_attention_from_the_saved_source() -> Non
     block = _source_reuse_block(prenorm=True)
     current = torch.ones(3, 2, 4, requires_grad=True)
     source = torch.full((3, 2, 4), 3.0, requires_grad=True)
-    output = block(current, attention_source=source)
+    output = stream(block(current, attention_source=source))
     torch.testing.assert_close(output, torch.full_like(current, 14.0))
     output.sum().backward()
     torch.testing.assert_close(current.grad, torch.full_like(current, 2.0))
@@ -1191,7 +1192,7 @@ def _source_reuse_block(*, prenorm: bool) -> SourceReuseTransformerBlock:
 def test_source_reuse_block_without_a_source_attends_to_its_input() -> None:
     current = torch.ones(3, 2, 4)
     torch.testing.assert_close(
-        _source_reuse_block(prenorm=True)(current),
+        stream(_source_reuse_block(prenorm=True)(current)),
         torch.full_like(current, 6.0),
     )
 
@@ -1251,7 +1252,8 @@ def test_the_attention_source_is_the_residual_after_the_named_layer() -> None:
     assert len(recorder.saved) == len(recorder.received) == 1
     source = recorder.received[0]
     assert isinstance(source, Tensor)
-    assert source is recorder.saved[0]
+    saved = cast(tuple[Tensor, Mapping[str, object]], recorder.saved[0])
+    assert torch.equal(source, stream(saved))
 
 
 class _SourceRecorder:

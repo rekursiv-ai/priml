@@ -230,6 +230,36 @@ def test_ffn() -> None:
     assert m(x).shape == (2, 8, 64)
 
 
+@pytest.mark.parametrize("gate", [True, False])
+@pytest.mark.parametrize("norm", [False, True])
+def test_the_compiler_runs_the_activation_and_changes_no_bit(
+    *,
+    gate: bool,
+    norm: bool,
+) -> None:
+    """Between the projections one compiled function runs, once a forward."""
+    calls: list[int] = []
+
+    def compiler[FunctionT: Callable[..., object]](function: FunctionT, /) -> FunctionT:
+        def counted(*args: object) -> object:
+            calls.append(len(args))
+            return function(*args)
+
+        return cast(FunctionT, counted)
+
+    config = SwiGLU.Config(channels_in=4, channels_hidden=6, gate=gate)
+    if norm:
+        config.norm = RMSNorm.Config()
+    eager = config.make()
+    nn.init.normal_(eager.down_proj.weight)
+    config.compiler = compiler
+    compiled = config.make()
+    compiled.load_state_dict(eager.state_dict())
+    x = torch.randn(2, 3, 4)
+    assert torch.equal(compiled(x), eager(x))
+    assert calls == [3]
+
+
 def test_ffn_no_gate() -> None:
     m = SwiGLU.Config(channels_in=64, gate=False).make()
     assert m.channels_hidden == 4 * 64

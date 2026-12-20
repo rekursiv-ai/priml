@@ -18,6 +18,7 @@ import torch
 from priml.baselines.craftax.world_model import data
 from priml.baselines.craftax.world_model.archive import (
     Episode,
+    ManifestLine,
     Receipt,
     ReplayEpisode,
     read_corpus,
@@ -780,6 +781,45 @@ def test_a_split_of_replay_shards_is_served_by_replay_alone(
 ) -> None:
     root = _corpus(tmp_path)
     corpus = root / "corpora" / "tiny.json"
+    train, line = _replay_training_shard(root)
+    framed = [entry for entry in read_corpus(corpus) if entry[0].parts[-3] == "val"]
+    if frames_too:
+        framed += [
+            entry for entry in read_corpus(corpus) if entry[0].parts[-3] == "train"
+        ]
+    write_corpus(corpus, entries=[(train, line), *framed])
+    if frames_too:
+        with pytest.raises(ValueError, match="mixes frame and replay shards"):
+            _stream(root)
+        return
+    stream = _stream(root)
+    assert isinstance(stream.train_cache, ReplayCache)
+    assert isinstance(stream.eval_cache, EpisodeCache)
+
+
+def test_a_stream_built_under_another_default_device_indexes_on_the_host(
+    tmp_path: Path,
+) -> None:
+    """A training loop builds its dataset under its runtime's device, a GPU's.
+
+    ``meta`` stands in for it: a replay shard's index, built from its summaries
+    in this process, would land there and the sampler could not read it.
+    """
+    root = _corpus(tmp_path)
+    corpus = root / "corpora" / "tiny.json"
+    entry = _replay_training_shard(root)
+    framed = [e for e in read_corpus(corpus) if e[0].parts[-3] == "val"]
+    write_corpus(corpus, entries=[entry, *framed])
+    with torch.device("meta"):
+        stream = _stream(root)
+    assert stream.train_sampler.counts.device == torch.device("cpu")
+    with torch.device("meta"):
+        again = _stream(root)
+    assert torch.equal(again.train_sampler.counts, stream.train_sampler.counts)
+
+
+def _replay_training_shard(root: Path) -> tuple[Path, ManifestLine]:
+    """Publish one six-decision replay shard as training worker 1's."""
     train = root / "train" / "0" / "w1"
     train.mkdir(parents=True)
     replayed = _episode(6, tag=4)
@@ -803,19 +843,7 @@ def test_a_split_of_replay_shards_is_served_by_replay_alone(
         stride=256,
         provenance={},
     )
-    framed = [entry for entry in read_corpus(corpus) if entry[0].parts[-3] == "val"]
-    if frames_too:
-        framed += [
-            entry for entry in read_corpus(corpus) if entry[0].parts[-3] == "train"
-        ]
-    write_corpus(corpus, entries=[(train, line), *framed])
-    if frames_too:
-        with pytest.raises(ValueError, match="mixes frame and replay shards"):
-            _stream(root)
-        return
-    stream = _stream(root)
-    assert isinstance(stream.train_cache, ReplayCache)
-    assert isinstance(stream.eval_cache, EpisodeCache)
+    return train, line
 
 
 def test_eval_spans_refuse_an_index_whose_runs_do_not_tile_its_episodes(

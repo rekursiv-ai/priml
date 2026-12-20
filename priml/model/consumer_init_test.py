@@ -16,6 +16,7 @@ from priml.model.attention.attention import Attention
 from priml.model.attention.mla import MultiHeadLatentAttention
 from priml.model.attention.multi_stream import MultiStreamAttention
 from priml.model.attention.value_gated_attention import ValueGatedAttention
+from priml.model.custom_types import MultiTensorModule, stream
 from priml.model.embedding import Embedding
 from priml.model.init import kaiming_uniform, unit_fan_in_uniform
 from priml.model.linear import EnsembleLinear, Linear
@@ -304,9 +305,7 @@ def _build_composite(*, kind: str) -> nn.Module:
 def _composite_output(model: nn.Module, value: Tensor) -> Tensor:
     if isinstance(model, MMDiTBlock):
         return golden.joined(output.float() for output in model([value, value]))
-    output = cast(object, model(value))
-    assert isinstance(output, Tensor)
-    return output.float()
+    return stream(cast(MultiTensorModule, model)(value)).float()
 
 
 if __name__ == "__main__":

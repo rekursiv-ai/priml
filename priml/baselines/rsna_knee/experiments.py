@@ -16,7 +16,7 @@ from priml.baselines.rsna_knee.inference import (
     accept_logits,
 )
 from priml.baselines.rsna_knee.model import ReleasedVNet
-from priml.baselines.rsna_knee.train_loop import ColdRun, ProbabilityAuc
+from priml.baselines.rsna_knee.train_loop import ColdExport, ColdRun, ProbabilityAuc
 from priml.loss.simple_loss import SimpleLoss, bce_with_logits
 from priml.model.coatnet import CoAtNet
 from priml.model.resnet import ResNet, ResNetBlock, ResNetStage
@@ -194,7 +194,8 @@ def train_exp000() -> ColdRun.Config:
     loop.max_eval_time = config.budget.reserve_evaluation_sec
     loop.num_steps_eval = -1
     loop.eval_every_epoch = False
-    loop.checkpointer = None
+    # The cold protocol keeps no resumable state, only its end-of-run artefacts.
+    loop.checkpointer = ColdExport.Config()
     loop.metrics_eval = {"": ProbabilityAuc.Config()}
     loop.tracker = FileTracker.Config()
     loop.runtime = SingleProcess.Config()

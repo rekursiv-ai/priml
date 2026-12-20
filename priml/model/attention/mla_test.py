@@ -35,7 +35,7 @@ import torch
 
 from priml.cost import cost
 from priml.math.probability import weyl_randn
-from priml.model.attention.kernel import SdpaFused, SdpaNaive
+from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.model.attention.mla import LatentAttention, MultiHeadLatentAttention
 from priml.model.attention.rope import HuggingFaceFrequencies, RoPE, RoPEMixed
 from priml.model.linear import Linear
@@ -158,7 +158,7 @@ def test_mla_rejects_indivisible_tensor_parallel_heads() -> None:
 
 def test_mla_rejects_fused_kernel_for_tensor_parallelism() -> None:
     config, kernel = _mla_config()
-    kernel.attn_kernel = SdpaFused.Config()
+    kernel.attn_kernel = Sdpa.Config()
 
     expected = (
         "Tensor parallelism requires a DTensor-compatible attention "
@@ -349,7 +349,7 @@ def test_decode_equivalent_to_full_reforward():
 
 
 @pytest.mark.parametrize("absorb", [False, True], ids=["reexpand", "absorb"])
-@pytest.mark.parametrize("kernel", [SdpaFused.Config(), SdpaNaive.Config()])
+@pytest.mark.parametrize("kernel", [Sdpa.Config(), SdpaNaive.Config()])
 @pytest.mark.parametrize("chunk_size", [1, 2])
 def test_mla_cached_chunk_matches_full_causal_forward(
     absorb: bool,
@@ -461,7 +461,7 @@ def test_mla_traces_and_places_over_the_absorbed_contraction(
     assert cost(config, x).params == sum(p.numel() for p in module.parameters())
 
 
-@pytest.mark.parametrize("inner", [SdpaFused.Config, SdpaNaive.Config])
+@pytest.mark.parametrize("inner", [Sdpa.Config, SdpaNaive.Config])
 def test_absorb_math_matches_the_reexpand_form_it_replaces(
     inner: Callable[[], Makeable[AttentionKernel]],
 ) -> None:
@@ -504,7 +504,7 @@ def test_sharding_refuses_a_fused_kernel_it_cannot_shard() -> None:
     so the same misconfiguration surfaced as a dispatcher stack trace.
     """
     config, kernel = _mla_config()
-    kernel.attn_kernel = SdpaFused.Config()
+    kernel.attn_kernel = Sdpa.Config()
 
     with pytest.raises(ValueError, match="DTensor-compatible"):
         config.make().assert_shardable_over(2)
