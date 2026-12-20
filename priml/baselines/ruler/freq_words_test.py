@@ -49,11 +49,11 @@ def test_every_sample_matches_the_golden(regenerate_golden: bool) -> None:
     Minted from this code after ``scripts/ruler_parity.py --smoke`` proved
     every field of every sample, and every draw count, equal to RULER's.
     """
-    assert "fwe" in synthetic()  # codespell:ignore fwe
+    assert "fwe" in synthetic()  # spellchecker:disable-line
     assert_text_golden(
         regenerate=regenerate_golden,
         test_file=__file__,
-        name="fwe_1024",  # codespell:ignore fwe
+        name="fwe_1024",  # spellchecker:disable-line
         rendered=rendered(FreqWords.Config()),
     )
 
@@ -63,7 +63,7 @@ def test_the_golden_detects_another_seed() -> None:
         assert_text_golden(
             regenerate=False,
             test_file=__file__,
-            name="fwe_1024",  # codespell:ignore fwe
+            name="fwe_1024",  # spellchecker:disable-line
             rendered=rendered(FreqWords.Config(), seed=43),
         )
 

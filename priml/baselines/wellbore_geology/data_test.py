@@ -1929,9 +1929,7 @@ def test_prepared_well_casts_columns_anchors_the_prior_and_owns_the_cache(
 ) -> None:
     write_well(tmp_path)
     raw = load_raw(tmp_path, "tiny")
-    expected_formation = (
-        "BUDA"  # codespell:ignore buda -- Required ROGII horizontal CSV formation key.
-    )
+    expected_formation = "BUDA"  # Required ROGII horizontal CSV formation key.
     assert expected_formation in raw.horizontal
     assert "unused_text" not in raw.horizontal
     np.testing.assert_array_equal(raw.horizontal["MD"], np.arange(96.0), strict=True)

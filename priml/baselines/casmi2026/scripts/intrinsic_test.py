@@ -44,8 +44,8 @@ def test_capability_vocabulary_is_the_released_one() -> None:
         "carbonyl",
         "ester",
         "acetyl",
-        "ome",
-        "ome_ar",
+        "ome",  # spellchecker:disable-line
+        "ome_ar",  # spellchecker:disable-line
         "nme",
         "hex",
         "dhex",

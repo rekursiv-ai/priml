@@ -10,13 +10,13 @@ Each header shows its default in parentheses; a blank cell = that default (the c
 - **Compress**: bytes in / bytes out = HxW² · 3 / Cout, with uint8 RGB in and the latent Lloyd-Max quantized to uint8 per channel. Always 3 input channels, regardless of Cin. Images only: the temporal factor F is ignored.
 - **F / HxW / Cout**: encoder output (latent); downsample factor vs pixels and latent channels.
 - **Cin**: encoder input channels.
-- **Ein Patch**: spatial rate of the encoder's first-layer patchify (pixel-unshuffle / ViT patch-embed / wavelet). Blank = none.
+- **Ein Patch**: spatial rate of the encoder's first-layer patchify (pixel-unshuffle / ViT patch-embed / wavelet). Blank = none. <!-- spellchecker:disable-line -->
 - **Eout Patch**: spatial patchify of the latent before it becomes a generator token, whether done in the VAE (FLUX.2) or the DiT.
 - **Ee6 / De6**: encoder / decoder params, in millions.
 - **E arch / D arch**: `Causal` prefix = temporally causal convs.
 - **Shared with**: other models whose VAE is the same weights/arch.
 
-| Model | gFID | Compress | F(1) | HxW(8) | Cout(16) | Cin(3) | Ein Patch | Eout Patch(2) | E arch(Conv2D) | D arch(Conv2D) | Ee6 | De6 | License(MIT) | Shared with |
+| Model | gFID | Compress | F(1) | HxW(8) | Cout(16) | Cin(3) | Ein Patch | Eout Patch(2) | E arch(Conv2D) | D arch(Conv2D) | Ee6 | De6 | License(MIT) | Shared with | <!-- spellchecker:disable-line -->
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | [InVAE / E2E-InVAE](https://huggingface.co/REPA-E/e2e-invae-hf) | 4.09 † | 24 |  | 16 | 32 |  |  | 1 |  |  | 28 | 41 |  |  |
 | [VTP-Large f16d64](https://huggingface.co/MiniMaxAI/VTP-Large-f16d64) | 5.25 | 12 |  | 16 | 64 |  | 16 | 1 | ViT-L | ViT-L | 304 | 304 | modified MIT |  |
@@ -74,7 +74,7 @@ Each header shows its default in parentheses; a blank cell = that default (the c
 - Encoder input is 3 RGB + 12 Fourier-feature channels.
 
 ### Cosmos CV8x8x8
-- Ein Patch is a 2-level Haar wavelet transform, not a learned layer; also 4x in time.
+- Ein Patch is a 2-level Haar wavelet transform, not a learned layer; also 4x in time. <!-- spellchecker:disable-line -->
 - Official weights are TorchScript; params read from diffusers conversion in `Arsh9210/Cosmos-1.0-Diffusion-7B-Text2World` (JIT tensor bytes agree: 86 MB / 126 MB bf16).
 - Eout Patch 2: Cosmos-1.0 DiT `patch_size: [1,2,2]`.
 

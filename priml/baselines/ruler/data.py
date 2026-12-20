@@ -101,7 +101,7 @@ def synthetic() -> dict[str, Makeable[Task]]:
         "niah_multiquery": niah_multiquery,
         "vt": VariableTracking.Config(),
         "cwe": CommonWords.Config(),
-        "fwe": FreqWords.Config(),  # codespell:ignore fwe
+        "fwe": FreqWords.Config(),  # spellchecker:disable-line
         "qa_1": Qa.Config(),
         "qa_2": qa_2,
     }

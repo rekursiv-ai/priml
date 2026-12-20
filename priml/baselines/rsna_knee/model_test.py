@@ -1401,7 +1401,7 @@ def test_anatomy_checkpoint_validates_prefix_shape_dtype_and_collisions() -> Non
     ("released", "native"),
     [
         ("model.net.in_tr.conv_block.conv.weight", "input.layer.conv.weight"),
-        # Split, as in the production pattern: codespell rewrites the whole token.
+        # Split, as in the production pattern: typos rewrites the whole token.
         ("in_tr.conv_block.ad" + "n.N.running_var", "input.layer.norm.running_var"),
         ("down_tr128.ops.2.conv_block.ad" + "n.N.bias", "down.2.blocks.2.norm.bias"),
         ("up_tr32.ops.0.conv_block.ad" + "n.N.weight", "up.3.blocks.0.norm.weight"),

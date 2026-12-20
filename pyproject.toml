@@ -107,8 +107,8 @@ default-cuda = [
 ]
 
 lint = [
-    "codespell>=2.4.3",
     "ruff>=0.17.3",
+    "typos>=1.53.0",
 ]
 stubs = [
     "scipy-stubs>=1.18.1.1",
@@ -226,7 +226,7 @@ exclude = ["**/*_test.py", "**/conftest.py", "priml/lib/testing/**", "priml/test
 artifacts = ["priml/py.typed"]
 
 [tool.hatch.build.targets.sdist]
-exclude = [".github/**", ".codespell-ignore"]
+exclude = [".github/**"]
 
 [tool.hatch.version]
 source = "vcs"
@@ -827,19 +827,6 @@ min-severity = "warn"
 no-access = "ignore"           # reportPrivateUsage
 missing-super-call = "ignore"  # reportMissingSuperCall
 unused-call-result = "ignore"  # reportUnusedCallResult
-
-[tool.codespell]
-# some_variable_with_typo = "connexion"  # codespell:ignore
-builtin = "clear,rare,code"
-ignore-words = ".codespell-ignore"
-# Pre-commit exclude handles most skips. This covers direct CLI invocations.
-# Don't add new folder paths here -- add them to .pre-commit-config.yaml's
-# codespell exclude regex instead. This list is only for file patterns.
-skip = "htmlcov,.doctrees,*.pyc,*.ico,*.png,*.jpg,*.PNG,*.inv,*.dot,*.css,*.egg-info,uv.lock,__pycache__,.git,.venv,typings,**/third_party/"
-# URLs, inline code spans, mixed-case identifiers, and fenced code blocks are
-# names, not prose; skipping them stops `-w` rewriting ``SimPy`` -> ``simply``.
-ignore-regex = '(?:https?://[^\s)>\]]+|`[^`\n]+`|\b\w*[a-z][A-Z]\w*\b)'
-ignore-multiline-regex = '(?m)^[ \t]*```.*?^[ \t]*```'
 
 [tool.jupytext]
 formats = "ipynb,py:percent"

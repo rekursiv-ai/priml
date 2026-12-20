@@ -284,8 +284,8 @@ def capability_rules() -> tuple[tuple[str, str], ...]:
         ("carbonyl", "[#6][CX3](=[OX1])"),
         ("ester", "[#6][CX3](=O)[OX2][#6]"),
         ("acetyl", "[CH3][CX3](=O)[OX2,NX3]"),
-        ("ome", "[CH3][OX2][#6]"),
-        ("ome_ar", "[CH3][OX2]c"),
+        ("ome", "[CH3][OX2][#6]"),  # spellchecker:disable-line
+        ("ome_ar", "[CH3][OX2]c"),  # spellchecker:disable-line
         ("nme", "[CH3][NX3,NX4+]"),
         (
             "hex",

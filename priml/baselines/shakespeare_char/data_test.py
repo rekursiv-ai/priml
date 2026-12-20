@@ -186,7 +186,7 @@ def test_tiled_windows_cover_the_split_once_and_score_every_label(
 def test_stride_one_scores_each_character_after_the_first_context_once(
     tmp_path: Path,
 ) -> None:
-    """Shakespare_Res's protocol: each scored character has exactly LENGTH before it."""
+    """Shakespare_Res's protocol: each scored character has exactly LENGTH before it."""  # spellchecker:disable-line
     data = _tiled(tmp_path, stride=1, batch_size=BATCH + 3)
     batches = list(data.eval_dataloader("test"))
     # 15 - LENGTH = 12 windows, in batches of 5, 5, 2.
