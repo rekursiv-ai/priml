@@ -48,7 +48,8 @@ Qwen35.Config(
         │           up_proj=None,
         │           middle=None,
         │           down_proj=None,
-        │           shard='colwise'
+        │           shard='colwise',
+        │           compiler=None
         │       ),
         │       norm1=CenteredRMSNorm.Config(
         │           channels_in=16,
@@ -62,7 +63,8 @@ Qwen35.Config(
         │       ),
         │       prenorm=True,
         │       checkpoint=False,
-        │       depth_index=((0, 2),)
+        │       depth_index=((0, 2),),
+        │       compiler=None
         │   ),
         │   TransformerBlock.Config(
         │       channels_in=16,
@@ -107,7 +109,8 @@ Qwen35.Config(
         │           up_proj=None,
         │           middle=None,
         │           down_proj=None,
-        │           shard='colwise'
+        │           shard='colwise',
+        │           compiler=None
         │       ),
         │       norm1=CenteredRMSNorm.Config(
         │           channels_in=16,
@@ -121,9 +124,11 @@ Qwen35.Config(
         │       ),
         │       prenorm=True,
         │       checkpoint=False,
-        │       depth_index=((1, 2),)
+        │       depth_index=((1, 2),),
+        │       compiler=None
         │   )
         ],
+        rope=None,
         proj_out=Linear.Config(
             channels_in=16,
             channels_out=32,

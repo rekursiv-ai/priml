@@ -35,6 +35,8 @@ from treekle import json_loads
 
 import torch
 
+from priml.math.advantage import centered_group_advantage
+
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -65,9 +67,6 @@ anchored on the rollout policy's own logprobs (upstream refuses ``loss_fn=dppo``
 without ``use_vllm_logprobs``), and a zero-filled fallback would invent a
 confident behavior policy at every sampled token.
 """
-
-_STANDARD_EPS: Final = 1e-8
-"""Upstream's floor on a group's reward standard deviation."""
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -218,61 +217,11 @@ def parse_json_float(value: object, *, origin: str, field: str) -> float:
     return result
 
 
-def centered_advantages(grouped: Tensor) -> Tensor:
-    """Subtract each group's mean reward; TMax's 4B setting.
-
-    Args:
-      grouped: Rewards, ``[groups, samples_per_prompt]``.
-
-    Returns:
-      advantages: Same shape, centered per group.
-
-    """
-    return grouped - grouped.mean(dim=-1, keepdim=True)
-
-
-def standard_advantages(grouped: Tensor) -> Tensor:
-    """Center each group, then divide by its spread.
-
-    The division inflates the gradient of a group that nearly all succeeded,
-    which is exactly the group carrying the least information; that is why the
-    released recipe uses :func:`centered_advantages` instead.
-
-    Args:
-      grouped: Rewards, ``[groups, samples_per_prompt]``.
-
-    Returns:
-      advantages: Same shape, standardized per group.
-
-    """
-    spread = grouped.std(dim=-1, keepdim=True, unbiased=False)
-    return centered_advantages(grouped) / (spread + _STANDARD_EPS)
-
-
-def maxrl_advantages(grouped: Tensor) -> Tensor:
-    """Center and divide by the mean reward; zero for a non-positive mean.
-
-    Args:
-      grouped: Rewards, ``[groups, samples_per_prompt]``.
-
-    Returns:
-      advantages: Same shape.
-
-    """
-    mean = grouped.mean(dim=-1, keepdim=True)
-    positive = mean > 0.0
-    return torch.where(
-        positive,
-        (grouped - mean) / torch.where(positive, mean, torch.ones_like(mean)),
-        torch.zeros_like(grouped),
-    )
-
-
 def group_advantages(
     rewards: Sequence[float],
     *,
     num_samples_per_prompt: int,
-    advantage_fn: TensorFn = centered_advantages,
+    advantage_fn: TensorFn = centered_group_advantage,
 ) -> Tensor:
     """Turn per-rollout rewards into per-rollout advantages, group by group.
 
@@ -284,6 +233,8 @@ def group_advantages(
       rewards: One reward per rollout, grouped consecutively by prompt.
       num_samples_per_prompt: Group size; TMax's 4B recipe draws 32.
       advantage_fn: Baseline over ``[groups, samples_per_prompt]`` rewards.
+        The released 4B recipe centers; TMax's standardized variant is
+        ``partial(standardized_group_advantage, eps=1e-8)``.
 
     Returns:
       advantages: One float32 advantage per rollout, in input order.

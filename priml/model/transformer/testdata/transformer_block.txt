@@ -20,7 +20,8 @@ TransformerBlock.Config(
             proj_out=None,
             init_weight=priml.model.init.kaiming_uniform,
             depth_index=(),
-            attn_kernel=SdpaFused.Config()
+            attn_kernel=Sdpa.Config(),
+            compiler=None
         ),
         ffn=SwiGLU.Config(
             channels_in=16,
@@ -39,7 +40,8 @@ TransformerBlock.Config(
             up_proj=None,
             middle=None,
             down_proj=None,
-            shard='colwise'
+            shard='colwise',
+            compiler=None
         ),
         norm1=RMSNorm.Config(
             channels_in=16,
@@ -59,5 +61,6 @@ TransformerBlock.Config(
         ),
         prenorm=True,
         checkpoint=False,
-        depth_index=()
+        depth_index=(),
+        compiler=None
     )

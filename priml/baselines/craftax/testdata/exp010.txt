@@ -94,7 +94,7 @@ CraftaxTrainLoop(
         │           symbolic_observation=True,
         │           previous_action=False
         │       ),
-        │       restart=FreshWorlds.Config(),
+        │       restart=FreshWorlds.Config(excluded_worlds=[]),
         │       spin_seconds=0.005,
         │       stall_cap=None,
         │       practice=None,
@@ -124,7 +124,7 @@ CraftaxTrainLoop(
         │               symbolic_observation=True,
         │               previous_action=False
         │           ),
-        │           restart=FreshWorlds.Config(),
+        │           restart=FreshWorlds.Config(excluded_worlds=[]),
         │           spin_seconds=0.005,
         │           stall_cap=None,
         │           practice=None,
@@ -145,6 +145,7 @@ CraftaxTrainLoop(
         │   reward_clip=inf,
         │   train_budget_steps=15_258,
         │   parallelism=NoParallel.Config(device=None),
+        │   gradient_reduction=None,
         │   accelerator=PartialConfig(priml.baselines.craftax.accelerator.accelerator)
         ),
         dataset=CraftaxRollouts.Config(),

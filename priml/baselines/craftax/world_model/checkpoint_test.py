@@ -5,14 +5,9 @@ from pathlib import Path
 import pytest
 import torch
 
-from priml.baselines.craftax.world_model.attention import VarlenAttention
 from priml.baselines.craftax.world_model.checkpoint import load_world_model
 from priml.baselines.craftax.world_model.experiments import WorldModelLoop, exp_smoke
-from priml.baselines.craftax.world_model.model import WorldModel
-from priml.model.attention.flash4 import Flash4Varlen
-from priml.model.attention.kernel import SdpaVarlen
 from priml.model.linear import Linear
-from priml.model.transformer.block import TransformerBlock
 
 
 def test_load_world_model_restores_weights_and_applies_overrides(
@@ -38,21 +33,6 @@ def test_load_world_model_restores_weights_and_applies_overrides(
         assert torch.equal(ours, theirs), name
 
 
-def test_a_flash4_world_model_experiment_loads_on_the_cpu(tmp_path: Path) -> None:
-    torch.manual_seed(1)
-    saved = exp_smoke().step.model.make()
-    torch.save({"step": {"model": saved.state_dict()}}, tmp_path / "s.pt")
-    model, _ = load_world_model(
-        "priml.baselines.craftax.world_model.checkpoint_test.smoke_on_flash4",
-        tmp_path / "s.pt",
-    )
-    kernels = [m.attn_kernel for m in model.modules() if isinstance(m, VarlenAttention)]
-    assert kernels
-    assert all(isinstance(k, SdpaVarlen) for k in kernels)
-    assert {p.device.type for p in model.parameters()} == {"cpu"}
-    assert {p.dtype for p in model.parameters()} == {torch.float32}
-
-
 @pytest.mark.parametrize(
     "experiment",
     [
@@ -72,18 +52,6 @@ def smoke_on_a_linear() -> WorldModelLoop.Config:
     """Return exp_smoke training a linear map instead of a world model."""
     config = exp_smoke()
     config.step.model = Linear.Config(channels_in=2, channels_out=3)
-    return config
-
-
-def smoke_on_flash4() -> WorldModelLoop.Config:
-    """Return exp_smoke on FlashAttention 4, as every GPU experiment trains."""
-    config = exp_smoke()
-    model = config.step.model
-    assert isinstance(model, WorldModel.Config)
-    block = model.transformer.block
-    assert isinstance(block, TransformerBlock.Config)
-    assert isinstance(block.attn, VarlenAttention.Config)
-    block.attn.attn_kernel = Flash4Varlen.Config()
     return config
 
 

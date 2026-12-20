@@ -7,9 +7,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from priml.baselines.craftax.rollout import TorchPhiloxSampler
 from priml.baselines.craftax.world_model import experiments as world_model_experiments
 from priml.baselines.craftax.world_model.capture import experiments
 from priml.baselines.craftax.world_model.capture.branches import BranchFeeder
+from priml.baselines.craftax.world_model.capture.seeds import world_split
 from priml.baselines.craftax.world_model.capture.source import PolicySource
 
 
@@ -176,6 +178,38 @@ def test_e2e_arms_publish_small_shards_on_two_buffers(
 def test_e2e_verifier_replays_a_tenth_of_each_shard() -> None:
     config = experiments.e2e_verifier().copy_tree().finalize()
     assert config.fraction == 0.1
+
+
+def test_each_lean_teacher_records_its_final_policy_into_an_archive_of_its_own() -> (
+    None
+):
+    configs = [
+        _finalized(experiments.lean_teacher0),
+        _finalized(experiments.lean_teacher1),
+    ]
+    seeds = (74, 77)
+    runs = [f"exp016_s{seed}" for seed in seeds]
+    assert [_source(c).checkpoint for c in configs] == [
+        Path(f"/opt/scratch/runs/craftax/{run}/checkpoints/step_00038146.pt")
+        for run in runs
+    ]
+    assert [c.root for c in configs] == [
+        Path(f"/opt/scratch/datasets/craftax/world-model/exp016-v2-{run}")
+        for run in runs
+    ]
+    # The teacher's training pool, world k from seed k, each world in one split.
+    assert {_source(c).env.world_seeds for c in configs} == {tuple(range(8_192))}
+    assert {_source(c).env.world_split for c in configs} == {world_split}
+    # Distinct generations keep the pooled seeds' action streams apart.
+    assert [(c.arm, c.generation) for c in configs] == [(0, 1), (0, 4)]
+    assert [c.decisions for c in configs] == [131_072_000] * 2
+    assert [c.decisions * 4 for c in configs] == [524_288_000] * 2
+    sampled: list[int] = []
+    for config in configs:
+        sampler = _source(config).policy.sampler
+        assert isinstance(sampler, TorchPhiloxSampler.Config)
+        sampled.append(sampler.seed)
+    assert sampled == list(seeds)
 
 
 def _finalized(factory: Callable[[], CaptureWorker.Config]) -> CaptureWorker.Config:

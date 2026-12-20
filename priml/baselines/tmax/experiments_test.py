@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final
 
 import math
 
@@ -19,8 +19,9 @@ from priml.math.seed import set_seed_local
 from priml.runtime import MultiProcess, SingleProcess
 from priml.testing.golden import assert_pprint_golden
 from priml.train.activation import SelectiveActivationCheckpointing
-from priml.train.checkpointer import Checkpointer
+from priml.train.checkpointer import Checkpointer, MultiCheckpointer
 from priml.train.grad_clip import GlobalNormClip
+from priml.train.hf_export import HfExport
 from priml.train.parallelism import FullySharded, NoParallel
 
 
@@ -123,7 +124,6 @@ def test_exp000_names_the_artifact_backed_cluster_recipe() -> None:
     assert isinstance(config.dataset, LiveTMaxRolloutData.Config)
     assert config.dataset.working_dir == Path("/opt/scratch/runs/tmax/exp000/rollouts")
     assert config.dataset.runner.output_dir == config.dataset.working_dir
-    assert config.step.export_dir == Path("/opt/scratch/runs/tmax/exp000/export")
     assert config.dataset.records_per_update == 256
     assert config.dataset.num_samples_per_prompt == 32
     assert config.dataset.mask_tool_use is True
@@ -146,11 +146,18 @@ def test_exp000_names_the_artifact_backed_cluster_recipe() -> None:
     )
     # Match the released seed.
     assert config.seed == 42
-    assert config.checkpointer is not None
-    checkpointer = cast(Checkpointer.Config, config.checkpointer)
-    assert checkpointer.save_every == 10
-    assert checkpointer.keep_last_n == 3
-    assert checkpointer.keep_every == 50
+    # Resumable state every 10 updates, and one export at the end.
+    multi = config.checkpointer
+    assert isinstance(multi, MultiCheckpointer.Config)
+    state, export = multi.parts
+    assert isinstance(state, Checkpointer.Config)
+    assert state.save_every == 10
+    assert state.keep_last_n == 3
+    assert state.keep_every == 50
+    assert state.working_dir == Path("/opt/scratch/runs/tmax/exp000/checkpoints")
+    assert isinstance(export, HfExport.Config)
+    assert export.every is None
+    assert export.working_dir == Path("/opt/scratch/runs/tmax/exp000/export")
 
 
 def test_exp000_moves_every_path_with_base_dir(tmp_path: Path) -> None:
@@ -163,7 +170,11 @@ def test_exp000_moves_every_path_with_base_dir(tmp_path: Path) -> None:
     assert isinstance(config.dataset, LiveTMaxRolloutData.Config)
     assert config.working_dir == run_dir
     assert config.step.model_path == tmp_path / "models/Qwen3.5-4B"
-    assert config.step.export_dir == run_dir / "export"
+    multi = config.checkpointer
+    assert isinstance(multi, MultiCheckpointer.Config)
+    export = multi.parts[1]
+    assert isinstance(export, HfExport.Config)
+    assert export.working_dir == run_dir / "export"
     assert config.dataset.working_dir == run_dir / "rollouts"
     assert config.dataset.runner.output_dir == run_dir / "rollouts"
     assert config.dataset.runner.dataset_path == (
@@ -310,7 +321,6 @@ def test_smoke_is_a_real_learner_over_the_published_fixture() -> None:
     assert config.max_steps == 1
     assert config.step.train_budget_steps == 1
     assert config.checkpointer is None
-    assert config.step.export_dir is None
     # The smoke recipe omits the cluster memory settings.
     assert config.step.head_chunk_size is None
     assert config.step.fp32_head is False

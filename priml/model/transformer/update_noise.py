@@ -18,6 +18,7 @@ from configgle import Fig, Makeable, Makes
 from torch import Tensor, nn
 from torch.nn import functional
 
+from priml.model.custom_types import stream
 from priml.model.transformer.block import TransformerBlock
 
 
@@ -115,6 +116,15 @@ class NoisyUpdateBlock(TransformerBlock):
         assert isinstance(noise, nn.Module)
         self.noise: UpdateNoise = noise
 
+    # The noise needs the whole update, so this block defers no skip.
     @override
-    def _forward(self, x: Tensor, **kwargs: object) -> Tensor:
-        return x + self.noise(super()._forward(x, **kwargs) - x)
+    def _forward(
+        self,
+        x: Tensor,
+        residual: Tensor | None,
+        /,
+        **kwargs: object,
+    ) -> tuple[Tensor, dict[str, Tensor | None]]:
+        x = x if residual is None else x + residual
+        out = stream(super()._forward(x, None, **kwargs))
+        return x + self.noise(out - x), {"residual": None}

@@ -571,6 +571,8 @@ class PreviousActionStep:
         observation: Tensor,
         terminals: Tensor,
         previous_action: Tensor,
+        *,
+        action_mask: Tensor,
     ) -> Tensor:
         """Return each row's previous action as ``[agents, 1]``.
 
@@ -579,12 +581,13 @@ class PreviousActionStep:
           terminals: Unused: the action carries over an episode's end.
           previous_action: The action that led to the observation, fp32
             ``[agents]``.
+          action_mask: Unused: the feature is the action alone.
 
         Returns:
           feature: ``previous_action[:, None]``.
 
         """
-        del observation, terminals
+        del observation, terminals, action_mask
         return previous_action[:, None]
 
     def capture_state(self) -> list[Tensor]:

@@ -16,6 +16,7 @@ from priml.baselines.rsna_knee.experiments import exp000, train_exp000, train_ex
 from priml.baselines.rsna_knee.imaging import unchanged
 from priml.baselines.rsna_knee.inference import accept_logits
 from priml.baselines.rsna_knee.model import R7
+from priml.baselines.rsna_knee.train_loop import ColdExport
 from priml.loss.simple_loss import SimpleLoss, bce_with_logits
 from priml.model.coatnet import CoAtNet
 from priml.model.linear import Linear
@@ -105,7 +106,7 @@ def test_cold_training_tree_finalizes_without_source_data_or_a_gpu() -> None:
     assert config.cold_loop.seed is None
     assert config.cold_loop.num_steps_eval == -1
     assert config.cold_loop.eval_every_epoch is False
-    assert config.cold_loop.checkpointer is None
+    assert isinstance(config.cold_loop.checkpointer, ColdExport.Config)
     assert config.cold_loop.max_steps == 10_000
     assert config.cold_loop.max_time == config.cold_loop.step.train_budget_sec == 180
     assert config.cold_loop.max_eval_time == config.budget.reserve_evaluation_sec == 45

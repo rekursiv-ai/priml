@@ -35,6 +35,7 @@ from treekle import from_plain
 
 from priml.math.probability import weyl_randn
 from priml.model.attention.attention import Attention
+from priml.model.custom_types import stream
 from priml.model.transformer.block import TransformerBlock
 from priml.testing import bfb
 from priml.testing.bfb import (
@@ -1695,7 +1696,7 @@ def test_no_unvetted_f32_op_in_transformer_forward_backward() -> None:
     randomize_parameters(block, seed=0)
     inp = torch.randn(2, 4, 16, requires_grad=True)
 
-    leaks = _f32_leaking_ops(lambda: block(inp).sum().backward())
+    leaks = _f32_leaking_ops(lambda: stream(block(inp)).sum().backward())
     assert not leaks, (
         "non-allowlisted ops ran on float32 (not upcast; cross-host-divergent): "
         f"{sorted(leaks)}"

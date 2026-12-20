@@ -3,15 +3,12 @@
 The global transformer attends causally within each episode segment of a
 packed window and never across segments. ``PackedBatch.cu_seqlens`` names the
 segment boundaries of the flattened ``[B·t_g]`` batch, and every window ends on
-a boundary, so no segment crosses windows. priml's varlen kernels read it:
-``Flash4Varlen`` (FlashAttention 4, Linux and CUDA) and ``SdpaVarlen``, the
-reference that runs anywhere. The kernel is an explicit config slot, never
-chosen from the environment: CPU runs and tests use ``SdpaVarlen``, and GPU
-experiments set ``Flash4Varlen``.
+a boundary, so no segment crosses windows. priml's ``Sdpa`` reads it, and
+runs FlashAttention 4 where it can and masked SDPA elsewhere.
 
 Each forward also records its largest attention logit (scaled ``q·k``) for
 logging, as a detached device scalar, so reading it costs no host sync until
-the logger asks: exact under ``SdpaVarlen``, and under ``Flash4Varlen`` the
+the logger asks: exact under masked SDPA, and under FlashAttention the
 largest log-normalizer, at most ``log(t_g)`` above it. The frame encoder and
 local decoder use SDPA on fixed-length rows: priml's ``Attention``, for both
 self-attention and cross-attention.
@@ -26,7 +23,7 @@ from torch import Tensor
 import torch
 
 from priml.model.attention.attention import AttentionProjections
-from priml.model.attention.kernel import SdpaVarlen
+from priml.model.attention.kernel import Sdpa
 from priml.model.attention.rope import RoPE
 
 
@@ -75,8 +72,8 @@ class VarlenAttention(AttentionProjections):
         causal: bool = True
         """Always True; the varlen kernels are causal and nothing else is implemented."""
 
-        attn_kernel: Makeable[VarlenKernel] = field(default_factory=SdpaVarlen.Config)
-        """Varlen kernel: ``SdpaVarlen`` anywhere, ``Flash4Varlen`` on Linux CUDA."""
+        attn_kernel: Makeable[VarlenKernel] = field(default_factory=Sdpa.Config)
+        """Varlen kernel."""
 
     def __init__(self, config: Config) -> None:
         if not config.causal or config.dropout:

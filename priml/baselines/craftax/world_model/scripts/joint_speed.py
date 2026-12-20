@@ -74,7 +74,6 @@ from priml.baselines.craftax.world_model.model import FrameEncoder, WorldModel
 from priml.baselines.craftax.world_model.schema import craftax_schema
 from priml.cost import cost
 from priml.loss.policy_gradient import PPO
-from priml.model.attention.flash4 import Flash4Varlen
 from priml.model.linear import Linear
 from priml.paths import validated_output_path
 
@@ -489,7 +488,6 @@ def _joint_world_model(flags: Flags, *, device: torch.device) -> JointWorldModel
     # An engine puts the model on the device in the actor's dtype, as a rollout's does.
     source.make_engine(rows=1, device=device).release()
     replay = ContextReplay.Config()
-    replay.attention = Flash4Varlen.Config()
     replay.bin_tokens = flags.bin_tokens
     replay.pass_tokens = flags.pass_tokens
     replay.frames_per_batch = flags.frames_per_batch

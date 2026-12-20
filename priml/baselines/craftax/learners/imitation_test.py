@@ -42,6 +42,7 @@ from priml.model.min_gru import TritonScan
 from priml.optimizers.fused_muon import FusedMuon
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import assert_tensor_golden
+from priml.train.parallelism import NoParallel
 
 
 if TYPE_CHECKING:
@@ -442,7 +443,7 @@ def test_the_captured_learner_epoch_with_imitation_equals_the_eager_one() -> Non
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA device")
     config = _imitation_step()
-    config.parallelism.device = "cuda"
+    config.parallelism = NoParallel.Config(device="cuda")
     config.sampler = PhiloxSampler.Config()
     model = config.model
     assert isinstance(model, MinGRUPolicy.Config)

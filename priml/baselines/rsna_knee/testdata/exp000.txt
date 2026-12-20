@@ -1444,7 +1444,8 @@ PublicRecipe.Config(
         │   │   │   │       │           up_proj=None,
         │   │   │   │       │           middle=None,
         │   │   │   │       │           down_proj=None,
-        │   │   │   │       │           shard=None
+        │   │   │   │       │           shard=None,
+        │   │   │   │       │           compiler=None
         │   │   │   │       │       ),
         │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │       │       drop_path=0.0
@@ -1492,7 +1493,8 @@ PublicRecipe.Config(
         │   │   │   │       │           up_proj=None,
         │   │   │   │       │           middle=None,
         │   │   │   │       │           down_proj=None,
-        │   │   │   │       │           shard=None
+        │   │   │   │       │           shard=None,
+        │   │   │   │       │           compiler=None
         │   │   │   │       │       ),
         │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │       │       drop_path=0.10000000149011612

@@ -25,6 +25,7 @@ from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.multi_stream import MultiStreamAttention
 from priml.model.attention.rope import RoPE
+from priml.model.custom_types import stream
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
 from priml.model.special import Skip
@@ -334,23 +335,23 @@ def test_native_stream_loading_matches_transformer_and_freezes_independently() -
     native_cfg = _native_stream_config()
     source = native_cfg.make()
     randomize_parameters(source, seed=7, std=0.2)
-    stream = mmdit.MMDiTStream.Config()
+    lane = mmdit.MMDiTStream.Config()
     assert isinstance(native_cfg.attn, Attention.Config)
-    stream.attn = native_cfg.attn.copy_tree()
-    stream.norm1 = native_cfg.norm1.copy_tree()
-    stream.norm2 = native_cfg.norm2.copy_tree()
-    stream.ffn = native_cfg.ffn.copy_tree()
+    lane.attn = native_cfg.attn.copy_tree()
+    lane.norm1 = native_cfg.norm1.copy_tree()
+    lane.norm2 = native_cfg.norm2.copy_tree()
+    lane.ffn = native_cfg.ffn.copy_tree()
     cfg = _cfg(channels_in=8, num_heads=2)
     assert isinstance(cfg.attn, MultiStreamAttention.Config)
     cfg.attn.num_heads_kv = 1
     cfg.attn.channels_head = 4
-    cfg.streams = [stream]
+    cfg.streams = [lane]
     model = cfg.make()
     model.load_stream(0, source=source)
     x = torch.randn(2, 3, 8)
     with host_agnostic_numerics():
-        assert torch.equal(model([x])[0], source(x))
-    cfg.streams = [stream, stream.copy_tree()]
+        assert torch.equal(model([x])[0], stream(source(x)))
+    cfg.streams = [lane, lane.copy_tree()]
     mixed = cfg.make()
     randomize_parameters(mixed, seed=11, std=0.2)
     mixed.load_stream(0, source=source)
@@ -363,7 +364,10 @@ def test_native_stream_loading_matches_transformer_and_freezes_independently() -
     # A mask is [..., S_i, sum(S_j)]; one stream makes it square.
     mask = torch.cat((torch.zeros(3, 3), torch.full((3, 3), float("-inf"))), -1)
     with host_agnostic_numerics():
-        assert torch.equal(mixed([x, other], attn_mask=[mask, None])[0], source(x))
+        assert torch.equal(
+            mixed([x, other], attn_mask=[mask, None])[0],
+            stream(source(x)),
+        )
     y = mixed([x, other])[1]
     y.square().sum().backward()
     assert all(p.grad is None for module in frozen for p in module.parameters())

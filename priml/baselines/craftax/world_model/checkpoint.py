@@ -4,7 +4,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 
-from configgle import traverse
 from configgle.cli_override import apply_overrides
 from configgle.launch import resolve_config
 
@@ -12,8 +11,6 @@ import torch
 
 from priml.baselines.craftax.world_model.experiments import WorldModelLoop
 from priml.baselines.craftax.world_model.model import WorldModel
-from priml.model.attention.flash4 import Flash4Varlen
-from priml.model.attention.kernel import SdpaVarlen
 
 
 def build_world_model(
@@ -22,9 +19,6 @@ def build_world_model(
     overrides: Sequence[str] = (),
 ) -> tuple[WorldModel, WorldModelLoop.Config]:
     """Build an experiment's world model, initialized from the global generator.
-
-    Every FlashAttention 4 kernel is built as ``SdpaVarlen``: a kernel holds no
-    weights, and FA4 runs only on Linux CUDA, so the model builds anywhere.
 
     Args:
       experiment: Dotted path of the experiment factory: a
@@ -47,8 +41,6 @@ def build_world_model(
         WorldModel.Config,
     ):
         raise TypeError(f"{experiment} does not train a WorldModel.")
-    for match in traverse(config.step.model, Flash4Varlen.Config):
-        match.replace(SdpaVarlen.Config())
     return config.step.model.make(), config
 
 

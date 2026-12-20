@@ -11,15 +11,19 @@ import logging
 import os
 import sys
 
+from huggingface_hub import errors
 from torch import nn
 from treekle import ReadError, json_loads
 
+import httpx
 import pytest
 import torch
 
 from priml import hub
 from priml.hub import (
     get_cache_dir,
+    hf_auxiliary_files,
+    hf_checkpoint_file,
     load_hf_checkpoint,
     load_local_state_dict,
     load_transformers_model,
@@ -462,6 +466,46 @@ def test_load_hf_checkpoint_defaults_to_no_remote_code(
     load_hf_checkpoint("org/tiny", dtype=None)
 
     assert load.call_args.kwargs["trust_remote_code"] is False
+
+
+def test_hf_checkpoint_file_reads_a_local_directory_in_place(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(hub, "hf_hub_download", Mock(side_effect=AssertionError))
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "vocab.json").write_text("{}")
+    assert hf_checkpoint_file(tmp_path, "vocab.json") == tmp_path / "vocab.json"
+    assert hf_checkpoint_file(str(tmp_path), "merges.txt") is None
+
+
+def test_hf_checkpoint_file_fetches_a_repo_and_maps_a_missing_entry_to_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "vocab.json").write_text("{}")
+    monkeypatch.setattr(hub, "hf_hub_download", _FakeHubDownload(tmp_path))
+    assert hf_checkpoint_file("org/tiny", "vocab.json") == tmp_path / "vocab.json"
+    assert hf_checkpoint_file("org/tiny", "merges.txt") is None
+
+
+def test_hf_checkpoint_file_raises_any_other_hub_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(hub, "hf_hub_download", Mock(side_effect=ConnectionError))
+    with pytest.raises(ConnectionError):
+        hf_checkpoint_file("org/tiny", "vocab.json")
+
+
+def test_hf_auxiliary_files_keep_the_named_order_and_skip_the_absent(
+    tmp_path: Path,
+) -> None:
+    for name in ("config.json", "vocab.json", "tokenizer.json"):
+        (tmp_path / name).write_text(name)
+    assert hf_auxiliary_files(
+        tmp_path,
+        ["vocab.json", "merges.txt", "tokenizer.json"],
+    ) == [tmp_path / "vocab.json", tmp_path / "tokenizer.json"]
 
 
 def test_save_hf_checkpoint_round_trips_locally(tmp_path: Path) -> None:
@@ -954,6 +998,23 @@ def test_load_transformers_model_fallback_keeps_caller_options() -> None:
             "low_cpu_mem_usage": True,
         },
     ]
+
+
+class _FakeHubDownload:
+    """``hf_hub_download`` serving a repo from a directory; a missing file is a 404."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def __call__(self, repo_id: str, filename: str) -> str:
+        path = self.root / filename
+        if not path.exists():
+            url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
+            raise errors.RemoteEntryNotFoundError(
+                f"{filename} is not in {repo_id}.",
+                response=httpx.Response(404, request=httpx.Request("GET", url)),
+            )
+        return str(path)
 
 
 if __name__ == "__main__":

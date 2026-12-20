@@ -26,7 +26,8 @@ from priml.train.activation import (
     DefaultActivationStorage,
     SelectiveActivationCheckpointing,
 )
-from priml.train.checkpointer import Checkpointer
+from priml.train.checkpointer import Checkpointer, MultiCheckpointer
+from priml.train.hf_export import HfExport
 from priml.train.parallelism import FullySharded, NoParallel
 from priml.train.train_loop import TrainLoop
 
@@ -139,7 +140,6 @@ def exp000() -> TMaxTrainLoop.Config:
     )
     config.step.head_chunk_size = 2_048
     config.step.fp32_head = True
-    config.step.export_dir = "/export"
     # Keep fresh 4B rollouts separate from the published 9B fixture.
     live_data = LiveTMaxRolloutData.Config()
     live_data.working_dir = "/rollouts"
@@ -147,11 +147,14 @@ def exp000() -> TMaxTrainLoop.Config:
     # One epoch is 128,000 / (8 prompts * 32 samples) = 500 updates.
     config.max_epochs = 1
     config.step.train_budget_steps = 500
-    checkpointer = config.checkpointer
-    assert isinstance(checkpointer, Checkpointer.Config)
-    checkpointer.save_every = 10
-    checkpointer.keep_last_n = 3
-    checkpointer.keep_every = 50
+    # Resumable state every 10 updates; the trained policy in Hugging Face
+    # format, once, at the end.
+    state = Checkpointer.Config()
+    state.save_every = 10
+    state.keep_last_n = 3
+    state.keep_every = 50
+    multi = config.checkpointer = MultiCheckpointer.Config()
+    multi.parts = [state, HfExport.Config()]
     config.num_steps_eval = 0
     config.eval_every_epoch = False
     config.runtime = MultiProcess.Config(process_group_timeout_sec=72_000)
@@ -190,7 +193,6 @@ def exp_smoke() -> TMaxTrainLoop.Config:
     config.dataset.mask_tool_use = False
     config.max_steps = config.step.train_budget_steps = 1
     config.checkpointer = None
-    config.step.export_dir = None
     return config
 
 

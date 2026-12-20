@@ -27,7 +27,7 @@ from priml.model.norm import (
     QwenRMSNorm,
     RMSNorm,
 )
-from priml.testing.bfb import assert_bfb_against_golden
+from priml.testing.bfb import assert_bfb_against_golden, fill_parameters
 from priml.testing.golden import assert_pprint_golden
 
 
@@ -112,6 +112,61 @@ def test_qwen_norm_rejects_an_incorrect_normalized_width(affine: bool) -> None:
     config.elementwise_affine = affine
     with pytest.raises(RuntimeError, match="normalized_shape"):
         config.make()(torch.ones(2, 3, 7))
+
+
+def test_qwen_rms_norm_matches_the_formula_in_float32() -> None:
+    eps = 0.1
+    norm = QwenRMSNorm.Config(5, elementwise_affine=True, eps=eps).make()
+    fill_parameters(norm)
+    assert isinstance(norm.weight, nn.Parameter)
+    x = torch.randn(2, 3, 5, generator=torch.Generator().manual_seed(4))
+    x64 = x.double()
+    expected = (
+        norm.weight.double() * x64 / (x64.square().mean(-1, keepdim=True) + eps) ** 0.5
+    )
+    # A float32 module against a float64 identity: float32's default tolerances.
+    torch.testing.assert_close(norm(x), expected.float())
+
+
+def test_qwen_rms_norm_rounds_to_the_input_dtype_before_the_weight() -> None:
+    norm = QwenRMSNorm.Config(5, elementwise_affine=True).make()
+    x = torch.randn(2, 3, 5, generator=torch.Generator().manual_seed(5))
+    out = norm(x.bfloat16())
+    # The weight is one, so the output is the bf16-rounded normalized input.
+    assert out.dtype == torch.float32
+    assert torch.equal(out, out.bfloat16().float())
+    x64 = x.bfloat16().double()
+    expected = x64 / (x64.square().mean(-1, keepdim=True) + 1e-6) ** 0.5
+    # bf16 output against a float64 identity: bf16's default tolerances.
+    torch.testing.assert_close(out.bfloat16(), expected.bfloat16())
+
+
+@pytest.mark.parametrize("affine", [False, True])
+def test_rmsnorm_returns_its_inputs_dtype_from_a_float32_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    affine: bool,
+) -> None:
+    """CUDA autocast's rms_norm returns float32 for a bfloat16 input (torch 2.15).
+
+    CPU autocast keeps the input's dtype, so the kernel stands in for CUDA's.
+    """
+    kernel = torch.nn.functional.rms_norm
+
+    def float32_kernel(
+        x: torch.Tensor,
+        shape: tuple[int, ...],
+        weight: torch.Tensor | None,
+        eps: float | None,
+    ) -> torch.Tensor:
+        return kernel(x.float(), shape, weight, eps)
+
+    monkeypatch.setattr(torch.nn.functional, "rms_norm", float32_kernel)
+    norm = RMSNorm.Config(3, elementwise_affine=affine).make()
+    x = torch.arange(2 * 3, dtype=torch.bfloat16).reshape(2, 3) / 5 - 0.5
+    out = norm(x)
+    assert out.dtype == torch.bfloat16
+    assert torch.equal(out, kernel(x.float(), (3,), norm.weight, 1e-6).bfloat16())
 
 
 def test_layernorm():

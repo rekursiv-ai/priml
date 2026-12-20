@@ -24,6 +24,7 @@ from priml.math.custom_types import TensorFn
 from priml.model.custom_types import (
     ChannelsIn,
     ChannelsOut,
+    Compiler,
     DenseLinearProjection,
     DepthIndex,
     HasResetParameters,
@@ -35,7 +36,7 @@ from priml.model.linear import Linear
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from torch.distributed.device_mesh import DeviceMesh
 
@@ -272,6 +273,10 @@ class SwiGLU(nn.Module):
         shard: ShardStyle | None = None
         """Tensor-parallel shard style over the mesh tp dim; ``None`` replicates."""
 
+        compiler: Compiler | None = None
+        """Compiles the activation between the projections into one kernel; None
+        runs its operations apart."""
+
         @override
         def finalize(self) -> Self:
             if self.channels_in == -1:
@@ -325,6 +330,9 @@ class SwiGLU(nn.Module):
         self.channels_hidden = c_h
         self.split_gate_projection = config.split_gate_projection
         self.shard = config.shard
+        self._activate: Callable[[SwiGLU, Tensor | None, Tensor], Tensor] = (
+            _activate if config.compiler is None else config.compiler(_activate)
+        )
 
         self.up_proj: DenseLinearProjection = (
             config.up_proj
@@ -371,20 +379,14 @@ class SwiGLU(nn.Module):
     @override
     def forward(self, x: Tensor, **kwargs: object) -> Tensor:
         del kwargs
-        if self.gate:
-            if self.split_gate_projection:
-                gate, x = self._split_gate_projection(x)
-            else:
-                gate, x = self.up_proj(x).chunk(2, dim=-1)
-            if self.norm is None:
-                x = self.act(gate) * x
-            else:
-                # Factor silu(g) = sigmoid(g)*g and relu_squared(g) = relu(g)*g
-                # so identity normalization recovers the unnormalized branch.
-                x = self.act(gate) * self.norm(gate * x)
-        else:
+        gate: Tensor | None = None
+        if not self.gate:
             x = self.up_proj(x)
-            x = self.act(x) if self.norm is None else self.act(x) * self.norm(x)
+        elif self.split_gate_projection:
+            gate, x = self._split_gate_projection(x)
+        else:
+            gate, x = self.up_proj(x).chunk(2, dim=-1)
+        x = self._activate(self, gate, x)
         if self.middle is not None:
             x = self.middle(x)
         return self.down_proj(x)
@@ -430,6 +432,16 @@ class SwiGLU(nn.Module):
             gate = gate + b[:c]
             up = up + b[c:]
         return gate, up
+
+
+def _activate(ffn: SwiGLU, gate: Tensor | None, x: Tensor) -> Tensor:
+    if gate is None:
+        return ffn.act(x) if ffn.norm is None else ffn.act(x) * ffn.norm(x)
+    if ffn.norm is None:
+        return ffn.act(gate) * x
+    # Factor silu(g) = sigmoid(g)*g and relu_squared(g) = relu(g)*g so identity
+    # normalization recovers the unnormalized branch.
+    return ffn.act(gate) * ffn.norm(gate * x)
 
 
 class SwiGLUReluSquared(SwiGLU):

@@ -63,7 +63,7 @@ from priml.model.custom_types import (
     ForwardOutput,
     HasResetParameters,
     MixFn,
-    TensorModule,
+    MultiTensorModule,
 )
 from priml.model.embedding import Embedding
 from priml.model.grid_embedding import GridEmbedding, PredictionFeedback
@@ -224,7 +224,7 @@ class GridSolver(nn.Module):
         embedding: GridConfig = field(default_factory=GridEmbedding.Config)
         """Input embedding: tokens plus whatever additive channels apply."""
 
-        block: Makeable[TensorModule] = field(
+        block: Makeable[MultiTensorModule] = field(
             default_factory=lambda: TransformerBlock.Config(prenorm=False),
         )
         """Token-mixing block, repeated ``num_layers`` times.
@@ -693,12 +693,14 @@ class GridSolver(nn.Module):
         return self.reasoning(z, cos_sin=cos_sin)
 
 
-def _checkpointed_blocks(config: GridSolver.Config) -> list[Makeable[TensorModule]]:
+def _checkpointed_blocks(
+    config: GridSolver.Config,
+) -> list[Makeable[MultiTensorModule]]:
     """Copy the block config per layer, checkpointing an evenly spaced subset."""
     fraction = config.block_checkpoint_fraction
     count = math.ceil(config.num_layers * fraction) if fraction > 0 else 0
     chosen = {math.floor((i + 1) * config.num_layers / count) - 1 for i in range(count)}
-    blocks: list[Makeable[TensorModule]] = []
+    blocks: list[Makeable[MultiTensorModule]] = []
     for layer in range(config.num_layers):
         block = copy.deepcopy(config.block)
         if layer in chosen:
@@ -814,7 +816,7 @@ class SingleLatentGridSolver(GridSolver):
         )
         """Halt readout with the source one-logit initialization recipe."""
 
-        block: Makeable[TensorModule] = field(default_factory=_single_latent_block)
+        block: Makeable[MultiTensorModule] = field(default_factory=_single_latent_block)
         """Repeated post-norm token-mixing block and depthwise convolution."""
 
         prefix: PrefixConfig | None = field(default_factory=ComposedSparsePrefix.Config)

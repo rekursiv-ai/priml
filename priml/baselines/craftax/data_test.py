@@ -8,6 +8,7 @@ import itertools
 
 import numpy as np
 import pytest
+import torch.distributed as dist
 
 from priml.baselines.craftax.data import CraftaxRollouts
 from priml.baselines.craftax.evaluation import Played
@@ -75,6 +76,26 @@ def test_an_eval_is_one_fresh_evaluation_played_and_closed() -> None:
     assert batches[0]["played"] is step.made[0].played
     assert batches[0]["metric_only"] is True
     assert step.made[0].closed
+
+
+def test_a_rank_past_zero_plays_no_evaluation_and_yields_one_empty_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every replica holds rank 0's weights, so rank 0's evaluation is every rank's.
+
+    The others yield one batch of no weight, so each rank draws as many batches
+    as rank 0, and the loop's per-batch collectives pair up.
+    """
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda: 1)
+    rollouts = CraftaxRollouts.Config().make()
+    step = _Step()
+    rollouts.bind_step(cast(TrainStepProtocol, step))
+
+    assert list(rollouts.eval_dataloader()) == [{"valid_count": 0, "metric_only": True}]
+    assert step.made == []
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    assert len(list(rollouts.eval_dataloader())) == len(step.made) == 1
 
 
 def test_evaluation_without_a_bound_step_fails_loudly() -> None:

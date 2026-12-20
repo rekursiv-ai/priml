@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast, override
 
@@ -36,7 +37,7 @@ from priml.baselines.tmax.train_step import (
     tiny_qwen35_config,
 )
 from priml.model.attention.gated_attention import GatedAttention
-from priml.model.attention.kernel import SdpaFused, SdpaNaive
+from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.model.norm import RMSNorm
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
@@ -44,14 +45,17 @@ from priml.model.transformer.qwen3_5 import Qwen35
 from priml.model.transformer.qwen3_5_weights import export_hf_state_dict
 from priml.testing.bfb import assert_bfb_against_golden
 from priml.testing.qwen3_5 import hf_config, native_qwen35_config
-from priml.train import parallelism
+from priml.train import hf_export, parallelism
 from priml.train.grad_clip import GlobalNormClip
+from priml.train.hf_export import HfExport
 from priml.train.parallelism import FullySharded, NoParallel
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from priml.train.custom_types import TrainStepOutput
 
 
@@ -286,7 +290,7 @@ def test_the_cluster_recipe_fuses_full_attention() -> None:
         and isinstance(block.attn, GatedAttention.Config)
     ]
     assert kernels, "the fixture must carry a full-attention block"
-    assert all(isinstance(kernel, SdpaFused.Config) for kernel in kernels)
+    assert all(isinstance(kernel, Sdpa.Config) for kernel in kernels)
 
 
 def test_a_tied_embedding_scores_through_the_tied_head() -> None:
@@ -308,7 +312,7 @@ def test_the_released_4b_recipe_is_tied_scored_and_fused() -> None:
         and isinstance(block.attn, GatedAttention.Config)
     ]
     assert len(kernels) == 8
-    assert all(isinstance(kernel, SdpaFused.Config) for kernel in kernels)
+    assert all(isinstance(kernel, Sdpa.Config) for kernel in kernels)
     for block in config.block:
         assert isinstance(block, TransformerBlock.Config)
         assert isinstance(block.ffn, SwiGLU.Config)
@@ -350,7 +354,7 @@ def test_a_staged_checkpoint_scores_on_the_fused_kernel(tmp_path: Path) -> None:
         if isinstance(module, GatedAttention)
     ]
     assert kernels, "the fixture must build a full-attention block"
-    assert all(isinstance(kernel, SdpaFused) for kernel in kernels)
+    assert all(isinstance(kernel, Sdpa) for kernel in kernels)
 
 
 def test_divergence_threshold_must_be_positive() -> None:
@@ -498,7 +502,7 @@ def test_export_round_trips_the_trained_weights(
     parameter = next(step.model.parameters())
     with torch.no_grad():
         parameter.add_(1.0)
-    step.export_checkpoint(tmp_path / "export")
+    _export(step, tmp_path / "export")
 
     reloaded = Qwen35.load(tmp_path / "export")
     for name, value in step.model.state_dict().items():
@@ -527,8 +531,31 @@ def test_export_round_trips_the_trained_weights(
 def test_export_needs_the_staged_source(tmp_path: Path) -> None:
     """A checkpoint-free smoke model has no config or tokenizer to carry."""
     step = _step()
+    assert step.hf_source is None
     with pytest.raises(ValueError, match="model_path"):
-        step.export_checkpoint(tmp_path / "export")
+        step.hf_config()
+    with pytest.raises(ValueError, match="source checkpoint"):
+        _export(step, tmp_path / "export")
+
+
+def _export(step: TMaxDPPOTrainStep, directory: Path) -> None:
+    """Write ``step`` with the default export, as the end of training would."""
+    export = HfExport.Config()
+    export.working_dir = directory
+    export.make().save(_Loop(step=step), step.global_step)
+
+
+@dataclass(slots=True, kw_only=True)
+class _Loop:
+    """A checkpointable training loop as the export reads it: its train step."""
+
+    step: TMaxDPPOTrainStep
+
+    def state_dict(self) -> dict[str, object]:
+        return {}
+
+    def load_state_dict(self, state_dict: Mapping[str, object]) -> None:
+        del state_dict
 
 
 def _staged_step(tmp_path: Path) -> TMaxDPPOTrainStep:
@@ -545,8 +572,8 @@ def test_export_writes_only_on_rank_zero(
 ) -> None:
     """Every rank gathers the policy; only rank zero writes the directory."""
     step = _staged_step(tmp_path)
-    monkeypatch.setattr(train_step, "is_rank_zero", lambda: False)
-    assert step.export_checkpoint(tmp_path / "export") is None
+    monkeypatch.setattr(hf_export, "is_rank_zero", lambda: False)
+    _export(step, tmp_path / "export")
     assert not (tmp_path / "export").exists()
 
 
@@ -555,7 +582,7 @@ def test_export_refuses_a_wrapper_without_a_text_config(tmp_path: Path) -> None:
     assert step._checkpoint_metadata is not None
     step._checkpoint_metadata["text_config"] = "not a mapping"
     with pytest.raises(TypeError, match="no text_config"):
-        step.export_checkpoint(tmp_path / "export")
+        _export(step, tmp_path / "export")
 
 
 @pytest.mark.parametrize(
@@ -624,7 +651,7 @@ def test_export_derives_the_text_only_config(
     step._checkpoint_metadata["architectures"] = ["Qwen3_5ForConditionalGeneration"]
     step._checkpoint_metadata["model_type"] = "qwen3_5"
     step._checkpoint_metadata["tie_word_embeddings"] = False
-    step.export_checkpoint(tmp_path / "export")
+    _export(step, tmp_path / "export")
 
     written = json_loads(
         (tmp_path / "export" / "config.json").read_text(encoding="utf-8"),
@@ -719,31 +746,6 @@ def test_a_staged_checkpoint_does_not_patch_its_head(tmp_path: Path) -> None:
         staged_logits = staged_model(tokens, positions=positions)
     assert staged_logits.dtype == torch.bfloat16
     assert "forward" not in vars(staged_model.proj_out)
-
-
-def test_on_epoch_end_exports_the_configured_directory(tmp_path: Path) -> None:
-    """Export trained weights to the configured directory at epoch end."""
-    source = _staged_tiny_checkpoint(tmp_path / "source")
-    config = TMaxDPPOTrainStep.Config()
-    config.model_path = source
-    config.export_dir = tmp_path / "export"
-    config.parallelism = NoParallel.Config(device="cpu")
-    config.dtype_autocast = None
-    step = config.make()
-    assert not (tmp_path / "export").exists()
-    step.on_epoch_end()
-    assert (tmp_path / "export" / "model.safetensors").is_file()
-
-
-def test_on_epoch_end_is_a_pure_flush_by_default() -> None:
-    """No export configured: the hook must neither write nor raise.
-
-    The smoke model is checkpoint-free, so a default export_dir would
-    make every epoch boundary fail loudly here.
-    """
-    step = _step()
-    assert step.config.export_dir is None
-    step.on_epoch_end()
 
 
 def test_eval_loss_is_a_detached_diagnostic() -> None:

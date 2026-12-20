@@ -57,7 +57,8 @@ CasmiRun(
         │   │   │   │   │       ),
         │   │   │   │   │       init_weight=priml.model.init.kaiming_uniform,
         │   │   │   │   │       depth_index=(),
-        │   │   │   │   │       attn_kernel=SdpaFused.Config()
+        │   │   │   │   │       attn_kernel=Sdpa.Config(),
+        │   │   │   │   │       compiler=None
         │   │   │   │   │   ),
         │   │   │   │   │   drop=Dropout.Config(
         │   │   │   │   │       channels_in=128,
@@ -114,7 +115,8 @@ CasmiRun(
         │   │   │   │   │   │           linear_fn=<built-in function linear>,
         │   │   │   │   │   │           shard=None
         │   │   │   │   │   │       ),
-        │   │   │   │   │   │       shard=None
+        │   │   │   │   │   │       shard=None,
+        │   │   │   │   │   │       compiler=None
         │   │   │   │   │   │   ),
         │   │   │   │   │   │   Dropout.Config(
         │   │   │   │   │   │       channels_in=128,
@@ -144,7 +146,8 @@ CasmiRun(
         │   │   │   │   ),
         │   │   │   │   prenorm=True,
         │   │   │   │   checkpoint=False,
-        │   │   │   │   depth_index=()
+        │   │   │   │   depth_index=(),
+        │   │   │   │   compiler=None
         │   │   │   ),
         │   │   │   mz_emb=SinEmb.Config(channels_out=128, lo=-2.0, hi=3.3, power=1.0),
         │   │   │   nl_emb=SinEmb.Config(channels_out=128, lo=-2.0, hi=3.3, power=1.0),
@@ -249,7 +252,8 @@ CasmiRun(
         │   │   │           linear_fn=<built-in function linear>,
         │   │   │           shard=None
         │   │   │       ),
-        │   │   │       shard=None
+        │   │   │       shard=None,
+        │   │   │       compiler=None
         │   │   │   ),
         │   │   │   head_elements=SwiGLU.Config(
         │   │   │       channels_in=256,
@@ -290,7 +294,8 @@ CasmiRun(
         │   │   │           linear_fn=<built-in function linear>,
         │   │   │           shard=None
         │   │   │       ),
-        │   │   │       shard=None
+        │   │   │       shard=None,
+        │   │   │       compiler=None
         │   │   │   )
         │   │   ),
         │   │   optimizer=PartialConfig(
@@ -345,19 +350,27 @@ CasmiRun(
         │               working_dir=PosixPath('/opt/scratch/datasets/casmi2026/native-chemistry/main')
         │           )
         │       )},
-        │   checkpointer=Checkpointer.Config(
+        │   checkpointer=MultiCheckpointer.Config(
+        │       parts=[
+        │           Checkpointer.Config(
+        │               base_dir=PosixPath('/opt/scratch/runs/casmi2026-training/train_exp000'),
+        │               working_dir=PosixPath('/opt/scratch/runs/casmi2026-training/train_exp000/checkpoints'),
+        │               filename='step_{step:08d}.pt',
+        │               save_every=1_000,
+        │               keep_last_n=-1,
+        │               keep_every=0,
+        │               storer=SyncLocalStateDictStorer.Config(),
+        │               resume=False,
+        │               resume_step=-1,
+        │               allow_checkpoint_overwrite=False,
+        │               best_metric='',
+        │               best_mode='max'
+        │           ),
+        │           FpnetExport.Config()
+        │       ],
+        │       allow_multiple_resumes=False,
         │       base_dir=PosixPath('/opt/scratch/runs/casmi2026-training/train_exp000'),
-        │       working_dir=PosixPath('/opt/scratch/runs/casmi2026-training/train_exp000/checkpoints'),
-        │       filename='step_{step:08d}.pt',
-        │       save_every=1_000,
-        │       keep_last_n=-1,
-        │       keep_every=0,
-        │       storer=SyncLocalStateDictStorer.Config(),
-        │       resume=False,
-        │       resume_step=-1,
-        │       allow_checkpoint_overwrite=False,
-        │       best_metric='',
-        │       best_mode='max'
+        │       working_dir=PosixPath('/opt/scratch/runs/casmi2026-training/train_exp000')
         │   ),
         │   profiler=None,
         │   phase_timer=PhaseTimer.Config(
@@ -406,6 +419,5 @@ CasmiRun(
             receipt_path=PosixPath('/opt/scratch/runs/casmi2026-training/train_exp000/budget.json')
         ),
         preparation=None,
-        export=FpnetExport.Config(),
         protected=[]
     )

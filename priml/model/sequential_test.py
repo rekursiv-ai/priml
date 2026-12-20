@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final, Self, override
+from typing import Final, Self, cast, override
 
 from configgle import Fig
 from torch import Tensor, nn
@@ -367,6 +367,32 @@ def test_a_projection_stack_traces_and_follows_its_input_device(nested: bool) ->
     module = config.make()
     image = torch.randn(2, 3, 12, 20, requires_grad=True)
     assert cost(config, image).params == sum(p.numel() for p in module.parameters())
+
+
+def test_elements_send_messages_down_the_bus_and_the_end_adds_the_residual() -> None:
+    """Each element's messages reach the next; the residual left at the end is added.
+
+    A prenorm block defers its last skip as ``residual``; a postnorm one consumes
+    it and sends ``None``, so the block after it is not handed it twice.
+    """
+    model = Sequential.Config(
+        elements=[
+            TransformerBlock.Config(
+                channels_in=6,
+                attn=Attention.Config(num_heads=2),
+                prenorm=prenorm,
+            )
+            for prenorm in (True, False, True)
+        ],
+    ).make()
+    x = torch.randn(2, 3, 6)
+    first, second, third = (cast(TransformerBlock, block) for block in model)
+    y, messages = first(x)
+    y, messages = second(y, **messages)
+    y, messages = third(y, **messages)
+    residual = messages["residual"]
+    assert isinstance(residual, Tensor)
+    assert torch.equal(model(x), y + residual)
 
 
 if __name__ == "__main__":

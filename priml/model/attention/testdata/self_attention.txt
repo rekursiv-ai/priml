@@ -17,5 +17,6 @@ Attention.Config(
         proj_out=None,
         init_weight=priml.model.init.kaiming_uniform,
         depth_index=(),
-        attn_kernel=SdpaFused.Config()
+        attn_kernel=Sdpa.Config(),
+        compiler=None
     )

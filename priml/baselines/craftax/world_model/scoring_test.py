@@ -1,4 +1,4 @@
-"""Check that a trained model scores on the kernels and autocast it trained under."""
+"""Check that a trained model scores under the autocast it trained under."""
 
 from contextlib import nullcontext
 from pathlib import Path
@@ -10,62 +10,34 @@ import torch
 
 from priml.baselines.craftax.world_model.attention import VarlenAttention
 from priml.baselines.craftax.world_model.checkpoint import model_state
-from priml.baselines.craftax.world_model.checkpoint_test import smoke_on_flash4
 from priml.baselines.craftax.world_model.experiments import WorldModelLoop, exp_smoke
 from priml.baselines.craftax.world_model.model import WorldModel
-from priml.baselines.craftax.world_model.scoring import (
-    _declared_model,
-    autocast,
-    load_trained,
-)
-from priml.model.attention import flash4
-from priml.model.attention.flash4 import Flash4UnavailableError, Flash4Varlen
-from priml.model.attention.kernel import SdpaVarlen
+from priml.baselines.craftax.world_model.scoring import autocast, load_trained
+from priml.model.attention.kernel import Sdpa
 
 
 _HERE = "priml.baselines.craftax.world_model.scoring_test"
 
 
-def test_off_cuda_a_flash4_experiment_scores_in_float32_on_sdpa(tmp_path: Path) -> None:
+def test_off_cuda_a_bfloat16_experiment_scores_in_float32(tmp_path: Path) -> None:
     checkpoint = _saved(tmp_path)
     model, config = load_trained(
-        f"{_HERE}.smoke_on_flash4_in_bfloat16",
+        f"{_HERE}.smoke_in_bfloat16",
         checkpoint,
         overrides=["dataset.sampler_seed=3"],
         device=torch.device("cpu"),
     )
     assert config.dataset.sampler_seed == 3
     assert not model.training
-    assert _kernels(model) == {SdpaVarlen}
+    assert _kernels(model) == {Sdpa}
     assert {p.dtype for p in model.parameters()} == {torch.float32}
     assert config.step.dtype_autocast == torch.bfloat16
     assert isinstance(autocast(config, torch.device("cpu")), nullcontext)
 
 
-def test_the_declared_model_keeps_the_experiments_flash4_kernels(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # FA4's import and device check stand aside: building a kernel holds no
-    # weights, so the CUDA path's model builds and loads on the CPU.
-    monkeypatch.setattr(flash4, "_interface", lambda: None)
-    checkpoint = _saved(tmp_path)
-    model, config = _declared_model(
-        f"{_HERE}.smoke_on_flash4_in_bfloat16",
-        checkpoint,
-        overrides=["dataset.sampler_seed=3"],
-    )
-    assert config.dataset.sampler_seed == 3
-    assert not model.training
-    assert _kernels(model) == {Flash4Varlen}
-    saved = model_state(checkpoint)
-    for name, tensor in model.state_dict().items():
-        assert torch.equal(tensor, cast(torch.Tensor, saved[name])), name
-
-
 @pytest.mark.filterwarnings("ignore:CUDA is not available:UserWarning")
 def test_on_cuda_the_experiments_autocast_is_entered() -> None:
-    config = smoke_on_flash4_in_bfloat16()
+    config = smoke_in_bfloat16()
     assert torch.is_autocast_cache_enabled()
     assert not config.step.autocast_cache_enabled
     with autocast(config, torch.device("cuda")):
@@ -81,18 +53,10 @@ def test_an_experiment_without_autocast_scores_without_it() -> None:
     assert isinstance(autocast(config, torch.device("cuda")), nullcontext)
 
 
-@pytest.mark.filterwarnings("ignore:.*deprecated:DeprecationWarning")
-@pytest.mark.gpu_flash_attention
 @pytest.mark.gpu_torch_cuda
-def test_on_cuda_the_experiments_flash4_kernels_and_autocast_are_kept(
-    tmp_path: Path,
-) -> None:
+def test_on_cuda_the_model_loads_once_and_scores_under_autocast(tmp_path: Path) -> None:
     if not torch.cuda.is_available():
-        pytest.skip("Keeping FlashAttention 4 needs a CUDA device.")
-    try:
-        Flash4Varlen.Config().make()
-    except Flash4UnavailableError as error:
-        pytest.skip(str(error))
+        pytest.skip("Scoring on CUDA needs a CUDA device.")
     checkpoint = _saved(tmp_path)
     device = torch.device("cuda")
     with patch.object(
@@ -102,12 +66,12 @@ def test_on_cuda_the_experiments_flash4_kernels_and_autocast_are_kept(
         side_effect=WorldModel.reset_parameters,
     ) as initialized:
         model, config = load_trained(
-            f"{_HERE}.smoke_on_flash4_in_bfloat16",
+            f"{_HERE}.smoke_in_bfloat16",
             checkpoint,
             device=device,
         )
     assert initialized.call_count == 1
-    assert _kernels(model) == {Flash4Varlen}
+    assert _kernels(model) == {Sdpa}
     assert {p.device.type for p in model.parameters()} == {"cuda"}
     saved = model_state(checkpoint)
     for name, tensor in model.state_dict().items():
@@ -117,9 +81,9 @@ def test_on_cuda_the_experiments_flash4_kernels_and_autocast_are_kept(
         assert torch.is_autocast_enabled("cuda")
 
 
-def smoke_on_flash4_in_bfloat16() -> WorldModelLoop.Config:
-    """Return exp_smoke on FlashAttention 4 under bfloat16 autocast, as GPU runs train."""
-    config = smoke_on_flash4()
+def smoke_in_bfloat16() -> WorldModelLoop.Config:
+    """Return exp_smoke under bfloat16 autocast, as GPU runs train."""
+    config = exp_smoke()
     config.step.dtype_autocast = torch.bfloat16
     return config
 

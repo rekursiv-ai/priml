@@ -36,6 +36,7 @@ from torch.fx.immutable_collections import immutable_dict
 from torch.overrides import TorchFunctionMode
 from torch.utils._pytree import tree_leaves, tree_map
 
+import pytest
 import torch
 
 from priml.cost import location, mixed_devices
@@ -156,8 +157,13 @@ def fake_accelerator(subject: str) -> Generator[torch.device]:
     """Make ``cuda`` a device that holds no data, for the code inside.
 
     Inside, ``.cuda()``, ``.to("cuda")`` and ``device="cuda"`` give tensors
-    that carry the accelerator as their device and nothing else, on any host;
-    every other tensor is a host tensor, and work on host tensors alone runs
+    that carry the accelerator as their device and nothing else, on any host
+    whose torch is built with CUDA, with a GPU or without. Where torch is built
+    without it (every macOS build), factories with ``device="cuda"`` still work,
+    but ``.cuda()`` and ``.to("cuda")`` are refused by torch's bindings, and the
+    calling test skips there: routing them through dispatch would make fake
+    ``cuda`` parameters, whose autograd needs CUDA's device guard. Every other
+    tensor is a host tensor, and work on host tensors alone runs
     for real, so a module built inside holds real weights and host values can
     be read. Combining the two raises, as on a real accelerator. Call the code
     under test as training calls it, with no default device set.
@@ -226,6 +232,16 @@ def fake_accelerator(subject: str) -> Generator[torch.device]:
                 "differentiates, which needs a real device.",
                 operation="torch.autograd",
             ) from error
+        except RuntimeError as error:
+            # Torch's bindings refuse to move to ``cuda`` before any mode sees the call.
+            if torch.backends.cuda.is_built() or (
+                "PyTorch is not linked with support for cuda devices" not in str(error)
+            ):
+                raise
+            pytest.skip(
+                "torch built without CUDA: the fake accelerator needs CUDA's "
+                "autograd device guard; runs on Linux",
+            )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

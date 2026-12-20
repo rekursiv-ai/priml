@@ -12,16 +12,17 @@ from torch.distributed.tensor import DTensor
 
 import torch
 
-from priml.model.attention.kernel import SdpaFused
+from priml.model.attention.kernel import Sdpa
 from priml.model.attention.kvcache import KVCache
 from priml.model.attention.rope import RoPE
-from priml.model.attention.window import causal_chunk_mask, window_mask
 from priml.model.custom_types import (
     AttentionKernel,
     ChannelsIn,
     ChannelsOut,
+    Compiler,
     DepthIndex,
     HasResetParameters,
+    KeyValueStore,
     LayerCache,
     LinearProjection,
     RotaryFactors,
@@ -360,12 +361,27 @@ class Attention(AttentionProjections):
     class Config(Makes["Attention"], AttentionProjections.Config, kw_only=False):
         _: KW_ONLY
 
-        attn_kernel: Makeable[AttentionKernel] = field(default_factory=SdpaFused.Config)
+        attn_kernel: Makeable[AttentionKernel] = field(default_factory=Sdpa.Config)
         """Attention kernel shared by all heads."""
+
+        compiler: Compiler | None = None
+        """Compiles what runs between the projection and the kernel (q/k norms,
+        rotation, cache write) into one function; None runs it eagerly. A cache
+        that counts in Python, as ``KVCache`` does, recompiles every step."""
 
     def __init__(self, config: Config) -> None:
         super().__init__(config)
         self.attn_kernel = config.attn_kernel.make()
+        self._prepare: Callable[
+            [
+                Attention,
+                Tensor | tuple[Tensor, Tensor, Tensor],
+                Tensor | None,
+                tuple[Tensor, Tensor] | None,
+                KeyValueStore | None,
+            ],
+            tuple[Tensor, Tensor, Tensor],
+        ] = _prepare if config.compiler is None else config.compiler(_prepare)
 
     def assert_tensor_parallel_compatible(self) -> None:
         """Reject the fused flash kernel when this block is sharded.
@@ -375,7 +391,7 @@ class Attention(AttentionProjections):
         error on sharded q/k/v. ``SdpaNaive`` decomposes into matmul/softmax,
         which DTensor supports.
         """
-        if isinstance(self.attn_kernel, SdpaFused) and isinstance(
+        if isinstance(self.attn_kernel, Sdpa) and isinstance(
             self.proj_qkv.weight,
             DTensor,
         ):
@@ -429,11 +445,10 @@ class Attention(AttentionProjections):
         window: int = -1,
         **kwargs: object,
     ) -> Tensor:
-        S = x.shape[-2]
-        kv_cache: KVCache | None = None
+        kv_cache: KeyValueStore | None = None
         if cache is not None:
             state = cache[self.depth_index]
-            assert isinstance(state, KVCache)
+            assert isinstance(state, KeyValueStore)
             kv_cache = state
 
         # proj_qkv: [..., S, C] -> [..., S, num_ensemble, channels_head].
@@ -452,66 +467,22 @@ class Attention(AttentionProjections):
                     "Attention to a memory takes no causal mask, window, rotary "
                     "embedding or cache.",
                 )
-            q = self.project_queries(x)
-            k, v = self.project_memory(memory)
+            heads: Tensor | tuple[Tensor, Tensor, Tensor] = (
+                self.project_queries(x),
+                *self.project_memory(memory),
+            )
         elif self.split_qkv_projection:
-            q, k, v = self.split_qkv(x)
+            heads = self.split_qkv(x)
         elif self.proj_qkv.weight.ndim == 2:
-            q, k, v = (
-                self.proj_qkv(x)
-                .reshape(
-                    *x.shape[:-1],
-                    self.num_heads + 2 * self.num_heads_kv,
-                    self.channels_head,
-                )
-                .split([self.num_heads, self.num_heads_kv, self.num_heads_kv], dim=-2)
+            heads = self.proj_qkv(x).reshape(
+                *x.shape[:-1],
+                self.num_heads + 2 * self.num_heads_kv,
+                self.channels_head,
             )
         else:
-            q, k, v = (
-                t.contiguous()
-                for t in self.proj_qkv(x).split(
-                    [self.num_heads, self.num_heads_kv, self.num_heads_kv],
-                    dim=-2,
-                )
-            )
+            heads = self.proj_qkv(x)
 
-        if self.norm_q is not None:
-            q = self.norm_q(q)
-        if self.norm_k is not None:
-            k = self.norm_k(k)
-
-        if cos_sin is not None:
-            cos, sin = cos_sin
-            q, k = self.rotate(q, k, cos, sin)
-        elif self.rope is not None:
-            if positions is None:
-                offset = kv_cache.seen if kv_cache is not None else 0
-                positions = torch.arange(offset, offset + S, device=x.device)
-            cos, sin = self.rope(positions)
-            q, k = self.rotate(q, k, cos, sin)
-
-        # The cache stores [..., H, S, D]; the kernels take [..., S, H, D].
-        q, k, v = (t.movedim(-3, -2) for t in (q, k, v))
-        if kv_cache is not None:
-            k, v = kv_cache.update(k, v)
-
-        if self.kv_groups > 1:
-            k = k.repeat_interleave(self.kv_groups, dim=-3)
-            v = v.repeat_interleave(self.kv_groups, dim=-3)
-        q, k, v = (t.movedim(-3, -2) for t in (q, k, v))
-
-        # A multi-token chunk decoded against a longer cache must stay causal within the
-        # chunk and honor ``window``; ``window_mask`` does both when finite, else
-        # ``causal_chunk_mask`` gives the causal fallback. A single-token chunk needs
-        # only ``window``, applied by the kernel's own fallback.
-        causal = self.causal if is_causal is None else is_causal
-        # A caller's mask keeps the flag, so the kernel folds causality into it.
-        flag = causal and (k.shape[-3] == S or attn_mask is not None)
-        if attn_mask is None and causal and S > 1:
-            attn_mask = window_mask(q, k, window=window)
-            if attn_mask is None:
-                attn_mask = causal_chunk_mask(q, k)
-
+        q, k, v = self._prepare(self, heads, positions, cos_sin, kv_cache)
         out = self.attn_kernel(
             q,
             k,
@@ -521,7 +492,7 @@ class Attention(AttentionProjections):
                 if dropout_p is None
                 else dropout_p
             ),
-            is_causal=flag,
+            is_causal=self.causal if is_causal is None else is_causal,
             attn_mask=attn_mask,
             window=window,
             **kwargs,
@@ -584,3 +555,51 @@ class Attention(AttentionProjections):
         kv = kv.reshape(*memory.shape[:-1], *w.shape[:-1])
         k, v = kv.split([self.num_heads_kv, self.num_heads_kv], dim=-2)
         return k, v
+
+
+# One projection is split here, not before: handed its three views, a compiler
+# writes keys and values to the cache in two kernels rather than one.
+def _prepare(
+    attn: Attention,
+    heads: Tensor | tuple[Tensor, Tensor, Tensor],
+    positions: Tensor | None,
+    cos_sin: tuple[Tensor, Tensor] | None,
+    kv_cache: KeyValueStore | None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Normalize and rotate queries and keys; store keys and values in the cache."""
+    q, k, v = (
+        heads.split([attn.num_heads, attn.num_heads_kv, attn.num_heads_kv], dim=-2)
+        if isinstance(heads, Tensor)
+        else heads
+    )
+    if attn.norm_q is not None:
+        q = attn.norm_q(q)
+    if attn.norm_k is not None:
+        k = attn.norm_k(k)
+    if cos_sin is not None:
+        cos, sin = cos_sin
+        q, k = attn.rotate(q, k, cos, sin)
+    elif attn.rope is not None:
+        if positions is None:
+            if kv_cache is None:
+                offset = 0
+            elif isinstance(kv_cache, KVCache):
+                offset = kv_cache.seen
+            else:
+                raise ValueError(
+                    "Only a dense KVCache counts positions; pass positions "
+                    "with any other cache.",
+                )
+            length = q.shape[-3]
+            positions = torch.arange(offset, offset + length, device=q.device)
+        cos, sin = attn.rope(positions)
+        q, k = attn.rotate(q, k, cos, sin)
+    # The cache stores [..., H, S, D]; the kernels take [..., S, H, D]. The kernel
+    # groups key heads and aligns causality and ``window`` to the end of the keys,
+    # so a cached chunk needs nothing built here.
+    if kv_cache is not None:
+        k, v = (
+            t.movedim(-3, -2)
+            for t in kv_cache.update(k.movedim(-3, -2), v.movedim(-3, -2))
+        )
+    return q, k, v

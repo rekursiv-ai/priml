@@ -17,7 +17,7 @@ from priml.model.attention.gated_attention import (
     _is_text_positions,
     _validate_cache_geometry,
 )
-from priml.model.attention.kernel import SdpaFused, SdpaNaive
+from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.model.attention.kvcache import KVCache
 from priml.model.attention.rope import RoPE, RoPEMixed
 from priml.model.norm import CenteredRMSNorm
@@ -305,9 +305,9 @@ def test_gated_attention_window_restricts_attention() -> None:
     assert not torch.equal(windowed, full)
 
 
-@pytest.mark.parametrize("kernel_config", [SdpaNaive.Config(), SdpaFused.Config()])
+@pytest.mark.parametrize("kernel_config", [SdpaNaive.Config(), Sdpa.Config()])
 def test_gated_attention_cached_decode_window_restricts_attention(
-    kernel_config: SdpaNaive.Config | SdpaFused.Config,
+    kernel_config: SdpaNaive.Config | Sdpa.Config,
 ) -> None:
     """window= must still restrict attention once a cache makes q and k non-square.
 
@@ -366,7 +366,7 @@ def test_gated_attention_cached_decode_window_zero_pins_to_value_projection() ->
     torch.testing.assert_close(actual, expected)
 
 
-@pytest.mark.parametrize("kernel_config", [SdpaNaive.Config(), SdpaFused.Config()])
+@pytest.mark.parametrize("kernel_config", [SdpaNaive.Config(), Sdpa.Config()])
 @pytest.mark.parametrize(
     ("window", "expected"),
     [
@@ -378,7 +378,7 @@ def test_gated_attention_cached_decode_window_zero_pins_to_value_projection() ->
     ],
 )
 def test_gated_attention_cached_chunk_keeps_causality_when_window_is_unmasked(
-    kernel_config: SdpaNaive.Config | SdpaFused.Config,
+    kernel_config: SdpaNaive.Config | Sdpa.Config,
     window: int,
     expected: Tensor,
 ) -> None:

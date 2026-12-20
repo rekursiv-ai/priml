@@ -1,8 +1,9 @@
 """The environment capture records: the port's game, recording every episode it plays.
 
 :class:`CaptureEnv` has ``CraftaxEnv``'s five buffers (``rollout.EnvBuffers``),
-so the port's ``Rollout`` drives it with any policy, and it plays the game's
-default rules (``Rules()``), which replay reproduces, while it records. A
+so the port's ``Rollout`` drives it with any policy, and it plays the rules an
+archive records (``replay.archived_rules``: the game's defaults, ending at the
+necromancer's fall or not, as each receipt says), which replay reproduces. A
 buffer steps in one ``nogil`` kernel (``step.record_rows_numba``), so buffers step
 in parallel on the rollout's threads; Python handles only the rows whose
 episode ended or whose chunk filled.
@@ -31,8 +32,9 @@ capture as it was when unset:
 - branches: every recorded episode starts from a state of another episode
   (``branches.py``), as a training episode of its parent's world seed;
 - fixed worlds: episode ``n`` starts from the reset of ``world_seeds[n % k]``
-  instead of a world of its own, keeping its split and sampling seed, so many
-  episodes start from one State and stream and differ by their actions alone.
+  instead of a world of its own, keeping its sampling seed, so many episodes
+  start from one State and stream and differ by their actions alone. Its split
+  is the ordinal's, or with ``world_split`` its world's, so no world is in both.
 
 Recording starts at a reset. Once the recorded episodes that ended hold the
 schedule's ``budget`` decisions, no further episode is recorded (the drain),
@@ -52,7 +54,7 @@ from one seed then records the same episodes every time.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import field
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -79,11 +81,7 @@ from priml.baselines.craftax.game.state import (
     new_states,
     new_stats,
 )
-from priml.baselines.craftax.game.step import (
-    Rules,
-    observe_numba,
-    write_previous_action_numba,
-)
+from priml.baselines.craftax.game.step import observe_numba, write_previous_action_numba
 from priml.baselines.craftax.game.world_gen import (
     DUNGEON_LEVEL_CONFIGS,
     SMOOTH_LEVEL_CONFIGS,
@@ -109,6 +107,7 @@ from priml.baselines.craftax.world_model.capture.step import (
     record_rows_numba,
 )
 from priml.baselines.craftax.world_model.replay import (
+    archived_rules,
     load,
     reset_world,
     save,
@@ -229,9 +228,10 @@ class CaptureEnv:
         """Buffers; ``num_envs`` must divide among them."""
 
         rules: GameRules.Config = field(default_factory=GameRules.Config)
-        """The observation layout the policy reads. The game plays its default
-        rules, which replay reproduces, so only ``previous_action`` and
-        ``symbolic_observation`` may differ from their defaults."""
+        """The rules the game plays and the observation layout the policy
+        reads. Replay plays only ``replay.archived_rules``, so besides the
+        layout (``previous_action``, ``symbolic_observation``) only
+        ``end_on_boss_defeat`` may differ from its default."""
 
         epsilon: float = 0.0
         """Probability of replacing the policy's action by a uniform legal one,
@@ -255,6 +255,10 @@ class CaptureEnv:
         """World seeds the episodes start from in turn, ordinal ``n`` from
         ``world_seeds[n % len(world_seeds)]``; empty gives every episode its own
         (``seeds.episode_seed``). A branch starts from its parent's world."""
+
+        world_split: Callable[[int], int] | None = None
+        """The split of a fixed-worlds episode from its world seed
+        (``seeds.world_split``); None keeps the ordinal's."""
 
         @property
         def observation_size(self) -> int:
@@ -306,10 +310,11 @@ class CaptureEnv:
         config = config.copy_tree().finalize()
         self.rules = config.rules.make()
         game = self.rules._replace(previous_action=None, symbolic_observation=None)
-        if game != Rules():
+        if game != archived_rules(end_on_boss_defeat=game.end_on_boss_defeat):
             raise ValueError(
-                "Capture plays the game's default rules, which replay "
-                "reproduces; only the observation layout may change.",
+                "Capture plays only the rules replay reproduces "
+                "(replay.archived_rules); only the observation layout and "
+                "end_on_boss_defeat may change.",
             )
         self.config = config
         self.schedule = schedule
@@ -337,7 +342,7 @@ class CaptureEnv:
         self.rngs = np.arange(count, dtype=np.uint32)
         self.failure = ""
         self._rows = _rows(self, chunk=config.chunk_decisions)
-        self._played = Rules()
+        self._played = game
         self._branches = branches
         self._lock = threading.Lock()
         self._ordinal = schedule.first_episode
@@ -547,6 +552,8 @@ class CaptureEnv:
             )
             if worlds:
                 world_seed = worlds[ordinal % len(worlds)]
+                if self.config.world_split is not None:
+                    split = self.config.world_split(world_seed)
         else:
             split, world_seed = TRAIN, branch.world_seed
         seed = sampling_seed(
@@ -582,6 +589,7 @@ class CaptureEnv:
                 initial_state_hash=int(fnv1a_numba(rows.state_bytes[env, :])),
                 arm=schedule.arm,
                 split=split,
+                end_on_boss_defeat=self.rules.end_on_boss_defeat,
             ),
             ordinal=ordinal,
             environment=env,

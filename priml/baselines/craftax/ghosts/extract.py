@@ -13,7 +13,7 @@ decisions a win's time map keeps (``sets.PROGRESS``). The record is first checke
 hash it carries (``replay.verify``), and the extraction's own replay against
 the last one, so a ghost is the trajectory capture played.
 
-A sleep is one decision: the capture's rules (``Rules()``, ``collapse_sleep``)
+A sleep is one decision: the capture's rules (``replay.archived_rules``, ``collapse_sleep``)
 play every tick of it in that decision's step. For each sleep the kernel also
 plays the step a tick at a time, on a copy of the world taken before it, by the
 same game code with ``collapse_sleep`` off (a NOOP each tick while the player
@@ -248,6 +248,7 @@ def extract(
     first = 0
     raw = states.view(np.uint8)
     copy = _Copy(states=states.copy(), rng=rng.copy(), stats=stats.copy())
+    played = replay.archived_rules(end_on_boss_defeat=receipt.end_on_boss_defeat)
     while first < len(actions):
         first = _trace_numba(
             states,
@@ -255,7 +256,7 @@ def extract(
             rng,
             stats,
             actions,
-            (Rules(), Rules(collapse_sleep=False)),
+            (played, played._replace(collapse_sleep=False)),
             trace,
             copy,
             first,

@@ -74,7 +74,15 @@ class RMSNorm(nn.Module):
     @override
     def forward(self, input: Tensor, **kwargs: object) -> Tensor:
         del kwargs
-        return functional.rms_norm(input, self.normalized_shape, self.weight, self.eps)
+        # CUDA autocast runs rms_norm in float32 from torch 2.15 on and returns
+        # float32; a normed query or key then reaches a custom attention op
+        # (FA4) beside a half-precision value, which autocast never casts.
+        return functional.rms_norm(
+            input,
+            self.normalized_shape,
+            self.weight,
+            self.eps,
+        ).type_as(input)
 
 
 class QwenRMSNorm(RMSNorm):

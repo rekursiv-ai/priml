@@ -9,16 +9,19 @@ training, with learning, practice and auxiliary objectives off.
 SplitMix64 stream per environment, so a worker, its archive and the replay
 verifier are qualified end to end with no policy and no GPU.
 
-Both play the game's default rules, which replay reproduces: an experiment
-that ends episodes at the necromancer's fall plays on in capture, as replay
-does, and only the experiment's observation layout carries over.
+A policy plays the game rules its experiment trained under
+(:func:`teacher_rules`), an episode ending at the necromancer's fall if it
+did in training, as Lean's collection played (its end-on-win setting).
+What training alone adds (``TRAINING_ONLY``: the stall cap, practice, the
+boss-fight shaping, the world source) Lean's collection unset, and so does
+capture; replay plays the rules each receipt records.
 """
 
 from __future__ import annotations
 
 from dataclasses import field
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Final, Protocol, cast
 
 import hashlib
 
@@ -37,6 +40,25 @@ from priml.runtime import best_device, get_device
 
 if TYPE_CHECKING:
     from priml.baselines.craftax.world_model.capture.env import Captured
+
+
+TRAINING_ONLY: Final = (
+    "fresh_worlds",
+    "stall_limit",
+    "uncapped_permille",
+    "practice",
+    "boss_fight_reward",
+    "fresh_fraction",
+    "excluded_worlds",
+)
+"""The ``Rules`` fields only training sets, which capture leaves at their defaults.
+
+Lean's collection unset each: the stall cap and its uncapped draw, practice,
+the boss-fight shaping, and the world source (fresh worlds, their share and
+exclusions; it reset from the training pool alone). They live outside
+``GameRules``, on ``CraftaxEnv.Config``; every other ``Rules`` field is a
+``GameRules`` field, which :func:`teacher_rules` carries over whole.
+"""
 
 
 class CaptureError(RuntimeError):
@@ -186,7 +208,7 @@ class PolicySource:
         step = cfg.policy
         self.feeder = _feeder(cfg.branches, schedule=schedule)
         self.env = CaptureEnv(
-            _layout(cfg.env, policy=step),
+            teacher_rules(cfg.env, policy=step),
             schedule=schedule,
             branches=self.feeder,
         )
@@ -326,15 +348,26 @@ class RandomSource:
             self.feeder.close()
 
 
-def _layout(
+def teacher_rules(
     env: CaptureEnv.Config,
     *,
     policy: CraftaxTrainStep.Config,
 ) -> CaptureEnv.Config:
-    """Return ``env`` writing the observation layout ``policy`` reads."""
+    """Return ``env`` playing the game rules ``policy`` trained under, layout included.
+
+    The whole ``GameRules``: every ``Rules`` field but ``TRAINING_ONLY``, so a
+    new game rule carries over by default.
+
+    Args:
+      env: The capture's environments; not changed.
+      policy: The step config of the experiment that trained the policy.
+
+    Returns:
+      env: A copy of ``env`` with ``policy``'s game rules.
+
+    """
     env = env.copy_tree()
-    env.rules.previous_action = policy.env.rules.previous_action
-    env.rules.symbolic_observation = policy.env.rules.symbolic_observation
+    env.rules = policy.env.rules.copy_tree()
     return env
 
 

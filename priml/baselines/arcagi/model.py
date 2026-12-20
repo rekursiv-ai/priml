@@ -93,17 +93,19 @@ class RotaryBlock(TransformerBlock):
     def forward(
         self,
         x: Tensor,
+        /,
         *,
+        residual: Tensor | None = None,
         cache: LayerCache | None = None,
         **kwargs: object,
-    ) -> Tensor:
+    ) -> tuple[Tensor, dict[str, Tensor | None]]:
         """Supply rotary positions unless the caller precomputed them."""
         if kwargs.get("cos_sin") is None:
             factors = self.factors(x.shape[-2], device=x.device)
             if factors is None:
                 raise ValueError("RotaryBlock without a rope needs cos_sin.")
             kwargs["cos_sin"] = factors
-        return super().forward(x, cache=cache, **kwargs)
+        return super().forward(x, residual=residual, cache=cache, **kwargs)
 
     def factors(
         self,

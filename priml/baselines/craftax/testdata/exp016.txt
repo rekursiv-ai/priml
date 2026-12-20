@@ -407,6 +407,7 @@ CraftaxTrainLoop(
         │   reward_clip=inf,
         │   train_budget_steps=38_146,
         │   parallelism=NoParallel.Config(device=None),
+        │   gradient_reduction=None,
         │   accelerator=PartialConfig(priml.baselines.craftax.accelerator.accelerator)
         ),
         dataset=CraftaxRollouts.Config(),

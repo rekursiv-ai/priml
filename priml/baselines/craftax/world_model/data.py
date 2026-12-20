@@ -232,15 +232,17 @@ class ReplayStream:
 
     def __init__(self, config: Config) -> None:
         if config.windows <= 0 or config.s_max <= 0 or config.t_g < 2:
-            raise ValueError("windows and s_max must be positive and t_g at least 2.")
+            raise ValueError(
+                "windows and s_max must be positive and t_g at least 2.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+            )
         if (
             config.micro_batches_per_step <= 0
             or config.cached_decisions <= 0
             or config.count_multiple <= 0
         ):
             raise ValueError(
-                "micro_batches_per_step, cached_decisions, and count_multiple must "
-                "be positive.",
+                "micro_batches_per_step, cached_decisions, and count_multiple must "  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+                "be positive.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
             )
         self.config = config
         self.device = get_device(config.device)
@@ -249,63 +251,71 @@ class ReplayStream:
         distributed = torch.distributed.is_initialized()
         self.rank = torch.distributed.get_rank() if distributed else 0
         world = torch.distributed.get_world_size() if distributed else 1
-        splits: tuple[list[tuple[Path, ManifestLine]], ...] = ([], [])
-        indexes: tuple[list[ShardIndex], ...] = ([], [])
-        for directory, line in read_corpus(Path(config.corpus)):
-            index = load_index(directory, line, index_dir=Path(config.index_dir))
-            split = {int(s) for s in index.split}
-            if len(split) != 1:
-                raise ValueError(f"Shard {directory / line.shard} mixes splits.")
-            (side,) = split
-            splits[side].append((directory, line))
-            indexes[side].append(index)
-        if not splits[0] or not splits[1]:
-            raise ValueError(f"{config.corpus} needs training and validation shards.")
-        power = config.stratum_power
-        self.train_sampler = CorpusSampler(indexes[0], power=power)
-        self.train_cache = self._frame_source(splits[0])
-        self.eval_sampler = CorpusSampler(indexes[1], power=power)
-        self.eval_cache = self._frame_source(splits[1])
-        geometry = {
-            "t_g": config.t_g,
-            "s_max": config.s_max,
-            "windows": config.windows,
-            "rank": self.rank,
-            "world": world,
-        }
-        self.validation: EvalSpans | StratifiedWindows
-        match config.validation:
-            case EvalSpans.Config() as validation:
-                self.validation = EvalSpans(
-                    validation,
-                    indexes=indexes[1],
-                    cache=self.eval_cache,
+        # A training loop builds its dataset under its runtime's default device, and
+        # the indexes, samplers and caches are host data numpy reads: built on a
+        # GPU default, a replay shard's index lands there and the sampler fails.
+        with torch.device("cpu"):
+            splits: tuple[list[tuple[Path, ManifestLine]], ...] = ([], [])
+            indexes: tuple[list[ShardIndex], ...] = ([], [])
+            for directory, line in read_corpus(Path(config.corpus)):
+                index = load_index(directory, line, index_dir=Path(config.index_dir))
+                split = {int(s) for s in index.split}
+                if len(split) != 1:
+                    raise ValueError(f"Shard {directory / line.shard} mixes splits.")
+                (side,) = split
+                splits[side].append((directory, line))
+                indexes[side].append(index)
+            if not splits[0] or not splits[1]:
+                raise ValueError(
+                    f"{config.corpus} needs training and validation shards.",
+                )
+            power = config.stratum_power
+            self.train_sampler = CorpusSampler(indexes[0], power=power)
+            self.train_cache = self._frame_source(splits[0])
+            self.eval_sampler = CorpusSampler(indexes[1], power=power)
+            self.eval_cache = self._frame_source(splits[1])
+            geometry = {
+                "t_g": config.t_g,
+                "s_max": config.s_max,
+                "windows": config.windows,
+                "rank": self.rank,
+                "world": world,
+            }
+            self.validation: EvalSpans | StratifiedWindows
+            match config.validation:
+                case EvalSpans.Config() as validation:
+                    self.validation = EvalSpans(
+                        validation,
+                        indexes=indexes[1],
+                        cache=self.eval_cache,
+                        **geometry,
+                    )
+                case StratifiedWindows.Config() as validation:
+                    self.validation = StratifiedWindows(
+                        validation,
+                        sampler=self.eval_sampler,
+                        cache=self.eval_cache,
+                        seed=config.sampler_seed,
+                        rank=self.rank,
+                        windows=config.windows,
+                        t_g=config.t_g,
+                        s_max=config.s_max,
+                    )
+            # Its own cache: sharing the stream's would evict the episodes the
+            # prefetch thread is packing.
+            self.train_spans = (
+                EvalSpans(
+                    config.train_spans,
+                    indexes=indexes[0],
+                    cache=self._frame_source(splits[0]),
                     **geometry,
                 )
-            case StratifiedWindows.Config() as validation:
-                self.validation = StratifiedWindows(
-                    validation,
-                    sampler=self.eval_sampler,
-                    cache=self.eval_cache,
-                    seed=config.sampler_seed,
-                    rank=self.rank,
-                    windows=config.windows,
-                    t_g=config.t_g,
-                    s_max=config.s_max,
-                )
-        # Its own cache: sharing the stream's would evict the episodes the
-        # prefetch thread is packing.
-        self.train_spans = (
-            EvalSpans(
-                config.train_spans,
-                indexes=indexes[0],
-                cache=self._frame_source(splits[0]),
-                **geometry,
+                if config.train_spans is not None
+                else None
             )
-            if config.train_spans is not None
-            else None
+        self._scoring_training = (
+            False  # pragma: no mutate[truthiness] -- Only its truth value is read.
         )
-        self._scoring_training = False
         self._served = 0
         self._live: _Stream | None = None
 

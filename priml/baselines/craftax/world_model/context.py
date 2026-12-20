@@ -71,7 +71,7 @@ from priml.baselines.craftax.world_model.feature import (
     _frame_encoder,
     _global_block,
 )
-from priml.model.attention.kernel import SdpaVarlen
+from priml.model.attention.kernel import Sdpa
 from priml.model.attention.rope import RoPE
 from priml.model.linear import EnsembleLinear
 from priml.model.transformer.transformer import Transformer
@@ -221,9 +221,8 @@ class ContextReplay:
     class Config(Fig["ContextReplay"]):
         """The global attention and the micro-batches."""
 
-        attention: Makeable[VarlenKernel] = field(default_factory=SdpaVarlen.Config)
-        """Causal attention within the packed passes: masked SDPA anywhere, or
-        ``Flash4Varlen`` on CUDA, which also runs its backward."""
+        attention: Makeable[VarlenKernel] = field(default_factory=Sdpa.Config)
+        """Causal attention within the packed passes."""
 
         bin_tokens: int = 4_096
         """Tokens per bin, or the window's longest pass where that is longer:

@@ -548,6 +548,34 @@ def test_an_unrelated_failure_propagates_unchanged() -> None:
     assert type(caught.value) is RuntimeError
 
 
+@pytest.mark.parametrize(
+    ("cuda_built", "message", "skips"),
+    [
+        (False, "PyTorch is not linked with support for cuda devices", True),
+        (False, "No offset is defined for 3 channels.", False),
+        (True, "PyTorch is not linked with support for cuda devices", False),
+    ],
+)
+def test_a_torch_without_cuda_skips_only_on_its_own_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cuda_built: bool,
+    message: str,
+    skips: bool,
+) -> None:
+    monkeypatch.setattr(torch.backends.cuda, "is_built", lambda: cuda_built)
+    expected = pytest.skip.Exception if skips else RuntimeError
+    with pytest.raises(expected) as caught, fake_accelerator("Probe"):
+        raise RuntimeError(message)
+    if skips:
+        assert str(caught.value) == (
+            "torch built without CUDA: the fake accelerator needs CUDA's autograd "
+            "device guard; runs on Linux"
+        )
+    else:
+        assert str(caught.value) == message
+
+
 def test_a_warning_the_forward_raises_itself_is_not_hidden() -> None:
     def warn(x: Tensor) -> Tensor:
         warnings.warn("This offset is retired.", UserWarning, stacklevel=1)

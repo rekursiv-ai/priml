@@ -85,7 +85,8 @@ DelayedStudy.Config(
         │   │   │               up_proj=None,
         │   │   │               middle=None,
         │   │   │               down_proj=None,
-        │   │   │               shard=None
+        │   │   │               shard=None,
+        │   │   │               compiler=None
         │   │   │           ),
         │   │   │           SwiGLU.Config(
         │   │   │               channels_in=64,
@@ -104,7 +105,8 @@ DelayedStudy.Config(
         │   │   │               up_proj=None,
         │   │   │               middle=None,
         │   │   │               down_proj=None,
-        │   │   │               shard=None
+        │   │   │               shard=None,
+        │   │   │               compiler=None
         │   │   │           )
         │   │   │       ],
         │   │   │       repeat=1,

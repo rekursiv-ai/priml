@@ -11,6 +11,7 @@ from priml.baselines.craftax.world_model.capture.seeds import (
     rollout_seed,
     sampling_seed,
     splitmix64,
+    world_split,
 )
 
 
@@ -21,6 +22,15 @@ def test_first_episodes_follow_the_plan_formula() -> None:
         TRAIN,
         100_000_000 + 80_000_000 + 30_000_000,
     )
+
+
+def test_the_world_split_holds_out_two_buckets_in_twenty_of_the_pool() -> None:
+    # Lean's validation and test buckets, of the 8,192-world training pool.
+    splits = [world_split(seed) for seed in range(8_192)]
+    held = [seed for seed in range(100) if splits[seed] == VALIDATION]
+    assert held == [4, 5, 14, 17, 40, 50, 70, 84, 91]
+    assert splits.count(VALIDATION) == 776
+    assert set(splits) == {TRAIN, VALIDATION}
 
 
 def test_every_twentieth_started_episode_is_validation() -> None:

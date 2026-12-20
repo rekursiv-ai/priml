@@ -33,6 +33,7 @@ from priml.baselines.craftax.env import (
     BossFightReward,
     CraftaxEnv,
     FreshWorlds,
+    MixedWorlds,
     StallCap,
     WorldPool,
     _atomic_load_signature,
@@ -283,6 +284,56 @@ def test_the_config_passes_the_rules_to_the_step() -> None:
     assert env.pool.tobytes() == bytes(STATE_DTYPE.itemsize)
     assert env.observations.shape == (4, SYMBOLIC_OBS_SIZE)
     env.close()
+
+
+def test_mixed_worlds_pool_the_worlds_then_the_template_and_compile_the_share() -> None:
+    cfg = CraftaxEnv.Config()
+    cfg.num_envs = 4
+    cfg.num_buffers = 2
+    cfg.spin_seconds = 0.0
+    mixed = cfg.restart = MixedWorlds.Config()
+    mixed.pool = _pool(3)
+    mixed.fresh.excluded_worlds = [(5, 9), (20, 23)]
+    mixed.fresh_fraction = 0.25
+    env = cfg.make()
+    assert env._batch.rules == Rules(
+        fresh_worlds=True,
+        fresh_fraction=np.float32(0.25),
+        excluded_worlds=((5, 9), (20, 23)),
+    )
+    assert env.pool.tobytes() == _pool(3).make().pool().tobytes() + bytes(
+        STATE_DTYPE.itemsize,
+    )
+    env.reset()
+    env.close()
+
+
+@pytest.mark.parametrize(
+    "excluded",
+    [
+        [(3, 3)],
+        [(9, 3)],
+        [(-1, 2)],
+        [(5, (1 << 32) + 1)],
+        [(0, 1 << 31), (1 << 31, 1 << 32)],
+    ],
+    ids=["empty", "reversed", "negative", "past-32-bits", "every-seed"],
+)
+def test_fresh_worlds_refuse_exclusions_that_cannot_be_skipped(
+    excluded: list[tuple[int, int]],
+) -> None:
+    cfg = FreshWorlds.Config()
+    cfg.excluded_worlds = excluded
+    with pytest.raises(ValueError, match="excluded"):
+        cfg.make()
+
+
+@pytest.mark.parametrize("fraction", [-0.5, 1.5, math.nan])
+def test_mixed_worlds_refuse_a_share_outside_zero_to_one(fraction: float) -> None:
+    cfg = MixedWorlds.Config()
+    cfg.fresh_fraction = fraction
+    with pytest.raises(ValueError, match="fresh_fraction"):
+        cfg.make()
 
 
 def test_the_original_rules_reset_into_the_unmasked_symbolic_view_and_step() -> None:

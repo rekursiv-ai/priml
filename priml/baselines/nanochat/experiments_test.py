@@ -36,7 +36,7 @@ from priml.baselines.nanochat.ngram import NgramEmbedding
 from priml.baselines.nanochat.optimizers import BiasCorrectedRMSProp
 from priml.baselines.nanochat.train_step import NanoChatTrainStep, nanochat_optimizer
 from priml.metrics.bits_per_byte import BitsPerByte
-from priml.model.attention.flash4 import Flash4Attention
+from priml.model.attention.kernel import Sdpa
 from priml.model.attention.value_gated_attention import ValueGatedAttention
 from priml.model.embedding import Embedding
 from priml.model.narrow_embedding import NarrowEmbedding
@@ -287,15 +287,15 @@ def test_every_experiment_finalizes(
     assert config.study_name == "nanochat"
 
 
-def test_exp000_pins_flash4() -> None:
-    """exp000 pins FlashAttention-4 in place of the reference's FlashAttention-3.
+def test_exp000_runs_the_dispatching_kernel() -> None:
+    """exp000 runs ``Sdpa``, FlashAttention-4 where it trains, not FA3.
 
     FA3 needed a separate Torch 2.9.1 runtime; FA4 installs with the monorepo.
     Its published scores were measured on FA3 and predate the switch.
     """
     attn = experiments.exp000().step.model.template.attn
     assert isinstance(attn, ValueGatedAttention.Config)
-    assert isinstance(attn.kernel, Flash4Attention.Config)
+    assert isinstance(attn.kernel, Sdpa.Config)
 
 
 def test_exp001_changes_only_the_kernel() -> None:
@@ -304,8 +304,8 @@ def test_exp001_changes_only_the_kernel() -> None:
     base_attn, fork_attn = base.step.model.template.attn, fork.step.model.template.attn
     assert isinstance(base_attn, ValueGatedAttention.Config)
     assert isinstance(fork_attn, ValueGatedAttention.Config)
-    assert isinstance(base_attn.kernel, Flash4Attention.Config)
-    assert not isinstance(fork_attn.kernel, Flash4Attention.Config)
+    assert isinstance(base_attn.kernel, Sdpa.Config)
+    assert not isinstance(fork_attn.kernel, Sdpa.Config)
     assert _pattern(fork) == _pattern(base)
     assert fork.step.model.value_embedding_stride == (
         base.step.model.value_embedding_stride

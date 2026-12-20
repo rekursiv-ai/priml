@@ -15,6 +15,7 @@ import itertools
 from configgle import Fig
 
 from priml.baselines.craftax.evaluation import MakesEvaluator
+from priml.runtime import is_rank_zero
 from priml.timer import CheckpointableStepTimer
 
 
@@ -64,7 +65,10 @@ class CraftaxRollouts:
         One, because an evaluation starts afresh from its seeds and plays
         deterministically: a second would replay the first, and the score keeps
         the last. The evaluation is built, played and closed as the loop draws
-        the batch, so the batch holds no environments.
+        the batch, so the batch holds no environments. Replicas hold rank 0's
+        weights, so rank 0's evaluation is every rank's: a rank past 0 plays
+        none and yields one batch of no weight, so its loop draws as many
+        batches as rank 0's and their per-batch collectives pair up.
 
         Returns:
           batches: One batch, whose ``played`` is an ``evaluation.Played``.
@@ -73,6 +77,9 @@ class CraftaxRollouts:
           TypeError: No bound step can build an evaluator.
 
         """
+        if not is_rank_zero():
+            empty: dict[str, object] = {"valid_count": 0, "metric_only": True}
+            return iter((empty,))
         if not isinstance(self._step, MakesEvaluator):
             raise TypeError("evaluation requires a bound step with make_evaluator()")
         return _evaluation(self._step)

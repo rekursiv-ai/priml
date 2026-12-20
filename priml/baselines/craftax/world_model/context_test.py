@@ -53,8 +53,8 @@ from priml.baselines.craftax.world_model.testing import (
     small_schema,
     tiny_model,
 )
-from priml.model.attention.flash4 import Flash4UnavailableError, Flash4Varlen
-from priml.model.attention.kernel import SdpaNaive, SdpaVarlen
+from priml.model.attention.flash import Flash4UnavailableError
+from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.model.attention.rope import RoPE
 from priml.model.linear import EnsembleLinear
 from priml.model.transformer.block import TransformerBlock
@@ -535,7 +535,7 @@ def test_flash4_replays_and_backpropagates_as_masked_attention_in_bfloat16(
     and compiles each kernel once per grad mode, not once per block.
     """
     try:
-        Flash4Varlen.Config().make()
+        Sdpa.Config().make()
     except Flash4UnavailableError as error:
         pytest.skip(str(error))
     config = InitialWeights.Config()
@@ -563,9 +563,9 @@ def test_flash4_replays_and_backpropagates_as_masked_attention_in_bfloat16(
     runs = [
         _cuda_replay(model, contexts, attention=attention, compiled=wrap)
         for model, attention, wrap in (
-            (reference, SdpaVarlen.Config(), False),
-            (half, SdpaVarlen.Config(), False),
-            (half, Flash4Varlen.Config(), compiled),
+            (reference, Sdpa.Config(), False),
+            (half, Sdpa.Config(), False),
+            (half, Sdpa.Config(), compiled),
         )
     ]
     (exact, exact_grads), (masked, masked_grads), (flash, flash_grads) = runs

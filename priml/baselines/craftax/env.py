@@ -279,22 +279,96 @@ class FreshWorlds:
     """Generate each episode's world anew from the environment's own stream (D6).
 
     As original Craftax does. The pool is one zeroed world, the template each
-    new world is generated into.
+    new world is generated into. A world's seed is its stream's state as
+    generation begins, so excluding seeds advances the stream past them.
     """
 
     class Config(Fig["FreshWorlds"]):
-        """Nothing to configure: every world comes from the environment's stream."""
+        """The seeds a generated world never starts from."""
+
+        excluded_worlds: list[tuple[int, int]] = field(
+            default_factory=list[tuple[int, int]],
+        )
+        """Seed ranges ``(start, stop)`` an evaluation plays, which training then
+        never generates."""
 
     def __init__(self, config: Config) -> None:
-        del config
+        """Keep the excluded ranges as the step's tuple.
+
+        Args:
+          config: The excluded ranges.
+
+        Raises:
+          ValueError: A range is empty or leaves the 32-bit seed space, or the
+            ranges leave no seed to generate from.
+
+        """
+        seeds = 1 << 32
+        for start, stop in config.excluded_worlds:
+            if start < 0 or stop <= start or stop > seeds:
+                raise ValueError(
+                    f"An excluded range must be a nonempty run of 32-bit seeds, not {start, stop}",
+                )
+        if sum(stop - start for start, stop in config.excluded_worlds) >= seeds:
+            raise ValueError("The excluded ranges leave no seed to generate from")
+        self.excluded_worlds = tuple(config.excluded_worlds) or None
 
     def pool(self) -> NDArray[np.void]:
         """Return the one zeroed template world."""
         return new_states(1)
 
     def rules(self, rules: Rules) -> Rules:
-        """Return ``rules`` with the step's world generation compiled in."""
-        return rules._replace(fresh_worlds=True)
+        """Return ``rules`` with the step's world generation and its exclusions compiled in."""
+        return rules._replace(fresh_worlds=True, excluded_worlds=self.excluded_worlds)
+
+
+class MixedWorlds:
+    """Restart a share of episodes in a generated world, the rest in a pool world.
+
+    Lean's students trained so: the 8,192-world pool and 20% fresh worlds,
+    one ``rng_f32`` draw per restart choosing which. The pool is the pool's
+    worlds followed by the fresh source's zeroed template.
+    """
+
+    class Config(Fig["MixedWorlds"]):
+        """The pool, the fresh source, and the share between them."""
+
+        pool: WorldPool.Config = field(default_factory=WorldPool.Config)
+        """The worlds the other restarts copy."""
+
+        fresh: FreshWorlds.Config = field(default_factory=FreshWorlds.Config)
+        """How a generated world is drawn, and the seeds it skips."""
+
+        fresh_fraction: float = 0.2
+        """Share of restarts that generate a world."""
+
+    def __init__(self, config: Config) -> None:
+        """Make the two sources and keep the share as the step's float32.
+
+        Args:
+          config: The pool, the fresh source and the share.
+
+        Raises:
+          ValueError: The share is not in ``[0, 1]``, or a source refuses its
+            config.
+
+        """
+        fraction = config.fresh_fraction
+        if math.isnan(fraction) or fraction < 0 or fraction > 1:
+            raise ValueError(
+                f"fresh_fraction must be in [0, 1], not {config.fresh_fraction}",
+            )
+        self.worlds = config.pool.make()
+        self.fresh = config.fresh.make()
+        self.fresh_fraction = np.float32(config.fresh_fraction)
+
+    def pool(self) -> NDArray[np.void]:
+        """Return the pool's worlds, then the zeroed template."""
+        return np.concatenate([self.worlds.pool(), self.fresh.pool()])
+
+    def rules(self, rules: Rules) -> Rules:
+        """Return ``rules`` with generation, its exclusions and its share compiled in."""
+        return self.fresh.rules(rules)._replace(fresh_fraction=self.fresh_fraction)
 
 
 class StallCap:

@@ -27,7 +27,7 @@ from priml.baselines.sudoku.act import (
 )
 from priml.baselines.sudoku.train_step import SudokuTrainStep
 from priml.math.loss import stablemax_cross_entropy
-from priml.model.custom_types import TensorModule
+from priml.model.custom_types import MultiTensorModule
 from priml.model.grid_embedding import GridEmbedding
 from priml.model.grid_solver import GridConfig, GridSolver
 from priml.model.prefix import PrefixConfig, SparsePuzzleEmbedding
@@ -47,7 +47,7 @@ class ArcModelConfig(Makes["GridSolver"], GridSolver.Config):
     embedding: GridConfig = field(default_factory=GridEmbedding.Config)
     """Token embeddings without additional position or feedback channels."""
 
-    block: Makeable[TensorModule] = field(default_factory=RotaryBlock.Config)
+    block: Makeable[MultiTensorModule] = field(default_factory=RotaryBlock.Config)
     """Post-normalized rotary transformer."""
 
     recurrence: RecurrenceConfig | None = field(

@@ -17,7 +17,7 @@ from priml.model.attention.attention import (
     _infer_head_dims,
     _validate_head_dims,
 )
-from priml.model.attention.kernel import SdpaFused
+from priml.model.attention.kernel import Sdpa
 from priml.model.attention.kvcache import KVCache
 from priml.model.attention.rope import RoPE
 from priml.model.attention.window import causal_chunk_mask
@@ -103,8 +103,8 @@ class MultiStreamAttention(nn.Module):
         norm_out: Makeable[TensorModule] | None = None
         """Optional norm applied to attention output before proj_out."""
 
-        attn_kernel: Makeable[AttentionKernel] = field(default_factory=SdpaFused.Config)
-        """Attention kernel (SdpaFused or SdpaNaive)."""
+        attn_kernel: Makeable[AttentionKernel] = field(default_factory=Sdpa.Config)
+        """Attention kernel (Sdpa or SdpaNaive)."""
 
         init_weight: InitFn = kaiming_uniform
         """Weight initialization function."""
@@ -252,7 +252,7 @@ class MultiStreamAttention(nn.Module):
             else self.proj_qkvs
         )
         sharded = any(isinstance(qkv.weight, DTensor) for qkv in projections)
-        if isinstance(self.attn_kernel, SdpaFused) and sharded:
+        if isinstance(self.attn_kernel, Sdpa) and sharded:
             raise RuntimeError(
                 "Tensor parallelism requires a DTensor-compatible attention "
                 "kernel; set attn_kernel=SdpaNaive (the fused flash kernel has "

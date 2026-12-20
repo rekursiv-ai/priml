@@ -23,6 +23,7 @@ from priml.baselines.craftax.game import step
 from priml.baselines.craftax.game.state import (
     ACTION_OBS_SIZE,
     DEFAULT_MAX_TIMESTEPS,
+    NUM_LEVELS,
     OBS_SIZE,
     SYMBOLIC_OBS_SIZE,
     Action,
@@ -44,8 +45,10 @@ from priml.baselines.craftax.world_model.capture.env import (
 )
 from priml.baselines.craftax.world_model.capture.seeds import (
     TRAIN,
+    VALIDATION,
     episode_seed,
     splitmix64,
+    world_split,
 )
 from priml.baselines.craftax.world_model.capture.source import RandomSource
 from priml.baselines.craftax.world_model.index import FLOOR_AUX, floor_trace
@@ -102,11 +105,52 @@ def test_a_stall_limit_of_zero_is_refused() -> None:
         )
 
 
-def test_rules_that_change_the_game_are_refused() -> None:
+def test_rules_replay_cannot_reproduce_are_refused() -> None:
     config = CaptureEnv.Config(num_envs=2)
-    config.rules.end_on_boss_defeat = True
-    with pytest.raises(ValueError, match="default rules"):
+    config.rules.collapse_sleep = False
+    with pytest.raises(ValueError, match="rules replay reproduces"):
         CaptureEnv(config, schedule=Schedule(budget=1))
+
+
+def test_an_episode_ending_at_the_necromancers_fall_records_and_replays_so() -> None:
+    # A branch starts one hit from the boss's defeat, so its first NOOP ends it.
+    with eager(world=_SHORT):
+        states, rng = replay.reset_world(7)
+        reset = replay.save(states, rng)
+        env_state(states, 0).boss_progress = NUM_LEVELS - 1
+        origin = replay.xor_bytes(replay.save(states, rng), right=reset)
+        starts = _Starts(starts=[BranchStart(world_seed=7, origin=origin, point={})])
+        config = CaptureEnv.Config(num_envs=1)
+        config.rules.end_on_boss_defeat = True
+        env = CaptureEnv(config, schedule=Schedule(budget=10**9), branches=starts)
+        (episode,) = _play(env, decisions=1)
+        played_on = dataclasses.replace(
+            episode,
+            receipt=dataclasses.replace(episode.receipt, end_on_boss_defeat=False),
+        )
+        statuses = [replay.verify(e) for e in (episode, played_on)]
+    assert episode.receipt.end_on_boss_defeat
+    assert len(episode.actions) == 1
+    assert not episode.truncated
+    assert statuses[0] == replay.MATCHED
+    assert statuses[1] != replay.MATCHED
+
+
+def test_a_world_split_capture_splits_each_episode_by_its_world() -> None:
+    # Ordinals 0-3 are all training episodes by the ordinal's split.
+    held = next(seed for seed in range(100) if world_split(seed) == VALIDATION)
+    kept = next(seed for seed in range(100) if world_split(seed) == TRAIN)
+    with eager(world=partial(tiny_world, timestep=DEFAULT_MAX_TIMESTEPS - 1)):
+        config = CaptureEnv.Config(
+            num_envs=2,
+            world_seeds=(held, kept),
+            world_split=world_split,
+        )
+        env = CaptureEnv(config, schedule=Schedule(budget=4))
+        episodes = _play(env, decisions=4)
+    assert len(episodes) >= 4
+    splits = {(e.receipt.world_seed, e.receipt.split) for e in episodes}
+    assert splits == {(held, VALIDATION), (kept, TRAIN)}
 
 
 def test_the_previous_action_layout_reads_none_after_a_reset(short: None) -> None:

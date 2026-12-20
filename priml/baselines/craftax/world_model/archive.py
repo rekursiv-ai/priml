@@ -27,9 +27,10 @@ The rest is one of two formats, told apart by the manifest line's
   converted, of 80,552 and 45,232 decisions, whose replay departs from the
   captured trajectory at decision 66,993 and before 4,352.
 
-A record is version 1, as in dataset v1, unless the episode is a branch or
-truncated; then it is version 2, whose header's reserved word holds the flags
-``TRUNCATED`` (1) and ``BRANCH`` (2). A branch starts from a state of another
+A record is version 1, as in dataset v1, unless the episode is a branch,
+truncated, or ended at the necromancer's fall; then it is version 2, whose
+header's reserved word holds the flags ``TRUNCATED`` (1), ``BRANCH`` (2) and
+``END_ON_BOSS_DEFEAT`` (4). A branch starts from a state of another
 episode rather than its world's reset: its record ends with the ``origin``, that
 state's snapshot (``replay.Snapshot``) XORed with the reset world of its world
 seed, the parent's, and its initial state hash is the origin's. A truncated episode was
@@ -82,6 +83,8 @@ TRUNCATED: Final = 1
 """Record flag: the episode was cut after its last decision, which is not terminal."""
 BRANCH: Final = 2
 """Record flag: the episode starts from its ``origin``, not its world's reset."""
+END_ON_BOSS_DEFEAT: Final = 4
+"""Record flag: the episode ended at the necromancer's fall (``Receipt.end_on_boss_defeat``)."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -94,6 +97,8 @@ class Receipt:
       initial_state_hash: FNV-1a hash of the state after reset.
       arm: Behaviour-mixture arm index.
       split: 0 for training, 1 for validation.
+      end_on_boss_defeat: Whether the episode ended at the necromancer's fall,
+        as its policy trained (``Rules.end_on_boss_defeat``); False plays on.
 
     """
 
@@ -102,6 +107,7 @@ class Receipt:
     initial_state_hash: int
     arm: int
     split: int
+    end_on_boss_defeat: bool = False
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -615,7 +621,11 @@ def record_frame(episode: Episode | ReplayEpisode | Record) -> bytes:
 
     """
     r = episode.receipt
-    flags = TRUNCATED * episode.truncated | BRANCH * bool(episode.origin)
+    flags = (
+        TRUNCATED * episode.truncated
+        | BRANCH * bool(episode.origin)
+        | END_ON_BOSS_DEFEAT * r.end_on_boss_defeat
+    )
     header = _HEADER.pack(
         b"CXE1",
         2 if flags else 1,
@@ -628,7 +638,7 @@ def record_frame(episode: Episode | ReplayEpisode | Record) -> bytes:
         r.arm,
         r.split,
     )
-    parts = (episode.actions, episode.hashes.to(torch.int64))
+    parts = (episode.actions, episode.hashes)
     return zstd_compat.compress(
         header + b"".join(_tensor_bytes(t) for t in parts) + episode.origin,
     )
@@ -842,6 +852,7 @@ def _parse_record(record: bytes, *, summary: EpisodeSummary) -> Record:
         initial_state_hash=initial,
         arm=arm,
         split=split,
+        end_on_boss_defeat=bool(flags & END_ON_BOSS_DEFEAT),
     )
     return Record(
         receipt=receipt,

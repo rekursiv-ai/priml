@@ -67,6 +67,7 @@ from typing import TYPE_CHECKING, Protocol, cast, override, runtime_checkable
 import copy
 import dataclasses
 import importlib
+import math
 
 from configgle import Fig, Makeable
 from torch import Tensor
@@ -93,8 +94,8 @@ from priml.baselines.craftax.world_model.model import (
     WorldModel,
 )
 from priml.model.attention.attention import Attention, AttentionProjections
-from priml.model.attention.flash4 import Flash4UnavailableError, Flash4Varlen
-from priml.model.attention.kernel import SdpaFused, SdpaVarlen
+from priml.model.attention.flash import Flash4UnavailableError
+from priml.model.attention.kernel import Sdpa
 from priml.model.attention.rope import RoPE
 from priml.model.transformer.block import TransformerBlock
 
@@ -261,6 +262,110 @@ class InitialWeights:
         return model.eval()
 
 
+class FeatureTap(Protocol):
+    """What a step returns of the world model's final-normed state at ``obs_t``."""
+
+    def width(self, model: WorldModel) -> int:
+        """Return the floats per row the tap returns for ``model``."""
+        ...
+
+    def __call__(
+        self,
+        model: WorldModel,
+        hidden: Tensor,
+        action_mask: Tensor | None,
+    ) -> Tensor:
+        """Return ``[B, width]`` from ``hidden`` ``[B, channels]``; graph-safe.
+
+        Args:
+          model: The world model, on the engine's device and dtype.
+          hidden: The final-normed hidden state at ``obs_t``.
+          action_mask: The legal actions at ``obs_t``, nonzero where legal
+            ``[B, num_actions]``; None where the caller has none.
+
+        """
+        ...
+
+
+class HiddenState:
+    """The final-normed hidden state alone."""
+
+    class Config(Fig["HiddenState"]):
+        """No options."""
+
+    def __init__(self, config: Config) -> None:
+        del config
+
+    def width(self, model: WorldModel) -> int:
+        """Return the global stack's width."""
+        return model.start.shape[-1]
+
+    def __call__(
+        self,
+        model: WorldModel,
+        hidden: Tensor,
+        action_mask: Tensor | None,
+    ) -> Tensor:
+        """Return ``hidden``."""
+        del model, action_mask
+        return hidden
+
+
+class LegalActionProbabilities:
+    """The action head's probabilities over the legal actions, scaled, then the state.
+
+    The Lean students read ``[s p_legal, z]``: the world model's prediction of
+    the teacher's next action, a softmax of ``action_head(z)`` over the legal
+    actions, ahead of ``z`` itself. ``s`` puts the probabilities on the state's
+    scale, ``RMS(z) / RMS(p_legal)`` over the fit windows, so that a zero-init
+    projection of the two starts their gradients alike.
+    """
+
+    class Config(Fig["LegalActionProbabilities"]):
+        """The probabilities' scale."""
+
+        scale: float = 1.0
+        """Multiplier of the probabilities."""
+
+    def __init__(self, config: Config) -> None:
+        """Keep the scale.
+
+        Args:
+          config: The scale.
+
+        Raises:
+          ValueError: The scale is not finite and positive.
+
+        """
+        if not math.isfinite(config.scale) or config.scale <= 0:
+            raise ValueError(f"scale must be finite and positive, not {config.scale}")
+        self.scale = config.scale
+
+    def width(self, model: WorldModel) -> int:
+        """Return the actions plus the global stack's width."""
+        return model.action_head.weight.shape[0] + model.start.shape[-1]
+
+    def __call__(
+        self,
+        model: WorldModel,
+        hidden: Tensor,
+        action_mask: Tensor | None,
+    ) -> Tensor:
+        """Return ``[scale p_legal, hidden]``.
+
+        Raises:
+          ValueError: No legal actions came.
+
+        """
+        if action_mask is None:
+            raise ValueError(
+                "LegalActionProbabilities reads the legal actions; none came.",
+            )
+        logits = model.action_head(hidden).float()
+        legal = torch.softmax(logits.masked_fill(action_mask == 0, -math.inf), dim=-1)
+        return torch.cat([(self.scale * legal).to(hidden.dtype), hidden], dim=-1)
+
+
 class History(Protocol):
     """How each row's context is bounded once its episode outgrows the cache.
 
@@ -287,6 +392,7 @@ class History(Protocol):
         attention: CacheAttention,
         kernels: FeatureKernels,
         reprefill_rows: int,
+        tap: FeatureTap,
     ) -> FeatureEngine:
         """Return an engine of ``rows`` rows that bounds each row's context this way.
 
@@ -298,6 +404,7 @@ class History(Protocol):
           attention: The step's attention over the cache.
           kernels: The step's per-block and encoder functions.
           reprefill_rows: Rows per re-prefill forward.
+          tap: What a step returns of the state.
 
         Returns:
           engine: A fresh engine; every row begins an episode.
@@ -365,6 +472,7 @@ class Refill:
         attention: CacheAttention,
         kernels: FeatureKernels,
         reprefill_rows: int,
+        tap: FeatureTap,
     ) -> FeatureEngine:
         """Return an engine of ``rows`` rows that re-prefills them; see ``ring``.
 
@@ -376,6 +484,7 @@ class Refill:
           attention: The step's attention over the cache.
           kernels: The step's per-block and encoder functions.
           reprefill_rows: Rows per re-prefill forward.
+          tap: What a step returns of the state.
 
         Returns:
           engine: A fresh engine; every row begins an episode.
@@ -392,6 +501,7 @@ class Refill:
             attention=attention,
             kernels=kernels,
             reprefill_rows=reprefill_rows,
+            tap=tap,
         )
 
 
@@ -454,6 +564,7 @@ class Sliding:
         attention: CacheAttention,
         kernels: FeatureKernels,
         reprefill_rows: int,
+        tap: FeatureTap,
     ) -> SlidingEngine:
         """Return an engine of ``rows`` rows that slides their windows.
 
@@ -465,6 +576,7 @@ class Sliding:
           attention: The step's attention over the cache.
           kernels: The step's per-block and encoder functions.
           reprefill_rows: Rows per re-prefill forward.
+          tap: What a step returns of the state.
 
         Returns:
           engine: A fresh engine; every row begins an episode.
@@ -480,6 +592,7 @@ class Sliding:
             attention=attention,
             kernels=kernels,
             reprefill_rows=reprefill_rows,
+            tap=tap,
         )
 
 
@@ -624,7 +737,8 @@ class WorldModelFeature:
     Attributes:
       model: The world model, float32 on the CPU until the first engine;
         frozen, unless a joint learner publishes its weights into it.
-      width: Feature width, the global stack's.
+      width: Feature width, the tap's.
+      tap: What a step returns of the final-normed state.
       hook_interval: Steps the rollout takes between ``ensure_room`` calls.
       attention: The step's attention over the cache, shared by the engines.
       kernels: The step's per-block and encoder functions, shared by the engines.
@@ -661,6 +775,10 @@ class WorldModelFeature:
 
         layers: int = 20
         """Global blocks up to the tap; the final norm reads the last one's output."""
+
+        tap: Makeable[FeatureTap] = field(default_factory=HiddenState.Config)
+        """What a step returns of the final-normed state: the state alone, or
+        ``LegalActionProbabilities`` ahead of it."""
 
         hook_interval: int = 128
         """Steps between ``ensure_room`` calls: the rollout splits its horizon into
@@ -715,6 +833,11 @@ class WorldModelFeature:
         if config.layers < 1 or config.layers > blocks:
             raise ValueError(f"layers={config.layers} must be in 1..{blocks}.")
         model.requires_grad_(requires_grad=False)
+        tap = config.tap.make()
+        if config.joint and tap.width(model) != model.start.shape[-1]:
+            raise ValueError(
+                "A joint learner recomputes the hidden state alone; its tap must be it.",
+            )
         self.model = model
         self._config = config
         self.history = history
@@ -723,7 +846,8 @@ class WorldModelFeature:
         self.kernels = FeatureKernels.build(
             None if config.compile is None else config.compile.make(),
         )
-        self.width: int = model.start.shape[-1]
+        self.tap = tap
+        self.width: int = tap.width(model)
         self.hook_interval = config.hook_interval
         self.joint = config.joint
         self.context_decisions = history.context_decisions
@@ -765,7 +889,7 @@ class WorldModelFeature:
         return self.practice.archive(
             entries=entries,
             ring=self.ring,
-            width=self.width,
+            width=self.model.start.shape[-1],
             frames=self.joint,
             dtype=self._config.dtype,
             device=device,
@@ -798,6 +922,7 @@ class WorldModelFeature:
             attention=self.attention,
             kernels=self.kernels,
             reprefill_rows=config.reprefill_rows,
+            tap=self.tap,
         )
 
 
@@ -1021,7 +1146,8 @@ class FeatureEngine:
     the actions that led to them, to a learner that recomputes the features.
 
     Attributes:
-      feature: Static output ``[B, width]``, the last step's tap.
+      feature: The last step's final-normed state ``[B, width]``.
+      output: Static output ``[B, tap width]``, the tap of ``feature``.
       keys: KV cache ``[layers, B, t_max + 1, heads_kv, head]``; position
         ``t_max`` is scratch.
       values: Same shape as ``keys``.
@@ -1059,6 +1185,7 @@ class FeatureEngine:
         attention: CacheAttention,
         kernels: FeatureKernels,
         reprefill_rows: int,
+        tap: FeatureTap,
     ) -> None:
         """Allocate every row's state on the model's device.
 
@@ -1073,6 +1200,7 @@ class FeatureEngine:
           attention: The step's attention over the cache.
           kernels: The step's per-block and encoder functions.
           reprefill_rows: Rows per re-prefill forward.
+          tap: What a step returns of the state.
 
         """
         self._model = model
@@ -1124,6 +1252,8 @@ class FeatureEngine:
             else (None, None)
         )
         self.feature = torch.zeros(rows, width, dtype=dtype, device=device)
+        self._tap = tap
+        self.output = torch.zeros(rows, tap.width(model), dtype=dtype, device=device)
         self.overflow = torch.zeros(1, dtype=torch.long, device=device)
         self.invalid = torch.zeros(1, dtype=torch.long, device=device)
         self.nonfinite = torch.zeros(1, dtype=torch.long, device=device)
@@ -1141,8 +1271,10 @@ class FeatureEngine:
         observation: Tensor,
         terminals: Tensor,
         previous_action: Tensor,
+        *,
+        action_mask: Tensor | None = None,
     ) -> Tensor:
-        """Take one env step for every row; return ``feature``.
+        """Take one env step for every row; return ``output``.
 
         Reads no device value and draws no random number, so a graph can hold it.
 
@@ -1151,9 +1283,12 @@ class FeatureEngine:
           terminals: Nonzero where ``o_t`` begins an episode ``[B]``.
           previous_action: The action ids that led to ``o_t``, any number
             dtype ``[B]``; unread where an episode begins.
+          action_mask: The legal actions at ``o_t`` ``[B, num_actions]``,
+            which the tap may read; None where it reads none.
 
         Returns:
-          feature: ``[B, width]``, the final-normed hidden state at ``obs_t``.
+          output: ``[B, tap width]``, the tap of the final-normed hidden state
+            at ``obs_t``.
 
         """
         model, ring = self._model, self.ring
@@ -1198,10 +1333,11 @@ class FeatureEngine:
             torch.where(window, 1, (self.length + 2).clamp(max=self.t_max)),
         )
         self._slide()
-        self.nonfinite.add_(self.feature.isfinite().logical_not().any())
+        self.output.copy_(self._tap(model, self.feature, action_mask))
+        self.nonfinite.add_(self.output.isfinite().logical_not().any())
         self.needs_start.fill_(value=False)
         self.window.fill_(value=False)
-        return self.feature
+        return self.output
 
     def capture_state(self) -> list[Tensor]:
         """Return the tensors a graph warmup changes and must be restored (not KV).
@@ -1226,6 +1362,7 @@ class FeatureEngine:
             self.invalid,
             self.nonfinite,
             self.feature,
+            self.output,
         ]
 
     def reset(self) -> None:
@@ -1770,6 +1907,7 @@ class SlidingEngine(FeatureEngine):
         attention: CacheAttention,
         kernels: FeatureKernels,
         reprefill_rows: int,
+        tap: FeatureTap,
     ) -> None:
         """Allocate every row's state and the fallback's plan on the model's device.
 
@@ -1783,6 +1921,7 @@ class SlidingEngine(FeatureEngine):
           attention: The step's attention over the cache.
           kernels: The step's per-block and encoder functions.
           reprefill_rows: Rows per forward of a restore's re-prefill.
+          tap: What a step returns of the state.
 
         """
         super().__init__(
@@ -1796,6 +1935,7 @@ class SlidingEngine(FeatureEngine):
             attention=attention,
             kernels=kernels,
             reprefill_rows=reprefill_rows,
+            tap=tap,
         )
         self.decisions = decisions
         self.hook_interval_bound = decisions
@@ -1910,19 +2050,15 @@ def _frame_encoder(model: WorldModel) -> FrameEncoder:
             f"The feature engine encodes with a FrameEncoder, not {type(encoder)}.",
         )
     for block in encoder.stack.blocks:
-        _block_attention(block, attention=Attention, kernels=(SdpaFused,))
+        _block_attention(block, attention=Attention, kernels=(Sdpa,))
     return encoder
 
 
 def _global_block(block: nn.Module) -> tuple[TransformerBlock, VarlenAttention]:
     """Narrow a global block to the pre-norm rotary block the engine decodes."""
-    # FA4 is SdpaVarlen's function, rounded otherwise: ``scoring.load_trained`` keeps
-    # it on CUDA, and the feature parity test holds the engine to it there.
-    attn = _block_attention(
-        block,
-        attention=VarlenAttention,
-        kernels=(SdpaVarlen, Flash4Varlen),
-    )
+    # On CUDA ``Sdpa`` runs FA4, the same function rounded otherwise: the feature
+    # parity test holds the engine to it there.
+    attn = _block_attention(block, attention=VarlenAttention, kernels=(Sdpa,))
     assert isinstance(block, TransformerBlock)
     assert isinstance(attn, VarlenAttention)
     if not isinstance(attn.rope, RoPE):

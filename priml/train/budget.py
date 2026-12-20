@@ -262,21 +262,13 @@ class Preparation(Protocol):
         ...
 
 
-class Export(Protocol):
-    """Publishes a trained loop's artefacts inside the budget."""
-
-    def __call__(self, loop: TrainLoop, output: Path) -> None:
-        """Write the model artefacts of ``loop`` under ``output``."""
-        ...
-
-
 class BudgetedRun:
     """Train one loop inside one wall budget and seal a receipt.
 
     The budget clock starts when this is built, so a cold ``preparation``,
-    the loop's own construction, training, ``export`` and receipt publication
-    are all charged. The loop's time limit and the step's seconds horizon are
-    capped at the time left after preparation.
+    the loop's own construction, training, the loop's ``export`` and receipt
+    publication are all charged. The loop's time limit and the step's seconds
+    horizon are capped at the time left after preparation.
     """
 
     class Config(Fig["BudgetedRun"]):
@@ -288,9 +280,6 @@ class BudgetedRun:
 
         preparation: Makeable[Preparation] | None = None
         """Optional staging job; cache verification and construction are charged."""
-
-        export: Makeable[Export] | None = None
-        """Optional publication of the trained artefacts, charged to the budget."""
 
         protected: list[Path] = field(default_factory=list[Path])
         """Input artifacts the run directory must not overwrite."""
@@ -307,7 +296,7 @@ class BudgetedRun:
         self.budget = config.budget.make()
 
     def run(self, *args: str) -> None:
-        """Run preparation, the loop and the export, then seal the receipt.
+        """Run preparation and the loop, then seal the receipt.
 
         Args:
           *args: Forwarded to the loop's ``run``.
@@ -324,7 +313,10 @@ class BudgetedRun:
         )
         output.mkdir(parents=True)
         (output / "config.txt").write_text(
-            config.pformat(hide_default_values=False, finalize=False) + "\n",
+            config.pformat(
+                hide_default_values=False,  # pragma: no mutate[truthiness] -- pformat reads it only for its truth.
+            )
+            + "\n",
         )
         budget.metadata.update(completed=False, steps=0)
         with budget, budget.interruptible():
@@ -336,13 +328,13 @@ class BudgetedRun:
                     preparation.run()
             loop = config.loop.make()
             try:
-                self._train(loop, output, args)
+                self._train(loop, args)
             finally:
                 budget.metadata["steps"] = loop.step.global_step
                 loop.close()
 
-    def _train(self, loop: TrainLoop, output: Path, args: tuple[str, ...]) -> None:
-        """Cap the time limits at what the budget has left, train, and export."""
+    def _train(self, loop: TrainLoop, args: tuple[str, ...]) -> None:
+        """Cap the time limits at what the budget has left, then train."""
         if loop.step.global_step:
             raise ValueError("A budgeted run cannot resume an earlier training budget.")
         seconds = self.budget.training_seconds()
@@ -356,8 +348,6 @@ class BudgetedRun:
         loop.run(*args)
         if step.global_step == 0:
             raise TimeoutError("The budget left no time for a training update.")
-        if self.config.export is not None:
-            self.config.export.make()(loop, output)
         self.budget.metadata["completed"] = True
 
 

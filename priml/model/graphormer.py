@@ -22,8 +22,8 @@ from torch import Tensor, nn
 import torch
 
 from priml.model.attention.attention import Attention
-from priml.model.attention.kernel import SdpaFused
-from priml.model.custom_types import TensorModule, infer_same_width
+from priml.model.attention.kernel import Sdpa
+from priml.model.custom_types import TensorModule, chain, infer_same_width, stream
 from priml.model.embedding import Embedding
 from priml.model.linear import Linear
 from priml.model.norm import LayerNorm
@@ -54,11 +54,16 @@ def feed_forward() -> Sequential.Config:
     return ffn
 
 
-class GraphKernel(SdpaFused):
-    """Transpose projected sequence-major heads around the shared SDPA kernel."""
+class GraphKernel(nn.Module):
+    """Transpose projected sequence-major heads around the shared ``Sdpa`` kernel."""
 
-    class Config(Makes["GraphKernel"], SdpaFused.Config):
-        """Retain the standard kernel and its sequence-major layout boundary."""
+    class Config(Fig["GraphKernel"]):
+        """No options: the layout boundary wraps the standard kernel."""
+
+    def __init__(self, config: Config | None = None) -> None:
+        del config
+        super().__init__()
+        self.sdpa = Sdpa()
 
     @override
     def forward(
@@ -74,19 +79,15 @@ class GraphKernel(SdpaFused):
         **kwargs: object,
     ) -> Tensor:
         del kwargs
-        return (
-            super()
-            .forward(
-                q.transpose(0, 1),
-                k.transpose(0, 1),
-                v.transpose(0, 1),
-                dropout_p=dropout_p,
-                is_causal=is_causal,
-                attn_mask=attn_mask,
-                window=window,
-            )
-            .transpose(0, 1)
-        )
+        return self.sdpa(
+            q.transpose(0, 1),
+            k.transpose(0, 1),
+            v.transpose(0, 1),
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            attn_mask=attn_mask,
+            window=window,
+        ).transpose(0, 1)
 
 
 class GraphAttention(nn.Module):
@@ -397,6 +398,5 @@ class Graphormer(nn.Module):
         token = self.token.weight.unsqueeze(0).repeat(len(features), 1, 1)
         states = self.dropout(torch.cat([token, nodes], dim=1)).transpose(0, 1)
         attention_bias = self.attention_bias(bias, spatial, paths)
-        for block in self.blocks:
-            states = block.forward(states, attn_mask=attention_bias)
+        states = stream(chain(self.blocks, states, attn_mask=attention_bias))
         return states[0], states[1:].transpose(0, 1)

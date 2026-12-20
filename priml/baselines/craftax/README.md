@@ -182,6 +182,13 @@ The world model on the recipe, as the policy's only encoder:
   world model at about 5.9k, against `experiments.exp003`'s 509k: `exp003`
   took 145 hours, `exp007` 6.5 and `exp008` 46.
 
+Lean-prime, a fresh policy reading a frozen encoder of `experiments.exp016`'s
+play; scored on the FINAL bank, where Lean's students won 42.4-44.4%:
+
+| Experiment | Parent | Change | Score | Transitions | State | Seeds |
+|---|---|---|---:|---:|---|---|
+| [`exp009`](experiments_world_model.py) | `experiments.exp002` | The Lean students' training, reading encoder exp021's feature | 42.5 / 46.8 / 48.6% | 1B | finished | 73-75 |
+
 ## Reproduce
 
 From a fresh clone, at the repository root, after

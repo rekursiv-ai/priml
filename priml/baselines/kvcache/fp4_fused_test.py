@@ -207,6 +207,18 @@ def test_interpreted_kernel_reads_query_strides_and_real_packed_rows(
     assert torch.isfinite(strided).all()
 
 
+def test_interpreted_kernel_reads_grouped_key_heads_as_copied_heads() -> None:
+    """Attention hands the cache's key heads over uncopied; the kernel groups them."""
+    pytest.importorskip("triton")
+    q, _, _ = _cuda_case(device="cpu", batch=2, seq=2, heads=4, channels=16, length=3)
+    _, k, v = _cuda_case(device="cpu", batch=2, seq=2, heads=2, channels=16, length=3)
+    attention = Fp4TritonAttention.Config(block_l=16).make()
+    with triton_interpreter(_compiled_fp4_attention):
+        grouped = attention(q, k, v)
+        copied = attention(q, *(t.repeat_interleave(2, dim=2) for t in (k, v)))
+    assert torch.equal(grouped, copied)
+
+
 def test_the_custom_op_on_real_tensors_runs_the_direct_launch() -> None:
     """A tracer that falls back to a real run calls the op; it must launch alike."""
     pytest.importorskip("triton")

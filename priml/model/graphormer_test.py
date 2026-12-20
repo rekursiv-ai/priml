@@ -16,7 +16,8 @@ import torch
 
 from priml.cost import cost
 from priml.model.attention.attention import Attention
-from priml.model.attention.kernel import SdpaFused
+from priml.model.attention.kernel import Sdpa
+from priml.model.custom_types import chain, stream
 from priml.model.graphormer import (
     GraphAttention,
     GraphBlock,
@@ -120,8 +121,7 @@ def test_forward_composes_the_encoders_with_the_graph_token_first() -> None:
         dim=1,
     ).transpose(0, 1)
     attention_bias = model.attention_bias(bias, spatial, paths)
-    for block in model.blocks:
-        states = block(states, attn_mask=attention_bias)
+    states = stream(chain(model.blocks, states, attn_mask=attention_bias))
     assert torch.equal(graph, states[0])
     assert torch.equal(nodes, states[1:].transpose(0, 1))
     assert not torch.equal(graph, nodes[:, 0])
@@ -275,7 +275,7 @@ def test_graph_kernel_attends_over_sequence_major_heads() -> None:
     torch.manual_seed(0)
     q, k, v = (torch.randn(NODES, BATCH, HEADS, HIDDEN) for _ in range(3))
     mask = torch.randn(BATCH, HEADS, NODES, NODES)
-    expected = SdpaFused.Config().make()(
+    expected = Sdpa.Config().make()(
         q.transpose(0, 1),
         k.transpose(0, 1),
         v.transpose(0, 1),
@@ -312,7 +312,7 @@ def test_block_is_post_norm_with_a_two_dropout_feed_forward() -> None:
     mask = torch.zeros(BATCH, HEADS, NODES, NODES)
     attended = block.norm1(x + block.attn(x, attn_mask=mask))
     expected = block.norm2(attended + block.ffn(attended))
-    assert torch.allclose(block(x, attn_mask=mask), expected, atol=1e-6)
+    assert torch.allclose(stream(block(x, attn_mask=mask)), expected, atol=1e-6)
     elements = feed_forward().elements
     assert isinstance(elements, list)
     assert isinstance(elements[1], Dropout.Config)

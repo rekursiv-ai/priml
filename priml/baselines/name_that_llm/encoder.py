@@ -18,9 +18,9 @@ import torch
 
 from priml import hub
 from priml.model.attention.attention import Attention
-from priml.model.attention.kernel import SdpaFused
+from priml.model.attention.kernel import Sdpa
 from priml.model.attention.rope import RoPE, rotate_activation_dtype
-from priml.model.custom_types import AttentionKernel, TensorModule
+from priml.model.custom_types import AttentionKernel, TensorModule, stream
 from priml.model.norm import QwenRMSNorm, RMSNorm
 from priml.model.sequential import Sequential
 from priml.model.swiglu import SwiGLU
@@ -82,9 +82,7 @@ class FrozenQwen:
         split_gate_projection: bool = True
         """Keep the SwiGLU gate and up projections as the checkpoint's two."""
 
-        attention_kernel: Makeable[AttentionKernel] = field(
-            default_factory=SdpaFused.Config,
-        )
+        attention_kernel: Makeable[AttentionKernel] = field(default_factory=Sdpa.Config)
         """Native attention kernel; the CPU golden injects unfused attention."""
 
         release_model: Callable[[], object] = gc.collect
@@ -274,7 +272,7 @@ def selected_hidden_states(
     selected: dict[int, Tensor] = {0: hidden} if 0 in layers else {}
     for index, block in enumerate(model.blocks, start=1):
         assert isinstance(block, TransformerBlock)
-        hidden = block(hidden, attn_mask=mask, is_causal=False)
+        hidden = stream(block(hidden, attn_mask=mask, is_causal=False))
         if index == model.num_layers:
             hidden = final_norm(hidden)
         if index in layers:

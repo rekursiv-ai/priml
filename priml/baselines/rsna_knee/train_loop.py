@@ -27,7 +27,9 @@ from priml.metrics.roc_auc import MacroRocAuc
 from priml.paths import resolve_working_dir
 from priml.runtime import get_device
 from priml.timer import CheckpointableStepTimer
-from priml.train.budget import BudgetedRun, Export, WallBudget
+from priml.train.budget import BudgetedRun, WallBudget
+from priml.train.checkpointer import Checkpointer, MultiCheckpointer
+from priml.train.custom_types import CheckpointerProtocol
 from priml.train.tracker import FileTracker
 from priml.train.train_loop import TrainLoop
 from priml.train.train_step import TrainStep
@@ -35,6 +37,8 @@ from priml.train.train_step import TrainStep
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
+
+    from priml.custom_types import CheckpointableProtocol
 
 
 RECEIPT: Final = "acquisition.json"
@@ -575,6 +579,77 @@ class ProbabilityAuc(MacroRocAuc):
         super().update(logits.float().sigmoid(), **batch)
 
 
+class ColdExport:
+    """Publish the trained weights, holdout probabilities and split.
+
+    A checkpointer that writes only at the end of training and never resumes.
+    """
+
+    class Config(Fig["ColdExport"]):
+        """No fields; the export reads everything from the finished loop."""
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+
+    def maybe_save(self, target: CheckpointableProtocol, step: int) -> bool:
+        """Write nothing mid-run: the artefacts describe the finished run."""
+        del target, step
+        return False
+
+    def save(self, target: CheckpointableProtocol, step: int) -> None:
+        """Write the model artefacts of the finished cold run into its directory.
+
+        Args:
+          target: The trained loop over cold studies, scored on the full holdout.
+          step: Optimizer updates behind the weights.
+
+        """
+        loop = target
+        assert isinstance(loop, TrainLoop)
+        train_step, data = loop.step, loop.dataset
+        assert isinstance(train_step, TrainStep)
+        assert isinstance(data, ColdStudies)
+        metric = loop.metrics_eval[""]
+        assert isinstance(metric, ProbabilityAuc)
+        export_run(
+            Path(loop.working_dir),
+            model=train_step.model,
+            steps=step,
+            prepared=data.prepared,
+            validation=data.validation_studies,
+            predictions=torch.cat(metric.predictions),
+        )
+        synchronize(train_step.device)
+
+    def on_eval(
+        self,
+        target: CheckpointableProtocol,
+        step: int,
+        metrics: Mapping[str, float],
+    ) -> bool:
+        """Write nothing on an eval: the end of training writes the artefacts."""
+        del target, step, metrics
+        return False
+
+    def load(
+        self,
+        target: CheckpointableProtocol,
+        *,
+        max_steps: float,
+        guard: bool = True,
+    ) -> bool:
+        """Resume nothing: the cold protocol starts every run fresh."""
+        del target, max_steps, guard
+        return False
+
+    def available_steps(self) -> list[int]:
+        """Return no steps: the artefacts are not a checkpoint a run resumes from."""
+        return []
+
+    def close(self) -> None:
+        """Release nothing: ``save`` finishes its writes before returning."""
+
+
 class KneeTrainLoop(TrainLoop):
     """Use the shared training loop on cold DICOM studies and a finding-pooled model."""
 
@@ -592,6 +667,13 @@ class KneeTrainLoop(TrainLoop):
         dataset: ColdStudies.Config = field(default_factory=ColdStudies.Config)
         """Path-built cold DICOM data and patient-disjoint holdout."""
 
+        checkpointer: Makeable[CheckpointerProtocol] | None = field(
+            default_factory=lambda: MultiCheckpointer.Config(
+                parts=[Checkpointer.Config(), ColdExport.Config()],
+            ),
+        )
+        """Resumable state on its cadence, and the cold artefacts at the end."""
+
         @override
         def finalize(self) -> Self:
             if self.dataset.preparation.base_dir is None:
@@ -603,39 +685,6 @@ class KneeTrainLoop(TrainLoop):
             ):
                 backbone.base_dir = self.base_dir
             return super().finalize()
-
-
-class ColdExport:
-    """Publish the trained weights, holdout probabilities and split."""
-
-    class Config(Fig["ColdExport"]):
-        """No fields; the export reads everything from the finished loop."""
-
-    def __init__(self, config: Config) -> None:
-        self.config = config
-
-    def __call__(self, loop: TrainLoop, output: Path) -> None:
-        """Write the model artefacts of the finished cold run.
-
-        Args:
-          loop: The trained loop over cold studies, scored on the full holdout.
-          output: Existing run directory.
-
-        """
-        step, data = loop.step, loop.dataset
-        assert isinstance(step, TrainStep)
-        assert isinstance(data, ColdStudies)
-        metric = loop.metrics_eval[""]
-        assert isinstance(metric, ProbabilityAuc)
-        export_run(
-            output,
-            model=step.model,
-            steps=step.global_step,
-            prepared=data.prepared,
-            validation=data.validation_studies,
-            predictions=torch.cat(metric.predictions),
-        )
-        synchronize(step.device)
 
 
 class ColdRun(BudgetedRun):
@@ -652,9 +701,6 @@ class ColdRun(BudgetedRun):
             ),
         )
         """Shared cold clock, evaluation reserve and durable receipt ownership."""
-
-        export: Makeable[Export] | None = field(default_factory=ColdExport.Config)
-        """Weights, holdout probabilities and split, charged to the budget."""
 
         @property
         def cold_loop(self) -> KneeTrainLoop.Config:
@@ -718,7 +764,7 @@ class ColdRun(BudgetedRun):
         super().run()
 
     @override
-    def _train(self, loop: TrainLoop, output: Path, args: tuple[str, ...]) -> None:
+    def _train(self, loop: TrainLoop, args: tuple[str, ...]) -> None:
         step, data = loop.step, loop.dataset
         assert isinstance(step, TrainStep)
         assert isinstance(data, ColdStudies)
@@ -731,7 +777,7 @@ class ColdRun(BudgetedRun):
             train_studies=data.train_studies,
             validation_studies=data.validation_studies,
         )
-        super()._train(loop, output, args)
+        super()._train(loop, args)
         tracker = self.cold.cold_loop.tracker
         assert isinstance(tracker, FileTracker.Config)
         tracked = json_loads(Path(tracker.working_dir).read_text(), dict[str, float])

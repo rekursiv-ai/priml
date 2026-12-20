@@ -33,7 +33,7 @@ from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.mla import MultiHeadLatentAttention
 from priml.model.attention.multi_stream import MultiStreamAttention
-from priml.model.custom_types import TensorModule
+from priml.model.custom_types import MultiTensorModule, stream
 from priml.model.embedding import Embedding
 from priml.model.linear import EnsembleLinear, Linear
 from priml.model.moe import MoE, SoftmaxRouter
@@ -331,7 +331,7 @@ def _record_case(
         torch.manual_seed(0)
         model, x = build()
         randomize_parameters(model, seed=7, std=0.2)
-        dense = cast(TensorModule, model)(x)
+        dense = stream(cast(MultiTensorModule, model)(x))
         assert torch.count_nonzero(dense) > 0
         sharded = apply_tensor_parallel(model, mesh)
         # Guard against silent replication: for a case meant to shard,
@@ -343,7 +343,7 @@ def _record_case(
         if sharding_expected and not has_dtensor:
             target.write_text("FAIL:no-dtensor-param (silently replicated?)")
             return
-        out = cast(TensorModule, sharded)(x)
+        out = stream(cast(MultiTensorModule, sharded)(x))
         full = out.full_tensor() if isinstance(out, DTensor) else out
         if torch.allclose(full, dense, rtol=1e-4, atol=1e-5):
             target.write_text("ok")

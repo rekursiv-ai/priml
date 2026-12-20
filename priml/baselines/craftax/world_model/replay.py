@@ -25,6 +25,8 @@ here from its record alone, with that library's semantics:
   environment stream starts at the seed and ``generate_world_numba`` fills a zeroed
   State. A branch starts from its ``origin`` instead, the XOR of its start
   state's snapshot with that reset world's;
+- every step plays the game's default rules, ending at the necromancer's fall
+  when the receipt says the episode did (:func:`archived_rules`);
 - before decisions 0, 256, 512, ... the FNV-1a hash of the State's bytes must
   equal the recorded one;
 - each decision's token frame is taken from the State before its step, and its
@@ -222,6 +224,23 @@ def fnv1a_numba(data: Array1[int]) -> np.uint64:
         value ^= np.uint64(byte)
         value *= prime
     return value
+
+
+def archived_rules(*, end_on_boss_defeat: bool) -> Rules:
+    """Return the rules an archived episode played, the only ones replay plays.
+
+    The game's defaults, ending at the necromancer's fall when the episode's
+    receipt says so: a record holds no other rule, so capture refuses any
+    other (``capture.env``).
+
+    Args:
+      end_on_boss_defeat: ``Receipt.end_on_boss_defeat``.
+
+    Returns:
+      rules: What every step of the episode played by.
+
+    """
+    return Rules(end_on_boss_defeat=end_on_boss_defeat)
 
 
 def reset_world(world_seed: int) -> tuple[NDArray[np.void], NDArray[np.uint32]]:
@@ -662,23 +681,26 @@ def _status(
     """Step decisions ``[first, last)``; return ``replay_run``'s status, as ``_run_numba``."""
     if first == last:
         return MATCHED, False
-    actions = episode.actions.to(torch.uint8).contiguous().numpy()
-    hashes = episode.hashes.to(torch.int64).contiguous().numpy().view(np.uint64)
+    actions = episode.actions.contiguous().numpy()
+    hashes = episode.hashes.contiguous().numpy().view(np.uint64)
     decisions = len(actions)
+    # Every caller bounds ``first`` and ``last`` within the episode.
     if (
         not decisions
         or len(hashes) != -(-decisions // HASH_STRIDE) + 1
-        or first > last
-        or last > decisions
         or actions[first:last].max() >= ATN_DIM
     ):
-        raise ValueError("Invalid replay arguments.")
-    empty = _empty_frames(0)
+        raise ValueError(
+            "Invalid replay arguments.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+        )
+    empty = _empty_frames(
+        0,  # pragma: no mutate -- Unwritten: with no outputs the kernel writes no frame.
+    )
     status, ends_elsewhere = _run_numba(
         states,
         states.view(np.uint8),
         rng,
-        new_stats(1),
+        new_stats(1),  # pragma: no mutate -- The kernel reads only row 0.
         actions,
         hashes,
         first,
@@ -686,10 +708,12 @@ def _status(
         episode.truncated,
         outputs is not None,
         *_arrays(empty if outputs is None else outputs),
-        Rules(),
+        archived_rules(end_on_boss_defeat=episode.receipt.end_on_boss_defeat),
     )
     if status == REJECTED:
-        raise ValueError("A token value lies outside the schema.")
+        raise ValueError(
+            "A token value lies outside the schema.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+        )
     return status, ends_elsewhere
 
 

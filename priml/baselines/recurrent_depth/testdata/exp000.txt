@@ -26,7 +26,7 @@ RecurrentDepthLoop.Config(
         │                   frequencies=HuggingFaceFrequencies.Config(base=50000.0),
         │                   dtype=torch.float32
         │               ),
-        │               kernel=SdpaFused.Config(),
+        │               kernel=Sdpa.Config(),
         │               std=0.008703882797784892,
         │               std_out=0.0005356869554443541
         │           ),

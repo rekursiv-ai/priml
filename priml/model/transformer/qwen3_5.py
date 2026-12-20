@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import field
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Self, cast, override
+from typing import TYPE_CHECKING, Literal, Self, override
 
 import math
 
@@ -23,7 +23,9 @@ from priml.model.custom_types import (
     ChannelsIn,
     LayerCache,
     TensorModule,
+    chain,
     propagate_attr,
+    stream,
 )
 from priml.model.embedding import Embedding
 from priml.model.linear import Linear
@@ -269,9 +271,7 @@ class Qwen35(Transformer):
             # so it is absorbed by **kwargs, but the first one that does would
             # see a different shape than `positions`.
             block_kwargs["position_ids"] = position_ids
-        for block in self.blocks:
-            x = cast(Tensor, block(x, cache=cache, **block_kwargs))
-        return x
+        return stream(chain(self.blocks, x, cache=cache, **block_kwargs))
 
     @override
     def forward(self, x: Tensor, /, **kwargs: object) -> Tensor:

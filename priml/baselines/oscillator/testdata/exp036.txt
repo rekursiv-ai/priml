@@ -103,7 +103,8 @@ BudgetStudy.Config(
         │   │   │   │   │   │           proj_out=None,
         │   │   │   │   │   │           init_weight=priml.model.init.kaiming_uniform,
         │   │   │   │   │   │           depth_index=((0, 2),),
-        │   │   │   │   │   │           attn_kernel=SdpaFused.Config()
+        │   │   │   │   │   │           attn_kernel=Sdpa.Config(),
+        │   │   │   │   │   │           compiler=None
         │   │   │   │   │   │       ),
         │   │   │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │   │   │           channels_in=32,
@@ -122,7 +123,8 @@ BudgetStudy.Config(
         │   │   │   │   │   │           up_proj=None,
         │   │   │   │   │   │           middle=None,
         │   │   │   │   │   │           down_proj=None,
-        │   │   │   │   │   │           shard='colwise'
+        │   │   │   │   │   │           shard='colwise',
+        │   │   │   │   │   │           compiler=None
         │   │   │   │   │   │       ),
         │   │   │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │   │   │           channels_in=32,
@@ -142,7 +144,8 @@ BudgetStudy.Config(
         │   │   │   │   │   │       ),
         │   │   │   │   │   │       prenorm=True,
         │   │   │   │   │   │       checkpoint=False,
-        │   │   │   │   │   │       depth_index=((0, 2),)
+        │   │   │   │   │   │       depth_index=((0, 2),),
+        │   │   │   │   │   │       compiler=None
         │   │   │   │   │   │   ),
         │   │   │   │   │   │   TransformerBlock.Config(
         │   │   │   │   │   │       channels_in=32,
@@ -173,7 +176,8 @@ BudgetStudy.Config(
         │   │   │   │   │   │           proj_out=None,
         │   │   │   │   │   │           init_weight=priml.model.init.kaiming_uniform,
         │   │   │   │   │   │           depth_index=((1, 2),),
-        │   │   │   │   │   │           attn_kernel=SdpaFused.Config()
+        │   │   │   │   │   │           attn_kernel=Sdpa.Config(),
+        │   │   │   │   │   │           compiler=None
         │   │   │   │   │   │       ),
         │   │   │   │   │   │       ffn=SwiGLU.Config(
         │   │   │   │   │   │           channels_in=32,
@@ -192,7 +196,8 @@ BudgetStudy.Config(
         │   │   │   │   │   │           up_proj=None,
         │   │   │   │   │   │           middle=None,
         │   │   │   │   │   │           down_proj=None,
-        │   │   │   │   │   │           shard='colwise'
+        │   │   │   │   │   │           shard='colwise',
+        │   │   │   │   │   │           compiler=None
         │   │   │   │   │   │       ),
         │   │   │   │   │   │       norm1=RMSNorm.Config(
         │   │   │   │   │   │           channels_in=32,
@@ -212,7 +217,8 @@ BudgetStudy.Config(
         │   │   │   │   │   │       ),
         │   │   │   │   │   │       prenorm=True,
         │   │   │   │   │   │       checkpoint=False,
-        │   │   │   │   │   │       depth_index=((1, 2),)
+        │   │   │   │   │   │       depth_index=((1, 2),),
+        │   │   │   │   │   │       compiler=None
         │   │   │   │   │   │   )
         │   │   │   │   │   ],
         │   │   │   │   │   repeat=1,

@@ -19,7 +19,7 @@ Example::
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Protocol
 
 import math
 
@@ -28,7 +28,7 @@ from torch import Tensor, nn
 import torch
 
 from priml.model.attention.kvcache import HasModules, alloc_layer_cache
-from priml.model.custom_types import TensorModule, has_weight
+from priml.model.custom_types import TensorModule, chain, has_weight, stream
 
 
 if TYPE_CHECKING:
@@ -166,9 +166,7 @@ def generate(
 
 def _decode(model: TransformerLike, x: Tensor, *, cache: LayerCache) -> Tensor:
     """Run every block on ``x``, each reading and updating its slot of ``cache``."""
-    for block in model.blocks:
-        x = cast(Tensor, block(x, cache=cache))
-    return x
+    return stream(chain(model.blocks, x, cache=cache))
 
 
 def _sample(logits: Tensor, temperature: float, top_k: int, top_p: float) -> Tensor:

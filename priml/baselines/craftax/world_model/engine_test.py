@@ -45,7 +45,7 @@ from priml.baselines.craftax.world_model.testing import (
     tiny_model,
 )
 from priml.model.attention.attention import Attention
-from priml.model.attention.kernel import SdpaNaive, SdpaVarlen
+from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.model.transformer.block import TransformerBlock
 from priml.testing.bfb import host_agnostic_numerics
 from priml.testing.golden import assert_tensor_golden
@@ -181,7 +181,7 @@ def test_decoder_attention_on_another_kernel_is_refused(cross: bool) -> None:
     attention = block.cross_attn if cross else block.attn
     assert isinstance(attention, Attention)
     attention.attn_kernel = SdpaNaive()
-    with pytest.raises(ValueError, match="decoder attention as SdpaFused"):
+    with pytest.raises(ValueError, match="decoder attention as Sdpa"):
         Engine(model, rows=1, t_max=8, generator=torch.Generator())
 
 
@@ -190,8 +190,8 @@ def test_global_attention_on_another_kernel_is_refused() -> None:
     block = model.transformer.blocks[0]
     assert isinstance(block, TransformerBlock)
     assert isinstance(block.attn, VarlenAttention)
-    block.attn.attn_kernel = _OtherVarlen(SdpaVarlen.Config())
-    with pytest.raises(ValueError, match="global attention as SdpaVarlen"):
+    block.attn.attn_kernel = _OtherVarlen(Sdpa.Config())
+    with pytest.raises(ValueError, match="global attention as Sdpa"):
         Engine(model, rows=1, t_max=8, generator=torch.Generator())
 
 
@@ -719,7 +719,7 @@ def _copy_into(target: object, source: object) -> None:
         )
 
 
-class _OtherVarlen(SdpaVarlen):
+class _OtherVarlen(Sdpa):
     """A varlen kernel the engine was never held to: a subclass may change the math."""
 
 

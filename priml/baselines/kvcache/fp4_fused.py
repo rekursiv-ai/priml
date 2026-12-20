@@ -92,7 +92,9 @@ class Fp4TritonAttention(nn.Module):
 
         Args:
           q: Queries ``[batch, seq, heads, channels]``, bfloat16.
-          k: Packed keys ``[batch, length, heads, code_width + 4]``, uint8.
+          k: Packed keys ``[batch, length, heads_kv, code_width + 4]``, uint8;
+            ``heads_kv`` divides ``heads``, and query head ``h`` reads key head
+            ``h // (heads // heads_kv)``.
           v: Packed values, shaped like ``k``.
           dropout_p: Must be 0; this kernel trains nothing.
           is_causal: Bottom-right causal masking; the frozen ladder's calls.
@@ -135,6 +137,8 @@ class Fp4TritonAttention(nn.Module):
                 f"Queries carry {channels} channels over packed width "
                 f"{k.shape[-1]}; expected {channels // 2 + SCALE_COLUMNS}.",
             )
+        if heads != k.shape[2] and heads % k.shape[2] == 0:
+            k, v = (t.repeat_interleave(heads // k.shape[2], dim=2) for t in (k, v))
         if k.shape != v.shape or k.shape[:2] != (batch, length) or k.shape[2] != heads:
             raise ValueError(
                 f"Packed keys {tuple(k.shape)} must match values and line up "

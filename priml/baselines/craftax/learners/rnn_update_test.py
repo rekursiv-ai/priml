@@ -39,6 +39,7 @@ from priml.baselines.craftax.testing import (
 )
 from priml.baselines.craftax.train_step import CraftaxTrainStep, LearnerRollout
 from priml.loss.policy_gradient import TorchPPO
+from priml.train.parallelism import NoParallel
 
 
 if TYPE_CHECKING:
@@ -395,7 +396,7 @@ def test_captured_epochs_resume_exactly_on_the_gpu() -> None:
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA device")
     config = _tiny_config()
-    config.parallelism.device = "cuda"
+    config.parallelism = NoParallel.Config(device="cuda")
     config.sampler = PhiloxSampler.Config()
     config.train_budget_steps = 4
     straight = _make(config)
@@ -450,7 +451,7 @@ def test_exp012s_update_matches_its_golden(regenerate_golden: bool) -> None:
     assert isinstance(learner, ShuffledTrajectories.Config)
     learner.num_minibatches = 2
     learner.num_passes = 1
-    config.parallelism.device = "cpu"
+    config.parallelism = NoParallel.Config(device="cpu")
     config.sampler = TorchPhiloxSampler.Config().update(
         config.sampler,
         skip_missing=True,

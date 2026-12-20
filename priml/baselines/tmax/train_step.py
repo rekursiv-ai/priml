@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import field
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Self, cast, override
+from typing import TYPE_CHECKING, cast, override
 
 import math
 
@@ -19,7 +19,6 @@ from treekle import ReadError, from_plain, json_loads
 
 import torch
 
-from priml import hub
 from priml.baselines.tmax.data import data_parallel_shape
 from priml.baselines.tmax.objective import (
     BinaryDivergenceFn,
@@ -37,32 +36,16 @@ from priml.baselines.tmax.scoring import (
     response_logprobs,
 )
 from priml.model.attention.gated_attention import GatedAttention
-from priml.model.attention.kernel import SdpaFused
+from priml.model.attention.kernel import Sdpa
 from priml.model.linear import Linear
 from priml.model.special import TiedLinear
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3_5 import Qwen35
 from priml.model.transformer.qwen3_5_weights import export_hf_state_dict
-from priml.paths import resolve_working_dir
-from priml.runtime import is_rank_zero
 from priml.train.custom_types import GradientClipProtocol
 from priml.train.grad_clip import GlobalNormClip
 from priml.train.train_step import TrainStep
-
-
-_HF_AUXILIARY_FILE_NAMES: Final = (
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "special_tokens_map.json",
-    "added_tokens.json",
-    "vocab.json",
-    "merges.txt",
-    "tokenizer.model",
-    "chat_template.jinja",
-    "generation_config.json",
-)
-"""Text-model files a Tmax checkpoint may carry into an HF export."""
 
 
 if TYPE_CHECKING:
@@ -239,34 +222,6 @@ class TMaxDPPOTrainStep(TrainStep):
         model_path: Path | str | None = None
         """Local Hugging Face checkpoint directory for the cluster recipe."""
 
-        base_dir: Path | str | None = None
-        """Run directory supplied by the experiment."""
-
-        working_dir: Path | str = "/"
-        """This step's directory inside the experiment run."""
-
-        export_dir: Path | str | None = None
-        """Directory the trained policy is exported to at each epoch boundary.
-
-        ``None`` never writes. The export carries the staged checkpoint's
-        text ``config.json`` (copied verbatim for a text-only source, or
-        derived from the released multimodal source's ``text_config``
-        exactly the way upstream's own text-model save writes it), its
-        tokenizer files, and ``model.safetensors`` in Hugging Face names --
-        the format the rollout collector and the Terminal-Bench evaluation
-        serve. The published run is a single finite epoch: its live dataset
-        runs out after the configured number of updates, so the export runs
-        at a real epoch boundary.
-        """
-
-        @override
-        def finalize(self) -> Self:
-            """Resolve working and export paths before building the step."""
-            self.working_dir = resolve_working_dir(self.base_dir, self.working_dir)
-            if self.export_dir is not None:
-                self.export_dir = resolve_working_dir(self.working_dir, self.export_dir)
-            return super().finalize()
-
         optimizer: Makeable[Callable[..., torch.optim.Optimizer]] = field(
             default_factory=lambda: PartialConfig(
                 torch.optim.AdamW,
@@ -391,8 +346,8 @@ class TMaxDPPOTrainStep(TrainStep):
         super().__init__(config)
         self.config = config
         self._dp_world = data_parallel_shape()[1]
-        # Export re-reads both at the epoch boundary: the staged checkpoint
-        # owns the config and the known tokenizer files the export carries.
+        # An export re-reads both: the staged checkpoint owns the config and
+        # the known tokenizer files the export carries.
         self._checkpoint = checkpoint
         self._checkpoint_metadata = metadata
         if checkpoint is not None:
@@ -503,26 +458,23 @@ class TMaxDPPOTrainStep(TrainStep):
             self.config.model,
         )
 
-    def export_checkpoint(self, directory: Path | str) -> Path | None:
-        """Write the trained policy as a Hugging Face text checkpoint.
+    @property
+    def hf_source(self) -> Path | None:
+        """The staged checkpoint, whose tokenizer files an export carries."""
+        return self._checkpoint
 
-        Every rank participates -- gathering FSDP shards is collective --
-        but only rank zero serializes, so the directory is written once.
-
-        Args:
-          directory: Destination, created if absent.
+    def hf_config(self) -> dict[str, object]:
+        """Return the text ``config.json`` an export carries.
 
         Returns:
-          directory: The written checkpoint root on rank zero; ``None``
-            elsewhere. Reloads bit-for-bit via :meth:`Qwen35.load`.
+          config: The staged config, or for the released multimodal source the
+            text-only config upstream's own text-model save writes.
 
         Raises:
-          ValueError: No staged source carries ``config.json`` and the
-            tokenizer, or the staged config declares no text architecture
-            to export.
+          ValueError: No staged source carries ``config.json``.
 
         """
-        if self._checkpoint_metadata is None or self._checkpoint is None:
+        if self._checkpoint_metadata is None:
             raise ValueError(
                 "Checkpoint export needs the staged source (step.model_path) "
                 "for config.json and the tokenizer; a checkpoint-free model "
@@ -535,28 +487,8 @@ class TMaxDPPOTrainStep(TrainStep):
             # save writes, derived rather than rejected: the trainer behind
             # the released recipe holds the text model, and its save is what
             # the rollout collector and the evaluation serve.
-            metadata = _text_only_config(metadata)
-        state = self.hf_state_dict()
-        if not is_rank_zero():
-            return None
-        return hub.save_hf_checkpoint(
-            directory,
-            metadata,
-            state,
-            auxiliary_files=_hf_auxiliary_files(self._checkpoint),
-        )
-
-    @override
-    def on_epoch_end(self) -> None:
-        """Flush a partial accumulation, then export the trained policy.
-
-        The published run is a single epoch, so its one boundary is the end
-        of training; with ``export_dir`` unset, this hook only flushes.
-        """
-        super().on_epoch_end()
-        if self.config.export_dir is None:
-            return
-        self.export_checkpoint(self.config.export_dir)
+            return _text_only_config(metadata)
+        return dict(metadata)
 
     def _loss(
         self,
@@ -803,7 +735,7 @@ def _world_scaled(result: TrainStepOutput, world: int) -> TrainStepOutput:
 # row holds a ``[heads, 67584, 67584]`` score tensor -- ~145 GB in bfloat16 for Qwen
 # 3.5-4B's 32 query heads -- before any mask or softmax is applied. The row cannot be
 # scored at all, which is why the released launcher passes ``--sequence_parallel_size
-# 4`` and a fused kernel. ``SdpaFused`` dispatches to the same flash/memory-efficient
+# 4`` and a fused kernel. ``Sdpa`` dispatches to the same flash/memory-efficient
 # backends and never materializes the scores.
 #
 # Applied only where the staged checkpoint supplies the architecture, so the CPU-sized
@@ -817,7 +749,7 @@ def _cluster_attention(config: Qwen35.Config) -> Qwen35.Config:
         if not isinstance(block, TransformerBlock.Config):
             raise TypeError("Qwen3.5 requires TransformerBlock configs.")
         if isinstance(block.attn, GatedAttention.Config):
-            block.attn.attn_kernel = SdpaFused.Config()
+            block.attn.attn_kernel = Sdpa.Config()
     return config
 
 
@@ -885,13 +817,4 @@ def _tokenizer_pad_token_id(checkpoint: Path) -> int:
     raise ValueError(
         f"{path} names no pad token with a resolvable id; set "
         "step.pad_token_id explicitly.",
-    )
-
-
-def _hf_auxiliary_files(checkpoint: Path) -> tuple[Path, ...]:
-    """Select the known text-model files carried into an HF export."""
-    return tuple(
-        path
-        for name in _HF_AUXILIARY_FILE_NAMES
-        if (path := checkpoint / name).is_file()
     )

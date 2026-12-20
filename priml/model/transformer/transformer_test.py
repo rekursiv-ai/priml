@@ -146,6 +146,28 @@ def test_model_forwards_the_open_message_bus_to_every_block() -> None:
     assert messages == [message, message]
 
 
+def test_a_shared_rotary_rotates_every_block_once_per_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each attention computing its own factors costs a layer 6 kernels where 2
+    do (Qwen3-0.6B, 64 rows: 7.6 against 3.0 us); the stack computes them once.
+    """
+    config = _tiny_config()
+    plain = config.make()
+    config.rope = RoPE.Config(channels_head=8)
+    shared = config.make()
+    shared.load_state_dict(plain.state_dict())
+    assert isinstance(shared.rope, RoPE)
+    calls = Mock(wraps=shared.rope.forward)
+    monkeypatch.setattr(shared.rope, "forward", calls)
+    tokens, positions = torch.randint(0, 128, (2, 4)), torch.arange(3, 7)
+    expected = plain(tokens, positions=positions)
+    assert torch.equal(shared(tokens, positions=positions), expected)
+    assert calls.call_count == 1
+    assert torch.equal(shared(tokens), plain(tokens))
+    assert calls.call_count == 1
+
+
 def test_model_forwards_the_open_message_bus_through_output_layers() -> None:
     messages: list[object] = []
     model = _tiny_config().make()

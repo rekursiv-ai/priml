@@ -114,7 +114,8 @@ RegimeBenchmark.Config(
         │       │   │           up_proj=None,
         │       │   │           middle=None,
         │       │   │           down_proj=None,
-        │       │   │           shard=None
+        │       │   │           shard=None,
+        │       │   │           compiler=None
         │       │   │       )
         │       │   │   ),
         │       │   │   optimizer=PartialConfig(

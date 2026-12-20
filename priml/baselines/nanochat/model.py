@@ -21,7 +21,7 @@ References:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import field
 from functools import partial
 from typing import Protocol, Self, cast, override
@@ -47,8 +47,10 @@ from priml.model.custom_types import (
     HasDepthIndex,
     HasResetParameters,
     HeadGeometry,
+    MultiTensorModule,
     TensorModule,
     propagate_attr,
+    stream,
 )
 from priml.model.embedding import Embedding
 from priml.model.init import normal, unit_fan_in_uniform
@@ -344,10 +346,12 @@ class NanoChatLM(nn.Module):
             # membership is tested before the lookup.
             name = str(layer)
             gated = name in self.value_embeds
-            x = cast(_BlockCallable, block)(
-                x,
-                cos_sin=cos_sin,
-                value_embedding=self.value_embeds[name](tokens) if gated else None,
+            x = stream(
+                cast(_BlockCallable, block)(
+                    x,
+                    cos_sin=cos_sin,
+                    value_embedding=self.value_embeds[name](tokens) if gated else None,
+                ),
             )
         return self.lm_head(self.norm_out(x))
 
@@ -447,7 +451,7 @@ class _BlockCallable(Protocol):
         *,
         cos_sin: tuple[Tensor, Tensor],
         value_embedding: Tensor | None,
-    ) -> Tensor: ...
+    ) -> tuple[Tensor, Mapping[str, object]]: ...
 
 
 def _inner_width(block: HasAttention) -> int:
@@ -604,16 +608,22 @@ class SourceReuseTransformerBlock(TransformerBlock):
         """Configure a prenorm block accepting an earlier attention source."""
 
     @override
-    def _forward(self, x: Tensor, **kwargs: object) -> Tensor:
+    def _forward(
+        self,
+        x: Tensor,
+        residual: Tensor | None,
+        /,
+        **kwargs: object,
+    ) -> tuple[Tensor, dict[str, Tensor | None]]:
         source = kwargs.pop("attention_source", None)
         if source is None:
-            return super()._forward(x, **kwargs)
+            return super()._forward(x, residual, **kwargs)
         if not self.prenorm:
             raise ValueError("An attention source is read through norm1: prenorm only.")
         assert isinstance(source, Tensor)
-        attention = self.attn(self.norm1(source, **kwargs), **kwargs)
-        x = x + attention
-        return x + self.ffn(self.norm2(x, **kwargs), **kwargs)
+        r = x if residual is None else x + residual
+        r = self.attn(self.norm1(source, **kwargs), **kwargs) + r
+        return self.ffn(self.norm2(r, **kwargs), **kwargs), {"residual": r}
 
 
 class MemoryNanoChatLM(NanoChatLM):
@@ -768,7 +778,7 @@ class MemoryNanoChatLM(NanoChatLM):
                     messages["bigram_value"] = self.bigrams[name](tokens)
                 if name in self.trigrams:
                     messages["trigram_value"] = self.trigrams[name](tokens)
-            x = cast(Tensor, block(x, **messages))
+            x = stream(cast(MultiTensorModule, block)(x, **messages))
             if layer == self.attention_source_after_layer:
                 attention_source = x
             if (

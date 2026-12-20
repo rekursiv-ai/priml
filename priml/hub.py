@@ -26,6 +26,7 @@ from priml.lib.userdirs import cache_dir
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
+    from huggingface_hub import errors, hf_hub_download
     from safetensors.torch import load_file, save_file
     from transformers.modeling_utils import PreTrainedModel
     from transformers.models.auto.auto_factory import _BaseAutoModelClass
@@ -33,6 +34,8 @@ if TYPE_CHECKING:
 else:
     from wrapt import lazy_import
 
+    errors = lazy_import("huggingface_hub.errors")
+    hf_hub_download = lazy_import("huggingface_hub", "hf_hub_download")
     load_file = lazy_import("safetensors.torch", "load_file")
     save_file = lazy_import("safetensors.torch", "save_file")
 
@@ -340,6 +343,49 @@ def load_hf_checkpoint(
     return from_plain(hf_model.config.to_dict(), dict[str, object]), {
         key: value.detach().cpu() for key, value in hf_model.state_dict().items()
     }
+
+
+def hf_checkpoint_file(path_or_repo: Path | str, name: str) -> Path | None:
+    """Return one file of an HF checkpoint, read in place or fetched from the Hub.
+
+    A local directory holding ``config.json`` is read in place, as
+    :func:`load_hf_checkpoint` reads it; anything else is a Hub repo id.
+
+    Args:
+      path_or_repo: Local checkpoint directory, or a HuggingFace repo id.
+      name: The file, e.g. ``tokenizer.json``.
+
+    Returns:
+      path: The file; ``None`` when the directory lacks it or the Hub reports
+        the repo has no such entry. Any other Hub failure raises.
+
+    """
+    path = Path(path_or_repo)
+    if (path / "config.json").exists():
+        local = path / name
+        return local if local.is_file() else None
+    try:
+        return Path(hf_hub_download(str(path_or_repo), name))
+    except errors.RemoteEntryNotFoundError:
+        return None
+
+
+def hf_auxiliary_files(path_or_repo: Path | str, names: Iterable[str]) -> list[Path]:
+    """Return those of ``names`` an HF checkpoint holds, in ``names``' order.
+
+    Args:
+      path_or_repo: Local checkpoint directory, or a HuggingFace repo id.
+      names: Files wanted beside the weights, e.g. the tokenizer's.
+
+    Returns:
+      files: Each file of ``names`` the checkpoint has; see :func:`hf_checkpoint_file`.
+
+    """
+    return [
+        path
+        for name in names
+        if (path := hf_checkpoint_file(path_or_repo, name)) is not None
+    ]
 
 
 def save_hf_checkpoint(

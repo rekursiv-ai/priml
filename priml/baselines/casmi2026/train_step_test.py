@@ -22,6 +22,7 @@ from priml.baselines.casmi2026.train_step import (
     CasmiRun,
     FingerprintFineTune,
     FingerprintLoss,
+    FpnetExport,
     casmi_loop,
 )
 from priml.loss.simple_loss import SimpleLoss, mse
@@ -282,7 +283,8 @@ def tiny_job(root: Path) -> CasmiRun:
     casmi_loop(config).dataset.base_dir = None
     casmi_loop(config).step = tiny_step()
     config.loop.runtime = SingleProcess.Config(device="cpu")
-    config.loop.checkpointer = None
+    # The export alone: no resumable state for a three-update run.
+    config.loop.checkpointer = FpnetExport.Config()
     config.loop.tracker = None
     casmi_loop(config).metrics_eval = {}
     config.loop.max_steps = 3
@@ -433,6 +435,19 @@ def test_export_reconstructs_nondefault_geometry_and_evaluated_ema(
         not torch.equal(tensor, native.step.model.state_dict()[name])
         for name, tensor in restored.state_dict().items()
     )
+
+
+def test_the_export_is_a_checkpointer_that_never_resumes(tmp_path: Path) -> None:
+    config = tiny_job(tmp_path)
+    loop = config.loop.make()
+    export = FpnetExport.Config().make()
+    assert export.maybe_save(loop, 1) is False
+    assert export.on_eval(loop, 1, {"retrieval": 0.5}) is False
+    assert export.load(loop, max_steps=3) is False
+    assert export.available_steps() == []
+    export.close()
+    loop.close()
+    assert not (Path(config.loop.working_dir) / "fpnet.pt").exists()
 
 
 if __name__ == "__main__":

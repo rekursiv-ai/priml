@@ -17,7 +17,7 @@ MMDiTBlock.Config(
             norm_qk=None,
             share_qk_norm=True,
             norm_out=None,
-            attn_kernel=SdpaFused.Config(),
+            attn_kernel=Sdpa.Config(),
             init_weight=priml.model.init.kaiming_uniform,
             depth_index=()
         ),
@@ -40,7 +40,8 @@ MMDiTBlock.Config(
             up_proj=None,
             middle=None,
             down_proj=None,
-            shard=None
+            shard=None,
+            compiler=None
         ),
         depth_index=()
     )

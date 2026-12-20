@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Final, cast
 
 import copy
 import itertools
+import math
 import sys
 import types
 
@@ -37,6 +38,7 @@ from priml.baselines.craftax.world_model.feature import (
     FeatureEngine,
     Flash4CacheAttention,
     InitialWeights,
+    LegalActionProbabilities,
     MaskedCacheAttention,
     Refill,
     Sliding,
@@ -58,7 +60,7 @@ from priml.baselines.craftax.world_model.testing import (
     random_segment,
     window_segment,
 )
-from priml.model.attention.flash4 import Flash4UnavailableError
+from priml.model.attention.flash import Flash4UnavailableError
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.rope import RoPE
 from priml.model.transformer.block import TransformerBlock
@@ -317,6 +319,60 @@ def test_an_out_of_schema_frame_is_counted_then_raised_by_name(
     assert int(engine.invalid) == 1
     with pytest.raises(ValueError, match=r"1 frames held .* Latest frame: .*index"):
         engine.ensure_room(HOOK)
+
+
+def test_the_legal_probabilities_tap_scales_the_action_heads_legal_softmax_then_the_state() -> (
+    None
+):
+    config = _config(layers=2)
+    config.weights = _TwoLayerWeights.Config()
+    tap = config.tap = LegalActionProbabilities.Config()
+    tap.scale = 3.0
+    source = config.make()
+    actions, width = source.model.action_head.weight.shape
+    assert source.width == actions + width
+    assert source.history_archive(2, device=torch.device("cpu")) is None
+    cells, aux, _ = _frames(2, 1)
+    engine = _engine(source, rows=2)
+    mask = torch.ones(2, actions, dtype=torch.uint8)
+    mask[0, 1:] = 0
+    mask[1, :2] = 0
+    output = engine(
+        decode(cells[:, 0], aux[:, 0]),
+        torch.zeros(2),
+        torch.zeros(2),
+        action_mask=mask,
+    )
+    assert output is engine.output
+    assert torch.equal(output[:, actions:], engine.feature)
+    logits = source.model.action_head(engine.feature)
+    legal = torch.softmax(logits.masked_fill(mask == 0, -torch.inf), dim=-1)
+    torch.testing.assert_close(output[:, :actions], 3.0 * legal, rtol=0, atol=0)
+    # Row 0 has one legal action, so all the scale is on it; illegal ones get none.
+    assert output[0, :actions].tolist() == [3.0] + [0.0] * (actions - 1)
+    assert output[1, :2].tolist() == [0.0, 0.0]
+    torch.testing.assert_close(output[1, :actions].sum(), torch.tensor(3.0))
+    with pytest.raises(ValueError, match="legal actions"):
+        engine(decode(cells[:, 0], aux[:, 0]), torch.zeros(2), torch.zeros(2))
+
+
+@pytest.mark.parametrize("scale", [0.0, -1.0, math.inf, math.nan])
+def test_the_legal_probabilities_tap_refuses_a_scale_that_is_not_positive(
+    scale: float,
+) -> None:
+    config = LegalActionProbabilities.Config()
+    config.scale = scale
+    with pytest.raises(ValueError, match="scale"):
+        config.make()
+
+
+def test_a_joint_source_refuses_a_tap_beyond_the_state() -> None:
+    config = _config(layers=2)
+    config.weights = _TwoLayerWeights.Config()
+    config.joint = True
+    config.tap = LegalActionProbabilities.Config()
+    with pytest.raises(ValueError, match="joint"):
+        config.make()
 
 
 def test_reset_begins_an_episode_in_every_row(source: WorldModelFeature) -> None:

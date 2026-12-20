@@ -182,6 +182,11 @@ def test_a_cap_at_a_multiple_of_256_ends_at_the_hash_the_episode_holds(
 
 def test_an_archive_root_pools_every_published_training_episode(tmp_path: Path) -> None:
     source = _source(tmp_path)
+    # A validation corpus of arm 1's validation shard alone.
+    held = [e for e in read_corpus(source) if e[0].parts[-3:] == ("val", "arm1", "w0")]
+    write_corpus(tmp_path / "held.json", entries=held)
+    # An empty arm directory, as an interrupted derivation leaves it, is filled.
+    shard_directory(tmp_path / "out", split=TRAIN, arm=0, worker=0).mkdir(parents=True)
     entries = data_derive.derive(
         [tmp_path / "src"],
         tmp_path / "out",
@@ -190,10 +195,11 @@ def test_an_archive_root_pools_every_published_training_episode(tmp_path: Path) 
         max_decisions=0,
         seed=0,
         shard_decisions=100,
-        validation=source,
+        validation=tmp_path / "held.json",
     )
     by_arm = _episodes(entries)
     assert [len(by_arm[arm]) for arm in (0, 1)] == [12, 6]
+    assert [e for e in entries if e[0].parent.parent.name == "val"] == held
 
 
 @pytest.mark.parametrize("shares", [(1, 1, 1), (1, -1, 1, 1), (0, 0, 0, 0)])
@@ -214,14 +220,22 @@ def test_shares_must_weight_four_arms_nonnegatively(
     assert not (tmp_path / "out").exists()
 
 
-def test_an_arm_short_of_its_share_is_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("shares", "message"),
+    [((0, 1, 0, 0), "holds 46 decisions; 47 needed"), ((0, 0, 1, 0), "holds 0 ")],
+)
+def test_an_arm_short_of_its_share_is_refused(
+    tmp_path: Path,
+    shares: tuple[int, ...],
+    message: str,
+) -> None:
     source = _source(tmp_path)
-    with pytest.raises(ValueError, match=r"holds 46 decisions; 47 needed"):
+    with pytest.raises(ValueError, match=message):
         data_derive.derive(
             [source],
             tmp_path / "out",
             decisions=47,
-            shares=(0, 1, 0, 0),
+            shares=shares,
             max_decisions=0,
             seed=0,
             shard_decisions=100,
@@ -285,6 +299,11 @@ def test_several_sources_pool_into_one_draw_each_shard_once(tmp_path: Path) -> N
     assert sorted(s // 10_000 for s in seeds) == [0] * 6 + [1] * 6
     validation = [e for e in entries if e[0].parent.parent.name == "val"]
     assert len(validation) == 4
+    provenance = read_manifest(tmp_path / "out" / "train" / "arm0" / "w0")[0].provenance
+    named = [tmp_path / "src", corpus, tmp_path / "more" / "src"]
+    assert provenance["derived_from"] == ",".join(str(path) for path in named)
+    assert provenance["max_decisions"] == "0"
+    assert "window_decisions" not in provenance
 
 
 def test_a_larger_draw_extends_a_smaller_one(tmp_path: Path) -> None:
@@ -371,6 +390,192 @@ def test_replay_sources_derive_the_frame_sources_shards(
     ]
     assert written[0]
     assert written[0] == written[1]
+
+
+_ORIGIN = bytes(range(256)) * 3
+"""What the fake ``replay.origin`` returns: these episodes are no game's."""
+
+
+def _fake_origin(episode: Episode, *, decision: int) -> bytes:
+    """Stand in for ``replay.origin`` on synthetic episodes."""
+    del episode, decision
+    return _ORIGIN
+
+
+def _floored(decisions: int, *, seed: int, floor: int, split: int) -> Episode:
+    """Return ``_episode`` on one floor throughout, hashes numbered."""
+    episode = _episode(decisions, seed=seed, arm=0, split=split)
+    aux = episode.aux.clone()
+    aux[:, FLOOR_AUX] = floor
+    hashes = torch.arange(len(episode.hashes), dtype=torch.int64) + 100 * seed
+    return dataclasses.replace(episode, aux=aux, hashes=hashes)
+
+
+# Training shard 0 holds 32 episodes of 256 decisions on floor 0, shard 1 holds 8 of
+# 1,024 on floor 4, shard 2 holds 2 of 4,096 on floor 8: 8,192 decisions each, so a
+# third of the stream is on each floor. Validation holds 4 of 256 on floor 0 and 1 of
+# 1,024 on floor 8.
+def _gradient(root: Path) -> None:
+    """Publish a stream whose floor rises shard by shard, as capture fills shards."""
+    directory = shard_directory(root, split=TRAIN, arm=0, worker=0)
+    directory.mkdir(parents=True)
+    for index, (count, length, floor) in enumerate(
+        ((32, 256, 0), (8, 1_024, 4), (2, 4_096, 8)),
+    ):
+        episodes = [
+            _floored(length, seed=1_000 * index + i, floor=floor, split=TRAIN)
+            for i in range(count)
+        ]
+        write_shard(directory, index=index, episodes=episodes, provenance={})
+    directory = shard_directory(root, split=VALIDATION, arm=0, worker=0)
+    directory.mkdir(parents=True)
+    episodes = [
+        *(_floored(256, seed=9_000 + i, floor=0, split=VALIDATION) for i in range(4)),
+        _floored(1_024, seed=9_100, floor=8, split=VALIDATION),
+    ]
+    write_shard(directory, index=0, episodes=episodes, provenance={})
+
+
+def _floor_shares(episodes: list[Episode]) -> list[float]:
+    """Return the share of the episodes' decisions on floors 0, 4, and 8."""
+    floors = torch.cat([e.aux[:, FLOOR_AUX] for e in episodes]).long()
+    return [float((floors == floor).double().mean()) for floor in (0, 4, 8)]
+
+
+def test_windows_keep_the_streams_floor_mix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(replay, "origin", _fake_origin)
+    _gradient(tmp_path / "src")
+    entries = data_derive.derive(
+        [tmp_path / "src"],
+        tmp_path / "out",
+        decisions=12_288,
+        shares=(1, 0, 0, 0),
+        max_decisions=0,
+        seed=0,
+        shard_decisions=4_096,
+        window_decisions=256,
+    )
+    windows = _episodes(entries)[0]
+    # Half the stream's 96 windows, a third of them on each floor.
+    assert sum(len(e.actions) for e in windows) == 12_288
+    assert all(len(e.actions) == 256 for e in windows)
+    assert all(abs(share - 1 / 3) < 0.1 for share in _floor_shares(windows))
+    # Each window is admitted by itself: no long episode comes whole or not at all.
+    per_episode = [
+        sum(e.receipt.world_seed == seed for e in windows) for seed in (2_000, 2_001)
+    ]
+    assert all(0 < count < 16 for count in per_episode)
+
+
+def test_a_later_window_is_a_branch_and_an_earlier_one_truncated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[int] = []
+
+    def origin(episode: Episode, *, decision: int) -> bytes:
+        calls.append(decision)
+        assert len(episode.actions) == 513
+        return _ORIGIN
+
+    monkeypatch.setattr(replay, "origin", origin)
+    directory = shard_directory(tmp_path / "src", split=TRAIN, arm=0, worker=0)
+    directory.mkdir(parents=True)
+    # The last window holds a single decision.
+    source = _floored(513, seed=7, floor=8, split=TRAIN)
+    # The hash before decision 512 has its top bit set, negative as int64.
+    source.hashes[2] = -5
+    write_shard(directory, index=0, episodes=[source], provenance={})
+    entries = data_derive.derive(
+        [tmp_path / "src"],
+        tmp_path / "out",
+        decisions=513,
+        shares=(1, 0, 0, 0),
+        max_decisions=0,
+        seed=0,
+        shard_decisions=10_000,
+        window_decisions=256,
+        validation=tmp_path / "src",
+    )
+    windows = sorted(
+        _episodes(entries)[0],
+        key=lambda e: from_plain(
+            e.summary.get("window"),
+            dict[str, int],
+            default={},
+        ).get("decision", 0),
+    )
+    assert sorted(calls) == [256, 512]
+    first, middle, last = windows
+    assert [len(w.actions) for w in windows] == [256, 256, 1]
+    assert [w.truncated for w in windows] == [True, True, False]
+    assert [w.origin for w in windows] == [b"", _ORIGIN, _ORIGIN]
+    assert "window" not in first.summary
+    assert from_plain(middle.summary["window"], dict[str, int]) == {"decision": 256}
+    assert first.summary["capped_from"] == middle.summary["capped_from"] == 513
+    assert "capped_from" not in last.summary
+    # Hashes before each 256th decision of the window, then the state after it.
+    assert first.hashes.tolist() == [700, 701]
+    assert middle.hashes.tolist() == [701, -5]
+    assert last.hashes.tolist() == [-5, 703]
+    assert [w.receipt.initial_state_hash for w in windows] == [0, 701, 2**64 - 5]
+    assert torch.equal(torch.cat([w.actions for w in windows]), source.actions)
+    assert torch.equal(torch.cat([w.cells for w in windows]), source.cells)
+    floors = from_plain(last.summary["floors"], list[dict[str, object]])
+    assert floors[8]["decisions"] == 1
+    lines = read_manifest(tmp_path / "out" / "train" / "arm0" / "w0")
+    assert lines[0].provenance["window_decisions"] == "256"
+
+
+def test_validation_windows_are_drawn_as_the_training_ones(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(replay, "origin", _fake_origin)
+    _gradient(tmp_path / "src")
+    entries = data_derive.derive(
+        [tmp_path / "src"],
+        tmp_path / "out",
+        decisions=256,
+        shares=(1, 0, 0, 0),
+        max_decisions=0,
+        seed=0,
+        shard_decisions=10_000,
+        window_decisions=256,
+        validation_decisions=1_024,
+    )
+    validation = [
+        episode
+        for directory, line in entries
+        if directory.parent.parent.name == "val"
+        for episode in read_shard(directory, line)
+    ]
+    assert {d.parent.parent.parent for d, _ in entries} == {tmp_path / "out"}
+    assert sum(len(e.actions) for e in validation) == 1_024
+    assert {e.receipt.split for e in validation} == {VALIDATION}
+
+
+@pytest.mark.parametrize(("window", "cap"), [(100, 0), (256, 512)])
+def test_a_window_is_a_multiple_of_256_without_a_cap(
+    tmp_path: Path,
+    window: int,
+    cap: int,
+) -> None:
+    with pytest.raises(ValueError, match=f"window_decisions={window} must be"):
+        data_derive.derive(
+            [tmp_path / "missing-source"],
+            tmp_path / "out",
+            decisions=20,
+            shares=(1, 0, 0, 0),
+            max_decisions=cap,
+            seed=0,
+            shard_decisions=100,
+            window_decisions=window,
+        )
+    assert not (tmp_path / "out").exists()
 
 
 def test_main_writes_a_corpus_the_loader_reads_with_the_sources_validation(

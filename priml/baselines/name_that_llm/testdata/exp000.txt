@@ -45,7 +45,7 @@ Benchmark.Config(
             rotate=priml.model.attention.rope.rotate_activation_dtype,
             split_qkv_projection=True,
             split_gate_projection=True,
-            attention_kernel=SdpaFused.Config(),
+            attention_kernel=Sdpa.Config(),
             release_model=<built-in function collect>
         ),
         branches={   'svm': SvmBranch.Config(

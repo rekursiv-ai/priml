@@ -464,6 +464,16 @@ def test_a_rollout_refuses_an_empty_geometry(num_slots: int, horizon: int) -> No
         )
 
 
+def test_the_step_ops_register_once_under_their_library() -> None:
+    # A library of the test's own: the default's registration is whichever test's
+    # step launches first in the process.
+    ops = rollout_module._step_ops("priml_craftax_rollout_test")
+    assert rollout_module._step_ops("priml_craftax_rollout_test") is ops
+    library = torch.ops.priml_craftax_rollout_test
+    assert all(hasattr(library, name) for name in ("step_ingest", "step_emit"))
+    assert ops is not rollout_module._step_ops("priml_craftax")
+
+
 def test_an_eager_step_graph_has_no_graph_to_launch() -> None:
     rollout, _, _ = _rollout(horizon=2)
     try:
@@ -2270,6 +2280,11 @@ def test_a_feature_steps_on_the_upload_and_the_store_holds_what_the_policy_read(
                 assert torch.equal(terminals.bfloat16(), storage.terminals[time, rows])
                 want = storage.actions[time - 1, rows] if time else torch.zeros(4)
                 assert torch.equal(previous, want)
+                # The feature reads the legal actions the policy reads at that step.
+                assert torch.equal(
+                    engine.masks[time].to(storage.action_mask.dtype),
+                    storage.action_mask[time, rows],
+                )
                 fed = torch.stack(
                     [observation, terminals, previous, torch.full((4,), time)],
                     dim=-1,
@@ -2698,6 +2713,7 @@ class _CountingStep:
         self.count = torch.zeros((), device=device)
         self.window = torch.zeros(rows, dtype=torch.bool, device=device)
         self.seen: list[tuple[Tensor, Tensor, Tensor]] = []
+        self.masks: list[Tensor] = []
         self.rooms: list[int] = []
         self.resets = 0
         self.released = False
@@ -2708,11 +2724,14 @@ class _CountingStep:
         observation: Tensor,
         terminals: Tensor,
         previous_action: Tensor,
+        *,
+        action_mask: Tensor,
     ) -> Tensor:
         """Record the inputs; return them, the step and the row index as the feature."""
         self.seen.append(
             (observation[:, 0].clone(), terminals.clone(), previous_action.clone()),
         )
+        self.masks.append(action_mask.clone())
         rows = len(terminals)
         feature = torch.stack(
             [

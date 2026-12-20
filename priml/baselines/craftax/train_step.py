@@ -52,11 +52,12 @@ import struct
 import time
 
 from configgle import Fig, Makeable, PartialConfig
-from torch import Tensor
+from torch import Tensor, nn
 from treekle import from_plain
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from priml.baselines.craftax.accelerator import AcceleratorFactory, Replay, accelerator
 from priml.baselines.craftax.env import CraftaxEnv
@@ -70,6 +71,7 @@ from priml.baselines.craftax.rollout import (
     PhiloxSampler,
     Rollout,
     Sampler,
+    TorchPhiloxSampler,
 )
 from priml.baselines.craftax.world_model.context import (
     ContextReplay,
@@ -88,6 +90,7 @@ from priml.optimizers.fused_muon import FusedMuon
 from priml.optimizers.lr import remember_initial_lrs
 from priml.paths import resolve_working_dir
 from priml.timer import CheckpointableStepTimer
+from priml.train.custom_types import GradientReduction, ParallelStrategyProtocol
 from priml.train.parallelism import NoParallel
 
 
@@ -661,6 +664,7 @@ class AgentWindows:
             extra_loss = None
             total += losses
             policy_auxiliary += auxiliary_loss
+            step.reduce_gradients()
             step.optimizer.step()
         count = len(self.offsets)
         return total / count, {"auxiliary_loss": policy_auxiliary / count, **metrics}
@@ -989,8 +993,18 @@ class CraftaxTrainStep:
         """Epochs the run trains, the schedule's horizon and the last prefetch;
         it must be set, since the pipeline needs to know when to stop."""
 
-        parallelism: NoParallel.Config = field(default_factory=NoParallel.Config)
-        """The one device the policy, the rollout and the learner run on."""
+        parallelism: Makeable[ParallelStrategyProtocol] = field(
+            default_factory=NoParallel.Config,
+        )
+        """Places the policy on the device the rollout and the learner run on:
+        one device, or each rank's with rank 0's weights (``ManualDataParallel``)."""
+
+        gradient_reduction: Makeable[GradientReduction] | None = None
+        """Sums each window's gradients across the ranks (``SumGradients``); the
+        window then steps on their mean, each rank plays its own slice of one
+        run's environments (:func:`replica_streams`), and the learner runs
+        eagerly, since the sum reads to the host. None learns from this
+        process's gradients alone."""
 
         accelerator: Makeable[AcceleratorFactory] = field(
             default_factory=lambda: PartialConfig(accelerator),
@@ -1077,15 +1091,29 @@ class CraftaxTrainStep:
         self.config = config
         self.learner = config.learner.make()
         self.learner.prepare(config)
-        self.device: torch.device = config.parallelism.make().device
+        parallel = config.parallelism.make()
+        self.device: torch.device = parallel.device
         self.accelerator = config.accelerator.make()(self.device)
         """The device's waits, the learner's stream and its captured epochs."""
-        self.model = config.model.make().to(self.device)
+        self.gradient_reduction = (
+            None
+            if config.gradient_reduction is None
+            else config.gradient_reduction.make()
+        )
+        replicated = self.gradient_reduction is not None and dist.is_initialized()
+        self.replicas = dist.get_world_size() if replicated else 1
+        """Ranks whose gradients each window averages; 1 without a reduction."""
+        env, sampler = replica_streams(config, dist.get_rank() if replicated else 0)
+        model = config.model.make()
+        # Every policy is a module, which the strategy places in place.
+        assert isinstance(model, nn.Module)
+        parallel(model)
+        self.model: Policy = model
         self.schedule = config.schedule.make()
         self.total_steps = int(config.train_budget_steps)
         self.timer_step = CheckpointableStepTimer()
         """Epochs trained: how many, and how long the learner took."""
-        self.env = config.env.make()
+        self.env = env.make()
         self.env.reset()
         self._logs_read = _log_sums(self.env)
         """The env's episode-log sums at the last report; each epoch reports the change."""
@@ -1096,7 +1124,7 @@ class CraftaxTrainStep:
         self.rollout = Rollout(
             config.rollout,
             policy=self.actor,
-            sampler=config.sampler.make(),
+            sampler=sampler.make(),
             env=self.env,
             device=self.device,
             feature=self.feature,
@@ -1314,6 +1342,20 @@ class CraftaxTrainStep:
     def on_epoch_end(self) -> None:
         """Nothing to flush: every update completes within one step."""
 
+    def reduce_gradients(self) -> None:
+        """Replace the policy's gradients with their mean over the replicas.
+
+        The reduction sums them; the division by the rank count is exact for a
+        power of two. Without a reduction the gradients stay this process's.
+        """
+        if self.gradient_reduction is None:
+            return
+        assert isinstance(self.model, nn.Module)
+        self.gradient_reduction(self.model)
+        for parameter in self.model.parameters():
+            if parameter.grad is not None:
+                parameter.grad.div_(self.replicas)
+
     def state_dict(self) -> StateDict:
         """Return the learner's checkpoint and the pipeline's, for a bit-equal resume.
 
@@ -1507,8 +1549,14 @@ class CraftaxTrainStep:
         storage = self.rollout.slots[slot]
         # A learner that trains the world model runs eagerly: its replay reads
         # each window's contexts to the host to plan its passes, whose count
-        # and shapes change from epoch to epoch.
-        if not self.accelerator.captures or not self._warm or self.joint is not None:
+        # and shapes change from epoch to epoch. So does one that reduces its
+        # gradients: the sum reads to the host which gradients each rank has.
+        if (
+            not self.accelerator.captures
+            or not self._warm
+            or self.joint is not None
+            or self.gradient_reduction is not None
+        ):
             losses, metrics = self._learn_epoch(storage)
             self._warm = True
             self._stale = self.joint is not None
@@ -1575,7 +1623,56 @@ def _check_recipe(config: CraftaxTrainStep.Config) -> None:
                 "feature_training recomputes the features of whole agents' "
                 "windows: the learner must be AgentWindows",
             )
+    if config.gradient_reduction is not None:
+        if not isinstance(config.learner, AgentWindows.Config):
+            raise ValueError(
+                "a gradient reduction runs in AgentWindows' windows, between "
+                "each backward and its step: the learner must be AgentWindows",
+            )
+        if config.feature_training is not None:
+            raise ValueError(
+                "the trained world model's gradients are not reduced, so its "
+                "replicas would drift apart: no feature_training with a reduction",
+            )
     Evaluation.check(config.evaluation)
+
+
+def replica_streams(
+    config: CraftaxTrainStep.Config,
+    rank: int,
+) -> tuple[CraftaxEnv.Config, Makeable[Sampler]]:
+    """Return rank ``rank``'s environments and action streams: its slice of one run's.
+
+    Environment ``i`` seeds with ``seed + i`` and buffer ``b``'s streams with
+    ``seed + b``, so rank ``r`` playing environments ``r * num_envs`` on and
+    buffers ``r * num_buffers`` on plays its slice of one run with every
+    rank's environments. Its practice archive draws from stream ``seed + r``.
+
+    Args:
+      config: The step's recipe; not changed.
+      rank: The replica's rank.
+
+    Returns:
+      env: The recipe's own config for rank 0, else an offset copy.
+      sampler: Likewise.
+
+    Raises:
+      TypeError: A rank past 0 with a sampler that has no Philox seed.
+
+    """
+    if rank == 0:
+        return config.env, config.sampler
+    if not isinstance(config.sampler, TorchPhiloxSampler.Config):
+        raise TypeError(
+            "a replica offsets its action streams, and the sampler has no Philox seed",
+        )
+    env = config.env.copy_tree()
+    env.seed += rank * env.num_envs
+    if env.practice is not None:
+        env.practice.seed += rank
+    sampler = config.sampler.copy_tree()
+    sampler.seed += rank * env.num_buffers
+    return env, sampler
 
 
 def _joint_world_model(

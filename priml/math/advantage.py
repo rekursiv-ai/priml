@@ -2,9 +2,10 @@
 
 A rollout gives rewards and value estimates at each step; an advantage says how
 much better a step turned out than the critic expected. These functions turn
-one into the other. They are pure: tensors in, tensors out, no configuration
-and no state, so a caller can test them against a hand-computed recursion
-without building a model or an environment.
+one into the other; the ``*_group_advantage`` ones have no critic and compare
+each sample with the others drawn for the same prompt. They are pure: tensors
+in, tensors out, no configuration and no state, so a caller can test them
+against a hand-computed recursion without building a model or an environment.
 """
 
 from __future__ import annotations
@@ -12,6 +13,63 @@ from __future__ import annotations
 from torch import Tensor
 
 import torch
+
+
+def centered_group_advantage(rewards: Tensor) -> Tensor:
+    """Subtract each group's mean reward.
+
+    Args:
+      rewards: Rewards, ``[..., samples_per_group]``.
+
+    Returns:
+      advantages: Same shape, centered per group.
+
+    """
+    return rewards - rewards.mean(dim=-1, keepdim=True)
+
+
+def standardized_group_advantage(
+    rewards: Tensor,
+    *,
+    eps: float,
+    unbiased: bool = False,
+) -> Tensor:
+    """Center each group, then divide by its spread plus ``eps``.
+
+    The division inflates the gradient of a group that nearly all succeeded,
+    which is exactly the group carrying the least information; that is why
+    some recipes use :func:`centered_group_advantage` instead.
+
+    Args:
+      rewards: Rewards, ``[..., samples_per_group]``.
+      eps: Added to the standard deviation, so an all-equal group maps to 0.
+      unbiased: Divide the variance by ``n - 1`` rather than ``n``.
+
+    Returns:
+      advantages: Same shape, standardized per group.
+
+    """
+    spread = rewards.std(dim=-1, keepdim=True, unbiased=unbiased)
+    return centered_group_advantage(rewards) / (spread + eps)
+
+
+def maxrl_group_advantage(rewards: Tensor) -> Tensor:
+    """Center and divide by the mean reward; zero for a non-positive mean.
+
+    Args:
+      rewards: Rewards, ``[..., samples_per_group]``.
+
+    Returns:
+      advantages: Same shape.
+
+    """
+    mean = rewards.mean(dim=-1, keepdim=True)
+    positive = mean > 0.0
+    return torch.where(
+        positive,
+        (rewards - mean) / torch.where(positive, mean, torch.ones_like(mean)),
+        torch.zeros_like(rewards),
+    )
 
 
 def generalized_advantage(

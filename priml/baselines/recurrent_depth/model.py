@@ -36,7 +36,7 @@ from torch import Tensor, nn
 
 import torch
 
-from priml.model.attention.kernel import SdpaFused
+from priml.model.attention.kernel import Sdpa
 from priml.model.attention.rope import HuggingFaceFrequencies, RoPE
 from priml.model.custom_types import AttentionKernel
 from priml.model.swiglu import silu
@@ -190,7 +190,7 @@ class Attention(nn.Module):
         )
         """Rotary factors; ``channels_head`` is set from the width."""
 
-        kernel: Makeable[AttentionKernel] = field(default_factory=SdpaFused.Config)
+        kernel: Makeable[AttentionKernel] = field(default_factory=Sdpa.Config)
         """Causal softmax attention; their ``sdpa`` provider."""
 
         std: float = -1.0

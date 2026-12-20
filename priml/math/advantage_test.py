@@ -1,4 +1,4 @@
-"""Tests for the generalized advantage estimator."""
+"""Tests for the advantage estimators."""
 
 from __future__ import annotations
 
@@ -8,11 +8,61 @@ import pytest
 import torch
 
 from priml.math.advantage import (
+    centered_group_advantage,
     explained_variance,
     generalized_advantage,
+    maxrl_group_advantage,
     observation_aligned_advantage,
     q_lambda_targets,
+    standardized_group_advantage,
 )
+
+
+def test_centered_group_advantage_subtracts_each_rows_mean() -> None:
+    advantages = centered_group_advantage(
+        torch.tensor([[1.0, 2.0, 6.0], [0.0, 3.0, 0.0]]),
+    )
+    assert advantages.tolist() == [[-2.0, -1.0, 3.0], [-1.0, 2.0, -1.0]]
+
+
+def test_standardized_group_advantage_divides_by_the_spread() -> None:
+    advantages = standardized_group_advantage(
+        torch.tensor([[0.0, 4.0], [1.0, 1.0], [2.0, -2.0]]),
+        eps=1e-8,
+    )
+    torch.testing.assert_close(
+        advantages,
+        torch.tensor([[-1.0, 1.0], [0.0, 0.0], [1.0, -1.0]]),
+    )
+
+
+def test_standardized_group_advantage_adds_eps_to_the_spread() -> None:
+    # Every row's population std is 1, so the divisor is 1 + 0.25.
+    advantages = standardized_group_advantage(
+        torch.tensor([[0.0, 2.0], [3.0, 5.0], [-1.0, 1.0]]),
+        eps=0.25,
+    )
+    torch.testing.assert_close(advantages, torch.tensor([[-0.8, 0.8]] * 3))
+
+
+def test_standardized_group_advantage_unbiased_uses_the_sample_spread() -> None:
+    # Sample std of [0, 2] is sqrt(2); population std would give [-1, 1].
+    advantages = standardized_group_advantage(
+        torch.tensor([[0.0, 2.0], [4.0, 6.0], [1.0, 3.0]]),
+        eps=0.0,
+        unbiased=True,
+    )
+    torch.testing.assert_close(advantages, torch.tensor([[-(0.5**0.5), 0.5**0.5]] * 3))
+
+
+def test_maxrl_group_advantage_normalizes_only_a_positive_group() -> None:
+    advantages = maxrl_group_advantage(
+        torch.tensor([[0.0, 2.0, 4.0], [-1.0, -3.0, 4.0], [-1.0, 1.0, 0.0]]),
+    )
+    torch.testing.assert_close(
+        advantages,
+        torch.tensor([[-1.0, 0.0, 1.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+    )
 
 
 def test_matches_hand_computed_recursion() -> None:

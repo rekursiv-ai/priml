@@ -114,7 +114,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.0
@@ -184,7 +185,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.0058823529411764705
@@ -254,7 +256,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.011764705882352941
@@ -362,7 +365,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.017647058823529415
@@ -432,7 +436,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.023529411764705882
@@ -502,7 +507,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.029411764705882353
@@ -610,7 +616,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.03529411764705883
@@ -680,7 +687,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.0411764705882353
@@ -750,7 +758,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.047058823529411764
@@ -820,7 +829,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.052941176470588235
@@ -890,7 +900,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.058823529411764705
@@ -960,7 +971,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.06470588235294118
@@ -1030,7 +1042,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.07058823529411766
@@ -1100,7 +1113,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.07647058823529412
@@ -1170,7 +1184,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.0823529411764706
@@ -1278,7 +1293,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.08823529411764706
@@ -1348,7 +1364,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.09411764705882353
@@ -1418,7 +1435,8 @@ ColdRun.Config(
         │   │   │   │   │   │       │               linear_fn=<built-in function linear>,
         │   │   │   │   │   │       │               shard=None
         │   │   │   │   │   │       │           ),
-        │   │   │   │   │   │       │           shard=None
+        │   │   │   │   │   │       │           shard=None,
+        │   │   │   │   │   │       │           compiler=None
         │   │   │   │   │   │       │       ),
         │   │   │   │   │   │       │       layer_scale=1e-06,
         │   │   │   │   │   │       │       drop_path=0.1
@@ -1569,7 +1587,7 @@ ColdRun.Config(
         │   ),
         │   metrics_train={},
         │   metrics_eval={'': ProbabilityAuc.Config()},
-        │   checkpointer=None,
+        │   checkpointer=ColdExport.Config(),
         │   profiler=None,
         │   phase_timer=PhaseTimer.Config(
         │       enabled=False,
@@ -1617,6 +1635,5 @@ ColdRun.Config(
             receipt_path=PosixPath('/opt/scratch/runs/rsna_knee_training/exp000/budget.json')
         ),
         preparation=None,
-        export=ColdExport.Config(),
         protected=[PosixPath('/opt/scratch/datasets/rsna-knee/raw')]
     )

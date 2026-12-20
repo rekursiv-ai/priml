@@ -366,7 +366,9 @@ def test_frame_shard_lines_read_as_stride_zero(
     assert summary.floors is None
 
 
-def test_origin_and_truncation_round_trip_in_a_version_2_record(tmp_path: Path) -> None:
+def test_origin_truncation_and_win_end_round_trip_in_a_version_2_record(
+    tmp_path: Path,
+) -> None:
     plain = _replay_episode(_episode(30, seed=1), snapshots=b"")
     branch = dataclasses.replace(
         _replay_episode(_episode(40, seed=2), snapshots=b""),
@@ -377,28 +379,42 @@ def test_origin_and_truncation_round_trip_in_a_version_2_record(tmp_path: Path) 
         _replay_episode(_episode(50, seed=3), snapshots=b""),
         truncated=True,
     )
+    won = _replay_episode(_episode(20, seed=4), snapshots=b"")
+    won = dataclasses.replace(
+        won,
+        receipt=dataclasses.replace(won.receipt, end_on_boss_defeat=True),
+    )
+    episodes = (plain, branch, cut, won)
     line = write_replay_shard(
         tmp_path,
         index=0,
-        episodes=[plain, branch, cut],
+        episodes=episodes,
         stride=256,
         provenance={},
     )
-    records = read_records(tmp_path, line, summaries=read_summaries(tmp_path, line))
+    summaries = read_summaries(tmp_path, line)
+    records = read_records(tmp_path, line, summaries=summaries)
     assert [(r.origin, r.truncated) for r in records] == [
         (b"", False),
         (branch.origin, True),
         (b"", True),
+        (b"", False),
     ]
-    for record, episode in zip(records, (plain, branch, cut), strict=True):
-        assert record.receipt == episode.receipt
+    assert [r.receipt.end_on_boss_defeat for r in records] == [0, 0, 0, 1]
+    for record, summary, episode in zip(records, summaries, episodes, strict=True):
+        assert record.receipt == summary.receipt == episode.receipt
         assert torch.equal(record.actions, episode.actions)
         assert torch.equal(record.hashes, episode.hashes)
     versions = [
         struct.unpack_from("<4sHH", zstd_compat.decompress(record_frame(e)))
-        for e in (plain, branch, cut)
+        for e in episodes
     ]
-    assert versions == [(b"CXE1", 1, 0), (b"CXE1", 2, 3), (b"CXE1", 2, 1)]
+    assert versions == [
+        (b"CXE1", 1, 0),
+        (b"CXE1", 2, 3),
+        (b"CXE1", 2, 1),
+        (b"CXE1", 2, 4),
+    ]
 
 
 def test_frame_shard_keeps_a_truncated_episodes_flag(tmp_path: Path) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Future
+from dataclasses import field
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, cast, override
@@ -16,7 +17,7 @@ import shutil
 import tempfile
 import time
 
-from configgle import Makes
+from configgle import Fig, Makes
 from torch import Tensor, nn
 from torch.distributed.checkpoint import state_dict_loader, state_dict_saver
 from torch.distributed.device_mesh import init_device_mesh
@@ -32,6 +33,7 @@ from priml.train import checkpointer
 from priml.train.checkpointer import (
     AsyncLocalStateDictStorer,
     Checkpointer,
+    MultiCheckpointer,
     StateDict,
     StateDictStorer,
     SyncLocalStateDictStorer,
@@ -39,10 +41,13 @@ from priml.train.checkpointer import (
     _has_dtensor,
     _read_checkpoint,
 )
+from priml.train.hf_export import HfExport
 
 
 if TYPE_CHECKING:
     from configgle import Makeable
+
+    from priml.custom_types import CheckpointableProtocol
 
 
 @pytest.fixture
@@ -2242,6 +2247,181 @@ def test_async_failed_join_is_agreed_and_released_on_every_rank(
     assert barriers == []
     storage.flush()
     assert barriers == [1]
+
+
+class _Part:
+    """A checkpointer that records each call and answers as configured."""
+
+    class Config(Fig["_Part"]):
+        saves: bool = False
+        """What ``maybe_save`` and ``on_eval`` report."""
+
+        resumes: bool = False
+        """What ``load`` reports."""
+
+        steps: list[int] = field(default_factory=list[int])
+        """What ``available_steps`` reports."""
+
+        close_error: str = ""
+        """The message ``close`` raises; empty closes cleanly."""
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.calls: list[tuple[object, ...]] = []
+
+    def maybe_save(self, target: CheckpointableProtocol, step: int) -> bool:
+        self.calls.append(("maybe_save", target, step))
+        return self.config.saves
+
+    def save(self, target: CheckpointableProtocol, step: int) -> None:
+        self.calls.append(("save", target, step))
+
+    def on_eval(
+        self,
+        target: CheckpointableProtocol,
+        step: int,
+        metrics: Mapping[str, float],
+    ) -> bool:
+        self.calls.append(("on_eval", target, step, dict(metrics)))
+        return self.config.saves
+
+    def load(
+        self,
+        target: CheckpointableProtocol,
+        *,
+        max_steps: float,
+        guard: bool = True,
+    ) -> bool:
+        self.calls.append(("load", target, max_steps, guard))
+        return self.config.resumes
+
+    def available_steps(self) -> list[int]:
+        return list(self.config.steps)
+
+    def close(self) -> None:
+        self.calls.append(("close",))
+        if self.config.close_error:
+            raise OSError(self.config.close_error)
+
+
+def test_multi_maybe_save_offers_every_part_the_update_and_reports_any_save() -> None:
+    multi, first, second = _multi(_Part.Config(), _Part.Config(saves=True))
+    target = _DictTarget({})
+    assert multi.maybe_save(target, 3) is True
+    assert first.calls == [("maybe_save", target, 3)]
+    assert second.calls == [("maybe_save", target, 3)]
+    quiet, _, _ = _multi(_Part.Config(), _Part.Config())
+    assert quiet.maybe_save(target, 3) is False
+
+
+def test_multi_save_reaches_every_part() -> None:
+    multi, first, second = _multi(_Part.Config(), _Part.Config())
+    target = _DictTarget({})
+    multi.save(target, 5)
+    assert first.calls == second.calls == [("save", target, 5)]
+
+
+def test_multi_on_eval_offers_every_part_the_metrics_and_reports_any_save() -> None:
+    multi, first, second = _multi(_Part.Config(saves=True), _Part.Config())
+    target = _DictTarget({})
+    assert multi.on_eval(target, 4, {"loss": 0.5}) is True
+    assert first.calls == second.calls == [("on_eval", target, 4, {"loss": 0.5})]
+    quiet, _, _ = _multi(_Part.Config(), _Part.Config())
+    assert quiet.on_eval(target, 4, {"loss": 0.5}) is False
+
+
+def test_multi_load_hands_every_part_the_horizon_and_guard() -> None:
+    multi, first, second = _multi(_Part.Config(), _Part.Config(resumes=True))
+    target = _DictTarget({})
+    assert multi.load(target, max_steps=9, guard=False) is True
+    assert first.calls == second.calls == [("load", target, 9, False)]
+    fresh, _, _ = _multi(_Part.Config(), _Part.Config())
+    assert fresh.load(target, max_steps=9) is False
+
+
+def test_multi_refuses_two_resuming_parts_by_default() -> None:
+    multi, _, _ = _multi(_Part.Config(resumes=True), _Part.Config(resumes=True))
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"^2 checkpointers resumed this run, each to its own step; keep one "
+            r"resuming part or set allow_multiple_resumes=True\.$"
+        ),
+    ):
+        multi.load(_DictTarget({}), max_steps=9)
+
+
+def test_multi_allow_multiple_resumes_lets_two_parts_resume() -> None:
+    config = MultiCheckpointer.Config()
+    config.parts = [_Part.Config(resumes=True), _Part.Config(resumes=True)]
+    config.allow_multiple_resumes = True
+    assert config.make().load(_DictTarget({}), max_steps=9) is True
+
+
+def test_multi_available_steps_joins_every_parts_steps() -> None:
+    multi, _, _ = _multi(_Part.Config(steps=[4, 2]), _Part.Config(steps=[2, 6]))
+    assert multi.available_steps() == [2, 4, 6]
+
+
+def test_multi_close_reaches_every_part_and_raises_the_first_failure() -> None:
+    multi, first, second = _multi(
+        _Part.Config(close_error="first part"),
+        _Part.Config(close_error="second part"),
+    )
+    with pytest.raises(OSError, match=r"^first part$"):
+        multi.close()
+    assert first.calls == second.calls == [("close",)]
+    healthy, first, _ = _multi(_Part.Config(), _Part.Config())
+    healthy.close()
+    assert first.calls == [("close",)]
+
+
+def test_a_multi_checkpointer_needs_a_part() -> None:
+    with pytest.raises(
+        ValueError,
+        match=r"^MultiCheckpointer needs at least one part\.$",
+    ):
+        MultiCheckpointer.Config().make()
+
+
+def test_multi_finalize_roots_each_part_in_the_run_directory() -> None:
+    config = MultiCheckpointer.Config()
+    own = HfExport.Config()
+    own.base_dir = "/elsewhere"
+    config.parts = [Checkpointer.Config(), HfExport.Config(), own]
+    config.base_dir = "/opt/scratch/runs/study/exp000"
+    final = config.copy_tree().finalize()
+    state, export, kept = final.parts
+    assert isinstance(state, Checkpointer.Config)
+    assert isinstance(export, HfExport.Config)
+    assert isinstance(kept, HfExport.Config)
+    assert Path(state.working_dir) == Path("/opt/scratch/runs/study/exp000/checkpoints")
+    assert Path(export.working_dir) == Path("/opt/scratch/runs/study/exp000/export")
+    assert Path(kept.working_dir) == Path("/elsewhere/export")
+
+
+def test_a_standalone_multi_checkpointer_leaves_its_parts_paths() -> None:
+    config = MultiCheckpointer.Config()
+    export = HfExport.Config()
+    export.working_dir = "/opt/scratch/runs/x/export"
+    config.parts = [export]
+    final = config.copy_tree().finalize().parts[0]
+    assert isinstance(final, HfExport.Config)
+    assert final.base_dir is None
+    assert Path(final.working_dir) == Path("/opt/scratch/runs/x/export")
+
+
+def _multi(
+    first: _Part.Config,
+    second: _Part.Config,
+) -> tuple[MultiCheckpointer, _Part, _Part]:
+    config = MultiCheckpointer.Config()
+    config.parts = [first, second]
+    multi = config.make()
+    built_first, built_second = multi.parts
+    assert isinstance(built_first, _Part)
+    assert isinstance(built_second, _Part)
+    return multi, built_first, built_second
 
 
 if __name__ == "__main__":

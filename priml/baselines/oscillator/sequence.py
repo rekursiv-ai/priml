@@ -17,8 +17,9 @@ from priml.model.custom_types import (
     ChannelsIn,
     ChannelsOut,
     HasResetParameters,
-    TensorModule,
+    MultiTensorModule,
     propagate_attr,
+    stream,
 )
 from priml.model.linear import Linear
 from priml.model.min_gru import MinGRU
@@ -47,7 +48,7 @@ class PatchSequence(nn.Module):
         )
         """Patch projection; owns the internal width and its initialization."""
 
-        block: Makeable[TensorModule] = field(
+        block: Makeable[MultiTensorModule] = field(
             default_factory=lambda: Sequential.Config(
                 elements=TransformerBlock.Config(
                     attn=Attention.Config(
@@ -105,7 +106,7 @@ class PatchSequence(nn.Module):
             -1,
             self.config.patch_size * STATE_CHANNELS,
         )
-        encoded = self.block(self.proj_in(tokens), **kwargs)
+        encoded = stream(self.block(self.proj_in(tokens), **kwargs))
         return self.proj_out(encoded.flatten(start_dim=1))
 
     def reset_parameters(self) -> None:

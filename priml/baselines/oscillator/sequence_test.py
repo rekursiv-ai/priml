@@ -21,6 +21,7 @@ from priml.baselines.oscillator.sequence import (
 from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.rope import RoPE
+from priml.model.custom_types import stream
 from priml.model.linear import Linear
 from priml.model.sequential import Sequential
 from priml.model.swiglu import SwiGLU
@@ -101,7 +102,7 @@ def test_patch_sequence_matches_manual_module_composition() -> None:
         dim=1,
     )
     projected = model.block.proj_in(patches)
-    encoded = model.block.block(projected)
+    encoded = stream(model.block.block(projected))
     ordered = torch.cat(encoded.unbind(dim=1), dim=-1)
     expected = model.block.proj_out(ordered).reshape(3, 7, 2)
     assert expected.abs().max() > 0

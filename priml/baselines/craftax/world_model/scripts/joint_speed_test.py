@@ -27,6 +27,7 @@ from priml.baselines.craftax.world_model.context import (
     JointWorldModel,
     plan_replay,
 )
+from priml.baselines.craftax.world_model.feature import WorldModelFeature
 from priml.baselines.craftax.world_model.model import FrameEncoder, WorldModel
 from priml.baselines.craftax.world_model.scripts import joint_speed
 from priml.baselines.craftax.world_model.scripts.joint_speed import (
@@ -41,7 +42,7 @@ from priml.baselines.craftax.world_model.testing import (
     tiny_model,
 )
 from priml.loss.policy_gradient import TorchPPO
-from priml.model.attention.kernel import SdpaVarlen
+from priml.model.attention.kernel import Sdpa
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     from priml.baselines.craftax.model import MinGRUPolicy
     from priml.baselines.craftax.train_step import LearnerRollout
     from priml.baselines.craftax.world_model.context import Contexts
+    from priml.baselines.craftax.world_model.feature import FeatureEngine
     from priml.loss.policy_gradient import PPO
 
 
@@ -185,9 +187,24 @@ def test_the_joint_world_model_copies_the_feature_source_for_the_replay(
         "InitialWeights",
         SimpleNamespace(Config=partial(PartialConfig, copy.deepcopy, x=twenty_layers)),
     )
-    monkeypatch.setattr(joint_speed, "Flash4Varlen", SdpaVarlen)
+    engines: list[tuple[int, torch.device]] = []
+    make_engine = WorldModelFeature.make_engine
+
+    def recorded(
+        feature: WorldModelFeature,
+        *,
+        rows: int,
+        device: torch.device,
+    ) -> FeatureEngine:
+        engines.append((rows, device))
+        return make_engine(feature, rows=rows, device=device)
+
+    monkeypatch.setattr(WorldModelFeature, "make_engine", recorded)
     flags = _flags(compile=compiled)
-    joint = joint_speed._joint_world_model(flags, device=torch.device("cpu"))
+    device = torch.device("cpu")
+    joint = joint_speed._joint_world_model(flags, device=device)
+    # The smallest engine places the model where, and in the dtype, the actor runs it.
+    assert engines == [(1, device)]
     assert joint.layers == 20
     replay = joint.replay
     assert (replay.bin_tokens, replay.pass_tokens, replay.frames_per_batch) == (
@@ -195,7 +212,7 @@ def test_the_joint_world_model_copies_the_feature_source_for_the_replay(
         flags.pass_tokens,
         flags.frames_per_batch,
     )
-    assert isinstance(replay.attention, SdpaVarlen)
+    assert isinstance(replay.attention, Sdpa)
     assert joint.source.start.dtype == torch.bfloat16
     assert joint.model is not joint.source
     options = {"fullgraph": True, "dynamic": False}

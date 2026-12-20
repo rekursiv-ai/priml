@@ -64,7 +64,7 @@ from priml.baselines.casmi2026.model import (
 )
 from priml.baselines.casmi2026.testing import float32_comparands, set_heads
 from priml.cost import cost
-from priml.model.attention.kernel import SdpaFused, SdpaNaive
+from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.model.embedding import Embedding
 from priml.model.ggnn import GraphBatch, count_edge_types
 from priml.model.graphormer import GraphBlock
@@ -473,7 +473,7 @@ def test_mass_attention_and_feedforward_preserve_residual_geometry() -> None:
 
 def test_released_dream_precision_requires_its_actual_kernel_policy() -> None:
     config = DreamAttention.Config()
-    config.attention.attn_kernel = SdpaFused.Config()
+    config.attention.attn_kernel = Sdpa.Config()
     with pytest.raises(TypeError, match=r"requires DreamKernel\.Config"):
         _ = config.precision
 

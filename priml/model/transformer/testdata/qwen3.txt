@@ -48,7 +48,8 @@ Qwen3.Config(
         │           proj_out=None,
         │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │           depth_index=((0, 1),),
-        │           attn_kernel=SdpaFused.Config()
+        │           attn_kernel=Sdpa.Config(),
+        │           compiler=None
         │       ),
         │       ffn=SwiGLU.Config(
         │           channels_in=8,
@@ -67,7 +68,8 @@ Qwen3.Config(
         │           up_proj=None,
         │           middle=None,
         │           down_proj=None,
-        │           shard='colwise'
+        │           shard='colwise',
+        │           compiler=None
         │       ),
         │       norm1=RMSNorm.Config(
         │           channels_in=8,
@@ -87,9 +89,16 @@ Qwen3.Config(
         │       ),
         │       prenorm=True,
         │       checkpoint=False,
-        │       depth_index=((0, 1),)
+        │       depth_index=((0, 1),),
+        │       compiler=None
         │   )
         ],
+        rope=RoPE.Config(
+            channels_head=6,
+            reduction_mode='cat',
+            frequencies=HuggingFaceFrequencies.Config(base=1000000),
+            dtype=torch.float32
+        ),
         proj_out=Sequential.Config(
             channels_in=8,
             channels_out=9,

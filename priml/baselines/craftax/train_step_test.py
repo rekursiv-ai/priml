@@ -16,12 +16,13 @@ from __future__ import annotations
 from concurrent.futures import Future
 from contextlib import nullcontext
 from dataclasses import fields, replace
-from functools import cache
+from functools import cache, partial
 from typing import TYPE_CHECKING, cast, override
 
 import copy
 import io
 import math
+import traceback
 
 from configgle import Fig, Makes, PartialConfig
 from torch import Tensor, nn
@@ -40,6 +41,7 @@ from priml.baselines.craftax.learners.imitation import BranchImitation
 from priml.baselines.craftax.learners.practice import FrontierPractice
 from priml.baselines.craftax.learners.update import ShuffledTransitions
 from priml.baselines.craftax.model import DenseObservation, MinGRUPolicy, Policy
+from priml.baselines.craftax.policies.pqn import GreedySampler
 from priml.baselines.craftax.rollout import (
     CAPTURE_LOCK,
     PhiloxSampler,
@@ -58,6 +60,7 @@ from priml.baselines.craftax.testing import (
     optimizer_state,
     packed_observations,
     portable_checkpoint,
+    portable_rollout,
     require_cuda,
     smoke_feature,
     tiny_board_policy,
@@ -80,6 +83,7 @@ from priml.baselines.craftax.train_step import (
     load_masters,
     minibatch_count,
     minibatch_offsets,
+    replica_streams,
     score_minibatch,
 )
 from priml.baselines.craftax.world_model.context import ContextReplay, JointWorldModel
@@ -100,14 +104,19 @@ from priml.loss.policy_gradient import TorchPPO
 from priml.loss.policy_gradient_kernel import TritonPPO
 from priml.model.linear import Linear
 from priml.optimizers.fused_muon import FusedMuon
+from priml.runtime import MultiProcess
+from priml.train.parallelism import ManualDataParallel, NoParallel, SumGradients
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
     from pathlib import Path
 
+    from torch.distributed.device_mesh import DeviceMesh
+
     from priml.baselines.craftax.accelerator import DeviceContext, Replay
     from priml.baselines.craftax.rollout import RolloutStorage
+    from priml.distributed.testing import WarmPoolGetter
     from priml.train.custom_types import TrainStepOutput
 
 
@@ -1191,6 +1200,209 @@ def test_feature_training_needs_a_world_model_feature_and_whole_windows(
         config.make()
 
 
+@pytest.mark.parametrize("refused", ["learner", "feature_training"])
+def test_a_gradient_reduction_needs_agent_windows_and_no_trained_feature(
+    refused: str,
+) -> None:
+    """Refused before anything is built: the reduction runs inside AgentWindows'
+    windows, and on the policy's gradients alone.
+    """
+    config = tiny_train_step()
+    config.gradient_reduction = SumGradients.Config()
+    _check_recipe(config)
+    if refused == "learner":
+        config.learner = ShuffledTransitions.Config()
+        match = "a gradient reduction runs in AgentWindows' windows"
+    else:
+        config.feature = _smoke_feature()
+        config.feature_training = ContextReplay.Config()
+        match = "the trained world model's gradients are not reduced"
+    with pytest.raises(ValueError, match=match):
+        _check_recipe(config)
+
+
+def test_each_replica_plays_its_own_slice_of_one_runs_streams() -> None:
+    """Rank ``r`` plays environments, buffers and archive stream ``r`` of one larger run.
+
+    Rank 0 keeps the configured streams; the step's config is not touched.
+    """
+    config = tiny_train_step()
+    config.env.practice = FrontierPractice.Config()
+    env, sampler = replica_streams(config, 0)
+    assert env is config.env
+    assert sampler is config.sampler
+    env, sampler = replica_streams(config, 3)
+    assert isinstance(sampler, TorchPhiloxSampler.Config)
+    assert isinstance(config.sampler, TorchPhiloxSampler.Config)
+    assert env.practice is not None
+    assert config.env.practice is not None
+    assert env.seed == config.env.seed + 3 * config.env.num_envs
+    assert sampler.seed == config.sampler.seed + 3 * config.env.num_buffers
+    assert env.practice.seed == config.env.practice.seed + 3
+    assert (config.env.seed, config.sampler.seed) == (0, 73)
+    assert config.env.practice.seed == FrontierPractice.Config().seed
+
+
+def test_a_replica_refuses_a_sampler_without_a_philox_seed() -> None:
+    config = tiny_train_step()
+    config.sampler = GreedySampler.Config()
+    _, sampler = replica_streams(config, 0)
+    assert sampler is config.sampler
+    with pytest.raises(TypeError, match="sampler has no Philox seed"):
+        replica_streams(config, 1)
+
+
+def test_a_reduced_step_learns_eagerly_reducing_each_window_before_its_step() -> None:
+    """Even on an accelerator that captures: the reduction reads to the host.
+
+    Without a process group it reduces nothing, and the epochs are the eager
+    run's bit for bit.
+    """
+    config = _four_epochs()
+    config.accelerator = PartialConfig(_ScriptedAccelerator)
+    config.gradient_reduction = _RecordingReduction.Config()
+    step = _train_step(config)
+    try:
+        losses = [step.train_step()["model"] for _ in range(4)]
+    finally:
+        step.close()
+    assert step.replicas == 1
+    assert isinstance(step.accelerator, _ScriptedAccelerator)
+    assert not any("capture" in event for event in step.accelerator.events)
+    # One window an epoch, each reduced with every gradient in place.
+    assert isinstance(step.gradient_reduction, _RecordingReduction)
+    assert step.gradient_reduction.seen == [True] * 4
+    expected_losses, expected_state = _eager_four_epochs()
+    actual = [*losses, *_masters_and_momentum(step)]
+    expected = [*expected_losses, *expected_state]
+    for index, (ours, theirs) in enumerate(zip(actual, expected, strict=True)):
+        assert torch.equal(ours, theirs), index
+
+
+class _RecordingReduction:
+    """Reduces nothing; records whether every gradient was in place at each call."""
+
+    class Config(Fig["_RecordingReduction"]):
+        """Nothing to configure."""
+
+    def __init__(self, config: Config) -> None:
+        del config
+        self.seen: list[bool] = []
+
+    def __call__(self, model: nn.Module) -> None:
+        self.seen.append(all(p.grad is not None for p in model.parameters()))
+
+
+def _replica_config() -> CraftaxTrainStep.Config:
+    config = tiny_train_step()
+    config.parallelism = ManualDataParallel.Config()
+    config.gradient_reduction = SumGradients.Config()
+    return config
+
+
+def _window_gradients(step: CraftaxTrainStep, window: LearnerRollout) -> list[Tensor]:
+    """Return each weight's gradient from one window, learned from zeroed gradients."""
+    windows = step.learner
+    assert isinstance(windows, AgentWindows)
+    step.optimizer.zero_grad()
+    learn_minibatch(step.model, windows.objective, window)
+    gradients: list[Tensor] = []
+    for parameter in step.model.parameters():
+        assert parameter.grad is not None
+        gradients.append(parameter.grad)
+    return gradients
+
+
+def _weights(step: CraftaxTrainStep) -> dict[str, Tensor]:
+    return {name: p.detach().clone() for name, p in step.model.named_parameters()}
+
+
+def _replica_worker(root: Path, mesh: DeviceMesh) -> None:
+    """Learn one epoch from this rank's rollout; save the weights before and after."""
+    runtime = MultiProcess.Config(
+        device="cpu",
+        mesh_topology={"dp": 2, "pp": 1, "tp": 1},
+    ).make()
+    rank = mesh.get_rank()
+    try:
+        runtime.initialize()
+        # Each rank draws its own weights; the strategy hands every rank rank 0's.
+        torch.manual_seed(rank)
+        with (
+            pytest.MonkeyPatch.context() as patch,
+            eager(world=tiny_world, monkeypatch=patch),
+        ):
+            step = _replica_config().make()
+            try:
+                record = {f"start/{k}": v for k, v in _weights(step).items()}
+                step.learner(step, portable_rollout(step, seed=7 + rank))
+                record |= {f"end/{k}": v for k, v in _weights(step).items()}
+                record["replicas"] = torch.tensor(step.replicas)
+                record["env_seed"] = torch.tensor(step.env._seed)
+            finally:
+                step.close()
+        torch.save(record, root / f"replica_{rank}.pt")
+    except (AssertionError, RuntimeError, ValueError, TypeError, KeyError):
+        (root / f"replica_{rank}.txt").write_text(traceback.format_exc())
+    finally:
+        runtime.destroy()
+
+
+@pytest.mark.compute_distributed
+def test_two_replicas_learn_as_one_process_averaging_their_windows(
+    tmp_path: Path,
+    warm_pools: WarmPoolGetter,
+) -> None:
+    """Each window steps both ranks on the mean of their two gradients.
+
+    The reference learns both ranks' rollouts in one process: each window's
+    gradient from rank 0's rows, then from rank 1's, averaged, then the step.
+    Both ranks end on its weights bit for bit, from rank 0's initial ones.
+    """
+    warm_pools({"dp": 2})(partial(_replica_worker, tmp_path))
+    records: list[dict[str, Tensor]] = []
+    for rank in range(2):
+        failure = tmp_path / f"replica_{rank}.txt"
+        assert not failure.is_file(), failure.read_text()
+        records.append(
+            cast(
+                dict[str, Tensor],
+                torch.load(tmp_path / f"replica_{rank}.pt", weights_only=True),
+            ),
+        )
+    torch.manual_seed(0)
+    step = tiny_train_step().make()
+    try:
+        expected = {f"start/{k}": v for k, v in _weights(step).items()}
+        rollouts = [portable_rollout(step, seed=7 + rank) for rank in range(2)]
+        windows = step.learner
+        assert isinstance(windows, AgentWindows)
+        assert windows.offsets == [0, 2]
+        for offset in windows.offsets:
+            first, second = (
+                _window_gradients(step, rollout.minibatch(offset, windows.rows))
+                for rollout in rollouts
+            )
+            for parameter, ours, theirs in zip(
+                step.model.parameters(),
+                first,
+                second,
+                strict=True,
+            ):
+                parameter.grad = (ours + theirs).div_(2)
+            step.optimizer.step()
+        expected |= {f"end/{k}": v for k, v in _weights(step).items()}
+        num_envs = step.env.num_envs
+    finally:
+        step.close()
+    for rank, record in enumerate(records):
+        assert record.pop("replicas").item() == 2
+        assert record.pop("env_seed").item() == rank * num_envs
+        assert record.keys() == expected.keys()
+        for name, value in expected.items():
+            assert torch.equal(record[name], value), (rank, name)
+
+
 @pytest.mark.parametrize("joint", [False, True], ids=["plain", "joint"])
 def test_the_windows_average_their_terms_and_feed_the_auxiliary_to_one(
     joint: bool,
@@ -1240,7 +1452,7 @@ def test_an_epochs_sums_are_fp32_on_the_steps_device_whatever_the_default_dtype(
     None
 ):
     config = _quick(tiny_train_step())
-    config.parallelism.device = "meta"
+    config.parallelism = NoParallel.Config(device="meta")
     step = _train_step(config)
     try:
         rollout = step._learner_rollout(step.rollout.slots[0])

@@ -221,17 +221,21 @@ class DecoderBlock(nn.Module):
         x: Tensor,
         /,
         *,
+        residual: Tensor | None = None,
         memory: Tensor | None = None,
         **kwargs: object,
-    ) -> Tensor:
-        """Apply the block to ``[..., S, C]`` inputs with ``[..., M, C]`` memory.
+    ) -> tuple[Tensor, dict[str, Tensor | None]]:
+        """Apply the block to the ``[..., S, C]`` stream ``x + residual`` with memory.
 
-        ``memory`` is optional only so the block fits priml's ``Transformer``,
-        which forwards keyword messages to every block; it must be given.
+        Like priml's ``TransformerBlock``, it hands on its feed-forward output
+        and sends the ``residual`` that output is to be added to. ``memory`` is optional
+        only so the block fits priml's ``Transformer``, which forwards keyword
+        messages to every block; it must be given.
         """
         del kwargs
         if memory is None:
             raise ValueError("DecoderBlock needs memory.")
+        x = x if residual is None else x + residual
         # Gated like priml's ``TransformerBlock``: recomputing saves memory only
         # when a backward will run, and a checkpoint under ``inference_mode`` can
         # deadlock a multi-rank evaluation.
@@ -239,10 +243,14 @@ class DecoderBlock(nn.Module):
             return _recompute(self._forward, x, memory, policy=self.recompute_policy)
         return self._forward(x, memory)
 
-    def _forward(self, x: Tensor, memory: Tensor) -> Tensor:
-        x = x + self.attn(self.norm1(x))
-        x = x + self.cross_attn(self.norm2(x), memory=memory)
-        return x + self.ffn(self.norm3(x))
+    def _forward(
+        self,
+        x: Tensor,
+        memory: Tensor,
+    ) -> tuple[Tensor, dict[str, Tensor | None]]:
+        x = self.attn(self.norm1(x)) + x
+        x = self.cross_attn(self.norm2(x), memory=memory) + x
+        return self.ffn(self.norm3(x)), {"residual": x}
 
 
 class EncoderBlock(TransformerBlock):
@@ -260,16 +268,24 @@ class EncoderBlock(TransformerBlock):
         self.recompute_policy = config.recompute_policy
 
     @override
-    def forward(self, x: Tensor, **kwargs: object) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        /,
+        *,
+        residual: Tensor | None = None,
+        **kwargs: object,
+    ) -> tuple[Tensor, dict[str, Tensor | None]]:
         """Apply the block, recomputing it in backward when ``checkpoint`` is set."""
         # priml's gate, for the reason ``DecoderBlock.forward`` gives.
         if self.checkpoint and torch.is_grad_enabled():
             return _recompute(
                 partial(self._forward, **kwargs),
-                x,
+                x if residual is None else x + residual,
+                None,
                 policy=self.recompute_policy,
             )
-        return self._forward(x, **kwargs)
+        return self._forward(x, residual, **kwargs)
 
 
 class GlobalTransformer(Transformer):
@@ -319,8 +335,9 @@ class GlobalTransformer(Transformer):
     def max_attention_logit(self) -> Tensor:
         """Return the last forward's largest attention logit over every block.
 
-        The kernel sets its meaning: exact under ``SdpaVarlen``, an upper bound
-        within ``log(t_g)`` under ``Flash4Varlen`` (see ``attention``).
+        Its meaning follows the backend ``Sdpa`` ran: exact under masked SDPA,
+        an upper bound within ``log(t_g)`` under FlashAttention (see
+        ``attention``).
 
         Returns:
           max_logit: A detached float32 device scalar; logging it adds no host
@@ -1042,11 +1059,11 @@ def _next(frames: Tensor, batch: PackedBatch) -> Tensor:
     return frames[batch.job_next.clamp(min=0).long()]
 
 
-def _recompute(
-    function: Callable[..., Tensor],
-    *args: Tensor,
+def _recompute[T](
+    function: Callable[..., T],
+    *args: Tensor | None,
     policy: RecomputePolicy | None,
-) -> Tensor:
+) -> T:
     """Run ``function`` storing its inputs, and what ``policy`` keeps; recompute it."""
     if policy is None:
         return checkpoint(function, *args, use_reentrant=False)

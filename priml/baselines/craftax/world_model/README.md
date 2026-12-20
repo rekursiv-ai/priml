@@ -205,7 +205,7 @@ statistics (`episodes.py`, the dream evaluation) and viewer bundles alike.
 
 | Module | Does |
 |---|---|
-| `engine.py` | Batched per-row decoding: a static global KV cache per row, Gumbel-max sampling under the schema's masks, re-prefill of full rows, and `GraphedStep`, the step as CUDA graphs on any device. It runs its own masked SDPA in place of the attention kernel slots, so it refuses a global kernel other than `SdpaVarlen` or `Flash4Varlen` and decoder kernels other than `SdpaFused` |
+| `engine.py` | Batched per-row decoding: a static global KV cache per row, Gumbel-max sampling under the schema's masks, re-prefill of full rows, and `GraphedStep`, the step as CUDA graphs on any device. It runs its own masked SDPA in place of the attention kernel slots, so it refuses any kernel other than `Sdpa` |
 | `dream.py` | Open-loop rollouts and the invalid-cell rule |
 | `episodes.py` | Episodes cut at a horizon; summaries, total-variation comparison, and rule departures (HUD maxima, floor changes without a ladder) |
 | `codec.py` | The game's 843-float observation to token values and back |
@@ -434,9 +434,8 @@ from position 0. The learner lays those contexts out itself, packed
 evaluation reads the same live weights through a frozen view of the source
 (`WorldModelFeature.frozen`): no frames, no learner's inputs.
 
-A feature refuses the symbolic view, and, like the engine, a frame-encoder
-kernel other than `SdpaFused` or a global one other than `SdpaVarlen` or
-`Flash4Varlen`.
+A feature refuses the symbolic view, and, like the engine, any kernel other
+than `Sdpa`.
 
 | Gate | Result |
 |---|---|
