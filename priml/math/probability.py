@@ -11,6 +11,7 @@ from torch import Tensor, distributions, nn
 
 import torch
 
+from priml.math.gumbel_kernel import gumbel_max_triton
 from priml.math.numeric import log1mexp, logsubexp
 from priml.memory import convert_to_tensor
 
@@ -776,11 +777,21 @@ def random_gumbel(
     return -(-uniform.log()).log()
 
 
-def gumbel_max(logits: Tensor, *, generator: torch.Generator | None = None) -> Tensor:
-    """Sample one index per row of ``softmax(logits)`` by the Gumbel-max trick.
+def gumbel_max(
+    logits: Tensor,
+    *,
+    temperature: float = 1.0,
+    generator: torch.Generator | None = None,
+) -> Tensor:
+    """Sample one index per row of ``softmax(logits / temperature)`` by Gumbel-max.
+
+    With no ``generator`` on an NVIDIA GPU, a Triton kernel draws hashed noise in
+    one pass (``gumbel_kernel``), keyed from torch's default generator. Otherwise
+    torch draws the noise, so a seeded generator repeats its draws bit for bit.
 
     Args:
       logits: Scores ``[..., V]``; ``-inf`` entries are never chosen.
+      temperature: Positive divisor of the logits.
       generator: Source of the noise, on ``logits``' device; None is torch's
         default.
 
@@ -796,13 +807,17 @@ def gumbel_max(logits: Tensor, *, generator: torch.Generator | None = None) -> T
     # which caps the noise at 5.5 (16.6 in float32) and biases the samples. Not
     # the trick's exponential spelling, ``argmax(logits - log E)``: E can be
     # exactly 0, and -inf - log(0) is NaN, which ``argmax`` picks.
+    if generator is None and _on_nvidia(logits.device):
+        return gumbel_max_triton(logits, temperature=temperature)
     noise = random_gumbel(
         *logits.shape,
         generator=generator,
         dtype=torch.float32,
         device=logits.device,
     )
-    return (logits + noise).argmax(-1)
+    # Divided in float32 at least: a bfloat16 quotient would round the logits.
+    scaled = logits.to(torch.promote_types(logits.dtype, torch.float32))
+    return (scaled / temperature + noise).argmax(-1)
 
 
 def ndtr(x: Tensorable) -> Tensor:
@@ -1017,3 +1032,9 @@ def _student_t_two_sided_cdf(theta: Tensor, *, df: int) -> Tensor:
         total = total + term
         term = term * cos_squared * ((2 * k + 1) / (2 * k + 2))
     return theta.sin() * total
+
+
+# ROCm calls its GPUs ``cuda`` too; the kernel's libdevice and PTX are NVIDIA's.
+def _on_nvidia(device: torch.device) -> bool:
+    """Whether ``device`` is an NVIDIA GPU, where ``gumbel_max_triton`` runs."""
+    return device.type == "cuda" and torch.version.hip is None

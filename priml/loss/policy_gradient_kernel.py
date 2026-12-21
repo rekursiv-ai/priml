@@ -45,8 +45,8 @@ from torch import Tensor
 
 import torch
 
-from priml.kernel import Kernel, jit_kernel, registered_once, require_power_of_two
 from priml.loss.policy_gradient import LogProbs, Loss, TorchPPO
+from priml.triton_jit import Kernel, jit_kernel, registered_once, require_power_of_two
 
 
 if TYPE_CHECKING:

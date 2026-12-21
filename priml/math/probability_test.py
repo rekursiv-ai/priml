@@ -1553,6 +1553,65 @@ def test_gumbel_max_adds_float32_noise_and_picks_along_the_last_axis() -> None:
     assert torch.equal(actual, expected)
 
 
+def test_without_a_generator_an_nvidia_gpu_draws_through_the_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    drawn = torch.tensor([2, 0])
+    kernel = Mock(return_value=drawn)
+    monkeypatch.setattr(probability, "gumbel_max_triton", kernel)
+    monkeypatch.setattr(probability, "_on_nvidia", Mock(return_value=True))
+    logits = torch.zeros(2, 3)
+    assert gumbel_max(logits, temperature=0.5) is drawn
+    kernel.assert_called_once_with(logits, temperature=0.5)
+
+
+def test_a_generator_keeps_the_tempered_torch_draw_on_any_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A seeded generator repeats its draws bit for bit, on a GPU too."""
+    kernel = Mock()
+    monkeypatch.setattr(probability, "gumbel_max_triton", kernel)
+    monkeypatch.setattr(probability, "_on_nvidia", Mock(return_value=True))
+    logits = torch.randn(4, 3, 5, generator=torch.Generator().manual_seed(1)).bfloat16()
+    noise = random_gumbel(4, 3, 5, generator=torch.Generator().manual_seed(6))
+    expected = (logits.float() / 0.5 + noise).argmax(-1)
+    generator = torch.Generator().manual_seed(6)
+    actual = gumbel_max(logits, temperature=0.5, generator=generator)
+    assert torch.equal(actual, expected)
+    kernel.assert_not_called()
+
+
+def test_bfloat16_logits_divide_in_float32(monkeypatch: pytest.MonkeyPatch) -> None:
+    """0.703125 and 0.70703125 are adjacent bfloat16s; over 0.7 their bfloat16
+    quotients tie at 1.0078125, their float32 ones do not.
+    """
+    monkeypatch.setattr(probability, "random_gumbel", _no_noise)
+    logits = torch.tensor([[0.703125, 0.70703125]], dtype=torch.bfloat16)
+    assert gumbel_max(logits, temperature=0.7).tolist() == [1]
+
+
+@pytest.mark.parametrize(
+    ("device", "hip", "expected"),
+    [("cuda", None, True), ("cpu", None, False), ("cuda", "6.2", False)],
+)
+def test_only_an_nvidia_gpu_runs_the_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    device: str,
+    hip: str | None,
+    expected: bool,
+) -> None:
+    """ROCm calls its GPUs ``cuda`` too; libdevice and its PTX are NVIDIA's."""
+    monkeypatch.setattr(torch.version, "hip", hip)
+    assert probability._on_nvidia(torch.device(device)) is expected
+
+
+def _no_noise(*size: int, **kwargs: object) -> Tensor:
+    """Stand in for ``random_gumbel``: zeros, so the logits alone decide."""
+    del kwargs
+    return torch.zeros(size)
+
+
 def test_gumbel_draws_on_the_requested_device_and_dtype() -> None:
     noise = random_gumbel(2, 3, dtype=torch.float64, device=torch.device("meta"))
     assert (noise.dtype, noise.device.type) == (torch.float64, "meta")

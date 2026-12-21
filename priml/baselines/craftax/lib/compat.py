@@ -40,11 +40,11 @@ from typing import TYPE_CHECKING, ClassVar, Final, override
 from configgle import Makes, Makes2
 
 from priml.baselines.craftax.rollout import PhiloxSampler
-from priml.kernel import jit_kernel, registered_once
 from priml.loss.policy_gradient import TorchPPO
 from priml.loss.policy_gradient_kernel import TritonPPO
 from priml.model.min_gru import TritonScan
 from priml.optimizers.fused_muon import FusedMuon
+from priml.triton_jit import jit_kernel, registered_once
 
 
 if TYPE_CHECKING:

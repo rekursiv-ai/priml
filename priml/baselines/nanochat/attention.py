@@ -18,13 +18,13 @@ from torch import Tensor, nn
 import torch
 
 from priml.baselines.nanochat.ngram import NgramSource, ngram_mix
-from priml.kernel import jit_kernel
 from priml.model.attention.rope import rotate_conjugate
 from priml.model.attention.value_gated_attention import ValueGatedAttention
 from priml.model.custom_types import LayerCache, TensorModule, propagate_attr
 from priml.model.linear import Linear
 from priml.model.norm import RMSNorm
 from priml.model.special import Identity
+from priml.triton_jit import jit_kernel
 
 
 if TYPE_CHECKING:

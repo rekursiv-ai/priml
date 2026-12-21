@@ -63,8 +63,8 @@ from torch import Tensor, nn
 import torch
 
 from priml.cost import register_reference
-from priml.kernel import Kernel, jit_kernel, registered_once, require_power_of_two
 from priml.model.linear import Linear
+from priml.triton_jit import Kernel, jit_kernel, registered_once, require_power_of_two
 
 
 if TYPE_CHECKING:

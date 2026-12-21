@@ -31,10 +31,10 @@ from torch.utils.flop_counter import register_flop_formula
 import torch
 
 from priml.baselines.kvcache.fp4 import _CODE_VALUES, SCALE_COLUMNS, FP4KVCache
-from priml.kernel import jit_kernel, require_power_of_two
 from priml.model.attention.attention import Attention
 from priml.model.attention.kvcache import KVCache, alloc_layer_cache
 from priml.model.custom_types import is_cached_attention
+from priml.triton_jit import jit_kernel, require_power_of_two
 
 
 if TYPE_CHECKING:

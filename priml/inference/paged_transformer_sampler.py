@@ -35,8 +35,8 @@ from torch.fx.experimental import _config as fx_config
 
 import torch
 
-from priml.inference.gumbel_draw import gumbel_draw
 from priml.inference.page_pool import PagePool
+from priml.math.probability import gumbel_max
 from priml.model.attention.paged_kvcache import (
     PagedKVCache,
     PageSlots,
@@ -192,7 +192,7 @@ class PagedTransformerSampler:
         logits = model.project_to_logits(hidden)
         if self.config.temperature == 0:
             return logits.argmax(dim=-1)
-        return gumbel_draw(logits, temperature=self.config.temperature)
+        return gumbel_max(logits, temperature=self.config.temperature)
 
     def _bind(self, model: SampledTransformer) -> _Bound:
         """Return the pool and graphs for ``model``, building them on first sight."""
