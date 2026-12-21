@@ -139,9 +139,9 @@ from priml.baselines.craftax.game.state import (
     OBS_ROWS,
     OBS_TILE_CHANNELS,
 )
-from priml.kernel import Kernel, jit_kernel, registered_once, require_power_of_two
 from priml.loss.policy_gradient import TorchPPO
 from priml.loss.policy_gradient_kernel import add_log_triton, masked_logsumexp_triton
+from priml.triton_jit import Kernel, jit_kernel, registered_once, require_power_of_two
 
 
 if TYPE_CHECKING:

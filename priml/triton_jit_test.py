@@ -13,7 +13,7 @@ import threading
 import pytest
 import torch
 
-from priml.kernel import jit_kernel, registered_once, require_power_of_two
+from priml.triton_jit import jit_kernel, registered_once, require_power_of_two
 
 
 if TYPE_CHECKING:
@@ -110,6 +110,19 @@ def test_a_cleared_registration_is_made_again_and_served_from_then_on() -> None:
     assert made == ["a", "a"]
     assert again is not first
     assert registered("a") is again
+
+
+def test_keyword_arguments_reach_the_registration_and_tell_registrations_apart() -> (
+    None
+):
+    made: list[str] = []
+    crowded = threading.Event()
+    crowded.set()
+    registered = registered_once(partial(_register, made, crowded))
+    assert registered(name="a") == ["a"]
+    assert registered(name="b") == ["b"]
+    assert registered(name="a") == ["a"]
+    assert made == ["a", "b"]
 
 
 def _register(made: list[str], crowded: threading.Event, name: str) -> list[str]:

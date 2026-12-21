@@ -17,9 +17,9 @@ from torch.nn import functional
 
 import torch
 
-from priml.kernel import jit_kernel
 from priml.model.embedding import Embedding
 from priml.model.narrow_embedding import NarrowEmbedding
+from priml.triton_jit import jit_kernel
 
 
 if TYPE_CHECKING:

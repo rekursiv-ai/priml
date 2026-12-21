@@ -56,7 +56,7 @@ from treekle import from_plain
 
 import torch
 
-from priml.kernel import jit_kernel
+from priml.triton_jit import jit_kernel
 
 
 if TYPE_CHECKING:

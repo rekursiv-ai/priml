@@ -26,9 +26,9 @@ from torch.nn import functional
 import torch
 
 from priml.cost import register_reference
-from priml.kernel import jit_kernel
 from priml.model.custom_types import DepthIndex, ShardStyle
 from priml.model.init import InitFn, call_init, normal, truncated_normal
+from priml.triton_jit import jit_kernel
 
 
 if TYPE_CHECKING:

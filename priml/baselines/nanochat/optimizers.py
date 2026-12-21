@@ -19,10 +19,10 @@ from treekle import from_plain
 
 import torch
 
-from priml.kernel import jit_kernel
 from priml.optimizers.composite import CompositeOptimizer
 from priml.optimizers.normuon import NorMuon
 from priml.train.custom_types import OptimizerProtocol
+from priml.triton_jit import jit_kernel
 
 
 if TYPE_CHECKING:

@@ -24,7 +24,7 @@ import ctypes
 import numpy as np
 import torch
 
-from priml.kernel import registered_once
+from priml.triton_jit import registered_once
 
 
 if TYPE_CHECKING:

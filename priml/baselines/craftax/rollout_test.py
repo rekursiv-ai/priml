@@ -123,7 +123,7 @@ if TYPE_CHECKING:
     from priml.baselines.craftax.rollout import FeatureStep
     from priml.baselines.craftax.world_model.feature import RecentDecisions
     from priml.baselines.craftax.world_model.model import WorldModel
-    from priml.kernel import Kernel
+    from priml.triton_jit import Kernel
 
 
 def _rollout(

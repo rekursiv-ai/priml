@@ -417,7 +417,7 @@ def test_a_tempered_draw_samples_the_head_s_logits_at_the_sampler_s_temperature(
 ) -> None:
     drawn = torch.tensor([2, 0])
     draw = Mock(return_value=drawn)
-    monkeypatch.setattr(paged_transformer_sampler, "gumbel_draw", draw)
+    monkeypatch.setattr(paged_transformer_sampler, "gumbel_max", draw)
     hidden = torch.tensor([[0.0, 1.0, 2.0], [2.0, 1.0, 0.0]])
     assert _sampler(num_pages=32, temperature=0.5).draw(_Head(), hidden) is drawn
     draw.assert_called_once_with(hidden, temperature=0.5)

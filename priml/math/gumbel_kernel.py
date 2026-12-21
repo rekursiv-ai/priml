@@ -1,4 +1,4 @@
-"""Draw a token per row of logits by the Gumbel-max trick, in one pass on an NVIDIA GPU.
+"""``gumbel_max``'s NVIDIA path: the Gumbel-max trick in one pass, in Triton.
 
 ``argmax(x / T - log E)``, with ``E`` exponential, draws from ``softmax(x / T)``. On
 an NVIDIA GPU a Triton kernel splits each row's vocabulary into blocks: a program
@@ -6,7 +6,8 @@ draws its block's noise from a hash of the draw's keys and each token's index,
 keeps its block's best score, and the row's best block is picked after, as vLLM's
 Gumbel kernel does. Torch's compiled draw reduced each row in one program and
 spent most of its time drawing noise: 560 rows of Qwen3's 151,936 tokens took
-526 us on an H200, this kernel 134. Elsewhere ``gumbel_max`` draws in torch.
+526 us on an H200, this kernel 134. ``probability.gumbel_max`` calls it on an
+NVIDIA GPU when no generator pins the noise.
 
 Triton is imported at first launch, so importing this module needs nothing.
 
@@ -29,8 +30,7 @@ from torch import Tensor
 
 import torch
 
-from priml.kernel import jit_kernel
-from priml.math.probability import gumbel_max
+from priml.triton_jit import jit_kernel
 
 
 if TYPE_CHECKING:
@@ -48,30 +48,27 @@ else:
     libdevice = lazy_import("triton.language.extra.cuda.libdevice")
 
 
-def gumbel_draw(logits: Tensor, *, temperature: float) -> Tensor:
-    """Draw one token per ``[B, V]`` row of ``softmax(logits / temperature)``.
+def gumbel_max_triton(logits: Tensor, *, temperature: float) -> Tensor:
+    """Sample one index per row of ``softmax(logits / temperature)`` on an NVIDIA GPU.
 
-    The noise comes from torch's default generator, so ``torch.manual_seed``
-    repeats a draw on any device.
+    The two keys of the noise come from torch's default generator, so
+    ``torch.manual_seed`` repeats a draw.
 
     Args:
-      logits: Scores ``[B, V]``; ``-inf`` entries are never drawn.
+      logits: Scores ``[..., V]`` on an NVIDIA GPU; ``-inf`` entries are never
+        drawn.
       temperature: Positive divisor of the logits.
 
     Returns:
-      tokens: Long ``[B]`` drawn token ids.
+      index: Sampled index into the last axis, long ``[...]``.
 
     """
-    if _on_nvidia(logits.device):
-        keys = cast("Sequence[int]", torch.randint(2**31, (2,)).tolist())
-        return _launch(logits, temperature=temperature, keys=(keys[0], keys[1]))
-    return gumbel_max(logits.float() / temperature)
-
-
-# ROCm calls its GPUs ``cuda`` too; libdevice's ``fast_log2f`` is NVIDIA's.
-def _on_nvidia(device: torch.device) -> bool:
-    """Whether ``device`` is an NVIDIA GPU, where the kernel runs."""
-    return device.type == "cuda" and torch.version.hip is None
+    keys = cast("Sequence[int]", torch.randint(2**31, (2,)).tolist())
+    return _launch(
+        logits.reshape(-1, logits.shape[-1]),
+        temperature=temperature,
+        keys=(keys[0], keys[1]),
+    ).view(logits.shape[:-1])
 
 
 # Measured on an H200, 560 rows of 151,936 tokens: blocks of 4,096 took 134 us, of
