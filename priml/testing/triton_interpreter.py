@@ -268,7 +268,8 @@ def _jit_library() -> None:
 
 
 # Triton's interpreter rewrites ``triton.language.math`` but not libdevice, whose
-# functions refuse to run outside a compiled kernel.
+# functions refuse to run outside a compiled kernel. A ``fast_`` function, such as
+# ``fast_log2f``, approximates its exact twin on the GPU; the CPU runs the twin.
 def _interpret_libdevice() -> None:
     """Rebind each libdevice function ``triton.language.math`` has, and ``float2ll_rn``."""
     math = cast("dict[str, object]", vars(language_math))
@@ -276,8 +277,13 @@ def _interpret_libdevice() -> None:
         if name.startswith("triton.language.") and name.endswith(".libdevice"):
             functions = cast("dict[str, object]", vars(module))
             for function in list(functions):
-                if not function.startswith("_") and callable(math.get(function)):
-                    functions[function] = _MathCall(function)
+                twin = (
+                    function.removeprefix("fast_").removesuffix("f")
+                    if function.startswith("fast_")
+                    else function
+                )
+                if not function.startswith("_") and callable(math.get(twin)):
+                    functions[function] = _MathCall(twin)
             functions["float2ll_rn"] = _float2ll_rn
 
 

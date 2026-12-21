@@ -38,7 +38,7 @@ from priml.testing.cuda_graphs import FakeGraph, cpu_cuda_graphs
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Iterator
     from contextlib import AbstractContextManager
 
     from priml.model.custom_types import TensorModule
@@ -335,40 +335,6 @@ def test_capturing_writes_only_the_never_used_page_0(
         assert not cache.v[1:].any()
 
 
-def test_only_draws_of_more_than_the_eager_rows_compile_and_only_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Binding draws 5 rows from the widest prefill (16 tokens hold five 3-token
-    prompts) and 4 from a prompt beside a full batch of decodes; the run's prefill
-    and first decode draw 3; draws of 2 or fewer run eagerly. The forward is the
-    model's, never compiled here.
-    """
-    paged, dense = _models()
-    draw = _RecordingCompiler()
-    cpu_cuda_graphs(monkeypatch)
-    sampler = _sampler(
-        num_pages=32,
-        draw_compiler=draw,
-        graph_batch_sizes=[1, 2],
-        max_eager_draw_rows=2,
-    )
-    assert _sample(sampler, paged) == _generate(dense)
-    assert draw.compiled == 1
-    assert draw.calls == [
-        (0, "draw", 5),
-        (0, "draw", 4),
-        (0, "draw", 3),
-        (0, "draw", 3),
-    ]
-
-
-def test_default_draws_up_to_32_rows_eagerly() -> None:
-    """A compiled draw reduces each row's vocabulary in one program: 80 us at any
-    row count, against eager's 50 us at 32 rows and 93 at 48 (RTX 5090, 151,936).
-    """
-    assert PagedTransformerSampler.Config().max_eager_draw_rows == 32
-
-
 def test_sampling_compiles_without_tying_sizes_that_happen_to_match(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -391,16 +357,14 @@ def test_sampling_compiles_without_tying_sizes_that_happen_to_match(
 
 
 @pytest.mark.compute_torch_compile
-def test_binding_compiles_every_prefill_and_draw_shape_before_the_first_request() -> (
-    None
-):
+def test_binding_compiles_every_prefill_shape_before_the_first_request() -> None:
     """A first request of one token would compile its size-1 shapes as constants,
     and the next prompt of any other length would compile everything again.
     """
     torch.compiler.reset()
     pieces = cast(Compiler, partial(torch.compile, dynamic=True, backend="eager"))
     paged, dense = _models(compiler=pieces)
-    sampler = _sampler(num_pages=32, draw_compiler=pieces)
+    sampler = _sampler(num_pages=32)
     sampler(paged, [torch.tensor([0])], max_new_tokens=1)
     compiled = counters["stats"]["unique_graphs"]
     assert _sample(sampler, paged) == _generate(dense)
@@ -448,14 +412,16 @@ def test_drawing_samples_each_row_from_its_own_distribution() -> None:
     assert head.seen == [2, 1]
 
 
-def test_drawn_tokens_follow_the_tempered_softmax() -> None:
-    """Over 4,000 draws each share sits within 4 standard errors of its probability."""
-    torch.manual_seed(0)
-    sampler = _sampler(num_pages=32, temperature=0.5)
-    logits = torch.tensor([1.0, 0.5, 0.0])
-    tokens = sampler.draw(_Head(), logits.expand(4000, 3))
-    share = torch.bincount(tokens, minlength=3) / 4000
-    torch.testing.assert_close(share, (logits / 0.5).softmax(-1), atol=0.03, rtol=0)
+def test_a_tempered_draw_samples_the_head_s_logits_at_the_sampler_s_temperature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    drawn = torch.tensor([2, 0])
+    draw = Mock(return_value=drawn)
+    monkeypatch.setattr(paged_transformer_sampler, "gumbel_draw", draw)
+    hidden = torch.tensor([[0.0, 1.0, 2.0], [2.0, 1.0, 0.0]])
+    assert _sampler(num_pages=32, temperature=0.5).draw(_Head(), hidden) is drawn
+    draw.assert_called_once_with(hidden, temperature=0.5)
+    assert cast("tuple[object, ...]", draw.call_args.args)[0] is hidden
 
 
 def test_the_pool_fills_the_device_memory_it_is_allowed(
@@ -501,6 +467,12 @@ def test_the_config_refuses_what_cannot_run(
     setattr(config, field, value)
     with pytest.raises(ValueError, match=message):
         config.make()
+
+
+def test_a_page_of_one_token_runs_and_a_new_sampler_has_evicted_nothing() -> None:
+    config = PagedTransformerSampler.Config()
+    config.page_size = 1
+    assert config.make().num_preemptions == 0
 
 
 @pytest.mark.parametrize(
@@ -622,36 +594,6 @@ def _generate(model: Qwen3, budgets: tuple[int, ...] = MAX_NEW) -> list[list[int
     ]
 
 
-class _RecordingCompiler:
-    """Compile nothing: record each call's compile index, kind and batch.
-
-    A forward takes a step last; drawing takes hidden states.
-    """
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[int, str, int]] = []
-        self.compiled = 0
-
-    def __call__[FunctionT: Callable[..., object]](
-        self,
-        function: FunctionT,
-        /,
-    ) -> FunctionT:
-        index = self.compiled
-        self.compiled += 1
-
-        def recorded(*args: object) -> object:
-            batch = args[-1]
-            self.calls.append(
-                (index, "forward", len(batch.seqused_k))
-                if isinstance(batch, _Step)
-                else (index, "draw", len(cast(Tensor, batch))),
-            )
-            return function(*args)
-
-        return cast(FunctionT, recorded)
-
-
 class _Head:
     """A model whose head returns its hidden states as logits, recording batch sizes."""
 
@@ -715,13 +657,9 @@ def _sampler(
     graph_batch_sizes: list[int] | None = None,
     temperature: float = 0.0,
     memory_fraction: float = 0.9,
-    draw_compiler: Compiler | None = None,
     page_size: int = 2,
-    max_eager_draw_rows: int = 32,
 ) -> PagedTransformerSampler:
     config = PagedTransformerSampler.Config()
-    config.draw_compiler = draw_compiler
-    config.max_eager_draw_rows = max_eager_draw_rows
     config.page_size = page_size
     config.num_pages = num_pages
     config.memory_fraction = memory_fraction
