@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from importlib import util
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
@@ -208,6 +209,38 @@ class TestConfig:
             Qwen3.Config.from_hf(hf_config(model_type="qwen2"))
         with pytest.raises(ValueError, match="qwen3"):
             Qwen3.Config.from_hf(hf_config(model_type="qwen3_moe"))
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_whole_numbers_in_float_fields_parse_as_floats(self, *, nested: bool):
+        """A config.json writes ``1000000`` for 1e6; the field still holds a float.
+
+        Otherwise the config prints ``1000000`` where a typed one prints
+        ``1000000.0``, and an architecture check comparing the two refuses it.
+        """
+        rope = (
+            {"rope_theta": None, "rope_parameters": {"rope_theta": 1_000_000}}
+            if nested
+            else {"rope_theta": 1_000_000}
+        )
+        cfg = Qwen3.Config.from_hf(
+            hf_config(**rope, rms_norm_eps=0, attention_dropout=0, initializer_range=1),
+        )
+        rotary = attn(cfg).rope
+        assert isinstance(rotary, RoPE.Config)
+        assert isinstance(rotary.frequencies, HuggingFaceFrequencies.Config)
+        norm = _block(cfg).norm1
+        assert isinstance(norm, RMSNorm.Config)
+        init_weight = attn(cfg).init_weight
+        assert isinstance(init_weight, partial)
+        assert [
+            type(value)
+            for value in (
+                rotary.frequencies.base,
+                norm.eps,
+                attn(cfg).dropout,
+                init_weight.keywords["std"],
+            )
+        ] == [float] * 4
 
     def test_head_dim_inferred_when_missing(self):
         cfg = hf_config()

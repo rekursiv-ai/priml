@@ -204,18 +204,21 @@ class Qwen3(Transformer):
             # not mirror foreign names onto itself. Everything below hangs off
             # the ONE block template, which is where each value lives.
             norm = RMSNorm.Config(elementwise_affine=True)
-            norm.eps = from_plain(config.get("rms_norm_eps"), float, default=1e-6)
+            # ``float`` on each float field: ``from_plain`` keeps a config.json's
+            # ``1000000`` an int, which prints unlike the typed default ``1e6``
+            # and fails a check comparing a declared config with a parsed one.
+            norm.eps = float(
+                from_plain(config.get("rms_norm_eps"), float, default=1e-6),
+            )
 
             frequencies = HuggingFaceFrequencies.Config()
-            frequencies.base = from_plain(rope_theta, float)
+            frequencies.base = float(from_plain(rope_theta, float))
             rope = RoPE.Config()
             rope.frequencies = frequencies
 
             attn = Attention.Config(bias=False, causal=True, share_qk_norm=False)
-            attn.dropout = from_plain(
-                config.get("attention_dropout"),
-                float,
-                default=0.0,
+            attn.dropout = float(
+                from_plain(config.get("attention_dropout"), float, default=0.0),
             )
             if not math.isfinite(attn.dropout) or attn.dropout < 0 or attn.dropout >= 1:
                 raise ValueError("attention_dropout must be finite and in [0, 1).")
@@ -247,7 +250,9 @@ class Qwen3(Transformer):
 
             init_weight = partial(
                 nn.init.normal_,
-                std=from_plain(config.get("initializer_range"), float, default=0.02),
+                std=float(
+                    from_plain(config.get("initializer_range"), float, default=0.02),
+                ),
             )
             attn.init_weight = init_weight
             block = TransformerBlock.Config(prenorm=True)

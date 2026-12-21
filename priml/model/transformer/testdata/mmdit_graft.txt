@@ -30,7 +30,7 @@ MMDiTGraft.Config(
         │   │           rope=RoPE.Config(
         │   │               channels_head=6,
         │   │               reduction_mode='cat',
-        │   │               frequencies=HuggingFaceFrequencies.Config(base=1000000),
+        │   │               frequencies=HuggingFaceFrequencies.Config(base=1000000.0),
         │   │               dtype=torch.float32
         │   │           ),
         │   │           rotate=None,
@@ -97,7 +97,7 @@ MMDiTGraft.Config(
         │   rope=RoPE.Config(
         │       channels_head=6,
         │       reduction_mode='cat',
-        │       frequencies=HuggingFaceFrequencies.Config(base=1000000),
+        │       frequencies=HuggingFaceFrequencies.Config(base=1000000.0),
         │       dtype=torch.float32
         │   ),
         │   proj_out=Sequential.Config(
@@ -229,7 +229,7 @@ MMDiTGraft.Config(
         │       │   │       rope=RoPE.Config(
         │       │   │           channels_head=6,
         │       │   │           reduction_mode='cat',
-        │       │   │           frequencies=HuggingFaceFrequencies.Config(base=1000000),
+        │       │   │           frequencies=HuggingFaceFrequencies.Config(base=1000000.0),
         │       │   │           dtype=torch.float32
         │       │   │       ),
         │       │   │       rotate=None,
@@ -299,7 +299,7 @@ MMDiTGraft.Config(
         │       │           rope=RoPE.Config(
         │       │               channels_head=6,
         │       │               reduction_mode='cat',
-        │       │               frequencies=HuggingFaceFrequencies.Config(base=1000000),
+        │       │               frequencies=HuggingFaceFrequencies.Config(base=1000000.0),
         │       │               dtype=torch.float32
         │       │           ),
         │       │           rotate=None,
