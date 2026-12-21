@@ -195,10 +195,8 @@ hub = [
 ]
 # CUDA attention kernels. Sdpa reaches FlashAttention 4 only with flash-attn-4;
 # GatedDeltaNet needs flash-linear-attention on CUDA tensors only.
-# Its nvidia-cutlass-dsl ships no CPython 3.15 wheels; unmarked, any dependency
-# that forks the lock at 3.15 (libcst 1.10) leaves the public lock unsolvable.
 cuda = [
-    "flash-attn-4>=4.0.0b37 ; sys_platform == 'linux' and python_full_version < '3.15'",
+    "flash-attn-4>=4.0.0b37 ; sys_platform == 'linux'",
     "flash-linear-attention>=0.6.0",
 ]
 # Model calls through any provider (the LongMemEval reader and judge).
@@ -851,11 +849,11 @@ conflicts = [[
     {extra = "cu130"},
     {extra = "cu134"},
 ]]
-# The torch stack ships no PyPy wheels (cuda-bindings).
-environments = [
-    "sys_platform == 'linux' and platform_python_implementation == 'CPython'",
-    "sys_platform == 'darwin' and platform_python_implementation == 'CPython'",
-]
+# Locks only the Pythons every export's classifiers declare. Lock-only: wheel
+# metadata keeps no ceiling. A dependency that forks the lock at an undeclared
+# Python (libcst 1.10 at 3.15) made it demand wheels no one ships there yet
+# (nvidia-cutlass-dsl), so priml could not lock. Raise it with the classifiers.
+environments = ["python_full_version < '3.15'"]
 required-environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
     "sys_platform == 'linux' and platform_machine == 'aarch64'",
