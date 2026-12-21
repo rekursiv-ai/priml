@@ -956,50 +956,6 @@ def test_rowwise_rmsprop_reduces_only_the_last_dimension() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    "saved_groups",
-    [[], [{"params": []}], [{"params": [0]}, {"params": [1]}]],
-)
-def test_restore_state_precision_rejects_misaligned_checkpoint_lists(
-    saved_groups: list[dict[str, object]],
-) -> None:
-    parameter = nn.Parameter(torch.ones(2, 3))
-    optimizer = optimizers.BiasCorrectedRMSProp.Config().make()([parameter])
-    incoming: dict[str, object] = {"param_groups": saved_groups, "state": {}}
-
-    with pytest.raises(ValueError, match=r"zip\(\) argument"):
-        optimizer._restore_state_precision(incoming, optimizer)
-
-
-def test_restore_state_precision_copies_to_parameter_device() -> None:
-    parameter = nn.Parameter(torch.empty(2, 3, device="meta"))
-    optimizer = optimizers.BiasCorrectedRMSProp.Config().make()([parameter])
-    saved = torch.ones(2, 3)
-
-    optimizer._restore_state_precision(
-        {"param_groups": [{"params": [0]}], "state": {0: {"moment": saved}}},
-        optimizer,
-    )
-
-    restored = _tensor(_state(optimizer, parameter), "moment")
-    assert restored.device == parameter.device
-    assert restored.dtype == saved.dtype
-    assert restored.shape == saved.shape
-
-
-def test_copy_optimizer_state_moves_nested_tensors_to_requested_device() -> None:
-    original = torch.ones(2, 3)
-    copied = optimizers._copy_optimizer_state(
-        {"nested": {"weight": original}},
-        torch.device("meta"),
-    )
-    nested = cast("dict[str, object]", cast("dict[str, object]", copied)["nested"])
-    tensor = _tensor(nested, "weight")
-    assert tensor.device.type == "meta"
-    assert tensor.shape == original.shape
-    assert tensor.dtype == original.dtype
-
-
 def test_rmsprop_dense_decay_and_update_match_hand_calculation() -> None:
     parameter = nn.Parameter(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
     optimizer = optimizers.BiasCorrectedRMSProp.Config(

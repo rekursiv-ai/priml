@@ -259,11 +259,17 @@ class Qwen35GatedDeltaNet(GatedDeltaNet):
         )
         if padding:
             output = output[..., : qkv.shape[-1]]
-        if warm and sequence == 1:
+        decode = warm and sequence == 1
+        if decode:
             # SiLU selects different CPU vector kernels for the extra context.
             # Decode must slice first to reproduce the reference rounding.
             output = output[..., -sequence:]
-        return functional.silu(output)[..., -sequence:].to(qkv.dtype)
+        output = functional.silu(output)
+        # Only where the reference drops its cached context: a slice's backward
+        # hands SiLU a contiguous gradient, which it rounds differently.
+        if cache is not None and not decode:
+            output = output[..., -sequence:]
+        return output.to(qkv.dtype)
 
 
 def _validated_cache(value: object) -> dict[str, Tensor] | None:

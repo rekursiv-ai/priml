@@ -5,6 +5,7 @@ and omit future annotations, which makes the formatter remove those quotes.
 """
 
 from collections.abc import Callable, Iterable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Final, Protocol, cast, overload, override
@@ -13,7 +14,7 @@ import math
 
 from configgle import Fig
 from torch import Tensor, nn
-from torch.optim import Optimizer, optimizer
+from torch.optim import Optimizer, optimizer, preserve_state_dtype_on_load
 from treekle import from_plain
 
 import torch
@@ -126,47 +127,17 @@ class BiasCorrectedRMSProp(Optimizer):
 
     @override
     def load_state_dict(self, state_dict: Mapping[str, object]) -> None:
-        """Restore moments and indices without casting them to the weight dtype.
+        """Restore copies of the moments and indices in their saved dtypes.
 
         Args:
           state_dict: Checkpoint produced by this optimizer's state_dict method.
 
         """
-        incoming: dict[str, object] = {}
-
-        def capture(optimizer: Optimizer, state: dict[str, object]) -> None:
-            del optimizer
-            incoming.update(state)
-
-        # Capture AFTER user pre-hooks and restore BEFORE user post-hooks. The base
-        # still validates groups and handles their metadata, but its blanket cast to
-        # parameter dtype must not quantize FP32 moments or integer sparse buffers.
-        with (
-            self.register_load_state_dict_pre_hook(capture),
-            self.register_load_state_dict_post_hook(
-                partial(self._restore_state_precision, incoming),
-                prepend=True,
-            ),
-        ):
-            super().load_state_dict(cast(optimizer.StateDict, state_dict))
-
-    def _restore_state_precision(
-        self,
-        incoming: dict[str, object],
-        optimizer: Optimizer,
-    ) -> None:
-        del optimizer
-        groups = cast("list[dict[str, object]]", incoming["param_groups"])
-        states = cast("dict[int, dict[str, object]]", incoming["state"])
-        for saved, current in zip(groups, self.param_groups, strict=True):
-            indices = cast("list[int]", saved["params"])
-            parameters = cast("list[Tensor]", current["params"])
-            for index, parameter in zip(indices, parameters, strict=True):
-                if index in states:
-                    self.state[parameter] = cast(
-                        "dict[str, object]",
-                        _copy_optimizer_state(states[index], parameter.device),
-                    )
+        # Copies: the base keeps same-device tensors, so stepping would also
+        # advance the source optimizer's moments when it hands over its own state.
+        copied = {**state_dict, "state": deepcopy(state_dict["state"])}
+        with preserve_state_dtype_on_load():
+            super().load_state_dict(cast(optimizer.StateDict, copied))
 
     @overload
     def step(self, closure: None = None) -> None: ...
@@ -829,15 +800,3 @@ def _rmsprop_update(
     second_moment.lerp_(squared, 1 - beta2)
     denominator = (second_moment / (1 - beta2**step)).sqrt() + eps
     parameter.sub_(gradient / denominator * lr)
-
-
-def _copy_optimizer_state(value: object, device: torch.device) -> object:
-    """Copy tensor state onto its owner's device while retaining its precision."""
-    if isinstance(value, Tensor):
-        return value.to(device=device, copy=True)
-    if isinstance(value, dict):
-        mapping = cast("dict[object, object]", value)
-        return {
-            key: _copy_optimizer_state(item, device) for key, item in mapping.items()
-        }
-    return value
