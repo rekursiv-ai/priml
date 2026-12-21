@@ -271,6 +271,15 @@ def test_a_libdevice_function_with_a_math_twin_interprets() -> None:
     torch.testing.assert_close(roots, values.rsqrt())
 
 
+def test_a_fast_libdevice_function_interprets_as_its_exact_twin() -> None:
+    """``fast_log2f`` is ``log2`` approximated on the GPU; the CPU computes it exactly."""
+    values = torch.tensor([0.25, 4.0, 3.0, 1.0])
+    logs = torch.empty(4)
+    with triton_interpreter():
+        triton.jit(_fast_log2_kernel)[(1,)](values, logs, block=4)
+    torch.testing.assert_close(logs, values.log2())
+
+
 def test_float2ll_rn_rounds_to_the_nearest_int64_ties_to_even() -> None:
     values = torch.tensor([0.5, 1.5, 2.5, -0.5, -1.5, 3.75, -3.25, 2.0**40])
     rounded = torch.empty(8, dtype=torch.int64)
@@ -327,6 +336,18 @@ def _rsqrt_kernel(
     language.store(
         roots_ptr + index,
         libdevice.rsqrt(language.load(values_ptr + index)),
+    )
+
+
+def _fast_log2_kernel(
+    values_ptr: language.tensor,
+    logs_ptr: language.tensor,
+    block: language.constexpr,
+) -> None:
+    index = language.arange(0, block)
+    language.store(
+        logs_ptr + index,
+        libdevice.fast_log2f(language.load(values_ptr + index)),
     )
 
 

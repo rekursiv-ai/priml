@@ -25,7 +25,6 @@ from array import array
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from functools import partial
 from typing import Protocol, cast
 
 import math
@@ -36,6 +35,7 @@ from torch.fx.experimental import _config as fx_config
 
 import torch
 
+from priml.inference.gumbel_draw import gumbel_draw
 from priml.inference.page_pool import PagePool
 from priml.model.attention.paged_kvcache import (
     PagedKVCache,
@@ -43,7 +43,6 @@ from priml.model.attention.paged_kvcache import (
     alloc_paged_layer_cache,
 )
 from priml.model.custom_types import (
-    Compiler,
     DepthIndex,
     RotaryFactors,
     TensorModule,
@@ -110,21 +109,6 @@ class PagedTransformerSampler:
         eos_tokens: list[int] = field(default_factory=list[int])
         """Tokens that end a sequence, kept as its last; empty never ends early."""
 
-        draw_compiler: Compiler | None = field(
-            default_factory=lambda: cast(
-                Compiler,
-                partial(torch.compile, dynamic=True),
-            ),
-        )
-        """Compiles draws of more than ``max_eager_draw_rows`` tokens once, for
-        every count; None draws eagerly. The forward is the model's own: its
-        modules' ``compiler`` slots fuse its elementwise pieces, as nano-vllm
-        compiles only its layers' pieces, and its matmuls stay on cuBLAS."""
-
-        max_eager_draw_rows: int = 32
-        """Draws of at most this many tokens run eagerly: a compiled draw reduces
-        each row's vocabulary in one program, slower for few rows."""
-
     def __init__(self, config: Config) -> None:
         if not math.isfinite(config.temperature) or config.temperature < 0:
             raise ValueError(
@@ -143,8 +127,6 @@ class PagedTransformerSampler:
         self.num_preemptions = 0
         self._bound: _Bound | None = None
         self._width = -(-config.max_model_len // config.page_size)
-        compiler = config.draw_compiler
-        self._compiled_draw = self.draw if compiler is None else compiler(self.draw)
 
     def __call__(
         self,
@@ -210,17 +192,7 @@ class PagedTransformerSampler:
         logits = model.project_to_logits(hidden)
         if self.config.temperature == 0:
             return logits.argmax(dim=-1)
-        # argmax(softmax(x) / E) with E ~ Exp(1) draws from softmax(x); in logs that is
-        # argmax(x - log E), with no softmax: one pass over the vocabulary instead of
-        # three (64 rows of 151,936: 79 us against 118; 256 rows: 155 against 414).
-        noise = torch.empty_like(logits, dtype=torch.float32).exponential_()
-        return (logits.float() / self.config.temperature - noise.log()).argmax(dim=-1)
-
-    def _draw(self, model: TransformerLike, hidden: Tensor) -> Tensor:
-        """Draw eagerly for few rows, else through the draw compiler."""
-        if hidden.shape[0] <= self.config.max_eager_draw_rows:
-            return self.draw(model, hidden)
-        return self._compiled_draw(model, hidden)
+        return gumbel_draw(logits, temperature=self.config.temperature)
 
     def _bind(self, model: SampledTransformer) -> _Bound:
         """Return the pool and graphs for ``model``, building them on first sight."""
@@ -308,7 +280,7 @@ class PagedTransformerSampler:
                 width=self._width,
                 device=bound.device,
             )
-            self._draw(bound.model, bound.forward(step))
+            self.draw(bound.model, bound.forward(step))
 
     # ``bound`` holds a two-page probe pool, which the warmup writes.
     # An eager step holds every intermediate a compiled one may fuse away, so its peak
@@ -497,7 +469,7 @@ class PagedTransformerSampler:
         hidden = (
             bound.forward(step) if graphs is None else graphs.replay(step, len(batch))
         )
-        tokens = self._draw(bound.model, hidden)
+        tokens = self.draw(bound.model, hidden)
         bound.flip = not bound.flip
         host = bound.readback[bound.flip][: len(batch)]
         host.copy_(tokens, non_blocking=True)
