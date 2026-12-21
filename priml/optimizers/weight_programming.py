@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, cast, overload, override
 
 from configgle import Fig
 from torch import Tensor
-from torch.optim import Optimizer
+from torch.optim import Optimizer, preserve_state_dtype_on_load
 
 import torch
 
@@ -192,7 +192,7 @@ class WeightProgramming(Optimizer, ABC):
 
     @override
     def load_state_dict(self, state_dict: Mapping[str, object]) -> None:
-        """Restore optimizer state with programmer type identity verification."""
+        """Restore state in its saved dtypes after verifying the programmer type."""
         expected = f"{type(self).__module__}.{type(self).__qualname__}"
         loaded = cast("dict[str, object]", state_dict)
         saved_type = loaded.get("programmer")
@@ -200,7 +200,8 @@ class WeightProgramming(Optimizer, ABC):
             raise ValueError(f"State has no programmer tag; expected {expected!r}.")
         if saved_type != expected:
             raise ValueError(f"State was saved by {saved_type!r}, not {expected!r}.")
-        super().load_state_dict(cast("OptimizerStateDict", state_dict))
+        with preserve_state_dtype_on_load():
+            super().load_state_dict(cast("OptimizerStateDict", state_dict))
 
     def _restore_requires_grad(self) -> None:
         for group in self.param_groups:

@@ -41,6 +41,7 @@ References:
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, ClassVar, cast, overload, override
@@ -50,7 +51,7 @@ import struct
 
 from configgle import Fig
 from torch import Tensor
-from torch.optim import Optimizer
+from torch.optim import Optimizer, preserve_state_dtype_on_load
 from treekle import from_plain
 
 import torch
@@ -279,29 +280,21 @@ class FusedMuon(Optimizer):
 
     @override
     def load_state_dict(self, state_dict: StateDict) -> None:
-        """Restore the fp32 masters and momentum as saved.
+        """Restore copies of the fp32 masters and momentum as saved.
 
-        Torch's load rounds floating state to the parameter's dtype, which
-        would put bf16 masters under bf16 parameters; the saved tensors are
-        copied back over that afterwards. The state is new tensors either way,
-        so a CUDA graph captured over the old ones must be captured again.
+        The state is new tensors, so a CUDA graph captured over the old ones
+        must be captured again.
 
         Args:
           state_dict: What :meth:`state_dict` returned.
 
         """
-        super().load_state_dict(state_dict)
+        # Copies: the base keeps same-device tensors, so stepping would also
+        # advance the source optimizer's masters when it hands over its own state.
         saved = cast("dict[int, dict[str, Tensor]]", state_dict["state"])
-        groups = cast("list[dict[str, list[int]]]", state_dict["param_groups"])
-        for saved_group, group in zip(groups, self.param_groups, strict=True):
-            members = cast("list[Tensor]", group["params"])
-            for saved_id, parameter in zip(saved_group["params"], members, strict=True):
-                for key, value in saved.get(saved_id, {}).items():
-                    self.state[parameter][key] = value.to(
-                        device=parameter.device,
-                        dtype=torch.float32,
-                        copy=True,
-                    )
+        copied: StateDict = {**state_dict, "state": deepcopy(saved)}
+        with preserve_state_dtype_on_load():
+            super().load_state_dict(copied)
 
     def norm(self, tensors: Sequence[Tensor]) -> Tensor:
         """Return the L2 norm of the tensors taken as one vector.
