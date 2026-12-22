@@ -1,4 +1,4 @@
-"""Qwen3 dense LM: configgle-native Config + HF weight loader.
+"""Qwen3 LM, dense or MoE: configgle-native Config + HF weight loader.
 
 Subclasses :class:`Transformer` per the library idiom
 (``Makes[X]`` re-parents ``.make()``). ``Qwen3.Config`` carries the
@@ -23,7 +23,10 @@ Usage::
     model = Qwen3.load("/path/to/Qwen3-0.6B")        # + weights from disk
     model = Qwen3.load("Qwen/Qwen3-0.6B")            # HF repo id (downloads)
 
-Only the dense Qwen3 family is handled here; Qwen3-MoE is a follow-up.
+Qwen3-MoE (``model_type: qwen3_moe``) swaps every layer's SwiGLU for a
+:class:`MoE` of SwiGLU experts behind a softmax top-k router, with no shared
+expert; its checkpoint stores each expert's ``gate_proj``/``up_proj``/
+``down_proj`` and the router as ``mlp.gate``.
 """
 
 from __future__ import annotations
@@ -52,6 +55,7 @@ from priml.model.custom_types import (
 )
 from priml.model.embedding import Embedding
 from priml.model.linear import Linear
+from priml.model.moe import MoE, SoftmaxRouter
 from priml.model.norm import RMSNorm
 from priml.model.sequential import Sequential
 from priml.model.special import TiedLinear
@@ -68,8 +72,8 @@ if TYPE_CHECKING:
 # Read off the BLOCK rather than a parent mirror of it: the geometry lives where the
 # layer is built, so a per-layer list and a broadcast template both answer here without
 # this function knowing which it was given.
-def _layer_attention(config: Qwen3.Config, layer: int) -> Attention.Config:
-    """Return one layer's attention config."""
+def _layer_block(config: Qwen3.Config, layer: int) -> TransformerBlock.Config:
+    """Return one layer's block config."""
     blocks = config.block if isinstance(config.block, list) else [config.block]
     # ``len == 1`` is the pre-finalize broadcast template, which answers for
     # every layer. Any other short list is a genuine index error, and falling
@@ -77,7 +81,12 @@ def _layer_attention(config: Qwen3.Config, layer: int) -> Attention.Config:
     block = blocks[0] if len(blocks) == 1 else blocks[layer]
     if not isinstance(block, TransformerBlock.Config):
         raise TypeError(f"layer {layer} is {type(block).__name__}, not a transformer.")
-    attn = block.attn
+    return block
+
+
+def _layer_attention(config: Qwen3.Config, layer: int) -> Attention.Config:
+    """Return one layer's attention config."""
+    attn = _layer_block(config, layer).attn
     if not isinstance(attn, Attention.Config):
         raise TypeError(
             f"layer {layer} attention is {type(attn).__name__}, not self-attention.",
@@ -178,10 +187,10 @@ class Qwen3(Transformer):
 
             """
             model_type = config.get("model_type")
-            if model_type != "qwen3":
+            if model_type not in ("qwen3", "qwen3_moe"):
                 raise ValueError(
-                    f"Expected model_type='qwen3', got {model_type!r}. "
-                    "Qwen3-MoE and earlier Qwen versions need their own loader.",
+                    f"Expected model_type 'qwen3' or 'qwen3_moe', got {model_type!r}. "
+                    "Earlier Qwen versions need their own loader.",
                 )
             _reject_unsupported(config)
             # ``transformers`` 4.55+ nests rope params; earlier has rope_theta flat.
@@ -262,8 +271,37 @@ class Qwen3(Transformer):
                 init_weight_out=init_weight,
                 gate=True,
                 bias=False,
-                channels_hidden=from_plain(config["intermediate_size"], int),
+                channels_hidden=from_plain(
+                    config[
+                        "moe_intermediate_size"
+                        if model_type == "qwen3_moe"
+                        else "intermediate_size"
+                    ],
+                    int,
+                ),
             )
+            if model_type == "qwen3_moe":
+                router = SoftmaxRouter.Config()
+                # Published checkpoints say ``num_experts``; transformers 5 saves
+                # the same count as ``num_local_experts``.
+                router.num_experts = from_plain(
+                    config["num_experts"]
+                    if "num_experts" in config
+                    else config["num_local_experts"],
+                    int,
+                )
+                router.top_k = from_plain(config["num_experts_per_tok"], int)
+                router.norm_topk_prob = from_plain(
+                    config.get("norm_topk_prob"),
+                    bool,
+                    default=False,
+                )
+                router.proj_gate.init_weight = init_weight
+                experts = MoE.Config(router=router, expert=block.ffn)
+                # Hugging Face adds no load-balancing loss unless output_router_logits
+                # is set, which ``_reject_unsupported`` refuses.
+                experts.aux_loss_weight = 0.0
+                block.ffn = experts
             block.norm1 = norm.copy_tree()
             block.norm2 = norm.copy_tree()
 
@@ -320,7 +358,7 @@ class Qwen3(Transformer):
                 attn.channels_in = self.channels_in
                 if isinstance(attn.rope, RoPE.Config):
                     attn.rope.channels_head = attn.channels_head
-            if isinstance(block.ffn, SwiGLU.Config):
+            if isinstance(block.ffn, SwiGLU.Config | MoE.Config):
                 block.ffn.channels_in = self.channels_in
 
     @classmethod
@@ -372,7 +410,7 @@ class Qwen3(Transformer):
           model: Qwen3 instance with loaded weights on target device.
 
         """
-        hf_config, hf_sd = hub.load_hf_checkpoint(path_or_repo, dtype=dtype)
+        hf_config, hf_sd = hub.load_hf_checkpoint(path_or_repo)
         model = cls.from_checkpoint(cls.Config.from_hf(hf_config), hf_sd)
         model = model.to(
             dtype=dtype
@@ -400,6 +438,23 @@ def _reject_unsupported(config: Mapping[str, object]) -> None:
         raise ValueError("Sliding-window attention is unsupported.")
     if YarnScaling.Config.from_hf(config) is not None:
         raise ValueError("Only default rotary frequencies are supported.")
+    if config.get("model_type") != "qwen3_moe":
+        return
+    # A dense layer among the sparse ones would need a per-layer block list.
+    if from_plain(config.get("decoder_sparse_step"), int, default=1) != 1 or from_plain(
+        config.get("mlp_only_layers"),
+        list[int],
+        default=list[int](),
+    ):
+        raise ValueError(
+            "Only Qwen3-MoE with every layer sparse is supported: decoder_sparse_step "
+            "must be 1 and mlp_only_layers empty.",
+        )
+    if from_plain(config.get("output_router_logits"), bool, default=False):
+        raise ValueError(
+            "output_router_logits trains with a load-balancing loss, which the "
+            "loader does not wire.",
+        )
 
 
 def remap_hf_state_dict(
@@ -444,10 +499,22 @@ def remap_hf_state_dict(
         out[f"{b}.attn.proj_out.weight"] = hf_sd[f"{p}.self_attn.o_proj.weight"]
         out[f"{b}.attn.norm_q.weight"] = hf_sd[f"{p}.self_attn.q_norm.weight"]
         out[f"{b}.attn.norm_k.weight"] = hf_sd[f"{p}.self_attn.k_norm.weight"]
-        # SwiGLU: HF split (gate, up) → loop fused up_proj [2*inter, h].
-        # ``x.chunk(2, dim=-1)`` inside loop.SwiGLU yields (gate, x).
-        gate = hf_sd[f"{p}.mlp.gate_proj.weight"]
-        up = hf_sd[f"{p}.mlp.up_proj.weight"]
-        out[f"{b}.ffn.up_proj.weight"] = torch.cat([gate, up])
-        out[f"{b}.ffn.down_proj.weight"] = hf_sd[f"{p}.mlp.down_proj.weight"]
+        ffn = _layer_block(config, i).ffn
+        experts = (
+            {
+                f"{p}.mlp.experts.{e}": f"{b}.ffn.experts.{e}"
+                for e in range(ffn.router.num_experts)
+            }
+            if isinstance(ffn, MoE.Config)
+            else {f"{p}.mlp": f"{b}.ffn"}
+        )
+        if isinstance(ffn, MoE.Config):
+            out[f"{b}.ffn.router.gate.weight"] = hf_sd[f"{p}.mlp.gate.weight"]
+        for theirs, ours in experts.items():
+            # SwiGLU: HF split (gate, up) → loop fused up_proj [2*inter, h].
+            # ``x.chunk(2, dim=-1)`` inside loop.SwiGLU yields (gate, x).
+            gate = hf_sd[f"{theirs}.gate_proj.weight"]
+            up = hf_sd[f"{theirs}.up_proj.weight"]
+            out[f"{ours}.up_proj.weight"] = torch.cat([gate, up])
+            out[f"{ours}.down_proj.weight"] = hf_sd[f"{theirs}.down_proj.weight"]
     return out

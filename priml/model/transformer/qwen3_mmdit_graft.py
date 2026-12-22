@@ -60,7 +60,7 @@ class Qwen3MMDiTGraft(MMDiTGraft):
           model: Graft with strictly loaded language weights and fresh modalities.
 
         """
-        hf_config, hf_state = hub.load_hf_checkpoint(path_or_repo, dtype=dtype)
+        hf_config, hf_state = hub.load_hf_checkpoint(path_or_repo)
         graft = config.copy_tree() if config is not None else cls.Config()
         graft.backbone = Qwen3.Config.from_hf(hf_config)
         graft.finalize()

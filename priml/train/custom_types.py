@@ -557,14 +557,15 @@ class ExportsHFState(Protocol):
         """Return the ``config.json`` an export of the policy carries."""
         ...
 
-    def hf_state_dict(self) -> dict[str, Tensor]:
+    def hf_state_dict(self) -> Mapping[str, Tensor]:
         """Return the policy's full tensors keyed by Hugging Face name.
 
         Collective under sharding: every rank calls it and each holds the
         whole policy after.
 
         Returns:
-          state: Every tensor in Hugging Face names, in Hugging Face order.
+          state: Every tensor in Hugging Face names, in Hugging Face order. A
+            tensor may be built when read, so a reader takes one at a time.
 
         """
         ...

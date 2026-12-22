@@ -26,6 +26,11 @@ Qwen35.Config(
         │           channels_v_head=4,
         │           conv_kernel_size=4,
         │           norm=Qwen35RMSNormGated.Config(channels_in=4, eps=1e-06),
+        │           proj_qkv=None,
+        │           proj_z=None,
+        │           proj_b=None,
+        │           proj_a=None,
+        │           proj_out=None,
         │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │           init_conv_weight=priml.model.init.kaiming_uniform,
         │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
@@ -89,6 +94,10 @@ Qwen35.Config(
         │               dtype=torch.float32
         │           ),
         │           attn_kernel=SdpaNaive.Config(),
+        │           proj_q=None,
+        │           proj_k=None,
+        │           proj_v=None,
+        │           proj_out=None,
         │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │           depth_index=((1, 2),)
         │       ),

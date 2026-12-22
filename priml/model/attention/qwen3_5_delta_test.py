@@ -1,9 +1,11 @@
 """Qwen3.5 delta-layer parity, cache continuation, and serialization."""
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
 import inspect
+import itertools
 
 from torch import nn
 
@@ -11,6 +13,7 @@ import pytest
 import torch
 
 from priml.cost import cost
+from priml.math.gated_delta_rule import chunk_gated_delta_rule
 from priml.model.attention import qwen3_5_delta
 from priml.model.attention.qwen3_5_delta import Qwen35GatedDeltaNet, Qwen35RMSNormGated
 from priml.model.norm import CenteredRMSNorm
@@ -84,6 +87,132 @@ _HF_NAMES: Final = {
     "proj_a.weight": "in_proj_a.weight",
     "proj_out.weight": "out_proj.weight",
 }
+
+
+# Packed rows of distinct lengths; the last is shorter than the convolution kernel.
+PACKED_ROWS: Final = (3, 6, 2)
+
+
+def test_packed_rows_equal_each_row_run_alone_bit_for_bit() -> None:
+    # verl#8629: a packed call that ignores the boundaries carries each row's state
+    # into the next; here each row must start from zero, conv history included.
+    native = _native()
+    # Batch 1: Qwen35GatedDeltaNet.forward packs rows into one batch row.
+    x = torch.randn(1, sum(PACKED_ROWS), 8, requires_grad=True)
+    bounds = torch.tensor([0, 3, 9, 11], dtype=torch.int32)
+    packed = native(x, cu_seqlens=bounds)
+    alone = torch.cat(
+        [native(x[:, start:end]) for start, end in itertools.pairwise([0, 3, 9, 11])],
+        dim=1,
+    )
+    assert torch.equal(packed, alone)
+    # The boundaries matter: run as one sequence, the later rows inherit the first
+    # row's state, far beyond the rounding a longer matmul alone introduces.
+    whole = native(x).detach()
+    assert (whole[:, :3] - packed[:, :3]).abs().max() < 1e-6
+    assert (whole[:, 3:] - packed[:, 3:]).abs().max() > 1e-3
+    (gradient,) = torch.autograd.grad(packed.square().sum(), x)
+    (expected,) = torch.autograd.grad(alone.square().sum(), x)
+    assert torch.equal(gradient, expected)
+
+
+def test_packed_rows_refuse_a_cache_or_a_batch() -> None:
+    native = _native()
+    bounds = torch.tensor([0, 3, 5], dtype=torch.int32)
+    with pytest.raises(ValueError, match=r"cu_seqlens packs one row"):
+        native(torch.randn(2, 5, 8), cu_seqlens=bounds)
+    cache = {native.depth_index: native.alloc_kv_cache(batch=1, max_seq=5)}
+    with pytest.raises(ValueError, match=r"cu_seqlens with a cache"):
+        # Batch 1: Qwen35GatedDeltaNet.forward packs rows into one batch row and
+        # refuses a larger batch before it reaches the cache.
+        native(torch.randn(1, 5, 8), cu_seqlens=bounds, cache=cache)
+    with pytest.raises(TypeError, match=r"cu_seqlens must be a Tensor"):
+        native(torch.randn(2, 5, 8), cu_seqlens=[0, 3, 5])
+
+
+class _CudaInput(torch.Tensor):
+    """CPU storage with the CUDA flag set, to reach the fla dispatch."""
+
+    is_cuda = True
+
+
+def test_packed_cuda_rows_reach_fla_once_with_their_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    native = _native()
+    # Batch 1: Qwen35GatedDeltaNet.forward packs rows into one batch row.
+    x = torch.randn(1, sum(PACKED_ROWS), 8)
+    bounds = torch.tensor([0, 3, 9, 11], dtype=torch.int32)
+    calls: list[torch.Tensor] = []
+
+    def fla_kernel(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        use_qk_l2norm_in_kernel: bool,
+    ) -> tuple[torch.Tensor, None]:
+        assert use_qk_l2norm_in_kernel
+        calls.append(cu_seqlens)
+        rows = [
+            chunk_gated_delta_rule(
+                query=query[:, start:end],
+                key=key[:, start:end],
+                value=value[:, start:end],
+                g=g[:, start:end],
+                beta=beta[:, start:end],
+                initial_state=None,
+                output_final_state=False,
+                use_qk_l2norm_in_kernel=True,
+            )[0]
+            for start, end in itertools.pairwise(
+                cast(Sequence[int], cu_seqlens.tolist()),
+            )
+        ]
+        return torch.cat(rows, dim=1), None
+
+    monkeypatch.setattr(qwen3_5_delta, "fla_chunk_gated_delta_rule", fla_kernel)
+    with torch.no_grad():
+        actual = native(_CudaInput(x), cu_seqlens=bounds)
+        expected = native(x, cu_seqlens=bounds)
+    assert len(calls) == 1
+    assert calls[0].dtype == torch.int64
+    assert calls[0].tolist() == [0, 3, 9, 11]
+    torch.testing.assert_close(actual.as_subclass(torch.Tensor), expected)
+
+
+@pytest.mark.gpu_triton
+# fla's NSA module warns and falls back to its own kernels when flash_attn is absent.
+@pytest.mark.filterwarnings("ignore:Flash Attention is not installed:ImportWarning")
+def test_packed_rows_on_cuda_equal_each_row_through_fla_alone() -> None:
+    # The same kernel on both sides: what packing changes is the boundaries alone.
+    # fla against the torch reference drifts with row length whether packed or not
+    # (measured 2e-3 at 512 tokens), so that comparison would test fla, not packing.
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA device")
+    torch.manual_seed(0)
+    native = _native().cuda()
+    # Rows longer than one 64-token chunk, so fla's varlen chunking is exercised.
+    lengths = (70, 130, 5)
+    bounds = [0, *itertools.accumulate(lengths)]
+    # Batch 1: Qwen35GatedDeltaNet.forward packs rows into one batch row.
+    x = torch.randn(1, sum(lengths), 8, device="cuda")
+    with torch.no_grad():
+        packed = native(x, cu_seqlens=torch.tensor(bounds, device="cuda").int())
+        alone = torch.cat(
+            [
+                native(
+                    x[:, start:end],
+                    cu_seqlens=torch.tensor([0, end - start], device="cuda").int(),
+                )
+                for start, end in itertools.pairwise(bounds)
+            ],
+            dim=1,
+        )
+    torch.testing.assert_close(packed, alone, rtol=0, atol=1e-6)
 
 
 def test_qwen_delta_traces() -> None:

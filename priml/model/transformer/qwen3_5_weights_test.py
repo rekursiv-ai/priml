@@ -20,6 +20,7 @@ from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3_5 import Qwen35
 from priml.model.transformer.qwen3_5_weights import (
     _sources,
+    export_hf_plan,
     export_hf_state_dict,
     remap_hf_state_dict,
 )
@@ -365,6 +366,25 @@ def test_export_splits_the_fused_gate_up_projection() -> None:
     half = fused.shape[0] // 2
     assert torch.equal(exported["model.layers.0.mlp.gate_proj.weight"], fused[:half])
     assert torch.equal(exported["model.layers.0.mlp.up_proj.weight"], fused[half:])
+
+
+@pytest.mark.parametrize("prefix", ["model.", "model.language_model."])
+def test_export_plan_names_each_hf_tensor_by_its_native_rows(prefix: str) -> None:
+    """Each planned tensor is its native weight's rows, in the export's order."""
+    native_config = Qwen35.Config.from_hf(hf_config())
+    state = native_config.make().state_dict()
+    exported = export_hf_state_dict(state, native_config, prefix=prefix)
+    plan = export_hf_plan(native_config, prefix=prefix)
+    assert [name for name, _, _ in plan] == list(exported)
+    for name, native, rows in plan:
+        assert torch.equal(state[native][rows], exported[name]), name
+    # The fused gate and up projection is the one weight read as two row ranges.
+    split = [(name, rows) for name, _, rows in plan if rows != slice(None)]
+    half = state["blocks.0.ffn.up_proj.weight"].shape[0] // 2
+    assert split[:2] == [
+        (f"{prefix}layers.0.mlp.gate_proj.weight", slice(0, half)),
+        (f"{prefix}layers.0.mlp.up_proj.weight", slice(half, 2 * half)),
+    ]
 
 
 def test_export_omits_the_tied_head() -> None:

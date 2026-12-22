@@ -20,6 +20,8 @@ from priml.model.attention.gated_attention import (
 from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.model.attention.kvcache import KVCache
 from priml.model.attention.rope import RoPE, RoPEMixed
+from priml.model.linear import Linear
+from priml.model.lora import LoraLinear
 from priml.model.norm import CenteredRMSNorm
 from priml.testing.devices import assert_forward_placed
 
@@ -122,6 +124,47 @@ def test_gated_attention_builds_each_projection_from_its_config() -> None:
     assert model.depth_index == ((1, 3),)
     for projection in (model.proj_q, model.proj_k, model.proj_v, model.proj_out):
         assert projection.bias is not None
+
+
+def _slotted_attention() -> GatedAttention.Config:
+    config = GatedAttention.Config()
+    config.channels_in = 8
+    config.num_heads = 2
+    config.num_heads_kv = 1
+    config.channels_head = 4
+    return config
+
+
+def test_gated_attention_default_slots_build_todays_projections_bit_for_bit() -> None:
+    torch.manual_seed(0)
+    default = _slotted_attention().make()
+    config = _slotted_attention()
+    config.proj_q = Linear.Config()
+    config.proj_k = Linear.Config()
+    config.proj_v = Linear.Config()
+    config.proj_out = Linear.Config()
+    torch.manual_seed(0)
+    slotted = config.make()
+    assert default.state_dict().keys() == slotted.state_dict().keys()
+    for name, value in default.state_dict().items():
+        assert torch.equal(slotted.state_dict()[name], value), name
+
+
+def test_gated_attention_slots_reach_every_projection() -> None:
+    config = _slotted_attention()
+    config.proj_q = Linear.Config()
+    config.proj_q.dtype = torch.bfloat16
+    config.proj_k = Linear.Config()
+    config.proj_k.dtype = torch.bfloat16
+    config.proj_v = LoraLinear.Config()
+    config.proj_out = LoraLinear.Config()
+    model = config.make()
+    assert model.proj_q.weight.dtype == model.proj_k.weight.dtype == torch.bfloat16
+    assert (model.proj_q.out_features, model.proj_k.out_features) == (2 * 2 * 4, 4)
+    assert isinstance(model.proj_v, LoraLinear)
+    assert isinstance(model.proj_out, LoraLinear)
+    assert (model.proj_v.in_features, model.proj_v.out_features) == (8, 4)
+    assert (model.proj_out.in_features, model.proj_out.out_features) == (2 * 4, 8)
 
 
 def test_gated_attention_loads_a_state_dict_with_the_old_projection_names() -> None:

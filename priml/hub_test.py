@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from types import MappingProxyType, ModuleType
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, override
 from unittest.mock import MagicMock, Mock, patch
 
 import json
 import logging
+import math
 import os
 import sys
+import weakref
 
 from huggingface_hub import errors
 from torch import nn
@@ -34,7 +37,7 @@ from priml.lib.userdirs import cache_dir
 
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Iterator
 
     from safetensors.torch import save_file
 else:
@@ -362,10 +365,10 @@ def test_load_hf_checkpoint_reads_a_local_safetensors_directory(tmp_path: Path) 
     weights = {"a.weight": torch.arange(4.0), "b.bias": torch.zeros(2)}
     save_file(weights, str(tmp_path / "model.safetensors"))
 
-    with patch("priml.hub.load_transformers_model") as mock_load:
-        hf_config, hf_sd = load_hf_checkpoint(tmp_path, dtype=None)
+    with patch("priml.hub.snapshot_download") as mock_download:
+        hf_config, hf_sd = load_hf_checkpoint(tmp_path)
 
-    mock_load.assert_not_called()
+    mock_download.assert_not_called()
     assert hf_config == {"model_type": "tiny", "hidden_size": 4}
     assert hf_sd.keys() == weights.keys()
     for key, value in weights.items():
@@ -376,7 +379,7 @@ def test_load_hf_checkpoint_reads_a_local_pytorch_bin(tmp_path: Path) -> None:
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "tiny"}))
     torch.save({"w": torch.ones(3)}, tmp_path / "pytorch_model.bin")
 
-    hf_config, hf_sd = load_hf_checkpoint(str(tmp_path), dtype=torch.float16)
+    hf_config, hf_sd = load_hf_checkpoint(str(tmp_path))
 
     assert hf_config == {"model_type": "tiny"}
     torch.testing.assert_close(hf_sd["w"], torch.ones(3))
@@ -389,22 +392,14 @@ def test_load_hf_checkpoint_does_not_treat_config_file_as_directory(
     checkpoint = tmp_path / "checkpoint"
     checkpoint.write_text("not a directory")
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "tiny"}))
-    hf_model = _HubModelMock()
-    hf_model.config.to_dict.return_value = {"model_type": "remote"}
-    hf_model.state_dict.return_value = dict[str, torch.Tensor]()
-    load = Mock(return_value=hf_model)
-    monkeypatch.setattr(hub, "load_transformers_model", load)
+    snapshot = _hub_snapshot(tmp_path / "snapshot", {"model_type": "remote"})
+    download = Mock(return_value=str(snapshot))
+    monkeypatch.setattr(hub, "snapshot_download", download)
 
-    config, state_dict = load_hf_checkpoint(checkpoint, dtype=None)
+    config, _ = load_hf_checkpoint(checkpoint)
 
-    load.assert_called_once_with(
-        str(checkpoint),
-        "AutoModelForCausalLM",
-        dtype=None,
-        trust_remote_code=False,
-    )
+    assert download.call_args.args == (str(checkpoint),)
     assert config == {"model_type": "remote"}
-    assert state_dict == {}
 
 
 def test_load_hf_checkpoint_rejects_a_non_object_config(tmp_path: Path) -> None:
@@ -413,59 +408,51 @@ def test_load_hf_checkpoint_rejects_a_non_object_config(tmp_path: Path) -> None:
     torch.save({}, tmp_path / "pytorch_model.bin")
 
     with pytest.raises(ReadError):
-        load_hf_checkpoint(tmp_path, dtype=None)
+        load_hf_checkpoint(tmp_path)
 
 
-def test_load_hf_checkpoint_downloads_a_repo_id(
+def test_load_hf_checkpoint_reads_a_repo_ids_files_as_stored(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A non-directory goes through transformers and lands on CPU, detached."""
-    hf_model = _HubModelMock()
-    hf_model.config.to_dict.return_value = {"model_type": "tiny"}
-    hf_model.state_dict.return_value = {"w": torch.ones(2, requires_grad=True)}
-    load = Mock(return_value=hf_model)
-    monkeypatch.setattr(hub, "load_transformers_model", load)
+    """A repo id is downloaded and read as a local directory is: names and dtypes kept.
 
-    hf_config, hf_sd = load_hf_checkpoint(
-        "org/tiny",
-        dtype=torch.bfloat16,
-        trust_remote_code=True,
-    )
+    Through transformers the names were its module tree's, which differ from the
+    files' (fused 3-D experts in transformers 5), and every tensor was cast.
+    """
+    stored = {
+        "model.layers.0.mlp.experts.0.gate_proj.weight": torch.ones(
+            2,
+            3,
+            dtype=torch.bfloat16,
+        ),
+    }
+    snapshot = _hub_snapshot(tmp_path, {"model_type": "tiny"}, stored)
+    download = Mock(return_value=str(snapshot))
+    monkeypatch.setattr(hub, "snapshot_download", download)
 
-    load.assert_called_once_with(
+    hf_config, hf_sd = load_hf_checkpoint("org/tiny")
+
+    download.assert_called_once_with(
         "org/tiny",
-        "AutoModelForCausalLM",
-        dtype=torch.bfloat16,
-        trust_remote_code=True,
+        allow_patterns=["config.json", "*.safetensors"],
     )
     assert hf_config == {"model_type": "tiny"}
-    assert hf_sd["w"].requires_grad is False
-    assert hf_sd["w"].device.type == "cpu"
+    assert hf_sd.keys() == stored.keys()
+    for key, value in stored.items():
+        assert hf_sd[key].dtype == torch.bfloat16
+        assert torch.equal(hf_sd[key], value)
 
 
 def test_load_hf_checkpoint_rejects_a_non_object_remote_config(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    hf_model = _HubModelMock()
-    hf_model.config.to_dict.return_value = ["not", "an", "object"]
-    monkeypatch.setattr(hub, "load_transformers_model", Mock(return_value=hf_model))
+    snapshot = _hub_snapshot(tmp_path, ["not", "an", "object"])
+    monkeypatch.setattr(hub, "snapshot_download", Mock(return_value=str(snapshot)))
 
     with pytest.raises(ReadError):
-        load_hf_checkpoint("org/tiny", dtype=None)
-
-
-def test_load_hf_checkpoint_defaults_to_no_remote_code(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    hf_model = _HubModelMock()
-    hf_model.config.to_dict.return_value = dict[str, object]()
-    hf_model.state_dict.return_value = dict[str, torch.Tensor]()
-    load = Mock(return_value=hf_model)
-    monkeypatch.setattr(hub, "load_transformers_model", load)
-
-    load_hf_checkpoint("org/tiny", dtype=None)
-
-    assert load.call_args.kwargs["trust_remote_code"] is False
+        load_hf_checkpoint("org/tiny")
 
 
 def test_hf_checkpoint_file_reads_a_local_directory_in_place(
@@ -524,11 +511,53 @@ def test_save_hf_checkpoint_round_trips_locally(tmp_path: Path) -> None:
         state,
     )
 
-    hf_config, hf_sd = load_hf_checkpoint(directory, dtype=None)
+    hf_config, hf_sd = load_hf_checkpoint(directory)
 
     assert hf_config == config
     for name, value in state.items():
         torch.testing.assert_close(hf_sd[name], value, rtol=0, atol=0)
+
+
+class _BuiltOnRead(Mapping[str, torch.Tensor]):
+    """Tensors built when read, each only once the one read before is gone.
+
+    A device-resident policy builds each exported tensor (a merged adapter); a save
+    that held them all would need a second copy of the policy on the device.
+    """
+
+    def __init__(self, shapes: dict[str, tuple[int, int]]) -> None:
+        self.shapes = shapes
+        self.alive: list[str] = []
+
+    @override
+    def __getitem__(self, name: str) -> torch.Tensor:
+        assert not self.alive, f"{self.alive} still held when {name} was read"
+        # Transposed, so the save's ``contiguous`` copies rather than aliasing.
+        built = (
+            torch.arange(float(math.prod(self.shapes[name])))
+            .reshape(self.shapes[name][::-1])
+            .t()
+        )
+        self.alive.append(name)
+        weakref.finalize(built, self.alive.remove, name)
+        return built
+
+    @override
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.shapes)
+
+    @override
+    def __len__(self) -> int:
+        return len(self.shapes)
+
+
+def test_save_hf_checkpoint_drops_each_tensor_before_reading_the_next(
+    tmp_path: Path,
+) -> None:
+    state = _BuiltOnRead({"embed.weight": (3, 4), "norm.weight": (2, 5)})
+    directory = save_hf_checkpoint(tmp_path / "out", {"model_type": "toy"}, state)
+    _, saved = load_hf_checkpoint(directory)
+    assert {name: tuple(t.shape) for name, t in saved.items()} == state.shapes
 
 
 def test_save_hf_checkpoint_accepts_a_non_dict_mapping(tmp_path: Path) -> None:
@@ -727,7 +756,7 @@ def test_save_hf_checkpoint_atomically_replaces_owned_weights(tmp_path: Path) ->
         {"w": torch.ones(1)},
     )
     save_hf_checkpoint(out, {"model_type": "toy"}, {"w": torch.zeros(1)})
-    _, state = load_hf_checkpoint(out, dtype=None)
+    _, state = load_hf_checkpoint(out)
     torch.testing.assert_close(state["w"], torch.zeros(1))
     assert {entry.name for entry in out.iterdir()} == {
         "config.json",
@@ -1015,6 +1044,18 @@ class _FakeHubDownload:
                 response=httpx.Response(404, request=httpx.Request("GET", url)),
             )
         return str(path)
+
+
+def _hub_snapshot(
+    directory: Path,
+    config: object,
+    weights: dict[str, torch.Tensor] | None = None,
+) -> Path:
+    """Write a snapshot directory as ``snapshot_download`` leaves one."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "config.json").write_text(json.dumps(config))
+    save_file(weights or {"w": torch.zeros(2)}, str(directory / "model.safetensors"))
+    return directory
 
 
 if __name__ == "__main__":

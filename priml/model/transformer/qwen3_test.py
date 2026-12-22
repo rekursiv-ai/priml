@@ -29,6 +29,8 @@ from priml.model.attention.rope import (
     RoPE,
 )
 from priml.model.embedding import Embedding
+from priml.model.linear import Linear
+from priml.model.moe import MoE, SoftmaxRouter
 from priml.model.norm import RMSNorm
 from priml.model.sequential import Sequential
 from priml.model.special import TiedLinear
@@ -128,7 +130,7 @@ def test_qwen3_traces_on_meta_and_places_on_the_accelerator(
 
 
 def synth_hf_state_dict(cfg: Qwen3.Config) -> dict[str, Tensor]:
-    """Build a random-weight state_dict in HF Qwen3 layout."""
+    """Build a random-weight state_dict as an HF Qwen3 or Qwen3-MoE checkpoint stores it."""
     h = cfg.channels_in
     sd: dict[str, Tensor] = {
         "model.embed_tokens.weight": torch.randn(cfg.channels_out, h),
@@ -137,7 +139,6 @@ def synth_hf_state_dict(cfg: Qwen3.Config) -> dict[str, Tensor]:
     if not head_is_tied(cfg):
         sd["lm_head.weight"] = torch.randn(cfg.channels_out, h)
     for i in range(cfg.num_layers):
-        inter = ffn(cfg, i).channels_hidden
         attention = attn(cfg, i)
         n_q = attention.num_heads
         n_kv = attention.num_heads_kv
@@ -151,9 +152,21 @@ def synth_hf_state_dict(cfg: Qwen3.Config) -> dict[str, Tensor]:
         sd[f"{p}.self_attn.o_proj.weight"] = torch.randn(h, n_q * d)
         sd[f"{p}.self_attn.q_norm.weight"] = torch.randn(d)
         sd[f"{p}.self_attn.k_norm.weight"] = torch.randn(d)
-        sd[f"{p}.mlp.gate_proj.weight"] = torch.randn(inter, h)
-        sd[f"{p}.mlp.up_proj.weight"] = torch.randn(inter, h)
-        sd[f"{p}.mlp.down_proj.weight"] = torch.randn(h, inter)
+        mlp = _block(cfg, i).ffn
+        experts = (
+            [f"{p}.mlp.experts.{e}" for e in range(mlp.router.num_experts)]
+            if isinstance(mlp, MoE.Config)
+            else [f"{p}.mlp"]
+        )
+        if isinstance(mlp, MoE.Config):
+            sd[f"{p}.mlp.gate.weight"] = torch.randn(len(experts), h)
+        expert = mlp.expert if isinstance(mlp, MoE.Config) else mlp
+        assert isinstance(expert, SwiGLU.Config)
+        inter = expert.channels_hidden
+        for e in experts:
+            sd[f"{e}.gate_proj.weight"] = torch.randn(inter, h)
+            sd[f"{e}.up_proj.weight"] = torch.randn(inter, h)
+            sd[f"{e}.down_proj.weight"] = torch.randn(h, inter)
     return sd
 
 
@@ -208,7 +221,7 @@ class TestConfig:
         with pytest.raises(ValueError, match="qwen3"):
             Qwen3.Config.from_hf(hf_config(model_type="qwen2"))
         with pytest.raises(ValueError, match="qwen3"):
-            Qwen3.Config.from_hf(hf_config(model_type="qwen3_moe"))
+            Qwen3.Config.from_hf(hf_config(model_type="qwen3_next"))
 
     @pytest.mark.parametrize("nested", [False, True])
     def test_whole_numbers_in_float_fields_parse_as_floats(self, *, nested: bool):
@@ -588,27 +601,18 @@ class TestLoad:
         with pytest.raises(RuntimeError, match=r"unexpected\.weight"):
             Qwen3.load("Qwen/tiny-qwen")
 
-    def test_remote_load_uses_hf_model_config_and_weights(
+    def test_remote_load_reads_the_repos_checkpoint(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         config_dict = hf_config(num_hidden_layers=1)
         cfg = Qwen3.Config.from_hf(config_dict).finalize()
-        hf_model = Mock(
-            config=Mock(to_dict=Mock(return_value=config_dict)),
-            state_dict=Mock(return_value=synth_hf_state_dict(cfg)),
-        )
-        load_transformers_model = Mock(return_value=hf_model)
-        monkeypatch.setattr(hub, "load_transformers_model", load_transformers_model)
+        load = Mock(return_value=(config_dict, synth_hf_state_dict(cfg)))
+        monkeypatch.setattr(hub, "load_hf_checkpoint", load)
 
         Qwen3.load("Qwen/tiny-qwen", dtype=torch.float32)
 
-        load_transformers_model.assert_called_once_with(
-            "Qwen/tiny-qwen",
-            "AutoModelForCausalLM",
-            dtype=torch.float32,
-            trust_remote_code=False,
-        )
+        load.assert_called_once_with("Qwen/tiny-qwen")
 
 
 class TestRemap:
@@ -726,6 +730,78 @@ class TestRemap:
         assert str(error.value) == match
 
 
+def moe_hf_config(**overrides: object) -> dict[str, object]:
+    """Return a tiny Qwen3-MoE ``config.json``: every MoE layer, three experts."""
+    moe_fields: dict[str, object] = {
+        "model_type": "qwen3_moe",
+        "num_experts": 3,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 6,
+        "norm_topk_prob": True,
+        "decoder_sparse_step": 1,
+        "mlp_only_layers": [],
+    }
+    moe_fields.update(overrides)
+    return hf_config(**moe_fields)
+
+
+def moe(cfg: Qwen3.Config, layer: int = 0) -> MoE.Config:
+    """One layer's mixture of experts."""
+    ffn = _block(cfg, layer).ffn
+    assert isinstance(ffn, MoE.Config)
+    return ffn
+
+
+class TestMoe:
+    def test_parse_routes_each_token_to_its_top_experts_by_softmax(self) -> None:
+        cfg = Qwen3.Config.from_hf(moe_hf_config())
+        ffn = moe(cfg)
+        router = ffn.router
+        assert isinstance(router, SoftmaxRouter.Config)
+        assert (router.num_experts, router.top_k, router.norm_topk_prob) == (3, 2, True)
+        assert isinstance(router.proj_gate, Linear.Config)
+        assert router.proj_gate.bias is False
+        expert = ffn.expert
+        assert isinstance(expert, SwiGLU.Config)
+        assert expert.channels_hidden == 6
+        assert ffn.num_shared_experts == 0
+        # Hugging Face adds no load-balancing loss unless output_router_logits is set.
+        assert ffn.aux_loss_weight == 0.0
+
+    @pytest.mark.parametrize(
+        ("overrides", "message"),
+        [
+            ({"decoder_sparse_step": 2}, "decoder_sparse_step"),
+            ({"mlp_only_layers": [0]}, "mlp_only_layers"),
+            ({"output_router_logits": True}, "output_router_logits"),
+        ],
+    )
+    def test_dense_layers_and_router_losses_are_rejected(
+        self,
+        overrides: dict[str, object],
+        message: str,
+    ) -> None:
+        with pytest.raises(ValueError, match=message):
+            Qwen3.Config.from_hf(moe_hf_config(**overrides))
+
+    def test_each_experts_stored_weights_load_strictly(self) -> None:
+        cfg = Qwen3.Config.from_hf(moe_hf_config()).finalize()
+        hf_sd = synth_hf_state_dict(cfg)
+        model = cfg.make()
+        model.load_state_dict(remap_hf_state_dict(hf_sd, cfg), strict=True)
+        block = model.blocks[1]
+        assert isinstance(block, TransformerBlock)
+        assert isinstance(block.ffn, MoE)
+        expert = block.ffn.experts[2]
+        assert isinstance(expert, SwiGLU)
+        p = "model.layers.1.mlp.experts.2"
+        assert torch.equal(
+            expert.up_proj.weight,
+            torch.cat([hf_sd[f"{p}.gate_proj.weight"], hf_sd[f"{p}.up_proj.weight"]]),
+        )
+        assert torch.equal(expert.down_proj.weight, hf_sd[f"{p}.down_proj.weight"])
+
+
 @pytest.mark.compute_torch_compile
 @pytest.mark.parametrize("tie_embeddings", [False, True])
 def test_qwen3_matches_hf(tie_embeddings: bool) -> None:
@@ -740,6 +816,72 @@ def test_qwen3_matches_hf(tie_embeddings: bool) -> None:
         torch.set_rng_state(generator.get_state())
         hf_out, loop_out = _qwen3_parity_outputs(tie_embeddings)
         assert torch.equal(hf_out, loop_out)
+    finally:
+        torch.use_deterministic_algorithms(
+            algorithms_enabled,
+            warn_only=warn_only_enabled,
+        )
+        torch.set_rng_state(rng_state)
+
+
+@pytest.mark.compute_torch_compile
+def test_qwen3_moe_matches_hf_from_its_saved_checkpoint(tmp_path: Path) -> None:
+    """Hugging Face's Qwen3-MoE, saved and reloaded through the hub, bit for bit."""
+    pytest.importorskip("transformers")
+    from transformers.models.qwen3_moe.configuration_qwen3_moe import (  # noqa: PLC0415 -- The optional Transformers dependency is loaded only in these tests.
+        Qwen3MoeConfig,
+    )
+    from transformers.models.qwen3_moe.modeling_qwen3_moe import (  # noqa: PLC0415 -- The optional Transformers dependency is loaded only in these tests.
+        Qwen3MoeForCausalLM,
+    )
+
+    algorithms_enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only_enabled = torch.is_deterministic_algorithms_warn_only_enabled()
+    rng_state = torch.get_rng_state()
+    try:
+        torch.use_deterministic_algorithms(True)
+        torch.manual_seed(0)
+        hf_model = (
+            Qwen3MoeForCausalLM(
+                Qwen3MoeConfig(
+                    vocab_size=24,
+                    hidden_size=10,
+                    intermediate_size=14,
+                    moe_intermediate_size=6,
+                    num_hidden_layers=2,
+                    num_attention_heads=4,
+                    num_key_value_heads=2,
+                    head_dim=8,
+                    num_experts=5,
+                    num_experts_per_tok=3,
+                    norm_topk_prob=True,
+                    max_position_embeddings=32,
+                    attn_implementation="eager",
+                    # Its default picks ``torch._grouped_mm``, which refuses
+                    # float32 strides that are not multiples of 16 bytes on CPU.
+                    experts_implementation="eager",
+                ),
+            )
+            .eval()
+            .to(dtype=torch.float32)
+        )
+        hf_model.save_pretrained(tmp_path)
+        hf_config, hf_sd = hub.load_hf_checkpoint(tmp_path)
+        config = Qwen3.Config.from_hf(hf_config).finalize()
+        assert isinstance(config.block, list)
+        for block in config.block:
+            assert isinstance(block, TransformerBlock.Config)
+            assert isinstance(block.attn, Attention.Config)
+            block.attn.split_qkv_projection = True
+            block.attn.attn_kernel = SdpaNaive.Config()
+        ours = config.make()
+        ours.load_state_dict(remap_hf_state_dict(hf_sd, config), strict=True)
+        ours.eval()
+        tokens = torch.randint(0, 24, (3, 5))
+        with torch.no_grad():
+            theirs = hf_model.forward(input_ids=cast("LongTensor", tokens)).logits
+            assert theirs is not None
+            assert torch.equal(ours(tokens), theirs)
     finally:
         torch.use_deterministic_algorithms(
             algorithms_enabled,

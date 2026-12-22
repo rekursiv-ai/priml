@@ -23,9 +23,12 @@ import torch
 from priml.math import gated_delta_rule
 from priml.model.custom_types import (
     ChannelsIn,
+    ChannelsOut,
+    DenseLinearProjection,
     DepthIndex,
     TensorModule,
     infer_same_width,
+    propagate_attr,
 )
 from priml.model.init import InitFn, call_init, kaiming_uniform
 from priml.model.legacy_keys import absorb_legacy_keys
@@ -96,6 +99,21 @@ class GatedDeltaNet(nn.Module):
         norm: Makeable[TensorModule] = field(default_factory=CenteredRMSNorm.Config)
         """Normalization applied per value head before the output projection."""
 
+        proj_qkv: Makeable[DenseLinearProjection] | None = None
+        """Optional query-key-value projection; its config owns initialization."""
+
+        proj_z: Makeable[DenseLinearProjection] | None = None
+        """Optional output-gate projection; its config owns initialization."""
+
+        proj_b: Makeable[DenseLinearProjection] | None = None
+        """Optional write-strength projection; its config owns initialization."""
+
+        proj_a: Makeable[DenseLinearProjection] | None = None
+        """Optional decay projection; its config owns initialization."""
+
+        proj_out: Makeable[DenseLinearProjection] | None = None
+        """Optional output projection; its config owns initialization."""
+
         init_weight: InitFn = kaiming_uniform
         """Initializer for input and output projections."""
 
@@ -113,6 +131,31 @@ class GatedDeltaNet(nn.Module):
             infer_same_width(self)
             if isinstance(self.norm, ChannelsIn) and self.norm.channels_in == -1:
                 self.norm.channels_in = self.channels_v_head
+            # The heads fix every projection's widths; an injected one takes them.
+            v_dim = self.num_heads_v * self.channels_v_head
+            for projection, channels_in, channels_out in (
+                (
+                    self.proj_qkv,
+                    self.channels_in,
+                    2 * self.num_heads_k * self.channels_k_head + v_dim,
+                ),
+                (self.proj_z, self.channels_in, v_dim),
+                (self.proj_b, self.channels_in, self.num_heads_v),
+                (self.proj_a, self.channels_in, self.num_heads_v),
+                (self.proj_out, v_dim, self.channels_out),
+            ):
+                propagate_attr(
+                    projection,
+                    "channels_in",
+                    channels_in,
+                    protocol=ChannelsIn,
+                )
+                propagate_attr(
+                    projection,
+                    "channels_out",
+                    channels_out,
+                    protocol=ChannelsOut,
+                )
             return super().finalize()
 
         def uses_output_gate(self) -> bool:
@@ -151,27 +194,17 @@ class GatedDeltaNet(nn.Module):
         v_dim = config.num_heads_v * config.channels_v_head
         conv_dim = 2 * k_dim + v_dim
 
-        self.proj_qkv = Linear.Config(
-            channels_in=h,
-            channels_out=conv_dim,
-            init_weight=config.init_weight,
+        self.proj_qkv: DenseLinearProjection = (
+            config.proj_qkv or _projection(h, conv_dim, config=config)
         ).make()
-        self.proj_z: Linear | None = None
+        self.proj_z: DenseLinearProjection | None = None
         if config.uses_output_gate():
-            self.proj_z = Linear.Config(
-                channels_in=h,
-                channels_out=v_dim,
-                init_weight=config.init_weight,
-            ).make()
-        self.proj_b = Linear.Config(
-            channels_in=h,
-            channels_out=config.num_heads_v,
-            init_weight=config.init_weight,
+            self.proj_z = (config.proj_z or _projection(h, v_dim, config=config)).make()
+        self.proj_b: DenseLinearProjection = (
+            config.proj_b or _projection(h, config.num_heads_v, config=config)
         ).make()
-        self.proj_a = Linear.Config(
-            channels_in=h,
-            channels_out=config.num_heads_v,
-            init_weight=config.init_weight,
+        self.proj_a: DenseLinearProjection = (
+            config.proj_a or _projection(h, config.num_heads_v, config=config)
         ).make()
 
         self.conv1d = nn.Conv1d(
@@ -190,12 +223,9 @@ class GatedDeltaNet(nn.Module):
         # ``depth`` scales the projection that writes back into the residual
         # stream, which is the one deep-network init schemes shrink; the input
         # projections are left unscaled, matching SwiGLU's down_proj.
-        self.proj_out = Linear.Config(
-            channels_in=v_dim,
-            channels_out=h,
-            depth_index=config.depth_index,
-            init_weight=config.init_weight,
-        ).make()
+        proj_out = _projection(v_dim, h, config=config)
+        proj_out.depth_index = config.depth_index
+        self.proj_out: DenseLinearProjection = (config.proj_out or proj_out).make()
         absorb_legacy_keys(
             self,
             {
@@ -289,6 +319,20 @@ class GatedDeltaNet(nn.Module):
             z.reshape(-1, self.channels_v_head).float(),
         ).type_as(out)
         return self.proj_out(out.reshape(-1, S, v_dim)).reshape(*shape[:-1], -1)
+
+
+def _projection(
+    channels_in: int,
+    channels_out: int,
+    *,
+    config: GatedDeltaNet.Config,
+) -> Linear.Config:
+    """Return the default projection an empty slot builds."""
+    projection = Linear.Config()
+    projection.channels_in = channels_in
+    projection.channels_out = channels_out
+    projection.init_weight = config.init_weight
+    return projection
 
 
 # fla's Triton kernels cannot read fake tensors, so its call is an opaque op:

@@ -560,36 +560,15 @@ class TestLoad:
     ) -> None:
         config_dict = hf_config(num_hidden_layers=1)
         cfg = KimiK2.Config.from_hf(config_dict).finalize()
-        hf_model = Mock(
-            config=Mock(to_dict=Mock(return_value=config_dict)),
-            state_dict=Mock(return_value=_synth_hf(cfg)),
-        )
-        load_transformers_model = Mock(return_value=hf_model)
-        monkeypatch.setattr(hub, "load_transformers_model", load_transformers_model)
+        load = Mock(return_value=(config_dict, _synth_hf(cfg)))
+        monkeypatch.setattr(hub, "load_hf_checkpoint", load)
 
-        model = KimiK2.load(
-            "moonshotai/tiny-kimi",
-            device="meta",
-            dtype=torch.bfloat16,
-            trust_remote_code=True,
-        )
+        model = KimiK2.load("moonshotai/tiny-kimi", device="meta", dtype=torch.bfloat16)
 
         assert isinstance(model.proj_in, Embedding)
         assert model.proj_in.weight.dtype == torch.bfloat16
         assert model.proj_in.weight.device.type == "meta"
-        load_transformers_model.assert_called_once_with(
-            "moonshotai/tiny-kimi",
-            "AutoModelForCausalLM",
-            dtype=torch.bfloat16,
-            trust_remote_code=True,
-        )
-        KimiK2.load("moonshotai/tiny-kimi")
-        load_transformers_model.assert_called_with(
-            "moonshotai/tiny-kimi",
-            "AutoModelForCausalLM",
-            dtype=None,
-            trust_remote_code=False,
-        )
+        load.assert_called_once_with("moonshotai/tiny-kimi")
 
 
 class TestRemap:
