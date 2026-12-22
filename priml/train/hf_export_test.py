@@ -80,7 +80,7 @@ def test_exports_every_nth_update_as_checkpoint_n(tmp_path: Path) -> None:
     written = tmp_path / "export" / "checkpoint-2"
     config = json_loads((written / "config.json").read_text(), dict[str, object])
     assert config == step.hf_config()
-    _, state = hub.load_hf_checkpoint(written, dtype=None)
+    _, state = hub.load_hf_checkpoint(written)
     assert state.keys() == step.state.keys()
     for name, value in step.state.items():
         assert torch.equal(state[name], value), name

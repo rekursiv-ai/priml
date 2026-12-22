@@ -95,15 +95,10 @@ def test_qwen3_loads_the_checkpoint_with_the_given_kernel(
     hf_sd = synth_hf_state_dict(config)
     load = Mock(return_value=(config_dict, hf_sd))
     monkeypatch.setattr(hub, "load_hf_checkpoint", load)
-    snapshot = Mock(return_value="/snapshots/x")
-    monkeypatch.setattr(bench_sampler, "snapshot_download", snapshot)
     compile_ = Mock(side_effect=_uncompiled)
     monkeypatch.setattr(torch, "compile", compile_)
     model = bench_sampler._qwen3("Qwen/x", kernel=Sdpa.Config(), device="cpu")
-    # Read from the local snapshot, as nano-vllm reads it: a repo id loads through
-    # transformers, building a model only to copy its tensors.
-    snapshot.assert_called_once_with("Qwen/x")
-    load.assert_called_once_with("/snapshots/x", dtype=torch.bfloat16)
+    load.assert_called_once_with("Qwen/x")
     # One layer: its add-and-norm, attention and feed-forward pieces, once for all sizes.
     assert [c.kwargs for c in compile_.call_args_list] == [{"dynamic": True}] * 3
     kernels = [m.attn_kernel for m in model.modules() if isinstance(m, Attention)]

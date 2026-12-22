@@ -195,10 +195,7 @@ class FrozenQwen:
 
     def _load_model(self, dtype: torch.dtype) -> Qwen3:
         """Materialize external tensors directly into Priml's native model."""
-        metadata, state = hub.load_hf_checkpoint(
-            Path(self.config.directory),
-            dtype=dtype,
-        )
+        metadata, state = hub.load_hf_checkpoint(Path(self.config.directory))
         config = Qwen3.Config.from_hf(metadata).finalize()
         if config.channels_in != self.config.channels_hidden:
             raise ValueError("Qwen checkpoint width differs from channels_hidden.")

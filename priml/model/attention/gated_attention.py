@@ -19,12 +19,15 @@ from priml.model.attention.window import causal_chunk_mask, window_mask
 from priml.model.custom_types import (
     AttentionKernel,
     ChannelsIn,
+    ChannelsOut,
+    DenseLinearProjection,
     DepthIndex,
     HasResetParameters,
     LayerCache,
     RotaryFactors,
     TensorModule,
     infer_same_width,
+    propagate_attr,
 )
 from priml.model.init import InitFn, kaiming_uniform
 from priml.model.legacy_keys import absorb_legacy_keys
@@ -68,6 +71,18 @@ class GatedAttention(nn.Module):
         attn_kernel: Makeable[AttentionKernel] = field(default_factory=SdpaNaive.Config)
         """Kernel applied before sigmoid gating and the output projection."""
 
+        proj_q: Makeable[DenseLinearProjection] | None = None
+        """Optional query-and-gate projection; its config owns initialization."""
+
+        proj_k: Makeable[DenseLinearProjection] | None = None
+        """Optional key projection; its config owns initialization."""
+
+        proj_v: Makeable[DenseLinearProjection] | None = None
+        """Optional value projection; its config owns initialization."""
+
+        proj_out: Makeable[DenseLinearProjection] | None = None
+        """Optional output projection; its config owns initialization."""
+
         init_weight: InitFn = kaiming_uniform
         """Projection initializer."""
 
@@ -79,6 +94,27 @@ class GatedAttention(nn.Module):
             infer_same_width(self)
             if isinstance(self.norm_qk, ChannelsIn) and self.norm_qk.channels_in == -1:
                 self.norm_qk.channels_in = self.channels_head
+            # The heads fix every projection's widths; an injected one takes them.
+            inner = self.num_heads * self.channels_head
+            kv = self.num_heads_kv * self.channels_head
+            for projection, channels_in, channels_out in (
+                (self.proj_q, self.channels_in, 2 * inner),
+                (self.proj_k, self.channels_in, kv),
+                (self.proj_v, self.channels_in, kv),
+                (self.proj_out, inner, self.channels_out),
+            ):
+                propagate_attr(
+                    projection,
+                    "channels_in",
+                    channels_in,
+                    protocol=ChannelsIn,
+                )
+                propagate_attr(
+                    projection,
+                    "channels_out",
+                    channels_out,
+                    protocol=ChannelsOut,
+                )
             return super().finalize()
 
     def __init__(self, config: Config) -> None:
@@ -103,26 +139,26 @@ class GatedAttention(nn.Module):
         proj_q.channels_out = 2 * config.num_heads * config.channels_head
         proj_q.bias = config.bias
         proj_q.init_weight = config.init_weight
-        self.proj_q = proj_q.make()
+        self.proj_q: DenseLinearProjection = (config.proj_q or proj_q).make()
         proj_k = Linear.Config()
         proj_k.channels_in = config.channels_in
         proj_k.channels_out = config.num_heads_kv * config.channels_head
         proj_k.bias = config.bias
         proj_k.init_weight = config.init_weight
-        self.proj_k = proj_k.make()
+        self.proj_k: DenseLinearProjection = (config.proj_k or proj_k).make()
         proj_v = Linear.Config()
         proj_v.channels_in = config.channels_in
         proj_v.channels_out = config.num_heads_kv * config.channels_head
         proj_v.bias = config.bias
         proj_v.init_weight = config.init_weight
-        self.proj_v = proj_v.make()
+        self.proj_v: DenseLinearProjection = (config.proj_v or proj_v).make()
         proj_out = Linear.Config()
         proj_out.channels_in = config.num_heads * config.channels_head
         proj_out.channels_out = config.channels_out
         proj_out.bias = config.bias
         proj_out.init_weight = config.init_weight
         proj_out.depth_index = config.depth_index
-        self.proj_out = proj_out.make()
+        self.proj_out: DenseLinearProjection = (config.proj_out or proj_out).make()
         self.norm_q = config.norm_qk.make()
         self.norm_k = config.norm_qk.make()
         self.rope = config.rope.make() if config.rope is not None else None

@@ -67,6 +67,8 @@ def _write_synthetic_checkpoint(
     *,
     layers: int = 1,
     tie: bool = False,
+    drop: tuple[str, ...] = (),
+    **changes: object,
 ) -> None:
     """Write a random tiny Qwen3 checkpoint in the HF on-disk layout."""
     config = canonical_config()
@@ -80,12 +82,34 @@ def _write_synthetic_checkpoint(
         num_key_value_heads=attention.num_heads_kv,
         head_dim=attention.channels_head,
         tie_word_embeddings=tie,
+        **changes,
     )
+    for name in drop:
+        del hf[name]
     (directory / "config.json").write_text(json.dumps(hf))
     torch.save(
         synth_hf_state_dict(Qwen3.Config.from_hf(hf)),
         directory / "pytorch_model.bin",
     )
+
+
+@pytest.mark.parametrize(
+    ("declared", "expected"),
+    [("float16", torch.float16), (None, torch.bfloat16)],
+)
+def test_load_defaults_to_the_checkpoints_declared_dtype(
+    tmp_path: Path,
+    declared: str | None,
+    expected: torch.dtype,
+) -> None:
+    # A config.json without ``torch_dtype`` is read as Hugging Face ships most
+    # checkpoints: bfloat16.
+    if declared is None:
+        _write_synthetic_checkpoint(tmp_path, drop=("torch_dtype",))
+    else:
+        _write_synthetic_checkpoint(tmp_path, torch_dtype=declared)
+    graft = Qwen3MMDiTGraft.load(tmp_path, device="cpu")
+    assert {parameter.dtype for parameter in graft.parameters()} == {expected}
 
 
 def test_load_freeze_and_step_recipe(tmp_path: Path) -> None:
@@ -126,7 +150,9 @@ def test_load_freeze_and_step_recipe(tmp_path: Path) -> None:
 
 
 def test_load_rejects_other_qwen_families(tmp_path: Path) -> None:
-    (tmp_path / "config.json").write_text(json.dumps(hf_config(model_type="qwen3_moe")))
+    (tmp_path / "config.json").write_text(
+        json.dumps(hf_config(model_type="qwen3_next")),
+    )
     torch.save({}, tmp_path / "pytorch_model.bin")
     with pytest.raises(ValueError, match="model_type"):
         Qwen3MMDiTGraft.load(tmp_path)

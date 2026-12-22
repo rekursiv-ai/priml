@@ -39,7 +39,6 @@ import statistics
 import subprocess
 import time
 
-from huggingface_hub import snapshot_download
 from treekle import json_loads
 
 import torch
@@ -256,10 +255,7 @@ def _priml(
 
 def _qwen3(name: str, *, kernel: Makeable[AttentionKernel], device: str) -> Qwen3:
     """Load Qwen3 in bfloat16, every attention reading pages through ``kernel``."""
-    hf_config, hf_sd = hub.load_hf_checkpoint(
-        snapshot_download(name),
-        dtype=torch.bfloat16,
-    )
+    hf_config, hf_sd = hub.load_hf_checkpoint(name)
     config = Qwen3.Config.from_hf(hf_config)
     block = config.block
     assert isinstance(block, TransformerBlock.Config)

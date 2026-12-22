@@ -69,14 +69,16 @@ class Qwen35(Transformer):
             result.channels_out = _positive(config, name="vocab_size")
             count = _positive(config, name="num_hidden_layers")
             norm = CenteredRMSNorm.Config()
-            norm.eps = from_plain(config.get("rms_norm_eps"), float, default=1e-6)
+            # Treekle passes an integral float through as an int; one would
+            # print unlike the float a caller declares.
+            norm.eps = float(
+                from_plain(config.get("rms_norm_eps"), float, default=1e-6),
+            )
             if not math.isfinite(norm.eps) or norm.eps <= 0:
                 raise ValueError("rms_norm_eps must be finite and positive.")
             result.norm = norm.copy_tree()
-            initializer_range = from_plain(
-                config.get("initializer_range"),
-                float,
-                default=0.02,
+            initializer_range = float(
+                from_plain(config.get("initializer_range"), float, default=0.02),
             )
             if not math.isfinite(initializer_range) or initializer_range <= 0:
                 raise ValueError("initializer_range must be finite and positive.")
@@ -359,7 +361,9 @@ def _full_attention(config: Mapping[str, object]) -> GatedAttention.Config:
         )
     attention.channels_head = _positive(config, name="head_dim")
     attention.bias = from_plain(config.get("attention_bias"), bool, default=False)
-    attention.dropout = from_plain(config.get("attention_dropout"), float, default=0.0)
+    attention.dropout = float(
+        from_plain(config.get("attention_dropout"), float, default=0.0),
+    )
     if (
         not math.isfinite(attention.dropout)
         or attention.dropout < 0
@@ -383,10 +387,12 @@ def _full_attention(config: Mapping[str, object]) -> GatedAttention.Config:
     width = int(attention.channels_head * fraction)
     if width < 2 or width % 2:
         raise ValueError("The rotary prefix must have a positive even width.")
-    rope_theta = from_plain(
-        params.get("rope_theta"),
-        float,
-        default=from_plain(config.get("rope_theta"), float, default=10_000_000.0),
+    rope_theta = float(
+        from_plain(
+            params.get("rope_theta"),
+            float,
+            default=from_plain(config.get("rope_theta"), float, default=10_000_000.0),
+        ),
     )
     if not math.isfinite(rope_theta) or rope_theta <= 0:
         raise ValueError("rope_theta must be finite and positive.")

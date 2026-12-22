@@ -16,7 +16,7 @@ import shutil
 import tempfile
 
 from torch import Tensor, nn
-from treekle import from_plain, json_loads
+from treekle import json_loads
 
 import torch
 
@@ -26,7 +26,7 @@ from priml.lib.userdirs import cache_dir
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
-    from huggingface_hub import errors, hf_hub_download
+    from huggingface_hub import errors, hf_hub_download, snapshot_download
     from safetensors.torch import load_file, save_file
     from transformers.modeling_utils import PreTrainedModel
     from transformers.models.auto.auto_factory import _BaseAutoModelClass
@@ -36,6 +36,7 @@ else:
 
     errors = lazy_import("huggingface_hub.errors")
     hf_hub_download = lazy_import("huggingface_hub", "hf_hub_download")
+    snapshot_download = lazy_import("huggingface_hub", "snapshot_download")
     load_file = lazy_import("safetensors.torch", "load_file")
     save_file = lazy_import("safetensors.torch", "save_file")
 
@@ -303,46 +304,38 @@ def load_local_state_dict(path: Path) -> dict[str, Tensor]:
 
 def load_hf_checkpoint(
     path_or_repo: Path | str,
-    *,
-    dtype: torch.dtype | None,
-    trust_remote_code: bool = False,
 ) -> tuple[dict[str, object], dict[str, Tensor]]:
-    """Read an HF causal-LM checkpoint's config and tensors, locally or remotely.
+    """Read an HF checkpoint's ``config.json`` and tensors as its files store them.
 
-    A local directory holding ``config.json`` is read straight from disk
-    (``config.json`` plus the weight shards beside it); anything else is
-    treated as a Hub repo id and materialized through
-    :func:`load_transformers_model`.
+    A local directory holding ``config.json`` is read in place; anything else
+    is a Hub repo id, whose ``config.json`` and safetensors shards are
+    downloaded into the Hugging Face cache and read the same way. Either way
+    each tensor keeps its file's name and dtype. Building the model through
+    transformers instead renames whatever its module tree names differently
+    (transformers 5 fuses each layer's MoE experts into 3-D tensors) and
+    materializes every weight on the host first.
 
     Args:
       path_or_repo: Local checkpoint directory, or a HuggingFace repo id.
-      dtype: Dtype to materialize a Hub download in; ``None`` keeps the
-          checkpoint's own. Ignored for a local directory, whose tensors
-          arrive as stored.
-      trust_remote_code: Forwarded to ``from_pretrained`` for a Hub repo
-          whose architecture ships as custom modeling code.
 
     Returns:
       hf_config: The checkpoint's ``config.json`` as a dict.
-      hf_sd: Every tensor of the checkpoint, on CPU, keyed by HF name.
+      hf_sd: Every tensor of the checkpoint, on CPU, keyed by its file's name.
 
     Raises:
-      TypeError: A local ``config.json`` is not a JSON object.
+      ReadError: ``config.json`` is not a JSON object.
 
     """
     path = Path(path_or_repo)
-    if (path / "config.json").exists():
-        hf_config = json_loads((path / "config.json").read_text(), dict[str, object])
-        return hf_config, load_local_state_dict(path)
-    hf_model = load_transformers_model(
-        str(path_or_repo),
-        "AutoModelForCausalLM",
-        dtype=dtype,
-        trust_remote_code=trust_remote_code,
-    )
-    return from_plain(hf_model.config.to_dict(), dict[str, object]), {
-        key: value.detach().cpu() for key, value in hf_model.state_dict().items()
-    }
+    if not (path / "config.json").exists():
+        path = Path(
+            snapshot_download(
+                str(path_or_repo),
+                allow_patterns=["config.json", "*.safetensors"],
+            ),
+        )
+    hf_config = json_loads((path / "config.json").read_text(), dict[str, object])
+    return hf_config, load_local_state_dict(path)
 
 
 def hf_checkpoint_file(path_or_repo: Path | str, name: str) -> Path | None:
@@ -401,7 +394,9 @@ def save_hf_checkpoint(
     ``model.safetensors``. Large checkpoints are not split into shards because
     the loaders used here do not require Transformers' standard 5 GB sharding.
 
-    Tensors are detached, moved to CPU, and made contiguous before saving.
+    Tensors are detached, moved to CPU, and made contiguous before saving, one
+    at a time: each is released before the next is read, so a mapping that
+    builds its tensors when read never holds two on the device.
     Their dtypes stay unchanged. Shared weights, such as a tied output head and
     token embedding, must appear only once in ``state``. Their sharing must be
     recorded in the config.
@@ -429,7 +424,12 @@ def save_hf_checkpoint(
     """
     directory = Path(path)
     metadata = _export_metadata(config, auxiliary_files=auxiliary_files)
-    tensors = {name: value.detach().cpu().contiguous() for name, value in state.items()}
+    tensors: dict[str, Tensor] = {}
+    # A mapping may build each tensor when read (a merged adapter on the device):
+    # copy it to the host, then let it go before the next is built.
+    for name, value in state.items():
+        tensors[name] = value.detach().cpu().contiguous()
+        del value
     if directory.exists():
         _validate_owned_export(directory, metadata)
         temporary = _sibling_temp_file(directory)

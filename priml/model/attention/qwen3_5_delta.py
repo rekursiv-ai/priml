@@ -1,8 +1,10 @@
 """Qwen3.5 gated delta attention with serializable convolution and recurrent state."""
 
+from collections.abc import Sequence
 from dataclasses import field
-from typing import Protocol, TypeGuard, override, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, TypeGuard, cast, override, runtime_checkable
 
+import itertools
 import math
 
 from configgle import Fig, Makeable, Makes
@@ -18,6 +20,20 @@ from priml.math.gated_delta_rule import (
 from priml.model.attention.gated_delta_net import GatedDeltaNet
 from priml.model.custom_types import LayerCache, TensorModule
 from priml.model.init import InitFn
+
+
+if TYPE_CHECKING:
+    from fla.ops.gated_delta_rule import (
+        chunk_gated_delta_rule as fla_chunk_gated_delta_rule,
+    )
+else:
+    from wrapt import lazy_import
+
+    # Fla imports Triton, which a CPU host lacks; only packed CUDA rows reach it.
+    fla_chunk_gated_delta_rule = lazy_import(
+        "fla.ops.gated_delta_rule",
+        "chunk_gated_delta_rule",
+    )
 
 
 class Qwen35RMSNormGated(nn.Module):
@@ -97,12 +113,55 @@ class Qwen35GatedDeltaNet(GatedDeltaNet):
           x: Hidden states shaped ``[..., sequence, channels]``.
           **kwargs: Optional ``cache`` dictionary holding ``conv_state`` and
             ``recurrent_state``, and ``attention_mask`` whose trailing positions
-            match x. Other messages from the enclosing block are unused.
+            match x. Or ``cu_seqlens``, int32 boundaries of rows packed along
+            the sequence of one ``[1, sequence, channels]`` input: each row then
+            starts from a zero state and convolution history. Other messages
+            from the enclosing block are unused.
 
         Returns:
           output: Hidden states with the same shape as x.
 
+        Raises:
+          TypeError: ``cu_seqlens`` is not a Tensor.
+          ValueError: ``cu_seqlens`` comes with a cache or a mask, or x holds
+            more than one row of packed rows.
+
         """
+        cu_seqlens = kwargs.pop("cu_seqlens", None)
+        if cu_seqlens is None:
+            return self._forward(x, cu_seqlens=None, **kwargs)
+        if not isinstance(cu_seqlens, Tensor):
+            raise TypeError("cu_seqlens must be a Tensor or None.")
+        if kwargs.get("cache") is not None or kwargs.get("attention_mask") is not None:
+            raise ValueError(
+                "cu_seqlens with a cache or an attention_mask is unsupported: "
+                "packed rows each start from a zero state.",
+            )
+        if x.shape[:-2] != (1,):
+            raise ValueError(
+                f"cu_seqlens packs one row of rows; got x of shape {tuple(x.shape)}.",
+            )
+        if x.is_cuda:
+            return self._forward(x, cu_seqlens=cu_seqlens, **kwargs)
+        # Each row through the whole layer alone: the projections too, since a CPU
+        # matmul's row result depends on where the row sits in its operand.
+        bounds = cast(Sequence[int], cu_seqlens.tolist())
+        return torch.cat(
+            [
+                self._forward(x[:, start:end], cu_seqlens=None, **kwargs)
+                for start, end in itertools.pairwise(bounds)
+            ],
+            dim=1,
+        )
+
+    def _forward(
+        self,
+        x: Tensor,
+        *,
+        cu_seqlens: Tensor | None,
+        **kwargs: object,
+    ) -> Tensor:
+        """Run the layer over x, as one sequence per row or as ``cu_seqlens``' rows."""
         layer_cache = kwargs.get("cache")
         if layer_cache is not None:
             assert isinstance(layer_cache, LayerCache)
@@ -129,7 +188,17 @@ class Qwen35GatedDeltaNet(GatedDeltaNet):
         a = self.proj_a(x)
         warm = cache is not None and "recurrent_state" in cache
         self._validate_cache_state(cache, qkv=qkv)
-        qkv = self._convolve(qkv, cache=cache, warm=warm).transpose(1, 2)
+        if cu_seqlens is None:
+            qkv = self._convolve(qkv, cache=cache, warm=warm).transpose(1, 2)
+        else:
+            bounds = cast(Sequence[int], cu_seqlens.tolist())
+            qkv = torch.cat(
+                [
+                    self._convolve(qkv[..., start:end], cache=None, warm=False)
+                    for start, end in itertools.pairwise(bounds)
+                ],
+                dim=-1,
+            ).transpose(1, 2)
         key_width = self.num_heads_k * self.channels_k_head
         value_width = self.num_heads_v * self.channels_v_head
         query, key, value = qkv.split([key_width, key_width, value_width], dim=-1)
@@ -154,23 +223,34 @@ class Qwen35GatedDeltaNet(GatedDeltaNet):
             # before its chunked kernel, as of transformers 5.27. Without the same split
             # ``dt_bias``'s float32 gradient lands 2 ULP off the reference's.
             g = torch.tensor_split(g, [sequence], dim=1)[0]
-        kernel = recurrent_gated_delta_rule if recurrent else chunk_gated_delta_rule
-        output, state = kernel(
-            query=query,
-            key=key,
-            value=value,
-            g=g,
-            beta=beta,
-            initial_state=cache["recurrent_state"]
-            if cache is not None and warm
-            else None,
-            output_final_state=cache is not None,
-            use_qk_l2norm_in_kernel=True,
-        )
-        if cache is not None:
-            if state is None:
-                raise ValueError("Delta kernel returned no cache state.")
-            cache["recurrent_state"] = state
+        if cu_seqlens is not None:
+            output, _ = fla_chunk_gated_delta_rule(
+                query,
+                key,
+                value,
+                g=g,
+                beta=beta,
+                cu_seqlens=cast(torch.LongTensor, cu_seqlens.long()),
+                use_qk_l2norm_in_kernel=True,
+            )
+        else:
+            kernel = recurrent_gated_delta_rule if recurrent else chunk_gated_delta_rule
+            output, state = kernel(
+                query=query,
+                key=key,
+                value=value,
+                g=g,
+                beta=beta,
+                initial_state=cache["recurrent_state"]
+                if cache is not None and warm
+                else None,
+                output_final_state=cache is not None,
+                use_qk_l2norm_in_kernel=True,
+            )
+            if cache is not None:
+                if state is None:
+                    raise ValueError("Delta kernel returned no cache state.")
+                cache["recurrent_state"] = state
         output = output.reshape(-1, self.channels_v_head)
         if z is None:
             output = self.norm(output)

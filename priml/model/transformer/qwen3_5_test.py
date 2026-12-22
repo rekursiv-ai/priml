@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, override
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ from priml.model.attention.attention import Attention
 from priml.model.attention.gated_attention import GatedAttention
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.kvcache import alloc_layer_cache
+from priml.model.attention.qwen3_5_delta import Qwen35GatedDeltaNet, Qwen35RMSNormGated
 from priml.model.attention.rope import HuggingFaceFrequencies, RoPE, YarnScaling
 from priml.model.custom_types import DepthIndex, LayerCache
 from priml.model.generate import generate
@@ -69,6 +71,45 @@ def test_qwen35_config_pprint(regenerate_golden: bool) -> None:
         test_file=__file__,
         name="qwen3_5",
         config=Qwen35.Config.from_hf(hf_config()),
+    )
+
+
+def test_from_hf_reads_float_fields_as_floats() -> None:
+    # A published config.json writes ``"rope_theta": 10000000``, an integer that
+    # treekle passes through as a float. Left an int, it prints unlike the float
+    # a caller declares, so one architecture reads as two.
+    integral = {
+        **hf_config(),
+        "rms_norm_eps": 1,
+        "initializer_range": 1,
+        "attention_dropout": 0,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10_000},
+    }
+    config = Qwen35.Config.from_hf(integral).finalize()
+    assert isinstance(config.block, list)
+    delta, full = config.block
+    assert isinstance(delta, TransformerBlock.Config)
+    assert isinstance(full, TransformerBlock.Config)
+    assert isinstance(full.attn, GatedAttention.Config)
+    assert isinstance(full.attn.rope, RoPE.Config)
+    assert isinstance(full.attn.rope.frequencies, HuggingFaceFrequencies.Config)
+    assert isinstance(config.norm, CenteredRMSNorm.Config)
+    assert isinstance(delta.norm1, CenteredRMSNorm.Config)
+    assert isinstance(delta.attn, Qwen35GatedDeltaNet.Config)
+    assert isinstance(delta.attn.norm, Qwen35RMSNormGated.Config)
+    init = full.attn.init_weight
+    assert isinstance(init, partial)
+    values = {
+        "norm.eps": config.norm.eps,
+        "block.norm1.eps": delta.norm1.eps,
+        "delta.norm.eps": delta.attn.norm.eps,
+        "attn.dropout": full.attn.dropout,
+        "rope.base": full.attn.rope.frequencies.base,
+        "init.std": init.keywords["std"],
+    }
+    assert {name: type(value) for name, value in values.items()} == dict.fromkeys(
+        values,
+        float,
     )
 
 

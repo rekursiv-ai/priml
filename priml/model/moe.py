@@ -444,14 +444,17 @@ class MoE(nn.Module):
         **kwargs: object,
     ) -> Tensor:
         """Sort (token, expert) pairs by expert; dispatch contiguously."""
+        # Within an expert, rows go slot-major then by token, as Hugging Face's
+        # experts loop gathers them: a CPU matmul's row result depends on where
+        # the row sits, so any other order breaks bit parity with its checkpoints.
         k = indices.shape[1]
-        flat_idx = indices.reshape(-1)
-        flat_w = weights.reshape(-1)
+        flat_idx = indices.T.reshape(-1)
+        flat_w = weights.T.reshape(-1)
         token_ix = (
-            torch.arange(rows, device=x_flat.device).unsqueeze(1).expand(-1, k)
+            torch.arange(rows, device=x_flat.device).unsqueeze(0).expand(k, -1)
         ).reshape(-1)
 
-        order = flat_idx.argsort()
+        order = flat_idx.argsort(stable=True)
         sorted_expert = flat_idx[order]
         sorted_tok = token_ix[order]
         sorted_w = flat_w[order]

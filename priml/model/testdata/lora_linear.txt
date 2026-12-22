@@ -1,0 +1,11 @@
+LoraLinear.Config(
+        channels_in=7,
+        channels_out=8,
+        segments=[3, 5],
+        rank=8,
+        alpha=8.0,
+        dropout=0.0,
+        depth_index=(),
+        dtype=None,
+        init_weight=priml.model.init.kaiming_uniform
+    )

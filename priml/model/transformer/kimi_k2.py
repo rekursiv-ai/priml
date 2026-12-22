@@ -404,7 +404,6 @@ class KimiK2(Transformer):
         *,
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
-        trust_remote_code: bool = False,
     ) -> KimiK2:
         """Build a KimiK2 with HF weights loaded.
 
@@ -412,17 +411,12 @@ class KimiK2(Transformer):
           path_or_repo: Local checkpoint directory or HF model id.
           device: Target device (default: CPU).
           dtype: Override the dtype recorded in config.json.
-          trust_remote_code: Allow executing the checkpoint repository's code.
 
         Returns:
           model: KimiK2 instance with weights loaded.
 
         """
-        hf_config, hf_sd = hub.load_hf_checkpoint(
-            path_or_repo,
-            dtype=dtype,
-            trust_remote_code=trust_remote_code,
-        )
+        hf_config, hf_sd = hub.load_hf_checkpoint(path_or_repo)
         config = cls.Config.from_hf(hf_config).finalize()
         model = config.make()
         model.load_state_dict(remap_hf_state_dict(hf_sd, config))

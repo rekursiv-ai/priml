@@ -29,6 +29,7 @@ from priml.math import gated_delta_rule
 from priml.math.probability import weyl_randn
 from priml.model.attention.gated_delta_net import GatedDeltaNet, _fla_chunk
 from priml.model.linear import Linear
+from priml.model.lora import LoraLinear
 from priml.testing.bfb import (
     assert_bfb_against_golden,
     bfb_devices,
@@ -132,6 +133,55 @@ def test_gated_delta_net_builds_each_projection_from_its_config() -> None:
         assert projection.bias is None
         assert torch.equal(projection.weight, torch.ones_like(projection.weight))
     assert model.proj_out.depth_index == ((1, 3),)
+
+
+def _slotted_delta() -> GatedDeltaNet.Config:
+    config = GatedDeltaNet.Config()
+    config.channels_in = 7
+    config.num_heads_k = 2
+    config.num_heads_v = 4
+    config.channels_k_head = 6
+    config.channels_v_head = 5
+    config.conv_kernel_size = 3
+    return config
+
+
+def test_gated_delta_net_default_slots_build_todays_projections_bit_for_bit() -> None:
+    torch.manual_seed(0)
+    default = _slotted_delta().make()
+    config = _slotted_delta()
+    config.proj_qkv = Linear.Config()
+    config.proj_z = Linear.Config()
+    config.proj_b = Linear.Config()
+    config.proj_a = Linear.Config()
+    config.proj_out = Linear.Config()
+    torch.manual_seed(0)
+    slotted = config.make()
+    assert default.state_dict().keys() == slotted.state_dict().keys()
+    for name, value in default.state_dict().items():
+        assert torch.equal(slotted.state_dict()[name], value), name
+
+
+def test_gated_delta_net_slots_reach_every_projection() -> None:
+    config = _slotted_delta()
+    config.proj_qkv = LoraLinear.Config()
+    config.proj_z = Linear.Config()
+    config.proj_z.dtype = torch.bfloat16
+    config.proj_b = Linear.Config()
+    config.proj_b.dtype = torch.bfloat16
+    config.proj_a = LoraLinear.Config()
+    config.proj_out = LoraLinear.Config()
+    model = config.make()
+    assert model.proj_z is not None
+    assert model.proj_z.weight.dtype == model.proj_b.weight.dtype == torch.bfloat16
+    for projection, shape in (
+        (model.proj_qkv, (7, 2 * 2 * 6 + 4 * 5)),
+        (model.proj_a, (7, 4)),
+        (model.proj_out, (4 * 5, 7)),
+    ):
+        assert isinstance(projection, LoraLinear)
+        assert (projection.in_features, projection.out_features) == shape
+    assert (model.proj_z.out_features, model.proj_b.out_features) == (4 * 5, 4)
 
 
 def test_gated_delta_net_loads_a_state_dict_with_the_old_projection_names() -> None:

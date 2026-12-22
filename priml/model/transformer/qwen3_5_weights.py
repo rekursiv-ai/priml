@@ -131,28 +131,57 @@ def export_hf_state_dict(
       TypeError: A custom block cannot be mapped to the HF architecture.
 
     """
-    expected, finalized = _native_layout(config)
-    assert isinstance(finalized.block, list)
+    expected, _ = _native_layout(config)
     remaining = set(state)
-    mapped: dict[str, Tensor] = {}
     for target, template in expected.items():
-        sources = _sources(target, prefix=prefix, blocks=finalized.block)
-        value = _take(
-            state,
-            remaining=remaining,
-            name=target,
-            shape=tuple(template.shape),
-        )
-        if len(sources) == 2:
-            # ``_take`` matched the template, whose fused rows are 2x hidden.
-            half = value.shape[0] // 2
-            mapped[sources[0]] = value[:half]
-            mapped[sources[1]] = value[half:]
-        else:
-            mapped[sources[0]] = value
+        _take(state, remaining=remaining, name=target, shape=tuple(template.shape))
     if remaining:
         raise ValueError(f"Unexpected checkpoint weights: {sorted(remaining)}.")
-    return mapped
+    return {
+        name: state[target][rows]
+        for name, target, rows in export_hf_plan(config, prefix=prefix)
+    }
+
+
+def export_hf_plan(
+    config: DeepModelConfig,
+    *,
+    prefix: str = "model.",
+) -> list[tuple[str, str, slice]]:
+    """Return where each exported tensor comes from, in :func:`export_hf_state_dict`'s order.
+
+    A caller can then read one native weight at a time, as a weight sync that
+    builds each tensor on demand does, without holding the whole state.
+
+    Args:
+      config: The native configuration that built the module.
+      prefix: Text-namespace prefix for the emitted names.
+
+    Returns:
+      plan: ``(hf_name, native_name, rows)``: the Hugging Face tensor is
+        ``state[native_name][rows]``; only the fused gate and up projection is
+        read as two row ranges.
+
+    Raises:
+      ValueError: The configuration holds a parameter Hugging Face has no name for.
+      TypeError: A custom block cannot be mapped to the HF architecture.
+
+    """
+    expected, finalized = _native_layout(config)
+    assert isinstance(finalized.block, list)
+    plan: list[tuple[str, str, slice]] = []
+    for target, template in expected.items():
+        sources = _sources(target, prefix=prefix, blocks=finalized.block)
+        if len(sources) == 2:
+            # The fused rows are 2x hidden: gate first, then up.
+            half = template.shape[0] // 2
+            plan += [
+                (sources[0], target, slice(0, half)),
+                (sources[1], target, slice(half, 2 * half)),
+            ]
+        else:
+            plan.append((sources[0], target, slice(None)))
+    return plan
 
 
 def _native_layout(

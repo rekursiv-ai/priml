@@ -477,7 +477,7 @@ def test_full_checkpoint_loads_into_fully_sharded_model(
         actual = step.hf_state_dict()
     finally:
         dist.destroy_process_group()
-    _, expected = hub.load_hf_checkpoint(checkpoint, dtype=None)
+    _, expected = hub.load_hf_checkpoint(checkpoint)
     assert actual.keys() == expected.keys()
     for name, value in expected.items():
         assert torch.equal(actual[name], value), name
