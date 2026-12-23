@@ -10,7 +10,8 @@ import pytest
 import torch
 
 from priml.model.attention.attention import Attention
-from priml.model.lora import LoraLinear
+from priml.model.linear import EnsembleLinear
+from priml.model.lora import LoraLinear, cast_base
 from priml.model.swiglu import SwiGLU
 from priml.testing.golden import assert_pprint_golden
 
@@ -221,6 +222,8 @@ def test_lora_linear_defaults_to_one_segment_over_the_whole_output() -> None:
         ("dropout", -0.1, "dropout must be in"),
         ("dropout", float("nan"), "dropout must be in"),
         ("segments", [3, 4], "do not sum to channels_out"),
+        ("num_ensemble", 3, "num_ensemble=3 does not divide channels_out=8"),
+        ("num_ensemble", 0, "num_ensemble=0 does not divide channels_out=8"),
     ],
 )
 def test_lora_linear_refuses_an_invalid_config(
@@ -255,6 +258,69 @@ def test_lora_linear_fills_the_fused_projection_slots() -> None:
     ffn.up_proj.segments = [5, 5]
     ffn.down_proj = LoraLinear.Config()
     assert ffn.make()(x[..., :CHANNELS_IN]).shape == (4, 6, CHANNELS_IN)
+
+
+def test_an_ensemble_weight_computes_what_the_matrix_it_stacks_does() -> None:
+    layer = _layer()
+    config = _config()
+    config.num_ensemble = 4
+    stacked = config.make()
+    assert stacked.weight.shape == (4, 2, CHANNELS_IN)
+    state = layer.state_dict()
+    state["weight"] = state["weight"].unflatten(0, (4, 2))
+    stacked.load_state_dict(state)
+    x = torch.randn(5, 6, CHANNELS_IN)
+    assert torch.equal(stacked(x), layer(x).unflatten(-1, (4, 2)))
+    merged = stacked.merged_weight()
+    assert torch.equal(merged, layer.merged_weight().unflatten(0, (4, 2)))
+
+
+def test_an_ensemble_weight_starts_as_ensemble_linear_does() -> None:
+    config = _config()
+    config.num_ensemble = 4
+    config.init_weight = torch.nn.init.orthogonal_
+    plain = EnsembleLinear.Config(CHANNELS_IN, 2, num_ensemble=4)
+    plain.init_weight = torch.nn.init.orthogonal_
+    weights: list[torch.Tensor] = []
+    for layer in (config, plain):
+        torch.manual_seed(0)
+        weights.append(layer.make().weight)
+    assert torch.equal(*weights)
+
+
+def test_every_projection_of_an_attention_reads_the_adapters() -> None:
+    config = Attention.Config(CHANNELS_IN * 2, num_heads=2)
+    adapter = config.proj_qkv = LoraLinear.Config(rank=RANK)
+    adapter.num_ensemble = 6
+    adapter.segments = [CHANNELS_IN * 2] * 3
+    attention = config.make()
+    projection = attention.proj_qkv
+    assert isinstance(projection, LoraLinear)
+    _randomize_b(projection)
+    x = torch.randn(4, 5, CHANNELS_IN * 2)
+    q, k, v = projection(x).split([2, 2, 2], dim=-2)
+    for split, whole in zip(attention.split_qkv(x), (q, k, v), strict=True):
+        assert torch.equal(split, whole)
+    assert torch.equal(attention.project_queries(x), q)
+    for half, whole in zip(attention.project_memory(x), (k, v), strict=True):
+        assert torch.equal(half, whole)
+    out = attention(x)
+    attention.split_qkv_projection = True
+    assert torch.equal(attention(x), out)
+
+
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_a_base_is_cast_around_its_adapters(device: str) -> None:
+    with torch.device(device):
+        layer = _config().make()
+    factors = [adapter.lora_A for adapter in layer.adapters]
+    before = [factor.detach().clone() for factor in factors]
+    assert cast_base(layer, torch.bfloat16) is layer
+    assert layer.weight.dtype == torch.bfloat16
+    for adapter, factor, value in zip(layer.adapters, factors, before, strict=True):
+        assert adapter.lora_A is factor
+        assert factor.dtype == torch.float32
+        assert device == "meta" or torch.equal(factor, value)
 
 
 def _config() -> LoraLinear.Config:

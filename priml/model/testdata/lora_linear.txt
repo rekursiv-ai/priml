@@ -2,6 +2,7 @@ LoraLinear.Config(
         channels_in=7,
         channels_out=8,
         segments=[3, 5],
+        num_ensemble=-1,
         rank=8,
         alpha=8.0,
         dropout=0.0,

@@ -47,11 +47,16 @@ class LoraAdapter(nn.Module):
         rank: int,
         dropout: float,
     ) -> None:
-        """Allocate the factors; the owning :class:`LoraLinear` draws them."""
+        """Allocate the factors; ``reset_parameters`` draws them."""
         super().__init__()
         self.lora_A = nn.Parameter(torch.empty(rank, channels_in))
         self.lora_B = nn.Parameter(torch.empty(channels_out, rank))
         self.dropout = dropout
+
+    def reset_parameters(self) -> None:
+        """Draw the factors as PEFT does: A Kaiming-uniform, B zero."""
+        call_init(kaiming_uniform, self.lora_A)
+        nn.init.zeros_(self.lora_B)
 
     @override
     def forward(self, x: Tensor) -> Tensor:
@@ -78,6 +83,11 @@ class LoraLinear(nn.Module):
         segments: list[int] = field(default_factory=list[int])
         """Widths of the matrices stacked along the output, each adapted on its
         own; empty adapts the whole output as one."""
+
+        num_ensemble: int = -1
+        """Equal parts of the output the weight stacks on a leading axis, as
+        ``EnsembleLinear``'s does, so that the two can hold one weight. The output
+        gains the same axis. -1 keeps the weight a matrix."""
 
         rank: int = 8
         """Inner width ``r`` of every adapter."""
@@ -112,7 +122,8 @@ class LoraLinear(nn.Module):
 
         Raises:
           ValueError: ``rank`` is not positive, ``dropout`` is outside
-            ``[0, 1)``, or ``segments`` does not sum to ``channels_out``.
+            ``[0, 1)``, ``segments`` does not sum to ``channels_out``, or
+            ``num_ensemble`` does not divide it.
 
         """
         if config.rank < 1:
@@ -124,6 +135,14 @@ class LoraLinear(nn.Module):
                 f"segments {config.segments} do not sum to channels_out="
                 f"{config.channels_out}.",
             )
+        shape = [config.channels_out]
+        if config.num_ensemble != -1:
+            if config.num_ensemble < 1 or config.channels_out % config.num_ensemble:
+                raise ValueError(
+                    f"num_ensemble={config.num_ensemble} does not divide "
+                    f"channels_out={config.channels_out}.",
+                )
+            shape = [config.num_ensemble, config.channels_out // config.num_ensemble]
         super().__init__()
         self.in_features = config.channels_in
         self.out_features = config.channels_out
@@ -134,7 +153,7 @@ class LoraLinear(nn.Module):
         self.shard: ShardStyle | None = None
         self._init_weight = config.init_weight
         self.weight = nn.Parameter(
-            torch.empty(config.channels_out, config.channels_in, dtype=config.dtype),
+            torch.empty(*shape, config.channels_in, dtype=config.dtype),
         )
         self.adapters = nn.ModuleList(
             LoraAdapter(
@@ -148,14 +167,15 @@ class LoraLinear(nn.Module):
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        """Draw the weight, then each adapter as PEFT does: A Kaiming-uniform, B zero.
+        """Draw the weight, each part of an ensemble alone, then each adapter.
 
         A zero B makes a fresh adapter leave the projection unchanged.
         """
-        call_init(self._init_weight, self.weight, depth_index=self.depth_index)
+        weight = self.weight.data
+        for matrix in weight if weight.ndim == 3 else [weight]:
+            call_init(self._init_weight, matrix, depth_index=self.depth_index)
         for adapter in self.adapters:
-            call_init(kaiming_uniform, adapter.lora_A)
-            nn.init.zeros_(adapter.lora_B)
+            adapter.reset_parameters()
 
     @override
     def forward(self, x: Tensor, **kwargs: object) -> Tensor:
@@ -166,19 +186,20 @@ class LoraLinear(nn.Module):
           **kwargs: The rest of the bus, unread.
 
         Returns:
-          out: ``[..., channels_out]``, the segments joined in order.
+          out: ``[..., channels_out]``, the segments joined in order, or
+            ``[..., num_ensemble, channels_out // num_ensemble]``.
 
         """
         del kwargs
         outputs: list[Tensor] = []
         for weight, adapter in zip(
-            self.weight.split(self.segments),
+            self.weight.flatten(0, -2).split(self.segments),
             self.adapters,
             strict=True,
         ):
             result = functional.linear(x, weight)
             outputs.append((result + adapter(x) * self.scaling).to(result.dtype))
-        return torch.cat(outputs, dim=-1)
+        return torch.cat(outputs, dim=-1).unflatten(-1, self.weight.shape[:-1])
 
     def merged_weight(self) -> Tensor:
         """Return the weight with every adapter folded in, as PEFT's merge computes it.
@@ -194,4 +215,30 @@ class LoraLinear(nn.Module):
         delta = torch.cat(
             [adapter.lora_B @ adapter.lora_A for adapter in self.adapters],
         ).mul(self.scaling)
-        return (self.weight + delta).to(self.weight.dtype)
+        return (self.weight + delta.view_as(self.weight)).to(self.weight.dtype)
+
+
+def cast_base[ModuleT: nn.Module](
+    module: ModuleT,
+    dtype: torch.dtype | None,
+) -> ModuleT:
+    """Cast a module but for its adapters, whose small updates need their precision.
+
+    Args:
+      module: Cast in place.
+      dtype: Floating dtype of every other parameter and buffer; None changes nothing.
+
+    Returns:
+      module: The same module.
+
+    """
+    kept = [
+        (factor, factor.data)
+        for adapter in module.modules()
+        if isinstance(adapter, LoraAdapter)
+        for factor in adapter.parameters()
+    ]
+    module.to(dtype=dtype)
+    for factor, value in kept:
+        factor.data = value
+    return module

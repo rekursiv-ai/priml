@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
 import logging
@@ -42,6 +43,7 @@ import torch
 import torch.distributed as dist
 
 from priml.cost import Cost, nbytes, ring_bytes
+from priml.model.custom_types import HasResetParameters
 from priml.runtime import get_device, global_device_mesh
 
 
@@ -50,6 +52,7 @@ if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
     from torch.distributed.device_mesh import DeviceMesh
 
+    from priml.optimizers.parameter_filter import ParameterFilter
     from priml.train.custom_types import ParallelStrategyProtocol
 
 
@@ -67,7 +70,9 @@ __all__ = [
     "load_full_state",
     "materialize_meta",
     "named_meta_state",
+    "omit_from_state",
     "place",
+    "share_state",
 ]
 
 
@@ -870,7 +875,85 @@ def materialize_meta(model: nn.Module, device: torch.device) -> None:
         raise error
 
 
-def load_full_state(model: nn.Module, state: dict[str, Tensor]) -> None:
+def share_state(model: nn.Module, *, source: nn.Module, own: ParameterFilter) -> None:
+    """Make a meta model hold another's tensors, and draw only what is its own.
+
+    Several models can then stand on one copy of a large base, each with a few
+    parameters of its own. A shared parameter is the source's object: training or
+    freezing it in one model does so in all.
+
+    Args:
+      model: Built on the meta device; filled in place, on the source's device.
+      source: Holds, under the same names, every parameter ``own`` does not take and
+        every buffer.
+      own: Takes the parameters the model does not share. The modules that made them
+        draw them, so such a module may hold no shared tensor.
+
+    Raises:
+      ValueError: The two models' tensors do not match by name, shape and dtype, or a
+        module holds shared tensors beside its own.
+
+    """
+    theirs = dict(
+        [
+            *source.named_parameters(remove_duplicate=False),
+            *source.named_buffers(remove_duplicate=False),
+        ],
+    )
+    device = next(iter(theirs.values())).device
+    used: set[str] = set()
+    for prefix, module in list(model.named_modules(remove_duplicate=False)):
+        for leaf, tensor in [
+            *module.named_parameters(recurse=False),
+            *module.named_buffers(recurse=False),
+        ]:
+            name = f"{prefix}.{leaf}" if prefix else leaf
+            used.add(name)
+            if isinstance(tensor, nn.Parameter) and own(name, tensor):
+                continue
+            if name not in theirs:
+                raise ValueError(f"The source has no {name} to share.")
+            shared = theirs[name]
+            if (shared.shape, shared.dtype) != (tensor.shape, tensor.dtype):
+                raise ValueError(
+                    f"Cannot share {name}: the model's is {tuple(tensor.shape)} "
+                    f"{tensor.dtype}, the source's {tuple(shared.shape)} "
+                    f"{shared.dtype}.",
+                )
+            setattr(module, leaf, shared)
+    if unused := sorted(theirs.keys() - used):
+        raise ValueError(f"The model lacks {unused}, which the source holds.")
+    _materialize_own(model, device)
+    # Every tensor is in place, but a module may keep tables that follow its device.
+    model.to(device)
+
+
+def omit_from_state(model: nn.Module, select: ParameterFilter) -> None:
+    """Leave parameters out of a model's state dict, for a base kept elsewhere.
+
+    Checkpoints then hold what training changes. Loading one keeps the omitted
+    parameters as they are, and refuses a state that names them.
+
+    Args:
+      model: Placed, since loading keeps the parameters it holds now.
+      select: Takes the parameters to omit.
+
+    """
+    omitted = {
+        name: value
+        for name, value in model.state_dict(keep_vars=True).items()
+        if isinstance(value, nn.Parameter) and select(name, value)
+    }
+    model.register_state_dict_post_hook(partial(_drop_omitted, omitted))
+    model.register_load_state_dict_pre_hook(partial(_keep_omitted, omitted))
+
+
+def load_full_state(
+    model: nn.Module,
+    state: dict[str, Tensor],
+    *,
+    absent: ParameterFilter | None = None,
+) -> None:
     """Load whole tensors into a model whose parameters may be sharded.
 
     Every rank passes the same state; each keeps only its own shards.
@@ -878,27 +961,37 @@ def load_full_state(model: nn.Module, state: dict[str, Tensor]) -> None:
     Args:
       model: Local or FSDP module.
       state: Unsharded tensors, one for every key of the model's state dict.
+      absent: Takes parameters ``state`` may lack, which keep their values: a published
+        base has no adapters. None lets it lack nothing.
 
     Raises:
       RuntimeError: ``state`` lacks a key of the model, or has another.
 
     """
-    own = model.state_dict()
+    own = model.state_dict(keep_vars=True)
+    missing = sorted(
+        name
+        for name, value in own.items()
+        if name not in state
+        and not (
+            absent is not None
+            and isinstance(value, nn.Parameter)
+            and absent(name, value)
+        )
+    )
+    # Torch refuses an unexpected key itself, but its ``strict`` allows no exception for a
+    # missing one, and does not cover a sharded model: it fills a key missing from a full
+    # state with the model's own value, so its initialization would silently stay.
+    if missing:
+        raise RuntimeError(f"Missing key(s): {missing}.")
     if any(isinstance(value, DTensor) for value in own.values()):
-        # ``strict`` does not cover this: torch fills a key missing from a full state
-        # with the model's own value, so its initialization would silently stay.
-        if state.keys() != own.keys():
-            raise RuntimeError(
-                f"Missing key(s): {sorted(own.keys() - state.keys())}. "
-                f"Unexpected key(s): {sorted(state.keys() - own.keys())}.",
-            )
         set_model_state_dict(
             model,
             state,
             options=StateDictOptions(full_state_dict=True),
         )
         return
-    model.load_state_dict(state)
+    model.load_state_dict({**own, **state})
 
 
 def _nan_capable(tensor: Tensor) -> bool:
@@ -1137,3 +1230,54 @@ def _sharded_memory(
     for category, whole in largest.items():
         held[category] = -(-held.get(category, 0) // ranks) + whole
     return {category: value for category, value in held.items() if value}
+
+
+def _materialize_own(module: nn.Module, device: torch.device) -> None:
+    """Materialize the outermost modules that share nothing, each by its own reset."""
+    meta = [tensor.is_meta for _, tensor in named_meta_state(module)]
+    if not any(meta):
+        return
+    if all(meta) and isinstance(module, HasResetParameters):
+        materialize_meta(module, device)
+        return
+    if any(
+        tensor.is_meta
+        for tensor in (
+            *module.parameters(recurse=False),
+            *module.buffers(recurse=False),
+        )
+    ):
+        raise ValueError(
+            f"{type(module).__name__} holds shared tensors beside its own, or cannot "
+            "reset them.",
+        )
+    for child in module.children():
+        _materialize_own(child, device)
+
+
+def _drop_omitted(
+    omitted: Mapping[str, Tensor],
+    module: nn.Module,
+    state_dict: dict[str, Tensor],
+    prefix: str,
+    local_metadata: object,
+) -> None:
+    """Remove the omitted entries of a state dict being saved."""
+    del module, local_metadata
+    for name in omitted:
+        del state_dict[prefix + name]
+
+
+def _keep_omitted(
+    omitted: Mapping[str, Tensor],
+    module: nn.Module,
+    state_dict: dict[str, Tensor],
+    prefix: str,
+    *hook_args: object,
+) -> None:
+    """Load each omitted parameter from itself, which copies nothing."""
+    del module, hook_args
+    kept = {prefix + name: value for name, value in omitted.items()}
+    if unexpected := sorted(kept.keys() & state_dict.keys()):
+        raise RuntimeError(f"Unexpected key(s) of omitted parameters: {unexpected}.")
+    state_dict.update(kept)

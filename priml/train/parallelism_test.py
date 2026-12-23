@@ -24,7 +24,9 @@ import torch.distributed as dist
 from priml.cost import Cost, Placement, cost
 from priml.model.attention.gated_delta_net import GatedDeltaNet
 from priml.model.linear import Linear
+from priml.model.lora import LoraLinear
 from priml.model.norm import CenteredRMSNorm
+from priml.optimizers.parameter_filter import complement, matching, trainable, with_ndim
 from priml.testing.fixtures import single_rank_group
 from priml.train import parallelism
 from priml.train.parallelism import (
@@ -41,6 +43,8 @@ from priml.train.parallelism import (
     _shard,
     load_full_state,
     materialize_meta,
+    omit_from_state,
+    share_state,
 )
 
 
@@ -599,6 +603,116 @@ def test_whole_tensors_load_into_local_and_sharded_models(
             load_full_state(model, partial)
         with pytest.raises(RuntimeError, match=r"Unexpected key.*fc3"):
             load_full_state(model, {**state, "fc3": torch.zeros(2)})
+        # What may be absent keeps its value; nothing else may be.
+        kept = model.fc1.weight.detach().clone()
+        partial = {name: value + 1 for name, value in partial.items()}
+        load_full_state(model, dict(partial), absent=with_ndim(matching("fc1"), 2))
+        assert torch.equal(model.fc1.weight, kept)
+        for name, value in partial.items():
+            loaded = model.state_dict()[name]
+            whole = loaded.full_tensor() if isinstance(loaded, DTensor) else loaded
+            assert torch.equal(whole, value)
+        del partial["fc2.bias"]
+        with pytest.raises(RuntimeError, match=r"Missing key\(s\): \['fc2\.bias'\]"):
+            load_full_state(model, partial, absent=matching("fc1.weight"))
+
+
+class _Adapted(nn.Module):
+    """A projection and a norm with a running statistic, with or without adapters."""
+
+    def __init__(self, *, rank: int) -> None:
+        super().__init__()
+        self.proj = (
+            LoraLinear.Config(3, 4, rank=rank) if rank else Linear.Config(3, 4)
+        ).make()
+        self.norm = nn.BatchNorm1d(4)
+
+    def reset_parameters(self) -> None:
+        raise AssertionError("A shared tensor would be drawn again.")
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        return self.norm(self.proj(x))
+
+
+def _borrower(source: nn.Module, *, rank: int = 2) -> _Adapted:
+    with torch.device("meta"):
+        model = _Adapted(rank=rank)
+    share_state(model, source=source, own=matching("lora_"))
+    return model
+
+
+def test_a_borrower_holds_the_sources_own_tensors_and_draws_the_rest() -> None:
+    source = _Adapted(rank=0)
+    before = {name: value.clone() for name, value in source.state_dict().items()}
+    models = [_borrower(source), _borrower(source)]
+    for model in models:
+        held = dict([*model.named_parameters(), *model.named_buffers()])
+        for name, value in (*source.named_parameters(), *source.named_buffers()):
+            assert held.pop(name) is value
+        assert set(held) == {"proj.adapters.0.lora_A", "proj.adapters.0.lora_B"}
+        assert held["proj.adapters.0.lora_A"].isfinite().all()
+        assert not held["proj.adapters.0.lora_B"].any()
+    assert not torch.equal(
+        models[0].get_parameter("proj.adapters.0.lora_A"),
+        models[1].get_parameter("proj.adapters.0.lora_A"),
+    )
+    for name, value in source.state_dict().items():
+        assert torch.equal(value, before[name])
+    # A source's own adapters are not the borrower's.
+    again = _borrower(models[0])
+    assert again.proj.weight is source.proj.weight
+    factor = "proj.adapters.0.lora_A"
+    assert again.get_parameter(factor) is not models[0].get_parameter(factor)
+
+
+def test_a_borrower_must_match_its_source() -> None:
+    source = _Adapted(rank=0)
+    source.extra = nn.Linear(2, 3)
+    with pytest.raises(ValueError, match=r"lacks .*extra\.bias.*extra\.weight"):
+        _borrower(source)
+    source = _Adapted(rank=0)
+    del source.norm
+    with pytest.raises(ValueError, match=r"source has no norm\.weight"):
+        _borrower(source)
+    source = _Adapted(rank=0).to(torch.bfloat16)
+    with pytest.raises(ValueError, match=r"proj\.weight: .*float32.*bfloat16"):
+        _borrower(source)
+
+
+def test_a_module_cannot_draw_beside_a_borrowed_tensor() -> None:
+    with torch.device("meta"):
+        model = nn.Linear(3, 4)
+    source = nn.Linear(3, 4, bias=False)
+    with pytest.raises(ValueError, match="Linear holds shared tensors beside its own"):
+        share_state(model, source=source, own=matching("bias"))
+
+
+def test_omitted_parameters_neither_leave_nor_enter_through_a_state_dict() -> None:
+    source = _Adapted(rank=0)
+    source.requires_grad_(False)
+    first, second = _borrower(source), _borrower(source)
+    for model in (first, second):
+        omit_from_state(model, complement(trainable))
+    state = first.state_dict()
+    assert {name for name in state if not name.startswith("norm.")} == {
+        "proj.adapters.0.lora_A",
+        "proj.adapters.0.lora_B",
+    }
+    # A buffer is state wherever it is held; only parameters are omitted.
+    assert set(state) & {"norm.weight", "norm.running_mean"} == {"norm.running_mean"}
+    before = source.proj.weight.clone()
+    second.load_state_dict(state)
+    assert torch.equal(
+        second.get_parameter("proj.adapters.0.lora_A"),
+        first.get_parameter("proj.adapters.0.lora_A"),
+    )
+    with pytest.raises(RuntimeError, match=r"Unexpected key.*proj\.weight"):
+        second.load_state_dict({**state, "proj.weight": before + 1})
+    assert torch.equal(source.proj.weight, before)
+    del state["proj.adapters.0.lora_A"]
+    with pytest.raises(RuntimeError, match=r"Missing key.*lora_A"):
+        second.load_state_dict(state)
 
 
 def test_no_parallel_materializes_meta_buffer_only_model() -> None:
