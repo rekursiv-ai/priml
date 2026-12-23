@@ -11,10 +11,6 @@ import math
 
 from configgle import Makeable, Makes, PartialConfig
 from torch import Tensor
-from torch.distributed.checkpoint.state_dict import (
-    StateDictOptions,
-    set_model_state_dict,
-)
 from treekle import ReadError, from_plain, json_loads
 
 import torch
@@ -45,6 +41,7 @@ from priml.model.transformer.qwen3_5 import Qwen35
 from priml.model.transformer.qwen3_5_weights import export_hf_state_dict
 from priml.train.custom_types import GradientClipProtocol
 from priml.train.grad_clip import GlobalNormClip
+from priml.train.parallelism import load_full_state
 from priml.train.train_step import TrainStep
 
 
@@ -352,7 +349,7 @@ class TMaxDPPOTrainStep(TrainStep):
         self._checkpoint_metadata = metadata
         if checkpoint is not None:
             source = Qwen35.load(checkpoint, device=self.device, non_text="discard")
-            _load_checkpoint_state(self.model, source.state_dict())
+            load_full_state(self.model, source.state_dict())
             del source
 
     @property
@@ -579,18 +576,6 @@ def _checkpoint_metadata(checkpoint: Path) -> dict[str, object]:
         raise TypeError(
             "Qwen checkpoint config.json must contain an object.",
         ) from error
-
-
-def _load_checkpoint_state(model: torch.nn.Module, state: dict[str, Tensor]) -> None:
-    """Load full tensors into either a local or FSDP model."""
-    if any(isinstance(value, DTensor) for value in model.state_dict().values()):
-        set_model_state_dict(
-            model,
-            state,
-            options=StateDictOptions(full_state_dict=True, strict=True),
-        )
-        return
-    model.load_state_dict(state, strict=True)
 
 
 def _tensor(batch: Mapping[str, object], name: str) -> Tensor:

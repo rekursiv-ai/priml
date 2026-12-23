@@ -26,7 +26,6 @@ from priml.baselines.tmax.train_step import (
     _cluster_attention,
     _global_token_count,
     _hf_projection_order,
-    _load_checkpoint_state,
     _merge_results,
     _row_metrics,
     _row_response_tokens,
@@ -181,29 +180,6 @@ def test_microbatch_accumulation_is_rejected() -> None:
     config.accumulate_grad_batches = 2
     with pytest.raises(ValueError, match="accumulate_grad_batches"):
         config.make()
-
-
-def test_full_checkpoint_uses_the_distributed_loader_for_dtensors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Load a full checkpoint through PyTorch's distributed state loader."""
-    model = nn.Linear(2, 2)
-    state = model.state_dict()
-    captured: dict[str, object] = {}
-
-    def load(target: nn.Module, values: dict[str, Tensor], *, options: object) -> None:
-        """Record the distributed state-load call."""
-        captured.update(target=target, values=values, options=options)
-
-    monkeypatch.setattr(train_step, "DTensor", Tensor)
-    monkeypatch.setattr(train_step, "set_model_state_dict", load)
-    _load_checkpoint_state(model, state)
-
-    assert captured["target"] is model
-    assert captured["values"] is state
-    options = vars(captured["options"])
-    assert options["full_state_dict"] is True
-    assert options["strict"] is True
 
 
 def test_checkpoint_metadata_failures_are_loud(tmp_path: Path) -> None:

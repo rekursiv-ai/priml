@@ -30,6 +30,10 @@ from configgle import Fig, Makes
 from torch import Tensor, nn
 from torch.distributed._composable.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed._composable.replicate import replicate
+from torch.distributed.checkpoint.state_dict import (
+    StateDictOptions,
+    set_model_state_dict,
+)
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from torch.nn.modules.batchnorm import _BatchNorm
@@ -60,6 +64,7 @@ __all__ = [
     "NoParallel",
     "RecursiveSharded",
     "SumGradients",
+    "load_full_state",
     "materialize_meta",
     "named_meta_state",
     "place",
@@ -863,6 +868,37 @@ def materialize_meta(model: nn.Module, device: torch.device) -> None:
             ) from error
     elif error is not None:
         raise error
+
+
+def load_full_state(model: nn.Module, state: dict[str, Tensor]) -> None:
+    """Load whole tensors into a model whose parameters may be sharded.
+
+    Every rank passes the same state; each keeps only its own shards.
+
+    Args:
+      model: Local or FSDP module.
+      state: Unsharded tensors, one for every key of the model's state dict.
+
+    Raises:
+      RuntimeError: ``state`` lacks a key of the model, or has another.
+
+    """
+    own = model.state_dict()
+    if any(isinstance(value, DTensor) for value in own.values()):
+        # ``strict`` does not cover this: torch fills a key missing from a full state
+        # with the model's own value, so its initialization would silently stay.
+        if state.keys() != own.keys():
+            raise RuntimeError(
+                f"Missing key(s): {sorted(own.keys() - state.keys())}. "
+                f"Unexpected key(s): {sorted(state.keys() - own.keys())}.",
+            )
+        set_model_state_dict(
+            model,
+            state,
+            options=StateDictOptions(full_state_dict=True),
+        )
+        return
+    model.load_state_dict(state)
 
 
 def _nan_capable(tensor: Tensor) -> bool:
