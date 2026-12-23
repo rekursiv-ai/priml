@@ -17,6 +17,7 @@ import torch
 from priml.cost import cost
 from priml.model.attention.rope import (
     GeometricFrequencies,
+    HostBuiltFrequencies,
     HuggingFaceFrequencies,
     RoPE,
     RoPEMixed,
@@ -42,6 +43,7 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
     [
         ("geometric_frequencies", GeometricFrequencies.Config()),
         ("hugging_face_frequencies", HuggingFaceFrequencies.Config()),
+        ("host_built_frequencies", HostBuiltFrequencies.Config()),
         ("yarn_scaling", YarnScaling.Config()),
         ("rope", RoPE.Config(8)),
         ("rope_mixed", RoPEMixed.Config(8)),
@@ -631,6 +633,31 @@ def test_a_custom_frequency_table_needs_no_library_change():
     plain = RoPE.Config(32).make()._inv_freqs[0]
     halved = config.make()._inv_freqs[0]
     torch.testing.assert_close(halved, plain / 2.0)
+
+
+def test_host_built_frequencies_build_on_the_host_then_move() -> None:
+    config = HostBuiltFrequencies.Config()
+    config.inner = _RecordedFrequencies.Config()
+    table = config.make()
+    inv_freq, mscale = table(channels=6, device=torch.device("meta"))
+    assert isinstance(table.inner, _RecordedFrequencies)
+    assert table.inner.devices == [torch.device("cpu")]
+    assert inv_freq.device == torch.device("meta")
+    assert inv_freq.shape == (3,)
+    assert mscale == _RecordedFrequencies.MSCALE
+
+
+def test_rope_moved_with_host_built_frequencies_keeps_the_host_table() -> None:
+    hf = HuggingFaceFrequencies.Config(base=1e6)
+    host = HostBuiltFrequencies.Config()
+    host.inner = hf
+    # A move rebuilds the table on the target device, through the wrapper.
+    rope = RoPE.Config(6, frequencies=host).make().to("meta")
+    cos, sin = rope(torch.zeros(1, 3, 1, device="meta"))
+    assert cos.device == sin.device == torch.device("meta")
+    built, _ = host.make()(channels=6, device=torch.device("cpu"))
+    expected, _ = hf.make()(channels=6, device=torch.device("cpu"))
+    assert torch.equal(built, expected)
 
 
 def test_the_two_builders_differ_only_in_precision():
@@ -1509,6 +1536,25 @@ def test_yarn_from_hf_rejects_malformed_settings(scaling: object) -> None:
 def test_yarn_from_hf_rejects_other_scalings() -> None:
     with pytest.raises(ValueError, match="only yarn"):
         YarnScaling.Config.from_hf({"rope_scaling": {"type": "linear", "factor": 2.0}})
+
+
+class _RecordedFrequencies:
+    """A frequency table recording the device each build is asked for."""
+
+    MSCALE: Final = 1.5
+
+    class Config(Fig["_RecordedFrequencies"]):
+        """No options."""
+
+    def __init__(self, config: Config) -> None:
+        del config
+        self.devices: list[torch.device] = []
+
+    def __call__(self, *, channels: int, device: torch.device) -> tuple[Tensor, float]:
+        self.devices.append(device)
+        return torch.arange(channels // 2, dtype=torch.float32, device=device), (
+            _RecordedFrequencies.MSCALE
+        )
 
 
 if __name__ == "__main__":

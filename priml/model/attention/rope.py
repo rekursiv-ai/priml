@@ -148,6 +148,34 @@ def _validated_base(base: float) -> float:
     return base
 
 
+class HostBuiltFrequencies:
+    """Another table built on the host, then moved to the requested device.
+
+    A reference that builds its table on the CPU and copies it to the GPU, as
+    Hugging Face's ``from_pretrained`` does without a ``device_map``, is not
+    matched by one built there: ``base ** x`` lands 1 ulp away on 2 of 64
+    frequencies on an RTX 5090 and on 4 of 64 on an H200, and attention follows.
+    """
+
+    class Config(Fig["HostBuiltFrequencies"]):
+        inner: Makeable[FrequencyTable] = field(
+            default_factory=HuggingFaceFrequencies.Config,
+        )
+        """The table built."""
+
+        device: str = "cpu"
+        """Where it is built."""
+
+    def __init__(self, config: Config) -> None:
+        self.inner = config.inner.make()
+        self.device = torch.device(config.device)
+
+    def __call__(self, *, channels: int, device: torch.device) -> tuple[Tensor, float]:
+        """Build ``inner`` on the host; return it on ``device`` with its mscale."""
+        inv_freq, mscale = self.inner(channels=channels, device=self.device)
+        return inv_freq.to(device), mscale
+
+
 class YarnScaling:
     """YaRN (Yet another RoPE extensioN) frequency scaling.
 

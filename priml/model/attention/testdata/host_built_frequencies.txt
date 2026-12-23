@@ -1,0 +1,4 @@
+HostBuiltFrequencies.Config(
+        inner=HuggingFaceFrequencies.Config(base=10000.0),
+        device='cpu'
+    )
