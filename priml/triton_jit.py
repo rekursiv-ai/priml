@@ -19,11 +19,16 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 from importlib import import_module
 from types import FunctionType
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 
 import threading
+
+from torch import Tensor
+
+import torch
 
 
 if TYPE_CHECKING:
@@ -118,7 +123,13 @@ def jit_kernel(
         function.__defaults__,
     )
     bound.__annotations__ = function.__annotations__
-    return triton.jit(bound)
+    kernel = triton.jit(bound)
+    # Triton launches on the current device and stream: a kernel given tensors on another
+    # GPU fails ("Pointer argument cannot be accessed from Triton"). The interpreter
+    # (TRITON_INTERPRET) runs on the CPU and keeps its own launch.
+    if type(kernel) is triton.JITFunction:
+        kernel.__class__ = _on_tensors_device()
+    return kernel
 
 
 def require_power_of_two(**sizes: int) -> None:
@@ -138,3 +149,58 @@ def require_power_of_two(**sizes: int) -> None:
     for name, size in sizes.items():
         if size <= 0 or size & (size - 1):
             raise ValueError(f"{name} must be a positive power of two, not {size}")
+
+
+# A subclass, since Python looks ``__getitem__`` up on the class; made on first use, since
+# subclassing ``triton.JITFunction`` imports Triton.
+@cache
+def _on_tensors_device() -> type[triton.JITFunction[..., object]]:
+    """``triton.JITFunction``, launched on its first tensor argument's GPU."""
+    return cast(
+        "type[triton.JITFunction[..., object]]",
+        type("OnTensorsDevice", (triton.JITFunction,), {"__getitem__": _launcher}),
+    )
+
+
+def _launcher(
+    kernel: triton.JITFunction[..., object],
+    grid: tuple[int, ...],
+) -> _Launch:
+    return _Launch(kernel, grid)
+
+
+class _Launch:
+    """``kernel[grid]``: runs on its first tensor argument's GPU, entered only when not current.
+
+    Args:
+      kernel: The jitted kernel.
+      grid: Its launch grid.
+
+    """
+
+    # Not a dataclass: a frozen keyword dataclass is made on every launch, at 220 ns more.
+    __slots__ = ("grid", "kernel")
+
+    def __init__(
+        self,
+        kernel: triton.JITFunction[..., object],
+        grid: tuple[int, ...],
+    ) -> None:
+        self.kernel = kernel
+        self.grid = grid
+
+    def __call__(self, *args: object, **kwargs: object) -> object:
+        """Launch the kernel on ``args`` and ``kwargs``."""
+        for value in args:
+            if isinstance(value, Tensor):
+                break
+        else:
+            value = next((v for v in kwargs.values() if isinstance(v, Tensor)), None)
+        if (
+            isinstance(value, Tensor)
+            and (index := value.get_device()) >= 0
+            and index != torch.cuda.current_device()
+        ):
+            with torch.cuda.device(index):
+                return self.kernel.run(*args, grid=self.grid, warmup=False, **kwargs)
+        return self.kernel.run(*args, grid=self.grid, warmup=False, **kwargs)
