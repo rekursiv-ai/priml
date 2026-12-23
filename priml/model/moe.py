@@ -389,7 +389,10 @@ class MoE(nn.Module):
             assert isinstance(expert, nn.Module)
             shared_experts.append(expert)
         self.shared_experts = nn.ModuleList(shared_experts)
-        self._aux_loss = torch.tensor(0.0)
+        # On the host whatever device builds the module: it is neither parameter nor
+        # buffer, so a model built on meta (``Qwen3.from_checkpoint``) and loaded by
+        # assignment would keep a meta loss that no move can copy.
+        self._aux_loss = torch.zeros((), device="cpu")
 
     @property
     def aux_loss(self) -> Tensor:
