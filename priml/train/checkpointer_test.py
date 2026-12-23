@@ -37,6 +37,7 @@ from priml.train.checkpointer import (
     StateDict,
     StateDictStorer,
     SyncLocalStateDictStorer,
+    UnlikeResumeError,
     _dir_size_mb,
     _has_dtensor,
     _read_checkpoint,
@@ -46,8 +47,10 @@ from priml.train.hf_export import HfExport
 
 if TYPE_CHECKING:
     from configgle import Makeable
+    from torch.distributed.device_mesh import DeviceMesh
 
     from priml.custom_types import CheckpointableProtocol
+    from priml.distributed.testing import WarmPoolGetter
 
 
 @pytest.fixture
@@ -807,14 +810,12 @@ def test_a_resume_warns_with_the_directory_step_and_write_time(
 
     [record] = [r for r in caplog.records if r.levelno == logging.WARNING]
     when = datetime.fromtimestamp(written).astimezone().isoformat(timespec="seconds")
-    assert (
-        f"Resuming from checkpoint {tmp_path / 'step_00000020.pt'} at step 20"
-        in record.message
+    assert record.message == (
+        f"Resuming from checkpoint {tmp_path / 'step_00000020.pt'} at step 20 "
+        f"(written {when}; available steps [10, 20]): this run continues whatever was "
+        f"saved under {tmp_path}, which the run's name chooses by default; a fresh "
+        "directory starts over."
     )
-    assert f"written {when}" in record.message
-    assert "available steps [10, 20]" in record.message
-    assert f"whatever was saved under {tmp_path}" in record.message
-    assert "\n" not in record.message
 
 
 @pytest.mark.parametrize(("resume", "why"), [(True, "nothing"), (False, "resume")])
@@ -1369,6 +1370,85 @@ def test_distributed_save_barriers(
     monkeypatch.setattr(dist, "barrier", spy)
     _save(ckpt, 0, {"model": fake.state_dict()})
     assert calls, "distributed save must call dist.barrier()"
+
+
+def test_a_rank_refuses_to_resume_where_another_starts_fresh(
+    temp_checkpoint_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ckpt = Checkpointer(Checkpointer.Config(working_dir=temp_checkpoint_dir))
+    _save(ckpt, 3, {"x": 3})
+
+    def gather(steps: list[int | None], step: int | None) -> None:
+        steps[:] = [step, None]
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    target = _DictTarget({})
+    with pytest.raises(UnlikeResumeError) as error:
+        ckpt.load(target, max_steps=1e9)
+    assert str(error.value) == (
+        f"Ranks would resume from different steps of {temp_checkpoint_dir}: [3, None], "
+        "by rank; None starts fresh. Copy the checkpoint to every machine's disk."
+    )
+    assert target.loaded is None
+
+
+def test_resuming_from_step_zero_is_not_resuming_from_the_latest(
+    temp_checkpoint_dir: Path,
+) -> None:
+    config = Checkpointer.Config(working_dir=temp_checkpoint_dir)
+    _save(Checkpointer(config), 1, {"x": 1})
+    config.resume_step = 0
+    with pytest.raises(RuntimeError) as error:
+        Checkpointer(config).load(_DictTarget({}), max_steps=1e9, guard=False)
+    assert str(error.value) == (
+        f"resume_step=0 requested but not found in {temp_checkpoint_dir} "
+        "(available=[1]). Verify the checkpoint location and step."
+    )
+    _save(Checkpointer(config), 0, {"x": 0})
+    target = _DictTarget({})
+    assert Checkpointer(config).load(target, max_steps=1e9, guard=False)
+    assert target.loaded == {"x": 0}
+
+
+@pytest.mark.compute_distributed
+def test_ranks_that_find_other_checkpoints_all_refuse_to_resume(
+    warm_pools: WarmPoolGetter,
+    tmp_path: Path,
+) -> None:
+    for rank in range(2):
+        _save(_on_this_ranks_disk(tmp_path, rank), 3, {"x": rank})
+    pool = warm_pools({"dp": 2})
+    pool(functools.partial(_resume_from_this_ranks_disk, tmp_path))
+    assert [(tmp_path / f"{rank}.txt").read_text() for rank in range(2)] == ["True"] * 2
+
+    # As on the machine of rank 1 alone, which wrote none of them.
+    (tmp_path / "1" / "step_00000003.pt").unlink()
+    pool(functools.partial(_resume_from_this_ranks_disk, tmp_path))
+    for rank in range(2):
+        assert (tmp_path / f"{rank}.txt").read_text() == (
+            f"Ranks would resume from different steps of {tmp_path / str(rank)}: "
+            "[3, None], by rank; None starts fresh. Copy the checkpoint to every "
+            "machine's disk."
+        )
+
+
+def _on_this_ranks_disk(root: Path, rank: int) -> Checkpointer:
+    config = Checkpointer.Config(working_dir=root / str(rank), save_every=1)
+    return Checkpointer(config)
+
+
+def _resume_from_this_ranks_disk(root: Path, mesh: DeviceMesh) -> None:
+    """Resume from a directory of this rank's own; write down how that went."""
+    rank = mesh.get_rank()
+    try:
+        resumed = _on_this_ranks_disk(root, rank).load(_DictTarget({}), max_steps=1e9)
+        outcome = str(resumed)
+    except UnlikeResumeError as error:
+        outcome = str(error)
+    (root / f"{rank}.txt").write_text(outcome)
 
 
 def test_partial_shard_not_loadable(temp_checkpoint_dir: Path) -> None:
