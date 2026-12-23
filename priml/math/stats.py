@@ -18,19 +18,14 @@ import torch
 from priml.math.basic import reduction_dims
 from priml.math.distributed import logmeanexp_all_to_all
 from priml.math.numeric import logmeanexp
+from priml.math.probability import quantile_student_t
 from priml.memory import convert_to_tensor
 
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
 
-    from scipy.stats import t
-
     from priml.math.custom_types import Tensorable
-else:
-    from wrapt import lazy_import
-
-    t = lazy_import("scipy.stats", "t")
 
 
 type PcaDecompose = Callable[[Tensor], tuple[Tensor, Tensor]]
@@ -609,7 +604,6 @@ def paired_t_interval(
 
     Raises:
       ValueError: A level outside the open unit interval.
-      ImportError: scipy, which priml's base does not install, is missing.
 
     References:
       Student 1908, "The probable error of a mean."
@@ -622,12 +616,11 @@ def paired_t_interval(
         return PairedTInterval(count=count, mean=mean, bounds=None)
     mean = statistics.fmean(differences)
     se = statistics.stdev(differences) / cast(float, count**0.5)
-    try:
-        margin = float(t.ppf((1 + level) / 2, df=count - 1)) * se
-    except ModuleNotFoundError as error:
-        raise ImportError(
-            "paired_t_interval needs scipy; pip install scipy.",
-        ) from error
+    quantile = quantile_student_t(
+        torch.tensor((1 + level) / 2, dtype=torch.float64),
+        df=count - 1,
+    )
+    margin = float(quantile) * se
     return PairedTInterval(
         count=count,
         mean=mean,

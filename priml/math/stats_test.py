@@ -8,11 +8,11 @@ import math
 import sys
 
 from torch import Tensor
-from wrapt import lazy_import
 
 import pytest
 import torch
 
+from priml.math.probability import quantile_student_t
 from priml.math.stats import (
     PairedTInterval,
     SlidingWindow,
@@ -1244,38 +1244,24 @@ def test_paired_bootstrap_rejects_invalid_arguments(
         )
 
 
-class FakeStudentT:
-    """Stand in for ``scipy.stats.t``: one fixed quantile; record what was asked."""
-
-    def __init__(self, quantile: float) -> None:
-        self.quantile = quantile
-        self.calls: list[tuple[float, int]] = []
-
-    def ppf(self, q: float, df: int) -> float:
-        """Record ``(q, df)`` and return the fixed quantile."""
-        self.calls.append((q, df))
-        return self.quantile
-
-
-@pytest.fixture
-def student_t(monkeypatch: pytest.MonkeyPatch) -> FakeStudentT:
-    """Replace only scipy's slow Student t quantile; the interval stays ours."""
-    fake = FakeStudentT(quantile=3.0)
-    monkeypatch.setattr("priml.math.stats.t", fake)
-    return fake
-
-
 def test_paired_t_interval_spans_the_t_quantile_times_the_standard_error(
-    student_t: FakeStudentT,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Mean 1 and sample sd 3 over nine pairs give a standard error of 3 / 3; the
-    # quantile 3 then puts the bounds 3 either side of the mean.
+    """Priml's own quantile: no scipy, which priml's base does not install."""
+    # A None entry fails any import of scipy.stats, as an uninstalled package would.
+    monkeypatch.setitem(sys.modules, "scipy.stats", None)
+    # Mean 1 and sample sd 3 over nine pairs give a standard error of 3 / 3.
     differences = [7.0, -5.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
     interval = paired_t_interval(differences, level=0.95, min_pairs=2)
-    assert interval == PairedTInterval(count=9, mean=1.0, bounds=(1.0 - 3.0, 1.0 + 3.0))
-    assert student_t.calls == [(0.975, 9 - 1)]
+    # scipy.stats.t.ppf(0.975, df=8).
+    quantile = 2.306004135033371
+    assert (interval.count, interval.mean) == (9, 1.0)
+    assert interval.bounds == pytest.approx((1.0 - quantile, 1.0 + quantile))
+    # In float64: a float32 quantile lands on other bits.
+    exact = float(quantile_student_t(torch.tensor(0.975, dtype=torch.float64), df=8))
+    assert interval.bounds == (1.0 - exact, 1.0 + exact)
     at_minimum = paired_t_interval(differences, level=0.95, min_pairs=9)
-    assert at_minimum.bounds == (1.0 - 3.0, 1.0 + 3.0)
+    assert at_minimum.bounds == interval.bounds
 
 
 def test_paired_t_interval_has_no_bounds_below_the_minimum_pair_count() -> None:
@@ -1286,7 +1272,6 @@ def test_paired_t_interval_has_no_bounds_below_the_minimum_pair_count() -> None:
     assert math.isnan(none.mean)
 
 
-@pytest.mark.usefixtures("student_t")
 def test_paired_t_interval_collapses_for_constant_differences() -> None:
     interval = paired_t_interval([0.125, 0.125], level=0.99, min_pairs=2)
     assert interval == PairedTInterval(count=2, mean=0.125, bounds=(0.125, 0.125))
@@ -1298,20 +1283,6 @@ def test_paired_t_interval_rejects_a_level_outside_the_open_unit_interval(
 ) -> None:
     with pytest.raises(ValueError, match=r"^Level must lie strictly between 0 and 1"):
         paired_t_interval([0.0, 1.0], level=level, min_pairs=2)
-
-
-def test_paired_t_interval_without_scipy_says_to_install_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A None entry fails the import as an uninstalled package would, and a fresh
-    # proxy imports again where the module's may already hold scipy's ``t``.
-    monkeypatch.setitem(sys.modules, "scipy.stats", None)
-    monkeypatch.setattr("priml.math.stats.t", lazy_import("scipy.stats", "t"))
-    with pytest.raises(
-        ImportError,
-        match=r"^paired_t_interval needs scipy; pip install scipy\.$",
-    ):
-        paired_t_interval([0.0, 1.0], level=0.95, min_pairs=2)
 
 
 def test_paired_binary_table_counts_each_outcome_pair() -> None:
