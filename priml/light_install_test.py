@@ -83,17 +83,14 @@ def _extra_import_names() -> frozenset[str]:
 
 def _project() -> _Project:
     """Return the public metadata's requirements and extras."""
-    # The monorepo keeps them in the export's pyproject delta; the exported package
-    # has the rendered pyproject.toml at its root instead.
-    for candidate in (
-        _CWD / ".export" / "pyproject.delta.toml",
-        _CWD.parent / "pyproject.toml",
-    ):
+    # The package's own file sits beside this module in the monorepo; the exported
+    # package has the rendered one at its root instead.
+    for candidate in (_CWD / "pyproject.toml", _CWD.parent / "pyproject.toml"):
         if candidate.is_file():
             return from_plain(tomllib.loads(candidate.read_text()), _Pyproject)[
                 "project"
             ]
-    raise FileNotFoundError("no pyproject.toml or pyproject.delta.toml found")
+    raise FileNotFoundError("no pyproject.toml found")
 
 
 def _requirement_import_names(requirements: Iterable[str]) -> set[str]:

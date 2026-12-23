@@ -21,17 +21,7 @@ conflicts = [[
     { package = "priml", extra = "cu130" },
     { package = "priml", extra = "cu132" },
     { package = "priml", extra = "cu134" },
-], [
-    { package = "priml", extra = "cpu" },
-    { package = "priml", extra = "cu126" },
-    { package = "priml", extra = "cu128" },
-    { package = "priml", extra = "cu130" },
-    { package = "priml", extra = "cu134" },
-    { package = "priml", group = "default-cuda" },
 ]]
-
-[manifest]
-overrides = [{ name = "pygame", marker = "sys_platform == 'never'" }]
 
 [[package]]
 name = "annotated-doc"
@@ -476,8 +466,8 @@ wheels = [
 
 [[package]]
 name = "codedoctor"
-version = "0.1.20.dev2+gaa5c2fd5f"
-source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#aa5c2fd5fe29c56d970975e7a7f04deaa2f6c9b3" }
+version = "0.1.20.dev3+g30de3dea9"
+source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#30de3dea96a95571352ad7f7525c8569e6ae786d" }
 dependencies = [
     { name = "pyyaml" },
     { name = "rignore" },
@@ -494,6 +484,7 @@ coverage = [
 mutation = [
     { name = "libcst" },
     { name = "mutmut" },
+    { name = "numpy" },
     { name = "pytest" },
     { name = "tomlkit" },
     { name = "wrapt" },
@@ -2629,7 +2620,6 @@ wheels = [
 [[package]]
 name = "priml"
 source = { editable = "." }
-default-groups = ["default-cuda", "dev"]
 dependencies = [
     { name = "configgle" },
     { name = "jaxtyping" },
@@ -2743,11 +2733,6 @@ debug = [
     { name = "ipython" },
     { name = "tqdm" },
 ]
-default-cuda = [
-    { name = "torch" },
-    { name = "torchao" },
-    { name = "torchvision" },
-]
 dev = [
     { name = "basedpyright" },
     { name = "codedoctor", extra = ["coverage", "mutation", "notebook"] },
@@ -2764,7 +2749,6 @@ dev = [
     { name = "rekursiv-ai-typings" },
     { name = "ruamel-yaml" },
     { name = "ruff" },
-    { name = "safetensors" },
     { name = "scipy-stubs" },
     { name = "tqdm" },
     { name = "triton", marker = "sys_platform == 'linux'" },
@@ -2790,14 +2774,10 @@ pre-commit = [
     { name = "rekursiv-ai-typings" },
     { name = "ruamel-yaml" },
     { name = "ruff" },
-    { name = "safetensors" },
     { name = "scipy-stubs" },
     { name = "triton", marker = "sys_platform == 'linux'" },
     { name = "ty" },
     { name = "typos" },
-]
-stubs = [
-    { name = "scipy-stubs" },
 ]
 test = [
     { name = "hypothesis" },
@@ -2813,7 +2793,7 @@ typecheck = [
     { name = "basedpyright" },
     { name = "pyrefly" },
     { name = "rekursiv-ai-typings" },
-    { name = "safetensors" },
+    { name = "scipy-stubs" },
     { name = "ty" },
 ]
 
@@ -2890,11 +2870,6 @@ debug = [
     { name = "ipython", specifier = ">=9.18.0" },
     { name = "tqdm", specifier = ">=4.70.1" },
 ]
-default-cuda = [
-    { name = "torch" },
-    { name = "torchao" },
-    { name = "torchvision" },
-]
 dev = [
     { name = "basedpyright", specifier = ">=1.40.2" },
     { name = "codedoctor", extras = ["coverage", "mutation", "notebook"], git = "https://github.com/rekursiv-ai/codedoctor?branch=main" },
@@ -2911,7 +2886,6 @@ dev = [
     { name = "rekursiv-ai-typings", git = "https://github.com/rekursiv-ai/typings?branch=main" },
     { name = "ruamel-yaml", specifier = ">=0.18.6" },
     { name = "ruff", specifier = ">=0.17.3" },
-    { name = "safetensors", specifier = ">=0.8.0" },
     { name = "scipy-stubs", specifier = ">=1.18.1.1" },
     { name = "tqdm", specifier = ">=4.70.1" },
     { name = "triton", marker = "sys_platform == 'linux'", specifier = ">=3.6.0" },
@@ -2937,13 +2911,11 @@ pre-commit = [
     { name = "rekursiv-ai-typings", git = "https://github.com/rekursiv-ai/typings?branch=main" },
     { name = "ruamel-yaml", specifier = ">=0.18.6" },
     { name = "ruff", specifier = ">=0.17.3" },
-    { name = "safetensors", specifier = ">=0.8.0" },
     { name = "scipy-stubs", specifier = ">=1.18.1.1" },
     { name = "triton", marker = "sys_platform == 'linux'", specifier = ">=3.6.0" },
     { name = "ty", specifier = ">=1.2.0" },
     { name = "typos", specifier = ">=1.53.0" },
 ]
-stubs = [{ name = "scipy-stubs", specifier = ">=1.18.1.1" }]
 test = [
     { name = "hypothesis", specifier = ">=6.170.14" },
     { name = "nodejs-wheel-binaries", specifier = ">=24.19.0" },
@@ -2958,7 +2930,7 @@ typecheck = [
     { name = "basedpyright", specifier = ">=1.40.2" },
     { name = "pyrefly", specifier = ">=1.4.0" },
     { name = "rekursiv-ai-typings", git = "https://github.com/rekursiv-ai/typings?branch=main" },
-    { name = "safetensors", specifier = ">=0.8.0" },
+    { name = "scipy-stubs", specifier = ">=1.18.1.1" },
     { name = "ty", specifier = ">=1.2.0" },
 ]
 
@@ -3644,8 +3616,8 @@ wheels = [
 
 [[package]]
 name = "rekursiv-ai-typings"
-version = "0.1.33.dev4+g0ae1dac2e"
-source = { git = "https://github.com/rekursiv-ai/typings?branch=main#0ae1dac2efcfa3cc51a6f058de9a237d217e4256" }
+version = "0.1.33.dev5+g07237ad26"
+source = { git = "https://github.com/rekursiv-ai/typings?branch=main#07237ad269c25b977ed23ff29c5c6e25a6c0fda9" }
 
 [[package]]
 name = "requests"
