@@ -61,6 +61,20 @@ def test_a_run_that_learns_is_reported_once_and_left_alone(
     _update(model, optimizer)
 
 
+def test_other_hooks_still_run_when_the_watch_ends() -> None:
+    model = nn.Linear(3, 4)
+    optimizer = _optimizer(model, lr=1e-2, updates=1)
+    calls: list[int] = []
+
+    def other(*args: object) -> None:
+        calls.append(len(args))
+
+    optimizer.register_step_post_hook(other)
+    for _ in range(2):
+        _update(model, optimizer)
+    assert len(calls) == 2
+
+
 def test_a_zero_rate_stops_the_run() -> None:
     model = nn.Linear(3, 4)
     optimizer = _optimizer(model, lr=0.0)

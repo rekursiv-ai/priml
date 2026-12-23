@@ -26,7 +26,7 @@ References:
 from __future__ import annotations
 
 from dataclasses import KW_ONLY, field
-from typing import Self, override
+from typing import TYPE_CHECKING, Self, override
 
 import math
 
@@ -38,6 +38,10 @@ import torch
 
 from priml.model.custom_types import DepthIndex, ShardStyle
 from priml.model.init import InitFn, call_init, kaiming_uniform
+
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 class LoraAdapter(nn.Module):
@@ -323,28 +327,40 @@ class LoraLinear(nn.Module):
             outputs.append(updated.to(result.dtype))
         return torch.cat(outputs, dim=-1).unflatten(-1, self.weight.shape[:-1])
 
-    def merged_weight(self) -> Tensor:
+    def merged_weight(
+        self,
+        *,
+        adapters: Sequence[LoraAdapter] | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> Tensor:
         """Return the weight with every adapter folded in, as PEFT's merge computes it.
 
         The weight itself is left as it is.
 
+        Args:
+          adapters: Trained updates to fold in for the layer's own, one a segment.
+          dtype: Of the result, the weight's own if None. The weight lies on the grid of
+            its dtype, so an update below half a step is lost in that one; to quantize
+            the sum, take it in float32.
+
         Returns:
           merged: ``weight + (lora_B @ lora_A) * alpha / rank`` per segment and
-            update, summed in the wider dtype and rounded once to the weight's, as PEFT's
+            update, summed in the wider dtype and rounded once to ``dtype``, as PEFT's
             in-place ``weight += delta`` rounds.
 
         """
         deltas = [update.delta() for update in self.frozen]
-        if self.adapters:
+        trained = self.adapters if adapters is None else adapters
+        if len(trained):
             deltas.append(
-                torch.cat(
-                    [adapter.lora_B @ adapter.lora_A for adapter in self.adapters],
-                ).mul(self.scaling),
+                torch.cat([adapter.lora_B @ adapter.lora_A for adapter in trained]).mul(
+                    self.scaling,
+                ),
             )
         merged = self.weight
         for delta in deltas:
             merged = merged + delta.view_as(self.weight)
-        return merged.to(self.weight.dtype)
+        return merged.to(dtype or self.weight.dtype)
 
 
 def cast_base[ModuleT: nn.Module](

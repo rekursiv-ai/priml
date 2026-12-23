@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Final, override
 from unittest.mock import Mock
 
 from torch import Tensor, nn
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import pytest
 import torch
@@ -20,6 +21,8 @@ from priml.testing.golden import assert_text_golden
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from priml.model.custom_types import DepthIndex, LayerCache
 
 
@@ -173,6 +176,58 @@ def test_kv_cache_exact_fill_does_not_clone_retained_prefix(
     )
 
 
+@pytest.mark.parametrize("spare", [0, 1])
+def test_kv_cache_update_that_evicts_nothing_copies_its_input_once(spare: int) -> None:
+    made: list[int] = []
+
+    class Record(TorchDispatchMode):
+        """Keep the bytes of every tensor with storage of its own."""
+
+        @override
+        def __torch_dispatch__(
+            self,
+            func: Callable[..., object],
+            types: object,
+            args: tuple[object, ...] = (),
+            kwargs: dict[str, object] | None = None,
+        ) -> object:
+            del types
+            result = func(*args, **(kwargs or {}))
+            if (
+                isinstance(result, Tensor)
+                and result.untyped_storage().data_ptr() not in known
+            ):
+                made.append(result.nbytes)
+            return result
+
+    cache = KVCache.alloc(batch=2, num_heads=3, max_seq=6 + spare, channels_head=5)
+    k, v = (weyl_randn(2, 3, 4, 5, salt=salt) for salt in range(2))
+    cache.update(k[..., :2, :], v[..., :2, :])
+    known = {t.untyped_storage().data_ptr() for t in (cache.k, cache.v, k, v)}
+    with Record():
+        got = cache.update(k, v)
+    assert not made
+    for kept, new in zip(got, (k, v), strict=True):
+        assert torch.equal(kept, torch.cat([new[..., :2, :], new], dim=-2))
+
+
+def test_kv_cache_update_that_evicts_one_position_may_read_the_cache() -> None:
+    cache = KVCache.alloc(batch=2, num_heads=4, max_seq=5, channels_head=6)
+    cache.update(_ramp(range(4)), -_ramp(range(4)))
+    k, v = cache.update(cache.k[..., :2, :], cache.v[..., :2, :])
+    expected = torch.tensor([1.0, 2.0, 3.0, 0.0, 1.0])
+    assert torch.equal(k[0, 0, :, 0], expected)
+    assert torch.equal(v[0, 0, :, 0], -expected)
+
+
+def test_kv_cache_update_broadcasts_one_batch_to_all() -> None:
+    cache = KVCache.alloc(batch=2, num_heads=4, max_seq=5, channels_head=6)
+    one = _ramp(range(3))
+    k, v = cache.update(one[:1], -one[:1])
+    assert torch.equal(k, one)
+    assert torch.equal(v, -one)
+
+
 def test_kv_cache_update_of_a_view_of_the_cache_matches_an_independent_copy() -> None:
     cache = KVCache.alloc(batch=2, num_heads=4, max_seq=5, channels_head=6)
     control = KVCache.alloc(batch=2, num_heads=4, max_seq=5, channels_head=6)
@@ -237,9 +292,10 @@ def test_kv_cache_fifo_rolling():
 
 
 def test_kv_cache_update_rejects_values_of_another_length() -> None:
-    cache = KVCache.alloc(batch=2, num_heads=3, max_seq=9, channels_head=4)
-    with pytest.raises(ValueError, match="keys and values"):
-        cache.update(torch.ones(2, 3, 5, 4), torch.ones(2, 3, 6, 4))
+    cache = KVCache.alloc(batch=(2, 7), num_heads=3, max_seq=9, channels_head=4)
+    message = "Got 5 keys and 6 values; keys and values pair up one per token."
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        cache.update(torch.ones(2, 7, 3, 5, 4), torch.ones(2, 7, 3, 6, 4))
     assert cache.length == cache.seen == 0
 
 
