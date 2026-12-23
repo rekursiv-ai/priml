@@ -458,12 +458,6 @@ def test_degenerate_probability_gradients_are_finite_and_zero(
             assert torch.equal(value, torch.zeros_like(value))
 
 
-def test_quantile_student_t_bisects_exact_cdf_ties_to_the_same_bits() -> None:
-    """A midpoint whose CDF equals the target exactly keeps the same bracket side."""
-    result = quantile_student_t(torch.tensor(0.001, dtype=torch.float64), df=1)
-    assert torch.equal(result, torch.tensor(-318.30883898551906, dtype=torch.float64))
-
-
 def test_quantile_truncated_normal_out_of_domain_is_nan():
     p = torch.tensor([-0.1, 0.5, 2.0, math.nan])
     result = quantile_truncated_normal(p, low=-2.0, high=2.0)
@@ -501,6 +495,15 @@ def test_quantile_truncated_normal_sanitizes_out_of_domain_gradient() -> None:
         (0.975, 30, 2.0422724563012378),
         (0.99995, 30, 4.482417175409786),
         (0.99995, 1000, 3.9063437367014084),
+        (0.501, 1000, 0.0025072576394709746),
+        (0.75, 1000, 0.6747351646070094),
+        (0.501, 100_000, 0.0025066371661962225),
+        (0.75, 100_000, 0.6744922035532922),
+        (0.975, 100_000, 1.9599877075346093),
+        (0.99995, 100_000, 3.8907488453857835),
+        (0.9999999, 1, 3183098.863513245),
+        (0.9999999, 5, 39.34181962105261),
+        (0.6, 7, 0.2631668613520228),
     ],
 )
 def test_quantile_student_t_is_within_its_stated_bound_in_both_tails(
@@ -508,15 +511,28 @@ def test_quantile_student_t_is_within_its_stated_bound_in_both_tails(
     df: int,
     quantile: float,
 ) -> None:
-    """3e-12 relative, the bound its docstring states."""
+    """The bound its docstring states: 1e-14 relative to 1,000 df, 5e-13 beyond."""
     got = quantile_student_t(torch.tensor([p, 1 - p], dtype=torch.float64), df=df)
     expected = torch.tensor([quantile, -quantile], dtype=torch.float64)
-    torch.testing.assert_close(got, expected, rtol=3e-12, atol=0)
+    rtol = 1e-14 if df <= 1_000 else 5e-13
+    torch.testing.assert_close(got, expected, rtol=rtol, atol=0)
 
 
 def test_quantile_student_t_is_zero_at_the_median() -> None:
     median = quantile_student_t(torch.tensor(0.5, dtype=torch.float64), df=3)
     assert torch.equal(median, torch.zeros((), dtype=torch.float64))
+
+
+def test_quantile_student_t_solves_in_float64_and_returns_the_input_dtype() -> None:
+    p = torch.tensor(0.975)
+    got = quantile_student_t(p, df=8)
+    assert got.dtype == torch.float32
+    assert torch.equal(got, quantile_student_t(p.double(), df=8).float())
+
+
+def test_quantile_student_t_is_infinite_at_the_bounds() -> None:
+    got = quantile_student_t(torch.tensor([0.0, 1.0], dtype=torch.float64), df=3)
+    assert got.tolist() == [-math.inf, math.inf]
 
 
 def test_quantile_student_t_rejects_zero_degrees_of_freedom() -> None:
