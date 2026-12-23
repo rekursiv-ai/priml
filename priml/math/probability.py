@@ -470,16 +470,9 @@ def quantile_student_t(p: Tensorable, *, df: int) -> Tensor:
     """Quantile function of Student's t-distribution with integer degrees of freedom.
 
     Solves for ``|t|`` on whichever side of it is the smaller probability: the
-    upper tail ``I_z(df / 2, 1 / 2) / 2`` with ``z = df / (df + t**2)``, or the
-    mass between 0 and ``|t|``, ``I_{1 - z}(1 / 2, df / 2) / 2``. Each side's
-    target is exact in float64, and each incomplete beta is its continued
-    fraction where that converges, so no small probability is a difference.
-    Newton steps in ``log |t|`` converge monotonically from a start the root
-    bounds; a last step in ``|t|`` sets the final bits. Measured against
-    50-digit mpmath for ``p`` from 1e-7 to 1 - 1e-7, float64 results are within
-    1e-14 relative for ``df`` up to 1,000 and 5e-13 up to 100,000, where the
-    fraction's variable nears 1 and its partial quotients cancel. ``p``
-    computes in at least float64 and returns in its own dtype.
+    upper tail, or the mass between 0 and ``|t|``. Neither is formed by
+    subtraction, so neither loses digits. Newton steps in ``log |t|`` converge
+    monotonically from a start the root bounds. Computes in ``p``'s dtype.
 
     Args:
       p: Cumulative probability in (0, 1).
@@ -494,13 +487,19 @@ def quantile_student_t(p: Tensorable, *, df: int) -> Tensor:
     References:
       https://personal.math.ubc.ca/~cbm/aands/page_948.htm
         Abramowitz and Stegun (1964), 26.7.1 and 26.5.27.
-      https://numerical.recipes/book.html
-        Press et al. (2007), Numerical Recipes, 6.4: ``betacf`` by modified Lentz.
+      https://www.netlib.org/cephes/
+        Moshier, Cephes ``incbet.c``: ``incbd``, the continued fraction in
+        ``x / (1 - x)``.
 
     Derivation:
-      With ``n = df``, ``P(T > x) = I_z(n/2, 1/2) / 2`` for ``x > 0``. The
-      tail is at most ``C x**-n``, ``C = c n**((n+1)/2) / n`` with ``c`` the
-      density's constant, so ``x0 = (C / q)**(1 / n)`` lies above the root;
+      With ``n = df``, ``r = x**2 / n``, density ``f``, and ``F(a, b, v)`` the
+      fraction in ``I_{v/(1+v)}(a, b)``, for ``x > 0``
+
+          P(T > x)     = f(x) (1 + r) F(n/2, 1/2, 1/r) / x,
+          P(0 < T < x) = f(x) (1 + r) F(1/2, n/2, r) x.
+
+      The tail is at most ``C x**-n``, ``C = c n**((n+1)/2) / n`` with ``c``
+      the density's constant, so ``x0 = (C / q)**(1 / n)`` lies above the root;
       ``log P(T > e**u)`` is concave in ``u``, so Newton from above descends
       onto it. The mass below, ``P(0 < T < x)``, is at most ``c x``, so
       ``a / c`` lies below its root, and ``log`` of that mass is concave too.
@@ -509,40 +508,36 @@ def quantile_student_t(p: Tensorable, *, df: int) -> Tensor:
     if df < 1:
         raise ValueError(f"df must be at least 1; got {df}.")
     p = convert_to_tensor(p)
-    wide = p.to(torch.promote_types(p.dtype, torch.float64))
     # Each is exact for p in [1/4, 1] or its mirror (Sterbenz).
-    tail = torch.minimum(wide, 1 - wide)
+    tail = torch.minimum(p, 1 - p)
     on_tail = tail < 0.25
-    target = torch.where(on_tail, tail, (wide - 0.5).abs())
-    # The median and the bounds have no positive root; they are set at the end.
-    solved = torch.where(target > 0, target, 0.25)
+    target = torch.where(on_tail, tail, (p - 0.5).abs())
     n = float(df)
-    log_density = float(
-        -log_gamma_difference(
-            torch.tensor(0.5, dtype=torch.float64),
-            torch.tensor(n / 2, dtype=torch.float64),
-        ),
-    ) - 0.5 * math.log(n * math.pi)
-    u = torch.where(
+    half, half_n = torch.tensor([0.5, n / 2], dtype=torch.float64)
+    log_gamma_ratio = -float(log_gamma_difference(half, half_n))
+    log_c = log_gamma_ratio - 0.5 * math.log(n * math.pi)
+    x = torch.where(
         on_tail,
-        (log_density + 0.5 * (n - 1) * math.log(n) - solved.log()) / n,
-        solved.log() - log_density,
+        math.exp((log_c + 0.5 * (n - 1) * math.log(n)) / n) * tail ** (-1 / n),
+        math.exp(-log_c) * target,
     )
-    # Newton squares the error, so a step below 2**-30 leaves only rounding; a NaN
-    # step never reads as above it, so it stops too.
-    while True:
-        log_mass, log_pdf = _student_t_side(
-            u.exp(),
-            on_tail,
-            n=n,
-            log_density=log_density,
-        )
-        step = (log_mass - solved.log()) * torch.exp(log_mass - u - log_pdf)
-        u = u + torch.where(on_tail, step, -step)
-        if not bool((step.abs() >= 2.0**-30).any()):
-            break
-    x = torch.where(target > 0, u.exp(), torch.where(on_tail, math.inf, 0.0))
-    return (torch.sign(wide - 0.5) * x).to(p.dtype)
+    a = torch.where(on_tail, n / 2, 0.5).to(p.dtype)
+    b = torch.where(on_tail, 0.5, n / 2).to(p.dtype)
+    moving = torch.ones_like(p, dtype=torch.bool)
+    while bool(moving.any()):
+        r = x * x / n
+        v = torch.where(on_tail, 1 / r, r)
+        fraction = (1 + r) * _beta_fraction(a, b=b, v=v)
+        log_density = log_c - (n + 1) / 2 * r.log1p()
+        log_mass = log_density + fraction.log() + torch.where(on_tail, -1, 1) * x.log()
+        slope = torch.where(on_tail, -x * x, 1) / fraction
+        # NaN where the start is already the root: the median, the bounds, and a tail
+        # so far out that x**2 overflows.
+        step = ((target.log() - log_mass) / slope).nan_to_num(nan=0.0)
+        x = x * step.exp()
+        # Newton squares the error, so what a step this small leaves is rounding.
+        moving = moving & (step.abs() > 1024 * torch.finfo(p.dtype).eps)
+    return torch.copysign(x, p - 0.5)
 
 
 def pdf_logit_distribution(x: Tensorable, base_pdf: TensorableFn) -> Tensor:
@@ -1118,66 +1113,28 @@ def _normal_cdf_difference(a: Tensorable, b: Tensorable) -> Tensor:
     return ndtr(hi) - ndtr(lo)
 
 
-# ``z = n / (n + x**2)`` and ``1 - z`` are formed apart, so neither is a difference.
-def _student_t_side(
-    x: Tensor,
-    on_tail: Tensor,
-    *,
-    n: float,
-    log_density: float,
-) -> tuple[Tensor, Tensor]:
-    """Return the log of ``P(T > x)`` where ``on_tail``, else of ``P(0 < T < x)``, and the log density at ``x``."""
-    square = x * x
-    log_z = -torch.log1p(square / n)
-    log_rest = 2 * x.log() - torch.log(n + square)
-    # The continued fraction of I_v(a, b) converges for v < (a + 1) / (a + b + 2).
-    upper = log_z.exp() < (n / 2 + 1) / (n / 2 + 2.5)
-    halves, wide = torch.full_like(x, 0.5), torch.full_like(x, n / 2)
-    log_half = math.log(0.5) + _log_regularized_beta(
-        a=torch.where(upper, wide, halves),
-        b=torch.where(upper, halves, wide),
-        log_v=torch.where(upper, log_z, log_rest),
-        log_rest=torch.where(upper, log_rest, log_z),
-    )
-    log_mass = torch.where(upper == on_tail, log_half, torch.log(0.5 - log_half.exp()))
-    return log_mass, log_density - (n + 1) / 2 * torch.log1p(square / n)
-
-
-# Cephes' second fraction, in ``v / (1 - v)``: its partial quotients never cancel near
-# ``v = 1``, where the first fraction's lost 1e-11 at 100,000 df. The convergents are
-# rescaled by 2**52 to stay in range.
-def _log_regularized_beta(
-    *,
-    a: Tensor,
-    b: Tensor,
-    log_v: Tensor,
-    log_rest: Tensor,
-) -> Tensor:
-    """Return ``log I_v(a, b)`` by its continued fraction, from ``log v``, ``log(1-v)``."""
-    ratio = torch.exp(log_v - log_rest)
-    p_last, q_last = torch.zeros_like(ratio), torch.ones_like(ratio)
-    p, q = torch.ones_like(ratio), torch.ones_like(ratio)
-    value = torch.ones_like(ratio)
+# Cephes' fraction in ``v = z / (1 - z)``, whose partial quotients never cancel near
+# ``z = 1``. Settled entries still jitter by a rounding error, so waiting for a whole
+# batch to be still at one ``m`` can wait forever; each entry settles once.
+def _beta_fraction(a: Tensor, *, b: Tensor, v: Tensor) -> Tensor:
+    """Return ``F`` in ``I_z(a, b) = z**a (1 - z)**(b - 1) F / (a B(a, b))``."""
+    value, one = torch.ones_like(v), torch.ones_like(v)
+    p_last, q_last = torch.zeros_like(v), one
+    moving = torch.ones_like(v, dtype=torch.bool)
     for m in itertools.count():
+        p, q = value, one
         for term in (
-            -ratio * (a + m) * (b - 1 - m) / ((a + 2 * m) * (a + 2 * m + 1)),
-            ratio * (m + 1) * (a + b + m) / ((a + 2 * m + 1) * (a + 2 * m + 2)),
+            -v * (a + m) * (b - 1 - m) / ((a + 2 * m) * (a + 2 * m + 1)),
+            v * (m + 1) * (a + b + m) / ((a + 2 * m + 1) * (a + 2 * m + 2)),
         ):
             p, p_last = p + p_last * term, p
             q, q_last = q + q_last * term, q
-        estimate = p / q
-        moving = ((estimate - value) / estimate).abs() > torch.finfo(ratio.dtype).eps
-        value = estimate
+        # Dividing by q keeps the convergents in range.
+        last, value, p_last, q_last = value, p / q, p_last / q, q_last / q
+        moving = moving & ((value / last - 1).abs() > torch.finfo(v.dtype).eps)
         if not bool(moving.any()):
             break
-        size = p.abs() + q.abs()
-        scale = torch.where(
-            size > 2**52,
-            2**-52,
-            torch.where(size < 2**-52, 2**52, 1.0),
-        )
-        p, p_last, q, q_last = p * scale, p_last * scale, q * scale, q_last * scale
-    return a * log_v + (b - 1) * log_rest - lbeta(a, b) - a.log() + value.log()
+    return value
 
 
 # ROCm calls its GPUs ``cuda`` too; the kernel's libdevice and PTX are NVIDIA's.
