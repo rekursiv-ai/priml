@@ -23,12 +23,14 @@ import torch
 
 from priml.cost import MixedDeviceError
 from priml.testing.devices import (
+    CudaMemory,
     DeviceOnly,
     OnCuda,
     RealKernel,
     Unchecked,
     UncheckedPlacementError,
     assert_placed_on_accelerator,
+    cpu_cuda_memory,
     fake_accelerator,
     saved_locations,
 )
@@ -700,6 +702,29 @@ def test_the_gpu_saved_fixture_is_minted_on_a_gpu(regenerate_b4b: bool) -> None:
         torch.save({"weight": torch.arange(6.0, device="cuda").view(2, 3)}, GPU_SAVED)
 
     assert saved_locations(GPU_SAVED) == {"cuda:0"}
+
+
+def test_cuda_memory_calls_answer_from_the_asked_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host, meta = torch.device("cpu"), torch.device("meta")
+    memory = cpu_cuda_memory(
+        monkeypatch,
+        {
+            host: CudaMemory(free=2, total=3, peak=5, current=7),
+            meta: CudaMemory(free=11, total=13),
+        },
+    )
+    assert torch.cuda.mem_get_info(meta) == (11, 13)
+    assert torch.cuda.mem_get_info(host) == (2, 3)
+    assert torch.cuda.memory_stats(host) == {
+        "allocated_bytes.all.peak": 5,
+        "allocated_bytes.all.current": 7,
+    }
+    torch.cuda.reset_peak_memory_stats(meta)
+    torch.cuda.reset_peak_memory_stats(host)
+    assert memory.reset == [meta, host]
+    assert CudaMemory() == CudaMemory(free=0, total=0, peak=0, current=0)
 
 
 def test_saved_locations_names_each_storages_device_on_any_host(tmp_path: Path) -> None:

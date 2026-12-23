@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 else:
     from wrapt import lazy_import
 
-    # Sagent is an optional extra of the export; only exp002 needs it.
+    # Sagent comes from the export's longmemeval extra; only exp002 needs it.
     chat = lazy_import("priml.baselines.longmemeval.chat")
 
 

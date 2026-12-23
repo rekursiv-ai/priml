@@ -18,7 +18,7 @@ relabeled, so every recipe is scored on the same grids. The build is
 deterministic -- no randomness at all -- so the same source bytes produce
 byte-identical arrays. Idempotent: a split already built from the same source
 is left alone; one built differently is refused rather than silently reused.
-The source CSVs are fetched through the Hugging Face cache (``priml[hub]``).
+The source CSVs are fetched through the Hugging Face cache (``priml[huggingface]``).
 
 Examples:
   prepare_data.py

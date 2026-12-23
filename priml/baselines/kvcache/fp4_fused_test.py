@@ -35,10 +35,10 @@ from priml.baselines.kvcache.fp4_fused import (
 from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.gated_attention import GatedAttention
+from priml.model.attention.gated_delta_net import GatedDeltaNet
 from priml.model.attention.kvcache import KVCache
 from priml.model.attention.mla import MultiHeadLatentAttention
 from priml.model.attention.multi_stream import MultiStreamAttention
-from priml.model.attention.qwen3_5_delta import Qwen35GatedDeltaNet
 from priml.model.attention.rope import RoPE
 from priml.model.transformer.block import TransformerBlock
 from priml.testing.golden import assert_tensor_golden
@@ -292,7 +292,7 @@ def test_fused_allocator_rejects_unsupported_attention_before_allocation(
     cfg: (
         GatedAttention.Config
         | MultiStreamAttention.Config
-        | Qwen35GatedDeltaNet.Config
+        | GatedDeltaNet.Config
         | MultiHeadLatentAttention.Config
     )
     if family == "gated":
@@ -308,7 +308,7 @@ def test_fused_allocator_rejects_unsupported_attention_before_allocation(
         multistream.channels_head = 16
         cfg = multistream
     elif family == "delta":
-        delta = Qwen35GatedDeltaNet.Config()
+        delta = GatedDeltaNet.Config()
         delta.num_heads_k = 2
         delta.num_heads_v = 4
         delta.channels_k_head = 3

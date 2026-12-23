@@ -5,8 +5,10 @@ from unittest.mock import Mock
 
 import functools
 import math
+import sys
 
 from torch import Tensor
+from wrapt import lazy_import
 
 import pytest
 import torch
@@ -1296,6 +1298,20 @@ def test_paired_t_interval_rejects_a_level_outside_the_open_unit_interval(
 ) -> None:
     with pytest.raises(ValueError, match=r"^Level must lie strictly between 0 and 1"):
         paired_t_interval([0.0, 1.0], level=level, min_pairs=2)
+
+
+def test_paired_t_interval_without_scipy_says_to_install_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A None entry fails the import as an uninstalled package would, and a fresh
+    # proxy imports again where the module's may already hold scipy's ``t``.
+    monkeypatch.setitem(sys.modules, "scipy.stats", None)
+    monkeypatch.setattr("priml.math.stats.t", lazy_import("scipy.stats", "t"))
+    with pytest.raises(
+        ImportError,
+        match=r"^paired_t_interval needs scipy; pip install scipy\.$",
+    ):
+        paired_t_interval([0.0, 1.0], level=0.95, min_pairs=2)
 
 
 def test_paired_binary_table_counts_each_outcome_pair() -> None:

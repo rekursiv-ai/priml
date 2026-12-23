@@ -796,6 +796,8 @@ def gumbel_max(
     With no ``generator`` on an NVIDIA GPU, a Triton kernel draws hashed noise in
     one pass (``gumbel_kernel``), keyed from torch's default generator. Otherwise
     torch draws the noise, so a seeded generator repeats its draws bit for bit.
+    Either way the logits are divided in at least float32: a bfloat16 quotient
+    would round neighbouring logits into ties.
 
     Args:
       logits: Scores ``[..., V]``; ``-inf`` entries are never chosen.
@@ -988,6 +990,53 @@ def lbeta(x: Tensorable, y: Tensorable) -> Tensor:
     # Both small.
     small = torch.lgamma(x) + torch.lgamma(y) - torch.lgamma(x + y)
     return torch.where(x >= 8, two_large, torch.where(y >= 8, one_large, small))
+
+
+def mask_top_k(logits: Tensorable, k: int) -> Tensor:
+    """Return which entries are among the ``k`` largest of their row.
+
+    Args:
+      logits: Scores ``[..., V]``.
+      k: Entries kept per row; 0, or more than ``V``, keeps all.
+
+    Returns:
+      keep: Boolean ``[..., V]``; ties with the ``k``-th largest are kept.
+
+    """
+    logits = convert_to_tensor(logits)
+    if k <= 0:
+        return torch.ones_like(logits, dtype=torch.bool)
+    kth = logits.topk(min(k, logits.shape[-1])).values[..., -1:]
+    return logits >= kth
+
+
+def mask_top_p(logits: Tensorable, p: float) -> Tensor:
+    """Return which entries are in their row's nucleus of softmax mass ``p``.
+
+    The nucleus is the fewest likeliest entries whose mass reaches ``p``. An entry
+    is kept while the mass of the entries likelier than it is at most ``p``
+    (Hugging Face's convention), so the one that crosses ``p`` stays.
+
+    Args:
+      logits: Scores ``[..., V]``; ``-inf`` entries have no mass.
+      p: Nucleus mass in ``(0, 1]``; 1 keeps all.
+
+    Returns:
+      keep: Boolean ``[..., V]``.
+
+    References:
+      https://arxiv.org/abs/1904.09751
+        Holtzman et al. 2019, "The Curious Case of Neural Text Degeneration".
+
+    """
+    logits = convert_to_tensor(logits)
+    # A float32 running mass can pass 1 before the last entries, which would drop them.
+    if p >= 1:
+        return torch.ones_like(logits, dtype=torch.bool)
+    ranked, order = logits.sort(descending=True)
+    probs = ranked.softmax(dim=-1)
+    kept = probs.cumsum(dim=-1) - probs <= p
+    return torch.empty_like(kept).scatter(-1, order, kept)
 
 
 def _weyl_unit(offset: int, count: int) -> Tensor:

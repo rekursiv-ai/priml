@@ -1,4 +1,4 @@
-# Install after the frozen project environment with its hub extra.
+# Install after the frozen project environment with its huggingface extra.
 # Only these four packages sit outside the project lock.
 
 chronos-forecasting==2.3.2 \

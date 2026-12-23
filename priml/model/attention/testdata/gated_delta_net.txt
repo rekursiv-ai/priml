@@ -6,7 +6,7 @@ GatedDeltaNet.Config(
         channels_k_head=8,
         channels_v_head=8,
         conv_kernel_size=4,
-        norm=CenteredRMSNorm.Config(channels_in=8, channels_out=8, eps=1e-06),
+        norm=CenteredRMSNormGated.Config(channels_in=8, channels_out=8, eps=1e-06),
         proj_qkv=None,
         proj_z=None,
         proj_b=None,
@@ -14,6 +14,7 @@ GatedDeltaNet.Config(
         proj_out=None,
         init_weight=priml.model.init.kaiming_uniform,
         init_conv_weight=priml.model.init.kaiming_uniform,
-        init_decay=priml.model.attention.gated_delta_net._init_decay,
+        init_decay=functools.partial(priml.model.init.log_uniform, low=0.0, high=16.0),
+        delta_rule=priml.model.attention.gated_delta_net.fla_delta_rule,
         depth_index=()
     )

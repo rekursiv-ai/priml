@@ -19,6 +19,12 @@ from priml.model.attention.gated_attention import (
 )
 from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.model.attention.kvcache import KVCache
+from priml.model.attention.paged_kvcache import (
+    PagedDeltaState,
+    PagedKVCache,
+    PageSlots,
+    alloc_paged_layer_cache,
+)
 from priml.model.attention.rope import RoPE, RoPEMixed
 from priml.model.linear import Linear
 from priml.model.lora import LoraLinear
@@ -27,7 +33,7 @@ from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
-    from priml.model.custom_types import AttentionKernel
+    from priml.model.custom_types import AttentionKernel, DepthIndex
 
 
 def test_gated_attention_cache_continuation() -> None:
@@ -47,6 +53,87 @@ def test_gated_attention_cache_continuation() -> None:
         suffix = model.forward(x[:, 3:], cache={model.depth_index: cache})
     torch.testing.assert_close(torch.cat([prefix, suffix], dim=1), expected)
     assert cache.seen == 5
+
+
+@pytest.mark.parametrize("window", [-1, 2])
+@pytest.mark.parametrize("rope", [False, True])
+def test_gated_attention_over_pages_matches_a_dense_cache(
+    *,
+    rope: bool,
+    window: int,
+) -> None:
+    """Two rows of 3 and 5 tokens prefill over scattered pages, then decode one each."""
+    dense, paged = _paged_twin(rope=rope)
+    lengths = (3, 5)
+    prompts = [torch.randn(length + 1, 8)[None] for length in lengths]
+    expected: list[Tensor] = []
+    with torch.no_grad():
+        for prompt in prompts:
+            cache = {dense.depth_index: dense.alloc_kv_cache(batch=1, max_seq=6)}
+            prefill = dense(prompt[:, :-1], cache=cache, window=window)
+            last = dense(prompt[:, -1:], cache=cache, window=window)
+            expected.append(torch.cat([prefill, last], 1))
+    slots = PageSlots(mapping=torch.empty(0, dtype=torch.long))
+    pool = alloc_paged_layer_cache(
+        nn.ModuleList([paged]),
+        num_pages=7,
+        page_size=2,
+        slots=slots,
+    )
+    with torch.no_grad():
+        prefill = _paged_step(
+            paged,
+            pool=pool,
+            slots=slots,
+            spans=[range(length) for length in lengths],
+            tokens=torch.cat([prompt[0, :-1] for prompt in prompts]),
+            window=window,
+        )
+        decode = _paged_step(
+            paged,
+            pool=pool,
+            slots=slots,
+            spans=[range(length, length + 1) for length in lengths],
+            tokens=torch.cat([prompt[0, -1:] for prompt in prompts]),
+            window=window,
+        )
+    first, second = prefill.split(lengths)
+    torch.testing.assert_close(torch.cat([first, decode[:1]]), expected[0][0])
+    torch.testing.assert_close(torch.cat([second, decode[1:]]), expected[1][0])
+
+
+def test_gated_attention_over_pages_refuses_a_mask() -> None:
+    """The paged kernel masks causally itself; a mask it cannot apply is refused."""
+    _, paged = _paged_twin(rope=False)
+    slots = PageSlots(mapping=torch.empty(0, dtype=torch.long))
+    pool = alloc_paged_layer_cache(
+        nn.ModuleList([paged]),
+        num_pages=7,
+        page_size=2,
+        slots=slots,
+    )
+    with pytest.raises(ValueError, match="mask"):
+        _paged_step(
+            paged,
+            pool=pool,
+            slots=slots,
+            spans=[range(3), range(4)],
+            tokens=torch.randn(7, 8),
+            attn_mask=torch.zeros(7, 6),
+        )
+
+
+def test_gated_attention_over_pages_needs_positions_to_rotate() -> None:
+    """A page pool shared by every sequence cannot count positions."""
+    _, paged = _paged_twin(rope=True)
+    pool = alloc_paged_layer_cache(
+        nn.ModuleList([paged]),
+        num_pages=3,
+        page_size=2,
+        slots=PageSlots(mapping=torch.tensor([2, 3])),
+    )
+    with pytest.raises(ValueError, match="pass positions"):
+        paged(torch.randn(2, 8), cache=pool)
 
 
 def test_gated_attention_parameters_receive_gradients() -> None:
@@ -124,15 +211,6 @@ def test_gated_attention_builds_each_projection_from_its_config() -> None:
     assert model.depth_index == ((1, 3),)
     for projection in (model.proj_q, model.proj_k, model.proj_v, model.proj_out):
         assert projection.bias is not None
-
-
-def _slotted_attention() -> GatedAttention.Config:
-    config = GatedAttention.Config()
-    config.channels_in = 8
-    config.num_heads = 2
-    config.num_heads_kv = 1
-    config.channels_head = 4
-    return config
 
 
 def test_gated_attention_default_slots_build_todays_projections_bit_for_bit() -> None:
@@ -312,20 +390,6 @@ def test_gated_attention_accepts_axis_last_text_positions() -> None:
     actual = model(x, positions=torch.tensor([[[0], [1], [2]], [[0], [1], [2]]]))
 
     assert torch.equal(actual, expected)
-
-
-class _SpyKernel(nn.Module):
-    """Wrap a kernel and record the kwargs it last received."""
-
-    def __init__(self, inner: AttentionKernel) -> None:
-        super().__init__()
-        self.inner = inner
-        self.received: dict[str, object] = {}
-
-    @override
-    def forward(self, q: Tensor, k: Tensor, v: Tensor, **kwargs: object) -> Tensor:
-        self.received = kwargs
-        return self.inner(q, k, v, **kwargs)
 
 
 def test_gated_attention_window_restricts_attention() -> None:
@@ -838,6 +902,80 @@ def _step_after_cache(module: nn.Module, x: Tensor, *, context_len: int) -> Tens
     state = module.alloc_kv_cache(batch=x.shape[0], max_seq=context_len + x.shape[-2])
     state.length = state.seen = context_len
     return module(x, cache={module.depth_index: state})
+
+
+def _paged_twin(*, rope: bool) -> tuple[GatedAttention, GatedAttention]:
+    """Return a gated attention with a dense kernel and its twin with a paged one."""
+    config = GatedAttention.Config()
+    config.channels_in = 8
+    config.num_heads = 4
+    config.num_heads_kv = 2
+    config.channels_head = 6
+    config.depth_index = ((0, 2),)
+    if rope:
+        config.rope = RoPE.Config(2)
+    torch.manual_seed(0)
+    dense = config.make().eval()
+    config.attn_kernel = Sdpa.Config()
+    paged = config.make().eval()
+    paged.load_state_dict(dense.state_dict())
+    return dense, paged
+
+
+def _paged_step(
+    paged: GatedAttention,
+    *,
+    pool: dict[DepthIndex, PagedKVCache | PagedDeltaState],
+    slots: PageSlots,
+    spans: list[range],
+    tokens: Tensor,
+    window: int = -1,
+    attn_mask: Tensor | None = None,
+) -> Tensor:
+    """Run one packed step of ``spans`` over pages 5, 1, 0 and 2, 6, 4 of size 2."""
+    page_table = torch.tensor([[5, 1, 0], [2, 6, 4]], dtype=torch.int32)
+    slots.mapping = torch.tensor(
+        [
+            int(page_table[row, p // 2]) * 2 + p % 2
+            for row, span in enumerate(spans)
+            for p in span
+        ],
+    )
+    lengths = torch.tensor([len(span) for span in spans])
+    return paged(
+        tokens,
+        cache=pool,
+        positions=torch.tensor([p for span in spans for p in span]),
+        cu_seqlens=torch.cat([torch.zeros(1), lengths.cumsum(0)]).to(torch.int32),
+        seqused_k=torch.tensor([span.stop for span in spans], dtype=torch.int32),
+        page_table=page_table,
+        max_seqlen_q=max(len(span) for span in spans),
+        window=window,
+        attn_mask=attn_mask,
+    )
+
+
+def _slotted_attention() -> GatedAttention.Config:
+    config = GatedAttention.Config()
+    config.channels_in = 8
+    config.num_heads = 2
+    config.num_heads_kv = 1
+    config.channels_head = 4
+    return config
+
+
+class _SpyKernel(nn.Module):
+    """Wrap a kernel and record the kwargs it last received."""
+
+    def __init__(self, inner: AttentionKernel) -> None:
+        super().__init__()
+        self.inner = inner
+        self.received: dict[str, object] = {}
+
+    @override
+    def forward(self, q: Tensor, k: Tensor, v: Tensor, **kwargs: object) -> Tensor:
+        self.received = kwargs
+        return self.inner(q, k, v, **kwargs)
 
 
 if __name__ == "__main__":

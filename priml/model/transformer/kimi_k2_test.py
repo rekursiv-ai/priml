@@ -554,6 +554,37 @@ class TestLoad:
         assert isinstance(model.proj_in, Embedding)
         assert model.proj_in.weight.dtype == expected_dtype
 
+    def test_load_draws_no_initial_weights_and_keeps_the_checkpoints(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The model is built on meta and takes every weight from the checkpoint."""
+        config_dict = hf_config(num_hidden_layers=2)
+        cfg = KimiK2.Config.from_hf(config_dict).finalize()
+        hf_state = _synth_hf(cfg)
+        monkeypatch.setattr(
+            hub,
+            "load_hf_checkpoint",
+            Mock(return_value=(config_dict, hf_state)),
+        )
+        drawn: list[str] = []
+        build = KimiK2.__init__
+
+        def recorded(model: KimiK2, config: KimiK2.Config) -> None:
+            build(model, config)
+            drawn.extend(p.device.type for p in model.parameters())
+
+        monkeypatch.setattr(KimiK2, "__init__", recorded)
+        model = KimiK2.load("moonshotai/tiny-kimi", dtype=torch.float32)
+
+        assert drawn
+        assert set(drawn) == {"meta"}
+        expected = remap_hf_state_dict(hf_state, cfg)
+        loaded = model.state_dict()
+        assert all(torch.equal(loaded[k], v.float()) for k, v in expected.items())
+        # hf_config's vocabulary is 2 tokens.
+        assert model(torch.tensor([[0, 1, 1], [1, 0, 1]])).isfinite().all()
+
     def test_remote_load_uses_hf_config_weights_dtype_and_device(
         self,
         monkeypatch: pytest.MonkeyPatch,

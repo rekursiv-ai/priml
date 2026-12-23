@@ -59,6 +59,7 @@ from priml.model.moe import MoE, SoftmaxRouter
 from priml.model.norm import RMSNorm
 from priml.model.sequential import Sequential
 from priml.model.special import TiedLinear
+from priml.model.state_dict import checkpoint_model
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.transformer import Transformer, head_is_tied
@@ -382,15 +383,12 @@ class Qwen3(Transformer):
 
         """
         config = config.copy_tree().finalize()
-        # The checkpoint supplies every parameter, so built on meta nothing is
-        # drawn only to be overwritten: random init was most of a 0.6B load.
-        with torch.device("meta"):
-            model = config.make()
-        for module in model.modules():
-            if isinstance(module, RoPE):
-                module.to_empty(device="cpu")
-        model.load_state_dict(remap_hf_state_dict(hf_state_dict, config), assign=True)
-        return model
+        # RoPE's dtype marker is not in the checkpoint.
+        return checkpoint_model(
+            config,
+            remap_hf_state_dict(hf_state_dict, config),
+            rebuilt=(RoPE,),
+        )
 
     @classmethod
     def load(
@@ -414,7 +412,16 @@ class Qwen3(Transformer):
 
         """
         hf_config, hf_sd = hub.load_hf_checkpoint(path_or_repo)
-        model = cls.from_checkpoint(cls.Config.from_hf(hf_config), hf_sd)
+        config = cls.Config.from_hf(hf_config)
+        # A bare ``Qwen3Model`` (Qwen3-Embedding) has no head, even when
+        # ``config.json`` says its embeddings are tied.
+        if "embed_tokens.weight" in hf_sd:
+            head = config.proj_out
+            assert isinstance(head, Sequential.Config)
+            assert isinstance(head.elements, list)
+            head.elements = head.elements[:1]
+            head.channels_out = config.channels_in
+        model = cls.from_checkpoint(config, hf_sd)
         model = model.to(
             dtype=dtype
             or hub.resolve_hf_dtype(str(hf_config.get("torch_dtype", "bfloat16"))),
@@ -480,16 +487,18 @@ def remap_hf_state_dict(
     # Every layer's geometry is resolved before any weight is read, so a config
     # the remap cannot serve fails as a config error, not as a missing key.
     attns = [_layer_attention(config, i) for i in range(config.num_layers)]
-    out: dict[str, Tensor] = {"proj_in.weight": hf_sd["model.embed_tokens.weight"]}
+    # A causal LM nests its body under ``model.``; a bare ``Qwen3Model`` does not.
+    body = "model." if "model.embed_tokens.weight" in hf_sd else ""
+    out: dict[str, Tensor] = {"proj_in.weight": hf_sd[f"{body}embed_tokens.weight"]}
     if config.proj_out is not None:
-        out["proj_out.0.weight"] = hf_sd["model.norm.weight"]
-        if not head_is_tied(config):
+        out["proj_out.0.weight"] = hf_sd[f"{body}norm.weight"]
+        if body and not head_is_tied(config):
             out["proj_out.1.weight"] = hf_sd["lm_head.weight"]
     for i, attn in enumerate(attns):
         n_q = attn.num_heads
         n_kv = attn.num_heads_kv
         d = attn.channels_head
-        p, b = f"model.layers.{i}", f"blocks.{i}"
+        p, b = f"{body}layers.{i}", f"blocks.{i}"
         out[f"{b}.norm1.weight"] = hf_sd[f"{p}.input_layernorm.weight"]
         out[f"{b}.norm2.weight"] = hf_sd[f"{p}.post_attention_layernorm.weight"]
         # QKV: HF [q_heads*d, h], [kv*d, h], [kv*d, h] → loop

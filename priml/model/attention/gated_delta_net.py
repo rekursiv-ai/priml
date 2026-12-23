@@ -1,16 +1,20 @@
 """GatedDeltaNet: linear attention via the gated delta rule.
 
-A linear attention mechanism that uses a gated delta rule for
-state updates, supporting both CUDA (via ``fla``) and a pure-torch
-CPU fallback. Plugs into ``TransformerBlock.Config(attn=...)`` as a
-``Makeable[nn.Module]``.
+A linear attention mechanism that uses a gated delta rule for state updates,
+running ``fla``'s kernels on CUDA and priml's torch kernels on the host. Plugs
+into ``TransformerBlock.Config(attn=...)`` as a ``Makeable[nn.Module]``. Its
+state continues through a dense cache, through rows packed along one sequence,
+or through a ``PagedDeltaState`` slot per sequence of the paged sampler.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, field
-from typing import TYPE_CHECKING, Protocol, Self, cast, override
+from functools import partial
+from typing import TYPE_CHECKING, Protocol, Self, TypeGuard, cast, override
+
+import itertools
 
 from configgle import Fig, Makeable
 from torch import Tensor, nn
@@ -21,24 +25,29 @@ from torch.utils.flop_counter import register_flop_formula
 import torch
 
 from priml.math import gated_delta_rule
+from priml.model.attention.paged_kvcache import PagedDeltaState, PageSlots
 from priml.model.custom_types import (
     ChannelsIn,
     ChannelsOut,
     DenseLinearProjection,
     DepthIndex,
+    LayerCache,
     TensorModule,
     infer_same_width,
     propagate_attr,
 )
-from priml.model.init import InitFn, call_init, kaiming_uniform
+from priml.model.init import InitFn, call_init, kaiming_uniform, log_uniform
 from priml.model.legacy_keys import absorb_legacy_keys
 from priml.model.linear import Linear
-from priml.model.norm import CenteredRMSNorm
+from priml.model.norm import CenteredRMSNormGated
 
 
 if TYPE_CHECKING:
     from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+    from fla.ops.gated_delta_rule import (
+        chunk_gated_delta_rule,
+        fused_recurrent_gated_delta_rule,
+    )
     from fla.ops.gated_delta_rule.chunk_bwd import chunk_gated_delta_rule_bwd
     from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd
     from fla.utils import custom_device_ctx
@@ -49,6 +58,10 @@ else:
     chunk_gated_delta_rule = lazy_import(
         "fla.ops.gated_delta_rule",
         "chunk_gated_delta_rule",
+    )
+    fused_recurrent_gated_delta_rule = lazy_import(
+        "fla.ops.gated_delta_rule",
+        "fused_recurrent_gated_delta_rule",
     )
     l2norm_fwd = lazy_import("fla.modules.norm.l2norm", "l2norm_fwd")
     l2norm_bwd = lazy_import("fla.modules.norm.l2norm", "l2norm_bwd")
@@ -62,11 +75,141 @@ else:
     )
 
 
-def _init_decay(weight: Tensor) -> None:
-    # Clamp exact zero draws before log without shifting the sampled range.
-    with torch.no_grad():
-        draw = torch.empty_like(weight).uniform_(0, 16)
-        weight.copy_(draw.clamp_(min=torch.finfo(draw.dtype).tiny).log_())
+class DeltaRule(Protocol):
+    """The gated delta rule over unpacked rows, from an optional state."""
+
+    def __call__(
+        self,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        *,
+        g: Tensor,
+        beta: Tensor,
+        initial_state: Tensor | None,
+        output_final_state: bool,
+    ) -> tuple[Tensor, Tensor | None]:
+        """Return the output ``[B, S, H_v, D_v]`` and, when asked, the final state.
+
+        ``query`` and ``key`` hold ``H_k`` heads, each serving ``H_v / H_k`` value
+        heads. One token continuing a state is a decode step.
+        """
+        ...
+
+
+def fla_delta_rule(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    *,
+    g: Tensor,
+    beta: Tensor,
+    initial_state: Tensor | None,
+    output_final_state: bool,
+) -> tuple[Tensor, Tensor | None]:
+    """Run fla's kernels on CUDA and priml's torch kernels on the host.
+
+    Args:
+      query: ``[B, S, H_k, D_k]``.
+      key: Shaped like query.
+      value: ``[B, S, H_v, D_v]``, each key head serving ``H_v / H_k`` of these.
+      g: Log-decays ``[B, S, H_v]``.
+      beta: Write strengths, shaped like g.
+      initial_state: The float32 state ``[B, H_v, D_k, D_v]`` to continue, or None.
+      output_final_state: Return the final state.
+
+    Returns:
+      output: ``[B, S, H_v, D_v]``.
+      state: The final state, or None.
+
+    """
+    repeats = value.shape[-2] // query.shape[-2]
+    if repeats > 1:
+        query = query.repeat_interleave(repeats, dim=-2)
+        key = key.repeat_interleave(repeats, dim=-2)
+    # Only a trace takes the op: its Python dispatch would slow every eager step.
+    if query.is_cuda and isinstance(query, FakeTensor):
+        return _fla_chunk(query, key, value, g, beta)[0], None
+    decode = initial_state is not None and query.shape[1] == 1
+    if not query.is_cuda:
+        kernel = (
+            gated_delta_rule.recurrent_gated_delta_rule
+            if decode
+            else gated_delta_rule.chunk_gated_delta_rule
+        )
+    elif decode:
+        kernel = fused_recurrent_gated_delta_rule
+    else:
+        kernel = chunk_gated_delta_rule
+    return kernel(
+        query,
+        key,
+        value,
+        g=g,
+        beta=beta,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=True,
+    )
+
+
+def torch_delta_rule(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    *,
+    g: Tensor,
+    beta: Tensor,
+    initial_state: Tensor | None,
+    output_final_state: bool,
+) -> tuple[Tensor, Tensor | None]:
+    """Run priml's torch kernels on every device, as Transformers' Qwen3.5 does.
+
+    The empty-remainder ``tensor_split`` calls mirror the reference's: each
+    split's backward fixes the order ``dt_bias`` and ``A_log`` sum their
+    float32 gradients in, so removing them breaks bit-for-bit parity.
+
+    Args:
+      query: ``[B, S, H_k, D_k]``.
+      key: Shaped like query.
+      value: ``[B, S, H_v, D_v]``, each key head serving ``H_v / H_k`` of these.
+      g: Log-decays ``[B, S, H_v]``.
+      beta: Write strengths, shaped like g.
+      initial_state: The float32 state ``[B, H_v, D_k, D_v]`` to continue, or None.
+      output_final_state: Return the final state.
+
+    Returns:
+      output: ``[B, S, H_v, D_v]``.
+      state: The final state, or None.
+
+    """
+    sequence = query.shape[1]
+    query, key, value, beta, g = (
+        torch.tensor_split(tensor, [sequence], dim=1)[0]
+        for tensor in (query, key, value, beta, g)
+    )
+    repeats = value.shape[-2] // query.shape[-2]
+    if repeats > 1:
+        query = query.repeat_interleave(repeats, dim=-2)
+        key = key.repeat_interleave(repeats, dim=-2)
+    decode = initial_state is not None and sequence == 1
+    if not decode:
+        g = torch.tensor_split(g, [sequence], dim=1)[0]
+    kernel = (
+        gated_delta_rule.recurrent_gated_delta_rule
+        if decode
+        else gated_delta_rule.chunk_gated_delta_rule
+    )
+    return kernel(
+        query=query,
+        key=key,
+        value=value,
+        g=g,
+        beta=beta,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=True,
+    )
 
 
 class GatedDeltaNet(nn.Module):
@@ -96,8 +239,10 @@ class GatedDeltaNet(nn.Module):
         conv_kernel_size: int = 4
         """Depthwise causal convolution width over the q/k/v stream."""
 
-        norm: Makeable[TensorModule] = field(default_factory=CenteredRMSNorm.Config)
-        """Normalization applied per value head before the output projection."""
+        norm: Makeable[TensorModule] = field(
+            default_factory=CenteredRMSNormGated.Config,
+        )
+        """Per value head norm; called ``norm(output, gate=z)``, it applies the gate."""
 
         proj_qkv: Makeable[DenseLinearProjection] | None = None
         """Optional query-key-value projection; its config owns initialization."""
@@ -120,11 +265,14 @@ class GatedDeltaNet(nn.Module):
         init_conv_weight: InitFn = kaiming_uniform
         """Initializer for the depthwise convolution."""
 
-        init_decay: InitFn = _init_decay
+        init_decay: InitFn = partial(log_uniform, low=0.0, high=16.0)
         """Initializer for the log-space decay rates."""
 
+        delta_rule: DeltaRule = fla_delta_rule
+        """Kernel over unpacked rows; packed rows take fla on CUDA, priml's on CPU."""
+
         depth_index: DepthIndex = ()
-        """Block depth index for depth-scaled init (-1 = no scaling)."""
+        """Block depth index for depth-scaled init and this layer's cache entry."""
 
         @override
         def finalize(self) -> Self:
@@ -158,10 +306,6 @@ class GatedDeltaNet(nn.Module):
                 )
             return super().finalize()
 
-        def uses_output_gate(self) -> bool:
-            """Return whether this attention projects a post-delta gate."""
-            return True
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         # Every count, not just num_heads_k: a zero elsewhere builds a zero-width
@@ -185,6 +329,8 @@ class GatedDeltaNet(nn.Module):
             )
         self._init_conv_weight = config.init_conv_weight
         self._init_decay = config.init_decay
+        self.delta_rule = config.delta_rule
+        self.depth_index = config.depth_index
         h = config.channels_in
         self.num_heads_k = config.num_heads_k
         self.num_heads_v = config.num_heads_v
@@ -197,9 +343,9 @@ class GatedDeltaNet(nn.Module):
         self.proj_qkv: DenseLinearProjection = (
             config.proj_qkv or _projection(h, conv_dim, config=config)
         ).make()
-        self.proj_z: DenseLinearProjection | None = None
-        if config.uses_output_gate():
-            self.proj_z = (config.proj_z or _projection(h, v_dim, config=config)).make()
+        self.proj_z: DenseLinearProjection = (
+            config.proj_z or _projection(h, v_dim, config=config)
+        ).make()
         self.proj_b: DenseLinearProjection = (
             config.proj_b or _projection(h, config.num_heads_v, config=config)
         ).make()
@@ -244,8 +390,7 @@ class GatedDeltaNet(nn.Module):
         # (and its own raw params). dt_bias and A_log carry deliberate
         # Mamba-style inits that meta materialization must reproduce.
         self.proj_qkv.reset_parameters()
-        if self.proj_z is not None:
-            self.proj_z.reset_parameters()
+        self.proj_z.reset_parameters()
         self.proj_b.reset_parameters()
         self.proj_a.reset_parameters()
         call_init(self._init_conv_weight, self.conv1d.weight)
@@ -255,70 +400,409 @@ class GatedDeltaNet(nn.Module):
             nn.init.ones_(self.dt_bias)
             call_init(self._init_decay, self.A_log)
 
+    def alloc_kv_cache(
+        self,
+        *,
+        batch: int | tuple[int, ...],
+        max_seq: int,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> dict[str, Tensor]:
+        """Allocate a lazy cache, materialized from the first input's placement.
+
+        Args:
+          batch: Ignored until the first input materializes the cache.
+          max_seq: Ignored because the delta cache grows from the input shape.
+          device: Ignored until the first input materializes the cache.
+          dtype: Ignored until the first input materializes the cache.
+
+        Returns:
+          cache: Empty mutable delta cache.
+
+        """
+        del batch, max_seq, device, dtype
+        return {}
+
+    def alloc_paged_state(
+        self,
+        *,
+        num_states: int,
+        slots: PageSlots,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> PagedDeltaState:
+        """Allocate a zeroed pool of ``num_states`` per-sequence state slots.
+
+        Args:
+          num_states: Slots, the never-used slot 0 included.
+          slots: Which slot each sequence of a forward owns; shared by every layer.
+          device: Pool device; None follows the weights.
+          dtype: Convolution history dtype; None follows the weights. The
+            recurrent state is always float32, as the kernels keep it.
+
+        Returns:
+          state: The empty pool.
+
+        """
+        weight = self.conv1d.weight
+        device = weight.device if device is None else device
+        return PagedDeltaState(
+            conv=torch.zeros(
+                num_states,
+                weight.shape[0],
+                self.conv1d.kernel_size[0] - 1,
+                device=device,
+                dtype=weight.dtype if dtype is None else dtype,
+            ),
+            recurrent=torch.zeros(
+                num_states,
+                self.num_heads_v,
+                self.channels_k_head,
+                self.channels_v_head,
+                device=device,
+                dtype=torch.float32,
+            ),
+            slots=slots,
+        )
+
     @override
     def forward(self, x: Tensor, **kwargs: object) -> Tensor:
-        del kwargs
-        shape = x.shape
-        S = shape[-2]
-        x = x.reshape(-1, S, shape[-1])
-        k_dim = self.num_heads_k * self.channels_k_head
-        v_dim = self.num_heads_v * self.channels_v_head
+        """Apply delta attention, continuing and updating this layer's cached state.
 
-        qkv = self.proj_qkv(x)
-        qkv = functional.silu(self.conv1d(qkv.transpose(1, 2))[:, :, :S]).transpose(
-            1,
-            2,
+        Args:
+          x: Hidden states ``[..., sequence, channels]``; packed rows of a state
+            pool are ``[tokens, channels]``.
+          **kwargs: Optional ``cache``, a layer cache whose entry for this layer
+            is a dense dictionary of ``conv_state`` and ``recurrent_state``,
+            empty until the first input, or a ``PagedDeltaState`` holding a slot
+            per sequence. Optional ``attention_mask`` whose trailing positions
+            match x. Optional ``cu_seqlens``, int32 boundaries of rows packed
+            along the sequence: of one ``[1, sequence, channels]`` input, each
+            row from a zero state and convolution history, or of a state pool's
+            rows, whose longest ``max_seqlen_q`` is 1 when every row decodes.
+            Other messages from the enclosing block are unused.
+
+        Returns:
+          output: Hidden states with the same shape as x.
+
+        Raises:
+          TypeError: ``attention_mask`` or ``cu_seqlens`` is not a Tensor, or a
+            state pool comes without ``cu_seqlens``.
+          ValueError: ``cu_seqlens`` comes with a dense cache or a mask, or x
+            holds more than one row of packed rows.
+
+        """
+        attention_mask = kwargs.get("attention_mask")
+        if attention_mask is not None and not isinstance(attention_mask, Tensor):
+            raise TypeError("attention_mask must be a Tensor or None.")
+        cu_seqlens = kwargs.get("cu_seqlens")
+        if cu_seqlens is not None and not isinstance(cu_seqlens, Tensor):
+            raise TypeError("cu_seqlens must be a Tensor or None.")
+        cache = kwargs.get("cache")
+        state = None
+        if cache is not None:
+            assert isinstance(cache, LayerCache)
+            state = cache[self.depth_index]
+        if isinstance(state, PagedDeltaState):
+            if cu_seqlens is None:
+                raise TypeError("A state pool needs cu_seqlens.")
+            return self._forward_paged(
+                x,
+                state=state,
+                cu_seqlens=cu_seqlens,
+                max_seqlen_q=cast(int, kwargs.get("max_seqlen_q", -1)),
+            )
+        dense = _validated_cache(state)
+        if cu_seqlens is None:
+            return self._forward(
+                x,
+                cache=dense,
+                attention_mask=attention_mask,
+                cu_seqlens=None,
+            )
+        if dense is not None or attention_mask is not None:
+            raise ValueError(
+                "cu_seqlens with a cache or an attention_mask is unsupported: "
+                "packed rows each start from a zero state.",
+            )
+        if x.shape[:-2] != (1,):
+            raise ValueError(
+                f"cu_seqlens packs one row of rows; got x of shape {tuple(x.shape)}.",
+            )
+        if x.is_cuda:
+            return self._forward(
+                x,
+                cache=None,
+                attention_mask=None,
+                cu_seqlens=cu_seqlens,
+            )
+        # Each row through the whole layer alone: the projections too, since a CPU
+        # matmul's row result depends on where the row sits in its operand.
+        bounds = cast(Sequence[int], cu_seqlens.tolist())
+        return torch.cat(
+            [
+                self._forward(
+                    x[:, start:end],
+                    cache=None,
+                    attention_mask=None,
+                    cu_seqlens=None,
+                )
+                for start, end in itertools.pairwise(bounds)
+            ],
+            dim=1,
         )
-        q, k, v = qkv.split([k_dim, k_dim, v_dim], dim=-1)
 
-        if self.proj_z is None:
-            raise ValueError("GatedDeltaNet requires an output gate projection.")
-        z = self.proj_z(x).reshape(-1, S, self.num_heads_v, self.channels_v_head)
+    def _forward_paged(
+        self,
+        x: Tensor,
+        *,
+        state: PagedDeltaState,
+        cu_seqlens: Tensor,
+        max_seqlen_q: int,
+    ) -> Tensor:
+        """Run packed rows on from their state slots; write the slots' new state."""
+        rows = state.slots.states
+        tokens = x.shape[0]
+        z = self.proj_z(x)
         beta = self.proj_b(x).sigmoid()
         g = -self.A_log.float().exp() * functional.softplus(
             self.proj_a(x).float() + self.dt_bias,
         )
-
-        q = q.reshape(-1, S, self.num_heads_k, self.channels_k_head)
-        k = k.reshape(-1, S, self.num_heads_k, self.channels_k_head)
-        v = v.reshape(-1, S, self.num_heads_v, self.channels_v_head)
-
-        if self.num_heads_v // self.num_heads_k > 1:
-            r = self.num_heads_v // self.num_heads_k
-            q = q.repeat_interleave(r, dim=-2)
-            k = k.repeat_interleave(r, dim=-2)
-
-        out: Tensor
-        if x.is_cuda and isinstance(q, FakeTensor):
-            out = _fla_chunk(q, k, v, g, beta)[0]
-        elif x.is_cuda:
-            # The op costs ~40 us of Python dispatch per step; only a trace needs it.
-            out, _ = chunk_gated_delta_rule(
-                q,
-                k,
-                v,
-                g=g,
-                beta=beta,
-                initial_state=None,
-                output_final_state=False,
+        qkv = self._convolve_rows(self.proj_qkv(x), state=state, cu_seqlens=cu_seqlens)
+        key_width = self.num_heads_k * self.channels_k_head
+        value_width = self.num_heads_v * self.channels_v_head
+        query, key, value = qkv.split([key_width, key_width, value_width], dim=1)
+        repeats = self.num_heads_v // self.num_heads_k
+        query, key = (
+            t.reshape(
+                1,
+                tokens,
+                self.num_heads_k,
+                self.channels_k_head,
+            ).repeat_interleave(repeats, dim=2)
+            for t in (query, key)
+        )
+        value = value.reshape(1, tokens, self.num_heads_v, self.channels_v_head)
+        initial = state.recurrent[rows]
+        if x.is_cuda:
+            kernel = (
+                fused_recurrent_gated_delta_rule
+                if max_seqlen_q == 1
+                else chunk_gated_delta_rule
+            )
+            output, final = kernel(
+                query,
+                key,
+                value,
+                g=g[None],
+                beta=beta[None],
+                initial_state=initial,
+                output_final_state=True,
+                # Fla reads varlen bounds back to the host, stalling the GPU; a
+                # batch of one sequence needs none.
+                cu_seqlens=None
+                if rows.shape[0] == 1
+                else cast(torch.LongTensor, cu_seqlens.long()),
                 use_qk_l2norm_in_kernel=True,
             )
         else:
-            out, _ = gated_delta_rule.chunk_gated_delta_rule(
-                q,
-                k,
-                v,
+            output, final = _delta_rows(
+                query,
+                key,
+                value,
+                g=g[None],
+                beta=beta[None],
+                initial=initial,
+                cu_seqlens=cu_seqlens,
+                decode=max_seqlen_q == 1,
+            )
+        if final is None:
+            raise ValueError("Delta kernel returned no cache state.")
+        state.recurrent.index_copy_(0, rows, final)
+        output = self._gated(output, z)
+        return self.proj_out(output.reshape(tokens, value_width))
+
+    def _convolve_rows(
+        self,
+        qkv: Tensor,
+        *,
+        state: PagedDeltaState,
+        cu_seqlens: Tensor,
+    ) -> Tensor:
+        """Convolve packed rows ``[T, C]`` after each one's remembered inputs."""
+        rows = state.slots.states
+        history = state.conv.shape[-1]
+        tokens, count = qkv.shape[0], rows.shape[0]
+        bounds = cu_seqlens.long()
+        index = torch.arange(tokens, device=qkv.device)
+        # Each token sits after the histories of its row and every row before it.
+        placed = index + history * (
+            torch.searchsorted(bounds[1:], index, right=True) + 1
+        )
+        offsets = torch.arange(history, device=qkv.device)
+        order = torch.arange(count, device=qkv.device)
+        remembered = (bounds[:-1] + history * order)[:, None] + offsets
+        laid = qkv.new_empty(qkv.shape[1], tokens + count * history)
+        laid[:, placed] = qkv.T
+        laid[:, remembered.flatten()] = (
+            state.conv[rows].to(qkv.dtype).movedim(0, 1).flatten(1)
+        )
+        output = functional.conv1d(
+            laid[None].to(self.conv1d.weight.dtype),
+            weight=self.conv1d.weight,
+            groups=laid.shape[0],
+        )[0]
+        kept = (bounds[1:] + history * order)[:, None] + offsets
+        state.conv.index_copy_(
+            0,
+            rows,
+            laid[:, kept].movedim(0, 1).to(state.conv.dtype),
+        )
+        return functional.silu(output[:, placed - history]).to(qkv.dtype).T
+
+    def _gated(self, output: Tensor, z: Tensor) -> Tensor:
+        """Normalize each value head and apply the output gate ``z``."""
+        output = output.reshape(-1, self.channels_v_head)
+        z = z.reshape(-1, self.channels_v_head)
+        return self.norm(output, gate=z)
+
+    def _forward(
+        self,
+        x: Tensor,
+        *,
+        cache: dict[str, Tensor] | None,
+        attention_mask: Tensor | None,
+        cu_seqlens: Tensor | None,
+    ) -> Tensor:
+        """Run the layer over x, as one sequence per row or as ``cu_seqlens``' rows."""
+        shape = x.shape
+        sequence = shape[-2]
+        x = x.reshape(-1, sequence, shape[-1])
+        if attention_mask is not None:
+            mask = attention_mask[..., -sequence:].reshape(*x.shape[:-1], 1)
+            x = (x * mask).to(x.dtype)
+        batch = x.shape[0]
+        qkv = self.proj_qkv(x).transpose(1, 2)
+        z = self.proj_z(x)
+        beta = self.proj_b(x).sigmoid()
+        a = self.proj_a(x)
+        warm = cache is not None and "recurrent_state" in cache
+        self._validate_cache_state(cache, qkv=qkv)
+        if cu_seqlens is None:
+            qkv = self._convolve(qkv, cache=cache, warm=warm).transpose(1, 2)
+        else:
+            bounds = cast(Sequence[int], cu_seqlens.tolist())
+            qkv = torch.cat(
+                [
+                    self._convolve(qkv[..., start:end], cache=None, warm=False)
+                    for start, end in itertools.pairwise(bounds)
+                ],
+                dim=-1,
+            ).transpose(1, 2)
+        key_width = self.num_heads_k * self.channels_k_head
+        value_width = self.num_heads_v * self.channels_v_head
+        query, key, value = qkv.split([key_width, key_width, value_width], dim=-1)
+        query = query.reshape(batch, sequence, -1, self.channels_k_head)
+        key = key.reshape(batch, sequence, -1, self.channels_k_head)
+        value = value.reshape(batch, sequence, -1, self.channels_v_head)
+        g = -self.A_log.float().exp() * functional.softplus(a.float() + self.dt_bias)
+        if cu_seqlens is None:
+            output, state = self.delta_rule(
+                query,
+                key,
+                value,
                 g=g,
                 beta=beta,
-                initial_state=None,
-                output_final_state=False,
+                initial_state=cache["recurrent_state"]
+                if cache is not None and warm
+                else None,
+                output_final_state=cache is not None,
+            )
+            if cache is not None:
+                if state is None:
+                    raise ValueError("Delta kernel returned no cache state.")
+                cache["recurrent_state"] = state
+        else:
+            repeats = self.num_heads_v // self.num_heads_k
+            output, _ = chunk_gated_delta_rule(
+                query.repeat_interleave(repeats, dim=-2),
+                key.repeat_interleave(repeats, dim=-2),
+                value,
+                g=g,
+                beta=beta,
+                cu_seqlens=cast(torch.LongTensor, cu_seqlens.long()),
                 use_qk_l2norm_in_kernel=True,
             )
+        output = self._gated(output, z)
+        return self.proj_out(output.reshape(batch, sequence, value_width)).reshape(
+            shape,
+        )
 
-        out = self.norm(out.reshape(-1, self.channels_v_head)) * functional.silu(
-            z.reshape(-1, self.channels_v_head).float(),
-        ).type_as(out)
-        return self.proj_out(out.reshape(-1, S, v_dim)).reshape(*shape[:-1], -1)
+    def _validate_cache_state(
+        self,
+        cache: dict[str, Tensor] | None,
+        *,
+        qkv: Tensor,
+    ) -> None:
+        """Reject materialized cache tensors incompatible with the current input."""
+        if cache is None or not cache:
+            return
+        conv_state = cache["conv_state"]
+        recurrent_state = cache["recurrent_state"]
+        if (
+            tuple(conv_state.shape) != (*qkv.shape[:-1], self.conv1d.kernel_size[0])
+            or conv_state.dtype != qkv.dtype
+            or conv_state.device != qkv.device
+            or conv_state.layout != torch.strided
+            or tuple(recurrent_state.shape)
+            != (
+                qkv.shape[0],
+                self.num_heads_v,
+                self.channels_k_head,
+                self.channels_v_head,
+            )
+            or recurrent_state.dtype != torch.float32
+            or recurrent_state.device != qkv.device
+            or recurrent_state.layout != torch.strided
+        ):
+            raise ValueError("cache state is incompatible with input.")
+
+    def _convolve(
+        self,
+        qkv: Tensor,
+        *,
+        cache: dict[str, Tensor] | None,
+        warm: bool,
+    ) -> Tensor:
+        sequence = qkv.shape[-1]
+        kernel_size = self.conv1d.kernel_size[0]
+        padding = kernel_size - 1
+        if cache is not None:
+            if warm:
+                qkv = torch.cat([cache["conv_state"], qkv], dim=-1)
+                if sequence == 1:
+                    padding = 0
+            elif sequence < kernel_size:
+                qkv = functional.pad(qkv, (kernel_size - sequence, 0))
+            cache["conv_state"] = qkv[..., -kernel_size:].clone()
+        output = functional.conv1d(
+            qkv.to(self.conv1d.weight.dtype),
+            weight=self.conv1d.weight,
+            padding=padding,
+            groups=qkv.shape[-2],
+        )
+        if padding:
+            output = output[..., : qkv.shape[-1]]
+        decode = warm and sequence == 1
+        if decode:
+            # Slice before SiLU: its CPU kernel rounds the extra context differently.
+            output = output[..., -sequence:]
+        output = functional.silu(output)
+        # Only where the reference drops its cached context: a slice's backward
+        # hands SiLU a contiguous gradient, which it rounds differently.
+        if cache is not None and not decode:
+            output = output[..., -sequence:]
+        return output.to(qkv.dtype)
 
 
 def _projection(
@@ -333,6 +817,79 @@ def _projection(
     projection.channels_out = channels_out
     projection.init_weight = config.init_weight
     return projection
+
+
+# Priml's kernels take one sequence per row; a decode's one-token rows step as one
+# batch.
+def _delta_rows(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    *,
+    g: Tensor,
+    beta: Tensor,
+    initial: Tensor,
+    cu_seqlens: Tensor,
+    decode: bool,
+) -> tuple[Tensor, Tensor | None]:
+    """Run each packed row of ``[1, T, ...]`` from its own initial state."""
+    if decode:
+        return gated_delta_rule.recurrent_gated_delta_rule(
+            query=query.movedim(1, 0),
+            key=key.movedim(1, 0),
+            value=value.movedim(1, 0),
+            g=g.movedim(1, 0),
+            beta=beta.movedim(1, 0),
+            initial_state=initial,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+        )
+    outputs: list[Tensor] = []
+    finals: list[Tensor] = []
+    bounds = cast(Sequence[int], cu_seqlens.tolist())
+    for row, (start, end) in enumerate(itertools.pairwise(bounds)):
+        output, final = gated_delta_rule.chunk_gated_delta_rule(
+            query=query[:, start:end],
+            key=key[:, start:end],
+            value=value[:, start:end],
+            g=g[:, start:end],
+            beta=beta[:, start:end],
+            initial_state=initial[row : row + 1],
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+        )
+        outputs.append(output)
+        if final is not None:
+            finals.append(final)
+    return torch.cat(outputs, dim=1), (
+        torch.cat(finals) if len(finals) == len(outputs) else None
+    )
+
+
+def _validated_cache(value: object) -> dict[str, Tensor] | None:
+    """Return a mutable delta cache after validating its complete state boundary."""
+    if value is None:
+        return None
+    if _is_empty_cache(value) or _is_complete_cache(value):
+        return value
+    raise TypeError(
+        "cache must be empty or contain only Tensor conv_state and recurrent_state.",
+    )
+
+
+def _is_empty_cache(value: object) -> TypeGuard[dict[str, Tensor]]:
+    """Return whether value is a mutable cache without materialized state."""
+    return isinstance(value, dict) and not value
+
+
+def _is_complete_cache(value: object) -> TypeGuard[dict[str, Tensor]]:
+    """Return whether value contains exactly the native delta cache state pair."""
+    return (
+        isinstance(value, dict)
+        and value.keys() == {"conv_state", "recurrent_state"}
+        and isinstance(value["conv_state"], Tensor)
+        and isinstance(value["recurrent_state"], Tensor)
+    )
 
 
 # fla's Triton kernels cannot read fake tensors, so its call is an opaque op:

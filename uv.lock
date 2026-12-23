@@ -34,24 +34,6 @@ conflicts = [[
 overrides = [{ name = "pygame", marker = "sys_platform == 'never'" }]
 
 [[package]]
-name = "accelerate"
-version = "1.16.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "huggingface-hub" },
-    { name = "numpy" },
-    { name = "packaging" },
-    { name = "psutil" },
-    { name = "pyyaml" },
-    { name = "safetensors" },
-    { name = "torch" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/62/dd/14c28a3918ae4d3e40d87e2edcb8737731e52c57f28f0980bb780f50dad6/accelerate-1.16.0.tar.gz", hash = "sha256:43c446b9affb145220946a63fe32e14e968fcfca645d25b5f1f3fdbc375657ae", size = 424969, upload-time = "2026-11-16T21:00:38.494Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/29/8e/d77aa769cf76472ede10e73e5c27ed22587ff12091fdd7408bc390f41af7/accelerate-1.16.0-py3-none-any.whl", hash = "sha256:180885b6d7b05a19dc2dd6f722c5ce930f615e81e9e5f79d3ca910ddb9e6859e", size = 389390, upload-time = "2026-11-16T21:00:36.979Z" },
-]
-
-[[package]]
 name = "annotated-doc"
 version = "0.0.7"
 source = { registry = "https://pypi.org/simple" }
@@ -494,8 +476,8 @@ wheels = [
 
 [[package]]
 name = "codedoctor"
-version = "0.1.20.dev1+g83936bdbc"
-source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#83936bdbc5ce5ed7466d7679cfe0d0c6ea8e39d3" }
+version = "0.1.20.dev2+gaa5c2fd5f"
+source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#aa5c2fd5fe29c56d970975e7a7f04deaa2f6c9b3" }
 dependencies = [
     { name = "pyyaml" },
     { name = "rignore" },
@@ -2452,8 +2434,7 @@ name = "opentelemetry-proto"
 version = "1.46.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "protobuf", version = "7.36.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version != '3.14.*'" },
-    { name = "protobuf", version = "7.37.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.14.*'" },
+    { name = "protobuf" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/ac/b1/35cee3bff8946309e55c4833ca71783e8fb0bfe51806434befa72e486a41/opentelemetry_proto-1.46.2.tar.gz", hash = "sha256:2e9a64b5c4ede462fd40fb652df83056ed2dd5b1f0635bc9558bb7363a39a3e9", size = 46498, upload-time = "2026-12-17T10:11:27.662Z" }
 wheels = [
@@ -2651,41 +2632,36 @@ source = { editable = "." }
 default-groups = ["default-cuda", "dev"]
 dependencies = [
     { name = "configgle" },
-    { name = "imageio-ffmpeg" },
-    { name = "imagesize" },
     { name = "jaxtyping" },
-    { name = "llvmlite" },
-    { name = "lpips" },
-    { name = "nltk" },
-    { name = "numba" },
     { name = "numpy" },
-    { name = "opencv-contrib-python-headless" },
-    { name = "pillow" },
-    { name = "pyarrow" },
-    { name = "pyturbojpeg" },
-    { name = "rustbpe" },
-    { name = "scipy" },
-    { name = "tiktoken" },
-    { name = "tokenizers" },
     { name = "torch" },
     { name = "torchao" },
-    { name = "torchvision" },
     { name = "tqdm" },
     { name = "treekle" },
-    { name = "triton", marker = "sys_platform == 'linux'" },
     { name = "typeguard" },
     { name = "typing-extensions" },
-    { name = "wandb" },
-    { name = "webp" },
     { name = "wrapt" },
-    { name = "zstandard" },
 ]
 
 [package.optional-dependencies]
+babilong = [
+    { name = "tokenizers" },
+]
+convextok = [
+    { name = "numba" },
+    { name = "rustbpe" },
+    { name = "tokenizers" },
+]
 cpu = [
     { name = "torch" },
     { name = "torchao" },
     { name = "torchvision" },
+]
+craftax = [
+    { name = "llvmlite" },
+    { name = "numba" },
+    { name = "scipy" },
+    { name = "zstandard" },
 ]
 cu126 = [
     { name = "torch" },
@@ -2715,15 +2691,51 @@ cu134 = [
 cuda = [
     { name = "flash-attn-4", marker = "sys_platform == 'linux'" },
     { name = "flash-linear-attention" },
+    { name = "triton", marker = "sys_platform == 'linux'" },
 ]
-hub = [
-    { name = "accelerate" },
+huggingface = [
     { name = "huggingface-hub" },
     { name = "safetensors" },
     { name = "transformers" },
 ]
-sagent = [
+longmemeval = [
     { name = "sagent" },
+]
+nanochat = [
+    { name = "rustbpe" },
+    { name = "tokenizers" },
+]
+parquet = [
+    { name = "pyarrow" },
+]
+rsna-knee = [
+    { name = "httpx" },
+]
+ruler = [
+    { name = "beautifulsoup4" },
+    { name = "html2text" },
+    { name = "nltk" },
+    { name = "scipy" },
+    { name = "tokenizers" },
+]
+text = [
+    { name = "tiktoken" },
+]
+vision = [
+    { name = "imageio-ffmpeg" },
+    { name = "imagesize" },
+    { name = "lpips" },
+    { name = "opencv-contrib-python-headless" },
+    { name = "pillow" },
+    { name = "pyturbojpeg" },
+    { name = "torchvision" },
+    { name = "webp" },
+]
+wandb = [
+    { name = "wandb" },
+]
+wellbore-geology = [
+    { name = "numba" },
 ]
 
 [package.dev-dependencies]
@@ -2743,7 +2755,7 @@ dev = [
     { name = "ipython" },
     { name = "nodejs-wheel-binaries" },
     { name = "pre-commit" },
-    { name = "priml", extra = ["hub", "sagent"] },
+    { name = "priml", extra = ["babilong", "convextok", "craftax", "huggingface", "longmemeval", "nanochat", "parquet", "rsna-knee", "ruler", "text", "vision", "wandb", "wellbore-geology"] },
     { name = "pyrefly" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -2755,6 +2767,7 @@ dev = [
     { name = "safetensors" },
     { name = "scipy-stubs" },
     { name = "tqdm" },
+    { name = "triton", marker = "sys_platform == 'linux'" },
     { name = "ty" },
     { name = "typos" },
 ]
@@ -2768,7 +2781,7 @@ pre-commit = [
     { name = "hypothesis" },
     { name = "nodejs-wheel-binaries" },
     { name = "pre-commit" },
-    { name = "priml", extra = ["hub", "sagent"] },
+    { name = "priml", extra = ["babilong", "convextok", "craftax", "huggingface", "longmemeval", "nanochat", "parquet", "rsna-knee", "ruler", "text", "vision", "wandb", "wellbore-geology"] },
     { name = "pyrefly" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -2779,6 +2792,7 @@ pre-commit = [
     { name = "ruff" },
     { name = "safetensors" },
     { name = "scipy-stubs" },
+    { name = "triton", marker = "sys_platform == 'linux'" },
     { name = "ty" },
     { name = "typos" },
 ]
@@ -2788,11 +2802,12 @@ stubs = [
 test = [
     { name = "hypothesis" },
     { name = "nodejs-wheel-binaries" },
-    { name = "priml", extra = ["hub", "sagent"] },
+    { name = "priml", extra = ["babilong", "convextok", "craftax", "huggingface", "longmemeval", "nanochat", "parquet", "rsna-knee", "ruler", "text", "vision", "wandb", "wellbore-geology"] },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "pytest-timeout" },
     { name = "pytest-xdist" },
+    { name = "triton", marker = "sys_platform == 'linux'" },
 ]
 typecheck = [
     { name = "basedpyright" },
@@ -2804,29 +2819,38 @@ typecheck = [
 
 [package.metadata]
 requires-dist = [
-    { name = "accelerate", marker = "extra == 'hub'", specifier = ">=1.15.0" },
+    { name = "beautifulsoup4", marker = "extra == 'ruler'", specifier = ">=4.15.0" },
     { name = "configgle", specifier = ">=1.4.10" },
     { name = "flash-attn-4", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=4.0.0b37" },
     { name = "flash-linear-attention", marker = "extra == 'cuda'", specifier = ">=0.6.0" },
-    { name = "huggingface-hub", marker = "extra == 'hub'", specifier = ">=2.4.0" },
-    { name = "imageio-ffmpeg", specifier = ">=0.7.0" },
-    { name = "imagesize", specifier = ">=2.0.1" },
+    { name = "html2text", marker = "extra == 'ruler'", specifier = ">=2025.4.15" },
+    { name = "httpx", marker = "extra == 'rsna-knee'", specifier = ">=0.28.1" },
+    { name = "huggingface-hub", marker = "extra == 'huggingface'", specifier = ">=2.4.0" },
+    { name = "imageio-ffmpeg", marker = "extra == 'vision'", specifier = ">=0.7.0" },
+    { name = "imagesize", marker = "extra == 'vision'", specifier = ">=2.0.1" },
     { name = "jaxtyping", specifier = ">=0.3.11" },
-    { name = "llvmlite", specifier = ">=0.50.0" },
-    { name = "lpips", specifier = ">=0.1.4" },
-    { name = "nltk", specifier = ">=3.10.4" },
-    { name = "numba", specifier = ">=0.68.1" },
+    { name = "llvmlite", marker = "extra == 'craftax'", specifier = ">=0.50.0" },
+    { name = "lpips", marker = "extra == 'vision'", specifier = ">=0.1.4" },
+    { name = "nltk", marker = "extra == 'ruler'", specifier = ">=3.10.4" },
+    { name = "numba", marker = "extra == 'convextok'", specifier = ">=0.68.1" },
+    { name = "numba", marker = "extra == 'craftax'", specifier = ">=0.68.1" },
+    { name = "numba", marker = "extra == 'wellbore-geology'", specifier = ">=0.68.1" },
     { name = "numpy", specifier = ">=2.5.4" },
-    { name = "opencv-contrib-python-headless", specifier = ">=5.0.0.93" },
-    { name = "pillow", specifier = ">=11.3.0" },
-    { name = "pyarrow", specifier = ">=26.0.0" },
-    { name = "pyturbojpeg", specifier = ">=2.6.1" },
-    { name = "rustbpe", specifier = ">=0.1.0" },
-    { name = "safetensors", marker = "extra == 'hub'", specifier = ">=0.8.0" },
-    { name = "sagent", marker = "extra == 'sagent'", specifier = ">=0.2.8" },
-    { name = "scipy", specifier = ">=1.16.3" },
-    { name = "tiktoken", specifier = ">=0.14.0" },
-    { name = "tokenizers", specifier = ">=0.23.3" },
+    { name = "opencv-contrib-python-headless", marker = "extra == 'vision'", specifier = ">=5.0.0.93" },
+    { name = "pillow", marker = "extra == 'vision'", specifier = ">=11.3.0" },
+    { name = "pyarrow", marker = "extra == 'parquet'", specifier = ">=26.0.0" },
+    { name = "pyturbojpeg", marker = "extra == 'vision'", specifier = ">=2.6.1" },
+    { name = "rustbpe", marker = "extra == 'convextok'", specifier = ">=0.1.0" },
+    { name = "rustbpe", marker = "extra == 'nanochat'", specifier = ">=0.1.0" },
+    { name = "safetensors", marker = "extra == 'huggingface'", specifier = ">=0.8.0" },
+    { name = "sagent", marker = "extra == 'longmemeval'", specifier = ">=0.2.8" },
+    { name = "scipy", marker = "extra == 'craftax'", specifier = ">=1.16.3" },
+    { name = "scipy", marker = "extra == 'ruler'", specifier = ">=1.16.3" },
+    { name = "tiktoken", marker = "extra == 'text'", specifier = ">=0.14.0" },
+    { name = "tokenizers", marker = "extra == 'babilong'", specifier = ">=0.23.3" },
+    { name = "tokenizers", marker = "extra == 'convextok'", specifier = ">=0.23.3" },
+    { name = "tokenizers", marker = "extra == 'nanochat'", specifier = ">=0.23.3" },
+    { name = "tokenizers", marker = "extra == 'ruler'", specifier = ">=0.23.3" },
     { name = "torch", specifier = ">=2.11.0" },
     { name = "torch", marker = "extra == 'cpu'" },
     { name = "torch", marker = "extra == 'cu126'" },
@@ -2841,25 +2865,25 @@ requires-dist = [
     { name = "torchao", marker = "extra == 'cu130'" },
     { name = "torchao", marker = "extra == 'cu132'" },
     { name = "torchao", marker = "extra == 'cu134'" },
-    { name = "torchvision", specifier = ">=0.26.0" },
     { name = "torchvision", marker = "extra == 'cpu'" },
     { name = "torchvision", marker = "extra == 'cu126'" },
     { name = "torchvision", marker = "extra == 'cu128'" },
     { name = "torchvision", marker = "extra == 'cu130'" },
     { name = "torchvision", marker = "extra == 'cu132'" },
     { name = "torchvision", marker = "extra == 'cu134'" },
+    { name = "torchvision", marker = "extra == 'vision'", specifier = ">=0.26.0" },
     { name = "tqdm", specifier = ">=4.70.1" },
-    { name = "transformers", marker = "extra == 'hub'", specifier = ">=5.24.0" },
+    { name = "transformers", marker = "extra == 'huggingface'", specifier = ">=5.24.0" },
     { name = "treekle", specifier = ">=0.4.1" },
-    { name = "triton", marker = "sys_platform == 'linux'", specifier = ">=3.6.0" },
+    { name = "triton", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=3.6.0" },
     { name = "typeguard", specifier = ">=4.6.0" },
     { name = "typing-extensions", specifier = ">=4.16.0" },
-    { name = "wandb", specifier = ">=0.31.0" },
-    { name = "webp", specifier = ">=0.4.0" },
+    { name = "wandb", marker = "extra == 'wandb'", specifier = ">=0.31.0" },
+    { name = "webp", marker = "extra == 'vision'", specifier = ">=0.4.0" },
     { name = "wrapt", specifier = ">=2.5.2" },
-    { name = "zstandard", specifier = ">=0.25.0" },
+    { name = "zstandard", marker = "extra == 'craftax'", specifier = ">=0.25.0" },
 ]
-provides-extras = ["cpu", "cu126", "cu128", "cu130", "cu132", "cu134", "cuda", "hub", "sagent"]
+provides-extras = ["babilong", "convextok", "cpu", "craftax", "cu126", "cu128", "cu130", "cu132", "cu134", "cuda", "huggingface", "longmemeval", "nanochat", "parquet", "rsna-knee", "ruler", "text", "vision", "wandb", "wellbore-geology"]
 
 [package.metadata.requires-dev]
 debug = [
@@ -2878,8 +2902,7 @@ dev = [
     { name = "ipython", specifier = ">=9.18.0" },
     { name = "nodejs-wheel-binaries", specifier = ">=24.19.0" },
     { name = "pre-commit", specifier = ">=4.7.0" },
-    { name = "priml", extras = ["hub"] },
-    { name = "priml", extras = ["sagent"] },
+    { name = "priml", extras = ["huggingface", "vision", "text", "parquet", "wandb", "babilong", "convextok", "craftax", "longmemeval", "nanochat", "rsna-knee", "ruler", "wellbore-geology"] },
     { name = "pyrefly", specifier = ">=1.4.0" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
@@ -2891,6 +2914,7 @@ dev = [
     { name = "safetensors", specifier = ">=0.8.0" },
     { name = "scipy-stubs", specifier = ">=1.18.1.1" },
     { name = "tqdm", specifier = ">=4.70.1" },
+    { name = "triton", marker = "sys_platform == 'linux'", specifier = ">=3.6.0" },
     { name = "ty", specifier = ">=1.2.0" },
     { name = "typos", specifier = ">=1.53.0" },
 ]
@@ -2904,8 +2928,7 @@ pre-commit = [
     { name = "hypothesis", specifier = ">=6.170.14" },
     { name = "nodejs-wheel-binaries", specifier = ">=24.19.0" },
     { name = "pre-commit", specifier = ">=4.7.0" },
-    { name = "priml", extras = ["hub"] },
-    { name = "priml", extras = ["sagent"] },
+    { name = "priml", extras = ["huggingface", "vision", "text", "parquet", "wandb", "babilong", "convextok", "craftax", "longmemeval", "nanochat", "rsna-knee", "ruler", "wellbore-geology"] },
     { name = "pyrefly", specifier = ">=1.4.0" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
@@ -2916,6 +2939,7 @@ pre-commit = [
     { name = "ruff", specifier = ">=0.17.3" },
     { name = "safetensors", specifier = ">=0.8.0" },
     { name = "scipy-stubs", specifier = ">=1.18.1.1" },
+    { name = "triton", marker = "sys_platform == 'linux'", specifier = ">=3.6.0" },
     { name = "ty", specifier = ">=1.2.0" },
     { name = "typos", specifier = ">=1.53.0" },
 ]
@@ -2923,12 +2947,12 @@ stubs = [{ name = "scipy-stubs", specifier = ">=1.18.1.1" }]
 test = [
     { name = "hypothesis", specifier = ">=6.170.14" },
     { name = "nodejs-wheel-binaries", specifier = ">=24.19.0" },
-    { name = "priml", extras = ["hub"] },
-    { name = "priml", extras = ["sagent"] },
+    { name = "priml", extras = ["huggingface", "vision", "text", "parquet", "wandb", "babilong", "convextok", "craftax", "longmemeval", "nanochat", "rsna-knee", "ruler", "wellbore-geology"] },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
     { name = "pytest-timeout", specifier = ">=2.4.0" },
     { name = "pytest-xdist", specifier = ">=3.8.0" },
+    { name = "triton", marker = "sys_platform == 'linux'", specifier = ">=3.6.0" },
 ]
 typecheck = [
     { name = "basedpyright", specifier = ">=1.40.2" },
@@ -2952,30 +2976,8 @@ wheels = [
 
 [[package]]
 name = "protobuf"
-version = "7.36.1"
-source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "python_full_version == '3.13.*'",
-    "python_full_version < '3.13'",
-]
-sdist = { url = "https://files.pythonhosted.org/packages/86/73/f66c748df06e7fe24e658eddd600d19c4b40bad836c97ce2d0ad9851fb6b/protobuf-7.36.1.tar.gz", hash = "sha256:d0f6470f0ce2b84e3feaea2d4b816378b37ba4d4aa08a274305373de93e2d524", size = 512499, upload-time = "2026-08-31T22:40:04.667Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/f7/6c/3a54a58f2948b0f485df9ecdd06590f15d0a7abf46a89d50c3de709ff4ff/protobuf-7.36.1-cp310-abi3-macosx_10_9_universal2.whl", hash = "sha256:3cf2ee25d006cee57294a1196ea43b37feb78e0dcd1e8af5c1aeddb777655aca", size = 456046, upload-time = "2026-08-31T22:39:56.865Z" },
-    { url = "https://files.pythonhosted.org/packages/6e/08/9f9548793c771095245c0eeaf0c84b76b16a5ef26158043d456f551344a0/protobuf-7.36.1-cp310-abi3-manylinux2014_aarch64.whl", hash = "sha256:43d3d37b1eb24c113b9b7d02008cac44e423f00b611b7781ae998d7623972969", size = 344226, upload-time = "2026-08-31T22:39:58.263Z" },
-    { url = "https://files.pythonhosted.org/packages/fe/51/1bdbd612fa3c51e42ea6f45d05e84dc748ddcd2663e1aa1e89a00a33facd/protobuf-7.36.1-cp310-abi3-manylinux2014_s390x.whl", hash = "sha256:39c518c05586c016d7874ff6079ee115bcec1ea5fbb1d177fbf7867ef4c67e44", size = 357229, upload-time = "2026-08-31T22:39:59.198Z" },
-    { url = "https://files.pythonhosted.org/packages/22/df/c799fe7a05ef16ba853a59db01f3a2c5f7d0676469589ccc4874f76a2a88/protobuf-7.36.1-cp310-abi3-manylinux2014_x86_64.whl", hash = "sha256:97198b77e369a0abd8e262b8f6c7266c55ddb796a3a12c76d7b8881188ed83aa", size = 343228, upload-time = "2026-08-31T22:40:00.179Z" },
-    { url = "https://files.pythonhosted.org/packages/3d/33/d4724ec5d86d496fe4108e220618aa0837ad3423a7af7ccdd9684ccc77c8/protobuf-7.36.1-cp310-abi3-win32.whl", hash = "sha256:0b53ce95272aad50ad25d7ff03373743209822e8ba42ea7fad27d2bee1547d00", size = 443002, upload-time = "2026-08-31T22:40:01.32Z" },
-    { url = "https://files.pythonhosted.org/packages/db/37/155788a0d8daded960375af604202805308169f9b859419ea0aa370946e2/protobuf-7.36.1-cp310-abi3-win_amd64.whl", hash = "sha256:51139351435d9b43d88a55eaa49fb6f737fbb478fb0cbf2cf694d1a04a9d3363", size = 456518, upload-time = "2026-08-31T22:40:02.494Z" },
-    { url = "https://files.pythonhosted.org/packages/39/ca/c47f91d3cab175b01fd8c4f0d80fdf8613be876cc616e66ad281a59c5ddf/protobuf-7.36.1-py3-none-any.whl", hash = "sha256:7d951e46b3f963d6c264c367c437921de9d5aedd9c3f9612b9077736b4e3ad5c", size = 179813, upload-time = "2026-08-31T22:40:03.54Z" },
-]
-
-[[package]]
-name = "protobuf"
 version = "7.37.1"
 source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "python_full_version == '3.14.*'",
-]
 sdist = { url = "https://files.pythonhosted.org/packages/09/7c/fce343fae4aba7b09f027d29c98eb005dc464f7ba12eb3b6b43187c3a178/protobuf-7.37.1.tar.gz", hash = "sha256:31850dc4fd9169be656bcf8f02821cf58f952e50470e5d528490e07d0cdf6019", size = 542364, upload-time = "2026-12-18T21:01:35.325Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ec/5e/92e4f253cdc5a3c5ff1ddddef8342294480e75d7fd36cf3b0329ee21fa67/protobuf-7.37.1-cp310-abi3-macosx_10_9_universal2.whl", hash = "sha256:e68478a816f168492354ee05fea56fd114ecf3d19014a9e8bd2afb15ecb82713", size = 486514, upload-time = "2026-12-18T21:01:26.117Z" },
@@ -3642,8 +3644,8 @@ wheels = [
 
 [[package]]
 name = "rekursiv-ai-typings"
-version = "0.1.33.dev2+g365be0c39"
-source = { git = "https://github.com/rekursiv-ai/typings?branch=main#365be0c3959f44d05d4ea9171d0127e8aac2205f" }
+version = "0.1.33.dev3+g1034833cf"
+source = { git = "https://github.com/rekursiv-ai/typings?branch=main#1034833cfa74db8efb45ca732e7bcf37bc4de541" }
 
 [[package]]
 name = "requests"
@@ -4738,8 +4740,7 @@ dependencies = [
     { name = "opentelemetry-sdk" },
     { name = "packaging" },
     { name = "platformdirs" },
-    { name = "protobuf", version = "7.36.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version != '3.14.*'" },
-    { name = "protobuf", version = "7.37.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.14.*'" },
+    { name = "protobuf" },
     { name = "pydantic" },
     { name = "pyyaml" },
     { name = "requests" },

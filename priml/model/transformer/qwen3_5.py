@@ -17,7 +17,7 @@ import torch
 
 from priml import hub
 from priml.model.attention.gated_attention import GatedAttention
-from priml.model.attention.qwen3_5_delta import Qwen35GatedDeltaNet
+from priml.model.attention.gated_delta_net import GatedDeltaNet, torch_delta_rule
 from priml.model.attention.rope import HuggingFaceFrequencies, RoPE, YarnScaling
 from priml.model.custom_types import (
     ChannelsIn,
@@ -28,9 +28,11 @@ from priml.model.custom_types import (
     stream,
 )
 from priml.model.embedding import Embedding
+from priml.model.init import log_uniform
 from priml.model.linear import Linear
-from priml.model.norm import CenteredRMSNorm
+from priml.model.norm import CenteredRMSNorm, Qwen35RMSNormGated
 from priml.model.special import TiedLinear
+from priml.model.state_dict import checkpoint_model
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3_5_weights import remap_hf_state_dict
@@ -111,7 +113,7 @@ class Qwen35(Transformer):
                     attention.norm_qk = norm.copy_tree()
                     block.attn = attention
                 else:
-                    delta = Qwen35GatedDeltaNet.Config()
+                    delta = qwen35_delta_net(eps=norm.eps)
                     delta.num_heads_k = _positive(config, name="linear_num_key_heads")
                     delta.num_heads_v = _positive(config, name="linear_num_value_heads")
                     if delta.num_heads_v % delta.num_heads_k:
@@ -132,7 +134,6 @@ class Qwen35(Transformer):
                         name="linear_conv_kernel_dim",
                     )
                     delta.init_weight = init
-                    propagate_attr(config=delta.norm, name="eps", value=norm.eps)
                     block.attn = delta
                 result.block.append(block)
             return result
@@ -190,9 +191,9 @@ class Qwen35(Transformer):
             non_text=non_text,
         )
         target_dtype = weights["proj_in.weight"].dtype if dtype is None else dtype
-        model = config.make().to(device=device, dtype=target_dtype)
-        model.load_state_dict(weights)
-        return model
+        # RoPE's dtype marker is not in the checkpoint.
+        model = checkpoint_model(config, weights, rebuilt=(RoPE,))
+        return model.to(device=device, dtype=target_dtype)
 
     @override
     def reset_parameters(self) -> None:
@@ -294,6 +295,24 @@ class Qwen35(Transformer):
             self.hidden_states(x, cache=cache, **kwargs),
             **kwargs,
         )
+
+
+def qwen35_delta_net(*, eps: float) -> GatedDeltaNet.Config:
+    """Return Qwen3.5's gated delta layer; its widths and projections are the caller's.
+
+    Args:
+      eps: The gated norm's epsilon, a checkpoint's ``rms_norm_eps``.
+
+    Returns:
+      delta: The layer with Qwen3.5's gated norm, decay init and torch kernels.
+
+    """
+    delta = GatedDeltaNet.Config()
+    norm = delta.norm = Qwen35RMSNormGated.Config()
+    norm.eps = eps
+    delta.init_decay = partial(log_uniform, low=0.01, high=16.0)
+    delta.delta_rule = torch_delta_rule
+    return delta
 
 
 def _text_config(config: Mapping[str, object]) -> dict[str, object]:

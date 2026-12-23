@@ -23,7 +23,9 @@ from priml.baselines.oscillator.pretrained import AssetManifest, ModelFiles
 try:
     from huggingface_hub import hf_hub_download
 except ImportError as error:
-    raise ImportError("Install priml[hub] to prepare pretrained assets.") from error
+    raise ImportError(
+        "Install priml[huggingface] to prepare pretrained assets.",
+    ) from error
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -37,6 +37,8 @@ from priml.math.probability import (
     log_gamma_correction,
     log_gamma_difference,
     log_prob_discretized_logistic,
+    mask_top_k,
+    mask_top_p,
     ndtr,
     ndtri,
     pdf_logit_distribution,
@@ -1552,6 +1554,104 @@ def test_gumbel_max_adds_float32_noise_and_picks_along_the_last_axis() -> None:
     finally:
         torch.set_default_dtype(default)
     assert torch.equal(actual, expected)
+
+
+def test_top_k_keeps_the_k_likeliest_per_row_and_caps_k() -> None:
+    logits = [[0.0, 3.0, 1.0, 2.0], [5.0, 4.0, 6.0, 0.0], [1.0, 1.0, 9.0, 2.0]]
+    assert mask_top_k(logits, 2).tolist() == [
+        [False, True, False, True],
+        [True, False, True, False],
+        [False, False, True, True],
+    ]
+    assert mask_top_k(logits, 9).all()
+    assert mask_top_k(logits, 0).all()
+    assert mask_top_k(logits, 0).dtype == mask_top_k(logits, 1).dtype == torch.bool
+    assert mask_top_k(logits, 1).tolist() == [
+        [False, True, False, False],
+        [False, False, True, False],
+        [False, False, True, False],
+    ]
+    # Rank three: ``k`` caps at the vocabulary, the last axis, not the second.
+    stacked = torch.tensor(logits).expand(2, 3, 4)
+    assert mask_top_k(stacked, 4).all()
+
+
+def test_top_p_keeps_the_boundary_token() -> None:
+    """Of 4 equal tokens at ``p=0.5``, exclusive sums ``[0, .25, .5, .75]`` keep 3."""
+    assert mask_top_p(torch.zeros(3, 4), 0.5).sum(dim=-1).tolist() == [3, 3, 3]
+    assert mask_top_p(torch.zeros(3, 4), 1.0).all()
+
+
+def test_top_p_of_one_keeps_all_where_float_mass_passes_one() -> None:
+    """The mass before the last of these sums past 1 in float32."""
+    logits = torch.tensor([4.4, -1.6, 2.0, 16.7])
+    assert mask_top_p(logits, 1.0).all()
+
+
+def test_top_p_keeps_tokens_at_their_vocabulary_positions() -> None:
+    keep = mask_top_p([[1.0, 0.0, 9.0, 0.5, 0.2]], 0.5)
+    assert keep.tolist() == [[False, False, True, False, False]]
+
+
+def test_top_p_of_what_top_k_left() -> None:
+    """Top-k leaves 3 of 5; top-p 0.7 of their softmax keeps 2."""
+    logits = torch.tensor([[5.0, 4.0, 3.0, 2.0, 1.0], [1.0, 5.0, 4.0, 3.0, 2.0]])
+    left = logits.masked_fill(~mask_top_k(logits, 3), -math.inf)
+    assert mask_top_p(left, 0.7).tolist() == [
+        [True, True, False, False, False],
+        [False, True, True, False, False],
+    ]
+
+
+def test_top_p_uses_rank_three_vocabulary_axis() -> None:
+    logits = torch.tensor(
+        [
+            [
+                [5.0, 4.0, 3.0, 2.0, 1.0],
+                [1.0, 5.0, 4.0, 3.0, 2.0],
+                [2.0, 1.0, 5.0, 4.0, 3.0],
+            ],
+            [
+                [3.0, 2.0, 1.0, 5.0, 4.0],
+                [4.0, 3.0, 2.0, 1.0, 5.0],
+                [5.0, 4.0, 3.0, 2.0, 1.0],
+            ],
+        ],
+    )
+    keep = mask_top_p(logits, 0.7)
+    assert keep.shape == logits.shape
+    assert torch.equal(keep.sum(dim=-1), torch.full((2, 3), 2))
+    assert keep.gather(-1, logits.argmax(dim=-1, keepdim=True)).all()
+
+
+def test_top_p_float16_drops_excluded_tokens() -> None:
+    logits = torch.tensor([[0.0, -1.0, -2.0]], dtype=torch.float16)
+    assert mask_top_p(logits, 0.8).tolist() == [[True, True, False]]
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_top_p_masks_finite_floor_and_preserves_infinite_tails(
+    dtype: torch.dtype,
+) -> None:
+    """Top-p must mask finite floors while preserving pre-masked tails."""
+    floor = torch.full((2, 3), torch.finfo(dtype).min, dtype=dtype)
+    assert mask_top_p(floor, 0.4).tolist() == [[True, True, False]] * 2
+    tail = torch.tensor([[0.0, -math.inf, -math.inf]], dtype=dtype)
+    assert mask_top_p(tail, 0.4).tolist() == [[True, False, False]]
+
+
+def test_masked_logits_pass_gradient_to_the_tokens_they_keep() -> None:
+    """Kept logits get a gradient through the sort; dropped ones get none."""
+    logits = torch.tensor([[2.0, 0.0, 1.0, -1.0]], requires_grad=True)
+    # `softmax`: [.64, .09, .24, .03]; the nucleus of 0.7 holds the first and third.
+    keep = mask_top_k(logits, 3) & mask_top_p(logits, 0.7)
+    masked = logits.masked_fill(~keep, -math.inf)
+    (masked.softmax(dim=-1) * torch.tensor([1.0, 2.0, 3.0, 4.0])).sum().backward()
+    assert keep.tolist() == [[True, False, True, False]]
+    assert logits.grad is not None
+    assert logits.grad[0, 1] == logits.grad[0, 3] == 0
+    assert logits.grad[0, 0] != 0
+    assert logits.grad[0, 2] != 0
 
 
 def test_without_a_generator_an_nvidia_gpu_draws_through_the_kernel(

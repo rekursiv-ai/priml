@@ -23,6 +23,7 @@ from priml.model.attention.rope import RoPE, rotate_activation_dtype
 from priml.model.custom_types import AttentionKernel, TensorModule, stream
 from priml.model.norm import QwenRMSNorm, RMSNorm
 from priml.model.sequential import Sequential
+from priml.model.state_dict import checkpoint_model
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3 import Qwen3, remap_hf_state_dict
@@ -221,14 +222,12 @@ class FrozenQwen:
         config.proj_out.elements[0] = self.config.norm.copy_tree().update(
             config.proj_out.elements[0],
         )
-        # Allocating on meta avoids allocating and initializing eight billion
-        # unused random parameters before assigning the acquired checkpoint.
-        with torch.device("meta"):
-            model = config.make()
-        for module in model.modules():
-            if isinstance(module, RoPE):
-                module.to_empty(device="cpu")
-        model.load_state_dict(remap_hf_state_dict(state, config), assign=True)
+        # RoPE's dtype marker is not in the checkpoint.
+        model = checkpoint_model(
+            config,
+            remap_hf_state_dict(state, config),
+            rebuilt=(RoPE,),
+        )
         return (
             model.to(device=self.config.device, dtype=dtype)
             .eval()

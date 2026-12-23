@@ -2,11 +2,13 @@
 
 from collections.abc import Sequence
 from typing import cast
+from unittest.mock import Mock
 
 import dataclasses
 
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
+import pytest
 import torch
 
 from priml.baselines.craftax.world_model.batch import (
@@ -41,6 +43,17 @@ def test_episode_start_then_obs_act_pairs() -> None:
     assert batch.pos[0, :7].tolist() == list(range(7))
     assert batch.action[0, 2].item() == 10
     assert batch.cells[batch.frame_of[0, 1], 0, 0].item() == 10
+
+
+def test_registering_names_packed_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the uncached registration: another module's test may register first."""
+    registered = Mock()
+    monkeypatch.setattr(
+        "priml.baselines.craftax.world_model.batch.register_dataclass",
+        registered,
+    )
+    register_packed_batch.__wrapped__()
+    registered.assert_called_once_with(PackedBatch)
 
 
 def test_a_registered_packed_batch_is_a_pytree_of_its_fields() -> None:

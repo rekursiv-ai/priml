@@ -9,15 +9,19 @@ Run regeneration through pytest so Priml's deterministic math setup applies.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, TypedDict, Unpack, override
+from typing import TYPE_CHECKING, Final, TypedDict, Unpack, cast, override
+from unittest.mock import Mock
 
+import itertools
 import math
 import sys
 
-from configgle import Makes
-from torch import Tensor
+from configgle import Fig
+from torch import Tensor, nn
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils.flop_counter import FlopCounterMode
 
@@ -27,27 +31,50 @@ import torch
 from priml.cost import cost
 from priml.math import gated_delta_rule
 from priml.math.probability import weyl_randn
+from priml.model.attention import gated_delta_net
 from priml.model.attention.gated_delta_net import GatedDeltaNet, _fla_chunk
+from priml.model.attention.paged_kvcache import PagedDeltaState, PageSlots
+from priml.model.init import log_uniform
 from priml.model.linear import Linear
 from priml.model.lora import LoraLinear
+from priml.model.transformer.qwen3_5 import qwen35_delta_net
 from priml.testing.bfb import (
     assert_bfb_against_golden,
     bfb_devices,
     first_tensor,
     move_to_device,
+    portable_half_precision,
 )
 from priml.testing.devices import fake_accelerator
 from priml.testing.golden import assert_pprint_golden
+from priml.testing.qwen3_5 import hf_tensor, torch_reference
 
 
 if TYPE_CHECKING:
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+    from transformers.cache_utils import DynamicCache, LinearAttentionCacheLayerMixin
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
 else:
     from wrapt import lazy_import
 
     chunk_gated_delta_rule = lazy_import(
         "fla.ops.gated_delta_rule",
         "chunk_gated_delta_rule",
+    )
+    # 3.4s fresh-process import.
+    DynamicCache = lazy_import("transformers.cache_utils", "DynamicCache")
+    LinearAttentionCacheLayerMixin = lazy_import(
+        "transformers.cache_utils",
+        "LinearAttentionCacheLayerMixin",
+    )
+    Qwen3_5TextConfig = lazy_import(
+        "transformers.models.qwen3_5.configuration_qwen3_5",
+        "Qwen3_5TextConfig",
+    )
+    Qwen3_5GatedDeltaNet = lazy_import(
+        "transformers.models.qwen3_5.modeling_qwen3_5",
+        "Qwen3_5GatedDeltaNet",
     )
 
 
@@ -121,7 +148,6 @@ def test_gated_delta_net_builds_each_projection_from_its_config() -> None:
 
     model = config.make()
 
-    assert model.proj_z is not None
     projections = (
         model.proj_qkv,
         model.proj_z,
@@ -133,17 +159,6 @@ def test_gated_delta_net_builds_each_projection_from_its_config() -> None:
         assert projection.bias is None
         assert torch.equal(projection.weight, torch.ones_like(projection.weight))
     assert model.proj_out.depth_index == ((1, 3),)
-
-
-def _slotted_delta() -> GatedDeltaNet.Config:
-    config = GatedDeltaNet.Config()
-    config.channels_in = 7
-    config.num_heads_k = 2
-    config.num_heads_v = 4
-    config.channels_k_head = 6
-    config.channels_v_head = 5
-    config.conv_kernel_size = 3
-    return config
 
 
 def test_gated_delta_net_default_slots_build_todays_projections_bit_for_bit() -> None:
@@ -172,7 +187,6 @@ def test_gated_delta_net_slots_reach_every_projection() -> None:
     config.proj_a = LoraLinear.Config()
     config.proj_out = LoraLinear.Config()
     model = config.make()
-    assert model.proj_z is not None
     assert model.proj_z.weight.dtype == model.proj_b.weight.dtype == torch.bfloat16
     for projection, shape in (
         (model.proj_qkv, (7, 2 * 2 * 6 + 4 * 5)),
@@ -185,13 +199,7 @@ def test_gated_delta_net_slots_reach_every_projection() -> None:
 
 
 def test_gated_delta_net_loads_a_state_dict_with_the_old_projection_names() -> None:
-    config = GatedDeltaNet.Config()
-    config.channels_in = 7
-    config.num_heads_k = 2
-    config.num_heads_v = 4
-    config.channels_k_head = 6
-    config.channels_v_head = 5
-    config.conv_kernel_size = 3
+    config = _slotted_delta()
     source = config.make()
     renames = {
         "proj_qkv": "in_proj_qkv",
@@ -259,6 +267,15 @@ def test_finalize_sizes_an_unsized_norm_and_keeps_a_stated_width() -> None:
     assert finalized.norm.channels_in == 3
 
 
+def test_the_norm_takes_the_output_gate_and_nothing_else_applies_it() -> None:
+    config = _slotted_delta()
+    config.norm = _GateOnly.Config()
+    model = config.make()
+    x = torch.randn(2, 3, 7)
+    with torch.no_grad():
+        assert torch.equal(model(x), model.proj_out(model.proj_z(x)))
+
+
 def test_gated_delta_net_forward():
     m = GatedDeltaNet.Config(
         channels_in=64,
@@ -311,28 +328,6 @@ def test_gated_delta_net_never_initializes_a_closed_gate():
         assert bool(torch.isfinite(model.A_log).all())
 
 
-class _Ungated(GatedDeltaNet):
-    """The base forward under a config that declines the output gate."""
-
-    class Config(Makes["_Ungated"], GatedDeltaNet.Config):
-        @override
-        def uses_output_gate(self) -> bool:
-            return False
-
-
-def test_gated_delta_net_forward_requires_the_output_gate() -> None:
-    model = _Ungated.Config(
-        channels_in=8,
-        num_heads_k=1,
-        num_heads_v=1,
-        channels_k_head=2,
-        channels_v_head=2,
-    ).make()
-    assert model.proj_z is None
-    with pytest.raises(ValueError, match="requires an output gate projection"):
-        model(torch.randn(2, 3, 8))
-
-
 def test_default_decay_init_is_the_log_of_a_draw_from_zero_to_sixteen() -> None:
     torch.manual_seed(0)
     weight = torch.empty(4096)
@@ -365,15 +360,10 @@ def test_gated_delta_net_cuda_kernel_matches_the_torch_fallback() -> None:
     torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)
 
 
-class _CudaInput(Tensor):
-    """CPU storage with the CUDA flag set, to reach the fla dispatch."""
-
-    is_cuda = True
-
-
-def test_gated_delta_net_routes_cuda_input_through_the_fla_kernel(
+def test_gated_delta_net_routes_cuda_input_through_the_fla_kernels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A chunk reaches fla's chunked kernel; a cached decode its recurrent one."""
     model = GatedDeltaNet.Config(
         channels_in=8,
         num_heads_k=1,
@@ -381,56 +371,40 @@ def test_gated_delta_net_routes_cuda_input_through_the_fla_kernel(
         channels_k_head=2,
         channels_v_head=2,
     ).make()
-    x = torch.randn(2, 3, 8)
-    calls: list[dict[str, object]] = []
-
-    def fla_kernel(
-        query: Tensor,
-        key: Tensor,
-        value: Tensor,
-        *,
-        g: Tensor,
-        beta: Tensor,
-        initial_state: Tensor | None,
-        output_final_state: bool,
-        use_qk_l2norm_in_kernel: bool,
-    ) -> tuple[Tensor, Tensor | None]:
-        calls.append(
-            {
-                "initial_state": initial_state,
-                "output_final_state": output_final_state,
-                "use_qk_l2norm_in_kernel": use_qk_l2norm_in_kernel,
-            },
+    x = torch.randn(2, 4, 8)
+    calls: list[tuple[str, bool, bool]] = []
+    for name, kernel in (
+        ("chunk_gated_delta_rule", gated_delta_rule.chunk_gated_delta_rule),
+        (
+            "fused_recurrent_gated_delta_rule",
+            gated_delta_rule.recurrent_gated_delta_rule,
+        ),
+    ):
+        monkeypatch.setattr(
+            gated_delta_net,
+            name,
+            partial(_recorded, kernel, name=name, calls=calls),
         )
-        return gated_delta_rule.chunk_gated_delta_rule(
-            query,
-            key,
-            value,
-            g=g,
-            beta=beta,
-            initial_state=initial_state,
-            output_final_state=output_final_state,
-            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-        )
-
-    monkeypatch.setattr(
-        sys.modules[GatedDeltaNet.__module__],
-        "chunk_gated_delta_rule",
-        fla_kernel,
-    )
 
     with torch.no_grad():
-        actual = model(_CudaInput(x))
-        expected = model(x)
+        cached: dict[str, Tensor] = {}
+        actual = [model(_CudaInput(x))] + [
+            model(_CudaInput(x[:, chunk]), cache={(): cached})
+            for chunk in (slice(0, 3), slice(3, 4))
+        ]
+        dense: dict[str, Tensor] = {}
+        expected = [model(x)] + [
+            model(x[:, chunk], cache={(): dense})
+            for chunk in (slice(0, 3), slice(3, 4))
+        ]
 
     assert calls == [
-        {
-            "initial_state": None,
-            "output_final_state": False,
-            "use_qk_l2norm_in_kernel": True,
-        },
+        ("chunk_gated_delta_rule", False, False),
+        ("chunk_gated_delta_rule", False, True),
+        ("fused_recurrent_gated_delta_rule", True, True),
     ]
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got.as_subclass(Tensor), want, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("device", bfb_devices(), ids=str)
@@ -471,6 +445,15 @@ def test_gated_delta_net_traces_and_places() -> None:
     assert cost(config, x).params == sum(p.numel() for p in module.parameters())
 
 
+def test_the_reference_configuration_traces() -> None:
+    """Placement is not checked: the gated delta rule uses a compiled scan."""
+    config = _qwen(key_heads=2, value_heads=4)
+    module = config.make()
+    assert cost(config, torch.randn(2, 3, 8)).params == sum(
+        p.numel() for p in module.parameters()
+    )
+
+
 def test_a_fake_accelerator_input_reaches_fla_through_its_fake_backed_op() -> None:
     """A Triton launch would fail on fake tensors; the op's fake shapes the output."""
     module = GatedDeltaNet.Config(
@@ -486,79 +469,6 @@ def test_a_fake_accelerator_input_reaches_fla_through_its_fake_backed_op() -> No
         out = module.to(device)(x.to(device))
     assert out.device.type == device.type
     assert out.shape == x.shape
-
-
-class _FlaFakes:
-    """CPU stand-ins for fla's kernels that record what each receives."""
-
-    def __init__(self) -> None:
-        self.scales: list[float] = []
-        self.devices: list[int | None] = []
-        self.normed: list[Tensor] = []
-
-    def device_ctx(self, index: int | None) -> AbstractContextManager[object]:
-        self.devices.append(index)
-        return nullcontext()
-
-    def l2norm_fwd(self, x: Tensor) -> tuple[Tensor, Tensor]:
-        assert x.is_contiguous()
-        return 2 * x, x.new_full(x.shape[:-1], 3.0)
-
-    def l2norm_bwd(self, y: Tensor, rstd: Tensor, dy: Tensor) -> Tensor:
-        self.normed.append(y)
-        return dy * rstd[..., None]
-
-    def chunk_fwd(
-        self,
-        *,
-        q: Tensor,
-        k: Tensor,
-        v: Tensor,
-        g: Tensor,
-        beta: Tensor,
-        scale: float,
-        initial_state: Tensor | None,
-        output_final_state: bool,
-    ) -> tuple[Tensor, ...]:
-        assert initial_state is None
-        assert not output_final_state
-        self.scales.append(scale)
-        out = (v + q.sum(-1, keepdim=True) * beta[..., None]).double()
-        a = k.new_full((*v.shape[:-1], 64), 5.0)
-        return (g + 1, out, a, *([k] * 6))
-
-    def chunk_bwd(self, **kwargs: Unpack[_ChunkBwdKwargs]) -> tuple[Tensor, ...]:
-        assert kwargs["initial_state"] is None
-        assert kwargs["dht"] is None
-        a = kwargs["A"]
-        assert torch.equal(a, torch.full_like(a, 5.0))
-        self.scales.append(kwargs["scale"])
-        k = kwargs["k"]
-        return (
-            kwargs["q"].double() + 1,
-            k.double() + 2,
-            kwargs["v"].double() + kwargs["do"],
-            kwargs["beta"].double() + 3,
-            kwargs["g"].double() + 4,
-            k,
-            k,
-            k,
-        )
-
-
-class _ChunkBwdKwargs(TypedDict):
-    """The keywords ``chunk_gated_delta_rule_bwd`` receives from the op."""
-
-    q: Tensor
-    k: Tensor
-    v: Tensor
-    g: Tensor
-    beta: Tensor
-    A: Tensor
-    scale: float
-    initial_state: Tensor | None
-    do: Tensor
-    dht: Tensor | None
 
 
 def test_fla_chunk_wires_fla_forward_and_backward(
@@ -690,6 +600,915 @@ def test_fla_chunk_op_matches_the_direct_fla_call_bit_for_bit() -> None:
     direct, through_op = results
     for expected, actual in zip(direct, through_op, strict=True):
         assert torch.equal(expected, actual)
+
+
+def test_packed_rows_equal_each_row_run_alone_bit_for_bit() -> None:
+    native = _qwen().make()
+    # Batch 1: GatedDeltaNet.forward refuses packed rows in more than one row.
+    x = torch.randn(1, 3 + 6 + 2, 8, requires_grad=True)
+    bounds = torch.tensor([0, 3, 9, 11], dtype=torch.int32)
+    packed = native(x, cu_seqlens=bounds)
+    alone = torch.cat(
+        [native(x[:, start:end]) for start, end in itertools.pairwise([0, 3, 9, 11])],
+        dim=1,
+    )
+    assert torch.equal(packed, alone)
+    # Run as one sequence, the later rows inherit the first row's state.
+    whole = native(x).detach()
+    assert (whole[:, :3] - packed[:, :3]).abs().max() < 1e-6
+    assert (whole[:, 3:] - packed[:, 3:]).abs().max() > 1e-3
+    (gradient,) = torch.autograd.grad(packed.square().sum(), x)
+    (expected,) = torch.autograd.grad(alone.square().sum(), x)
+    assert torch.equal(gradient, expected)
+
+
+def test_packed_rows_refuse_a_cache_or_a_batch() -> None:
+    native = _qwen().make()
+    bounds = torch.tensor([0, 3, 5], dtype=torch.int32)
+    with pytest.raises(ValueError, match=r"cu_seqlens packs one row"):
+        native(torch.randn(2, 5, 8), cu_seqlens=bounds)
+    cache = {native.depth_index: native.alloc_kv_cache(batch=1, max_seq=5)}
+    with pytest.raises(ValueError, match=r"cu_seqlens with a cache"):
+        # Batch 1, so the cache is refused rather than the batch.
+        native(torch.randn(1, 5, 8), cu_seqlens=bounds, cache=cache)
+    with pytest.raises(TypeError, match=r"cu_seqlens must be a Tensor"):
+        native(torch.randn(2, 5, 8), cu_seqlens=[0, 3, 5])
+
+
+def test_packed_cuda_rows_reach_fla_once_with_their_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    native = _qwen().make()
+    # Batch 1: GatedDeltaNet.forward refuses packed rows in more than one row.
+    x = torch.randn(1, 3 + 6 + 2, 8)
+    bounds = torch.tensor([0, 3, 9, 11], dtype=torch.int32)
+    calls: list[Tensor] = []
+    monkeypatch.setattr(
+        gated_delta_net,
+        "chunk_gated_delta_rule",
+        partial(_rows_alone, calls=calls),
+    )
+    with torch.no_grad():
+        actual = native(_CudaInput(x), cu_seqlens=bounds)
+        expected = native(x, cu_seqlens=bounds)
+    assert len(calls) == 1
+    assert calls[0].dtype == torch.int64
+    assert calls[0].tolist() == [0, 3, 9, 11]
+    torch.testing.assert_close(actual.as_subclass(Tensor), expected)
+
+
+@pytest.mark.gpu_triton
+# fla's NSA module warns and falls back to its own kernels when flash_attn is absent.
+@pytest.mark.filterwarnings("ignore:Flash Attention is not installed:ImportWarning")
+def test_packed_rows_on_cuda_equal_each_row_through_fla_alone() -> None:
+    # Fla on both sides: against the torch kernels it drifts with row length.
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA device")
+    torch.manual_seed(0)
+    native = _qwen().make().cuda()
+    # Rows longer than one 64-token chunk, so fla's varlen chunking is exercised.
+    lengths = (70, 130, 5)
+    bounds = [0, *itertools.accumulate(lengths)]
+    x = torch.randn(1, sum(lengths), 8, device="cuda")
+    with torch.no_grad():
+        packed = native(x, cu_seqlens=torch.tensor(bounds, device="cuda").int())
+        alone = torch.cat(
+            [
+                native(
+                    x[:, start:end],
+                    cu_seqlens=torch.tensor([0, end - start], device="cuda").int(),
+                )
+                for start, end in itertools.pairwise(bounds)
+            ],
+            dim=1,
+        )
+    torch.testing.assert_close(packed, alone, rtol=0, atol=1e-6)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_delta_reference_forward_and_gradients(dtype: torch.dtype) -> None:
+    reference = _reference().to(dtype=dtype)
+    native = _qwen().make().to(dtype=dtype)
+    native.load_state_dict(reference.state_dict(), strict=True)
+    input_ref = torch.randn(2, 5, 8, dtype=dtype, requires_grad=True)
+    input_native = input_ref.detach().clone().requires_grad_()
+    with portable_half_precision():
+        expected = hf_tensor(cast(object, reference(input_ref)))
+        actual = native(input_native)
+        assert torch.equal(actual, expected)
+        expected.float().square().sum().backward()
+        actual.float().square().sum().backward()
+    assert input_native.grad is not None
+    assert input_ref.grad is not None
+    assert torch.equal(input_native.grad, input_ref.grad)
+    hf_names = {
+        "proj_qkv.weight": "in_proj_qkv.weight",
+        "proj_z.weight": "in_proj_z.weight",
+        "proj_b.weight": "in_proj_b.weight",
+        "proj_a.weight": "in_proj_a.weight",
+        "proj_out.weight": "out_proj.weight",
+    }
+    for name, parameter in native.named_parameters():
+        expected_parameter = reference.get_parameter(hf_names.get(name, name))
+        assert parameter.grad is not None
+        assert expected_parameter.grad is not None
+        assert torch.equal(parameter.grad, expected_parameter.grad), name
+
+
+def test_delta_cache_continuation_and_serialization(tmp_path: Path) -> None:
+    reference = _reference()
+    native = _qwen().make()
+    native.load_state_dict(reference.state_dict(), strict=True)
+    config = Qwen3_5TextConfig(
+        num_hidden_layers=2,
+        layer_types=["linear_attention", "full_attention"],
+    )
+    reference_cache = DynamicCache(config=config)
+    cache = native.alloc_kv_cache(batch=2, max_seq=9)
+    assert not cache
+    reference_layer = reference_cache.layers[0]
+    assert isinstance(reference_layer, LinearAttentionCacheLayerMixin)
+    for length in (2, 1, 3, 1):
+        x = torch.randn(2, length, 8)
+        expected = hf_tensor(cast(object, reference(x, cache=reference_cache)))
+        actual = native(x, cache={native.depth_index: cache})
+        assert torch.equal(actual, expected)
+        assert reference_layer.conv_states[0] is not None
+        assert reference_layer.recurrent_states[0] is not None
+        assert torch.equal(cache["conv_state"], reference_layer.conv_states[0])
+        assert torch.equal(
+            cache["recurrent_state"],
+            reference_layer.recurrent_states[0],
+        )
+    path = tmp_path / "delta.pt"
+    torch.save(cache, path)
+    reloaded = torch.load(path, weights_only=True)
+    assert isinstance(reloaded, dict)
+    raw_cache = cast(dict[object, object], reloaded)
+    assert all(
+        isinstance(name, str) and isinstance(tensor, Tensor)
+        for name, tensor in raw_cache.items()
+    )
+    tensor_cache = cast(dict[str, Tensor], reloaded)
+    x = torch.randn(2, 3, 8)
+    expected = native(x, cache={native.depth_index: cache})
+    actual = native(x, cache={native.depth_index: tensor_cache})
+    assert torch.equal(actual, expected)
+
+
+def test_delta_warm_chunk_matches_the_reference_rounding() -> None:
+    """Warm chunks of 2 and 33 tokens round SiLU as Hugging Face does."""
+    reference = _reference()
+    native = _qwen().make()
+    native.load_state_dict(reference.state_dict(), strict=True)
+    reference_cache = DynamicCache(
+        config=Qwen3_5TextConfig(
+            num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
+        ),
+    )
+    cache = native.alloc_kv_cache(batch=2, max_seq=40)
+    generator = torch.Generator().manual_seed(0)
+    for length in (4, 1, 2, 33):
+        x = torch.randn(2, length, 8, generator=generator)
+        expected = hf_tensor(cast(object, reference(x, cache=reference_cache)))
+        assert torch.equal(native(x, cache={native.depth_index: cache}), expected)
+
+
+def test_delta_cold_chunk_shorter_than_a_long_kernel_matches_the_reference() -> None:
+    """A cached first chunk shorter than the kernel is left-padded to one kernel.
+
+    With a 40-tap convolution, a 20-token row is long enough that its SiLU
+    rounding depends on the padded length.
+    """
+    reference = _reference(kernel=40)
+    native = _qwen(kernel=40).make()
+    native.load_state_dict(reference.state_dict(), strict=True)
+    reference_cache = DynamicCache(
+        config=Qwen3_5TextConfig(
+            num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
+        ),
+    )
+    cache = native.alloc_kv_cache(batch=2, max_seq=20)
+    x = torch.randn(2, 20, 8, generator=torch.Generator().manual_seed(0))
+    expected = hf_tensor(cast(object, reference(x, cache=reference_cache)))
+    assert torch.equal(native(x, cache={native.depth_index: cache}), expected)
+    assert cache["conv_state"].shape == (2, 2 * 4 + 2 * 3, 40)
+
+
+def test_delta_grouped_key_heads_match_the_reference() -> None:
+    """Two key heads, each shared by two value heads, split and repeat per head."""
+    reference = _reference(key_heads=2, value_heads=4)
+    native = _qwen(key_heads=2, value_heads=4).make()
+    native.load_state_dict(reference.state_dict(), strict=True)
+    x = torch.randn(2, 5, 8, generator=torch.Generator().manual_seed(0))
+    expected = hf_tensor(cast(object, reference(x)))
+    assert torch.equal(native(x), expected)
+
+
+def test_delta_masking_and_arbitrary_batch_shape() -> None:
+    reference = _reference()
+    native = _qwen().make()
+    native.load_state_dict(reference.state_dict(), strict=True)
+    x = torch.randn(2, 3, 4, 8)
+    mask = torch.tensor([[[0, 0, 1, 1]]]).expand(2, 3, 4)
+    expected = hf_tensor(
+        cast(object, reference(x.reshape(6, 4, 8), attention_mask=mask.reshape(6, 4))),
+    )
+    actual = native(x, attention_mask=mask)
+    assert torch.equal(actual.reshape(6, 4, 8), expected)
+
+
+@pytest.mark.parametrize("attention_mask", [object(), "padding"])
+def test_delta_rejects_non_tensor_attention_mask(attention_mask: object) -> None:
+    native = _qwen().make()
+    with pytest.raises(TypeError, match=r"^attention_mask must be a Tensor or None\.$"):
+        native(torch.randn(2, 3, 8), attention_mask=attention_mask)
+
+
+def test_delta_float64_mask_keeps_the_input_dtype() -> None:
+    native = _qwen().make()
+    x = torch.randn(2, 3, 8, generator=torch.Generator().manual_seed(0))
+    output = native(x, attention_mask=torch.ones(2, 3, dtype=torch.float64))
+    assert output.dtype == torch.float32
+    assert torch.equal(output, native(x))
+
+
+def test_delta_float32_convolution_in_a_bfloat16_layer_keeps_the_layer_dtype() -> None:
+    """The depthwise convolution runs at its own dtype; the chunk keeps the input's."""
+    native = _qwen().make().to(dtype=torch.bfloat16)
+    native.conv1d.float()
+    cache = native.alloc_kv_cache(batch=2, max_seq=3)
+    output = native(
+        torch.randn(2, 3, 8, dtype=torch.bfloat16),
+        cache={native.depth_index: cache},
+    )
+    assert output.dtype == torch.bfloat16
+    assert cache["conv_state"].dtype == torch.bfloat16
+
+
+def test_delta_cache_is_keyed_by_the_configured_depth_index() -> None:
+    config = _qwen(key_heads=2, value_heads=4)
+    config.depth_index = ((1, 2),)
+    native = config.make()
+    cache: dict[str, Tensor] = {}
+    native(torch.randn(2, 3, 8), cache={((1, 2),): cache})
+    assert set(cache) == {"conv_state", "recurrent_state"}
+
+
+def test_delta_layer_with_no_cached_state_runs_uncached() -> None:
+    native = _qwen().make()
+    x = torch.randn(2, 3, 8, generator=torch.Generator().manual_seed(0))
+    cache: dict[tuple[tuple[int, int], ...], object] = {native.depth_index: None}
+    assert torch.equal(native(x, cache=cache), native(x))
+
+
+@pytest.mark.parametrize("state_name", ["conv_state", "recurrent_state"])
+def test_delta_rejects_partial_cache_without_mutation(state_name: str) -> None:
+    native = _qwen().make()
+    cache = {state_name: torch.randn(2, 3, 4, 5)}
+    original = cache[state_name].clone()
+    with pytest.raises(
+        TypeError,
+        match=r"^cache must be empty or contain only Tensor conv_state and "
+        r"recurrent_state\.$",
+    ):
+        native(torch.randn(2, 3, 8), cache={native.depth_index: cache})
+    assert cache.keys() == {state_name}
+    assert torch.equal(cache[state_name], original)
+
+
+@pytest.mark.parametrize(
+    ("state_name", "axis", "dtype_or_layout", "device"),
+    [
+        ("conv_state", 0, None, None),
+        ("conv_state", 1, None, None),
+        ("conv_state", 2, None, None),
+        ("recurrent_state", 0, None, None),
+        ("recurrent_state", 1, None, None),
+        ("recurrent_state", 2, None, None),
+        ("recurrent_state", 3, None, None),
+        ("conv_state", None, torch.bfloat16, None),
+        ("recurrent_state", None, torch.bfloat16, None),
+        ("conv_state", None, None, torch.device("meta")),
+        ("recurrent_state", None, None, torch.device("meta")),
+        ("conv_state", None, torch.sparse_coo, None),
+        ("recurrent_state", None, torch.sparse_coo, None),
+    ],
+    ids=(
+        "conv-batch",
+        "conv-channels",
+        "conv-kernel",
+        "recurrent-batch",
+        "recurrent-heads",
+        "recurrent-key-width",
+        "recurrent-value-width",
+        "conv-dtype",
+        "recurrent-dtype",
+        "conv-device",
+        "recurrent-device",
+        "conv-layout",
+        "recurrent-layout",
+    ),
+)
+def test_delta_rejects_incompatible_cache_state_without_mutation(
+    state_name: str,
+    axis: int | None,
+    dtype_or_layout: torch.dtype | torch.layout | None,
+    device: torch.device | None,
+) -> None:
+    native = _qwen().make()
+    cache = native.alloc_kv_cache(batch=2, max_seq=3)
+    native(torch.randn(2, 3, 8), cache={native.depth_index: cache})
+    state = cache[state_name]
+    if axis is not None:
+        cache[state_name] = state.narrow(axis, start=0, length=1).clone()
+    elif dtype_or_layout is torch.sparse_coo:
+        cache[state_name] = state.to_sparse()
+    elif dtype_or_layout is not None:
+        assert isinstance(dtype_or_layout, torch.dtype)
+        cache[state_name] = state.to(dtype=dtype_or_layout)
+    else:
+        assert device is not None
+        cache[state_name] = state.to(device=device)
+    original = dict(cache)
+    original_values = {
+        name: tensor.clone()
+        for name, tensor in cache.items()
+        if tensor.device.type != "meta"
+    }
+    with pytest.raises(ValueError, match=r"^cache state is incompatible with input\.$"):
+        native(torch.randn(2, 3, 8), cache={native.depth_index: cache})
+    assert cache.keys() == original.keys()
+    for name, tensor in cache.items():
+        assert tensor is original[name]
+        if name in original_values:
+            assert torch.equal(
+                tensor.to_dense(),
+                other=original_values[name].to_dense(),
+            )
+
+
+@pytest.mark.parametrize("autocast", [False, True])
+def test_delta_cache_matches_projection_and_recurrence_dtypes(autocast: bool) -> None:
+    native = _qwen().make()
+    cache = native.alloc_kv_cache(batch=1, max_seq=2)
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
+        native(torch.randn(2, 3, 8), cache={native.depth_index: cache})
+        native(torch.randn(2, 3, 8), cache={native.depth_index: cache})
+    expected_conv_dtype = torch.bfloat16 if autocast else torch.float32
+    assert cache["conv_state"].dtype == expected_conv_dtype
+    assert cache["recurrent_state"].dtype == torch.float32
+
+
+def test_delta_cache_requires_the_rule_to_return_its_final_state() -> None:
+    config = _qwen()
+    config.delta_rule = _stateless
+    native = config.make()
+    cache = native.alloc_kv_cache(batch=2, max_seq=4)
+    with pytest.raises(ValueError, match=r"^Delta kernel returned no cache state\.$"):
+        native(torch.randn(2, 3, 8), cache={native.depth_index: cache})
+
+
+@pytest.mark.parametrize("family", ["default", "reference", "reference-ungated"])
+def test_paged_rows_continue_each_slot_as_a_dense_cache_does(family: str) -> None:
+    """The sampler keeps a state slot per sequence; each step continues it."""
+    config = (
+        GatedDeltaNet.Config()
+        if family == "default"
+        else _qwen(key_heads=2, value_heads=4, width_k=3, width_v=5)
+    )
+    config.channels_in = 8
+    config.num_heads_k = 2
+    config.num_heads_v = 4
+    config.channels_k_head = 3
+    config.channels_v_head = 5
+    if family == "reference-ungated":
+        config.norm = GatedDeltaNet.Config().norm
+    # Slow decays, so a row's state still matters at its next step.
+    config.init_decay = partial(log_uniform, low=0.01, high=0.1)
+    torch.manual_seed(0)
+    native = config.make().eval()
+    xs = (torch.randn(5, 8), torch.randn(7, 8))
+    with torch.no_grad():
+        actual, state, lengths = _paged_run(native, xs)
+        for row, slot in ((0, 2), (1, 1)):
+            expected, cache = _dense_run(native, xs[row], lengths[row])
+            torch.testing.assert_close(actual[row], expected)
+            torch.testing.assert_close(
+                state.recurrent[slot],
+                cache["recurrent_state"][0],
+            )
+            # The packed projection rounds unlike each row's alone on a CPU.
+            torch.testing.assert_close(state.conv[slot], cache["conv_state"][0, :, 1:])
+    assert not state.conv[0].any()
+    assert not state.recurrent[0].any()
+
+
+def test_paged_cuda_rows_reach_fla_with_each_slot_s_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prefills and mixed steps chunk; a step of single tokens steps recurrently."""
+    calls: list[tuple[str, Tensor, Tensor]] = []
+    for name, decode in (
+        ("chunk_gated_delta_rule", False),
+        ("fused_recurrent_gated_delta_rule", True),
+    ):
+        monkeypatch.setattr(
+            gated_delta_net,
+            name,
+            partial(_varlen_rows, decode=decode, calls=calls),
+        )
+    torch.manual_seed(0)
+    native = _qwen().make().eval()
+    xs = (torch.randn(5, 8), torch.randn(7, 8))
+    with torch.no_grad():
+        expected, _, _ = _paged_run(native, xs)
+        actual, _, _ = _paged_run(native, (_CudaInput(xs[0]), _CudaInput(xs[1])))
+    assert [name for name, _, _ in calls] == ["chunk", "chunk", "recurrent"]
+    assert [tuple(initial.shape) for _, initial, _ in calls] == [(2, 2, 4, 3)] * 3
+    assert not calls[0][1].any()
+    assert calls[1][1].any()
+    assert all(bounds.dtype == torch.int64 for _, _, bounds in calls)
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got.as_subclass(Tensor), want)
+
+
+def test_one_paged_row_reaches_fla_as_a_batch_of_one_without_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One sequence takes fla's dense path, which reads no bounds back to the host."""
+    bounds: list[object] = []
+    for name in ("chunk_gated_delta_rule", "fused_recurrent_gated_delta_rule"):
+        monkeypatch.setattr(
+            gated_delta_net,
+            name,
+            partial(_unbounded_rows, bounds=bounds),
+        )
+    torch.manual_seed(0)
+    native = _qwen().make().eval()
+    x = torch.randn(5, 8)
+    slots = PageSlots(
+        mapping=torch.zeros(0, dtype=torch.long),
+        states=torch.tensor([1]),
+    )
+    state = native.alloc_paged_state(num_states=2, slots=slots)
+    outputs: list[Tensor] = []
+    with torch.no_grad():
+        for start, end, longest in ((0, 4, 4), (4, 5, 1)):
+            outputs.append(
+                native(
+                    _CudaInput(x[start:end]),
+                    cache={native.depth_index: state},
+                    cu_seqlens=torch.tensor([0, end - start], dtype=torch.int32),
+                    max_seqlen_q=longest,
+                ).as_subclass(Tensor),
+            )
+        expected, _ = _dense_run(native, x, [4, 1])
+    assert bounds == [None, None]
+    torch.testing.assert_close(torch.cat(outputs), expected)
+
+
+def test_a_decode_steps_every_row_in_one_call_reading_no_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A captured decode graph may not read the boundaries back to the host."""
+    stepped = Mock(wraps=gated_delta_rule.recurrent_gated_delta_rule)
+    chunked = Mock(wraps=gated_delta_rule.chunk_gated_delta_rule)
+    monkeypatch.setattr(gated_delta_rule, "recurrent_gated_delta_rule", stepped)
+    monkeypatch.setattr(gated_delta_rule, "chunk_gated_delta_rule", chunked)
+    torch.manual_seed(0)
+    native = _qwen().make().eval()
+    xs = (torch.randn(5, 8), torch.randn(7, 8))
+    with torch.no_grad():
+        _paged_run(native, xs)
+    # The prefill's 2 rows and the mixed step's 2 chunk; the decode steps once.
+    assert chunked.call_count == 4
+    assert stepped.call_count == 1
+    query = cast(Tensor, stepped.call_args.kwargs["query"])
+    assert query.shape[:2] == (2, 1)
+
+
+def test_a_state_pool_needs_the_rows_boundaries() -> None:
+    native = _qwen().make()
+    slots = PageSlots(mapping=torch.zeros(0, dtype=torch.long))
+    state = native.alloc_paged_state(num_states=2, slots=slots)
+    with pytest.raises(TypeError, match="needs cu_seqlens"):
+        native(torch.randn(3, 8), cache={native.depth_index: state})
+
+
+def test_a_state_pool_requires_the_kernel_to_return_its_final_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gated_delta_rule, "chunk_gated_delta_rule", _stateless)
+    native = _qwen().make()
+    slots = PageSlots(
+        mapping=torch.zeros(0, dtype=torch.long),
+        states=torch.tensor([1, 2]),
+    )
+    state = native.alloc_paged_state(num_states=3, slots=slots)
+    with pytest.raises(ValueError, match=r"^Delta kernel returned no cache state\.$"):
+        native(
+            torch.randn(5, 8),
+            cache={native.depth_index: state},
+            cu_seqlens=torch.tensor([0, 2, 5], dtype=torch.int32),
+            max_seqlen_q=3,
+        )
+
+
+def test_paged_rows_keep_the_layer_dtype_around_a_float32_convolution() -> None:
+    native = _qwen(key_heads=2, value_heads=4).make().to(dtype=torch.bfloat16)
+    native.conv1d.float()
+    xs = (torch.randn(5, 8), torch.randn(7, 8))
+    with torch.no_grad():
+        outputs, state, _ = _paged_run(native, (xs[0].bfloat16(), xs[1].bfloat16()))
+    assert {output.dtype for output in outputs} == {torch.bfloat16}
+    assert state.conv.dtype == torch.float32
+
+
+def test_a_paged_decode_runs_wholly_on_the_pool_s_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every index the rows' convolution builds lives beside the pool."""
+    monkeypatch.setattr(gated_delta_net, "fused_recurrent_gated_delta_rule", _held)
+    native = _qwen().make()
+    with fake_accelerator("GatedDeltaNet") as device:
+        native = native.to(device)
+        slots = PageSlots(
+            mapping=torch.zeros(0, dtype=torch.long, device=device),
+            states=torch.tensor([2, 1], device=device),
+        )
+        state = native.alloc_paged_state(num_states=3, slots=slots)
+        output = native(
+            torch.randn(2, 8, device=device),
+            cache={native.depth_index: state},
+            cu_seqlens=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
+            max_seqlen_q=1,
+        )
+    assert (output.device.type, output.shape) == (device.type, (2, 8))
+
+
+@pytest.mark.gpu_triton
+# fla's NSA module warns and falls back to its own kernels when flash_attn is absent.
+@pytest.mark.filterwarnings("ignore:Flash Attention is not installed:ImportWarning")
+def test_paged_rows_on_cuda_continue_as_on_the_host() -> None:
+    """Fla's varlen kernels, from gathered states, against priml's own per row."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA device")
+    torch.manual_seed(0)
+    native = _qwen().make().eval()
+    xs = (torch.randn(5, 8), torch.randn(7, 8))
+    with torch.no_grad():
+        expected, host, _ = _paged_run(native, xs)
+        actual, device, _ = _paged_run(native.cuda(), (xs[0].cuda(), xs[1].cuda()))
+    # fla's dots round in TF32; a row continued from the wrong state is off by tenths.
+    close = partial(torch.testing.assert_close, rtol=0, atol=1e-3)
+    for got, want in zip(actual, expected, strict=True):
+        close(got.cpu(), want)
+    close(device.recurrent.cpu(), host.recurrent)
+    close(device.conv.cpu(), host.conv)
+
+
+def _slotted_delta() -> GatedDeltaNet.Config:
+    config = GatedDeltaNet.Config()
+    config.channels_in = 7
+    config.num_heads_k = 2
+    config.num_heads_v = 4
+    config.channels_k_head = 6
+    config.channels_v_head = 5
+    config.conv_kernel_size = 3
+    return config
+
+
+def _qwen(
+    *,
+    key_heads: int = 1,
+    value_heads: int = 2,
+    kernel: int = 4,
+    width_k: int = 4,
+    width_v: int = 3,
+) -> GatedDeltaNet.Config:
+    """Return the delta layer as ``Qwen35.Config.from_hf`` configures it."""
+    config = qwen35_delta_net(eps=1e-6)
+    config.channels_in = 8
+    config.num_heads_k = key_heads
+    config.num_heads_v = value_heads
+    config.channels_k_head = width_k
+    config.channels_v_head = width_v
+    config.conv_kernel_size = kernel
+    return config
+
+
+def _reference(
+    *,
+    key_heads: int = 1,
+    value_heads: int = 2,
+    kernel: int = 4,
+) -> nn.Module:
+    pytest.importorskip("transformers")
+    config = Qwen3_5TextConfig(
+        hidden_size=8,
+        num_hidden_layers=2,
+        layer_types=["linear_attention", "full_attention"],
+        linear_key_head_dim=4,
+        linear_value_head_dim=3,
+        linear_num_key_heads=key_heads,
+        linear_num_value_heads=value_heads,
+        linear_conv_kernel_dim=kernel,
+    )
+    return torch_reference(Qwen3_5GatedDeltaNet(config, layer_idx=0))
+
+
+# A 3-token and a 4-token prefill run packed together, then one decodes while the other
+# prefills 2 more, then both decode: 5 and 7 tokens in all.
+def _paged_run(
+    native: GatedDeltaNet,
+    xs: tuple[Tensor, Tensor],
+) -> tuple[list[Tensor], PagedDeltaState, list[list[int]]]:
+    """Run two sequences' packed rows through state slots 2 and 1."""
+    steps = (((3, 4), 4), ((1, 2), 2), ((1, 1), 1))
+    slots = PageSlots(mapping=torch.zeros(0, dtype=torch.long))
+    state = native.alloc_paged_state(num_states=3, slots=slots)
+    slots.states = torch.tensor([2, 1], device=xs[0].device)
+    done = [0, 0]
+    outputs: list[list[Tensor]] = [[], []]
+    for lengths, longest in steps:
+        rows = [
+            x[start : start + n] for x, start, n in zip(xs, done, lengths, strict=True)
+        ]
+        bounds = torch.tensor([0, lengths[0], sum(lengths)], dtype=torch.int32)
+        packed = native(
+            torch.cat(rows),
+            cache={native.depth_index: state},
+            cu_seqlens=bounds.to(xs[0].device),
+            max_seqlen_q=longest,
+        )
+        for row, output in enumerate(packed.split(lengths)):
+            outputs[row].append(output)
+        done = [start + n for start, n in zip(done, lengths, strict=True)]
+    return (
+        [torch.cat(row) for row in outputs],
+        state,
+        [[step[0][row] for step in steps] for row in range(2)],
+    )
+
+
+def _dense_run(
+    native: GatedDeltaNet,
+    x: Tensor,
+    lengths: Sequence[int],
+) -> tuple[Tensor, dict[str, Tensor]]:
+    """Run one sequence's ``[T, C]`` tokens through a dense cache in chunks."""
+    # A dense cache holds one length for every row, so each sequence runs alone.
+    cache = native.alloc_kv_cache(batch=1, max_seq=x.shape[0])
+    outputs: list[Tensor] = []
+    start = 0
+    for length in lengths:
+        outputs.append(
+            native(x[None, start : start + length], cache={native.depth_index: cache}),
+        )
+        start += length
+    return torch.cat(outputs, dim=1)[0], cache
+
+
+def _recorded(
+    kernel: Callable[..., tuple[Tensor, Tensor | None]],
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    *,
+    name: str,
+    calls: list[tuple[str, bool, bool]],
+    g: Tensor,
+    beta: Tensor,
+    initial_state: Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+) -> tuple[Tensor, Tensor | None]:
+    """Stand in for one of fla's kernels with priml's, recording each call."""
+    assert use_qk_l2norm_in_kernel
+    calls.append((name, initial_state is not None, output_final_state))
+    return kernel(
+        query.as_subclass(Tensor),
+        key.as_subclass(Tensor),
+        value.as_subclass(Tensor),
+        g=g.as_subclass(Tensor),
+        beta=beta.as_subclass(Tensor),
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=True,
+    )
+
+
+def _rows_alone(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    *,
+    calls: list[Tensor],
+    g: Tensor,
+    beta: Tensor,
+    cu_seqlens: Tensor,
+    use_qk_l2norm_in_kernel: bool,
+) -> tuple[Tensor, None]:
+    """Stand in for fla's varlen chunk with priml's kernel on each row alone."""
+    assert use_qk_l2norm_in_kernel
+    calls.append(cu_seqlens)
+    rows = [
+        gated_delta_rule.chunk_gated_delta_rule(
+            query=query[:, start:end],
+            key=key[:, start:end],
+            value=value[:, start:end],
+            g=g[:, start:end],
+            beta=beta[:, start:end],
+            use_qk_l2norm_in_kernel=True,
+        )[0]
+        for start, end in itertools.pairwise(cast(Sequence[int], cu_seqlens.tolist()))
+    ]
+    return torch.cat(rows, dim=1), None
+
+
+def _varlen_rows(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    *,
+    decode: bool,
+    calls: list[tuple[str, Tensor, Tensor]],
+    g: Tensor,
+    beta: Tensor,
+    initial_state: Tensor,
+    output_final_state: bool,
+    cu_seqlens: Tensor,
+    use_qk_l2norm_in_kernel: bool,
+) -> tuple[Tensor, Tensor | None]:
+    """Stand in for fla's varlen kernels with the host's per-row path."""
+    assert output_final_state
+    assert use_qk_l2norm_in_kernel
+    calls.append(("recurrent" if decode else "chunk", initial_state, cu_seqlens))
+    return gated_delta_net._delta_rows(
+        query.as_subclass(Tensor),
+        key.as_subclass(Tensor),
+        value.as_subclass(Tensor),
+        g=g.as_subclass(Tensor),
+        beta=beta.as_subclass(Tensor),
+        initial=initial_state.as_subclass(Tensor),
+        cu_seqlens=cu_seqlens,
+        decode=decode,
+    )
+
+
+def _unbounded_rows(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    *,
+    bounds: list[object],
+    g: Tensor,
+    beta: Tensor,
+    initial_state: Tensor,
+    output_final_state: bool,
+    cu_seqlens: Tensor | None,
+    use_qk_l2norm_in_kernel: bool,
+) -> tuple[Tensor, Tensor | None]:
+    """Stand in for fla's kernels on one row, recording the bounds it was given."""
+    assert output_final_state
+    assert use_qk_l2norm_in_kernel
+    bounds.append(cu_seqlens)
+    return gated_delta_net._delta_rows(
+        query.as_subclass(Tensor),
+        key.as_subclass(Tensor),
+        value.as_subclass(Tensor),
+        g=g.as_subclass(Tensor),
+        beta=beta.as_subclass(Tensor),
+        initial=initial_state.as_subclass(Tensor),
+        cu_seqlens=torch.tensor([0, query.shape[1]]),
+        decode=query.shape[1] == 1,
+    )
+
+
+def _stateless(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    **kwargs: object,
+) -> tuple[Tensor, None]:
+    """Return zeros and no final state, as a kernel that drops it would."""
+    del query, key, kwargs
+    return torch.zeros_like(value), None
+
+
+def _held(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    *,
+    initial_state: Tensor,
+    **kwargs: object,
+) -> tuple[Tensor, Tensor]:
+    """Return zeros and the initial state unchanged, on the inputs' device."""
+    del query, key, kwargs
+    return torch.zeros_like(value), initial_state
+
+
+class _CudaInput(Tensor):
+    """CPU storage with the CUDA flag set, to reach the fla dispatch."""
+
+    is_cuda = True
+
+
+class _FlaFakes:
+    """CPU stand-ins for fla's kernels that record what each receives."""
+
+    def __init__(self) -> None:
+        self.scales: list[float] = []
+        self.devices: list[int | None] = []
+        self.normed: list[Tensor] = []
+
+    def device_ctx(self, index: int | None) -> AbstractContextManager[object]:
+        self.devices.append(index)
+        return nullcontext()
+
+    def l2norm_fwd(self, x: Tensor) -> tuple[Tensor, Tensor]:
+        assert x.is_contiguous()
+        return 2 * x, x.new_full(x.shape[:-1], 3.0)
+
+    def l2norm_bwd(self, y: Tensor, rstd: Tensor, dy: Tensor) -> Tensor:
+        self.normed.append(y)
+        return dy * rstd[..., None]
+
+    def chunk_fwd(
+        self,
+        *,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        g: Tensor,
+        beta: Tensor,
+        scale: float,
+        initial_state: Tensor | None,
+        output_final_state: bool,
+    ) -> tuple[Tensor, ...]:
+        assert initial_state is None
+        assert not output_final_state
+        self.scales.append(scale)
+        out = (v + q.sum(-1, keepdim=True) * beta[..., None]).double()
+        a = k.new_full((*v.shape[:-1], 64), 5.0)
+        return (g + 1, out, a, *([k] * 6))
+
+    def chunk_bwd(self, **kwargs: Unpack[_ChunkBwdKwargs]) -> tuple[Tensor, ...]:
+        assert kwargs["initial_state"] is None
+        assert kwargs["dht"] is None
+        a = kwargs["A"]
+        assert torch.equal(a, torch.full_like(a, 5.0))
+        self.scales.append(kwargs["scale"])
+        k = kwargs["k"]
+        return (
+            kwargs["q"].double() + 1,
+            k.double() + 2,
+            kwargs["v"].double() + kwargs["do"],
+            kwargs["beta"].double() + 3,
+            kwargs["g"].double() + 4,
+            k,
+            k,
+            k,
+        )
+
+
+class _GateOnly(nn.Module):
+    """Return the gate it is handed, so the layer's output shows every gating."""
+
+    class Config(Fig["_GateOnly"]):
+        channels_in: int = -1
+        """Per-head value width, filled by the layer."""
+
+    def __init__(self, config: Config) -> None:
+        del config
+        super().__init__()
+
+    def reset_parameters(self) -> None:
+        """Hold no parameters."""
+
+    @override
+    def forward(self, x: Tensor, *, gate: Tensor, **kwargs: object) -> Tensor:
+        del x, kwargs
+        return gate
+
+
+class _ChunkBwdKwargs(TypedDict):
+    """The keywords ``chunk_gated_delta_rule_bwd`` receives from the op."""
+
+    q: Tensor
+    k: Tensor
+    v: Tensor
+    g: Tensor
+    beta: Tensor
+    A: Tensor
+    scale: float
+    initial_state: Tensor | None
+    do: Tensor
+    dht: Tensor | None
 
 
 if __name__ == "__main__":

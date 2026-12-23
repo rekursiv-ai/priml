@@ -26,20 +26,24 @@ import logging
 import platform
 import warnings
 
-from turbojpeg import DEFAULT_LIB_PATHS
-
-import imagesize
 import numpy as np
-import webp
 
 
+# The decoders come with the ``vision`` extra; the model layer imports this module
+# on a bare install.
 if TYPE_CHECKING:
     from PIL import Image
-    from turbojpeg import TurboJPEG
+    from turbojpeg import DEFAULT_LIB_PATHS, TurboJPEG
+
+    import imagesize
+    import webp
 else:
     from wrapt import lazy_import
 
-    Image = lazy_import("PIL.Image")  # ~60 ms; only the PIL decoder and probes need it.
+    Image = lazy_import("PIL.Image")
+    DEFAULT_LIB_PATHS = lazy_import("turbojpeg", "DEFAULT_LIB_PATHS")
+    imagesize = lazy_import("imagesize")
+    webp = lazy_import("webp")
 
 
 logger = logging.getLogger(__name__)

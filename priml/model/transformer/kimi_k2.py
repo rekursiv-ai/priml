@@ -66,6 +66,7 @@ from priml.model.moe import MoE, Router, SigmoidRouter, SoftmaxRouter
 from priml.model.norm import RMSNorm
 from priml.model.sequential import Sequential
 from priml.model.special import TiedLinear
+from priml.model.state_dict import checkpoint_model
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.transformer import Transformer, head_is_tied
@@ -418,8 +419,12 @@ class KimiK2(Transformer):
         """
         hf_config, hf_sd = hub.load_hf_checkpoint(path_or_repo)
         config = cls.Config.from_hf(hf_config).finalize()
-        model = config.make()
-        model.load_state_dict(remap_hf_state_dict(hf_sd, config))
+        # RoPE's dtype marker and MoE's balancing loss are not in the checkpoint.
+        model = checkpoint_model(
+            config,
+            remap_hf_state_dict(hf_sd, config),
+            rebuilt=(RoPE, MoE),
+        )
         model = model.to(
             dtype=dtype
             or hub.resolve_hf_dtype(str(hf_config.get("torch_dtype", "bfloat16"))),

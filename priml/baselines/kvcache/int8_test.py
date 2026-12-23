@@ -29,10 +29,10 @@ from priml.baselines.kvcache.int8 import (
 )
 from priml.model.attention.attention import Attention
 from priml.model.attention.gated_attention import GatedAttention
+from priml.model.attention.gated_delta_net import GatedDeltaNet
 from priml.model.attention.kvcache import KVCache, alloc_layer_cache
 from priml.model.attention.mla import MultiHeadLatentAttention
 from priml.model.attention.multi_stream import MultiStreamAttention
-from priml.model.attention.qwen3_5_delta import Qwen35GatedDeltaNet
 from priml.model.transformer.block import TransformerBlock
 
 
@@ -217,7 +217,7 @@ def test_layer_allocator_rejects_multistream_attention_before_decode() -> None:
 
 
 def test_layer_allocator_rejects_recurrent_delta_state_before_decode() -> None:
-    cfg = Qwen35GatedDeltaNet.Config()
+    cfg = GatedDeltaNet.Config()
     cfg.channels_in = 8
     cfg.num_heads_k = 2
     cfg.num_heads_v = 4
@@ -225,7 +225,7 @@ def test_layer_allocator_rejects_recurrent_delta_state_before_decode() -> None:
     cfg.channels_v_head = 5
     cfg.depth_index = ((0, 1),)
 
-    with pytest.raises(TypeError, match=r"Qwen35GatedDeltaNet.*supported"):
+    with pytest.raises(TypeError, match=r"GatedDeltaNet.*supported"):
         int8_layer_cache(cfg.make(), batch=2, max_seq=5)
 
 

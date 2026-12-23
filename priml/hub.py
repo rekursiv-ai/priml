@@ -57,10 +57,10 @@ def get_cache_dir() -> Path:
 
     Loaders whose library reads its own variable -- ``HF_HOME`` for Hugging
     Face -- do NOT come here; they let the library resolve its own path. This
-    function serves the loaders with no such variable (CLIP, EasyOCR,
-    Mamba2D), and hands them ``TORCH_HOME``: these are downloaded model
-    weights, exactly what that cache holds, so one variable governs one tree
-    instead of minting a parallel root nothing else knows about.
+    function serves the loaders with no such variable, and hands them
+    ``TORCH_HOME``: these are downloaded model weights, exactly what that
+    cache holds, so one variable governs one tree instead of minting a
+    parallel root nothing else knows about.
 
     ``torch.hub`` itself appends ``hub/`` (`torch.hub.get_dir`), so the
     tool subdirectories created here sit beside it, not inside it. With no
@@ -73,7 +73,7 @@ def get_cache_dir() -> Path:
       models_dir: Path to the model cache directory (created if absent).
 
     """
-    if torch_home := os.environ.get("TORCH_HOME", ""):
+    if (torch_home := os.environ.get("TORCH_HOME", "")) != "":
         models_dir = Path(torch_home)
     else:
         models_dir = cache_dir() / "rekursiv-ai" / "models"
@@ -307,10 +307,8 @@ def load_hf_checkpoint(
 ) -> tuple[dict[str, object], dict[str, Tensor]]:
     """Read an HF checkpoint's ``config.json`` and tensors as its files store them.
 
-    A local directory holding ``config.json`` is read in place; anything else
-    is a Hub repo id, whose ``config.json`` and safetensors shards are
-    downloaded into the Hugging Face cache and read the same way. Either way
-    each tensor keeps its file's name and dtype. Building the model through
+    The files are where :func:`hf_checkpoint_dir` finds them. Each tensor
+    keeps its file's name and dtype. Building the model through
     transformers instead renames whatever its module tree names differently
     (transformers 5 fuses each layer's MoE experts into 3-D tensors) and
     materializes every weight on the host first.
@@ -326,23 +324,41 @@ def load_hf_checkpoint(
       ReadError: ``config.json`` is not a JSON object.
 
     """
-    path = Path(path_or_repo)
-    if not (path / "config.json").exists():
-        path = Path(
-            snapshot_download(
-                str(path_or_repo),
-                allow_patterns=["config.json", "*.safetensors"],
-            ),
-        )
+    path = hf_checkpoint_dir(path_or_repo)
     hf_config = json_loads((path / "config.json").read_text(), dict[str, object])
     return hf_config, load_local_state_dict(path)
+
+
+def hf_checkpoint_dir(path_or_repo: Path | str) -> Path:
+    """Return an HF checkpoint's directory: a local one in place, else the Hub's.
+
+    A local directory holding ``config.json`` is read in place; anything else
+    is a Hub repo id, whose ``config.json`` and safetensors shards are
+    downloaded into the Hugging Face cache.
+
+    Args:
+      path_or_repo: Local checkpoint directory, or a HuggingFace repo id.
+
+    Returns:
+      directory: Holds the checkpoint's ``config.json`` and weight shards.
+
+    """
+    path = Path(path_or_repo)
+    if (path / "config.json").exists():
+        return path
+    return Path(
+        snapshot_download(
+            str(path_or_repo),
+            allow_patterns=["config.json", "*.safetensors"],
+        ),
+    )
 
 
 def hf_checkpoint_file(path_or_repo: Path | str, name: str) -> Path | None:
     """Return one file of an HF checkpoint, read in place or fetched from the Hub.
 
     A local directory holding ``config.json`` is read in place, as
-    :func:`load_hf_checkpoint` reads it; anything else is a Hub repo id.
+    :func:`hf_checkpoint_dir` reads it; anything else is a Hub repo id.
 
     Args:
       path_or_repo: Local checkpoint directory, or a HuggingFace repo id.

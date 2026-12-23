@@ -59,23 +59,17 @@ class PagePool:
         self._holders[page] = 1
         return page
 
-    def admit(
-        self,
-        tokens: Sequence[int],
-        *,
-        budget: int,
-    ) -> tuple[list[int], int] | None:
+    def admit(self, tokens: Sequence[int]) -> tuple[list[int], int] | None:
         """Hold pages for ``tokens``, reusing the ones that hold its leading full pages.
 
         The last token is always computed, so the step returns its hidden state.
 
         Args:
           tokens: The sequence's tokens.
-          budget: Most tokens the caller may compute.
 
         Returns:
-          pages: The sequence's pages, in order, or None: the tokens left to
-            compute exceed ``budget``, or the pages left exceed the free ones.
+          pages: The sequence's pages, in order, or None when the pages left
+            exceed the free ones.
           cached: Leading tokens the reused pages already hold.
 
         """
@@ -91,7 +85,7 @@ class PagePool:
             hits.append(page)
         needed = -(-len(tokens) // size) - len(hits)
         reclaimed = sum(not self._holders[page] for page in hits)
-        if len(tokens) - len(hits) * size > budget or needed + reclaimed > self.free:
+        if needed + reclaimed > self.free:
             return None
         for page in hits:
             if not self._holders[page]:

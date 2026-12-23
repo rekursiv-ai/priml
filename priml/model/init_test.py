@@ -23,6 +23,7 @@ from priml.model.init import (
     fill_truncated_normal,
     kaiming_normal,
     kaiming_uniform,
+    log_uniform,
     mup_output,
     normal,
     truncated_normal,
@@ -61,6 +62,7 @@ def test_init_api_text(regenerate_golden: bool) -> None:
                 fan_in_truncated_normal,
                 unit_fan_in_uniform,
                 mup_output,
+                log_uniform,
             )
         ),
     )
@@ -100,6 +102,25 @@ def test_initializers_preserve_their_distribution_and_depth_scaling(
         torch.manual_seed(37)
         call_init(initializer, actual, depth_index=depth_index)
     assert torch.equal(actual, expected)
+
+
+def test_log_uniform_spans_its_range_in_the_log() -> None:
+    weight = torch.empty(64, 65)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        log_uniform(weight, low=0.01, high=16.0)
+    rates = weight.exp()
+    assert rates.min() >= 0.01 * (1 - 1e-6)
+    assert rates.max() <= 16 * (1 + 1e-6)
+    assert rates.min() < 0.1
+    assert rates.max() > 15.9
+
+
+def test_log_uniform_takes_an_exact_zero_draw_to_the_smallest_normal() -> None:
+    """``log(0)`` would close a delta head forever; a zero draw stays finite."""
+    weight = torch.empty(2, 3)
+    log_uniform(weight, low=0.0, high=0.0)
+    assert torch.equal(weight, torch.full_like(weight, torch.finfo().tiny).log())
 
 
 def test_call_init_with_depth():

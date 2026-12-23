@@ -27,13 +27,13 @@ def test_page_0_is_never_handed_out_and_a_released_page_is_taken_last() -> None:
 def test_a_readmitted_sequence_reuses_its_full_pages_and_computes_the_rest() -> None:
     pool = PagePool(num_pages=8, page_size=2)
     tokens = [5, 6, 7, 8, 9]
-    admitted = pool.admit(tokens, budget=16)
+    admitted = pool.admit(tokens)
     assert admitted is not None
     pages, cached = admitted
     assert (len(pages), cached) == (3, 0)
     assert pool.seal(pages, tokens, sealed=0, computed=5) == 2
     pool.release(pages)
-    again = pool.admit([*tokens, 4], budget=16)
+    again = pool.admit([*tokens, 4])
     assert again is not None
     reused, cached = again
     assert reused[:2] == pages[:2]
@@ -44,12 +44,12 @@ def test_a_whole_cached_prompt_still_computes_its_last_token() -> None:
     """The step returns the last token's hidden state, so that token is computed."""
     pool = PagePool(num_pages=8, page_size=2)
     tokens = [5, 6, 7, 8]
-    admitted = pool.admit(tokens, budget=16)
+    admitted = pool.admit(tokens)
     assert admitted is not None
     pages, _ = admitted
     pool.seal(pages, tokens, sealed=0, computed=4)
     pool.release(pages)
-    again = pool.admit(tokens, budget=16)
+    again = pool.admit(tokens)
     assert again is not None
     reused, cached = again
     assert reused[0] == pages[0]
@@ -60,10 +60,10 @@ def test_a_whole_cached_prompt_still_computes_its_last_token() -> None:
 def test_a_page_two_sequences_share_is_freed_by_the_last_to_release_it() -> None:
     pool = PagePool(num_pages=8, page_size=2)
     first_tokens = [5, 6, 7]
-    first = pool.admit(first_tokens, budget=16)
+    first = pool.admit(first_tokens)
     assert first is not None
     pool.seal(first[0], first_tokens, sealed=0, computed=3)
-    second = pool.admit([5, 6, 9], budget=16)
+    second = pool.admit([5, 6, 9])
     assert second is not None
     assert second == ([first[0][0], second[0][1]], 2)
     assert pool.free == 7 - 3
@@ -76,12 +76,12 @@ def test_a_page_two_sequences_share_is_freed_by_the_last_to_release_it() -> None
 def test_a_page_taken_again_forgets_the_tokens_it_held() -> None:
     pool = PagePool(num_pages=3, page_size=2)
     tokens = [5, 6, 7]
-    admitted = pool.admit(tokens, budget=16)
+    admitted = pool.admit(tokens)
     assert admitted is not None
     pool.seal(admitted[0], tokens, sealed=0, computed=3)
     pool.release(admitted[0])
     pool.release([pool.take(), pool.take()])
-    assert pool.admit(tokens, budget=16) == (admitted[0], 0)
+    assert pool.admit(tokens) == (admitted[0], 0)
 
 
 def test_sealing_continues_the_hash_chain_from_the_pages_already_sealed() -> None:
@@ -90,32 +90,31 @@ def test_sealing_continues_the_hash_chain_from_the_pages_already_sealed() -> Non
     """
     pool = PagePool(num_pages=8, page_size=2)
     tokens = [5, 6, 7, 8, 9]
-    admitted = pool.admit(tokens, budget=16)
+    admitted = pool.admit(tokens)
     assert admitted is not None
     pages, _ = admitted
     assert pool.seal(pages, tokens, sealed=0, computed=3) == 1
     assert pool.seal(pages, tokens, sealed=1, computed=5) == 2
     pool.release(pages)
-    other = pool.admit([1, 2, 7, 8, 9], budget=16)
+    other = pool.admit([1, 2, 7, 8, 9])
     assert other is not None
     assert other[1] == 0
-    again = pool.admit([*tokens, 3], budget=16)
+    again = pool.admit([*tokens, 3])
     assert again is not None
     assert again[0][:2] == pages[:2]
 
 
-def test_admission_counts_free_cached_pages_and_its_token_budget() -> None:
-    """Reusing a free page takes it from the free pages; cached tokens cost no budget."""
+def test_admission_counts_free_cached_pages() -> None:
+    """Reusing a free page takes it from the free pages."""
     pool = PagePool(num_pages=4, page_size=2)
     tokens = [5, 6, 7, 8, 9]
-    admitted = pool.admit(tokens, budget=16)
+    admitted = pool.admit(tokens)
     assert admitted is not None
     pool.seal(admitted[0], tokens, sealed=0, computed=5)
     pool.release(admitted[0])
-    assert pool.admit([*tokens, 4, 3], budget=16) is None
-    assert pool.admit([*tokens, 4], budget=1) is None
+    assert pool.admit([*tokens, 4, 3]) is None
     assert pool.free == 3
-    assert pool.admit([*tokens, 4], budget=2) is not None
+    assert pool.admit([*tokens, 4]) is not None
     assert pool.free == 0
 
 
@@ -125,11 +124,11 @@ def test_a_hash_shared_by_other_tokens_is_not_a_hit(
     monkeypatch.setattr(page_pool, "_page_hash", _one_name)
     pool = PagePool(num_pages=8, page_size=2)
     tokens = [5, 6, 7]
-    admitted = pool.admit(tokens, budget=16)
+    admitted = pool.admit(tokens)
     assert admitted is not None
     pool.seal(admitted[0], tokens, sealed=0, computed=3)
     pool.release(admitted[0])
-    other = pool.admit([1, 2, 3], budget=16)
+    other = pool.admit([1, 2, 3])
     assert other is not None
     assert other[1] == 0
 
@@ -140,8 +139,8 @@ def test_a_taken_page_leaves_no_name_and_a_same_named_page_keeps_its_own() -> No
     """
     pool = PagePool(num_pages=5, page_size=2)
     tokens = [5, 6, 7]
-    first = pool.admit(tokens, budget=16)
-    second = pool.admit([9, *tokens], budget=16)
+    first = pool.admit(tokens)
+    second = pool.admit([9, *tokens])
     assert first is not None
     assert second is not None
     pool.seal(first[0], tokens, sealed=0, computed=3)
@@ -150,7 +149,7 @@ def test_a_taken_page_leaves_no_name_and_a_same_named_page_keeps_its_own() -> No
     pool.release(first[0])
     pool.release(second[0])
     pool.take()
-    again = pool.admit(tokens, budget=16)
+    again = pool.admit(tokens)
     assert again is not None
     assert again[0][0] == twin[0]
     assert again[1] == 2

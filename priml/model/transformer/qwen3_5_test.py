@@ -19,16 +19,21 @@ import torch
 from priml.cost import cost
 from priml.model.attention.attention import Attention
 from priml.model.attention.gated_attention import GatedAttention
+from priml.model.attention.gated_delta_net import GatedDeltaNet, torch_delta_rule
 from priml.model.attention.kernel import SdpaNaive
 from priml.model.attention.kvcache import alloc_layer_cache
-from priml.model.attention.qwen3_5_delta import Qwen35GatedDeltaNet, Qwen35RMSNormGated
 from priml.model.attention.rope import HuggingFaceFrequencies, RoPE, YarnScaling
 from priml.model.custom_types import DepthIndex, LayerCache
 from priml.model.generate import generate
-from priml.model.norm import CenteredRMSNorm
+from priml.model.norm import CenteredRMSNorm, Qwen35RMSNormGated
 from priml.model.special import TiedLinear
 from priml.model.transformer.block import TransformerBlock
-from priml.model.transformer.qwen3_5 import Qwen35, _full_attention_mask, _layer_types
+from priml.model.transformer.qwen3_5 import (
+    Qwen35,
+    _full_attention_mask,
+    _layer_types,
+    qwen35_delta_net,
+)
 from priml.model.transformer.qwen3_5_weights import _sources
 from priml.testing.golden import assert_pprint_golden
 from priml.testing.qwen3_5 import hf_config
@@ -95,8 +100,9 @@ def test_from_hf_reads_float_fields_as_floats() -> None:
     assert isinstance(full.attn.rope.frequencies, HuggingFaceFrequencies.Config)
     assert isinstance(config.norm, CenteredRMSNorm.Config)
     assert isinstance(delta.norm1, CenteredRMSNorm.Config)
-    assert isinstance(delta.attn, Qwen35GatedDeltaNet.Config)
+    assert isinstance(delta.attn, GatedDeltaNet.Config)
     assert isinstance(delta.attn.norm, Qwen35RMSNormGated.Config)
+    assert delta.attn.delta_rule is torch_delta_rule
     init = full.attn.init_weight
     assert isinstance(init, partial)
     values = {
@@ -110,6 +116,25 @@ def test_from_hf_reads_float_fields_as_floats() -> None:
     assert {name: type(value) for name, value in values.items()} == dict.fromkeys(
         values,
         float,
+    )
+
+
+def test_from_hf_builds_each_delta_layer_from_the_qwen35_recipe() -> None:
+    config = Qwen35.Config.from_hf({**hf_config(), "rms_norm_eps": 0.25})
+    assert isinstance(config.block, list)
+    block = config.block[0]
+    assert isinstance(block, TransformerBlock.Config)
+    parsed = block.attn
+    assert isinstance(parsed, GatedDeltaNet.Config)
+    recipe = qwen35_delta_net(eps=0.25)
+    recipe.num_heads_k = parsed.num_heads_k
+    recipe.num_heads_v = parsed.num_heads_v
+    recipe.channels_k_head = parsed.channels_k_head
+    recipe.channels_v_head = parsed.channels_v_head
+    recipe.conv_kernel_size = parsed.conv_kernel_size
+    recipe.init_weight = parsed.init_weight
+    assert recipe.pformat(hide_default_values=False) == parsed.pformat(
+        hide_default_values=False,
     )
 
 
@@ -433,11 +458,11 @@ def test_layer_types_default_to_a_full_attention_interval() -> None:
         if isinstance(block, TransformerBlock.Config)
     ]
     assert attentions == [
-        "Qwen35GatedDeltaNet.Config",
-        "Qwen35GatedDeltaNet.Config",
+        "GatedDeltaNet.Config",
+        "GatedDeltaNet.Config",
         "GatedAttention.Config",
-        "Qwen35GatedDeltaNet.Config",
-        "Qwen35GatedDeltaNet.Config",
+        "GatedDeltaNet.Config",
+        "GatedDeltaNet.Config",
     ]
 
 
@@ -465,11 +490,11 @@ def test_layer_types_use_the_default_interval_when_unspecified() -> None:
         if isinstance(block, TransformerBlock.Config)
     ]
     assert attentions == [
-        "Qwen35GatedDeltaNet.Config",
-        "Qwen35GatedDeltaNet.Config",
-        "Qwen35GatedDeltaNet.Config",
+        "GatedDeltaNet.Config",
+        "GatedDeltaNet.Config",
+        "GatedDeltaNet.Config",
         "GatedAttention.Config",
-        "Qwen35GatedDeltaNet.Config",
+        "GatedDeltaNet.Config",
     ]
 
 
@@ -633,10 +658,33 @@ def test_local_load_applies_requested_device(tmp_path: Path) -> None:
     (tmp_path / "config.json").write_text(json.dumps(config))
     torch.save(state, tmp_path / "pytorch_model.bin")
 
-    with pytest.warns(UserWarning, match="copying from a non-meta parameter"):
-        loaded = Qwen35.load(tmp_path, device="meta")
+    loaded = Qwen35.load(tmp_path, device="meta")
 
     assert all(parameter.device.type == "meta" for parameter in loaded.parameters())
+
+
+def test_local_load_draws_no_initial_weights(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The model is built on meta and takes every weight from the checkpoint."""
+    config, state, _ = _local_checkpoint(source_dtype=torch.bfloat16)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    torch.save(state, tmp_path / "pytorch_model.bin")
+    drawn: list[str] = []
+    build = Qwen35.__init__
+
+    def recorded(model: Qwen35, config: Qwen35.Config) -> None:
+        build(model, config)
+        drawn.extend(p.device.type for p in model.parameters())
+
+    monkeypatch.setattr(Qwen35, "__init__", recorded)
+    loaded = Qwen35.load(tmp_path)
+
+    assert drawn
+    assert set(drawn) == {"meta"}
+    assert all(p.device.type == "cpu" for p in loaded.parameters())
+    assert loaded(torch.arange(15).reshape(3, 5)).shape == (3, 5, 32)
 
 
 def _local_checkpoint(

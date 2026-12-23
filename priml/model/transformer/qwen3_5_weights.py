@@ -9,7 +9,7 @@ from torch import Tensor, nn
 import torch
 
 from priml.model.attention.gated_attention import GatedAttention
-from priml.model.attention.qwen3_5_delta import Qwen35GatedDeltaNet
+from priml.model.attention.gated_delta_net import GatedDeltaNet
 from priml.model.special import TiedLinear
 from priml.model.transformer.block import TransformerBlock
 
@@ -246,7 +246,7 @@ def _sources(
         return [base + "mlp.down_proj.weight"]
     if tail.startswith("attn."):
         name = tail.removeprefix("attn.")
-        if isinstance(block.attn, Qwen35GatedDeltaNet.Config):
+        if isinstance(block.attn, GatedDeltaNet.Config):
             projections = {
                 "proj_qkv.": "in_proj_qkv.",
                 "proj_z.": "in_proj_z.",

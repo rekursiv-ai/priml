@@ -601,6 +601,37 @@ class TestLoad:
         with pytest.raises(RuntimeError, match=r"unexpected\.weight"):
             Qwen3.load("Qwen/tiny-qwen")
 
+    def test_a_headless_checkpoint_loads_with_the_final_norm_as_its_head(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Qwen3-Embedding saves the bare ``Qwen3Model``: unprefixed, no ``lm_head``.
+
+        Its model outputs the final norm's states, as Hugging Face's ``AutoModel``
+        does: the causal LM's logits are those states through its head.
+        """
+        config_dict = hf_config(num_hidden_layers=1)
+        cfg = Qwen3.Config.from_hf(config_dict).finalize()
+        hf_sd = synth_hf_state_dict(cfg)
+        headless = {
+            name.removeprefix("model."): value
+            for name, value in hf_sd.items()
+            if name != "lm_head.weight"
+        }
+        monkeypatch.setattr(
+            hub,
+            "load_hf_checkpoint",
+            Mock(return_value=(config_dict, headless)),
+        )
+
+        model = Qwen3.load("Qwen/tiny-embedding", dtype=torch.float32)
+
+        tokens = torch.tensor([[1, 2, 3], [4, 5, 6]])
+        states = model(tokens)
+        assert states.shape == (2, 3, cfg.channels_in)
+        causal = Qwen3.from_checkpoint(cfg, hf_sd)
+        torch.testing.assert_close(causal(tokens), states @ hf_sd["lm_head.weight"].T)
+
     def test_remote_load_reads_the_repos_checkpoint(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -688,6 +719,21 @@ class TestRemap:
         assert model.channels_out == cfg.channels_in
         tokens = torch.arange(15).reshape(3, 5)
         assert model(tokens).shape == (3, 5, cfg.channels_in)
+
+    def test_a_headless_checkpoint_remaps_as_the_causal_lm_one(self) -> None:
+        """Qwen3-Embedding's bare ``Qwen3Model``: no ``model.`` prefix, no head."""
+        cfg = Qwen3.Config.from_hf(hf_config(tie_word_embeddings=True)).finalize()
+        hf_sd = synth_hf_state_dict(cfg)
+        headless = {
+            name.removeprefix("model."): value
+            for name, value in hf_sd.items()
+            if name != "lm_head.weight"
+        }
+        assert not any(name.startswith("model.") for name in headless)
+        remapped = remap_hf_state_dict(headless, cfg)
+        expected = remap_hf_state_dict(hf_sd, cfg)
+        assert remapped.keys() == expected.keys()
+        assert all(torch.equal(remapped[k], v) for k, v in expected.items())
 
     def test_independent_qk_norms(self):
         """q_norm and k_norm weights must be independent after load."""

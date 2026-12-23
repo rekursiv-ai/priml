@@ -45,55 +45,19 @@ dependencies = [
     # torch
     "torch>=2.11.0",
     "torchao>=0.17.0",
-    "torchvision>=0.26.0",
-    # Kernels compile through it; torch installs it only on Linux.
-    "triton>=3.6.0 ; sys_platform == 'linux'",
-    # vision models
-    "lpips>=0.1.4",
-    # media
-    "imageio-ffmpeg>=0.7.0",
-    "imagesize>=2.0.1",
-    "opencv-contrib-python-headless>=5.0.0.93",
-    "pillow>=11.3.0",
-    # On 24.04 LTS, package libturbojpeg is too old.
-    #   R=libjpeg-turbo/libjpeg-turbo/releases
-    #   V=$(curl -fsSL https://api.github.com/repos/$R/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
-    #   F=libjpeg-turbo-official_${V}_amd64.deb
-    #   cd "$(mktemp -d)"
-    #   curl -fsSL https://github.com/$R/download/$V/$F && sudo dpkg -i $F
-    #   sudo ln -sf {/opt/libjpeg-turbo/lib64,/usr/local/lib}/libturbojpeg.so.0 && sudo ldconfig
-    "pyturbojpeg>=2.6.1",
-    "webp>=0.4.0",
-    # data
-    "pyarrow>=26.0.0",
     # analysis
     "numpy>=2.5.4",
-    "scipy>=1.16.3",
-    # ConvexTok's presolver and Craftax's CPU env; Craftax's Numba intrinsics
-    # build LLVM IR with llvmlite directly.
-    "numba>=0.68.1",
-    "llvmlite>=0.50.0",
-    # Craftax's world-model archives. The stdlib `compression.zstd` is
-    # 3.14-only; the package validates on 3.12.
-    "zstandard>=0.25.0",
-    # nlp
-    "nltk>=3.10.4",  # RULER's Punkt sentence splitter.
-    "rustbpe>=0.1.0",
-    "tiktoken>=0.14.0",
-    "tokenizers>=0.23.3",
     # typing
     "jaxtyping>=0.3.11",
     "typeguard>=4.6.0",
     "typing_extensions>=4.16.0",
     # training infra
     "tqdm>=4.70.1",
-    "wandb>=0.31.0",
     # config; 1.4.10 first ships Fig.is_finalized, which priml's oscillator and
     # sequential models call
     "configgle>=1.4.10",
     # containers
     "wrapt>=2.5.2",
-    # misc
 ]
 dynamic = ["version"]
 license-files = ["LICENSE", "LICENSES/*"]
@@ -126,10 +90,11 @@ test = [
     "pytest-cov>=7.1.0",
     "nodejs-wheel-binaries>=24.19.0",
     "hypothesis>=6.170.14",
-    # The hub loaders' tests skip without it, and the coverage floor counts them.
-    "priml[hub]",
-    # The LongMemEval chat tests import it.
-    "priml[sagent]",
+    # Tests of every module run, and the coverage floor counts them. The cuda
+    # extra's kernels need a GPU, which CI lacks.
+    "priml[huggingface,vision,text,parquet,wandb,babilong,convextok,craftax,longmemeval,nanochat,rsna_knee,ruler,wellbore_geology]",
+    # The cuda extra is skipped, but its kernels' tests run on triton's CPU interpreter.
+    "triton>=3.6.0 ; sys_platform == 'linux'",
 ]
 typecheck = [
     "basedpyright>=1.40.2",
@@ -156,6 +121,8 @@ debug = [
     "tqdm>=4.70.1",
 ]
 
+# Each extra holds packages only some functions use; they import them when
+# called, so `import priml` and the model, train and inference layers need none.
 [project.optional-dependencies]
 cpu = [
     "torch",
@@ -190,11 +157,8 @@ cu134 = [
     "torchao",
     "torchvision",
 ]
-# HuggingFace model import/export (priml.hub, qwen3/kimi_k2 loaders) and
-# quantized checkpoints. Opt-in so `import priml` and the core train/model path
-# stay light. Install via `pip install priml[hub]`.
-hub = [
-    "accelerate>=1.15.0",
+# Hugging Face checkpoints: priml.hub and the qwen3/kimi_k2 loaders.
+huggingface = [
     "huggingface-hub>=2.4.0",
     "safetensors>=0.8.0",
     "transformers>=5.24.0",
@@ -204,10 +168,83 @@ hub = [
 cuda = [
     "flash-attn-4>=4.0.0b37 ; sys_platform == 'linux'",
     "flash-linear-attention>=0.6.0",
+    # priml's GPU kernels compile through it; a CUDA torch on Linux brings it too.
+    "triton>=3.6.0 ; sys_platform == 'linux'",
 ]
-# Model calls through any provider (the LongMemEval reader and judge).
-sagent = [
+# Image and video decoding (priml.image, priml.data) and the LPIPS loss.
+vision = [
+    "imageio-ffmpeg>=0.7.0",
+    "imagesize>=2.0.1",
+    "lpips>=0.1.4",
+    "opencv-contrib-python-headless>=5.0.0.93",
+    "pillow>=11.3.0",
+    # On 24.04 LTS, package libturbojpeg is too old.
+    #   R=libjpeg-turbo/libjpeg-turbo/releases
+    #   V=$(curl -fsSL https://api.github.com/repos/$R/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+    #   F=libjpeg-turbo-official_${V}_amd64.deb
+    #   cd "$(mktemp -d)"
+    #   curl -fsSL https://github.com/$R/download/$V/$F && sudo dpkg -i $F
+    #   sudo ln -sf {/opt/libjpeg-turbo/lib64,/usr/local/lib}/libturbojpeg.so.0 && sudo ldconfig
+    "pyturbojpeg>=2.6.1",
+    "torchvision>=0.26.0",
+    "webp>=0.4.0",
+]
+# Caption token counts (priml.data.processors.caption).
+text = [
+    "tiktoken>=0.14.0",
+]
+# Parquet datasets.
+parquet = [
+    "pyarrow>=26.0.0",
+]
+# The Weights & Biases tracker; the default tracker logs nothing.
+wandb = [
+    "wandb>=0.31.0",
+]
+
+# One extra per baseline, named for its directory under priml/baselines: the
+# packages it imports that neither the base nor an extra above installs.
+babilong = [
+    "tokenizers>=0.23.3",
+]
+convextok = [
+    # The presolver.
+    "numba>=0.68.1",
+    # Through nanochat's corpus and tokenizer preparation.
+    "rustbpe>=0.1.0",
+    "tokenizers>=0.23.3",
+]
+craftax = [
+    # The CPU env; its Numba intrinsics build LLVM IR with llvmlite directly.
+    "numba>=0.68.1",
+    "llvmlite>=0.50.0",
+    "scipy>=1.16.3",
+    # The world-model archives. The stdlib `compression.zstd` is 3.14-only; the
+    # package validates on 3.12.
+    "zstandard>=0.25.0",
+]
+# Model calls through any provider (the reader and judge).
+longmemeval = [
     "sagent>=0.2.8",
+]
+nanochat = [
+    "rustbpe>=0.1.0",
+    "tokenizers>=0.23.3",
+]
+# The scripts that fetch the knee radiographs.
+rsna_knee = [
+    "httpx>=0.28.1",
+]
+ruler = [
+    # scripts/prepare_data.py rebuilds RULER's essay corpus from HTML.
+    "beautifulsoup4>=4.15.0",
+    "html2text>=2025.4.15",
+    "nltk>=3.10.4",  # RULER's Punkt sentence splitter.
+    "scipy>=1.16.3",
+    "tokenizers>=0.23.3",
+]
+wellbore_geology = [
+    "numba>=0.68.1",
 ]
 
 [project.urls]
