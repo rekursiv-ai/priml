@@ -469,8 +469,12 @@ def quantile_student_t(p: Tensorable, *, df: int) -> Tensor:
     """Quantile function of Student's t-distribution with integer degrees of freedom.
 
     Bisects the exact finite-series CDF in ``theta = atan(|t| / sqrt(df))``
-    until every midpoint stops moving, so the result is as exact as ``p``'s
-    dtype allows.
+    until every midpoint stops moving. In float64 the result is within 3e-12
+    relative of the true quantile for ``df`` up to 1,000 and ``p`` up to
+    0.99995, and within 2e-11 at ``df`` 100,000 (measured against 50-digit
+    mpmath). The error grows into the tails, where ``tan`` near ``pi / 2``
+    magnifies a last-bit error in ``theta``, and with ``df``, as the series
+    sums ``df / 2`` terms.
 
     Args:
       p: Cumulative probability in (0, 1).
