@@ -1253,10 +1253,14 @@ def test_paired_t_interval_spans_the_t_quantile_times_the_standard_error(
     # Mean 1 and sample sd 3 over nine pairs give a standard error of 3 / 3.
     differences = [7.0, -5.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
     interval = paired_t_interval(differences, level=0.95, min_pairs=2)
-    # scipy.stats.t.ppf(0.975, df=8).
-    quantile = 2.306004135033371
+    # The Student t 0.975 quantile at 8 degrees of freedom, by mpmath at 50 digits.
+    quantile = 2.3060041352041662
     assert (interval.count, interval.mean) == (9, 1.0)
-    assert interval.bounds == pytest.approx((1.0 - quantile, 1.0 + quantile))
+    assert interval.bounds == pytest.approx(
+        (1.0 - quantile, 1.0 + quantile),
+        rel=3e-12,
+        abs=0,
+    )
     # In float64: a float32 quantile lands on other bits.
     exact = float(quantile_student_t(torch.tensor(0.975, dtype=torch.float64), df=8))
     assert interval.bounds == (1.0 - exact, 1.0 + exact)

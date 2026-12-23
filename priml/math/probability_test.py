@@ -483,25 +483,35 @@ def test_quantile_truncated_normal_sanitizes_out_of_domain_gradient() -> None:
 @pytest.mark.parametrize(
     ("p", "df", "quantile"),
     [
-        # scipy.stats.t.ppf(p, df).
+        # The root of the Student t CDF, by mpmath at 50 digits.
+        (0.501, 1, 0.003141602989056159),
+        (0.75, 1, 1.0),
         (0.975, 1, 12.706204736174694),
+        (0.99995, 1, 6366.197671316637),
+        (0.501, 2, 0.002828432781617413),
         (0.975, 2, 4.302652729749462),
-        (0.975, 3, 3.1824463052837078),
-        (0.975, 5, 2.5705818356363146),
-        (0.975, 6, 2.4469118511449786),
+        (0.99995, 2, 99.99249984375004),
+        (0.501, 3, 0.002720703521734023),
+        (0.975, 3, 3.1824463052837086),
+        (0.99995, 3, 28.000130010950006),
+        (0.75, 8, 0.7063866126448386),
+        (0.975, 8, 2.3060041352041662),
+        (0.99995, 8, 7.1200038827346495),
+        (0.501, 30, 0.002527603007215139),
         (0.975, 30, 2.0422724563012378),
-        (0.995, 4, 4.604094871349992),
-        (0.6, 7, 0.2631668613520229),
+        (0.99995, 30, 4.482417175409786),
+        (0.99995, 1000, 3.9063437367014084),
     ],
 )
-def test_quantile_student_t_matches_scipy_in_both_tails(
+def test_quantile_student_t_is_within_its_stated_bound_in_both_tails(
     p: float,
     df: int,
     quantile: float,
 ) -> None:
+    """3e-12 relative, the bound its docstring states."""
     got = quantile_student_t(torch.tensor([p, 1 - p], dtype=torch.float64), df=df)
     expected = torch.tensor([quantile, -quantile], dtype=torch.float64)
-    torch.testing.assert_close(got, expected, rtol=1e-11, atol=0)
+    torch.testing.assert_close(got, expected, rtol=3e-12, atol=0)
 
 
 def test_quantile_student_t_is_zero_at_the_median() -> None:
