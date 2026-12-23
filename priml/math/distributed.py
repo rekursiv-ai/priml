@@ -48,6 +48,25 @@ def collective_device(group: dist.ProcessGroup | None = None) -> torch.device:
     return torch.device("cuda", torch.cuda.current_device())
 
 
+def rank_zero_value(value: float) -> float:
+    """Return rank 0's ``value`` on every rank; collective.
+
+    For a number each rank measures for itself, as a clock, but all must act on alike.
+
+    Args:
+      value: This rank's own.
+
+    Returns:
+      value: Rank 0's, exactly; this process's own when not distributed.
+
+    """
+    if not dist.is_initialized():
+        return value
+    shared = torch.tensor(value, dtype=torch.float64, device=collective_device())
+    dist.broadcast(shared, src=0)
+    return float(shared)
+
+
 def logsumexp_all_to_all(
     x: Tensorable,
     dim: int | Sequence[int] | None = -1,

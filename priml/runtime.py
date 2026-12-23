@@ -41,6 +41,7 @@ __all__ = [
     "global_device_mesh",
     "initialize_global_device_mesh",
     "is_rank_zero",
+    "mesh_rank_and_size",
     "runtime_initialized",
 ]
 
@@ -398,6 +399,26 @@ def is_rank_zero() -> bool:
 
     """
     return not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+
+
+def mesh_rank_and_size(name: str) -> tuple[int, int]:
+    """Return this process's place along one dimension of the global mesh.
+
+    Along ``"dp"`` it says which share of the data is this rank's to read.
+
+    Args:
+      name: Mesh dimension.
+
+    Returns:
+      rank: Index along the dimension; 0 without a mesh, or without the dimension.
+      size: Ranks along it; 1 likewise.
+
+    """
+    mesh = _device_mesh
+    if mesh is None or name not in (mesh.mesh_dim_names or ()):
+        return 0, 1
+    dimension = mesh[name]
+    return dimension.get_local_rank(), dimension.size()
 
 
 def initialize_global_device_mesh(

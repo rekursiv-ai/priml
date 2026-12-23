@@ -48,7 +48,7 @@ from priml.math.seed import RngState, get_rng_state, salt, set_seed_local
 from priml.metrics.binary_accuracy import BinaryAccuracy
 from priml.metrics.topk import TopK
 from priml.metrics.utilization import Utilization
-from priml.runtime import SingleProcess, runtime_initialized
+from priml.runtime import MultiProcess, SingleProcess, runtime_initialized
 from priml.timer import CheckpointableStepTimer
 from priml.train import train_loop
 from priml.train.checkpointer import (
@@ -4109,6 +4109,99 @@ def test_load_state_dict_can_skip_rng_restore(monkeypatch: pytest.MonkeyPatch) -
     assert calls == []
     assert loop.step.global_step == 12
     assert loop.current_epoch == 3
+
+
+@pytest.mark.parametrize("dimension", ["dp", "replica", None])
+@pytest.mark.parametrize("rank", [0, 1, 2])
+def test_a_data_ranks_draws_after_a_resume_are_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+    rank: int,
+    dimension: str | None,
+) -> None:
+    config = TrainLoop.Config(
+        step=_WeightedEvalStep.Config(),
+        dataset=_WeightedEvalDataset.Config(),
+    )
+    config.checkpointer = None
+    config.max_steps = 0
+    config.mesh_dim_data_seed = dimension
+    loop = config.make()
+    places = {dimension: (rank, 3)}
+    monkeypatch.setattr(train_loop, "mesh_rank_and_size", places.__getitem__)
+    torch.manual_seed(7)
+    expected = torch.rand(4)
+    if rank and dimension is not None:
+        set_seed_local(salt("resume", rank, 12, 7))
+        expected = torch.rand(4)
+    torch.manual_seed(7)
+    loop.load_state_dict(
+        {
+            "step": {"global_step": 12},
+            "dataset": {"timer_epoch": {"global_count": 3, "global_sec": 0.0}},
+            "metrics": {},
+            "rng": get_rng_state(),
+        },
+    )
+    assert torch.equal(torch.rand(4), expected)
+
+
+def _resumed_draws_worker(result_dir: str, mesh: DeviceMesh) -> None:
+    """Resume one checkpoint at two steps, and draw after each."""
+    del mesh
+    rank = torch.distributed.get_rank()
+    outcome: dict[str, object] = {}
+    try:
+        config = TrainLoop.Config(
+            step=_WeightedEvalStep.Config(),
+            dataset=_WeightedEvalDataset.Config(),
+        )
+        config.checkpointer = None
+        config.max_steps = 0
+        config.runtime = MultiProcess.Config(device="cpu")
+        torch.manual_seed(7)
+        # What rank 0 wrote is what every rank reads.
+        saved = get_rng_state()
+        for name, step, dimension in (
+            ("resumed", 12, "dp"),
+            ("later", 13, "dp"),
+            ("shared", 12, None),
+        ):
+            config.mesh_dim_data_seed = dimension
+            loop = config.make()
+            loop.load_state_dict(
+                {
+                    "step": {"global_step": step},
+                    "dataset": {"timer_epoch": {"global_count": 3, "global_sec": 0.0}},
+                    "metrics": {},
+                    "rng": saved,
+                },
+            )
+            outcome[name] = torch.rand(4)
+            loop.close()
+    except Exception as e:  # noqa: BLE001 -- The test surfaces any worker failure to its parent process.
+        outcome["error"] = repr(e)
+    torch.save(outcome, Path(result_dir) / f"{rank}.pt")
+
+
+@pytest.mark.compute_distributed
+def test_ranks_resume_with_draws_of_their_own(
+    warm_pools: WarmPoolGetter,
+    tmp_path: Path,
+) -> None:
+    warm_pools({"dp": 2})(functools.partial(_resumed_draws_worker, str(tmp_path)))
+    first, second = (
+        cast("dict[str, Tensor]", torch.load(tmp_path / f"{rank}.pt"))
+        for rank in (0, 1)
+    )
+    assert "error" not in first | second, (first, second)
+    # Rank 0 goes on where it stopped, whatever the step.
+    expected = torch.rand(4, generator=torch.Generator().manual_seed(7))
+    for name in ("resumed", "later", "shared"):
+        assert torch.equal(first[name], expected)
+    assert not torch.equal(second["resumed"], expected)
+    assert not torch.equal(second["resumed"], second["later"])
+    # Without a dimension to seed along, the ranks were alike and stay so.
+    assert torch.equal(second["shared"], expected)
 
 
 def test_file_tracker_writes_json_with_explicit_context(tmp_path: Path) -> None:

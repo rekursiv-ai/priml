@@ -20,7 +20,6 @@ from priml.data.pipeline.batching import Batcher
 from priml.data.pipeline.dataset import (
     DataPipeline,
     _assign_gpu_to_worker,
-    _distributed_shard,
     _DummySource,
     _MultipleWorkerDataset,
     _passthrough_collate,
@@ -908,10 +907,7 @@ def _emit_indices(
     worker_info.num_workers = num_workers
 
     with (
-        patch(
-            "priml.data.pipeline.dataset.global_device_mesh",
-            return_value=_mock_dp_mesh(dp_rank, dp_world),
-        ),
+        patch("priml.runtime._device_mesh", _mock_dp_mesh(dp_rank, dp_world)),
         patch("torch.utils.data.get_worker_info", return_value=worker_info),
     ):
         return [int(str(s["key"]).removeprefix("sample_")) for s in dataset]
@@ -960,25 +956,6 @@ def test_distributed_dp_rank_partitions_data_exactly_once() -> None:
     assert per_rank[1].isdisjoint(per_rank[2])
 
 
-def test_distributed_shard_reads_dp_mesh_dimension() -> None:
-    dp = _MeshMock()
-    dp.get_local_rank.return_value = 2
-    dp.size.return_value = 5
-    mesh = _MeshMock(mesh_dim_names=("dp",))
-    mesh.getitem.return_value = dp
-
-    with patch("priml.data.pipeline.dataset.global_device_mesh", return_value=mesh):
-        assert _distributed_shard() == (2, 5)
-
-    mesh.getitem.assert_called_once_with("dp")
-
-
-def test_distributed_shard_ignores_mesh_without_dp_dimension() -> None:
-    mesh = Mock(mesh_dim_names=("tp",))
-    with patch("priml.data.pipeline.dataset.global_device_mesh", return_value=mesh):
-        assert _distributed_shard() == (0, 1)
-
-
 def test_distributed_dp_rank_shards_with_num_workers_zero() -> None:
     """#317: dp sharding applies even with num_workers=0 (no DataLoader workers).
 
@@ -992,10 +969,7 @@ def test_distributed_dp_rank_shards_with_num_workers_zero() -> None:
         source.num_samples = num_samples
         dataset = _MultipleWorkerDataset(DataPipeline.Config(source=source))
         with (
-            patch(
-                "priml.data.pipeline.dataset.global_device_mesh",
-                return_value=_mock_dp_mesh(dp_rank, dp_world),
-            ),
+            patch("priml.runtime._device_mesh", _mock_dp_mesh(dp_rank, dp_world)),
             patch("torch.utils.data.get_worker_info", return_value=None),
         ):
             union.extend(int(str(s["key"]).removeprefix("sample_")) for s in dataset)

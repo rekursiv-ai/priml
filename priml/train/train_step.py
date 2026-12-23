@@ -40,7 +40,7 @@ import torch.distributed as dist
 from priml.custom_types import TakesClosure
 from priml.loss.custom_types import LossOutput
 from priml.loss.simple_loss import SimpleLoss
-from priml.math.distributed import collective_device
+from priml.math.distributed import collective_device, rank_zero_value
 from priml.math.schedules import Schedule, constant
 from priml.model.special import Identity
 from priml.optimizers.composite import CompositeOptimizer, build_optimizer
@@ -686,6 +686,10 @@ class TrainStep:
                 lambda initial_lr: schedule.learning_rate(initial_lr, step=index),
             )
             return
+        # Each rank's clock runs a little differently, and replicas that anneal by
+        # their own would take different steps from one gradient and drift apart.
+        if math.isfinite(self.config.train_budget_sec):
+            self.timer_step.global_sec = rank_zero_value(self.timer_step.global_sec)
         multiplier = schedule(self.progress_learning_schedule)
         assert isinstance(multiplier, (int, float))
         apply_lr_scale([self.optimizer], multiplier)

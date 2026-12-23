@@ -19,11 +19,45 @@ from priml.runtime import (
     get_device,
     initialize_global_device_mesh,
     is_rank_zero,
+    mesh_rank_and_size,
 )
 
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+
+class _Dimension:
+    def get_local_rank(self) -> int:
+        return 2
+
+    def size(self) -> int:
+        return 5
+
+
+class _TwoDimensions:
+    """A mesh of two dimensions, or of none it names."""
+
+    def __init__(self, names: tuple[str, ...] | None) -> None:
+        self.mesh_dim_names = names
+        self.read: list[str] = []
+
+    def __getitem__(self, name: str) -> _Dimension:
+        self.read.append(name)
+        return _Dimension()
+
+
+def test_a_process_finds_its_place_along_a_mesh_dimension(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert mesh_rank_and_size("dp") == (0, 1)
+    mesh = _TwoDimensions(("dp", "tp"))
+    monkeypatch.setattr(runtime, "_device_mesh", mesh)
+    assert mesh_rank_and_size("dp") == (2, 5)
+    assert mesh.read == ["dp"]
+    assert mesh_rank_and_size("pp") == (0, 1)
+    monkeypatch.setattr(runtime, "_device_mesh", _TwoDimensions(None))
+    assert mesh_rank_and_size("dp") == (0, 1)
 
 
 def test_get_device_explicit() -> None:
