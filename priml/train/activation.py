@@ -134,7 +134,8 @@ class SelectiveActivationCheckpointing:
         """Module classes to checkpoint (e.g., (TransformerBlock,))."""
 
         checkpoint_fraction: float = 1.0
-        """Fraction of matching modules to checkpoint (1.0=all, 0.5=every other)."""
+        """Fraction of matching modules to checkpoint, evenly spaced (1.0=all,
+        0.5=every other); the rest keep their activations."""
 
         reentrant: bool = False
         """Use reentrant checkpointing (legacy, less safe)."""
@@ -176,12 +177,9 @@ class SelectiveActivationCheckpointing:
             ),
         )
 
-        # Evenly space checkpointed blocks using modular arithmetic.
-        # E.g., checkpoint_fraction=0.5 checkpoints every 2nd block.
         if self.checkpoint_fraction <= 0:
             logger.info("checkpoint_fraction=0, skipping activation checkpointing.")
             return
-        interval = max(1, round(1.0 / self.checkpoint_fraction))
         block_count = 0
         checkpoint_count = 0
 
@@ -189,7 +187,9 @@ class SelectiveActivationCheckpointing:
             nonlocal block_count, checkpoint_count
             if isinstance(submodule, self.module_types):
                 block_count += 1
-                if block_count % interval == 0:
+                # Whenever the count so far reaches another whole module, so that any
+                # fraction is met, not only one over an integer.
+                if int(block_count * self.checkpoint_fraction) > checkpoint_count:
                     checkpoint_count += 1
                     return True
             return False

@@ -9,5 +9,6 @@ LoraLinear.Config(
         frozen=[],
         depth_index=(),
         dtype=None,
+        dtype_autocast=None,
         init_weight=priml.model.init.kaiming_uniform
     )
