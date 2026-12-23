@@ -22,7 +22,7 @@ from priml.data.filtering import read_filter_reasons
 from priml.data.pipeline.batching import Batcher, Unbatcher
 from priml.data.pipeline.shortcircuit import ShortCircuitProcessor
 from priml.paths import resolve_working_dir
-from priml.runtime import global_device_mesh
+from priml.runtime import mesh_rank_and_size
 
 
 logger = logging.getLogger(__name__)
@@ -340,7 +340,7 @@ class _MultipleWorkerDataset(data.IterableDataset[dict[str, object]]):
         # worker shard into one global partition. Without the ``dp`` factor each
         # replica would slice only by its local worker index and every rank
         # would see the identical data -- replication, not sharding.
-        dp_rank, dp_world = _distributed_shard()
+        dp_rank, dp_world = mesh_rank_and_size("dp")
         global_id = dp_rank * num_workers_inner + worker_id
         global_num = dp_world * num_workers_inner
 
@@ -391,19 +391,6 @@ def _pipeline_uses_cuda(config: DataPipeline.Config) -> bool:
             continue
         stack.extend(getattr(node, f.name) for f in dataclasses.fields(node))
     return False
-
-
-# The data-parallel mesh dimension is the axis across which the dataset must be
-# partitioned: each ``dp`` replica trains on a disjoint shard. Returns ``(0, 1)`` (no
-# distributed sharding) when there is no mesh or no ``dp`` dimension -- single-process
-# or a mesh that does not data-parallelize.
-def _distributed_shard() -> tuple[int, int]:
-    """Return this rank's ``(dp_rank, dp_world)`` from the global device mesh."""
-    mesh = global_device_mesh()
-    if mesh is None or mesh.mesh_dim_names is None or "dp" not in mesh.mesh_dim_names:
-        return 0, 1
-    dp = mesh["dp"]
-    return dp.get_local_rank(), dp.size()
 
 
 # GPU-bound processors (e.g. ``AsTensor``, ``Batcher``) expose a ``device`` field whose

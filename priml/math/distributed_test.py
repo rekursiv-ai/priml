@@ -18,11 +18,33 @@ from priml.math.distributed import (
     collective_device,
     logmeanexp_all_to_all,
     logsumexp_all_to_all,
+    rank_zero_value,
 )
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+
+def test_rank_zero_value_is_exact_and_ones_own_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert rank_zero_value(0.1) == 0.1
+    exact = 1.0000000001
+
+    def broadcast(tensor: Tensor, *, src: int) -> None:
+        assert src == 0
+        assert tensor.item() == 0.1
+        # Float32 could not tell this from one.
+        tensor.fill_(exact)
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        "priml.math.distributed.collective_device",
+        lambda: torch.device("cpu"),
+    )
+    monkeypatch.setattr(dist, "broadcast", broadcast)
+    assert rank_zero_value(0.1) == exact
 
 
 def test_logsumexp_all_to_all():

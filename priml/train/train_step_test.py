@@ -19,6 +19,7 @@ import torch
 import torch.distributed as dist
 
 from priml import runtime
+from priml.math.schedules import cosine
 from priml.metrics.binary_accuracy import BinaryAccuracy
 from priml.model.linear import Linear
 from priml.optimizers.composite import CompositeOptimizer
@@ -30,7 +31,7 @@ from priml.testing.golden import tensor_bits_equal
 from priml.timer import CheckpointableStepTimer
 from priml.train.ema import EMA
 from priml.train.grad_clip import GlobalNormClip
-from priml.train.parallelism import NoParallel
+from priml.train.parallelism import DataParallel, NoParallel
 from priml.train.train_step import TrainStep, _assert_uniform_microbatch_count
 
 
@@ -1643,6 +1644,85 @@ def _unequal_outcome(local_count: int) -> str:
     except ValueError:
         return "ok"
     return "FAIL:no-raise-on-unequal"
+
+
+def _budgeted_step() -> TrainStep.Config:
+    config = TrainStep.Config()
+    config.model = _LinearModel.Config(in_features=2, out_features=1)
+    config.optimizer = PartialConfig(torch.optim.SGD, lr=1.0)
+    config.loss = PartialConfig(_squared_error)
+    config.compile = None
+    config.train_budget_sec = 1_000.0
+    config.lr_schedule = PartialConfig(cosine)
+    return config
+
+
+def _squared_error(output: Tensor, *, y: Tensor, **_kwargs: object) -> LossOutput:
+    return {"loss": (output - y).square()}
+
+
+def _clock_worker(result_dir: str, mesh: DeviceMesh) -> None:
+    """Take one update on ranks whose clocks read 100 and 600 of 1,000 seconds."""
+    rank = mesh.get_rank()
+    outcome: dict[str, object] = {}
+    try:
+        runtime._device_mesh = mesh
+        torch.manual_seed(rank)
+        config = _budgeted_step()
+        config.parallelism = DataParallel.Config()
+        step = config.make()
+        step.timer_step.global_sec = 100.0 + 500 * rank
+        x = torch.tensor([[1.0, 2.0], [3.0, 5.0]])[rank : rank + 1]
+        step.train_step(x=x, y=torch.ones(1))
+        outcome["rate"] = learning_rate(step.optimizer)
+        outcome["clock"] = step.timer_step.global_sec
+        outcome["weights"] = [p.detach() for p in step.model.parameters()]
+    except Exception as e:  # noqa: BLE001 -- The worker must surface any failure to its parent process.
+        outcome["error"] = repr(e)
+    finally:
+        runtime._device_mesh = None
+    torch.save(outcome, Path(result_dir) / f"{rank}.pt")
+
+
+@pytest.mark.compute_distributed
+def test_replicas_anneal_by_one_clock_and_stay_alike(
+    warm_pools: WarmPoolGetter,
+    tmp_path: Path,
+) -> None:
+    warm_pools({"dp": 2})(functools.partial(_clock_worker, str(tmp_path)))
+    first, second = (
+        cast("dict[str, object]", torch.load(tmp_path / f"{rank}.pt"))
+        for rank in (0, 1)
+    )
+    assert "error" not in first | second, (first, second)
+    assert first["rate"] == second["rate"] == cosine(0.1)
+    torch.testing.assert_close(first["weights"], second["weights"], rtol=0, atol=0)
+    for outcome in (first, second):
+        # Rank 0's hundred seconds, and what the update itself took.
+        clock = cast(float, outcome["clock"])
+        assert clock >= 100
+        assert clock < 600
+
+
+def test_only_a_budget_of_seconds_reads_rank_zeros_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[float] = []
+
+    def rank_zero_value(value: float) -> float:
+        asked.append(value)
+        return 500.0
+
+    monkeypatch.setattr("priml.train.train_step.rank_zero_value", rank_zero_value)
+    config = _budgeted_step()
+    step = config.make()
+    step.timer_step.global_sec = 100.0
+    step.apply_learning_rate()
+    assert asked == [100.0]
+    assert learning_rate(step.optimizer) == cosine(0.5)
+    config.train_budget_sec = math.inf
+    config.make().apply_learning_rate()
+    assert len(asked) == 1
 
 
 @pytest.mark.cli_python_subprocess

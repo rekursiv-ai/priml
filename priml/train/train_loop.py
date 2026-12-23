@@ -64,6 +64,7 @@ from priml.runtime import (
     SingleProcess,
     global_device_mesh,
     is_rank_zero,
+    mesh_rank_and_size,
     runtime_initialized,
 )
 from priml.train.checkpointer import Checkpointer
@@ -461,6 +462,7 @@ class TrainLoop:
             self.eval_warmup_batches = config.eval_warmup_batches
             self.eval_only = config.eval_only
             self.restore_rng_state = config.restore_rng_state
+            self.mesh_dim_data_seed = config.mesh_dim_data_seed
             self.num_steps_log = config.num_steps_log
             self.early_train_log_steps = config.early_train_log_steps
             self.num_steps_garbage_collect = config.num_steps_garbage_collect
@@ -1323,6 +1325,18 @@ class TrainLoop:
 
         if self.restore_rng_state and "rng" in state:
             set_rng_state(state["rng"])
+            self._reseed_data_ranks()
+
+    # Rank 0 alone writes a checkpoint, so the state restored is its own.
+    def _reseed_data_ranks(self) -> None:
+        """Give each data rank but the first draws of its own again."""
+        if self.mesh_dim_data_seed is None:
+            return
+        rank, _ = mesh_rank_and_size(self.mesh_dim_data_seed)
+        if rank:
+            set_seed_local(
+                salt("resume", rank, self.step.global_step, torch.initial_seed()),
+            )
 
 
 def _finish_resources(actions: Iterable[Callable[[], object]]) -> None:
