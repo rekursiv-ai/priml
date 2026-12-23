@@ -8,6 +8,7 @@ import contextlib
 
 from configgle import Fig
 from torch import Tensor, nn
+from torch.autograd.graph import save_on_cpu
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     CheckpointWrapper,
 )
@@ -15,12 +16,14 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 import pytest
 import torch
 
+from priml.train import activation
 from priml.train.activation import (
     DefaultActivationStorage,
     LayerActivationCheckpointing,
     QuantizedActivationStorage,
     QuantizedModuleActivationStorage,
     SelectiveActivationCheckpointing,
+    checkpoint_from_host,
 )
 from priml.train.parallelism import NoParallel
 from priml.train.train_step import TrainStep
@@ -624,6 +627,77 @@ def test_a_fraction_of_the_blocks_is_checkpointed_evenly(
     assert [index for index, is_wrapped in enumerate(wrapped) if is_wrapped] == (
         checkpointed
     )
+
+
+def test_inputs_kept_on_the_host_change_no_gradient_and_leave_the_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = SelectiveActivationCheckpointing.Config(module_types=(BlockModule,))
+    plain, hosted = TransformerModel(num_blocks=3), TransformerModel(num_blocks=3)
+    hosted.load_state_dict(plain.state_dict())
+    config.make()(plain)
+    config.checkpoint_fn = checkpoint_from_host
+    config.make()(hosted)
+    moved: list[torch.Size] = []
+
+    class Recorded(save_on_cpu):
+        """Counts what is moved, and asks for pinned memory."""
+
+        def __init__(self, *, pin_memory: bool) -> None:
+            assert pin_memory is True
+            super().__init__(pin_memory=pin_memory)
+            pack = self.pack_hook
+
+            def recorded(tensor: torch.Tensor) -> object:
+                moved.append(tensor.shape)
+                return pack(tensor)
+
+            self.pack_hook = recorded
+
+    monkeypatch.setattr(activation, "save_on_cpu", Recorded)
+    x = torch.randn(4, 10, requires_grad=True)
+    outputs = [model(x) for model in (plain, hosted)]
+    # Each block's input, and nothing its forward saves.
+    assert moved == [x.shape] * 3
+    assert torch.equal(*outputs)
+    gradients = [
+        torch.autograd.grad(output.square().sum(), [x, *model.parameters()])
+        for output, model in zip(outputs, (plain, hosted), strict=True)
+    ]
+    on_device, on_host = gradients
+    for expected, actual in zip(on_device, on_host, strict=True):
+        assert torch.equal(actual, expected)
+
+
+def test_selective_activation_checkpointing_says_what_it_needs() -> None:
+    config = SelectiveActivationCheckpointing.Config()
+    with pytest.raises(ValueError, match="module_types") as error:
+        config.make()
+    assert str(error.value) == (
+        "SelectiveActivationCheckpointing requires module_types. "
+        "Provide tuple of module classes to checkpoint, e.g., (TransformerBlock,)"
+    )
+    config.module_types = (BlockModule,)
+    strategy = config.make()
+    assert strategy.reentrant is False
+    assert strategy.checkpoint_fn is None
+
+
+def test_a_module_checkpointed_from_the_host_is_recomputed() -> None:
+    calls: list[int] = []
+
+    def scaled(x: Tensor, *, scale: int) -> Tensor:
+        calls.append(scale)
+        return x * x * scale
+
+    x = torch.randn(4, 10, requires_grad=True)
+    output = checkpoint_from_host(scaled, x, scale=3)
+    assert isinstance(output, torch.Tensor)
+    assert calls == [3]
+    output.sum().backward()
+    assert calls == [3, 3]
+    assert x.grad is not None
+    assert torch.equal(x.grad, x.detach() * 3 + x.detach() * 3)
 
 
 def test_selective_activation_checkpointing_zero_fraction_wraps_nothing() -> None:
