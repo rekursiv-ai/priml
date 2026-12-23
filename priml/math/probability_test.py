@@ -543,11 +543,32 @@ def test_quantile_student_t_is_accurate_in_float32(df: int) -> None:
     torch.testing.assert_close(got.double(), expected, rtol=1e-6, atol=0)
 
 
-def test_quantile_student_t_is_finite_where_its_square_overflows() -> None:
-    """At df 1 the quantile is ``tan(pi (p - 1/2))``: ``-1 / (pi p)`` for tiny ``p``."""
-    got = quantile_student_t(torch.tensor(1e-300, dtype=torch.float64), df=1)
-    expected = torch.tensor(-1 / (math.pi * 1e-300), dtype=torch.float64)
+def test_quantile_student_t_rejects_half_precision() -> None:
+    with pytest.raises(TypeError, match=r"float32 or float64; got torch\.float16"):
+        quantile_student_t(torch.tensor(0.975, dtype=torch.float16), df=8)
+
+
+@pytest.mark.parametrize(
+    ("p", "df", "quantile"),
+    [
+        # tan(pi (p - 1/2)) and (2p - 1) / sqrt(2p (1 - p)), as p goes to 0.
+        (1e-300, 1, -1 / (math.pi * 1e-300)),
+        (1e-310, 2, -((2 * 1e-310) ** -0.5)),
+    ],
+)
+def test_quantile_student_t_is_accurate_where_its_square_overflows(
+    p: float,
+    df: int,
+    quantile: float,
+) -> None:
+    got = quantile_student_t(torch.tensor(p, dtype=torch.float64), df=df)
+    expected = torch.tensor(quantile, dtype=torch.float64)
     torch.testing.assert_close(got, expected, rtol=1e-14, atol=0)
+
+
+def test_quantile_student_t_is_nan_outside_the_unit_interval() -> None:
+    got = quantile_student_t(torch.tensor([-0.1, 1.1, math.nan, 0.75]), df=1)
+    assert got.isnan().tolist() == [True, True, True, False]
 
 
 def test_quantile_student_t_is_infinite_at_the_bounds() -> None:
