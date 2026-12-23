@@ -20,10 +20,12 @@ from priml.model.norm import (
     BatchNorm2d,
     BatchRenorm,
     CenteredRMSNorm,
+    CenteredRMSNormGated,
     GroupNorm,
     GroupNorm2d,
     LayerNorm,
     LayerNorm2d,
+    Qwen35RMSNormGated,
     QwenRMSNorm,
     RMSNorm,
 )
@@ -265,6 +267,46 @@ def test_centered_rmsnorm_accepts_messages_and_rejects_positional_extras():
     assert m(x, key="val").shape == (2, 8, 32)
     with pytest.raises(TypeError):
         cast(Callable[..., object], m)(x, "extra")
+
+
+def test_gated_centered_norm_is_the_centered_norm_times_the_float32_silu_gate() -> None:
+    gated = CenteredRMSNormGated.Config(channels_in=3).make()
+    plain = CenteredRMSNorm.Config(channels_in=3).make()
+    assert list(gated.state_dict()) == list(plain.state_dict()) == ["weight"]
+    nn.init.normal_(gated.weight)
+    plain.load_state_dict(gated.state_dict())
+    x = torch.randn(2, 3, dtype=torch.bfloat16)
+    gate = torch.randn(2, 3, dtype=torch.bfloat16)
+    expected = plain(x) * nn.functional.silu(gate.float()).type_as(x)
+    assert torch.equal(gated(x, gate=gate), expected)
+    with pytest.raises(TypeError, match=r"^gate must be a Tensor\.$"):
+        gated(x)
+
+
+def test_gated_qwen_norm_scales_the_normalized_input_by_the_silu_gate() -> None:
+    norm = Qwen35RMSNormGated.Config(channels_in=3).make()
+    nn.init.normal_(norm.weight)
+    x, gate = torch.randn(2, 3), torch.randn(2, 3)
+    expected = norm.weight * x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+    torch.testing.assert_close(norm(x, gate=gate), expected * nn.functional.silu(gate))
+    with pytest.raises(TypeError, match="gate"):
+        cast(Callable[..., object], norm)(x)
+    norm.reset_parameters()
+    assert torch.equal(norm.weight, torch.ones(3))
+
+
+@pytest.mark.parametrize("eps", [0.0, -1.0, float("nan"), float("inf"), float("-inf")])
+def test_gated_qwen_norm_rejects_nonpositive_or_nonfinite_eps(eps: float) -> None:
+    config = Qwen35RMSNormGated.Config(channels_in=3)
+    config.eps = eps
+    with pytest.raises(ValueError, match=r"^eps must be finite and positive\.$"):
+        config.make()
+
+
+def test_gated_qwen_norm_traces_and_places() -> None:
+    config = Qwen35RMSNormGated.Config(channels_in=8)
+    x, gate = torch.randn(3, 8), torch.randn(3, 8)
+    assert cost(config, x, keywords={"gate": gate}).params == 8
 
 
 def test_groupnorm_arbitrary_leading_dims():

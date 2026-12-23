@@ -35,7 +35,7 @@ frame instead.
 
 - One GPU per experiment. The record ran on H100s; `exp_smoke` runs on any
   device.
-- The `hub` extra (`pip install priml[hub]`), and network access to Hugging
+- The `huggingface` extra (`pip install priml[huggingface]`), and network access to Hugging
   Face for the dataset download.
 - Under 1 GB of disk for both prepared trees.
 

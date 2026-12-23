@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from priml.model.attention.kvcache import KVCache
-from priml.model.generate import _sample, _topp_filter, generate
+from priml.model.generate import _sample, generate
 from priml.testing.bfb import assert_bfb_against_golden
 from priml.testing.golden import assert_text_golden
 
@@ -61,36 +61,6 @@ def test_generate_bfb(regenerate_b4b: bool) -> None:
         build_input=lambda: torch.tensor([[0, 1], [1, 0], [0, 1]]),
         seed=0,
     )
-
-
-def test_sample_top_p_keeps_boundary_token():
-    """Top-p must keep the smallest set whose cumulative prob reaches ``top_p``.
-
-    Regression for GEN-TOPP (Issue#333): the nucleus mask used ``>=`` on
-    the exclusive cumulative probability, dropping the token that brings
-    the running mass exactly to ``top_p``. The HuggingFace convention uses
-    strict ``>``. With a uniform 4-token distribution and ``top_p=0.5`` the
-    exclusive cumsum is ``[0, .25, .5, .75]``; ``>=`` keeps only 2 tokens
-    while the correct ``>`` keeps 3 (mass through the boundary token).
-    """
-    probs = _topp_probs(torch.zeros(2, 4), top_p=0.5)
-    assert (probs > 0).sum(dim=-1)[0] == 3
-
-
-def test_sample_top_p_restores_vocab_order():
-    """Filtered logits must map back to original vocab positions.
-
-    Regression for GEN-TOPP (Issue#333): the surviving token's probability
-    mass must land on its original vocab index, not a sorted position.
-    """
-    probs = _topp_probs(torch.tensor([[1.0, 0.0, 9.0, 0.5, 0.2]]), top_p=0.5)
-    assert probs.argmax(dim=-1).item() == 2
-
-
-def test_topp_filter_disabled_returns_original_logits() -> None:
-    logits = torch.tensor([[1.0, 0.0, 9.0], [0.0, 2.0, 1.0]])
-
-    assert _topp_filter(logits, top_p=1.0) is logits
 
 
 def test_sample_greedy_is_argmax():
@@ -209,80 +179,9 @@ def test_sample_temperature_scales_rank_three_logits(
     torch.testing.assert_close(probabilities[0], (logits / 2.0).softmax(dim=-1))
 
 
-def test_topp_filter_uses_rank_three_vocabulary_axis() -> None:
-    logits = torch.tensor(
-        [
-            [
-                [5.0, 4.0, 3.0, 2.0, 1.0],
-                [1.0, 5.0, 4.0, 3.0, 2.0],
-                [2.0, 1.0, 5.0, 4.0, 3.0],
-            ],
-            [
-                [3.0, 2.0, 1.0, 5.0, 4.0],
-                [4.0, 3.0, 2.0, 1.0, 5.0],
-                [5.0, 4.0, 3.0, 2.0, 1.0],
-            ],
-        ],
-    )
-
-    filtered = _topp_filter(logits, top_p=0.7)
-    probs = filtered.softmax(dim=-1)
-
-    assert probs.shape == logits.shape
-    assert torch.equal(probs.argmax(dim=-1), logits.argmax(dim=-1))
-    assert torch.equal((probs > 0).sum(dim=-1), torch.full((2, 3), 2))
-
-
-def test_topp_filter_restores_rank_three_vocabulary_order() -> None:
-    logits = torch.tensor(
-        [
-            [
-                [0.0, 0.1, 0.2, 0.3, 9.0],
-                [8.0, 0.0, 0.1, 0.2, 0.3],
-                [0.0, 8.0, 0.1, 0.2, 0.3],
-            ],
-            [
-                [0.0, 0.1, 8.0, 0.2, 0.3],
-                [0.0, 0.1, 0.2, 8.0, 0.3],
-                [0.0, 0.1, 0.2, 0.3, 8.0],
-            ],
-        ],
-    )
-
-    filtered = _topp_filter(logits, top_p=0.5)
-
-    assert torch.equal(filtered.argmax(dim=-1), logits.argmax(dim=-1))
-    assert torch.equal(
-        torch.isfinite(filtered).sum(dim=-1),
-        torch.ones((2, 3), dtype=torch.long),
-    )
-
-
-def test_sample_float16_filters_excluded_tokens() -> None:
-    """Filtering preserves eligible logits and gives excluded tokens zero mass."""
+def test_sample_float16_top_k_draws_a_kept_token() -> None:
     logits = torch.tensor([[0.0, -1.0, -2.0]], dtype=torch.float16)
-
-    filtered = _topp_filter(logits, top_p=0.8)
-    token = _sample(logits, temperature=1.0, top_k=2, top_p=1.0)
-    probs = filtered.softmax(dim=-1)
-
-    assert torch.equal(filtered[0, :2], logits[0, :2])
-    assert probs[0, 2] == 0
-    assert token.item() in (0, 1)
-
-
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-def test_topp_filter_masks_finite_floor_and_preserves_infinite_tails(
-    dtype: torch.dtype,
-) -> None:
-    """Top-p must mask finite floors while preserving pre-masked tails."""
-    floor_logits = torch.full((2, 3), torch.finfo(dtype).min, dtype=dtype)
-    floor_probs = _topp_probs(floor_logits, top_p=0.4)
-    assert torch.equal(floor_probs, torch.tensor([[0.5, 0.5, 0.0]] * 2, dtype=dtype))
-
-    tail_logits = torch.tensor([[0.0, float("-inf"), float("-inf")]], dtype=dtype)
-    tail_probs = _topp_probs(tail_logits, top_p=0.4)
-    assert torch.equal(tail_probs, torch.tensor([[1.0, 0.0, 0.0]], dtype=dtype))
+    assert _sample(logits, temperature=1.0, top_k=2, top_p=1.0).item() in (0, 1)
 
 
 def test_generate_pads_finished_rows_with_eos() -> None:
@@ -462,11 +361,6 @@ def test_generation_only_runs_for_logits_it_uses(count: int) -> None:
     )
     assert len(model.block.seen_caches) == count
     assert model.project_calls == count
-
-
-def _topp_probs(logits: Tensor, *, top_p: float) -> Tensor:
-    """Recover the kept-token distribution under top-p, deterministically."""
-    return _topp_filter(logits, top_p=top_p).softmax(dim=-1)
 
 
 class _Lookup:

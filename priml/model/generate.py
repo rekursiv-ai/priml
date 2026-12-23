@@ -27,6 +27,7 @@ from torch import Tensor, nn
 
 import torch
 
+from priml.math.probability import mask_top_k, mask_top_p
 from priml.model.attention.kvcache import HasModules, alloc_layer_cache
 from priml.model.custom_types import TensorModule, chain, has_weight, stream
 
@@ -174,32 +175,8 @@ def _sample(logits: Tensor, temperature: float, top_k: int, top_p: float) -> Ten
     if temperature == 0:
         return logits.argmax(dim=-1, keepdim=True)
 
+    # Top-p takes the nucleus of what top-k left, as Hugging Face and vLLM do.
     logits = logits / temperature
-
-    if top_k > 0:
-        top_k = min(top_k, logits.size(-1))
-        kth_val = logits.topk(top_k).values[..., -1:]
-        logits = logits.where(logits >= kth_val, torch.full_like(logits, -math.inf))
-
-    return torch.multinomial(
-        _topp_filter(logits, top_p=top_p).softmax(dim=-1),
-        num_samples=1,
-    )
-
-
-# Sets tokens whose exclusive cumulative probability exceeds ``top_p`` to ``-inf``
-# (which softmaxes to 0). Strict ``>`` keeps a boundary token when the preceding
-# cumulative mass equals ``top_p`` (the Hugging Face convention).
-def _topp_filter(logits: Tensor, top_p: float) -> Tensor:
-    """Mask logits outside the top-p nucleus, in original vocab order."""
-    if top_p == 1.0:
-        return logits
-
-    sorted_logits, sorted_idx = logits.sort(descending=True)
-    probs = sorted_logits.softmax(dim=-1)
-    mask = probs.cumsum(dim=-1) - probs > top_p
-    mask_value = -math.inf
-    sorted_logits[mask] = mask_value
-    # Scatter back to original vocab order over a fully-masked base so filtered
-    # positions stay filtered regardless of scatter coverage.
-    return torch.full_like(logits, mask_value).scatter(-1, sorted_idx, sorted_logits)
+    logits = logits.masked_fill(~mask_top_k(logits, top_k), -math.inf)
+    logits = logits.masked_fill(~mask_top_p(logits, top_p), -math.inf)
+    return torch.multinomial(logits.softmax(dim=-1), num_samples=1)

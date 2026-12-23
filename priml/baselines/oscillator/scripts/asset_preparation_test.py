@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
+from unittest.mock import Mock
 
 import hashlib
 import runpy
@@ -107,7 +108,11 @@ def test_preparation_discovers_every_pinned_asset_and_deduplicates_downloads(
     downloads = _Downloads(source=source)
     monkeypatch.setattr(asset_preparation, "hf_hub_download", downloads.download)
     monkeypatch.setattr(asset_preparation, "exp040", lambda: cfg)
+    prepare = Mock(wraps=asset_preparation.prepare_model)
+    monkeypatch.setattr(asset_preparation, "prepare_model", prepare)
     assert asset_preparation.main([]) == 0
+    # The copied recipe shares its directory, so it is prepared once.
+    assert prepare.call_count == 2
     assert len(downloads.calls) == 4
     assert {model for model, _, _ in downloads.calls} == {
         "amazon/chronos-bolt-tiny",
@@ -117,12 +122,33 @@ def test_preparation_discovers_every_pinned_asset_and_deduplicates_downloads(
         assert files.make().directory == files.directory
 
 
-def test_missing_hub_extra_explains_the_preparation_dependency(
+def test_missing_huggingface_extra_explains_the_preparation_dependency(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setitem(sys.modules, "huggingface_hub", None)
-    with pytest.raises(ImportError, match=r"priml\[hub\]"):
+    with pytest.raises(ImportError, match=r"priml\[huggingface\]"):
         runpy.run_path(asset_preparation.__file__)
+
+
+@pytest.mark.parametrize(
+    ("docstring", "description"),
+    [
+        ("\n  Prepare the assets.\n", "Prepare the assets."),
+        # ``python -OO`` strips docstrings; the help then has no description.
+        (None, "options:"),
+    ],
+)
+def test_help_describes_the_command_by_the_module_docstring(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    docstring: str | None,
+    description: str,
+) -> None:
+    monkeypatch.setattr(asset_preparation, "__doc__", docstring)
+    with pytest.raises(SystemExit) as status:
+        asset_preparation.main(["--help"])
+    assert status.value.code == 0
+    assert capsys.readouterr().out.split("\n\n")[1].startswith(description)
 
 
 def test_asset_preparation_entry_exposes_help(monkeypatch: pytest.MonkeyPatch) -> None:

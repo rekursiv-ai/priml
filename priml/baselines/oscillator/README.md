@@ -502,10 +502,10 @@ dependency files. Ordinary tests do not download or load pretrained weights.
 
 The benchmark runs on CPU; the reported audit used one Torch thread and 16 GiB
 of memory. Preparing the pretrained weights requires network access and the
-`hub` extra. Install the separate, hash-checked pretrained dependencies:
+`huggingface` extra. Install the separate, hash-checked pretrained dependencies:
 
 ```sh
-uv sync --frozen --group pre-commit --extra hub
+uv sync --frozen --group pre-commit --extra huggingface
 uv pip install --python .venv/bin/python --no-deps --require-hashes -r priml/baselines/oscillator/pretrained-requirements.txt
 ```
 

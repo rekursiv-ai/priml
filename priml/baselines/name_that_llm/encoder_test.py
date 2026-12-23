@@ -71,7 +71,7 @@ def tiny_checkpoint(tmp_path: Path) -> FrozenQwen.Config:
         "torch_dtype": "float32",
     }
     (tmp_path / "config.json").write_text(json_dumps(model_config))
-    # ``pytorch_model.bin`` loads with torch alone; safetensors is the hub extra.
+    # ``pytorch_model.bin`` loads with torch alone; safetensors is the huggingface extra.
     torch.save(_checkpoint_state(), tmp_path / "pytorch_model.bin")
     config = FrozenQwen.Config()
     config.directory = tmp_path

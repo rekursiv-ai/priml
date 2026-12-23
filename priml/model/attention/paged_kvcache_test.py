@@ -11,9 +11,11 @@ import pytest
 import torch
 
 from priml.model.attention.attention import Attention
+from priml.model.attention.gated_delta_net import GatedDeltaNet
 from priml.model.attention.kernel import Sdpa, SdpaNaive
 from priml.model.attention.kvcache import KVCache
 from priml.model.attention.paged_kvcache import (
+    PagedDeltaState,
     PagedKVCache,
     PageSlots,
     alloc_paged_layer_cache,
@@ -72,6 +74,8 @@ def test_every_layer_gets_its_own_pool_and_the_shared_slots() -> None:
     )
     assert list(caches) == [((0, 2),), ((1, 2),)]
     first, second = caches.values()
+    assert isinstance(first, PagedKVCache)
+    assert isinstance(second, PagedKVCache)
     assert first.slots is second.slots is slots
     assert first.k.shape == (PAGES, PAGE_SIZE, HEADS_KV, CHANNELS)
     assert first.k.dtype == first.v.dtype == torch.float64
@@ -89,10 +93,77 @@ def test_alloc_follows_each_attention_s_parameters_unless_told() -> None:
             slots=PageSlots(mapping=torch.tensor(SLOTS)),
             device=device,
         ).values()
+        assert isinstance(cache, PagedKVCache)
         return cache.k
 
     assert (pool().device.type, pool().dtype) == ("meta", torch.float64)
     assert pool("cpu").device.type == "cpu"
+
+
+def test_a_state_layer_gets_a_slot_per_sequence_beside_the_pages() -> None:
+    """Gated delta layers keep one fixed-size state per sequence, not keys."""
+    delta = GatedDeltaNet.Config()
+    delta.channels_in = 8
+    delta.num_heads_k = 2
+    delta.num_heads_v = 4
+    delta.channels_k_head = 3
+    delta.channels_v_head = 5
+    delta.depth_index = ((0, 2),)
+    # The state layer first: the pages of the attention after it come too.
+    model = nn.ModuleList([delta.make().to(torch.float64), _attention(depth=1)])
+    slots = PageSlots(mapping=torch.tensor(SLOTS))
+    caches = alloc_paged_layer_cache(
+        model,
+        num_pages=PAGES,
+        page_size=PAGE_SIZE,
+        slots=slots,
+        num_states=6,
+    )
+    state, pages = caches.values()
+    assert isinstance(pages, PagedKVCache)
+    assert isinstance(state, PagedDeltaState)
+    assert state.slots is slots
+    # Queries, keys and values convolve: 2 * 2 * 3 + 4 * 5 channels, 3 inputs back.
+    assert state.conv.shape == (6, 2 * 2 * 3 + 4 * 5, 4 - 1)
+    assert state.conv.dtype == torch.float64
+    assert state.recurrent.shape == (6, 4, 3, 5)
+    assert state.recurrent.dtype == torch.float32
+    [told] = alloc_paged_layer_cache(
+        model[:1],
+        num_pages=PAGES,
+        page_size=PAGE_SIZE,
+        slots=slots,
+        device="meta",
+        dtype=torch.float16,
+    ).values()
+    assert isinstance(told, PagedDeltaState)
+    # Only the never-used slot 0 unless told how many sequences run.
+    assert told.conv.shape[0] == told.recurrent.shape[0] == 1
+    assert (told.conv.device.type, told.conv.dtype) == ("meta", torch.float16)
+    assert (told.recurrent.device.type, told.recurrent.dtype) == ("meta", torch.float32)
+
+
+def test_the_pools_and_their_slots_build_empty_with_no_arguments() -> None:
+    slots, pages, state = PageSlots(), PagedKVCache(), PagedDeltaState()
+    assert slots.mapping.dtype == slots.states.dtype == torch.long
+    for tensor in (slots.mapping, slots.states, pages.k, pages.v):
+        assert tensor.numel() == 0
+    assert pages.slots.mapping.numel() == state.slots.mapping.numel() == 0
+    assert state.conv.shape == (0, 0, 0)
+    assert state.recurrent.shape == (0, 0, 0, 0)
+    assert state.recurrent.dtype == torch.float32
+    assert PagedDeltaState().slots is not state.slots
+
+
+def test_reset_zeros_only_the_given_slots() -> None:
+    state = PagedDeltaState(
+        conv=torch.ones(4, 3, 2),
+        recurrent=torch.ones(4, 2, 3, 5),
+        slots=PageSlots(mapping=torch.tensor(SLOTS)),
+    )
+    state.reset(torch.tensor([1, 3]))
+    assert state.conv.sum(dim=(1, 2)).tolist() == [6, 0, 6, 0]
+    assert state.recurrent.sum(dim=(1, 2, 3)).tolist() == [30, 0, 30, 0]
 
 
 def test_alloc_refuses_a_cached_attention_it_cannot_page() -> None:

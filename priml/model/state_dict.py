@@ -1,14 +1,17 @@
-"""Validate mapped checkpoint tensors before loading any model state."""
+"""Validate, rename and load mapped checkpoint tensors into a model."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import torch
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from torch import Tensor
+    from configgle import Makeable
+    from torch import Tensor, nn
 
 
 def validate_state_dict(
@@ -65,3 +68,33 @@ def remap_state_dict(
             raise ValueError(f"Checkpoint names collide at {target}.")
         mapped[target] = value
     return mapped
+
+
+def checkpoint_model[ModuleT: nn.Module](
+    config: Makeable[ModuleT],
+    state: Mapping[str, Tensor],
+    *,
+    rebuilt: tuple[type[nn.Module], ...],
+) -> ModuleT:
+    """Build ``config`` on meta, then take ``state``'s tensors as its own.
+
+    The checkpoint supplies every parameter, so no initializer runs only to be
+    overwritten.
+
+    Args:
+      config: The model to build.
+      state: Every tensor of the model's state dict, by native name.
+      rebuilt: Module types holding state no checkpoint has; each is re-made
+        empty on the host, where its own ``_apply`` rebuilds that state.
+
+    Returns:
+      model: The model, holding ``state``'s tensors uncopied on their devices.
+
+    """
+    with torch.device("meta"):
+        model = config.make()
+    for module in model.modules():
+        if isinstance(module, rebuilt):
+            module.to_empty(device="cpu")
+    model.load_state_dict(state, assign=True)
+    return model

@@ -89,8 +89,8 @@ signature statically. This is the price of injection, not a defect:
 
 At these boundaries the reader is the guard. A reader of a non-trivial key
 validates it on entry, as `SparsePuzzleEmbedding.forward` does for
-`puzzle_identifiers` (`model/prefix.py`) and `Qwen35GatedDeltaNet.forward`
-does for `attention_mask` (`model/attention/qwen3_5_delta.py`).
+`puzzle_identifiers` (`model/prefix.py`) and `GatedDeltaNet.forward`
+does for `attention_mask` (`model/attention/gated_delta_net.py`).
 
 A misspelled key is never read and never rejected. It flows to the leaves
 and is dropped.

@@ -23,6 +23,7 @@ from priml.model.custom_types import (
     DenseLinearProjection,
     DepthIndex,
     HasResetParameters,
+    KeyValueStore,
     LayerCache,
     RotaryFactors,
     TensorModule,
@@ -243,11 +244,10 @@ class GatedAttention(nn.Module):
           output: Gated attention outputs with the input's batch and sequence axes.
 
         """
-        state: KVCache | None = None
-        if cache is not None:
-            value = cache[self.depth_index]
-            assert isinstance(value, KVCache)
-            state = value
+        state = None if cache is None else cache[self.depth_index]
+        if state is not None:
+            assert isinstance(state, KeyValueStore)
+        if isinstance(state, KVCache):
             _validate_cache_geometry(
                 state,
                 x=x,
@@ -268,7 +268,12 @@ class GatedAttention(nn.Module):
         v = self.proj_v(x).reshape(shape)
         if self.rope is not None:
             if positions is None:
-                offset = state.seen if state is not None else 0
+                if state is not None and not isinstance(state, KVCache):
+                    raise ValueError(
+                        "Only a dense KVCache counts positions; pass positions "
+                        "with any other cache.",
+                    )
+                offset = 0 if state is None else state.seen
                 positions = torch.arange(offset, offset + x.shape[-2], device=x.device)
             elif not _is_text_positions(positions, x=x):
                 raise ValueError(
@@ -280,6 +285,20 @@ class GatedAttention(nn.Module):
         if state is not None:
             k, v = state.update(k.movedim(-3, -2), v.movedim(-3, -2))
             k, v = k.movedim(-3, -2), v.movedim(-3, -2)
+        # A page pool's keys are every sequence's; its kernel reads the page table,
+        # groups the heads, masks causally and windows itself, and refuses a mask.
+        if state is not None and not isinstance(state, KVCache):
+            output = self.attn_kernel(
+                q,
+                k,
+                v,
+                is_causal=True,
+                attn_mask=attn_mask,
+                dropout_p=self.dropout if self.training else 0.0,
+                window=window,
+                **kwargs,
+            ).flatten(-2)
+            return self.proj_out(output * gate.flatten(-2).sigmoid())
         groups = self.num_heads // self.num_heads_kv
         k, v = k.repeat_interleave(groups, dim=-2), v.repeat_interleave(groups, dim=-2)
         if attn_mask is None:

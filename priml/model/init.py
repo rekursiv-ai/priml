@@ -300,6 +300,14 @@ def mup_output(w: Tensor, *, depth_index: DepthIndex = ()) -> None:
     _depth_index_scale(w, depth_index)
 
 
+def log_uniform(w: Tensor, *, low: float, high: float) -> None:
+    """Fill ``w`` with the log of a uniform draw from ``[low, high)``."""
+    # A uniform draw can be exactly zero, whose log is -inf.
+    with torch.no_grad():
+        draw = torch.empty_like(w).uniform_(low, high)
+        w.copy_(draw.clamp_(min=torch.finfo(draw.dtype).tiny).log_())
+
+
 def _depth_index_scale(w: Tensor, depth_index: DepthIndex) -> None:
     flattened = flatten_depth_index(depth_index)
     if flattened == -1:

@@ -11,7 +11,13 @@ from torch import nn
 import pytest
 import torch
 
-from priml.model.state_dict import remap_state_dict, validate_state_dict
+from priml.model.attention.attention import Attention
+from priml.model.attention.rope import RoPE
+from priml.model.state_dict import (
+    checkpoint_model,
+    remap_state_dict,
+    validate_state_dict,
+)
 from priml.testing.golden import tensor_bits_equal
 
 
@@ -74,6 +80,36 @@ def test_rejected_state_leaves_every_model_tensor_unchanged(
 
 def test_empty_state_dictionaries_are_valid() -> None:
     validate_state_dict({}, expected={})
+
+
+@pytest.mark.parametrize("rebuilt", [(RoPE,), ()])
+def test_checkpoint_model_takes_the_state_and_rebuilds_only_what_it_names(
+    rebuilt: tuple[type[nn.Module], ...],
+) -> None:
+    config = Attention.Config()
+    config.channels_in = 6
+    config.num_heads = 3
+    config.num_heads_kv = 1
+    config.channels_head = 4
+    config.rope = RoPE.Config(config.channels_head)
+    source = config.make()
+    state = {name: value.clone() for name, value in source.state_dict().items()}
+    before = torch.get_rng_state()
+
+    model = checkpoint_model(config, state, rebuilt=rebuilt)
+
+    assert torch.equal(torch.get_rng_state(), before)
+    assert model.state_dict().keys() == state.keys()
+    for name, value in model.state_dict().items():
+        assert value.data_ptr() == state[name].data_ptr(), name
+    assert isinstance(model.rope, RoPE)
+    if not rebuilt:
+        assert model.rope.device.type == "meta"
+        return
+    assert model.rope.device.type == "cpu"
+    x = torch.randn(2, 5, 6)
+    with torch.no_grad():
+        assert torch.equal(model(x), source(x))
 
 
 def test_remap_renames_each_tensor_and_rejects_a_collision() -> None:

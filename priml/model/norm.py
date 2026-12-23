@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import KW_ONLY
 from typing import Self, override
 
+import math
+
 from configgle import Fig, Makes
 from torch import Tensor, nn
 from torch.nn import functional
@@ -106,6 +108,47 @@ class QwenRMSNorm(RMSNorm):
         return normalized if self.weight is None else self.weight * normalized
 
 
+class Qwen35RMSNormGated(nn.Module):
+    """Normalize per value head, then apply the Qwen3.5 fp32 SiLU gate."""
+
+    class Config(Fig["Qwen35RMSNormGated"]):
+        channels_in: int = -1
+        """Per-head value width, inherited from the attention layer."""
+
+        eps: float = 1e-6
+        """Epsilon added to the fp32 mean square."""
+
+    def __init__(self, config: Config) -> None:
+        if not math.isfinite(config.eps) or config.eps <= 0:
+            raise ValueError("eps must be finite and positive.")
+        super().__init__()
+        self.eps = config.eps
+        self.weight = nn.Parameter(torch.ones(config.channels_in))
+
+    def reset_parameters(self) -> None:
+        """Initialize the learned scale to one."""
+        nn.init.ones_(self.weight)
+
+    @override
+    def forward(self, x: Tensor, *, gate: Tensor, **kwargs: object) -> Tensor:
+        """Apply normalization and gating with reference rounding boundaries.
+
+        Args:
+          x: Per-head values whose final axis is the configured head width.
+          gate: Output gate tensor with x's shape.
+          **kwargs: Unused messages from the open bus.
+
+        Returns:
+          output: Gated normalized values with x's shape and dtype.
+
+        """
+        del kwargs
+        dtype = x.dtype
+        x = functional.rms_norm(x.float(), self.weight.shape, eps=self.eps)
+        x = self.weight * x.to(dtype)
+        return (x * functional.silu(gate.float())).to(dtype)
+
+
 class CenteredRMSNorm(nn.Module):
     """RMSNorm with ``(1 + weight)`` scaling (weight initialized to zeros).
 
@@ -147,6 +190,34 @@ class CenteredRMSNorm(nn.Module):
         del kwargs
         normed = functional.rms_norm(input.float(), self.weight.shape, eps=self.eps)
         return ((1.0 + self.weight.float()) * normed).type_as(input)
+
+
+class CenteredRMSNormGated(CenteredRMSNorm):
+    """Normalize as ``CenteredRMSNorm``, then scale by the float32 SiLU of a gate."""
+
+    class Config(Makes["CenteredRMSNormGated"], CenteredRMSNorm.Config):
+        """The existing CenteredRMSNorm fields and parameter layout."""
+
+    @override
+    def forward(self, input: Tensor, **kwargs: object) -> Tensor:
+        """Normalize ``input`` in its own dtype, then apply the gate.
+
+        Args:
+          input: Values whose final axis is the configured width.
+          **kwargs: Messages from the open bus; ``gate``, the output gate with
+            input's shape, is required.
+
+        Returns:
+          output: Gated normalized values with input's shape and dtype.
+
+        Raises:
+          TypeError: ``gate`` is missing or not a Tensor.
+
+        """
+        gate = kwargs.get("gate")
+        if not isinstance(gate, Tensor):
+            raise TypeError("gate must be a Tensor.")
+        return super().forward(input) * functional.silu(gate.float()).type_as(input)
 
 
 class LayerNorm(nn.LayerNorm):

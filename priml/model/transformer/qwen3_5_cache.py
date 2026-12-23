@@ -139,7 +139,7 @@ def _validate_kv_cache(*, k: Tensor, v: Tensor, length: int, seen: int) -> None:
 
 
 # Checks only what the snapshot alone determines. Widths and the conv dtype depend on
-# the layer it is resumed into, which ``Qwen35GatedDeltaNet`` checks on first use.
+# the layer it is resumed into, which ``GatedDeltaNet`` checks on first use.
 def _validate_delta_cache(state: dict[str, Tensor]) -> None:
     """Validate native delta-attention cache tensors against each other."""
     if not state:

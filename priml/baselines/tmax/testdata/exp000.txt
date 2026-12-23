@@ -24,7 +24,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -43,7 +43,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((0, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -84,7 +85,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -103,7 +104,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((1, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -144,7 +146,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -163,7 +165,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((2, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -269,7 +272,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -288,7 +291,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((4, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -329,7 +333,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -348,7 +352,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((5, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -389,7 +394,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -408,7 +413,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((6, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -514,7 +520,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -533,7 +539,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((8, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -574,7 +581,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -593,7 +600,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((9, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -634,7 +642,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -653,7 +661,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((10, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -759,7 +768,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -778,7 +787,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((12, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -819,7 +829,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -838,7 +848,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((13, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -879,7 +890,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -898,7 +909,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((14, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -1004,7 +1016,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -1023,7 +1035,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((16, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -1064,7 +1077,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -1083,7 +1096,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((17, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -1124,7 +1138,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -1143,7 +1157,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((18, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -1249,7 +1264,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -1268,7 +1283,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((20, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -1309,7 +1325,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -1328,7 +1344,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((21, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -1369,7 +1386,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -1388,7 +1405,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((22, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -1494,7 +1512,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -1513,7 +1531,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((24, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -1554,7 +1573,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -1573,7 +1592,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((25, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -1614,7 +1634,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -1633,7 +1653,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((26, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -1739,7 +1760,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -1758,7 +1779,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((28, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -1799,7 +1821,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -1818,7 +1840,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((29, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(
@@ -1859,7 +1882,7 @@ TMaxTrainLoop.Config(
         │   │   │   TransformerBlock.Config(
         │   │   │       channels_in=2_560,
         │   │   │       channels_out=2_560,
-        │   │   │       attn=Qwen35GatedDeltaNet.Config(
+        │   │   │       attn=GatedDeltaNet.Config(
         │   │   │           channels_in=2_560,
         │   │   │           channels_out=2_560,
         │   │   │           num_heads_k=16,
@@ -1878,7 +1901,8 @@ TMaxTrainLoop.Config(
         │   │   │           proj_out=None,
         │   │   │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │   │   │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │   │   │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │   │   │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │   │   │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │   │   │           depth_index=((30, 32),)
         │   │   │       ),
         │   │   │       ffn=SwiGLU.Config(

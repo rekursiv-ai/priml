@@ -26,6 +26,7 @@ from priml import hub
 from priml.hub import (
     get_cache_dir,
     hf_auxiliary_files,
+    hf_checkpoint_dir,
     hf_checkpoint_file,
     load_hf_checkpoint,
     load_local_state_dict,
@@ -453,6 +454,26 @@ def test_load_hf_checkpoint_rejects_a_non_object_remote_config(
 
     with pytest.raises(ReadError):
         load_hf_checkpoint("org/tiny")
+
+
+def test_hf_checkpoint_dir_reads_a_directory_in_place_and_fetches_a_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a repo's config and safetensors shards download: they are what loads."""
+    local = tmp_path / "local"
+    local.mkdir()
+    (local / "config.json").write_text("{}")
+    download = Mock(return_value=str(tmp_path / "snapshot"))
+    monkeypatch.setattr(hub, "snapshot_download", download)
+
+    assert hf_checkpoint_dir(str(local)) == local
+    download.assert_not_called()
+    assert hf_checkpoint_dir("org/tiny") == tmp_path / "snapshot"
+    download.assert_called_once_with(
+        "org/tiny",
+        allow_patterns=["config.json", "*.safetensors"],
+    )
 
 
 def test_hf_checkpoint_file_reads_a_local_directory_in_place(

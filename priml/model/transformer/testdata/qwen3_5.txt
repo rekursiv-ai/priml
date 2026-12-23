@@ -17,7 +17,7 @@ Qwen35.Config(
         │   TransformerBlock.Config(
         │       channels_in=16,
         │       channels_out=16,
-        │       attn=Qwen35GatedDeltaNet.Config(
+        │       attn=GatedDeltaNet.Config(
         │           channels_in=16,
         │           channels_out=16,
         │           num_heads_k=1,
@@ -33,7 +33,8 @@ Qwen35.Config(
         │           proj_out=None,
         │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │           init_conv_weight=priml.model.init.kaiming_uniform,
-        │           init_decay=priml.model.attention.qwen3_5_delta._init_decay,
+        │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
+        │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
         │           depth_index=((0, 2),)
         │       ),
         │       ffn=SwiGLU.Config(

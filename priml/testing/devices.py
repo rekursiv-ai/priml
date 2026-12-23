@@ -11,12 +11,15 @@ nothing, for a train step that must place what it makes there while it trains
 on the host.
 :func:`saved_locations` reads which devices a checkpoint was saved on, for a
 test of code that must load one a GPU saved onto the host.
+:func:`cpu_cuda_memory` answers ``torch.cuda``'s memory calls from fixed byte
+counts, for code that sizes what it allocates by a device's free memory.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, ClassVar, NoReturn, cast, override
 from unittest import mock
@@ -43,7 +46,7 @@ from priml.cost import location, mixed_devices
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Sequence
     from pathlib import Path
 
     from configgle import Makeable
@@ -358,6 +361,72 @@ def saved_locations(path: Path) -> set[str]:
     locations: set[str] = set()
     torch.load(path, map_location=partial(_recorded, locations), weights_only=True)
     return locations
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CudaMemory:
+    """One CUDA device's memory, in bytes, as ``torch.cuda`` reports it."""
+
+    free: int = 0
+    total: int = 0
+    peak: int = 0
+    """``allocated_bytes.all.peak``."""
+
+    current: int = 0
+    """``allocated_bytes.all.current``."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FakeCudaMemory:
+    """``torch.cuda``'s memory calls, each answered from the asked device's memory."""
+
+    memories: Mapping[torch.device, CudaMemory] = field(
+        default_factory=dict[torch.device, CudaMemory],
+    )
+    reset: list[torch.device] = field(default_factory=list[torch.device])
+    """The devices whose peak was reset, in order."""
+
+    def mem_get_info(self, device: torch.device) -> tuple[int, int]:
+        """Return the device's free and total bytes."""
+        memory = self.memories[device]
+        return memory.free, memory.total
+
+    def reset_peak_memory_stats(self, device: torch.device) -> None:
+        """Record the reset; the peak itself is fixed."""
+        self.reset.append(device)
+
+    def memory_stats(self, device: torch.device) -> dict[str, int]:
+        """Return the device's peak and current allocated bytes."""
+        memory = self.memories[device]
+        return {
+            "allocated_bytes.all.peak": memory.peak,
+            "allocated_bytes.all.current": memory.current,
+        }
+
+
+def cpu_cuda_memory(
+    monkeypatch: pytest.MonkeyPatch,
+    memories: Mapping[torch.device, CudaMemory],
+) -> FakeCudaMemory:
+    """Answer ``torch.cuda``'s memory calls from ``memories``, by the device asked.
+
+    Args:
+      monkeypatch: Undoes the stand-ins when the test ends.
+      memories: Each device's memory.
+
+    Returns:
+      memory: The stand-in, which lists the devices whose peak was reset.
+
+    """
+    memory = FakeCudaMemory(memories=memories)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", memory.mem_get_info)
+    monkeypatch.setattr(
+        torch.cuda,
+        "reset_peak_memory_stats",
+        memory.reset_peak_memory_stats,
+    )
+    monkeypatch.setattr(torch.cuda, "memory_stats", memory.memory_stats)
+    return memory
 
 
 class _HostOnlyFakeMode(FakeTensorMode):

@@ -187,11 +187,11 @@ Run the TMax test suite:
 uv --quiet run --frozen pytest priml/baselines/tmax
 ```
 
-The separate Hugging Face model parity test needs the optional `hub`
-dependencies:
+The separate Hugging Face model parity test needs the optional
+`huggingface` dependencies:
 
 ```bash
-uv --quiet run --frozen --extra hub pytest priml/model/transformer/qwen3_5_hf_test.py
+uv --quiet run --frozen --extra huggingface pytest priml/model/transformer/qwen3_5_hf_test.py
 ```
 
 ## Files
