@@ -522,11 +522,32 @@ def test_quantile_student_t_is_zero_at_the_median() -> None:
     assert torch.equal(median, torch.zeros((), dtype=torch.float64))
 
 
-def test_quantile_student_t_solves_in_float64_and_returns_the_input_dtype() -> None:
-    p = torch.tensor(0.975)
-    got = quantile_student_t(p, df=8)
+def test_quantile_student_t_settles_every_entry_of_a_batch() -> None:
+    """At df 2 the quantile is ``(2p - 1) / sqrt(2p (1 - p))``."""
+    p = torch.linspace(0.001, 0.999, 1000, dtype=torch.float64)
+    expected = (2 * p - 1) / (2 * p * (1 - p)).sqrt()
+    torch.testing.assert_close(
+        quantile_student_t(p, df=2),
+        expected,
+        rtol=1e-14,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize("df", [1, 8, 1000])
+def test_quantile_student_t_is_accurate_in_float32(df: int) -> None:
+    p = torch.tensor([1e-6, 0.025, 0.3, 0.6, 0.975])
+    got = quantile_student_t(p, df=df)
     assert got.dtype == torch.float32
-    assert torch.equal(got, quantile_student_t(p.double(), df=8).float())
+    expected = quantile_student_t(p.double(), df=df)
+    torch.testing.assert_close(got.double(), expected, rtol=1e-6, atol=0)
+
+
+def test_quantile_student_t_is_finite_where_its_square_overflows() -> None:
+    """At df 1 the quantile is ``tan(pi (p - 1/2))``: ``-1 / (pi p)`` for tiny ``p``."""
+    got = quantile_student_t(torch.tensor(1e-300, dtype=torch.float64), df=1)
+    expected = torch.tensor(-1 / (math.pi * 1e-300), dtype=torch.float64)
+    torch.testing.assert_close(got, expected, rtol=1e-14, atol=0)
 
 
 def test_quantile_student_t_is_infinite_at_the_bounds() -> None:
