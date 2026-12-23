@@ -1,0 +1,5 @@
+InterleavedFrequencies.Config(
+        inner=HuggingFaceFrequencies.Config(base=10000.0),
+        axis=0,
+        sections=(24, 20, 20)
+    )
