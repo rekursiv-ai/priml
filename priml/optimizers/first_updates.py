@@ -84,7 +84,16 @@ class FirstUpdates:
         self.handles: list[RemovableHandle] = [
             optimizer.register_step_pre_hook(self._before_step),
             optimizer.register_step_post_hook(self._after_step),
+            optimizer.register_load_state_dict_post_hook(self._stand_aside),
         ]
+
+    # A resumed run's first updates were watched when it started. These may come at the
+    # end of a schedule, whose rate moves nothing.
+    def _stand_aside(self, *args: object) -> None:
+        """Stop watching."""
+        del args
+        for handle in self.handles:
+            handle.remove()
 
     def _before_step(self, optimizer: Optimizer, *args: object) -> None:
         """Record the rate and every gradient the update will read."""
@@ -107,8 +116,7 @@ class FirstUpdates:
         self.seen += 1
         if self.seen < self.updates:
             return
-        for handle in self.handles:
-            handle.remove()
+        self._stand_aside()
         owned = {
             id(p)
             for group in optimizer.param_groups

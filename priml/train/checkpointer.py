@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, Self, cast, override
 
 import logging
 import math
+import os
 import re
 import shutil
 import time
@@ -1245,13 +1246,24 @@ def _require_one_resume(step: int | None, *, directory: Path) -> None:
         )
 
 
+# Written through a handle of ours: torch, given a path, reports a full disk as
+# "iostream error", and does not sync. Unsynced, a crash of the machine could leave the
+# checkpoint's name on a file whose bytes never landed.
 def _write_plain_checkpoint(path: Path, state_dict: StateDict) -> None:
+    """Write ``path`` whole and durably, or leave no trace of it."""
     if path.is_dir():
         raise IsADirectoryError(f"Checkpoint format mismatch: {path} is a directory.")
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_suffix(path.suffix + ".tmp")
     try:
-        torch.save(state_dict, temp_path)
+        try:
+            with temp_path.open("wb") as stream:
+                torch.save(state_dict, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except OSError as error:
+            error.add_note(f"The checkpoint was {path}.")
+            raise
         temp_path.rename(path)
     finally:
         if temp_path.exists():

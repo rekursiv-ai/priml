@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 import logging
+import re
 
 from configgle import PartialConfig
 from torch import nn
@@ -50,7 +51,11 @@ def test_a_run_that_learns_is_reported_once_and_left_alone(
         for _ in range(4):
             _update(model, optimizer)
     (record,) = caplog.records
-    assert "First 2 updates: rates [0.01, 0.01], 2 parameters moved" in record.message
+    assert re.fullmatch(
+        r"First 2 updates: rates \[0\.01, 0\.01\], 2 parameters moved by \S+ of their "
+        r"size, largest gradient \d\.\de[+-]\d\d\.",
+        record.message,
+    )
     # Nothing watches any more, so a rate may later reach zero.
     optimizer.param_groups[0]["lr"] = 0.0
     _update(model, optimizer)
@@ -66,6 +71,29 @@ def test_a_zero_rate_stops_the_run() -> None:
         match=r"after 3 updates at rates \[0\.0, 0\.0, 0\.0\]: 2 .* did not move, e\.g\. w",
     ):
         _update(model, optimizer)
+
+
+def test_every_kind_of_fault_is_named() -> None:
+    model = nn.Linear(3, 4)
+    model.register_parameter("unused", nn.Parameter(torch.ones(2)))
+    optimizer = _optimizer(model, lr=0.0, updates=1)
+    with pytest.raises(
+        RuntimeError,
+        match=r"did not move, e\.g\. weight; 1 parameter\(s\) got no gradient, e\.g\. unus",
+    ):
+        _update(model, optimizer)
+
+
+def test_a_resumed_run_is_not_judged_by_its_first_updates() -> None:
+    model = nn.Linear(3, 4)
+    optimizer = _optimizer(model, lr=1e-2)
+    _update(model, optimizer)
+    # Resumed at the end of its schedule, where nothing moves any more.
+    resumed = _optimizer(model, lr=0.0)
+    resumed.load_state_dict(optimizer.state_dict())
+    resumed.param_groups[0]["lr"] = 0.0
+    for _ in range(4):
+        _update(model, resumed)
 
 
 def test_a_schedule_may_start_at_zero() -> None:

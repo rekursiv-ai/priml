@@ -13,6 +13,7 @@ from typing import (
     TYPE_CHECKING,
     Generic,
     Literal,
+    NoReturn,
     NotRequired,
     Protocol,
     TypedDict,
@@ -27,6 +28,7 @@ import faulthandler
 import gc
 import logging
 import math
+import signal
 import sys
 import threading
 import time
@@ -290,6 +292,9 @@ class TrainLoop:
                 shared = logical == "/datasets" or logical.startswith("/datasets/")
                 metric.base_dir = self.base_dir if shared else self.working_dir
             return super().finalize()
+
+    _terminated: bool = False
+    """Whether SIGTERM has asked the run to end; see :meth:`run`."""
 
     def __init__(
         self,
@@ -632,6 +637,9 @@ class TrainLoop:
     # Rank zero broadcasts on log cadence to prevent skew-driven eval deadlocks.
     def _time_limit_reached(self) -> bool:
         """Whether the ``max_time`` cap has elapsed, agreed by all ranks."""
+        # Not between the microbatches of one update, whose gradients cannot be saved.
+        if self._terminated and self.step.global_step != self._last_cadence_step:
+            self._save_and_exit()
         if self.max_time == math.inf:
             return False
         if not dist.is_initialized():
@@ -691,6 +699,8 @@ class TrainLoop:
 
     def _eval_time_limit_reached(self, eval_start: float) -> bool:
         """Whether eval's wall-clock cap elapsed, agreed by all ranks."""
+        if self._terminated:
+            self._save_and_exit()
         if self.max_eval_time == math.inf:
             return False
         if not dist.is_initialized():
@@ -1267,12 +1277,48 @@ class TrainLoop:
     def run(self, *args: str) -> None:
         """Run training (the entry point ``priml.launch`` calls).
 
+        In a run of one process, SIGTERM -- the warning a cancelled, preempted or
+        overdue job gets -- ends it after the update or eval batch in hand, with a
+        checkpoint. A second one does what it would have done without this.
+
         Args:
           *args: Args.
 
+        Raises:
+          SystemExit: SIGTERM ended the run; the code is 143, a terminated process's.
+
         """
         del args
-        self.train()
+        # Ranks would have to agree on the update to stop after, and only the main thread
+        # may set a handler.
+        if (
+            dist.is_initialized()
+            or threading.current_thread() is not threading.main_thread()
+        ):
+            self.train()
+            return
+        previous = signal.getsignal(signal.SIGTERM)
+
+        def stop(*args: object) -> None:
+            del args
+            signal.signal(signal.SIGTERM, previous)
+            self._terminated = True
+
+        signal.signal(signal.SIGTERM, stop)
+        try:
+            self.train()
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+    # Called after an update or an eval batch, never within one: a checkpoint may not hold
+    # half an update.
+    def _save_and_exit(self) -> NoReturn:
+        """Save what this process trained, and end the run that SIGTERM stopped."""
+        step = self.step.global_step
+        logger.warning("SIGTERM ends the run at step %d.", step)
+        if self.checkpointer is not None and self.local_step:
+            self.checkpointer.save(self, step)
+        raise SystemExit(128 + signal.SIGTERM)
 
     class StateDict(TypedDict):
         """Checkpointed loop state: each owner's payload under its own key."""

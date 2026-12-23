@@ -148,7 +148,9 @@ class Reference:
 
     def __init__(self, root: Path, data: Path, *, batch: int, device: str) -> None:
         sys.path.insert(0, str(root))
-        self.module = cast(_ModelModule, importlib.import_module("model"))
+        # By its file's name: given the literal, ty takes our own ``model.py`` for theirs.
+        name = (root / "model.py").stem
+        self.module = cast(_ModelModule, importlib.import_module(name))
         self.settings = _their_settings(root)
         self.settings |= {
             "batch_size": batch,

@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, cast, override
 
+import errno
 import functools
 import logging
 import math
@@ -46,6 +47,8 @@ from priml.train.hf_export import HfExport
 
 
 if TYPE_CHECKING:
+    from io import BufferedWriter
+
     from configgle import Makeable
     from torch.distributed.device_mesh import DeviceMesh
 
@@ -317,9 +320,9 @@ def test_sync_storer_creates_nested_parent_directories(
     save = torch.save
     save_paths: list[Path] = []
 
-    def record_save(state_dict: StateDict, path: Path) -> None:
-        save_paths.append(path)
-        save(state_dict, path)
+    def record_save(state_dict: StateDict, stream: BufferedWriter) -> None:
+        save_paths.append(Path(stream.name))
+        save(state_dict, stream)
 
     monkeypatch.setattr(torch, "save", record_save)
 
@@ -790,6 +793,13 @@ def test_resume_of_an_absent_explicit_step_names_what_exists(
     )
     with pytest.raises(RuntimeError, match=r"resume_step=20 .*\(available=\[10\]\)"):
         ckpt.load(_DictTarget({}), max_steps=1e9, guard=False)
+
+
+def test_a_sharded_checkpoint_was_written_when_its_marker_was(tmp_path: Path) -> None:
+    marker = tmp_path / ".metadata"
+    marker.touch()
+    os.utime(marker, (1_791_400_000, 1_791_400_000))
+    assert checkpointer._written_at(tmp_path) == checkpointer._written_at(marker)
 
 
 def test_a_resume_warns_with_the_directory_step_and_write_time(
@@ -2166,6 +2176,42 @@ def test_sync_plain_write_failure_removes_its_temp_file(
         SyncLocalStateDictStorer().write(path, {"x": torch.tensor([1])})
     assert not temp.exists()
     assert not path.exists()
+
+
+def test_a_full_disk_is_named_and_leaves_the_last_checkpoint(tmp_path: Path) -> None:
+    config = Checkpointer.Config()
+    config.working_dir = tmp_path
+    config.keep_last_n = 1
+    checkpoint = config.make()
+    checkpoint.save(_DictTarget({"step": 1}), 1)
+    path = tmp_path / "step_00000002.pt"
+    path.with_suffix(".pt.tmp").symlink_to("/dev/full")
+    with pytest.raises(OSError, match="No space left on device") as failure:
+        checkpoint.save(_DictTarget({"step": 2}), 2)
+    assert failure.value.__notes__ == [f"The checkpoint was {path}."]
+    assert failure.value.errno == errno.ENOSPC
+    assert [entry.name for entry in tmp_path.iterdir()] == ["step_00000001.pt"]
+    restored = _DictTarget({})
+    assert config.make().load(restored, max_steps=9)
+    assert restored.loaded == {"step": 1}
+
+
+def test_a_checkpoint_is_on_disk_before_it_has_its_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Renamed first, a crash of the machine could leave the name on an empty file.
+    path = tmp_path / "step_1.pt"
+    synced: list[tuple[bool, int]] = []
+    fsync = os.fsync
+
+    def recorded(descriptor: int) -> None:
+        synced.append((path.exists(), os.fstat(descriptor).st_size))
+        fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", recorded)
+    SyncLocalStateDictStorer().write(path, {"x": torch.ones(3)})
+    assert synced == [(False, path.stat().st_size)]
 
 
 def test_checkpoint_paths_have_one_canonical_identity(
