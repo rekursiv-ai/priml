@@ -266,7 +266,14 @@ def log_snr_from_log_time_per_logit(
       so logit(σ) = logit(t) + log s, and logsnr moves by -2 log s.
 
     """
-    log_t, shift, low, high = convert_to_tensor(log_t, shift, low, high)
+    log_t, shift, low, high = convert_to_tensor(
+        log_t,
+        shift,
+        low,
+        high,
+        # ``clamp`` and ``logaddexp`` refuse a host scalar beside a CUDA tensor.
+        device=log_t.device if isinstance(log_t, Tensor) else None,
+    )
     log_snr = log_snr_from_log_sigma_per_rectified_flow(log_sigma=log_t) + shift
     return torch.clamp(log_snr, low, high)
 
@@ -394,7 +401,14 @@ def log_snr_from_log_time_per_logtan(
         logsnr = -2 log_tan_exp(log_angle) + shift
 
     """
-    log_t, shift, low, high = convert_to_tensor(log_t, shift, low, high)
+    log_t, shift, low, high = convert_to_tensor(
+        log_t,
+        shift,
+        low,
+        high,
+        # ``clamp`` and ``logaddexp`` refuse a host scalar beside a CUDA tensor.
+        device=log_t.device if isinstance(log_t, Tensor) else None,
+    )
     shift = torch.clamp(shift, low, high)
     log_b = log_arctan_exp(-0.5 * (high - shift))  # ≈ -∞.
     log_a = logsubexp(log_arctan_exp(-0.5 * (low - shift)), log_b)  # ≈ log(π/2)
@@ -431,7 +445,14 @@ def log_time_from_log_snr_per_logtan(
         log_t = logsubexp(log_angle, log(b)) - log(a)
 
     """
-    log_snr, shift, low, high = convert_to_tensor(log_snr, shift, low, high)
+    log_snr, shift, low, high = convert_to_tensor(
+        log_snr,
+        shift,
+        low,
+        high,
+        # ``clamp`` and ``logaddexp`` refuse a host scalar beside a CUDA tensor.
+        device=log_snr.device if isinstance(log_snr, Tensor) else None,
+    )
     shift = torch.clamp(shift, low, high)
     log_b = log_arctan_exp(-0.5 * (high - shift))
     log_a = logsubexp(log_arctan_exp(-0.5 * (low - shift)), log_b)
@@ -478,7 +499,15 @@ def log_snr_from_log_time_per_truncnormicdf(
       since log_t ≤ 0 guarantees t ∈ [0, 1].
 
     """
-    log_t, shift, low, high, scale = convert_to_tensor(log_t, shift, low, high, scale)
+    log_t, shift, low, high, scale = convert_to_tensor(
+        log_t,
+        shift,
+        low,
+        high,
+        scale,
+        # ``clamp`` and ``logaddexp`` refuse a host scalar beside a CUDA tensor.
+        device=log_t.device if isinstance(log_t, Tensor) else None,
+    )
     shift = torch.clamp(shift, low, high)
     t = log_t.exp()  # Ndtri needs p, not log_p; safe since log_t ≤ 0.
     # Swap low/high to reverse direction: t=0 → high, t=1 → low.
@@ -524,6 +553,8 @@ def log_time_from_log_snr_per_truncnormicdf(
         low,
         high,
         scale,
+        # ``clamp`` and ``logaddexp`` refuse a host scalar beside a CUDA tensor.
+        device=log_snr.device if isinstance(log_snr, Tensor) else None,
     )
     shift = torch.clamp(shift, low, high)
     return log_cdf_truncated_normal(log_snr, loc=shift, scale=scale, low=high, high=low)

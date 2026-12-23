@@ -60,6 +60,7 @@ from priml.math.probability import (
     weyl_randn,
 )
 from priml.memory import convert_to_tensor
+from priml.testing.devices import fake_accelerator
 from priml.testing.golden import mismatches, read_tensors
 
 
@@ -1747,6 +1748,21 @@ def test_weyl_sequences_draw_nothing_and_match_their_distribution() -> None:
     assert set(integers.flatten().tolist()) == {2, 3, 4, 5, 6}
     torch.manual_seed(1)
     assert torch.equal(weyl_randn(4096), normal.detach())
+
+
+def test_a_truncated_normal_takes_a_python_number() -> None:
+    of_number = cdf_truncated_normal(0.5, low=-1, high=2)
+    assert torch.equal(
+        of_number,
+        cdf_truncated_normal(torch.tensor(0.5), low=-1, high=2),
+    )
+
+
+def test_a_truncated_normal_bounds_a_cuda_tensor_by_python_numbers() -> None:
+    with fake_accelerator("a cdf") as device:
+        x = torch.zeros(2, 3, device=device)
+        for f in (cdf_truncated_normal, log_cdf_truncated_normal):
+            assert f(x, low=-1, high=2).device.type == "cuda"
 
 
 if __name__ == "__main__":

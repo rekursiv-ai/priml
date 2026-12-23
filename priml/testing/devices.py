@@ -374,9 +374,9 @@ class _HostOnlyFakeMode(FakeTensorMode):
     through a device it names runs for real: a host tensor holds data on a
     real accelerator, so code may build modules and read values there.
 
-    Torch's fake kernels for indexing accept device mixes that ATen refuses on a
-    real accelerator, so the mode checks them before dispatch, with ATen's rule
-    and wording. Its ``fill_`` refuses a value on another device, which ATen
+    Torch's fake kernels for indexing, ``clamp`` and ``logaddexp`` accept device
+    mixes that ATen refuses on a real accelerator, so the mode checks them before
+    dispatch, with ATen's rule and wording. Its ``fill_`` refuses a value on another device, which ATen
     reads from there, so the mode moves the value first.
     """
 
@@ -399,6 +399,17 @@ class _HostOnlyFakeMode(FakeTensorMode):
                 return cast(object, func.decompose(*args, **kwargs))
         if func in (aten.index.Tensor, aten.index_put.default, aten.index_put_.default):
             _check_index_devices(args, kwargs)
+        if func.overloadpacket in (
+            aten.clamp,
+            aten.clamp_,
+            aten.clamp_min,
+            aten.clamp_min_,
+            aten.clamp_max,
+            aten.clamp_max_,
+            aten.logaddexp,
+            aten.logaddexp2,
+        ):
+            _check_one_device(args, kwargs)
         if func is aten.fill_.Tensor:
             filled, value = cast(tuple[Tensor, Tensor], tuple(args))
             with self:
@@ -497,6 +508,22 @@ def _check_index_devices(args: Sequence[object], kwargs: Mapping[str, object]) -
                 "indices should be either on cpu or on the same device as the "
                 f"indexed tensor ({indexed.device})",
             )
+
+
+# Most elementwise operations take a 0-dim host value beside a CUDA tensor. These,
+# measured on a GPU, do not.
+def _check_one_device(args: Sequence[object], kwargs: Mapping[str, object]) -> None:
+    """Refuse operands on two devices, a 0-dim one included."""
+    found = {
+        str(leaf.device)
+        for leaf in tree_leaves((args, kwargs))
+        if isinstance(leaf, Tensor)
+    }
+    if len(found) > 1:
+        raise RuntimeError(
+            "Expected all tensors to be on the same device, but found at least two "
+            f"devices, {' and '.join(sorted(found, reverse=True))}!",
+        )
 
 
 class _DifferentiatedError(Exception):
