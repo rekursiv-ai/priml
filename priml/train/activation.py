@@ -2,26 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import partial
-from typing import TYPE_CHECKING, Protocol, cast, override
+from typing import Protocol, cast, override
 
 import logging
 
 from configgle import Fig
 from torch import Tensor, nn
+from torch.autograd.graph import save_on_cpu
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     CheckpointImpl,
     apply_activation_checkpointing,
     checkpoint_wrapper,
 )
 from torch.nn import grad
+from torch.utils.checkpoint import checkpoint
 
 import torch
-
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 
 logger = logging.getLogger(__name__)
@@ -140,6 +138,10 @@ class SelectiveActivationCheckpointing:
         reentrant: bool = False
         """Use reentrant checkpointing (legacy, less safe)."""
 
+        checkpoint_fn: Callable[..., object] | None = None
+        """Calls a module so that backward recomputes it; None is torch's, which keeps
+        the module's inputs on its device. See :func:`checkpoint_from_host`."""
+
     def __init__(self, config: Config):
         """Initialize selective activation checkpointing.
 
@@ -155,6 +157,7 @@ class SelectiveActivationCheckpointing:
         self.module_types = tuple(config.module_types)
         self.checkpoint_fraction = config.checkpoint_fraction
         self.reentrant = config.reentrant
+        self.checkpoint_fn = config.checkpoint_fn
 
         if self.checkpoint_fraction < 0 or self.checkpoint_fraction > 1:
             raise ValueError(
@@ -175,6 +178,7 @@ class SelectiveActivationCheckpointing:
                 if self.reentrant
                 else CheckpointImpl.NO_REENTRANT
             ),
+            checkpoint_fn=self.checkpoint_fn,
         )
 
         if self.checkpoint_fraction <= 0:
@@ -207,6 +211,31 @@ class SelectiveActivationCheckpointing:
             [t.__name__ for t in self.module_types],
             self.checkpoint_fraction,
         )
+
+
+def checkpoint_from_host(
+    module: Callable[..., object],
+    *args: object,
+    **kwargs: object,
+) -> object:
+    """Call a module so that backward recomputes it, from inputs kept in host memory.
+
+    A deep stack of recomputed blocks still holds every block's input on the device.
+    Moving them changes no value, and costs one copy each way.
+
+    Args:
+      module: Recomputed during backward.
+      *args: Its inputs; the tensors among them are kept in pinned host memory.
+      **kwargs: Its other inputs, which stay where they are.
+
+    Returns:
+      output: The module's output.
+
+    """
+    # Checkpoint saves its inputs under these hooks, and what the module saves under
+    # its own, which drop it.
+    with save_on_cpu(pin_memory=True):
+        return checkpoint(partial(module, **kwargs), *args, use_reentrant=False)
 
 
 class QuantizedActivationStorage:
