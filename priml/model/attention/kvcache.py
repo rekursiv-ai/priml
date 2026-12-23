@@ -146,22 +146,22 @@ class KVCache:
             )
         # Every fallible step runs before eviction moves anything, so a failed
         # write leaves the cache as it was.
+        overflow = self.length + s - self.max_seq
         staged: list[Tensor] = []
         for new, store in ((k, self.k), (v, self.v)):
             slot = store[..., :s, :].shape
             try:
                 fits = torch.broadcast_shapes(new.shape, slot) == slot
             except RuntimeError:
-                fits = False
+                fits = False  # pragma: no mutate[truthiness] -- Read only by truth.
             if not fits:
                 raise ValueError(
                     f"Cannot write {tuple(new.shape)} into the cache's "
                     f"{tuple(slot)} slot.",
                 )
-            # The copy also detaches ``new`` from the cache, which eviction
-            # would overwrite when ``new`` is a view of it.
-            staged.append(store.new_empty(slot).copy_(new))
-        overflow = self.length + s - self.max_seq
+            # Eviction would overwrite ``new`` where it is a view of the cache. Without
+            # one, a copy would only cost: the slot holds no valid position.
+            staged.append(store.new_empty(slot).copy_(new) if overflow > 0 else new)
         if overflow > 0:
             self.evict(overflow)
         end = self.length + s

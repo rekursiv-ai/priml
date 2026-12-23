@@ -183,6 +183,41 @@ def test_lora_linear_merged_weight_folds_every_adapter_in() -> None:
     )
 
 
+def test_other_adapters_can_be_folded_in_for_a_layers_own() -> None:
+    config = _config()
+    config.frozen = [FrozenLora.Config(rank=4, alpha=1.0)]
+    layer, other = config.make(), config.make()
+    for module in (layer, other):
+        _randomize_b(module)
+    with torch.no_grad():
+        for factor in layer.frozen.parameters():
+            factor.normal_()
+    adapters = list(other.adapters)
+    folded = layer.merged_weight(adapters=adapters)
+    assert not torch.equal(folded, layer.merged_weight())
+    layer.adapters = other.adapters
+    assert torch.equal(folded, layer.merged_weight())
+
+
+def test_an_update_too_small_for_the_weights_precision_survives_in_a_wider_one() -> (
+    None
+):
+    config = _config()
+    layer = config.make()
+    layer.weight = torch.nn.Parameter(
+        torch.ones_like(layer.weight, dtype=torch.bfloat16),
+    )
+    with torch.no_grad():
+        for adapter in layer.adapters:
+            # An eighth of the step between one and the next number in bfloat16.
+            adapter.lora_A.fill_(2**-5 / RANK)
+            adapter.lora_B.fill_(2**-5 * RANK / ALPHA)
+    assert torch.equal(layer.merged_weight(), layer.weight)
+    merged = layer.merged_weight(dtype=torch.float32)
+    assert merged.dtype == torch.float32
+    torch.testing.assert_close(merged - 1, torch.full_like(merged, 2**-10))
+
+
 def test_lora_linear_drops_out_only_the_adapter_input() -> None:
     config = _config()
     config.dropout = 0.5
