@@ -104,6 +104,42 @@ def test_kv_cache_fifo_overflow_by_one_preserves_exact_suffix() -> None:
     torch.testing.assert_close(values[0, 0, :, 0], -expected)
 
 
+def test_kv_cache_evicts_behind_a_kept_prefix() -> None:
+    cache = KVCache.alloc(batch=2, num_heads=4, max_seq=7, channels_head=6)
+    cache.update(_ramp(range(10, 16)), -_ramp(range(10, 16)))
+    storage = cache.k.data_ptr(), cache.v.data_ptr()
+
+    cache.evict(0, start=6)
+    assert (cache.length, cache.seen) == (6, 6)
+    cache.evict(3, start=2)
+
+    # Positions count on: what stays was written where it was written.
+    assert (cache.length, cache.seen) == (3, 6)
+    keys, values = cache.update(_ramp(range(16, 19)), -_ramp(range(16, 19)))
+    expected = torch.tensor([10.0, 11.0, 15.0, 16.0, 17.0, 18.0])
+    torch.testing.assert_close(keys[0, 0, :, 0], expected, rtol=0, atol=0)
+    torch.testing.assert_close(values[1, 3, :, 5], -expected, rtol=0, atol=0)
+    assert (cache.k.data_ptr(), cache.v.data_ptr()) == storage
+    assert (cache.length, cache.seen) == (6, 9)
+
+
+@pytest.mark.parametrize(("count", "start"), [(4, 0), (2, 2), (-1, 2), (1, -1)])
+def test_kv_cache_evicts_only_positions_it_holds(count: int, start: int) -> None:
+    cache = KVCache.alloc(batch=2, num_heads=4, max_seq=7, channels_head=6)
+    cache.update(_ramp(range(3)), _ramp(range(3)))
+    with pytest.raises(ValueError, match="holds 3"):
+        cache.evict(count, start=start)
+    assert cache.length == 3
+
+
+def test_a_frozen_kv_cache_does_not_evict_from_the_storage_it_shares() -> None:
+    cache = KVCache.alloc(batch=2, num_heads=4, max_seq=7, channels_head=6)
+    cache.update(_ramp(range(3)), _ramp(range(3)))
+    with pytest.raises(NotImplementedError, match="shares"):
+        cache.freeze().evict(1)
+    torch.testing.assert_close(cache.k[0, 0, :3, 0], torch.arange(3.0))
+
+
 def test_kv_cache_exact_fill_does_not_clone_retained_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

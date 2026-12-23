@@ -32,9 +32,10 @@ class KVCache:
 
     Pre-allocates tensors of shape [..., H, max_seq, D] and writes new
     KV pairs at an offset. Appends cost the number of incoming tokens; FIFO
-    eviction copies the retained prefix when capacity is exceeded.
+    eviction copies the retained prefix when capacity is exceeded. A caller that
+    must keep a prefix, or evict whole segments, calls ``evict`` before it writes.
 
-    FIFO uses sliced copy (not torch.roll) for torch.compile compat.
+    Eviction uses sliced copy (not torch.roll) for torch.compile compat.
     For maximum throughput, HuggingFace and vLLM use custom CUDA
     kernels (PagedAttention, etc.).
     """
@@ -46,7 +47,7 @@ class KVCache:
     """Values ``[..., H, max_seq, channels_v_head]``."""
 
     length: int
-    """Positions holding tokens, capped at ``max_seq`` by FIFO eviction."""
+    """Positions holding tokens, capped at ``max_seq`` by eviction."""
 
     seen: int
     """Tokens ever written; unlike ``length`` it grows past capacity, so RoPE
@@ -143,7 +144,6 @@ class KVCache:
             raise ValueError(
                 f"Update length {s} exceeds cache capacity {self.max_seq}.",
             )
-        overflow = self.length + s - self.max_seq
         # Every fallible step runs before eviction moves anything, so a failed
         # write leaves the cache as it was.
         staged: list[Tensor] = []
@@ -161,17 +161,49 @@ class KVCache:
             # The copy also detaches ``new`` from the cache, which eviction
             # would overwrite when ``new`` is a view of it.
             staged.append(store.new_empty(slot).copy_(new))
+        overflow = self.length + s - self.max_seq
         if overflow > 0:
-            keep = self.length - overflow
-            self.k[..., :keep, :] = self.k[..., overflow : self.length, :].clone()
-            self.v[..., :keep, :] = self.v[..., overflow : self.length, :].clone()
-            self.length = keep
+            self.evict(overflow)
         end = self.length + s
         self.k[..., self.length : end, :] = staged[0]
         self.v[..., self.length : end, :] = staged[1]
         self.length = end
         self.seen += s
         return self.k[..., :end, :], self.v[..., :end, :]
+
+    def evict(self, count: int, *, start: int = 0) -> None:
+        """Drop ``count`` positions from ``start`` on, moving later ones down.
+
+        A nonzero ``start`` keeps the positions before it, such as a prompt, through
+        any number of evictions. The keys that stay keep the rotation they were
+        written with, so ``seen`` does not change.
+
+        Args:
+          count: Positions to drop.
+          start: First position to drop.
+
+        Raises:
+          ValueError: The cache does not hold every position to drop.
+
+        References:
+          https://arxiv.org/abs/2309.17453
+            Xiao et al. 2023, "Efficient Streaming Language Models with Attention
+            Sinks": a kept prefix before a sliding window.
+
+        """
+        end = start + count
+        if start < 0 or count < 0 or end > self.length:
+            raise ValueError(
+                f"Cannot evict {count} positions from {start} on; the cache holds "
+                f"{self.length}.",
+            )
+        for store in (self.k, self.v):
+            store[..., start : self.length - count, :] = store[
+                ...,
+                end : self.length,
+                :,
+            ].clone()
+        self.length -= count
 
 
 def alloc_layer_cache(
@@ -248,3 +280,10 @@ class _FrozenKVCache(KVCache):
     def update(self, k: Tensor, v: Tensor) -> tuple[Tensor, Tensor]:
         del k, v
         return self.k[..., : self.length, :], self.v[..., : self.length, :]
+
+    @override
+    def evict(self, count: int, *, start: int = 0) -> None:
+        del count, start
+        raise NotImplementedError(
+            "A frozen cache cannot evict: it shares its storage with the original.",
+        )
