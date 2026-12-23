@@ -8,6 +8,10 @@ separate Hugging Face matrices they stand for. Segment ``i`` computes PEFT's
 
     out_i = linear(x, W_i) + lora_B_i(lora_A_i(dropout(x))) * alpha / rank
 
+A projection may also carry updates that are never trained, such as a published
+few-step adapter beside the one a run trains. Each is a :class:`FrozenLora`, added
+before the trained update, and the sum is rounded once.
+
 Freezing the weight is the training recipe's choice, not the layer's: an
 optimizer that claims only the ``lora_`` factors leaves the rest untrained.
 
@@ -68,6 +72,90 @@ class LoraAdapter(nn.Module):
         return functional.linear(functional.linear(x, self.lora_A), self.lora_B)
 
 
+class FrozenFactors(nn.Module):
+    """The two factors of one segment's finished update; zero until loaded.
+
+    They are not named ``lora_``, so a recipe that trains those by name leaves them alone.
+    """
+
+    def __init__(self, *, channels_in: int, channels_out: int, rank: int) -> None:
+        """Allocate the factors; ``reset_parameters`` zeroes them."""
+        super().__init__()
+        self.frozen_A = nn.Parameter(
+            torch.empty(rank, channels_in),
+            requires_grad=False,
+        )
+        self.frozen_B = nn.Parameter(
+            torch.empty(channels_out, rank),
+            requires_grad=False,
+        )
+
+    def reset_parameters(self) -> None:
+        """Zero both factors."""
+        nn.init.zeros_(self.frozen_A)
+        nn.init.zeros_(self.frozen_B)
+
+    @override
+    def forward(self, x: Tensor) -> Tensor:
+        """Return the unscaled update of ``x``, in the factors' dtype."""
+        low = functional.linear(x.to(self.frozen_A.dtype), self.frozen_A)
+        return functional.linear(low, self.frozen_B)
+
+
+class FrozenLora(nn.Module):
+    """A finished low-rank update of every stacked segment, which nothing trains."""
+
+    class Config(Fig["FrozenLora"]):
+        rank: int = 8
+        """Inner width ``r`` of every segment's factors."""
+
+        alpha: float = 8.0
+        """Update scale numerator: each update is multiplied by ``alpha / rank``."""
+
+        channels_in: int = -1
+        """Number of input features; the projection sets it."""
+
+        segments: list[int] = field(default_factory=list[int])
+        """Widths of the matrices stacked along the output; the projection sets them."""
+
+    def __init__(self, config: Config) -> None:
+        """Allocate the factors at zero.
+
+        Raises:
+          ValueError: ``rank`` is not positive.
+
+        """
+        if config.rank < 1:
+            raise ValueError(f"rank must be positive; got {config.rank}.")
+        super().__init__()
+        self.scaling = config.alpha / config.rank
+        self.factors = nn.ModuleList(
+            FrozenFactors(
+                channels_in=config.channels_in,
+                channels_out=width,
+                rank=config.rank,
+            )
+            for width in config.segments
+        )
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        """Zero every factor, so the update adds nothing until a checkpoint fills it."""
+        for factors in self.factors:
+            factors.reset_parameters()
+
+    @override
+    def forward(self, x: Tensor) -> list[Tensor]:
+        """Return each segment's scaled update of ``x``, in the factors' dtype."""
+        return [factors(x) * self.scaling for factors in self.factors]
+
+    def delta(self) -> Tensor:
+        """Return the scaled update of the whole weight, ``[channels_out, channels_in]``."""
+        return torch.cat(
+            [factors.frozen_B @ factors.frozen_A for factors in self.factors],
+        ).mul(self.scaling)
+
+
 class LoraLinear(nn.Module):
     """A linear projection plus one LoRA adapter per stacked output segment."""
 
@@ -90,13 +178,17 @@ class LoraLinear(nn.Module):
         gains the same axis. -1 keeps the weight a matrix."""
 
         rank: int = 8
-        """Inner width ``r`` of every adapter."""
+        """Inner width ``r`` of every adapter; 0 trains none, leaving ``frozen``."""
 
         alpha: float = 8.0
         """Update scale numerator: each update is multiplied by ``alpha / rank``."""
 
         dropout: float = 0.0
         """Dropout on each adapter's input; the projection's input is not dropped."""
+
+        frozen: list[FrozenLora.Config] = field(default_factory=list[FrozenLora.Config])
+        """Untrained updates, added in order before the trained one. ``share_state`` by
+        ``lora_`` shares them with the weight, so its source must hold them too."""
 
         depth_index: DepthIndex = ()
         """Block depth index for the weight's depth-scaled init."""
@@ -115,19 +207,22 @@ class LoraLinear(nn.Module):
                 self.channels_out = self.channels_in
             if not self.segments:
                 self.segments = [self.channels_out]
+            for update in self.frozen:
+                update.channels_in = self.channels_in
+                update.segments = list(self.segments)
             return super().finalize()
 
     def __init__(self, config: Config) -> None:
         """Build the weight and one adapter per segment, then draw them.
 
         Raises:
-          ValueError: ``rank`` is not positive, ``dropout`` is outside
+          ValueError: ``rank`` is negative, ``dropout`` is outside
             ``[0, 1)``, ``segments`` does not sum to ``channels_out``, or
             ``num_ensemble`` does not divide it.
 
         """
-        if config.rank < 1:
-            raise ValueError(f"rank must be positive; got {config.rank}.")
+        if config.rank < 0:
+            raise ValueError(f"rank must not be negative; got {config.rank}.")
         if math.isnan(config.dropout) or config.dropout < 0 or config.dropout >= 1:
             raise ValueError(f"dropout must be in [0, 1); got {config.dropout}.")
         if sum(config.segments) != config.channels_out:
@@ -147,7 +242,7 @@ class LoraLinear(nn.Module):
         self.in_features = config.channels_in
         self.out_features = config.channels_out
         self.segments = list(config.segments)
-        self.scaling = config.alpha / config.rank
+        self.scaling = config.alpha / config.rank if config.rank else 0.0
         self.depth_index = config.depth_index
         self.bias: Tensor | None = None
         self.shard: ShardStyle | None = None
@@ -162,24 +257,26 @@ class LoraLinear(nn.Module):
                 rank=config.rank,
                 dropout=config.dropout,
             )
-            for width in config.segments
+            for width in (config.segments if config.rank else ())
         )
+        self.frozen = nn.ModuleList(update.make() for update in config.frozen)
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
         """Draw the weight, each part of an ensemble alone, then each adapter.
 
-        A zero B makes a fresh adapter leave the projection unchanged.
+        A zero B makes a fresh adapter leave the projection unchanged, as the zeroed
+        frozen updates do.
         """
         weight = self.weight.data
         for matrix in weight if weight.ndim == 3 else [weight]:
             call_init(self._init_weight, matrix, depth_index=self.depth_index)
-        for adapter in self.adapters:
+        for adapter in (*self.adapters, *self.frozen):
             adapter.reset_parameters()
 
     @override
     def forward(self, x: Tensor, **kwargs: object) -> Tensor:
-        """Project ``x`` through every segment, each plus its scaled update.
+        """Project ``x`` through every segment, each plus its scaled updates.
 
         Args:
           x: Input ``[..., channels_in]``.
@@ -191,14 +288,17 @@ class LoraLinear(nn.Module):
 
         """
         del kwargs
+        frozen: list[list[Tensor]] = [update(x) for update in self.frozen]
         outputs: list[Tensor] = []
-        for weight, adapter in zip(
-            self.weight.flatten(0, -2).split(self.segments),
-            self.adapters,
-            strict=True,
-        ):
+        for index, weight in enumerate(self.weight.flatten(0, -2).split(self.segments)):
             result = functional.linear(x, weight)
-            outputs.append((result + adapter(x) * self.scaling).to(result.dtype))
+            # PEFT's order for several adapters: one running sum, rounded at its end.
+            updated = result
+            for updates in frozen:
+                updated = updated + updates[index]
+            if self.adapters:
+                updated = updated + self.adapters[index](x) * self.scaling
+            outputs.append(updated.to(result.dtype))
         return torch.cat(outputs, dim=-1).unflatten(-1, self.weight.shape[:-1])
 
     def merged_weight(self) -> Tensor:
@@ -207,15 +307,22 @@ class LoraLinear(nn.Module):
         The weight itself is left as it is.
 
         Returns:
-          merged: ``weight + (lora_B @ lora_A) * alpha / rank`` per segment, summed
-            in the wider dtype and rounded once to the weight's, as PEFT's
+          merged: ``weight + (lora_B @ lora_A) * alpha / rank`` per segment and
+            update, summed in the wider dtype and rounded once to the weight's, as PEFT's
             in-place ``weight += delta`` rounds.
 
         """
-        delta = torch.cat(
-            [adapter.lora_B @ adapter.lora_A for adapter in self.adapters],
-        ).mul(self.scaling)
-        return (self.weight + delta.view_as(self.weight)).to(self.weight.dtype)
+        deltas = [update.delta() for update in self.frozen]
+        if self.adapters:
+            deltas.append(
+                torch.cat(
+                    [adapter.lora_B @ adapter.lora_A for adapter in self.adapters],
+                ).mul(self.scaling),
+            )
+        merged = self.weight
+        for delta in deltas:
+            merged = merged + delta.view_as(self.weight)
+        return merged.to(self.weight.dtype)
 
 
 def cast_base[ModuleT: nn.Module](
@@ -235,7 +342,7 @@ def cast_base[ModuleT: nn.Module](
     kept = [
         (factor, factor.data)
         for adapter in module.modules()
-        if isinstance(adapter, LoraAdapter)
+        if isinstance(adapter, (LoraAdapter, FrozenFactors))
         for factor in adapter.parameters()
     ]
     module.to(dtype=dtype)
