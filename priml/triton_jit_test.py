@@ -3,23 +3,26 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import partial
 from importlib import import_module
 from types import FunctionType
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, cast, override, runtime_checkable
 
 import threading
 
 import pytest
 import torch
 
-from priml.triton_jit import jit_kernel, registered_once, require_power_of_two
+from priml.triton_jit import _Launch, jit_kernel, registered_once, require_power_of_two
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
     from triton import language
+
+    import triton
 else:
     from wrapt import lazy_import
 
@@ -74,6 +77,71 @@ def test_a_bound_kernel_calls_its_helper() -> None:
     values = torch.arange(8, dtype=torch.float32, device="cuda")
     kernel[(1,)](values, block=8)
     assert torch.equal(values.cpu(), torch.arange(8, dtype=torch.float32) * 2)
+
+
+@pytest.mark.gpu_triton
+def test_a_kernel_runs_on_its_tensors_device_not_the_current_one() -> None:
+    """Triton launches on the current device; a tensor on another one is still served."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("the kernel needs two CUDA devices")
+    kernel = jit_kernel(_double_triton, _twice_triton=jit_kernel(_twice_triton))
+    values = torch.arange(8, dtype=torch.float32, device="cuda:1")
+    with torch.cuda.device(0):
+        kernel[(1,)](values, block=8)
+        assert torch.cuda.current_device() == 0
+    assert torch.equal(values.cpu(), torch.arange(8, dtype=torch.float32) * 2)
+
+
+def test_a_kernel_indexed_by_its_grid_makes_a_launch_of_it() -> None:
+    pytest.importorskip("triton")
+    kernel = jit_kernel(_twice_triton)
+    launch = kernel[(2, 3)]
+    assert isinstance(launch, _Launch)
+    assert (launch.kernel, launch.grid) == (kernel, (2, 3))
+
+
+@pytest.mark.parametrize(
+    ("args", "kwargs"),
+    [
+        ((torch.zeros(1), 3), {"block": 8}),
+        ((3,), {"values": torch.zeros(1), "block": 8}),
+        ((3,), {"block": 8}),
+    ],
+    ids=["cpu-tensor", "keyword-tensor", "no-tensor"],
+)
+def test_a_launch_without_a_gpu_tensor_runs_as_triton_launches(
+    monkeypatch: pytest.MonkeyPatch,
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+) -> None:
+    monkeypatch.setattr(torch.cuda, "current_device", _no_device)
+    kernel = _Recorded()
+    assert _launch(kernel, (4,))(*args, **kwargs) == "ran"
+    assert kernel.runs == [(args, (4,), False, kwargs, None)]
+
+
+@pytest.mark.parametrize(
+    ("gpu", "current", "by_keyword", "entered"),
+    [(1, 0, False, 1), (0, 1, False, 0), (1, 0, True, 1), (1, 1, False, None)],
+    ids=["second-gpu", "first-gpu", "keyword-tensor", "current-gpu"],
+)
+def test_a_launch_enters_its_tensors_gpu_only_when_another_is_current(
+    monkeypatch: pytest.MonkeyPatch,
+    gpu: int,
+    current: int,
+    by_keyword: bool,
+    entered: int | None,
+) -> None:
+    devices = _Devices(current=current)
+    monkeypatch.setattr(torch.cuda, "current_device", devices.current_device)
+    monkeypatch.setattr(torch.cuda, "device", devices.device)
+    kernel = _Recorded(devices)
+    values = torch.zeros(1).as_subclass(_OnGpu)
+    values.gpu = gpu
+    args, kwargs = ((), {"values": values}) if by_keyword else ((values,), {})
+    assert _launch(kernel, (4,))(*args, **kwargs) == "ran"
+    assert kernel.runs == [(args, (4,), False, kwargs, entered)]
+    assert devices.inside is None
 
 
 def test_a_launch_size_must_be_a_positive_power_of_two() -> None:
@@ -149,6 +217,62 @@ def _waited(
 ) -> list[str]:
     barrier.wait()
     return registered(name)
+
+
+class _OnGpu(torch.Tensor):
+    """A CPU tensor that reports the GPU ``gpu``, so a launch can be tested without one."""
+
+    gpu: int = 0
+
+    @override
+    def get_device(self) -> int:
+        return self.gpu
+
+
+class _Devices:
+    """``torch.cuda``'s current device and its ``device`` context, without a GPU."""
+
+    def __init__(self, *, current: int) -> None:
+        self.current = current
+        self.inside: int | None = None
+
+    def current_device(self) -> int:
+        return self.current
+
+    @contextmanager
+    def device(self, index: int) -> Generator[None]:
+        self.inside = index
+        try:
+            yield
+        finally:
+            self.inside = None
+
+
+class _Recorded:
+    """A kernel's ``run``, recording each launch and the device it was entered on."""
+
+    def __init__(self, devices: _Devices | None = None) -> None:
+        self.devices = devices
+        self.runs: list[tuple[object, ...]] = []
+
+    def run(
+        self,
+        *args: object,
+        grid: tuple[int, ...],
+        warmup: bool,
+        **kwargs: object,
+    ) -> str:
+        inside = None if self.devices is None else self.devices.inside
+        self.runs.append((args, grid, warmup, kwargs, inside))
+        return "ran"
+
+
+def _launch(kernel: _Recorded, grid: tuple[int, ...]) -> _Launch:
+    return _Launch(cast("triton.JITFunction[..., object]", kernel), grid)
+
+
+def _no_device() -> int:
+    raise AssertionError("a launch without a GPU tensor reads no device")
 
 
 def _twice_triton(x: language.tensor) -> language.tensor:

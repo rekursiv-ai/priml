@@ -10,16 +10,15 @@ sums are reduced by the same plan, level by level.
 # No ``from __future__ import annotations``: Triton reads the kernels' source, and
 # their annotations must stay the quoted strings it knows how to skip.
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
-from importlib import import_module
-from types import FunctionType
 from typing import TYPE_CHECKING, Final
 
 from torch import Tensor
 
 import torch
+
+from priml.triton_jit import jit_kernel
 
 
 if TYPE_CHECKING:
@@ -215,22 +214,10 @@ def _chunk_sum(
 
 
 @lru_cache(maxsize=1)
-def _bucket_kernel() -> "triton.JITFunction[..., None]":
-    return _jit(_bucket_sum)
+def _bucket_kernel() -> "triton.JITFunction[..., object]":
+    return jit_kernel(_bucket_sum)
 
 
 @lru_cache(maxsize=1)
-def _chunk_kernel() -> "triton.JITFunction[..., None]":
-    return _jit(_chunk_sum)
-
-
-def _jit(function: Callable[..., None]) -> "triton.JITFunction[..., None]":
-    """Bind the real ``triton.language`` before Triton hashes and compiles ``function``."""
-    assert isinstance(function, FunctionType)
-    bound = FunctionType(
-        function.__code__,
-        function.__globals__ | {"language": import_module("triton.language")},
-        argdefs=function.__defaults__,
-    )
-    bound.__annotations__ = function.__annotations__
-    return triton.jit(bound)
+def _chunk_kernel() -> "triton.JITFunction[..., object]":
+    return jit_kernel(_chunk_sum)

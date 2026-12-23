@@ -1,8 +1,6 @@
 """A CSR product must equal the dense product and repeat bit for bit on every device."""
 
 from collections.abc import Iterator
-from types import FunctionType
-from typing import cast
 from unittest.mock import Mock
 
 from torch import Tensor
@@ -13,10 +11,6 @@ import torch
 from priml.baselines.convextok import spmv
 from priml.baselines.convextok.spmv import CsrMatrix
 from priml.testing.triton_interpreter import triton_interpreter
-
-
-def _jit_probe(value: int = 1) -> None:
-    del value
 
 
 def _always_cuda(tensor: torch.Tensor) -> bool:
@@ -181,29 +175,6 @@ def test_plan_allocations_use_the_csr_device(monkeypatch: pytest.MonkeyPatch) ->
 
     assert len(requested_devices) >= 4
     assert requested_devices == [torch.device("cpu")] * len(requested_devices)
-
-
-def test_jit_binds_the_real_triton_language(monkeypatch: pytest.MonkeyPatch) -> None:
-    language = object()
-    jit_result = object()
-    import_module = Mock(return_value=language)
-    jit = Mock(return_value=jit_result)
-    triton = Mock(jit=jit)
-    monkeypatch.setattr(spmv, "import_module", import_module)
-    monkeypatch.setattr(spmv, "triton", triton)
-
-    result = spmv._jit(_jit_probe)
-
-    assert result is jit_result
-    import_module.assert_called_once_with("triton.language")
-    jit.assert_called_once()
-    bound = cast(object, jit.call_args.args[0])
-    assert isinstance(bound, FunctionType)
-    assert bound is not _jit_probe
-    assert bound.__name__ == _jit_probe.__name__
-    assert bound.__defaults__ == _jit_probe.__defaults__
-    assert bound.__globals__["language"] is language
-    assert bound.__annotations__ == _jit_probe.__annotations__
 
 
 class _KernelLaunch:
