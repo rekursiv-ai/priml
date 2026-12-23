@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import shutil
+import signal
 import tempfile
 import threading
 import time
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
 from configgle import Fig, InlineConfig, Makeable, Makes, Makes2, PartialConfig
 
 from priml.data.dummy import DummyDataset
+from priml.launch import _graceful_sigterm
 from priml.math.seed import RngState, get_rng_state, salt, set_seed_local
 from priml.metrics.binary_accuracy import BinaryAccuracy
 from priml.metrics.topk import TopK
@@ -1039,6 +1041,219 @@ def test_resume_defaults_to_true():
     finalized = TrainLoop.Config().finalize()
     assert isinstance(finalized.checkpointer, Checkpointer.Config)
     assert finalized.checkpointer.resume is True
+
+
+def _terminable(root: Path, name: str) -> TrainLoop.Config:
+    """Return a run of eight updates, too short to reach its save cadence."""
+    config = _resume_table_config(root / name)
+    assert isinstance(config.checkpointer, Checkpointer.Config)
+    config.checkpointer.save_every = 1_000
+    config.max_steps = 8
+    return config
+
+
+def _final_state(root: Path, name: str) -> dict[str, dict[str, Tensor]]:
+    path = root / name / "step_00000008.pt"
+    return cast("dict[str, dict[str, Tensor]]", torch.load(path, weights_only=True))
+
+
+def _stray(*args: object) -> None:
+    raise AssertionError(f"SIGTERM would have killed the process: {args}.")
+
+
+@pytest.fixture
+def sigterm_fails() -> Generator[None]:
+    """Fail the test, not the worker, if a raised SIGTERM finds no handler."""
+    previous = signal.signal(signal.SIGTERM, _stray)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@pytest.mark.usefixtures("sigterm_fails")
+def test_a_terminated_run_saves_and_resumes_as_if_never_stopped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _terminable(tmp_path, "whole").make().run()
+    loop = _terminable(tmp_path, "stopped").make()
+    train_step = loop.step.train_step
+
+    def terminated(**batch: object) -> TrainStepOutput:
+        output = train_step(**batch)
+        # The last batch of a pass: this data cannot save its place within one.
+        if loop.step.global_step == 5:
+            signal.raise_signal(signal.SIGTERM)
+            # A second one must kill at once, however long the save takes.
+            assert signal.getsignal(signal.SIGTERM) is _stray
+        return output
+
+    monkeypatch.setattr(loop.step, "train_step", terminated)
+    with caplog.at_level(logging.WARNING), pytest.raises(SystemExit) as stopped:
+        loop.run()
+    assert "SIGTERM ends the run at step 5." in caplog.messages
+    assert stopped.value.code == 128 + signal.SIGTERM
+    assert signal.getsignal(signal.SIGTERM) is _stray
+    resumed = _terminable(tmp_path, "stopped").make()
+    assert resumed.step.global_step == 5
+    resumed.run()
+    whole, other = (_final_state(tmp_path, name) for name in ("whole", "stopped"))
+    for key in ("model", "optimizer"):
+        torch.testing.assert_close(
+            whole["step"][key],
+            other["step"][key],
+            rtol=0,
+            atol=0,
+        )
+    assert torch.equal(whole["rng"]["torch"], other["rng"]["torch"])
+    assert (loop.step.global_step, resumed.step.global_step) == (5, 8)
+
+
+@pytest.mark.usefixtures("sigterm_fails")
+def test_a_run_terminated_as_it_evaluates_saves_what_it_trained(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _terminable(tmp_path, "evaluating")
+    config.num_steps_eval = 2
+    loop = config.make()
+    scored: list[int] = []
+    eval_loss = loop.step.eval_loss
+
+    def terminated(**batch: object) -> TrainStepOutput:
+        scored.append(loop.step.global_step)
+        signal.raise_signal(signal.SIGTERM)
+        return eval_loss(**batch)
+
+    monkeypatch.setattr(loop.step, "eval_loss", terminated)
+    with pytest.raises(SystemExit):
+        loop.run()
+    # One batch of the held-out ones, not all: the grace period is seconds long.
+    assert scored == [2]
+    assert config.make().step.global_step == 2
+
+
+@pytest.mark.usefixtures("sigterm_fails")
+def test_a_launched_run_saves_before_the_launcher_ends_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The launcher's handler raises wherever the signal finds the run, which may be
+    # halfway through an update.
+    loop = _terminable(tmp_path, "launched").make()
+    train_step = loop.step.train_step
+
+    def terminated(**batch: object) -> TrainStepOutput:
+        signal.raise_signal(signal.SIGTERM)
+        return train_step(**batch)
+
+    monkeypatch.setattr(loop.step, "train_step", terminated)
+    with _graceful_sigterm():
+        handler = signal.getsignal(signal.SIGTERM)
+        with pytest.raises(SystemExit):
+            loop.run()
+        assert signal.getsignal(signal.SIGTERM) == handler
+    assert _terminable(tmp_path, "launched").make().step.global_step == 1
+
+
+@pytest.mark.usefixtures("sigterm_fails")
+def test_a_run_off_the_main_thread_trains_without_a_handler(tmp_path: Path) -> None:
+    loop = _terminable(tmp_path, "threaded").make()
+    thread = threading.Thread(target=loop.run)
+    thread.start()
+    thread.join()
+    assert loop.step.global_step == 8
+
+
+@pytest.mark.usefixtures("sigterm_fails")
+def test_an_eval_only_run_terminated_leaves_its_checkpoint_alone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _terminable(tmp_path, "scored")
+    config.make().run()
+    (saved,) = (tmp_path / "scored").iterdir()
+    written = saved.stat().st_mtime_ns
+    config.eval_only = True
+    loop = config.make()
+    eval_loss = loop.step.eval_loss
+    scored: list[int] = []
+
+    def terminated(**batch: object) -> TrainStepOutput:
+        scored.append(loop.step.global_step)
+        signal.raise_signal(signal.SIGTERM)
+        return eval_loss(**batch)
+
+    monkeypatch.setattr(loop.step, "eval_loss", terminated)
+    with pytest.raises(SystemExit):
+        loop.run()
+    assert scored == [8]
+    assert saved.stat().st_mtime_ns == written
+
+
+@pytest.mark.usefixtures("sigterm_fails")
+def test_a_terminated_run_finishes_the_update_it_accumulates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _terminable(tmp_path, "accumulating")
+    step = _eval_only_step_config()
+    step.accumulate_grad_batches = 2
+    config.step = step
+    loop = config.make()
+    train_step = loop.step.train_step
+    batches: list[int] = []
+
+    def terminated(**batch: object) -> TrainStepOutput:
+        batches.append(loop.step.global_step)
+        if len(batches) == 3:
+            signal.raise_signal(signal.SIGTERM)
+        return train_step(**batch)
+
+    monkeypatch.setattr(loop.step, "train_step", terminated)
+    with pytest.raises(SystemExit):
+        loop.run()
+    assert batches == [0, 0, 1, 1]
+    assert config.make().step.global_step == 2
+
+
+@pytest.mark.usefixtures("sigterm_fails")
+def test_a_terminated_run_without_a_checkpointer_only_ends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _terminable(tmp_path, "unsaved")
+    config.checkpointer = None
+    loop = config.make()
+    train_step = loop.step.train_step
+
+    def terminated(**batch: object) -> TrainStepOutput:
+        signal.raise_signal(signal.SIGTERM)
+        return train_step(**batch)
+
+    monkeypatch.setattr(loop.step, "train_step", terminated)
+    with pytest.raises(SystemExit):
+        loop.run()
+    assert loop.step.global_step == 1
+
+
+@pytest.mark.usefixtures("sigterm_fails")
+def test_ranks_leave_the_signal_as_it_was(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = _terminable(tmp_path, "ranks").make()
+    seen: list[object] = []
+
+    def train() -> None:
+        seen.append(signal.getsignal(signal.SIGTERM))
+
+    monkeypatch.setattr(loop, "train", train)
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
+    loop.run()
+    assert seen == [_stray]
 
 
 def test_a_resume_with_nothing_left_to_do_says_so(
