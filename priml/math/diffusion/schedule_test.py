@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import functools
+import math
 
 from torch import Tensor
 
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
 @pytest.mark.parametrize(
     ("f", "midpoint_rtol"),
     [
+        (log_snr_from_log_time_per_logit, 1e-4),
         (log_snr_from_log_time_per_logtan, 1e-1),
         (log_snr_from_log_time_per_truncnormicdf, 1e-4),
     ],
@@ -167,11 +169,28 @@ def test_input_conditioning_identity() -> None:
     torch.testing.assert_close(result, x)
 
 
-def test_log_snr_from_log_time_per_logit_roundtrip() -> None:
+@pytest.mark.parametrize("shift", [0.0, -3.0])
+def test_log_snr_from_log_time_per_logit_roundtrip(shift: float) -> None:
     log_t = torch.linspace(0.01, 0.99, 10).log()
-    log_snr = log_snr_from_log_time_per_logit(log_t, low=-100, high=100)
-    log_t_recovered = log_time_from_log_snr_per_logit(log_snr)
+    log_snr = log_snr_from_log_time_per_logit(log_t, shift=shift, low=-100, high=100)
+    log_t_recovered = log_time_from_log_snr_per_logit(log_snr, shift=shift)
     torch.testing.assert_close(log_t_recovered, log_t)
+
+
+def test_unshifted_logit_schedule_makes_time_the_noise_level() -> None:
+    log_t = torch.tensor([0.9, 0.5, 0.2]).log()
+    log_snr = log_snr_from_log_time_per_logit(log_t)
+    log_sigma = log_sigma_from_log_snr_per_rectified_flow(log_snr)
+    torch.testing.assert_close(log_sigma, log_t)
+    torch.testing.assert_close(log_time_from_log_snr_per_logit(log_snr), log_t)
+
+
+def test_logit_shift_is_the_flow_matching_time_shift() -> None:
+    t = torch.tensor([0.9, 0.5, 0.2])
+    ratio = 12.0
+    log_snr = log_snr_from_log_time_per_logit(t.log(), shift=-2 * math.log(ratio))
+    sigma = log_sigma_from_log_snr_per_rectified_flow(log_snr).exp()
+    torch.testing.assert_close(sigma, ratio * t / (1 + (ratio - 1) * t))
 
 
 def test_linear_schedule_makes_uniform_times_uniform_log_snr() -> None:
