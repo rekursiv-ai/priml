@@ -64,6 +64,7 @@ from priml.paths import resolve_working_dir
 from priml.runtime import (
     RuntimeProtocol,
     SingleProcess,
+    error_propagating,
     global_device_mesh,
     is_rank_zero,
     mesh_rank_and_size,
@@ -296,6 +297,9 @@ class TrainLoop:
     _terminated: bool = False
     """Whether SIGTERM has asked the run to end; see :meth:`run`."""
 
+    _interruptible: bool = True
+    """Whether a stopped run may be cut short here: not in a save, nor in its cleanup."""
+
     def __init__(
         self,
         config: Config,
@@ -454,7 +458,6 @@ class TrainLoop:
 
             self.working_dir = config.working_dir
             self.local_step = 0
-            self._last_cadence_step = -1
             self.max_epochs = config.max_epochs
             self.max_steps = config.max_steps
             self.max_time = config.max_time
@@ -481,7 +484,7 @@ class TrainLoop:
                     max_steps=self.max_steps,
                     guard=not self.eval_only,
                 )
-                self._last_cadence_step = self.step.global_step
+            self._last_cadence_step = self.step.global_step
 
             logger.info("TrainLoop startup: creating tracker.")
             self.tracker = config.tracker.make() if config.tracker else None
@@ -515,6 +518,7 @@ class TrainLoop:
             self._train_clock_base = self._start_time
             self._eval_sec = 0.0
         except BaseException:
+            _log_error_of_rank()
             self._cleanup()
             raise
 
@@ -549,8 +553,12 @@ class TrainLoop:
                     except BaseException:
                         self._save_after_evaluation_error(is_final=False)
                         raise
+                    self._interruptible = False
                     if self.checkpointer is not None:
                         self.checkpointer.maybe_save(self, self.step.global_step)
+                    if self._terminated:
+                        self._save_and_exit()
+                    self._interruptible = True
                 try:
                     batch = self._get_next_batch()
                 except StopIteration:
@@ -580,9 +588,12 @@ class TrainLoop:
             except BaseException:
                 self._save_after_evaluation_error(is_final=True)
                 raise
+            self._interruptible = False
             if self.checkpointer is not None:
                 self.checkpointer.save(self, self.step.global_step)
         finally:
+            self._interruptible = False
+            _log_error_of_rank()
             self._training = False
             _finish_resources(
                 [
@@ -602,6 +613,7 @@ class TrainLoop:
             return
         if self.checkpointer is None:
             return
+        self._interruptible = False
         try:
             if is_final:
                 self.checkpointer.save(self, step=self.step.global_step)
@@ -638,7 +650,9 @@ class TrainLoop:
     def _time_limit_reached(self) -> bool:
         """Whether the ``max_time`` cap has elapsed, agreed by all ranks."""
         # Not between the microbatches of one update, whose gradients cannot be saved.
-        if self._terminated and self.step.global_step != self._last_cadence_step:
+        if self.local_step > 0 and self.step.global_step == self._last_cadence_step:
+            return False
+        if self._terminated:
             self._save_and_exit()
         if self.max_time == math.inf:
             return False
@@ -1279,7 +1293,9 @@ class TrainLoop:
 
         In a run of one process, SIGTERM -- the warning a cancelled, preempted or
         overdue job gets -- ends it after the update or eval batch in hand, with a
-        checkpoint. A second one does what it would have done without this.
+        checkpoint. A second one does what it would have done without this, and so does
+        the first after fifteen seconds in one update or one wait for data: the launcher's
+        handler then ends the run unsaved, but with its tracker closed.
 
         Args:
           *args: Args.
@@ -1298,11 +1314,18 @@ class TrainLoop:
             self.train()
             return
         previous = signal.getsignal(signal.SIGTERM)
+        # Half of the thirty seconds after which Slurm kills; the rest is for the tracker
+        # to send what it holds.
+        deadline = threading.Timer(15, self._interrupt, [threading.get_ident()])
+        deadline.daemon = True
 
         def stop(*args: object) -> None:
             del args
             signal.signal(signal.SIGTERM, previous)
             self._terminated = True
+            # The system's own action would kill the process with nothing closed.
+            if callable(previous):
+                deadline.start()
 
         signal.signal(signal.SIGTERM, stop)
         try:
@@ -1310,10 +1333,17 @@ class TrainLoop:
         finally:
             signal.signal(signal.SIGTERM, previous)
 
+    # To the run's own thread, so that it also ends a wait there.
+    def _interrupt(self, thread: int) -> None:
+        """Send SIGTERM again, to the handler :meth:`run` found, unless the run is ending."""
+        if self._interruptible:
+            signal.pthread_kill(thread, signal.SIGTERM)
+
     # Called after an update or an eval batch, never within one: a checkpoint may not hold
     # half an update.
     def _save_and_exit(self) -> NoReturn:
         """Save what this process trained, and end the run that SIGTERM stopped."""
+        self._interruptible = False  # pragma: no mutate -- None is as false.
         step = self.step.global_step
         logger.warning("SIGTERM ends the run at step %d.", step)
         if self.checkpointer is not None and self.local_step:
@@ -1383,6 +1413,14 @@ class TrainLoop:
             set_seed_local(
                 salt("resume", rank, self.step.global_step, torch.initial_seed()),
             )
+
+
+# Python prints an error once the process has unwound. A rank's cleanup may first wait
+# for the others, until the launcher kills it with nothing printed.
+def _log_error_of_rank() -> None:
+    """Log the error now propagating, if this process is one rank of several."""
+    if dist.is_initialized() and error_propagating():
+        logger.error("This rank failed.", exc_info=sys.exception())
 
 
 def _finish_resources(actions: Iterable[Callable[[], object]]) -> None:

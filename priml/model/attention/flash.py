@@ -2,7 +2,8 @@
 
 ``Sdpa`` (``kernel.py``) is the one attention kernel; it calls ``attention`` and
 ``paged_attention`` here where ``capability`` says FA4 runs and the call is one
-they express: causal, without a mask or dropout. Both take the
+they express: causal, without a mask or dropout. ``unmasked_attention`` attends every
+key. Each takes the
 ``AttentionKernel`` layout, ``[..., S, num_heads, channels_head]``, and keys
 and values may carry fewer heads than the queries, a divisor of theirs.
 
@@ -127,6 +128,7 @@ def attention(
             0,
             -1 if window >= length else window,
             scale,
+            True,
         )
         return out.view(q.shape), lse
     # No segment crosses a row, so ``length`` bounds them all and no device sync
@@ -139,8 +141,25 @@ def attention(
         length,
         -1 if window >= length else window,
         scale,
+        True,
     )
     return out.view(q.shape), lse
+
+
+def unmasked_attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+    """Attend every key with FA4.
+
+    Args:
+      q: Queries ``[B, S, H, D]``.
+      k: Keys ``[B, S_kv, H, D]``.
+      v: Values, shaped like ``k``.
+
+    Returns:
+      out: ``[B, S, H, D]``.
+
+    """
+    out, _ = _flash4_forward(q, k, v, None, 0, -1, None, False)
+    return out
 
 
 def paged_attention(
@@ -212,8 +231,9 @@ def _flash4_forward(  # noqa: PLR0917 -- A custom op's schema is positional.
     max_seqlen: int,
     window: int,
     scale: float | None,
+    causal: bool,
 ) -> tuple[Tensor, Tensor]:
-    """Run FA4's causal forward on ``[B, S, H, D]``, or ``[N, H, D]`` with segments."""
+    """Run FA4's forward on ``[B, S, H, D]``, or ``[N, H, D]`` with segments."""
     interface = _interface()
     window_size = (None, None) if window < 0 else (window, 0)
     if cu_seqlens is None:
@@ -222,7 +242,7 @@ def _flash4_forward(  # noqa: PLR0917 -- A custom op's schema is positional.
             k,
             v,
             softmax_scale=scale,
-            causal=True,
+            causal=causal,
             window_size=window_size,
             return_lse=True,
         )
@@ -236,7 +256,7 @@ def _flash4_forward(  # noqa: PLR0917 -- A custom op's schema is positional.
             max_seqlen_q=max_seqlen,
             max_seqlen_k=max_seqlen,
             softmax_scale=scale,
-            causal=True,
+            causal=causal,
             window_size=window_size,
             return_lse=True,
         )
@@ -254,8 +274,9 @@ def _flash4_forward_fake(  # noqa: PLR0917 -- A custom op's schema is positional
     max_seqlen: int,
     window: int,
     scale: float | None,
+    causal: bool,
 ) -> tuple[Tensor, Tensor]:
-    del k, v, max_seqlen, window, scale
+    del k, v, max_seqlen, window, scale, causal
     if cu_seqlens is not None and cu_seqlens.device != q.device:
         raise RuntimeError(
             "Expected all tensors to be on the same device, but found at least "
@@ -282,23 +303,24 @@ def _flash4_forward_flops(
     **kwargs: object,
 ) -> int:
     """Count ``QK^T`` and ``PV`` over the keys each query reaches, causal or not."""
-    del k_shape, kwargs
+    del kwargs
     window = args[0]
     assert isinstance(window, int)
-    length = q_shape[-3] if cu_seqlens_shape is None else max_seqlen
+    length = k_shape[-3] if cu_seqlens_shape is None else max_seqlen
     keys = length if window < 0 else min(window + 1, length)
     return 2 * math.prod(q_shape[:-1]) * keys * (q_shape[-1] + v_shape[-1])
 
 
 @torch.library.custom_op("priml::flash4_backward", mutates_args=())
-def _flash4_backward(
+def _flash4_backward(  # noqa: PLR0917 -- A custom op's schema is positional.
     saved: list[Tensor],
     grad_out: Tensor,
     max_seqlen: int,
     window: int,
     scale: float | None,
+    causal: bool,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Run FA4's causal backward; ``saved`` is q, k, v, out, lse, then any segments."""
+    """Run FA4's backward; ``saved`` is q, k, v, out, lse, then any segments."""
     q, k, v, out, lse, *segments = saved
     cu_seqlens = segments[0] if segments else None
     dq, dk, dv = _interface()._flash_attn_bwd(  # noqa: SLF001 -- FA4 exposes its backward only through this entry point.
@@ -309,9 +331,9 @@ def _flash4_backward(
         grad_out,
         lse,
         softmax_scale=scale,
-        causal=True,
+        causal=causal,
         window_size_left=None if window < 0 else window,
-        window_size_right=0,
+        window_size_right=0 if causal else None,
         cu_seqlens_q=cu_seqlens,
         cu_seqlens_k=cu_seqlens,
         max_seqlen_q=None if cu_seqlens is None else max_seqlen,
@@ -324,14 +346,15 @@ def _flash4_backward(
 
 
 @_flash4_backward.register_fake
-def _flash4_backward_fake(
+def _flash4_backward_fake(  # noqa: PLR0917 -- A custom op's schema is positional.
     saved: list[Tensor],
     grad_out: Tensor,
     max_seqlen: int,
     window: int,
     scale: float | None,
+    causal: bool,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    del grad_out, max_seqlen, window, scale
+    del grad_out, max_seqlen, window, scale, causal
     q, k, v = saved[:3]
     return (
         torch.empty_like(q, memory_format=torch.contiguous_format),
@@ -352,15 +375,14 @@ def _flash4_backward_flops(
     """Count torch's five backward products: ``QK^T`` again, ``dP``, ``dV``, ``dQ``, ``dK``."""
     del grad_out_shape, args, kwargs
     q_shape, k_shape, v_shape, _, _, *segments = saved_shapes
-    del k_shape
-    length = max_seqlen if segments else q_shape[-3]
+    length = max_seqlen if segments else k_shape[-3]
     keys = length if window < 0 else min(window + 1, length)
     return 2 * math.prod(q_shape[:-1]) * keys * (3 * q_shape[-1] + 2 * v_shape[-1])
 
 
 def _flash4_setup(
     ctx: "_Flash4Context",
-    inputs: tuple[Tensor, Tensor, Tensor, Tensor | None, int, int, float | None],
+    inputs: tuple[Tensor, Tensor, Tensor, Tensor | None, int, int, float | None, bool],
     output: tuple[Tensor, Tensor],
 ) -> None:
     # Autograd calls this only for a forward that records gradients, so an
@@ -372,7 +394,7 @@ def _flash4_setup(
             f"SM{found[0]}{found[1]}; it runs there without gradients "
             "only, and Sdpa sends a forward that records them to SDPA.",
         )
-    q, k, v, cu_seqlens, ctx.max_seqlen, ctx.window, ctx.scale = inputs
+    q, k, v, cu_seqlens, ctx.max_seqlen, ctx.window, ctx.scale, ctx.causal = inputs
     segments = () if cu_seqlens is None else (cu_seqlens,)
     ctx.save_for_backward(q, k, v, *output, *segments)
 
@@ -389,7 +411,7 @@ def _flash4_grad(
     ctx: "_Flash4Context",
     grad_out: Tensor,
     grad_lse: Tensor | None,
-) -> tuple[Tensor, Tensor, Tensor, None, None, None, None]:
+) -> tuple[Tensor, Tensor, Tensor, None, None, None, None, None]:
     # The lse leaves only as the detached max-logit bound, so it has no gradient.
     del grad_lse
     dq, dk, dv = _flash4_backward(
@@ -398,8 +420,9 @@ def _flash4_grad(
         ctx.max_seqlen,
         ctx.window,
         ctx.scale,
+        ctx.causal,
     )
-    return dq, dk, dv, None, None, None, None
+    return dq, dk, dv, None, None, None, None, None
 
 
 # Forward-only: no autograd is registered, so gradients through a page pool fail.
@@ -469,6 +492,7 @@ class _Flash4Context(Protocol):
     max_seqlen: int
     window: int
     scale: float | None
+    causal: bool
     saved_tensors: tuple[Tensor, ...]
 
     def save_for_backward(self, *tensors: Tensor) -> None: ...
@@ -519,7 +543,7 @@ class _Flash4Interface(Protocol):
         softmax_scale: float | None,
         causal: bool,
         window_size_left: int | None,
-        window_size_right: int,
+        window_size_right: int | None,
         cu_seqlens_q: Tensor | None,
         cu_seqlens_k: Tensor | None,
         max_seqlen_q: int | None,

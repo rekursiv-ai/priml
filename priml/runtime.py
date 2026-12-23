@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Protocol, override
 
 import math
 import os
+import sys
 
 from configgle import Fig, Makes
 
@@ -37,6 +38,7 @@ __all__ = [
     "SingleProcess",
     "best_device",
     "destroy_global_device_mesh",
+    "error_propagating",
     "get_device",
     "global_device_mesh",
     "initialize_global_device_mesh",
@@ -401,6 +403,23 @@ def is_rank_zero() -> bool:
     return not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
 
 
+def error_propagating() -> bool:
+    """Return whether the caller runs because of an error, in its cleanup or handler.
+
+    The other ranks know nothing of it, and may never reach a collective this rank would
+    now enter: it must wait for none. An interrupt or an exit is asked of every rank, so
+    neither counts.
+
+    Returns:
+      failing: Whether an exception but ``KeyboardInterrupt`` or ``SystemExit`` is
+        being handled.
+
+    """
+    error = sys.exception()
+    # Not ``isinstance(error, Exception)``: torch's ``CheckpointException`` is none.
+    return error is not None and not isinstance(error, (KeyboardInterrupt, SystemExit))
+
+
 def mesh_rank_and_size(name: str) -> tuple[int, int]:
     """Return this process's place along one dimension of the global mesh.
 
@@ -513,7 +532,7 @@ def initialize_global_device_mesh(
             torch.cuda.set_device(cuda_device_before)
         if not process_group_preexisting and torch.distributed.is_initialized():
             try:
-                torch.distributed.destroy_process_group()
+                _release_process_group()
             except BaseException as cleanup:  # noqa: BLE001 -- retain both.
                 raise BaseExceptionGroup(
                     "Distributed runtime initialization and rollback failed",
@@ -537,6 +556,8 @@ def destroy_global_device_mesh() -> None:
     The process group is destroyed only when this module created it; a group
     initialized by a launcher or an earlier same-process lifecycle survives so
     its true owner can tear it down (see ``_process_group_owned``).
+
+    Called as an error propagates, it does not wait for the other ranks.
     """
     global _runtime_initialized, _device_mesh, _single_process_settings  # noqa: PLW0603 -- Runtime init state is process-global by nature; torch's process group is a singleton too.
     global _process_group_owned  # noqa: PLW0603 -- Runtime init state is process-global by nature; torch's process group is a singleton too.
@@ -544,12 +565,23 @@ def destroy_global_device_mesh() -> None:
         _process_group_owned = False
         return
     if _process_group_owned and torch.distributed.is_initialized():
-        torch.distributed.destroy_process_group()
+        _release_process_group()
     _restore_torch_globals()
     _device_mesh = None
     _single_process_settings = None
     _process_group_owned = False
     _runtime_initialized = False
+
+
+# Destroying a group waits for its collectives in flight. After an error the other ranks
+# never finish theirs, so on NCCL the rank that raised sat here until the group's timeout,
+# its error unseen.
+def _release_process_group() -> None:
+    """End the process group: at once as an error propagates, else in step."""
+    if error_propagating():
+        torch.distributed.distributed_c10d._abort_process_group()  # noqa: SLF001 -- Torch has no public way to drop a group that its peers have left.
+    else:
+        torch.distributed.destroy_process_group()
 
 
 def _resolve_mesh_topology(

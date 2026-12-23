@@ -10,7 +10,7 @@ import logging
 
 from configgle import Fig
 from torch import Tensor, nn
-from torch.autograd.graph import save_on_cpu
+from torch.autograd.graph import save_on_cpu, saved_tensors_hooks
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     CheckpointImpl,
     apply_activation_checkpointing,
@@ -234,7 +234,11 @@ def checkpoint_from_host(
     """
     # Checkpoint saves its inputs under these hooks, and what the module saves under
     # its own, which drop it.
-    with save_on_cpu(pin_memory=True):
+    hooks = save_on_cpu(pin_memory=True)
+    with saved_tensors_hooks(
+        partial(_pack_on_host, pack=hooks.pack_hook),
+        hooks.unpack_hook,
+    ):
         return checkpoint(partial(module, **kwargs), *args, use_reentrant=False)
 
 
@@ -303,7 +307,7 @@ class QuantizedActivationStorage:
               output: Whatever the wrapped forward returned.
 
             """
-            with torch.autograd.graph.saved_tensors_hooks(pack_hook, unpack_hook):
+            with saved_tensors_hooks(pack_hook, unpack_hook):
                 return original_forward(*args, **kwargs)
 
         model.forward = wrapped_forward
@@ -558,3 +562,10 @@ class _ConvContext(Protocol):
     saved_tensors: tuple[Tensor, ...]
 
     def save_for_backward(self, *tensors: Tensor) -> None: ...
+
+
+def _pack_on_host(tensor: Tensor, *, pack: Callable[[Tensor], object]) -> object:
+    """Pack a tensor with ``save_on_cpu``'s hook, on the host."""
+    # The hook allocates on torch's default device, and only host memory can be pinned.
+    with torch.device("cpu"):
+        return pack(tensor)

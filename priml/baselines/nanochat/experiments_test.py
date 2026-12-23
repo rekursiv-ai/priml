@@ -500,6 +500,7 @@ def test_the_budget_never_stops_a_run_mid_accumulation() -> None:
     step.elapsed_sec = 12.5
     step._pending_passes = 1
     loop.step = step
+    loop.local_step = 0
     loop.max_time = 10.0
     loop.max_time_kind = "train"
     assert not loop._time_limit_reached()

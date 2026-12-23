@@ -431,6 +431,30 @@ def test_an_update_can_be_computed_in_bfloat16_over_float32_factors() -> None:
             assert factor.grad.any()
 
 
+def test_a_frozen_update_can_be_computed_in_bfloat16_over_float32_factors() -> None:
+    config = _config()
+    config.rank = 0
+    config.dtype = torch.bfloat16
+    update = FrozenLora.Config(rank=4, alpha=1.0)
+    update.dtype_autocast = torch.bfloat16
+    config.frozen = [update]
+    layer = config.make()
+    with torch.no_grad():
+        for factor in layer.frozen.parameters():
+            factor.normal_()
+            assert factor.dtype == torch.float32
+    x = torch.randn(5, 6, CHANNELS_IN, dtype=torch.bfloat16)
+    outputs: list[torch.Tensor] = []
+    for weight, factors in zip(
+        layer.weight.split(SEGMENTS),
+        layer.frozen[0].factors,
+        strict=True,
+    ):
+        low = x @ factors.frozen_A.to(torch.bfloat16).T
+        outputs.append(x @ weight.T + low @ factors.frozen_B.to(torch.bfloat16).T / 4)
+    assert torch.equal(layer(x), torch.cat(outputs, dim=-1))
+
+
 def _config() -> LoraLinear.Config:
     config = LoraLinear.Config(CHANNELS_IN, sum(SEGMENTS))
     config.segments = list(SEGMENTS)

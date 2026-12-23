@@ -8,12 +8,14 @@ from dataclasses import field
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, cast, override
+from unittest import mock
 
 import errno
 import functools
 import logging
 import math
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -21,6 +23,7 @@ import time
 from configgle import Fig, Makes
 from torch import Tensor, nn
 from torch.distributed.checkpoint import state_dict_loader, state_dict_saver
+from torch.distributed.checkpoint.api import CheckpointException
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import Shard, distribute_tensor
@@ -2176,6 +2179,120 @@ def test_sync_plain_write_failure_removes_its_temp_file(
         SyncLocalStateDictStorer().write(path, {"x": torch.tensor([1])})
     assert not temp.exists()
     assert not path.exists()
+
+
+@pytest.mark.usefixtures("single_rank_group")
+def test_ranks_name_the_checkpoint_a_full_disk_stopped(tmp_path: Path) -> None:
+    path = tmp_path / "step_00000002.pt"
+    path.with_suffix(".pt.tmp").symlink_to("/dev/full")
+    with pytest.raises(OSError, match=rf"{re.escape(str(path))}.*No space left"):
+        SyncLocalStateDictStorer().write(path, {"step": 2})
+
+
+@pytest.mark.usefixtures("single_rank_group")
+def test_ranks_name_the_checkpoint_a_background_write_lost(tmp_path: Path) -> None:
+    path = tmp_path / "step_00000002.pt"
+    storer = AsyncLocalStateDictStorer()
+    storer.write(path, {"x": torch.ones(2)})
+    assert storer._pending is not None
+    storer._pending.result()
+    failed: Future[object] = Future()
+    failed.set_exception(OSError("No space left on device"))
+    storer._pending = failed
+    with pytest.raises(OSError, match=rf"{re.escape(str(path))}.*No space left"):
+        storer.flush()
+
+
+@pytest.mark.usefixtures("single_rank_group")
+def test_ranks_name_the_sharded_checkpoint_a_full_disk_stopped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "step_00000002.pt"
+    error = CheckpointException("write", {})
+    monkeypatch.setattr(state_dict_saver, "save", mock.Mock(side_effect=error))
+    state = distribute_tensor(torch.ones(2), init_device_mesh("cpu", (1,)))
+    with pytest.raises(CheckpointException) as failure:
+        SyncLocalStateDictStorer().write(path, {"x": state})
+    assert failure.value.__notes__ == [f"The checkpoint was {path}."]
+
+
+def test_one_process_names_the_checkpoint_a_background_write_lost(
+    tmp_path: Path,
+) -> None:
+    storer = AsyncLocalStateDictStorer()
+    storer._pending = Future()
+    storer._pending.set_exception(OSError("No space left on device"))
+    storer._pending_path = tmp_path
+    with pytest.raises(OSError, match="No space left") as failure:
+        storer.flush()
+    assert failure.value.__notes__ == [f"The checkpoint was {tmp_path}."]
+
+
+@pytest.mark.usefixtures("single_rank_group")
+@pytest.mark.parametrize("lost", [False, True])
+def test_a_rank_that_failed_finishes_its_write_without_its_peers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    lost: bool,
+) -> None:
+    for name in ("barrier", "all_gather_object"):
+        monkeypatch.setattr(dist, name, mock.Mock(side_effect=AssertionError(name)))
+    storer = AsyncLocalStateDictStorer()
+    storer._pending = Future()
+    if lost:
+        storer._pending.set_exception(OSError("No space left on device"))
+    else:
+        storer._pending.set_result(None)
+    storer._pending_path = tmp_path
+    pruned: list[bool] = []
+    storer._after_write = lambda: pruned.append(True)
+
+    def fail() -> None:
+        try:
+            raise RuntimeError("this rank broke")
+        finally:
+            storer.flush()
+
+    with pytest.raises(OSError if lost else RuntimeError):
+        fail()
+    assert pruned == ([] if lost else [True])
+
+
+@pytest.mark.usefixtures("single_rank_group")
+def test_ranks_name_the_checkpoint_whose_retention_failed(tmp_path: Path) -> None:
+    storer = AsyncLocalStateDictStorer()
+    storer._pending = Future()
+    storer._pending.set_result(None)
+    storer._pending_path = tmp_path
+
+    def fail() -> None:
+        raise OSError("retention failed")
+
+    storer._after_write = fail
+    with pytest.raises(OSError, match=rf"{re.escape(str(tmp_path))}.*retention failed"):
+        storer.flush()
+
+
+def test_a_background_save_logs_size_and_duration(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with (tmp_path / "shard").open("wb") as shard:
+        shard.truncate(3 * 1024**2 // 2)
+    storer = AsyncLocalStateDictStorer()
+    storer._pending = Future()
+    storer._pending.set_result(None)
+    storer._pending_path = tmp_path
+    storer._pending_start = 10.0
+    monkeypatch.setattr(time, "perf_counter", lambda: 12.5)
+    with caplog.at_level(logging.INFO):
+        storer.flush()
+    assert caplog.messages == [f"Saved async checkpoint -> {tmp_path} (1.5 MB, 2.50s)."]
+    # The next join must not run this write's retention again.
+    assert storer._after_write() is None
 
 
 def test_a_full_disk_is_named_and_leaves_the_last_checkpoint(tmp_path: Path) -> None:

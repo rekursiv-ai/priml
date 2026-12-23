@@ -82,9 +82,17 @@ class FrozenFactors(nn.Module):
     They are not named ``lora_``, so a recipe that trains those by name leaves them alone.
     """
 
-    def __init__(self, *, channels_in: int, channels_out: int, rank: int) -> None:
+    def __init__(
+        self,
+        *,
+        channels_in: int,
+        channels_out: int,
+        rank: int,
+        dtype_autocast: torch.dtype | None = None,
+    ) -> None:
         """Allocate the factors; ``reset_parameters`` zeroes them."""
         super().__init__()
+        self.dtype_autocast = dtype_autocast
         self.frozen_A = nn.Parameter(
             torch.empty(rank, channels_in),
             requires_grad=False,
@@ -101,9 +109,10 @@ class FrozenFactors(nn.Module):
 
     @override
     def forward(self, x: Tensor) -> Tensor:
-        """Return the unscaled update of ``x``, in the factors' dtype."""
-        low = functional.linear(x.to(self.frozen_A.dtype), self.frozen_A)
-        return functional.linear(low, self.frozen_B)
+        """Return the unscaled update of ``x``, in ``dtype_autocast`` or the factors'."""
+        dtype = self.dtype_autocast or self.frozen_A.dtype
+        low = functional.linear(x.to(dtype), self.frozen_A.to(dtype))
+        return functional.linear(low, self.frozen_B.to(dtype))
 
 
 class FrozenLora(nn.Module):
@@ -115,6 +124,9 @@ class FrozenLora(nn.Module):
 
         alpha: float = 8.0
         """Update scale numerator: each update is multiplied by ``alpha / rank``."""
+
+        dtype_autocast: torch.dtype | None = None
+        """Dtype the update is computed in; None is the factors' own."""
 
         channels_in: int = -1
         """Number of input features; the projection sets it."""
@@ -138,6 +150,7 @@ class FrozenLora(nn.Module):
                 channels_in=config.channels_in,
                 channels_out=width,
                 rank=config.rank,
+                dtype_autocast=config.dtype_autocast,
             )
             for width in config.segments
         )
@@ -150,7 +163,7 @@ class FrozenLora(nn.Module):
 
     @override
     def forward(self, x: Tensor) -> list[Tensor]:
-        """Return each segment's scaled update of ``x``, in the factors' dtype."""
+        """Return each segment's scaled update of ``x``, as :class:`FrozenFactors` does."""
         return [factors(x) * self.scaling for factors in self.factors]
 
     def delta(self) -> Tensor:

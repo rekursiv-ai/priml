@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, TypedDict, cast, override
+from unittest import mock
 
 import contextlib
 import faulthandler
@@ -13,6 +14,7 @@ import gc
 import json
 import logging
 import math
+import os
 import shutil
 import signal
 import tempfile
@@ -35,6 +37,7 @@ if TYPE_CHECKING:
     from priml.data.custom_types import DatasetProtocol
     from priml.distributed.testing import WarmPoolGetter
     from priml.loss.custom_types import LossOutput
+    from priml.train.checkpointer import StateDictStorer
     from priml.train.custom_types import (
         CheckpointerProtocol,
         TrackerProtocol,
@@ -45,17 +48,21 @@ if TYPE_CHECKING:
 from configgle import Fig, InlineConfig, Makeable, Makes, Makes2, PartialConfig
 
 from priml.data.dummy import DummyDataset
+from priml.distributed.testing import WorkerPool
 from priml.launch import _graceful_sigterm
 from priml.math.seed import RngState, get_rng_state, salt, set_seed_local
 from priml.metrics.binary_accuracy import BinaryAccuracy
 from priml.metrics.topk import TopK
 from priml.metrics.utilization import Utilization
 from priml.runtime import MultiProcess, SingleProcess, runtime_initialized
+from priml.testing.fixtures import single_rank_group
 from priml.timer import CheckpointableStepTimer
 from priml.train import train_loop
 from priml.train.checkpointer import (
+    AsyncLocalStateDictStorer,
     Checkpointer,
     MultiCheckpointer,
+    SyncLocalStateDictStorer,
     _agreed_across_ranks,
 )
 from priml.train.custom_types import Closeable
@@ -1156,6 +1163,199 @@ def test_a_launched_run_saves_before_the_launcher_ends_it(
             loop.run()
         assert signal.getsignal(signal.SIGTERM) == handler
     assert _terminable(tmp_path, "launched").make().step.global_step == 1
+
+
+class _ShortTimer(threading.Timer):
+    """A timer whose fifteen seconds, half of Slurm's grace, pass at once."""
+
+    grace_sec: ClassVar[float] = 0.01
+
+    def __init__(
+        self,
+        interval: float,
+        function: Callable[..., object],
+        args: Sequence[object] = (),
+    ) -> None:
+        super().__init__(self.grace_sec if interval == 15 else interval, function, args)
+
+    @classmethod
+    def running(cls) -> list[bool]:
+        """Return, for each one running, whether the process may end without it."""
+        return [t.daemon for t in threading.enumerate() if isinstance(t, cls)]
+
+
+@pytest.mark.usefixtures("sigterm_fails")
+@pytest.mark.parametrize("slow", ["step", "data"])
+def test_a_launched_run_too_slow_to_save_still_closes_its_tracker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    slow: str,
+) -> None:
+    monkeypatch.setattr(threading, "Timer", _ShortTimer)
+    config = _terminable(tmp_path, "slow")
+    config.tracker = _RecordingTracker.Config()
+    loop = config.make()
+    outlasted: list[bool] = []
+
+    def wait(*args: object, **kwargs: object) -> TrainStepOutput:
+        del args, kwargs
+        signal.raise_signal(signal.SIGTERM)
+        outlasted.append(threading.Event().wait(5))
+        raise AssertionError("Nothing interrupted the wait.")
+
+    if slow == "step":
+        monkeypatch.setattr(loop.step, "train_step", wait)
+    else:
+        monkeypatch.setattr(loop, "_get_next_batch", wait)
+    with _graceful_sigterm(), pytest.raises(KeyboardInterrupt):
+        loop.run()
+    assert not outlasted
+    assert isinstance(loop.tracker, _RecordingTracker)
+    assert loop.tracker.closed
+    # Half an update is not saved.
+    assert not (tmp_path / "slow").exists()
+
+
+@pytest.mark.usefixtures("sigterm_fails")
+@pytest.mark.parametrize("last", [False, True])
+def test_nothing_interrupts_the_save_of_a_terminated_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    last: bool,
+) -> None:
+    # Long enough for the step, not for the save.
+    monkeypatch.setattr(_ShortTimer, "grace_sec", 0.2)
+    monkeypatch.setattr(threading, "Timer", _ShortTimer)
+    config = _terminable(tmp_path, "saving")
+    config.max_steps = 1 if last else 8
+    config.num_steps_eval = 0
+    config.eval_every_epoch = False
+    loop = config.make()
+    train_step = loop.step.train_step
+    armed: list[list[bool]] = []
+
+    def terminated(**batch: object) -> TrainStepOutput:
+        signal.raise_signal(signal.SIGTERM)
+        armed.append(_ShortTimer.running())
+        return train_step(**batch)
+
+    assert isinstance(loop.checkpointer, Checkpointer)
+    save = loop.checkpointer.save
+
+    def slow_save(target: CheckpointableProtocol, step: int) -> None:
+        threading.Event().wait(0.3)
+        save(target, step)
+
+    monkeypatch.setattr(loop.step, "train_step", terminated)
+    monkeypatch.setattr(loop.checkpointer, "save", slow_save)
+    with (
+        _graceful_sigterm(),
+        contextlib.nullcontext() if last else pytest.raises(SystemExit),
+    ):
+        loop.run()
+    assert armed == [[True]]
+    assert (tmp_path / "saving" / "step_00000001.pt").is_file()
+
+
+@pytest.mark.usefixtures("sigterm_fails")
+def test_a_signal_does_not_cut_short_the_save_after_a_failed_evaluation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(threading, "Timer", _ShortTimer)
+    config = _terminable(tmp_path, "unscored")
+    config.max_steps = config.num_steps_eval = 1
+    loop = config.make()
+    assert isinstance(loop.checkpointer, Checkpointer)
+    save = loop.checkpointer.save
+
+    def fail(**batch: object) -> TrainStepOutput:
+        del batch
+        signal.raise_signal(signal.SIGTERM)
+        raise ValueError("this evaluation broke")
+
+    def slow_save(target: CheckpointableProtocol, step: int) -> None:
+        threading.Event().wait(0.1)
+        save(target, step)
+
+    monkeypatch.setattr(loop.step, "eval_loss", fail)
+    monkeypatch.setattr(loop.checkpointer, "save", slow_save)
+    with _graceful_sigterm(), pytest.raises(ValueError, match="evaluation broke"):
+        loop.run()
+    assert loop.checkpointer.available_steps() == [1]
+
+
+@pytest.mark.usefixtures("sigterm_fails")
+def test_a_signal_during_a_save_ends_the_run_once_it_is_written(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(threading, "Timer", _ShortTimer)
+    config = _terminable(tmp_path, "cadence")
+    assert isinstance(config.checkpointer, Checkpointer.Config)
+    config.checkpointer.save_every = 1
+    loop = config.make()
+    assert isinstance(loop.checkpointer, Checkpointer)
+    maybe_save = loop.checkpointer.maybe_save
+
+    def slow_save(target: CheckpointableProtocol, step: int) -> bool:
+        signal.raise_signal(signal.SIGTERM)
+        threading.Event().wait(0.1)
+        return maybe_save(target, step)
+
+    monkeypatch.setattr(loop.checkpointer, "maybe_save", slow_save)
+    with _graceful_sigterm(), pytest.raises(SystemExit):
+        loop.run()
+    assert loop.checkpointer.available_steps() == [1]
+    assert loop.step.global_step == 1
+
+
+@pytest.mark.usefixtures("sigterm_fails")
+def test_a_signal_does_not_cut_the_cleanup_of_a_finished_run_short(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(threading, "Timer", _ShortTimer)
+    config = _terminable(tmp_path, "closing")
+    config.tracker = _RecordingTracker.Config()
+    loop = config.make()
+    assert isinstance(loop.tracker, _RecordingTracker)
+    close = loop.tracker.close
+
+    def slow_close() -> None:
+        signal.raise_signal(signal.SIGTERM)
+        threading.Event().wait(0.1)
+        close()
+
+    monkeypatch.setattr(loop.tracker, "close", slow_close)
+    with _graceful_sigterm():
+        loop.run()
+    assert loop.tracker.closed
+
+
+def test_a_run_that_a_second_signal_would_kill_gets_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Without the launcher there is no cleanup to reach, so the update may take all the
+    # time there is.
+    monkeypatch.setattr(threading, "Timer", _ShortTimer)
+    before = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        loop = _terminable(tmp_path, "bare").make()
+        train_step = loop.step.train_step
+
+        def terminated(**batch: object) -> TrainStepOutput:
+            signal.raise_signal(signal.SIGTERM)
+            assert not _ShortTimer.running()
+            return train_step(**batch)
+
+        monkeypatch.setattr(loop.step, "train_step", terminated)
+        with pytest.raises(SystemExit):
+            loop.run()
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    assert (tmp_path / "bare" / "step_00000001.pt").is_file()
 
 
 @pytest.mark.usefixtures("sigterm_fails")
@@ -3362,6 +3562,31 @@ def test_complete_update_still_writes_terminal_checkpoint_and_resumes() -> None:
         assert resumed.step.global_step == 1
 
 
+def test_a_time_limit_within_an_update_ends_the_run_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config = _make_simple_loop_config(str(tmp_path))
+    config.max_steps, config.max_time = math.inf, 10.0
+    config.num_steps_log = 1
+    assert isinstance(config.step, TrainStep.Config)
+    config.step.accumulate_grad_batches = 2
+    clock = _FakeClock()
+    monkeypatch.setattr(time, "perf_counter", clock)
+    loop = config.make()
+    train_step = loop.step.train_step
+
+    def slow_train_step(**batch: object) -> TrainStepOutput:
+        clock.now += 11.0
+        return train_step(**batch)
+
+    monkeypatch.setattr(loop.step, "train_step", slow_train_step)
+    loop.train()
+    assert clock.now == 22.0
+    assert loop.checkpointer is not None
+    assert loop.checkpointer.available_steps() == [1]
+
+
 def test_train_step_logs_gpu_memory_to_tracker(monkeypatch: pytest.MonkeyPatch) -> None:
     """A run on a CUDA device logs that device's memory peaks."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -4803,7 +5028,7 @@ def test_close_releases_an_unstarted_owned_loop_once_and_restores_gc() -> None:
         loop.close()
 
         assert gc.isenabled()
-        assert not loop._gc_disabled
+        assert loop._gc_disabled is False
         assert loop._runtime_destroyed
         with pytest.raises(RuntimeError, match="closed"):
             loop.train()
@@ -4991,6 +5216,140 @@ def test_the_loop_closes_a_closeable_step_when_training_raises() -> None:
         with pytest.raises(RuntimeError, match="the step failed"):
             loop.train()
         assert step.closes == 1
+
+
+class _AuditedTracker(_RecordingTracker):
+    """A tracker that says in the log when it is closed."""
+
+    class Config(Makes["_AuditedTracker"], _RecordingTracker.Config):
+        pass
+
+    @override
+    def close(self) -> None:
+        super().close()
+        logging.getLogger(__name__).info("tracker closed")
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
+def test_a_rank_logs_its_error_before_it_waits_for_anything(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: type[BaseException],
+) -> None:
+    config = _make_simple_loop_config(str(tmp_path / "run"))
+    config.tracker = _AuditedTracker.Config()
+    # Its summary may wait for the GPU, and so for a collective no peer will join.
+    config.phase_timer = PhaseTimer.Config(enabled=True)
+
+    def fail(**batch: object) -> TrainStepOutput:
+        del batch
+        raise failure("this rank broke")
+
+    with single_rank_group(tmp_path), caplog.at_level(logging.INFO):
+        loop = config.make()
+        monkeypatch.setattr(loop.step, "train_step", fail)
+        with pytest.raises(failure, match="this rank broke"):
+            loop.train()
+    ending = ["This rank failed.", "event=phase_timing_summary", "tracker closed"]
+    # Someone asked for the other endings, so they are no error of the run's.
+    said = [message.split(" step=", maxsplit=1)[0] for message in caplog.messages]
+    assert [message for message in said if message in ending] == (
+        ending if failure is RuntimeError else ending[1:]
+    )
+    assert ("RuntimeError: this rank broke" in caplog.text) == (failure is RuntimeError)
+
+
+def test_a_rank_logs_the_error_that_stops_its_construction(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    config = _make_simple_loop_config(
+        str(tmp_path / "run"),
+        dataset=InlineConfig(_raise_on_build),
+    )
+    with (
+        single_rank_group(tmp_path),
+        caplog.at_level(logging.ERROR),
+        pytest.raises(RuntimeError, match="the dataset failed"),
+    ):
+        config.make()
+    assert caplog.messages == ["This rank failed."]
+    assert "RuntimeError: the dataset failed" in caplog.text
+
+
+def _train_until_rank_one_breaks(
+    rank: int,
+    port: int,
+    root: Path,
+    storer: Makeable[StateDictStorer],
+) -> None:
+    os.environ |= {
+        "MASTER_ADDR": "localhost",
+        "MASTER_PORT": str(port),
+        "RANK": str(rank),
+        "WORLD_SIZE": "2",
+    }
+    logging.basicConfig(filename=root / f"{rank}.log", level=logging.INFO)
+    config = _make_simple_loop_config(str(root / "run"))
+    config.tracker = _AuditedTracker.Config()
+    config.runtime = MultiProcess.Config(
+        device="cpu",
+        backend="gloo",
+        process_group_timeout_sec=600,
+    )
+    assert isinstance(config.checkpointer, Checkpointer.Config)
+    config.checkpointer.storer = storer
+    loop = config.make()
+
+    def train_step(**batch: object) -> TrainStepOutput:
+        del batch
+        # Rank 1 leaves a collective in flight, and its peer waiting in the next.
+        torch.distributed.all_reduce(torch.ones(2), async_op=True)
+        if rank == 1:
+            raise RuntimeError("rank 1 broke")
+        torch.distributed.barrier()
+        raise AssertionError("Rank 0 passed a barrier alone.")
+
+    with mock.patch.object(loop.step, "train_step", train_step):
+        loop.train()
+
+
+@pytest.mark.compute_distributed
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize(
+    "storer",
+    [SyncLocalStateDictStorer.Config(), AsyncLocalStateDictStorer.Config()],
+)
+def test_ranks_leave_soon_after_one_raises(
+    tmp_path: Path,
+    storer: Makeable[StateDictStorer],
+) -> None:
+    context = torch.multiprocessing.get_context("spawn")
+    port = WorkerPool.find_free_port()
+    ranks = [
+        context.Process(
+            target=_train_until_rank_one_breaks,
+            args=(rank, port, tmp_path, storer),
+        )
+        for rank in range(2)
+    ]
+    for process in ranks:
+        process.start()
+    try:
+        # Less than the group's timeout, so that no rank can have waited for it.
+        for process in ranks:
+            process.join(120)
+        assert [process.exitcode for process in ranks] == [1, 1]
+    finally:
+        for process in ranks:
+            process.kill()
+    logs = [(tmp_path / f"{rank}.log").read_text() for rank in range(2)]
+    for log in logs:
+        assert 0 < log.find("Traceback") < log.find("tracker closed")
+    assert "RuntimeError: rank 1 broke" in logs[1]
+    # Rank 1's cleanup must not stand in for it at a collective of training.
+    assert "Rank 0 passed a barrier alone." not in logs[0]
 
 
 def test_the_loop_closes_a_closeable_step_when_setup_aborts() -> None:
