@@ -233,18 +233,24 @@ def log_snr_from_log_sigma_per_rectified_flow(
 def log_snr_from_log_time_per_logit(
     log_t: Tensorable,
     *,
+    shift: Tensorable = 0,
     low: Tensorable = -20,
     high: Tensorable = +20,
 ) -> Tensor:
-    """log_snr ∝ logit(exp(log_t)). Equivalently, σ = t under RF.
+    """log_snr ∝ logit(exp(log_t)). Equivalently, σ = t under RF when unshifted.
 
     Args:
       log_t: Log timestep (≤ 0). log_t=-∞ → high, log_t=0 → low.
+      shift: Added to log_snr; -2 log(s) is the flow-matching time shift by s.
       low: Minimum log_snr (clamp).
       high: Maximum log_snr (clamp).
 
     Returns:
       log_snr: Log signal-to-noise ratio.
+
+    References:
+      https://arxiv.org/abs/2403.03206
+        Esser et al. 2024, "Scaling Rectified Flow Transformers," Eq. 23.
 
     Derivation:
       Under RF (α + σ = 1), σ = t, α = 1 - t, so
@@ -253,29 +259,40 @@ def log_snr_from_log_time_per_logit(
                 = -2 (log t - log(1 - t))
                 = -2 (log_t - log1mexp(log_t))
 
+      The time shift σ = s t / (1 + (s - 1) t) has odds,
+
+         σ / (1 - σ) = s t / (1 - t)
+
+      so logit(σ) = logit(t) + log s, and logsnr moves by -2 log s.
+
     """
-    log_t, low, high = convert_to_tensor(log_t, low, high)
-    log_snr = log_snr_from_log_sigma_per_rectified_flow(log_sigma=log_t)
+    log_t, shift, low, high = convert_to_tensor(log_t, shift, low, high)
+    log_snr = log_snr_from_log_sigma_per_rectified_flow(log_sigma=log_t) + shift
     return torch.clamp(log_snr, low, high)
 
 
-def log_time_from_log_snr_per_logit(log_snr: Tensorable) -> Tensor:
+def log_time_from_log_snr_per_logit(
+    log_snr: Tensorable,
+    *,
+    shift: Tensorable = 0,
+) -> Tensor:
     """Inverse of log_snr_from_log_time_per_logit.
 
     Args:
       log_snr: Log signal-to-noise ratio.
+      shift: Shift parameter (must match forward).
 
     Returns:
       log_t: Log timestep (≤ 0).
 
     Derivation:
-      logsnr = -2 logit(t), so t = sigmoid(-½ logsnr) and
+      logsnr = -2 logit(t) + shift, so t = sigmoid(-½ (logsnr - shift)) and
 
-          log_t = logsigmoid(-½ logsnr)
+          log_t = logsigmoid(-½ (logsnr - shift))
 
     """
-    log_snr = convert_to_tensor(log_snr)
-    return nn.functional.logsigmoid(-0.5 * log_snr)
+    log_snr, shift = convert_to_tensor(log_snr, shift)
+    return nn.functional.logsigmoid(-0.5 * (log_snr - shift))
 
 
 def log_snr_from_log_time_per_linear(
