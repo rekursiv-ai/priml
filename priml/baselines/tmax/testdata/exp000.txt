@@ -2047,7 +2047,8 @@ TMaxTrainLoop.Config(
         │   activation_memoization=SelectiveActivationCheckpointing.Config(
         │       module_types=(<class 'priml.model.transformer.block.TransformerBlock'>,),
         │       checkpoint_fraction=1.0,
-        │       reentrant=False
+        │       reentrant=False,
+        │       checkpoint_fn=None
         │   ),
         │   compile=None,
         │   ema=NoEMA.Config(),

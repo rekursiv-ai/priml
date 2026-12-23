@@ -506,15 +506,15 @@ wheels = [
 
 [[package]]
 name = "configgle"
-version = "1.4.10"
+version = "1.4.11"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "treekle" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/bd/07/668c62340b4a3e800103e423c6ba2c168f9a8afdabaa6518e907efd0aeba/configgle-1.4.10.tar.gz", hash = "sha256:ffd8ed21869a473e84d6100858fca73e412f4c79ae9074f1b8555e9e804897f3", size = 396505, upload-time = "2026-12-16T03:23:31.905Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9c/d7/a7785d802f5333695dc6060f53187b1f27f81d957e214f8b06b5c8217ab4/configgle-1.4.11.tar.gz", hash = "sha256:5d21e7d9d9003de1b1c6bd7193bb306dcba0061d6996a30dd28f5f0c74bf6b06", size = 429952, upload-time = "2026-12-23T03:14:20.591Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/dc/5d/86d027d70a34c398b43f8ce2cb4c8057491b63ff0e5fbd21889a01ea3e74/configgle-1.4.10-py3-none-any.whl", hash = "sha256:2143db8e3e8961118d41d1f77a6eea699e5b517b7244f8043c84e6a82e67a0c5", size = 94019, upload-time = "2026-12-16T03:23:30.641Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/84/3ba1a20b3bf7c3477859aa9aeeaed7b81447fbb4c96ecc4a8f93bb59cf67/configgle-1.4.11-py3-none-any.whl", hash = "sha256:3d6beb22334e598917b6505233fc95f7a4fe72f9183fb46304a680d935851a7a", size = 94171, upload-time = "2026-12-23T03:14:18.752Z" },
 ]
 
 [[package]]
