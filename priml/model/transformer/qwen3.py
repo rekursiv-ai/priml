@@ -101,7 +101,8 @@ class Qwen3(Transformer):
         """Widths come from ``from_hf``.
 
         ``channels_in`` is ``hidden_size`` and ``channels_out`` the vocabulary, which
-        sizes the embedding's rows too.
+        sizes the embedding's rows too. A stack read for its hidden states has no
+        ``proj_out``; its embedding states the vocabulary, as ``channels_in``.
         """
 
         _: KW_ONLY
@@ -337,13 +338,15 @@ class Qwen3(Transformer):
             if isinstance(self.rope, RoPE.Config) and attentions:
                 self.rope.channels_head = attentions[0].channels_head
             # The vocabulary is stated once, as the output width; the table's
-            # row count follows from it.
-            propagate_attr(
-                self.proj_in,
-                "channels_in",
-                self.channels_out,
-                protocol=ChannelsIn,
-            )
+            # row count follows from it. Without a head the output width is the
+            # hidden one, so the table states the vocabulary itself.
+            if self.proj_out is not None:
+                propagate_attr(
+                    self.proj_in,
+                    "channels_in",
+                    self.channels_out,
+                    protocol=ChannelsIn,
+                )
             return super().finalize()
 
         # Only the widths: everything else on the block is the caller's, so an edit to
@@ -477,12 +480,11 @@ def remap_hf_state_dict(
     # Every layer's geometry is resolved before any weight is read, so a config
     # the remap cannot serve fails as a config error, not as a missing key.
     attns = [_layer_attention(config, i) for i in range(config.num_layers)]
-    out: dict[str, Tensor] = {
-        "proj_in.weight": hf_sd["model.embed_tokens.weight"],
-        "proj_out.0.weight": hf_sd["model.norm.weight"],
-    }
-    if not head_is_tied(config):
-        out["proj_out.1.weight"] = hf_sd["lm_head.weight"]
+    out: dict[str, Tensor] = {"proj_in.weight": hf_sd["model.embed_tokens.weight"]}
+    if config.proj_out is not None:
+        out["proj_out.0.weight"] = hf_sd["model.norm.weight"]
+        if not head_is_tied(config):
+            out["proj_out.1.weight"] = hf_sd["lm_head.weight"]
     for i, attn in enumerate(attns):
         n_q = attn.num_heads
         n_kv = attn.num_heads_kv

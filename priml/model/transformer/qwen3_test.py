@@ -674,6 +674,21 @@ class TestRemap:
         tokens = torch.arange(15).reshape(3, 5)
         assert model(tokens).shape == (3, 5, cfg.channels_out)
 
+    def test_a_stack_without_a_head_loads_without_the_heads_weights(self) -> None:
+        """A text encoder reads an inner layer, so it has no final norm or head."""
+        cfg = Qwen3.Config.from_hf(hf_config())
+        hf_sd = synth_hf_state_dict(cfg)
+        del hf_sd["model.norm.weight"], hf_sd["lm_head.weight"]
+        cfg.proj_in = Embedding.Config(cfg.channels_out)
+        cfg.proj_out = None
+        cfg.channels_out = -1
+        model = Qwen3.from_checkpoint(cfg, hf_sd)
+        assert isinstance(model.proj_in, Embedding)
+        assert torch.equal(model.proj_in.weight, hf_sd["model.embed_tokens.weight"])
+        assert model.channels_out == cfg.channels_in
+        tokens = torch.arange(15).reshape(3, 5)
+        assert model(tokens).shape == (3, 5, cfg.channels_in)
+
     def test_independent_qk_norms(self):
         """q_norm and k_norm weights must be independent after load."""
         cfg = Qwen3.Config.from_hf(hf_config()).finalize()

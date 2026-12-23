@@ -1,6 +1,7 @@
 """Attention kernels: ``Sdpa``, the one to use, and ``SdpaNaive``, the reference.
 
-Both take ``[..., S, num_heads, channels_head]``, the layout every priml
+``SdpaTorch`` is for matching the bits of a model that attends through torch.
+Each takes ``[..., S, num_heads, channels_head]``, the layout every priml
 projection emits, and keys and values may carry fewer heads than the queries,
 a divisor of theirs; query head ``h`` reads key head ``h // groups``.
 """
@@ -201,6 +202,73 @@ class Sdpa(nn.Module):
             v,
             dropout_p=dropout_p,
             is_causal=causal,
+            attn_mask=attn_mask,
+            window=window,
+            scale=scale,
+        )
+
+
+class SdpaTorch(nn.Module):
+    """torch's own attention over rows, whichever other backends are installed.
+
+    ``Sdpa`` moves a call to FlashAttention 4 where that is faster, and the two round
+    apart. A checkpoint read for hidden states a second model was trained on wants the
+    arithmetic of its reference, and Hugging Face's default is torch's.
+    """
+
+    class Config(Fig["SdpaTorch"]):
+        """No options: every choice comes from the call."""
+
+    def __init__(self, config: Config | None = None) -> None:
+        del config
+        super().__init__()
+
+    @override
+    def forward(
+        self,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        *,
+        dropout_p: float = 0.0,
+        is_causal: bool = False,
+        attn_mask: Tensor | None = None,
+        window: int = -1,
+        scale: float | None = None,
+        cu_seqlens: Tensor | None = None,
+        **kwargs: object,
+    ) -> Tensor:
+        """Attend over each row.
+
+        Args:
+          q: Queries ``[..., S, H, D]``.
+          k: Keys ``[..., S, H_kv, D]``; ``H_kv`` divides ``H``.
+          v: Values, shaped like ``k``.
+          dropout_p: Attention dropout.
+          is_causal: Attend each query's earlier keys only, aligned to the end of
+            the keys.
+          attn_mask: Boolean or additive mask.
+          window: Previous keys each query reaches, plus itself; -1 for all.
+          scale: Logit scale; None is ``D**-0.5``.
+          cu_seqlens: Segment boundaries, which ``Sdpa`` takes and this refuses.
+          **kwargs: The rest of the bus, unread.
+
+        Returns:
+          out: ``[..., S, H, D]``.
+
+        Raises:
+          ValueError: The rows hold segments.
+
+        """
+        del kwargs
+        if cu_seqlens is not None:
+            raise ValueError("SdpaTorch attends rows; Sdpa takes segments and pages.")
+        return _rows(
+            q,
+            k,
+            v,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
             attn_mask=attn_mask,
             window=window,
             scale=scale,

@@ -1,4 +1,4 @@
-"""Tests for the attention kernels: Sdpa and the SdpaNaive reference."""
+"""Tests for the attention kernels: Sdpa, SdpaTorch and the SdpaNaive reference."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import torch
 from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.attention import flash, kernel
-from priml.model.attention.kernel import Sdpa, SdpaNaive
+from priml.model.attention.kernel import Sdpa, SdpaNaive, SdpaTorch
 from priml.testing.bfb import assert_bfb_against_golden, bfb_devices
 from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
@@ -49,12 +49,19 @@ class _Kernel(nn.Module):
         return cast(Tensor, self.inner(q, k, v, is_causal=True, window=2))
 
 
-@pytest.mark.parametrize("config", [Sdpa.Config(), SdpaNaive.Config()])
+@pytest.mark.parametrize(
+    ("name", "config"),
+    [
+        ("sdpa", Sdpa.Config()),
+        ("sdpa_torch", SdpaTorch.Config()),
+        ("sdpa_naive", SdpaNaive.Config()),
+    ],
+)
 def test_kernel_config_pprint(
-    config: Sdpa.Config | SdpaNaive.Config,
+    name: str,
+    config: Sdpa.Config | SdpaTorch.Config | SdpaNaive.Config,
     regenerate_golden: bool,
 ) -> None:
-    name = "sdpa" if isinstance(config, Sdpa.Config) else "sdpa_naive"
     assert_pprint_golden(
         regenerate=regenerate_golden,
         test_file=__file__,
@@ -130,7 +137,10 @@ def test_naive_matches_sdpa_causal_non_square() -> None:
     assert torch.allclose(sdp, eager, atol=1e-6)
 
 
-@pytest.mark.parametrize("config", [Sdpa.Config(), SdpaNaive.Config()])
+@pytest.mark.parametrize(
+    "config",
+    [Sdpa.Config(), SdpaTorch.Config(), SdpaNaive.Config()],
+)
 @pytest.mark.parametrize(
     ("query_length", "window", "expected"),
     [
@@ -146,7 +156,7 @@ def test_naive_matches_sdpa_causal_non_square() -> None:
     ],
 )
 def test_cached_kernel_matches_independent_prefix_means(
-    config: Sdpa.Config | SdpaNaive.Config,
+    config: Sdpa.Config | SdpaTorch.Config | SdpaNaive.Config,
     query_length: int,
     window: int,
     expected: tuple[float, ...],
@@ -202,10 +212,13 @@ def test_the_kernels_agree_on_a_windowed_forward() -> None:
     torch.testing.assert_close(fused, naive, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("config", [Sdpa.Config(), SdpaNaive.Config()])
+@pytest.mark.parametrize(
+    "config",
+    [Sdpa.Config(), SdpaTorch.Config(), SdpaNaive.Config()],
+)
 @pytest.mark.parametrize("query_length", [1, 3])
 def test_the_kernels_group_key_heads_as_copied_heads(
-    config: Sdpa.Config | SdpaNaive.Config,
+    config: Sdpa.Config | SdpaTorch.Config | SdpaNaive.Config,
     query_length: int,
 ) -> None:
     """Query head ``h`` reads key head ``h // groups``, as a head-major copy pairs them."""
@@ -258,16 +271,24 @@ def test_a_single_causal_query_takes_sdpas_unmasked_path(
     assert calls == [(None, False, True)]
 
 
-@pytest.mark.parametrize("config", [SdpaNaive.Config(), Sdpa.Config()])
-def test_kernel_traces_on_fake_tensors(config: SdpaNaive.Config | Sdpa.Config) -> None:
+@pytest.mark.parametrize(
+    "config",
+    [SdpaNaive.Config(), SdpaTorch.Config(), Sdpa.Config()],
+)
+def test_kernel_traces_on_fake_tensors(
+    config: SdpaNaive.Config | SdpaTorch.Config | Sdpa.Config,
+) -> None:
     q, k, v = (torch.randn(2, 8, 3, 5, requires_grad=True) for _ in range(3))
     assert cost(config, q, k, v).params == 0
 
 
-@pytest.mark.parametrize("config", [SdpaNaive.Config(), Sdpa.Config()])
+@pytest.mark.parametrize(
+    "config",
+    [SdpaNaive.Config(), SdpaTorch.Config(), Sdpa.Config()],
+)
 @pytest.mark.parametrize("window", [-1, 0, 1, 4, 8, 12])
 def test_kernel_places_its_masks_on_the_inputs_device(
-    config: SdpaNaive.Config | Sdpa.Config,
+    config: SdpaNaive.Config | SdpaTorch.Config | Sdpa.Config,
     window: int,
 ) -> None:
     inputs = tuple(torch.randn(2, 8, 3, 5, requires_grad=True) for _ in range(3))
@@ -554,6 +575,29 @@ def test_flash_calls_reach_its_backend_with_their_arguments(
         ("attention", False, -1, None),
         ("pages", 1, -1, None),
     ]
+
+
+def test_sdpa_torch_runs_torchs_attention_where_sdpa_would_run_flash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matching a reference's bits takes the kernel the reference ran."""
+    q = weyl_randn(2, 3, 4, 5).bfloat16()
+    k = weyl_randn(2, 3, 2, 5, salt=1).bfloat16()
+    expected = Sdpa()(q, k, k, is_causal=True)
+    monkeypatch.setattr(flash, "capability", Mock(return_value=(9, 0)))
+    fused = Mock(return_value=(q, torch.zeros(2)))
+    monkeypatch.setattr(flash, "attention", fused)
+    assert torch.equal(SdpaTorch()(q, k, k, is_causal=True), expected)
+    fused.assert_not_called()
+    Sdpa()(q, k, k, is_causal=True)
+    fused.assert_called_once()
+
+
+def test_sdpa_torch_refuses_segments() -> None:
+    """Ignoring them would let a query attend into another sequence."""
+    q = torch.randn(2, 8, 3, 4)
+    with pytest.raises(ValueError, match="attends rows"):
+        SdpaTorch()(q, q, q, cu_seqlens=torch.tensor(CU_SEQLENS, dtype=torch.int32))
 
 
 def test_sdpa_records_no_max_logit_over_rows() -> None:
