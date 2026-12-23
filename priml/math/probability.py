@@ -528,8 +528,8 @@ def quantile_student_t(p: Tensorable, *, df: int) -> Tensor:
         (log_density + 0.5 * (n - 1) * math.log(n) - solved.log()) / n,
         solved.log() - log_density,
     )
-    # Newton in log |t| until each step is below 2**-30, which the one step in |t|
-    # below squares away; a NaN step never reads as above it, so it stops too.
+    # Newton squares the error, so a step below 2**-30 leaves only rounding; a NaN
+    # step never reads as above it, so it stops too.
     while True:
         log_mass, log_pdf = _student_t_side(
             u.exp(),
@@ -541,11 +541,7 @@ def quantile_student_t(p: Tensorable, *, df: int) -> Tensor:
         u = u + torch.where(on_tail, step, -step)
         if not bool((step.abs() >= 2.0**-30).any()):
             break
-    x = u.exp()
-    log_mass, log_pdf = _student_t_side(x, on_tail, n=n, log_density=log_density)
-    mass = log_mass.exp()
-    x = x + torch.where(on_tail, mass - solved, solved - mass) / log_pdf.exp()
-    x = torch.where(target > 0, x, torch.where(on_tail, math.inf, 0.0))
+    x = torch.where(target > 0, u.exp(), torch.where(on_tail, math.inf, 0.0))
     return (torch.sign(wide - 0.5) * x).to(p.dtype)
 
 
@@ -1147,7 +1143,9 @@ def _student_t_side(
     return log_mass, log_density - (n + 1) / 2 * torch.log1p(square / n)
 
 
-# Modified Lentz: every partial quotient converges here, so none is guarded against 0.
+# Cephes' second fraction, in ``v / (1 - v)``: its partial quotients never cancel near
+# ``v = 1``, where the first fraction's lost 1e-11 at 100,000 df. The convergents are
+# rescaled by 2**52 to stay in range.
 def _log_regularized_beta(
     *,
     a: Tensor,
@@ -1156,22 +1154,30 @@ def _log_regularized_beta(
     log_rest: Tensor,
 ) -> Tensor:
     """Return ``log I_v(a, b)`` by its continued fraction, from ``log v``, ``log(1-v)``."""
-    v = log_v.exp()
-    c = torch.ones_like(v)
-    d = 1 / (1 - (a + b) * v / (a + 1))
-    fraction = d
-    for m in itertools.count(1):
-        even = m * (b - m) * v / ((a - 1 + 2 * m) * (a + 2 * m))
-        d = 1 / (1 + even * d)
-        c = 1 + even / c
-        fraction = fraction * d * c
-        odd = -(a + m) * (a + b + m) * v / ((a + 2 * m) * (a + 1 + 2 * m))
-        d = 1 / (1 + odd * d)
-        c = 1 + odd / c
-        fraction = fraction * d * c
-        if not bool(((d * c - 1).abs() > torch.finfo(v.dtype).eps).any()):
+    ratio = torch.exp(log_v - log_rest)
+    p_last, q_last = torch.zeros_like(ratio), torch.ones_like(ratio)
+    p, q = torch.ones_like(ratio), torch.ones_like(ratio)
+    value = torch.ones_like(ratio)
+    for m in itertools.count():
+        for term in (
+            -ratio * (a + m) * (b - 1 - m) / ((a + 2 * m) * (a + 2 * m + 1)),
+            ratio * (m + 1) * (a + b + m) / ((a + 2 * m + 1) * (a + 2 * m + 2)),
+        ):
+            p, p_last = p + p_last * term, p
+            q, q_last = q + q_last * term, q
+        estimate = p / q
+        moving = ((estimate - value) / estimate).abs() > torch.finfo(ratio.dtype).eps
+        value = estimate
+        if not bool(moving.any()):
             break
-    return a * log_v + b * log_rest - lbeta(a, b) - a.log() + fraction.log()
+        size = p.abs() + q.abs()
+        scale = torch.where(
+            size > 2**52,
+            2**-52,
+            torch.where(size < 2**-52, 2**52, 1.0),
+        )
+        p, p_last, q, q_last = p * scale, p_last * scale, q * scale, q_last * scale
+    return a * log_v + (b - 1) * log_rest - lbeta(a, b) - a.log() + value.log()
 
 
 # ROCm calls its GPUs ``cuda`` too; the kernel's libdevice and PTX are NVIDIA's.

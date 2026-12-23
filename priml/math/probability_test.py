@@ -511,11 +511,10 @@ def test_quantile_student_t_is_within_its_stated_bound_in_both_tails(
     df: int,
     quantile: float,
 ) -> None:
-    """The bound its docstring states: 1e-14 relative to 1,000 df, 5e-13 beyond."""
+    """1e-14 relative, the bound its docstring states."""
     got = quantile_student_t(torch.tensor([p, 1 - p], dtype=torch.float64), df=df)
     expected = torch.tensor([quantile, -quantile], dtype=torch.float64)
-    rtol = 1e-14 if df <= 1_000 else 5e-13
-    torch.testing.assert_close(got, expected, rtol=rtol, atol=0)
+    torch.testing.assert_close(got, expected, rtol=1e-14, atol=0)
 
 
 def test_quantile_student_t_is_zero_at_the_median() -> None:
