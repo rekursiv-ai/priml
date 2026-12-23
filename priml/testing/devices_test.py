@@ -487,6 +487,41 @@ def test_indexing_accepts_the_device_mixes_a_real_accelerator_accepts(
         _ = index(device)
 
 
+@pytest.mark.parametrize(
+    "operation",
+    list[Callable[[Tensor, Tensor], Tensor]](
+        [
+            lambda x, bound: torch.clamp(x, bound, bound),
+            lambda x, bound: x.clamp(min=bound),
+            lambda x, bound: x.clamp(max=bound),
+            lambda x, bound: x.clamp_(min=bound),
+            lambda x, bound: x.clamp_min(bound),
+            lambda x, bound: x.clamp_max(bound),
+            lambda x, bound: x.clamp_min_(bound),
+            lambda x, bound: x.clamp_max_(bound),
+            torch.logaddexp,
+            torch.logaddexp2,
+        ],
+    ),
+)
+def test_a_0dim_host_value_is_refused_where_a_real_accelerator_refuses_it(
+    operation: Callable[[Tensor, Tensor], Tensor],
+) -> None:
+    """Measured on a GPU: most operations take one, and these do not."""
+    with fake_accelerator("a bound") as device:
+        x = torch.ones(2, 3, device=device)
+        assert operation(x, torch.tensor(0.5, device=device)).device == x.device
+        assert torch.maximum(x, torch.tensor(0.5)).device == x.device
+    with (
+        pytest.raises(
+            MixedDeviceError,
+            match=r"Expected all .* two devices, cuda:0 and cpu!",
+        ),
+        fake_accelerator("a bound") as device,
+    ):
+        operation(torch.ones(2, 3, device=device), torch.tensor(0.5))
+
+
 def test_a_host_with_a_gpu_gives_the_same_verdict_and_is_not_touched(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

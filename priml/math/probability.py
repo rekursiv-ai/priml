@@ -364,7 +364,15 @@ def cdf_truncated_normal(
       cdf: Cumulative probability at x.
 
     """
-    x, loc, scale, low, high = convert_to_tensor(x, loc, scale, low, high)
+    x, loc, scale, low, high = convert_to_tensor(
+        x,
+        loc,
+        scale,
+        low,
+        high,
+        # ``clamp`` refuses a host scalar beside a CUDA tensor.
+        device=x.device if isinstance(x, Tensor) else None,
+    )
     bounded_x = x.clamp(min=torch.minimum(low, high), max=torch.maximum(low, high))
     std_x = (bounded_x - loc) / scale
     std_low = (low - loc) / scale

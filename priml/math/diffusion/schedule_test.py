@@ -27,6 +27,7 @@ from priml.math.diffusion.schedule import (
     log_time_from_log_snr_per_logtan,
     log_time_from_log_snr_per_truncnormicdf,
 )
+from priml.testing.devices import fake_accelerator
 
 
 if TYPE_CHECKING:
@@ -57,6 +58,53 @@ def test_schedule_respects_bounds(
         atol=1e-3,
     )
     torch.testing.assert_close(snrs[2], torch.tensor(high), rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "f",
+    [
+        log_snr_from_log_time_per_linear,
+        log_snr_from_log_time_per_logit,
+        log_snr_from_log_time_per_logtan,
+        log_snr_from_log_time_per_truncnormicdf,
+        log_time_from_log_snr_per_linear,
+        log_time_from_log_snr_per_logit,
+        log_time_from_log_snr_per_logtan,
+        log_time_from_log_snr_per_truncnormicdf,
+    ],
+)
+def test_a_schedule_bounds_a_cuda_tensor_by_python_numbers(
+    f: Callable[..., Tensor],
+) -> None:
+    with fake_accelerator("a schedule") as device:
+        assert f(torch.full((2, 3), -0.5, device=device)).device.type == "cuda"
+
+
+@pytest.mark.parametrize(
+    "f",
+    [
+        log_snr_from_log_time_per_logit,
+        log_snr_from_log_time_per_logtan,
+        log_snr_from_log_time_per_truncnormicdf,
+        log_time_from_log_snr_per_logtan,
+        log_time_from_log_snr_per_truncnormicdf,
+    ],
+)
+def test_a_schedule_takes_a_python_number(f: Callable[..., Tensor]) -> None:
+    assert torch.equal(f(-0.5), f(torch.tensor(-0.5)))
+
+
+def test_the_logistic_normal_schedule_stays_within_its_bounds() -> None:
+    f = log_snr_from_log_time_per_truncnormicdf
+    ends = torch.tensor([-math.inf, 0.0])
+    # Unbounded, both ends round to infinity.
+    assert f(ends, low=-20, high=19).tolist() == [19.0, -20.0]
+    log_t = torch.tensor([0.25, 0.5]).log()
+    for beyond, bound in ((-5.0, -3.0), (6.0, 4.0)):
+        assert torch.equal(
+            f(log_t, shift=beyond, low=-3, high=4),
+            f(log_t, shift=bound, low=-3, high=4),
+        )
 
 
 def test_variance_preserving_scaler() -> None:
