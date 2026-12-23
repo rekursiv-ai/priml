@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Final, cast
 
 import functools
-import itertools
 import math
 
 from torch import Tensor, distributions, nn
@@ -475,14 +474,15 @@ def quantile_student_t(p: Tensorable, *, df: int) -> Tensor:
     monotonically from a start the root bounds. Computes in ``p``'s dtype.
 
     Args:
-      p: Cumulative probability in (0, 1).
+      p: Cumulative probability in (0, 1), in float32 or float64.
       df: Degrees of freedom; at least one.
 
     Returns:
-      quantile: Value at which the CDF equals p.
+      quantile: Value at which the CDF equals p; NaN outside [0, 1].
 
     Raises:
       ValueError: ``df`` is below one.
+      TypeError: ``p`` is neither float32 nor float64.
 
     References:
       https://personal.math.ubc.ca/~cbm/aands/page_948.htm
@@ -501,42 +501,47 @@ def quantile_student_t(p: Tensorable, *, df: int) -> Tensor:
       The tail is at most ``C x**-n``, ``C = c n**((n+1)/2) / n`` with ``c``
       the density's constant, so ``x0 = (C / q)**(1 / n)`` lies above the root;
       ``log P(T > e**u)`` is concave in ``u``, so Newton from above descends
-      onto it. The mass below, ``P(0 < T < x)``, is at most ``c x``, so
-      ``a / c`` lies below its root, and ``log`` of that mass is concave too.
+      onto it. The mass below, ``P(0 < T < x)``, is at most ``c x < x``, so the
+      mass itself lies below its root, and ``log`` of it is concave too.
 
     """
     if df < 1:
         raise ValueError(f"df must be at least 1; got {df}.")
     p = convert_to_tensor(p)
-    # Each is exact for p in [1/4, 1] or its mirror (Sterbenz).
+    finfo = torch.finfo(p.dtype)
+    if finfo.bits < 32:
+        raise TypeError(f"p must be float32 or float64; got {p.dtype}.")
+    p = torch.where((p >= 0) & (p <= 1), p, math.nan)
+    # Whichever is the smaller is exact (Sterbenz).
     tail = torch.minimum(p, 1 - p)
-    on_tail = tail < 0.25
-    target = torch.where(on_tail, tail, (p - 0.5).abs())
+    target = torch.minimum(tail, (p - 0.5).abs())
+    on_tail = tail == target
     n = float(df)
     half, half_n = torch.tensor([0.5, n / 2], dtype=torch.float64)
     log_gamma_ratio = -float(log_gamma_difference(half, half_n))
     log_c = log_gamma_ratio - 0.5 * math.log(n * math.pi)
-    x = torch.where(
-        on_tail,
-        math.exp((log_c + 0.5 * (n - 1) * math.log(n)) / n) * tail ** (-1 / n),
-        math.exp(-log_c) * target,
-    )
-    a = torch.where(on_tail, n / 2, 0.5).to(p.dtype)
-    b = torch.where(on_tail, 0.5, n / 2).to(p.dtype)
-    moving = torch.ones_like(p, dtype=torch.bool)
-    while bool(moving.any()):
+    tail_scale = math.exp((log_c + 0.5 * (n - 1) * math.log(n)) / n)
+    x = torch.where(on_tail, tail_scale * tail ** (-1 / n), target)
+    halves, half_df = torch.full_like(p, 0.5), torch.full_like(p, n / 2)
+    a = torch.where(on_tail, half_df, halves)
+    b = torch.where(on_tail, halves, half_df)
+    last = torch.zeros_like(x)
+    rtol = cast(float, finfo.eps**0.5)
+    for _ in range(finfo.bits):
+        close = torch.isclose(x, last, rtol=rtol, equal_nan=True)
         r = x * x / n
         v = torch.where(on_tail, 1 / r, r)
         fraction = (1 + r) * _beta_fraction(a, b=b, v=v)
         log_density = log_c - (n + 1) / 2 * r.log1p()
         log_mass = log_density + fraction.log() + torch.where(on_tail, -1, 1) * x.log()
         slope = torch.where(on_tail, -x * x, 1) / fraction
-        # NaN where the start is already the root: the median, the bounds, and a tail
-        # so far out that x**2 overflows.
-        step = ((target.log() - log_mass) / slope).nan_to_num(nan=0.0)
-        x = x * step.exp()
-        # Newton squares the error, so what a step this small leaves is rounding.
-        moving = moving & (step.abs() > 1024 * torch.finfo(p.dtype).eps)
+        # A NaN step becomes 0. The start is already the root there: the median, the
+        # bounds, and a tail so far out that x**2 overflows.
+        step = ((target.log() - log_mass) / slope).nan_to_num()
+        last, x = x, x * step.exp()
+        # Newton squares the error, so the step after a close one leaves only rounding.
+        if bool(close.all()):
+            break
     return torch.copysign(x, p - 0.5)
 
 
@@ -1114,25 +1119,27 @@ def _normal_cdf_difference(a: Tensorable, b: Tensorable) -> Tensor:
 
 
 # Cephes' fraction in ``v = z / (1 - z)``, whose partial quotients never cancel near
-# ``z = 1``. Settled entries still jitter by a rounding error, so waiting for a whole
-# batch to be still at one ``m`` can wait forever; each entry settles once.
+# ``z = 1``. Converged entries still jitter by a rounding error or two: each settles
+# once, and those that never sit still stop at the cap.
 def _beta_fraction(a: Tensor, *, b: Tensor, v: Tensor) -> Tensor:
     """Return ``F`` in ``I_z(a, b) = z**a (1 - z)**(b - 1) F / (a B(a, b))``."""
     value, one = torch.ones_like(v), torch.ones_like(v)
     p_last, q_last = torch.zeros_like(v), one
-    moving = torch.ones_like(v, dtype=torch.bool)
-    for m in itertools.count():
+    finfo = torch.finfo(v.dtype)
+    settled = torch.zeros_like(v, dtype=torch.bool)
+    for m in range(finfo.bits):
         p, q = value, one
         for term in (
-            -v * (a + m) * (b - 1 - m) / ((a + 2 * m) * (a + 2 * m + 1)),
-            v * (m + 1) * (a + b + m) / ((a + 2 * m + 1) * (a + 2 * m + 2)),
+            -v * ((a + m) / (a + 2 * m)) * ((b - 1 - m) / (a + 2 * m + 1)),
+            v * ((m + 1) / (a + 2 * m + 1)) * ((a + b + m) / (a + 2 * m + 2)),
         ):
             p, p_last = p + p_last * term, p
             q, q_last = q + q_last * term, q
         # Dividing by q keeps the convergents in range.
         last, value, p_last, q_last = value, p / q, p_last / q, q_last / q
-        moving = moving & ((value / last - 1).abs() > torch.finfo(v.dtype).eps)
-        if not bool(moving.any()):
+        close = torch.isclose(value, last, rtol=finfo.eps, atol=0, equal_nan=True)
+        settled = settled | close
+        if bool(settled.all()):
             break
     return value
 
