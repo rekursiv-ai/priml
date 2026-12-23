@@ -595,6 +595,21 @@ class _Probe(nn.Module):
         return x
 
 
+def test_a_moe_built_on_meta_moves_once_its_weights_are_assigned() -> None:
+    """``Qwen3.from_checkpoint`` builds on meta and assigns the checkpoint's weights;
+    the move after must not try to copy a meta auxiliary loss.
+    """
+    config = MoE.Config()
+    config.channels_in = 4
+    with torch.device("meta"):
+        meta = config.make()
+    real = config.make()
+    meta.load_state_dict(real.state_dict(), assign=True)
+    moved = meta.to(torch.float64)
+    assert moved.aux_loss.device.type == "cpu"
+    assert moved.aux_loss.dtype == torch.float64
+
+
 def test_moe_finalize_sizes_and_places_both_expert_templates() -> None:
     config = MoE.Config()
     config.channels_in = 4
