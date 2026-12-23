@@ -243,7 +243,9 @@ class AttentionProjections(nn.Module):
         c = self.channels_head
         q_end = self.num_heads
         k_end = q_end + self.num_heads_kv
-        if self.proj_qkv.weight.ndim == 2:
+        # Only a plain ensemble is its weight: an injected projection may compute more,
+        # as LoRA's does, and reading the weight here would leave that out.
+        if not isinstance(self.proj_qkv, EnsembleLinear):
             heads = self.proj_qkv(x).reshape(
                 *x.shape[:-1],
                 self.num_heads + 2 * self.num_heads_kv,
@@ -513,7 +515,7 @@ class Attention(AttentionProjections):
           q: Queries ``[..., S, num_heads, channels_head]``.
 
         """
-        if self.proj_qkv.weight.ndim == 2:
+        if not isinstance(self.proj_qkv, EnsembleLinear):
             return self.proj_qkv(x).reshape(
                 *x.shape[:-1],
                 self.num_heads + 2 * self.num_heads_kv,
@@ -539,7 +541,7 @@ class Attention(AttentionProjections):
           v: Values, shaped like ``k``.
 
         """
-        if self.proj_qkv.weight.ndim == 2:
+        if not isinstance(self.proj_qkv, EnsembleLinear):
             kv = self.proj_qkv(memory).reshape(
                 *memory.shape[:-1],
                 self.num_heads + 2 * self.num_heads_kv,
