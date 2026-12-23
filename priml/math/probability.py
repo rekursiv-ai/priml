@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Final, cast
 
 import functools
+import itertools
 import math
 
 from torch import Tensor, distributions, nn
@@ -1119,27 +1120,22 @@ def _normal_cdf_difference(a: Tensorable, b: Tensorable) -> Tensor:
 
 
 # Cephes' fraction in ``v = z / (1 - z)``, whose partial quotients never cancel near
-# ``z = 1``. Converged entries still jitter by a rounding error or two: each settles
-# once, and those that never sit still stop at the cap.
+# ``z = 1``. Steed's method adds the convergents' differences, which shrink until they
+# round away, so every entry comes to rest. No cap on the terms: float64 needs some 350
+# at the quartile for a large ``df``, and a cap below the need returns a wrong value.
 def _beta_fraction(a: Tensor, *, b: Tensor, v: Tensor) -> Tensor:
     """Return ``F`` in ``I_z(a, b) = z**a (1 - z)**(b - 1) F / (a B(a, b))``."""
-    value, one = torch.ones_like(v), torch.ones_like(v)
-    p_last, q_last = torch.zeros_like(v), one
-    finfo = torch.finfo(v.dtype)
-    settled = torch.zeros_like(v, dtype=torch.bool)
-    for m in range(finfo.bits):
-        p, q = value, one
+    value = step = ratio = torch.ones_like(v)
+    for m in itertools.count():
+        last = value
         for term in (
             -v * ((a + m) / (a + 2 * m)) * ((b - 1 - m) / (a + 2 * m + 1)),
             v * ((m + 1) / (a + 2 * m + 1)) * ((a + b + m) / (a + 2 * m + 2)),
         ):
-            p, p_last = p + p_last * term, p
-            q, q_last = q + q_last * term, q
-        # Dividing by q keeps the convergents in range.
-        last, value, p_last, q_last = value, p / q, p_last / q, q_last / q
-        close = torch.isclose(value, last, rtol=finfo.eps, atol=0, equal_nan=True)
-        settled = settled | close
-        if bool(settled.all()):
+            ratio_last, ratio = ratio, 1 / (1 + term * ratio)
+            step = -step * term * ratio_last * ratio
+            value = value + step
+        if bool(torch.isclose(value, last, rtol=0, atol=0, equal_nan=True).all()):
             break
     return value
 

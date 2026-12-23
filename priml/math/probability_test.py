@@ -497,6 +497,9 @@ def test_quantile_truncated_normal_sanitizes_out_of_domain_gradient() -> None:
         (0.99995, 1000, 3.9063437367014084),
         (0.501, 1000, 0.0025072576394709746),
         (0.75, 1000, 0.6747351646070094),
+        # Off the tail branch's edge, where its fraction is still slow to converge.
+        (0.76, 100, 0.7089581827755754),
+        (0.8, 1000, 0.8419808221624288),
         (0.501, 100_000, 0.0025066371661962225),
         (0.75, 100_000, 0.6744922035532922),
         (0.975, 100_000, 1.9599877075346093),
@@ -524,7 +527,8 @@ def test_quantile_student_t_is_zero_at_the_median() -> None:
 
 def test_quantile_student_t_settles_every_entry_of_a_batch() -> None:
     """At df 2 the quantile is ``(2p - 1) / sqrt(2p (1 - p))``."""
-    p = torch.linspace(0.001, 0.999, 1000, dtype=torch.float64)
+    centre = torch.linspace(0.001, 0.999, 1000, dtype=torch.float64)
+    p = torch.cat([torch.logspace(-20, -4, 17, dtype=torch.float64), centre])
     expected = (2 * p - 1) / (2 * p * (1 - p)).sqrt()
     torch.testing.assert_close(
         quantile_student_t(p, df=2),
@@ -536,7 +540,7 @@ def test_quantile_student_t_settles_every_entry_of_a_batch() -> None:
 
 @pytest.mark.parametrize("df", [1, 8, 1000])
 def test_quantile_student_t_is_accurate_in_float32(df: int) -> None:
-    p = torch.tensor([1e-6, 0.025, 0.3, 0.6, 0.975])
+    p = torch.tensor([1e-6, 0.025, 0.25, 0.3, 0.6, 0.975])
     got = quantile_student_t(p, df=df)
     assert got.dtype == torch.float32
     expected = quantile_student_t(p.double(), df=df)
