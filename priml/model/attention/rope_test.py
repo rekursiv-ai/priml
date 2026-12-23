@@ -19,6 +19,7 @@ from priml.model.attention.rope import (
     GeometricFrequencies,
     HostBuiltFrequencies,
     HuggingFaceFrequencies,
+    InterleavedFrequencies,
     RoPE,
     RoPEMixed,
     YarnScaling,
@@ -44,6 +45,7 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
         ("geometric_frequencies", GeometricFrequencies.Config()),
         ("hugging_face_frequencies", HuggingFaceFrequencies.Config()),
         ("host_built_frequencies", HostBuiltFrequencies.Config()),
+        ("interleaved_frequencies", InterleavedFrequencies.Config()),
         ("yarn_scaling", YarnScaling.Config()),
         ("rope", RoPE.Config(8)),
         ("rope_mixed", RoPEMixed.Config(8)),
@@ -658,6 +660,51 @@ def test_rope_moved_with_host_built_frequencies_keeps_the_host_table() -> None:
     built, _ = host.make()(channels=6, device=torch.device("cpu"))
     expected, _ = hf.make()(channels=6, device=torch.device("cpu"))
     assert torch.equal(built, expected)
+
+
+def test_interleaved_axes_share_out_one_axis_frequencies() -> None:
+    """Axis 1 takes channels 1 and 4 and axis 2 channels 2 and 5; axis 0 the rest."""
+    whole, _ = HuggingFaceFrequencies.Config().make()(
+        channels=16,
+        device=torch.device("cpu"),
+    )
+    rope = _interleaved((4, 2, 2)).make()
+    owned = [
+        table.squeeze(-2).nonzero().flatten().tolist() for table in rope._inv_freqs
+    ]
+    assert owned == [[0, 3, 6, 7], [1, 4], [2, 5]]
+    assert torch.equal(torch.stack(list(rope._inv_freqs)).sum(0).squeeze(0), whole)
+
+
+def test_interleaved_axes_rotate_a_line_as_one_axis_does() -> None:
+    """Text has one position on every axis, and must rotate to the same bits."""
+    line = torch.arange(5)
+    interleaved = _interleaved((4, 2, 2)).make()(line[:, None].expand(-1, 3))
+    for ours, plain in zip(interleaved, RoPE.Config(16).make()(line), strict=True):
+        assert torch.equal(ours, plain)
+
+
+def test_interleaved_axes_rotate_each_channel_by_its_own_axis() -> None:
+    cos, _ = _interleaved((4, 2, 2)).make()(torch.tensor([[2, 3, 5]]))
+    plain, _ = RoPE.Config(16).make()(torch.tensor([2, 3, 5]))
+    owner = torch.tensor([0, 1, 2, 0, 1, 2, 0, 0])
+    assert torch.equal(cos[0, 0], plain[owner, 0, torch.arange(8)])
+
+
+def test_an_interleaved_axis_keeps_its_inner_tables_device_and_mscale() -> None:
+    config = InterleavedFrequencies.Config(axis=2, sections=(1, 1, 1))
+    config.inner = _RecordedFrequencies.Config()
+    table = config.make()
+    inv_freq, mscale = table(channels=6, device=torch.device("meta"))
+    assert isinstance(table.inner, _RecordedFrequencies)
+    assert table.inner.devices == [torch.device("meta")]
+    assert inv_freq.device == torch.device("meta")
+    assert mscale == _RecordedFrequencies.MSCALE
+
+
+def test_interleaved_sections_must_share_out_every_channel() -> None:
+    with pytest.raises(ValueError, match=r"sections.*sum to 7.*8 channels"):
+        _interleaved((3, 2, 2)).make()
 
 
 def test_the_two_builders_differ_only_in_precision():
@@ -1536,6 +1583,18 @@ def test_yarn_from_hf_rejects_malformed_settings(scaling: object) -> None:
 def test_yarn_from_hf_rejects_other_scalings() -> None:
     with pytest.raises(ValueError, match="only yarn"):
         YarnScaling.Config.from_hf({"rope_scaling": {"type": "linear", "factor": 2.0}})
+
+
+def _interleaved(sections: tuple[int, ...]) -> RoPE.Config:
+    """Return a 16-channel rotary whose axes interleave their channels."""
+    return RoPE.Config(
+        16,
+        reduction_mode="sum",
+        frequencies=[
+            InterleavedFrequencies.Config(axis=axis, sections=sections)
+            for axis in range(len(sections))
+        ],
+    )
 
 
 class _RecordedFrequencies:

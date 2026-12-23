@@ -176,6 +176,52 @@ class HostBuiltFrequencies:
         return inv_freq.to(device), mscale
 
 
+class InterleavedFrequencies:
+    """The channels of another table that one axis of an interleaved rotary owns.
+
+    Qwen3-VL gives each channel of one rotary to a single axis, time, height or width,
+    in turn: ``THWTHW...TT``. An axis's table is the whole one with every other axis's
+    channels zeroed, so the axes add up under ``RoPE``'s ``reduction_mode="sum"``. A
+    token with one position on all axes rotates to the very bits of the plain rotary.
+
+    References:
+      https://arxiv.org/abs/2511.21631
+        Bai et al. 2025. Qwen3-VL Technical Report.
+
+    """
+
+    class Config(Fig["InterleavedFrequencies"]):
+        inner: Makeable[FrequencyTable] = field(
+            default_factory=HuggingFaceFrequencies.Config,
+        )
+        """The whole table."""
+
+        axis: int = 0
+        """Which of ``sections`` this table is for."""
+
+        sections: tuple[int, ...] = (24, 20, 20)
+        """Channel pairs of each axis. The first axis keeps what the turns leave over."""
+
+    def __init__(self, config: Config) -> None:
+        self.inner = config.inner.make()
+        self.axis = config.axis
+        self.sections = config.sections
+
+    def __call__(self, *, channels: int, device: torch.device) -> tuple[Tensor, float]:
+        """Build ``inner``, then zero the channels of every other axis."""
+        inv_freq, mscale = self.inner(channels=channels, device=device)
+        if sum(self.sections) != len(inv_freq):
+            raise ValueError(
+                f"sections={self.sections} sum to {sum(self.sections)}, but the table "
+                f"has {len(inv_freq)} channels.",
+            )
+        axes = len(self.sections)
+        owner = torch.zeros_like(inv_freq)
+        for axis, count in enumerate(self.sections):
+            owner[axis : axes * count : axes] = axis
+        return inv_freq * (owner == self.axis), mscale
+
+
 class YarnScaling:
     """YaRN (Yet another RoPE extensioN) frequency scaling.
 
