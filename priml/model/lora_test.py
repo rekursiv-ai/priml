@@ -226,6 +226,13 @@ def test_lora_linear_defaults_to_one_segment_over_the_whole_output() -> None:
     built = config.make()
     assert built.weight.shape == (CHANNELS_IN, CHANNELS_IN)
     assert built.scaling == config.alpha
+    assert (built.in_features, built.out_features) == (CHANNELS_IN, CHANNELS_IN)
+    # One part is an ensemble too: the output keeps the axis it was asked for.
+    config.num_ensemble = 1
+    config.rank = 0
+    built = config.make()
+    assert built.weight.shape == (1, CHANNELS_IN, CHANNELS_IN)
+    assert built.scaling == 0
 
 
 @pytest.mark.parametrize(
@@ -395,6 +402,33 @@ def test_a_base_is_cast_around_its_adapters(device: str) -> None:
         assert adapter.lora_A is factor
         assert factor.dtype == torch.float32
         assert device == "meta" or torch.equal(factor, value)
+
+
+def test_an_update_can_be_computed_in_bfloat16_over_float32_factors() -> None:
+    config = _config()
+    config.dtype = config.dtype_autocast = torch.bfloat16
+    layer = config.make()
+    _randomize_b(layer)
+    x = torch.randn(5, 6, CHANNELS_IN, dtype=torch.bfloat16)
+    out = layer(x)
+    outputs: list[torch.Tensor] = []
+    for weight, adapter in zip(
+        layer.weight.split(SEGMENTS),
+        layer.adapters,
+        strict=True,
+    ):
+        low = x @ adapter.lora_A.to(torch.bfloat16).T
+        update = low @ adapter.lora_B.to(torch.bfloat16).T
+        outputs.append(x @ weight.T + update * (ALPHA / RANK))
+    assert out.dtype == torch.bfloat16
+    assert torch.equal(out, torch.cat(outputs, dim=-1))
+    out.sum().backward()
+    for adapter in layer.adapters:
+        for factor in (adapter.lora_A, adapter.lora_B):
+            assert factor.dtype == torch.float32
+            assert factor.grad is not None
+            assert factor.grad.dtype == torch.float32
+            assert factor.grad.any()
 
 
 def _config() -> LoraLinear.Config:

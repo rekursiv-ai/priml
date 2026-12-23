@@ -601,6 +601,31 @@ def test_layer_activation_checkpointing_counts_only_leaves() -> None:
     assert isinstance(module[1], CheckpointWrapper)
 
 
+@pytest.mark.parametrize(
+    ("fraction", "checkpointed"),
+    [
+        (0.25, [3, 7]),
+        (1 / 3, [2, 5]),
+        (0.5, [1, 3, 5, 7]),
+        (0.75, [1, 2, 3, 5, 6, 7]),
+        (1.0, [0, 1, 2, 3, 4, 5, 6, 7]),
+    ],
+)
+def test_a_fraction_of_the_blocks_is_checkpointed_evenly(
+    fraction: float,
+    checkpointed: list[int],
+) -> None:
+    module = TransformerModel(num_blocks=8)
+    SelectiveActivationCheckpointing.Config(
+        module_types=(BlockModule,),
+        checkpoint_fraction=fraction,
+    ).make()(module)
+    wrapped = [isinstance(block, CheckpointWrapper) for block in module.blocks]
+    assert [index for index, is_wrapped in enumerate(wrapped) if is_wrapped] == (
+        checkpointed
+    )
+
+
 def test_selective_activation_checkpointing_zero_fraction_wraps_nothing() -> None:
     module = TransformerModel(num_blocks=2)
     SelectiveActivationCheckpointing.Config(

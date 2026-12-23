@@ -50,12 +50,14 @@ class LoraAdapter(nn.Module):
         channels_out: int,
         rank: int,
         dropout: float,
+        dtype_autocast: torch.dtype | None = None,
     ) -> None:
         """Allocate the factors; ``reset_parameters`` draws them."""
         super().__init__()
         self.lora_A = nn.Parameter(torch.empty(rank, channels_in))
         self.lora_B = nn.Parameter(torch.empty(channels_out, rank))
         self.dropout = dropout
+        self.dtype_autocast = dtype_autocast
 
     def reset_parameters(self) -> None:
         """Draw the factors as PEFT does: A Kaiming-uniform, B zero."""
@@ -64,12 +66,14 @@ class LoraAdapter(nn.Module):
 
     @override
     def forward(self, x: Tensor) -> Tensor:
-        """Return the update of ``x``, in the factors' dtype."""
-        x = x.to(self.lora_A.dtype)
+        """Return the update of ``x``, in ``dtype_autocast`` or the factors' dtype."""
+        dtype = self.dtype_autocast or self.lora_A.dtype
+        x = x.to(dtype)
         # PEFT builds no dropout at zero, so a zero rate draws nothing either.
         if self.dropout:
             x = functional.dropout(x, self.dropout, training=self.training)
-        return functional.linear(functional.linear(x, self.lora_A), self.lora_B)
+        low = functional.linear(x, self.lora_A.to(dtype))
+        return functional.linear(low, self.lora_B.to(dtype))
 
 
 class FrozenFactors(nn.Module):
@@ -196,6 +200,10 @@ class LoraLinear(nn.Module):
         dtype: torch.dtype | None = None
         """Weight dtype; the adapters keep the default, as PEFT keeps them float32."""
 
+        dtype_autocast: torch.dtype | None = None
+        """Dtype the trained update is computed in; None is the factors' own, as PEFT
+        does. The factors and their gradients stay float32 at any."""
+
         init_weight: InitFn = kaiming_uniform
         """Weight initialization; the adapters always start as PEFT's do."""
 
@@ -256,6 +264,7 @@ class LoraLinear(nn.Module):
                 channels_out=width,
                 rank=config.rank,
                 dropout=config.dropout,
+                dtype_autocast=config.dtype_autocast,
             )
             for width in (config.segments if config.rank else ())
         )
