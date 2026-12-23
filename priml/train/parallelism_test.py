@@ -39,6 +39,7 @@ from priml.train.parallelism import (
     _mesh_device,
     _module_mp_policy,
     _shard,
+    load_full_state,
     materialize_meta,
 )
 
@@ -570,6 +571,34 @@ class _BufferOnly(nn.Module):
         stat = self._buffers["stat"]
         assert isinstance(stat, Tensor)
         stat.fill_(1.0)
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_whole_tensors_load_into_local_and_sharded_models(
+    tmp_path: Path,
+    *,
+    sharded: bool,
+) -> None:
+    state = _TwoLinear().state_dict()
+    model = _TwoLinear()
+    with single_rank_group(tmp_path):
+        if sharded:
+            _shard(
+                model,
+                mesh=init_device_mesh("cpu", (1,)),
+                mp_policy=None,
+                reshard_after_forward=True,
+            )
+        load_full_state(model, dict(state))
+        for name, value in model.state_dict().items():
+            assert isinstance(value, DTensor) is sharded
+            whole = value.full_tensor() if isinstance(value, DTensor) else value
+            assert torch.equal(whole, state[name])
+        partial = dict(list(state.items())[1:])
+        with pytest.raises(RuntimeError, match=r"Missing key.*fc1\.weight"):
+            load_full_state(model, partial)
+        with pytest.raises(RuntimeError, match=r"Unexpected key.*fc3"):
+            load_full_state(model, {**state, "fc3": torch.zeros(2)})
 
 
 def test_no_parallel_materializes_meta_buffer_only_model() -> None:
