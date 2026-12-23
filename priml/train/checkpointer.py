@@ -97,6 +97,10 @@ class _Checkpoint:
     complete once its ``.metadata`` marker is present."""
 
 
+class UnlikeResumeError(RuntimeError):
+    """Ranks that are to train together found other checkpoints to resume from."""
+
+
 class StateDictStorer(Protocol):
     """The byte-I/O seam: write, read, and judge completeness at a path.
 
@@ -883,17 +887,20 @@ class Checkpointer:
         """Restore the checkpoint selected by ``resume_step``; return its step."""
         if self.resume_step >= 0:
             chosen = next((c for c in inventory if c.step == self.resume_step), None)
-            if chosen is None:
-                raise RuntimeError(
-                    f"resume_step={self.resume_step} requested but not found in "
-                    f"{self.checkpoint_dir} (available={[c.step for c in inventory]}). "
-                    "Verify the checkpoint location and step.",
-                )
         else:
-            try:
-                chosen = inventory[self.resume_step]
-            except IndexError:
+            chosen = inventory[-1] if inventory else None
+        _require_one_resume(
+            None if chosen is None else chosen.step,
+            directory=self.checkpoint_dir,
+        )
+        if chosen is None:
+            if self.resume_step < 0:
                 return None
+            raise RuntimeError(
+                f"resume_step={self.resume_step} requested but not found in "
+                f"{self.checkpoint_dir} (available={[c.step for c in inventory]}). "
+                "Verify the checkpoint location and step.",
+            )
         # A warning, not info: the directory, not the launch, decides what this run
         # is, and a relaunch under a used name silently continues the old run.
         logger.warning(
@@ -1221,6 +1228,21 @@ def _agreed_across_ranks(verdict: bool) -> bool:
     shared = [verdict]
     dist.broadcast_object_list(shared, src=0)
     return shared[0]
+
+
+# Rank 0 writes a plain checkpoint to its own machine's disk. Without a shared disk the
+# ranks of another machine find none, and would start at step 0 beside those that resumed.
+def _require_one_resume(step: int | None, *, directory: Path) -> None:
+    """Raise on every rank unless all would resume from one ``step``; collective."""
+    if not dist.is_initialized():
+        return
+    steps: list[int | None] = [None] * dist.get_world_size()
+    dist.all_gather_object(steps, step)
+    if len({*steps}) > 1:
+        raise UnlikeResumeError(
+            f"Ranks would resume from different steps of {directory}: {steps}, by "
+            "rank; None starts fresh. Copy the checkpoint to every machine's disk.",
+        )
 
 
 def _write_plain_checkpoint(path: Path, state_dict: StateDict) -> None:

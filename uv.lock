@@ -466,7 +466,7 @@ wheels = [
 
 [[package]]
 name = "codedoctor"
-version = "0.1.20.dev3+g30de3dea9"
+version = "0.1.20"
 source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#30de3dea96a95571352ad7f7525c8569e6ae786d" }
 dependencies = [
     { name = "pyyaml" },
@@ -3616,7 +3616,7 @@ wheels = [
 
 [[package]]
 name = "rekursiv-ai-typings"
-version = "0.1.33.dev5+g07237ad26"
+version = "0.1.33"
 source = { git = "https://github.com/rekursiv-ai/typings?branch=main#07237ad269c25b977ed23ff29c5c6e25a6c0fda9" }
 
 [[package]]
@@ -4923,7 +4923,7 @@ wheels = [
 
 [[package]]
 name = "wesearch"
-version = "0.1.22"
+version = "0.1.23"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "beautifulsoup4" },
@@ -4939,9 +4939,9 @@ dependencies = [
     { name = "zendriver" },
     { name = "zstandard" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/95/8f/532f314dbd05096821e4b6614272f79bc409c5732294abbad8deca1be8f5/wesearch-0.1.22.tar.gz", hash = "sha256:40d46099fe06504cb80df4e741cc210e2af29a0b71479fe8d4aed969029dd014", size = 654969, upload-time = "2026-12-06T02:44:11.542Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a6/bf/8a627048fbbaf2196247dee899e934d1ee6112db9185234795d38d779f11/wesearch-0.1.23.tar.gz", hash = "sha256:313620fdeba383cbddae3059a73fbb05b355632f2058ac175ab3d18d3982b181", size = 834013, upload-time = "2026-12-23T03:00:13.819Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8b/ea/8a5e699ffc62f2bcbde4acb576b5db103f3364742502ad1675ba66fd2d09/wesearch-0.1.22-py3-none-any.whl", hash = "sha256:f518ba85251ef63ba1043309db23ba209da098a814712be94abcd00f8744cd76", size = 198461, upload-time = "2026-12-06T02:44:10.311Z" },
+    { url = "https://files.pythonhosted.org/packages/5c/46/2802d110f4e0056778871aa4a73baae5012c42a858ecd53ebb591b65168a/wesearch-0.1.23-py3-none-any.whl", hash = "sha256:51606ef589ce2ebcb918910dd7a2456d98dade1f05981d933bc7e5bff587486a", size = 282314, upload-time = "2026-12-23T03:00:12.09Z" },
 ]
 
 [[package]]
