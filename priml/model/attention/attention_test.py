@@ -517,6 +517,47 @@ def test_self_attention_norm_qk_channels_inferred_from_channels_head():
     assert out.shape == (2, 8, 64)
 
 
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("supplied", ["nothing", "positions", "factors"])
+def test_a_caller_may_run_the_kernel_itself(supplied: str, *, split: bool) -> None:
+    config = Attention.Config(channels_in=12, num_heads=3, num_heads_kv=1)
+    config.split_qkv_projection = split
+    config.norm_out = RMSNorm.Config()
+    config.rope = RoPE.Config(channels_head=4)
+    attention = config.make()
+    assert attention.rope is not None
+    x = torch.randn(2, 5, 12)
+    positions = torch.arange(5) * 3 + 2 if supplied == "positions" else None
+    factors = attention.rope(torch.arange(5) * 7) if supplied == "factors" else None
+    heads = attention.heads(x, positions=positions, cos_sin=factors)
+    out = attention.joined(attention.attn_kernel(*heads))
+    assert torch.equal(out, attention(x, positions=positions, cos_sin=factors))
+    assert torch.equal(out, attention(x)) == (supplied == "nothing")
+
+
+def test_a_caller_that_runs_the_kernel_can_cache() -> None:
+    config = Attention.Config(channels_in=12, num_heads=3)
+    config.depth_index = ((1, 2),)
+    config.rope = RoPE.Config(channels_head=4)
+    attention = config.make()
+    x = torch.randn(2, 7, 12)
+    caches = [
+        {attention.depth_index: attention.alloc_kv_cache(batch=2, max_seq=7)}
+        for _ in range(2)
+    ]
+    for start, end in ((0, 5), (5, 7)):
+        positions = torch.arange(start, end)
+        q, k, v = attention.heads(x[:, start:end], positions=positions)
+        same = attention.stored(k, v, cache=None)
+        assert same[0] is k
+        assert same[1] is v
+        k, v = attention.stored(k, v, cache=caches[0])
+        assert k.shape == v.shape == (2, end, 3, 4)
+        out = attention.joined(attention.attn_kernel(q, k, v))
+        expected = attention(x[:, start:end], positions=positions, cache=caches[1])
+        assert torch.equal(out, expected)
+
+
 def test_self_attention_norm_out_channels_inferred_from_inner_width():
     """An unset norm_out width resolves to num_heads * channels_head.
 

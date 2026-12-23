@@ -15,6 +15,7 @@ import re
 import sys
 
 from torch import Tensor, nn
+from torch.nn import functional
 from torch.utils.flop_counter import FlopCounterMode, sdpa_backward_flop_count
 
 import pytest
@@ -303,6 +304,35 @@ def test_dense_windows_and_gradients_reach_fa4(
     ]
 
 
+def test_unmasked_attention_reaches_fa4_without_a_window(
+    fake_flash4: _FakeInterface,
+) -> None:
+    q = torch.randn(2, 5, 3, 8, requires_grad=True)
+    k, v = (torch.randn(2, 4, 3, 8, requires_grad=True) for _ in range(2))
+    out = flash.unmasked_attention(q, k, v)
+    read = 2 * k.sum(1, keepdim=True) + 3 * v.sum(1, keepdim=True)
+    torch.testing.assert_close(out, q + read)
+    gradients = torch.autograd.grad(out.sum(), (q, k, v))
+    for tensor, got, scale in zip((q, k, v), gradients, (1, 10, 15), strict=True):
+        torch.testing.assert_close(got, torch.full_like(tensor, scale))
+    assert fake_flash4.causal == [False, False]
+    assert fake_flash4.windows == [(None, None), (None, None)]
+    assert fake_flash4.scales == [None, None]
+
+
+@pytest.mark.usefixtures("fake_flash4")
+def test_unmasked_attention_counts_every_key() -> None:
+    q = torch.randn(2, 5, 3, 4, requires_grad=True)
+    k, v = (torch.randn(2, 7, 3, 4, requires_grad=True) for _ in range(2))
+    with FlopCounterMode(display=False) as counter:
+        out = flash.unmasked_attention(q, k, v)
+    rows = 2 * 5 * 3
+    assert counter.get_total_flops() == 2 * rows * 7 * (4 + 4)
+    with FlopCounterMode(display=False) as counter:
+        out.sum().backward()
+    assert counter.get_total_flops() == 2 * rows * 7 * (3 * 4 + 2 * 4)
+
+
 def test_an_fa4_returning_no_lse_is_refused(
     fake_flash4: _FakeInterface,
     monkeypatch: pytest.MonkeyPatch,
@@ -371,7 +401,7 @@ def test_the_paged_forward_fake_declares_a_contiguous_output() -> None:
 def test_the_dense_forward_fake_declares_a_contiguous_output() -> None:
     # Head-major storage seen through the kernel's [B, S, H, D] layout.
     q = torch.empty(2, 3, 5, 4).transpose(1, 2)
-    out, lse = _flash4_forward_fake(q, q, q, None, 0, -1, None)
+    out, lse = _flash4_forward_fake(q, q, q, None, 0, -1, None, True)
     assert out.is_contiguous()
     assert out.shape == q.shape
     assert lse.shape == (2, 3, 5)
@@ -401,8 +431,8 @@ def test_the_backward_owns_the_contiguous_layout_its_fake_declares(
     monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", backend)
     monkeypatch.setattr(torch.cuda, "get_device_capability", _sm90)
     flash._interface.cache_clear()
-    actual = _flash4_backward(saved, gradient, 0, -1, None)
-    declared = _flash4_backward_fake(saved, gradient, 0, -1, None)
+    actual = _flash4_backward(saved, gradient, 0, -1, None, True)
+    declared = _flash4_backward_fake(saved, gradient, 0, -1, None, True)
     flash._interface.cache_clear()
     for result, fake, reference in zip(
         actual,
@@ -646,6 +676,34 @@ def test_cuda_dense_with_grouped_heads_matches_sdpa(window: int) -> None:
             window=window,
         ),
         rounded=_output_and_grads(_grouped_sdpa, inputs, cotangent, window=window),
+    )
+
+
+@FA4_WARNINGS
+@pytest.mark.gpu_flash_attention
+@pytest.mark.gpu_torch_cuda
+def test_cuda_unmasked_attention_matches_sdpa() -> None:
+    _cuda_interface()
+    torch.manual_seed(42)
+    q = torch.randn(3, 129, 2, 128, device="cuda", dtype=torch.bfloat16)
+    k, v = (
+        torch.randn(3, 200, 2, 128, device="cuda", dtype=torch.bfloat16)
+        for _ in range(2)
+    )
+
+    def every_key(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+        q, k, v = (x.transpose(1, 2) for x in (q, k, v))
+        return functional.scaled_dot_product_attention(q, k, v).transpose(1, 2)
+
+    inputs, cotangent = [q, k, v], torch.randn_like(q)
+    _assert_within_flash_attention_error(
+        _output_and_grads(flash.unmasked_attention, inputs, cotangent),
+        exact=_output_and_grads(
+            functools.partial(_in_float32, kernel=every_key),
+            inputs,
+            cotangent,
+        ),
+        rounded=_output_and_grads(every_key, inputs, cotangent),
     )
 
 
@@ -948,6 +1006,7 @@ class _FakeInterface(ModuleType):
         super().__init__("flash_attn.cute.interface")
         self.windows: list[tuple[int | None, int | None]] = []
         self.scales: list[float | None] = []
+        self.causal: list[bool] = []
         self.paged: list[int] = []
 
     def flash_attn_func(
@@ -963,10 +1022,13 @@ class _FakeInterface(ModuleType):
     ) -> tuple[Tensor, Tensor]:
         # FA4's CuTe DSL is opaque to Dynamo; only the custom op may call it.
         assert not torch.compiler.is_compiling()
-        assert causal
         assert return_lse
+        self.causal.append(causal)
         self.windows.append(window_size)
         self.scales.append(softmax_scale)
+        # Fewer or more keys than queries are read by their sum.
+        same = k.shape[1] == q.shape[1]
+        k, v = (x if same else x.sum(1, keepdim=True) for x in (k, v))
         return q + 2 * k + 3 * v, torch.zeros(q.shape[0], q.shape[2], q.shape[1])
 
     def flash_attn_varlen_func(
@@ -1030,20 +1092,24 @@ class _FakeInterface(ModuleType):
         softmax_scale: float | None,
         causal: bool,
         window_size_left: int | None,
-        window_size_right: int,
+        window_size_right: int | None,
         cu_seqlens_q: Tensor | None,
         cu_seqlens_k: Tensor | None,
         max_seqlen_q: int | None,
         max_seqlen_k: int | None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         assert not torch.compiler.is_compiling()
-        assert causal
+        assert causal or cu_seqlens_q is None
+        self.causal.append(causal)
         assert cu_seqlens_k is cu_seqlens_q
         assert max_seqlen_q == max_seqlen_k
         self.windows.append((window_size_left, window_size_right))
         self.scales.append(softmax_scale)
         if cu_seqlens_q is None:
-            return grad_out.clone(), 2 * grad_out, 3 * grad_out
+            read = grad_out
+            if k.shape[1] != q.shape[1]:
+                read = grad_out.sum(1, keepdim=True).expand_as(k)
+            return grad_out.clone(), 2 * read, 3 * read
         # A custom op's body runs below autograd, so the gradient is written out:
         # P from the saved lse, dS = P * (dO V^T - rowsum(dO * O)), then GQA sums.
         window = -1 if window_size_left is None else window_size_left

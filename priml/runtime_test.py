@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, TypedDict
 
 import os
 
+from torch.distributed.checkpoint.api import CheckpointException
+
 import pytest
 import torch
 
@@ -257,7 +259,13 @@ def test_explicit_timeout_rejects_preexisting_process_group(
     """Reject a timeout override for a process group PriML did not create."""
     record = _patch_distributed(monkeypatch, world_size=1, preinitialized=True)
 
-    with pytest.raises(RuntimeError, match="already initialized"):
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            r"^process_group_timeout_sec only applies when creating the process "
+            r"group; a process group is already initialized\.$"
+        ),
+    ):
         initialize_global_device_mesh(
             device=torch.device("cpu"),
             mesh_topology={"dp": 1, "pp": 1, "tp": 1},
@@ -481,6 +489,37 @@ def test_multiprocess_initialize_and_destroy_drive_the_global_mesh(
     assert not torch.distributed.is_initialized()
 
 
+@pytest.mark.parametrize(
+    ("ending", "calls"),
+    [
+        (RuntimeError(), "abort_calls"),
+        (CheckpointException("load", {}), "abort_calls"),
+        (KeyboardInterrupt(), "destroy_calls"),
+        (SystemExit(143), "destroy_calls"),
+    ],
+)
+def test_only_an_error_ends_the_process_group_without_its_peers(
+    monkeypatch: pytest.MonkeyPatch,
+    ending: BaseException,
+    calls: str,
+) -> None:
+    record = _patch_distributed(monkeypatch, world_size=2)
+    process = MultiProcess.Config(device="cpu", backend="gloo").make()
+    process.initialize()
+
+    def run() -> None:
+        try:
+            raise ending
+        finally:
+            process.destroy()
+
+    with pytest.raises(type(ending)):
+        run()
+    assert {k: v for k, v in record.items() if k.endswith("_calls")} == {calls: 1}
+    assert not runtime.runtime_initialized()
+    assert not torch.distributed.is_initialized()
+
+
 def test_destroy_without_an_initialized_runtime_is_a_no_op(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -667,6 +706,7 @@ class _DistributedRecord(TypedDict, total=False):
     mesh_shape: tuple[int, ...]
     mesh_dim_names: tuple[str, ...]
     destroy_calls: int
+    abort_calls: int
 
 
 def _patch_distributed(
@@ -697,6 +737,13 @@ def _patch_distributed(
             raise destroy_failure
         initialized = False
 
+    def fake_abort_process_group() -> None:
+        nonlocal initialized
+        record["abort_calls"] = record.get("abort_calls", 0) + 1
+        if destroy_failure is not None:
+            raise destroy_failure
+        initialized = False
+
     def fake_init_device_mesh(
         device_type: str,
         mesh_shape: tuple[int, ...],
@@ -720,6 +767,11 @@ def _patch_distributed(
         "destroy_process_group",
         fake_destroy_process_group,
     )
+    monkeypatch.setattr(
+        torch.distributed.distributed_c10d,
+        "_abort_process_group",
+        fake_abort_process_group,
+    )
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: world_size)
     monkeypatch.setattr(runtime, "init_device_mesh", fake_init_device_mesh)
     monkeypatch.setattr(runtime, "_runtime_initialized", False)
@@ -740,8 +792,8 @@ def test_world_size_failure_rolls_back_acquired_process_group(
             mesh_topology={"dp": 1, "pp": 1, "tp": 1},
         )
 
-    assert "destroy_calls" in record
-    assert record["destroy_calls"] == 1
+    assert "abort_calls" in record
+    assert record["abort_calls"] == 1
     assert not torch.distributed.is_initialized()
     assert runtime._runtime_initialized is False
     assert runtime._device_mesh is None
@@ -772,8 +824,8 @@ def test_mesh_construction_failure_rolls_back_acquired_process_group(
             mesh_topology={"dp": 1, "pp": 1, "tp": 1},
         )
 
-    assert "destroy_calls" in record
-    assert record["destroy_calls"] == 1
+    assert "abort_calls" in record
+    assert record["abort_calls"] == 1
     assert not torch.distributed.is_initialized()
     assert not runtime.runtime_initialized()
     assert runtime.global_device_mesh() is None
@@ -945,8 +997,8 @@ def test_rollback_failure_is_preserved_with_world_size_failure(
         ),
         "process group cleanup failed",
     }
-    assert "destroy_calls" in record
-    assert record["destroy_calls"] == 1
+    assert "abort_calls" in record
+    assert record["abort_calls"] == 1
     assert not runtime.runtime_initialized()
     assert runtime.global_device_mesh() is None
 
@@ -1165,8 +1217,8 @@ def test_failed_initialize_rolls_back_torch_globals_and_cuda_binding(
     assert not torch.are_deterministic_algorithms_enabled()
     assert torch.get_float32_matmul_precision() == precision
     assert bound == [torch.device("cuda", 3), 5]
-    assert "destroy_calls" in record
-    assert record["destroy_calls"] == 1
+    assert "abort_calls" in record
+    assert record["abort_calls"] == 1
     assert runtime._torch_globals_before is None
 
 

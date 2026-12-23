@@ -700,6 +700,25 @@ def test_a_module_checkpointed_from_the_host_is_recomputed() -> None:
     assert torch.equal(x.grad, x.detach() * 3 + x.detach() * 3)
 
 
+def test_inputs_are_kept_on_the_host_whatever_the_default_device() -> None:
+    made_inside: list[str] = []
+
+    def squared(x: Tensor) -> Tensor:
+        made_inside.append(torch.empty(1).device.type)
+        return x * x
+
+    x = torch.randn(4, 10, requires_grad=True)
+    # What torch.set_default_device enters; a meta tensor would lose the values.
+    with torch.device("meta"):
+        output = checkpoint_from_host(squared, x)
+        assert isinstance(output, torch.Tensor)
+        output.backward(torch.ones_like(x))
+    # The module itself still makes its tensors where the caller asked.
+    assert made_inside == ["meta", "meta"]
+    assert x.grad is not None
+    assert torch.equal(x.grad, x.detach() + x.detach())
+
+
 def test_selective_activation_checkpointing_zero_fraction_wraps_nothing() -> None:
     module = TransformerModel(num_blocks=2)
     SelectiveActivationCheckpointing.Config(

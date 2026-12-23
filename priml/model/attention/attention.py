@@ -473,16 +473,8 @@ class Attention(AttentionProjections):
                 self.project_queries(x),
                 *self.project_memory(memory),
             )
-        elif self.split_qkv_projection:
-            heads = self.split_qkv(x)
-        elif self.proj_qkv.weight.ndim == 2:
-            heads = self.proj_qkv(x).reshape(
-                *x.shape[:-1],
-                self.num_heads + 2 * self.num_heads_kv,
-                self.channels_head,
-            )
         else:
-            heads = self.proj_qkv(x)
+            heads = self._projected(x)
 
         q, k, v = self._prepare(self, heads, positions, cos_sin, kv_cache)
         out = self.attn_kernel(
@@ -498,10 +490,77 @@ class Attention(AttentionProjections):
             attn_mask=attn_mask,
             window=window,
             **kwargs,
-        ).flatten(-2)
+        )
+        return self.joined(out)
+
+    def heads(
+        self,
+        x: Tensor,
+        *,
+        positions: Tensor | None = None,
+        cos_sin: tuple[Tensor, Tensor] | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Return what the kernel of an uncached self-attention reads.
+
+        With :meth:`joined`, for a block that runs the kernel itself; with :meth:`stored`
+        between them for one that caches, which must state ``positions`` or ``cos_sin``.
+
+        Args:
+          x: Tokens ``[..., S, channels_in]``.
+          positions: As :meth:`forward` takes them.
+          cos_sin: As :meth:`forward` takes them.
+
+        Returns:
+          q: Rotated queries ``[..., S, num_heads, channels_head]``.
+          k: Rotated keys ``[..., S, num_heads_kv, channels_head]``.
+          v: Values, shaped like ``k``.
+
+        """
+        return self._prepare(self, self._projected(x), positions, cos_sin, None)
+
+    def stored(
+        self,
+        k: Tensor,
+        v: Tensor,
+        *,
+        cache: LayerCache | None,
+    ) -> tuple[Tensor, Tensor]:
+        """Append what :meth:`heads` returned to this attention's cache.
+
+        Args:
+          k: Rotated keys ``[..., S, num_heads_kv, channels_head]``.
+          v: Values, shaped like ``k``.
+          cache: The stack's cache; None stores nothing.
+
+        Returns:
+          k: Every key the cache now holds, or the ones given without a cache.
+          v: Their values.
+
+        """
+        if cache is None:
+            return k, v
+        state = cache[self.depth_index]
+        assert isinstance(state, KeyValueStore)
+        return _stored(state, k, v)
+
+    def joined(self, out: Tensor) -> Tensor:
+        """Project the kernel's output ``[..., S, num_heads, channels_head]`` back."""
+        out = out.flatten(-2)
         if self.norm_out is not None:
             out = self.norm_out(out)
         return self.proj_out(out)
+
+    def _projected(self, x: Tensor) -> Tensor | tuple[Tensor, Tensor, Tensor]:
+        """Project self-attention's queries, keys and values, split or fused."""
+        if self.split_qkv_projection:
+            return self.split_qkv(x)
+        if self.proj_qkv.weight.ndim == 2:
+            return self.proj_qkv(x).reshape(
+                *x.shape[:-1],
+                self.num_heads + 2 * self.num_heads_kv,
+                self.channels_head,
+            )
+        return self.proj_qkv(x)
 
     def project_queries(self, x: Tensor) -> Tensor:
         """Project queries through the first ``num_heads`` heads of ``proj_qkv``.
@@ -596,12 +655,15 @@ def _prepare(
             positions = torch.arange(offset, offset + length, device=q.device)
         cos, sin = attn.rope(positions)
         q, k = attn.rotate(q, k, cos, sin)
-    # The cache stores [..., H, S, D]; the kernels take [..., S, H, D]. The kernel
-    # groups key heads and aligns causality and ``window`` to the end of the keys,
-    # so a cached chunk needs nothing built here.
     if kv_cache is not None:
-        k, v = (
-            t.movedim(-3, -2)
-            for t in kv_cache.update(k.movedim(-3, -2), v.movedim(-3, -2))
-        )
+        k, v = _stored(kv_cache, k, v)
     return q, k, v
+
+
+# The cache stores [..., H, S, D]; the kernels take [..., S, H, D]. The kernel
+# groups key heads and aligns causality and ``window`` to the end of the keys,
+# so a cached chunk needs nothing built here.
+def _stored(kv_cache: KeyValueStore, k: Tensor, v: Tensor) -> tuple[Tensor, Tensor]:
+    """Append keys and values to the cache; return all it holds."""
+    k, v = kv_cache.update(k.movedim(-3, -2), v.movedim(-3, -2))
+    return k.movedim(-3, -2), v.movedim(-3, -2)

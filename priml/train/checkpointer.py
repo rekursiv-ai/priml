@@ -24,7 +24,7 @@ checkpoint describes.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -33,6 +33,7 @@ from pathlib import Path
 from string import Formatter
 from typing import TYPE_CHECKING, Literal, Protocol, Self, cast, override
 
+import contextlib
 import logging
 import math
 import os
@@ -76,7 +77,7 @@ from treekle import from_plain, json_dumps, json_loads
 
 from priml.custom_types import HasNormalizedWorkingDirPattern
 from priml.paths import resolve_working_dir, validated_output_path
-from priml.runtime import is_rank_zero
+from priml.runtime import error_propagating, is_rank_zero
 from priml.train.custom_types import CheckpointerProtocol
 
 
@@ -241,7 +242,8 @@ class SyncLocalStateDictStorer:
         start = time.perf_counter()
         if _has_dtensor(state_dict):
             _invalidate_distributed_checkpoint(path)
-            state_dict_saver.save(state_dict, checkpoint_id=str(path))
+            with _named_in_errors(path):
+                state_dict_saver.save(state_dict, checkpoint_id=str(path))
             if dist.is_initialized():
                 dist.barrier()
             if is_rank_zero():
@@ -264,7 +266,7 @@ class SyncLocalStateDictStorer:
             if dist.is_initialized():
                 dist.broadcast_object_list(error, src=0)
             if error[0] is not None:
-                raise OSError(f"Checkpoint write failed: {error[0]}")
+                raise OSError(f"Checkpoint write to {path} failed: {error[0]}")
             if dist.is_initialized():
                 dist.barrier()
             if is_rank_zero():
@@ -327,6 +329,8 @@ class AsyncLocalStateDictStorer:
     - ``after_write`` (retention) runs at the join, *after* the write is durable,
       on the main thread in lockstep -- so prune sees its own write complete (no
       trailing) and never deletes files from a background thread.
+    - A join as an error propagates on this rank enters no collective, since the other
+      ranks may never reach it. It still lets the write in flight land.
 
     Same DCP on-disk format as ``SyncLocalStateDictStorer`` -- loads still reshard across a
     world-size change. ``flush`` must be reached once after the final save (the
@@ -422,10 +426,11 @@ class AsyncLocalStateDictStorer:
             path, self._pending_path = self._pending_path, None
             after_write, self._after_write = self._after_write, lambda: None
             try:
-                pending.result()
+                with _named_in_errors(path):
+                    pending.result()
             except (RuntimeError, ValueError, TypeError, OSError, LookupError) as exc:
                 error = exc
-            _raise_write_error(error)
+            _raise_write_error(error, path=path)
             # Telemetry at completion: the async write is durable only now, so
             # duration (dispatch -> join) and on-disk size are measured here, to
             # match the synchronous backend's save logging as closely as async
@@ -441,8 +446,8 @@ class AsyncLocalStateDictStorer:
                 after_write()
             except (RuntimeError, ValueError, TypeError, OSError, LookupError) as exc:
                 error = exc
-            _raise_write_error(error)
-        if dist.is_initialized():
+            _raise_write_error(error, path=path)
+        if dist.is_initialized() and not error_propagating():
             dist.barrier()
 
 
@@ -1256,25 +1261,34 @@ def _write_plain_checkpoint(path: Path, state_dict: StateDict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_suffix(path.suffix + ".tmp")
     try:
-        try:
-            with temp_path.open("wb") as stream:
-                torch.save(state_dict, stream)
-                stream.flush()
-                os.fsync(stream.fileno())
-        except OSError as error:
-            error.add_note(f"The checkpoint was {path}.")
-            raise
+        with _named_in_errors(path), temp_path.open("wb") as stream:
+            torch.save(state_dict, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
         temp_path.rename(path)
     finally:
         if temp_path.exists():
             temp_path.unlink()
 
 
-def _raise_write_error(error: Exception | None) -> None:
-    if dist.is_initialized():
+# A full disk is reported without the file. ``BaseException`` since torch's
+# ``CheckpointException`` is no ``Exception``.
+@contextlib.contextmanager
+def _named_in_errors(path: Path | None) -> Generator[None]:
+    """Note the checkpoint on an error of its write."""
+    try:
+        yield
+    except BaseException as error:
+        error.add_note(f"The checkpoint was {path}.")
+        raise
+
+
+def _raise_write_error(error: Exception | None, *, path: Path | None) -> None:
+    """Raise a rank's error on every rank, or, as another propagates, on its own."""
+    if dist.is_initialized() and not error_propagating():
         errors: list[str | None] = [None] * dist.get_world_size()
         dist.all_gather_object(errors, None if error is None else str(error))
         if any(message is not None for message in errors):
-            raise OSError(f"Checkpoint write failed: {errors}") from error
+            raise OSError(f"Checkpoint write to {path} failed: {errors}") from error
     elif error is not None:
         raise error
