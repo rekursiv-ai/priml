@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from torch.nn import functional
 
@@ -11,9 +11,13 @@ import torch
 
 from priml.model.attention.attention import Attention
 from priml.model.linear import EnsembleLinear
-from priml.model.lora import LoraLinear, cast_base
+from priml.model.lora import FrozenLora, LoraLinear, cast_base
 from priml.model.swiglu import SwiGLU
 from priml.testing.golden import assert_pprint_golden
+
+
+if TYPE_CHECKING:
+    from priml.model.custom_types import DepthIndex
 
 
 CHANNELS_IN: Final = 7
@@ -155,6 +159,16 @@ def test_lora_linear_reset_parameters_redraws_every_parameter() -> None:
         assert torch.equal(value, expected), name
 
 
+def test_lora_linear_draws_its_weight_for_its_depth() -> None:
+    def by_depth(weight: torch.Tensor, *, depth_index: DepthIndex = ()) -> None:
+        weight.fill_(sum(index * count for index, count in depth_index))
+
+    config = _config()
+    config.depth_index = ((3, 4), (1, 2))
+    config.init_weight = by_depth
+    assert torch.equal(config.make().weight, torch.full((8, CHANNELS_IN), 14.0))
+
+
 def test_lora_linear_merged_weight_folds_every_adapter_in() -> None:
     layer = _layer()
     delta = torch.cat([adapter.lora_B @ adapter.lora_A for adapter in layer.adapters])
@@ -217,7 +231,7 @@ def test_lora_linear_defaults_to_one_segment_over_the_whole_output() -> None:
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
-        ("rank", 0, "rank must be positive"),
+        ("rank", -1, "rank must not be negative"),
         ("dropout", 1.0, "dropout must be in"),
         ("dropout", -0.1, "dropout must be in"),
         ("dropout", float("nan"), "dropout must be in"),
@@ -235,6 +249,66 @@ def test_lora_linear_refuses_an_invalid_config(
     setattr(config, field, value)
     with pytest.raises(ValueError, match=message):
         config.make()
+
+
+@pytest.mark.parametrize("trained", [True, False])
+def test_frozen_updates_come_before_the_trained_one_and_round_once(
+    *,
+    trained: bool,
+) -> None:
+    config = _config()
+    config.dtype = torch.bfloat16
+    if not trained:
+        config.rank = 0
+    config.frozen = [FrozenLora.Config(rank=4, alpha=1.0), FrozenLora.Config(rank=6)]
+    layer = config.make()
+    _randomize_b(layer)
+    with torch.no_grad():
+        for update in layer.frozen:
+            for factor in update.parameters():
+                factor.normal_()
+    assert len(layer.adapters) == (len(SEGMENTS) if trained else 0)
+    x = torch.randn(5, 6, CHANNELS_IN, dtype=torch.bfloat16)
+    expected: list[torch.Tensor] = []
+    for index, weight in enumerate(layer.weight.split(list(SEGMENTS))):
+        total = functional.linear(x, weight)
+        for update, scale in zip(layer.frozen, (1.0 / 4, 8.0 / 6), strict=True):
+            factors = update.factors[index]
+            low = functional.linear(x.float(), factors.frozen_A)
+            total = total + functional.linear(low, factors.frozen_B) * scale
+        if trained:
+            adapter = layer.adapters[index]
+            low = functional.linear(x.float(), adapter.lora_A)
+            total = total + functional.linear(low, adapter.lora_B) * (ALPHA / RANK)
+        expected.append(total.bfloat16())
+    assert torch.equal(layer(x), torch.cat(expected, dim=-1))
+    x = torch.eye(CHANNELS_IN)
+    torch.testing.assert_close(
+        layer.float()(x).mT,
+        layer.merged_weight(),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+
+def test_frozen_updates_start_at_nothing_and_are_not_trained() -> None:
+    config = _config()
+    config.frozen = [FrozenLora.Config(rank=4)]
+    layer = config.make()
+    plain = _config().make()
+    plain.load_state_dict(
+        {n: v for n, v in layer.state_dict().items() if "frozen" not in n},
+    )
+    x = torch.randn(5, 6, CHANNELS_IN)
+    assert torch.equal(layer(x), plain(x))
+    layer(x).sum().backward()
+    for name, parameter in layer.named_parameters():
+        assert (parameter.grad is None) == ("frozen" in name), name
+    assert not any("lora_" in n for n, _ in layer.frozen.named_parameters())
+    cast_base(layer, torch.bfloat16)
+    assert {p.dtype for p in layer.frozen.parameters()} == {torch.float32}
+    with pytest.raises(ValueError, match="rank must be positive"):
+        FrozenLora.Config(rank=0, channels_in=CHANNELS_IN).make()
 
 
 def test_lora_linear_fills_the_fused_projection_slots() -> None:
