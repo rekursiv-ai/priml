@@ -186,8 +186,9 @@ def _local(tensor: Tensor) -> Tensor:
 
 
 def _hash(parameter: Tensor) -> Tensor:
-    """Return a scalar that changes with any bit of this rank's part."""
-    return torch.hash_tensor(_local(parameter).detach())
+    """Return a scalar that changes with any bit of this rank's part, on the host."""
+    # A run may put a frozen parameter on another device before the verdict.
+    return torch.hash_tensor(_local(parameter).detach()).cpu()
 
 
 def _sample(parameter: Tensor) -> Tensor:

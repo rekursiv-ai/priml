@@ -9,6 +9,7 @@ import re
 
 from configgle import PartialConfig
 from torch import nn
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.distributed._composable.fsdp import fully_shard
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
@@ -179,6 +180,27 @@ def test_a_frozen_weight_that_moves_stops_the_run() -> None:
         model.weight[1, 2] += 1
     with pytest.raises(RuntimeError, match=r"1 .* moved though frozen, e\.g\. weight"):
         _update(model, optimizer)
+
+
+def test_a_frozen_weight_may_move_to_another_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    compared: list[tuple[str, str]] = []
+
+    def equal(a: torch.Tensor, b: torch.Tensor) -> bool:
+        compared.append((a.device.type, b.device.type))
+        return True
+
+    # Tensors without values may claim a GPU where there is none.
+    with FakeTensorMode():
+        model = nn.Linear(3, 4, device="cuda")
+        optimizer = torch.optim.SGD(model.parameters())
+        watch = FirstUpdates(model, optimizer, updates=1)
+        # A fake one cannot be moved in its place, so others stand for the moved.
+        watch.parameters = dict(nn.Linear(3, 4).named_parameters())
+        monkeypatch.setattr(torch, "equal", equal)
+        assert watch._faults(set()) == {}
+    assert compared == [("cpu", "cpu")] * 2
 
 
 def test_a_sharded_model_is_watched_through_its_own_shards(tmp_path: Path) -> None:
