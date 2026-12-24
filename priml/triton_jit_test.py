@@ -14,7 +14,13 @@ import threading
 import pytest
 import torch
 
-from priml.triton_jit import _Launch, jit_kernel, registered_once, require_power_of_two
+from priml.triton_jit import (
+    _Launch,
+    _on_tensors_device,
+    jit_kernel,
+    registered_once,
+    require_power_of_two,
+)
 
 
 if TYPE_CHECKING:
@@ -94,6 +100,9 @@ def test_a_kernel_runs_on_its_tensors_device_not_the_current_one() -> None:
 
 def test_a_kernel_indexed_by_its_grid_makes_a_launch_of_it() -> None:
     pytest.importorskip("triton")
+    # Another file's test may have made the class in this process already, and the
+    # coverage floor counts this file's tests alone.
+    _on_tensors_device.cache_clear()
     kernel = jit_kernel(_twice_triton)
     launch = kernel[(2, 3)]
     assert isinstance(launch, _Launch)
