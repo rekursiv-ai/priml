@@ -1374,6 +1374,13 @@ def test_materialize_meta_initializes_gated_delta_net_raw_params() -> None:
     assert (gdn.A_log <= math.log(16.0) + 1e-4).all()
 
 
+def test_a_model_may_be_placed_where_it_has_no_values() -> None:
+    with torch.device("meta"):
+        model = SimpleModel()
+    placed = NoParallel.Config(device="meta").make()(model)
+    assert all(parameter.is_meta for parameter in placed.parameters())
+
+
 def test_materialize_meta_raises_on_uninitialized_param() -> None:
     """A param-bearing module whose params are never reset must fail loudly.
 
