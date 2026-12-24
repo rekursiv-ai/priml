@@ -11,9 +11,12 @@ returns. They prove nothing about their code.
 from __future__ import annotations
 
 from functools import partial
+from types import ModuleType
 from typing import TYPE_CHECKING, Final, TypedDict, cast
 
 import ast
+import contextlib
+import importlib
 import json
 import sys
 import traceback
@@ -32,10 +35,11 @@ from priml.baselines.babilong.scripts.babilong_reference import (
     PinnedShuffle,
     pinned_value,
 )
+from priml.testing.imports import import_isolation
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator, Iterator
     from pathlib import Path
     from types import FrameType
 
@@ -297,9 +301,9 @@ def read_csv(path):
 """Fake ``datasets``, ``transformers``, ``nltk``, and ``pandas``: what theirs calls."""
 
 
-@pytest.fixture
-def clone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """Write the fake checkout and fake libraries; drop their modules afterwards."""
+@contextlib.contextmanager
+def _fake_checkout(tmp_path: Path) -> Generator[Path]:
+    """Write the fake checkout and fake libraries; restore imports afterwards."""
     root = tmp_path / "babilong"
     (root / "babilong").mkdir(parents=True)
     (root / "babilong" / "__init__.py").write_text("")
@@ -312,12 +316,35 @@ def clone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     libraries.mkdir()
     for name, source in LIBRARIES.items():
         (libraries / f"{name}.py").write_text(source)
-        monkeypatch.delitem(sys.modules, name, raising=False)
-    monkeypatch.setattr(sys, "path", [str(libraries), *sys.path])
-    yield root
     fakes = {"babilong", *LIBRARIES}
-    for module in [m for m in sys.modules if m.split(".")[0] in fakes]:
-        del sys.modules[module]
+    with import_isolation():
+        for name in [m for m in sys.modules if m.split(".")[0] in fakes]:
+            del sys.modules[name]
+        sys.path.insert(0, str(libraries))
+        yield root
+
+
+@pytest.fixture
+def clone(tmp_path: Path) -> Generator[Path]:
+    """Yield the fake checkout, its libraries first on the import path."""
+    with _fake_checkout(tmp_path) as root:
+        yield root
+
+
+def test_the_installed_libraries_come_back_with_their_submodules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    installed = {name: ModuleType(name) for name in ("pandas", "pandas.errors")}
+    for name, module in installed.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    path = list(sys.path)
+    with _fake_checkout(tmp_path):
+        fake = importlib.import_module("pandas")
+        assert fake.__file__ == str(tmp_path / "libraries" / "pandas.py")
+        assert "pandas.errors" not in sys.modules
+    assert {name: sys.modules.get(name) for name in installed} == installed
+    assert sys.path == path
 
 
 def _data(tmp_path: Path) -> Path:
