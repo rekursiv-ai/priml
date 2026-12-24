@@ -995,7 +995,8 @@ def load_full_state(
 
 
 def _nan_capable(tensor: Tensor) -> bool:
-    return tensor.is_floating_point() or tensor.is_complex()
+    # On the meta device it holds no value to be NaN or not.
+    return not tensor.is_meta and (tensor.is_floating_point() or tensor.is_complex())
 
 
 def _local(tensor: Tensor) -> Tensor:
