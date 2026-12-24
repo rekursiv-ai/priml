@@ -6,6 +6,7 @@ network.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast, override, runtime_checkable
@@ -86,6 +87,32 @@ def read_state(path: Path, *, prefixes: Sequence[str] = ("",)) -> dict[str, Tens
         torch.load(path, map_location="cpu", weights_only=True, mmap=True),
     )
     return {name: tensor for name, tensor in state.items() if name.startswith(keep)}
+
+
+def read_shards(
+    shards: Sequence[Makeable[CheckpointFile]],
+    *,
+    prefixes: Sequence[str] = ("",),
+) -> dict[str, Tensor]:
+    """Read a checkpoint that is cut into files, on the CPU.
+
+    The files are verified side by side, for a digest takes one core a while.
+
+    Args:
+      shards: Its files. Of a key in two of them the later one counts.
+      prefixes: Key prefixes to keep, as in :func:`read_state`.
+
+    Returns:
+      state: Selected tensors by their stored names.
+
+    """
+    files = [shard.make() for shard in shards]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        checks = [pool.submit(file.path) for file in files]
+    state: dict[str, Tensor] = {}
+    for check in checks:
+        state |= read_state(check.result(), prefixes=prefixes)
+    return state
 
 
 def hub_or_local(

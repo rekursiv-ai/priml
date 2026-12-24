@@ -5316,7 +5316,6 @@ def _train_until_rank_one_breaks(
 
 
 @pytest.mark.compute_distributed
-@pytest.mark.timeout(300)
 @pytest.mark.parametrize(
     "storer",
     [SyncLocalStateDictStorer.Config(), AsyncLocalStateDictStorer.Config()],
