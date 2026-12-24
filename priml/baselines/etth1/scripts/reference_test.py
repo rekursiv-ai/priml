@@ -7,8 +7,10 @@ recipe under upstream names, so parity holds unless a test perturbs it.
 from __future__ import annotations
 
 from pathlib import Path
+from types import ModuleType
 from typing import TYPE_CHECKING, Final
 
+import contextlib
 import csv
 import hashlib
 import subprocess
@@ -22,10 +24,11 @@ import torch
 from priml.baselines.etth1 import experiments
 from priml.baselines.etth1.experiments import exp000
 from priml.baselines.etth1.scripts import data, reference
+from priml.testing.imports import import_isolation
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Generator, Sequence
 
     from priml.baselines.etth1.train_step import Etth1TrainLoop
 
@@ -135,17 +138,34 @@ def pinned(dataset: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return dataset
 
 
-@pytest.fixture
-def isolated_imports(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    monkeypatch.setattr(sys, "path", list(sys.path))
-    for name in _UPSTREAM_PACKAGES:
-        monkeypatch.delitem(sys.modules, name, raising=False)
-    threads = torch.get_num_threads()
-    yield
-    torch.set_num_threads(threads)
-    for name in list(sys.modules):
-        if name.partition(".")[0] in _UPSTREAM_PACKAGES:
+@contextlib.contextmanager
+def _upstream_imports() -> Generator[None]:
+    """Set aside modules named like upstream's packages; restore them afterwards."""
+    with import_isolation():
+        for name in [
+            m for m in sys.modules if m.partition(".")[0] in _UPSTREAM_PACKAGES
+        ]:
             del sys.modules[name]
+        yield
+
+
+@pytest.fixture
+def isolated_imports() -> Generator[None]:
+    threads = torch.get_num_threads()
+    with _upstream_imports():
+        yield
+    torch.set_num_threads(threads)
+
+
+def test_a_package_named_like_upstream_s_comes_back_with_its_submodules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    earlier = {name: ModuleType(name) for name in ("utils", "utils.tools")}
+    for name, module in earlier.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    with _upstream_imports():
+        assert not earlier.keys() & sys.modules.keys()
+    assert {name: sys.modules.get(name) for name in earlier} == earlier
 
 
 def test_reference_args_change_only_geometry_for_the_probe(tmp_path: Path) -> None:
