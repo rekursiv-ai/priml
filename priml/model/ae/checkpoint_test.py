@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, ClassVar, Final
 import hashlib
 import io
 import pickle
+import threading
 
 from safetensors.torch import save_file
 
@@ -22,6 +23,7 @@ from priml.model.ae.checkpoint import (
     UrlFile,
     hub_or_local,
     read_json,
+    read_shards,
     read_state,
     sha256_file,
 )
@@ -250,6 +252,37 @@ class _Response(io.BytesIO):
 
     status = 200
     headers: ClassVar[dict[str, str]] = {}
+
+
+def test_shards_are_verified_side_by_side_and_read_as_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shards: list[Makeable[CheckpointFile]] = []
+    for number in range(2):
+        path = tmp_path / f"{number}.safetensors"
+        state = {
+            f"a.{number}": number * torch.ones(2),
+            "a.both": number * torch.ones(3),
+        }
+        save_file({**state, "b": torch.ones(2)}, path)
+        shards.append(LocalFile.Config(path=path, sha256=sha256_file(path)))
+    # Breaks unless two files are hashed at once.
+    both = threading.Barrier(2, timeout=5)
+
+    def waiting_sha256(path: Path) -> str:
+        both.wait()
+        return sha256_file(path)
+
+    monkeypatch.setattr("priml.model.ae.checkpoint.sha256_file", waiting_sha256)
+
+    state = read_shards(shards, prefixes=("a.",))
+
+    assert {name: x.tolist() for name, x in state.items()} == {
+        "a.0": [0, 0],
+        "a.1": [1, 1],
+        "a.both": [1, 1, 1],
+    }
 
 
 def test_a_verified_file_is_hashed_once_until_it_changes(
