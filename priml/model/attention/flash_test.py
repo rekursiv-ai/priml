@@ -333,6 +333,41 @@ def test_unmasked_attention_counts_every_key() -> None:
     assert counter.get_total_flops() == 2 * rows * 7 * (3 * 4 + 2 * 4)
 
 
+def test_segments_with_keys_of_their_own_reach_fa4_as_given(
+    fake_flash4: _FakeInterface,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    given: list[tuple[tuple[Tensor, ...], dict[str, object]]] = []
+
+    def varlen(*tensors: Tensor, **options: object) -> tuple[Tensor, None]:
+        given.append((tensors, options))
+        return 2 * tensors[0], None
+
+    monkeypatch.setattr(fake_flash4, "flash_attn_varlen_func", varlen)
+    q = torch.randn(3, 2, 8, requires_grad=True)
+    k, v = torch.randn(9, 2, 8), torch.randn(9, 2, 8)
+    options: dict[str, Tensor] = {
+        "cu_seqlens_q": torch.tensor([0, 1, 3]),
+        "cu_seqlens_k": torch.tensor([0, 4, 9]),
+        "seqused_k": torch.tensor([4, 2]),
+    }
+    out = flash.segment_attention(q, k, v, **options, max_seqlen_q=2, max_seqlen_k=5)
+    assert torch.equal(out, 2 * q)
+    # FA4's gradients of keys that are left out were never held to any others.
+    assert not out.requires_grad
+    ((tensors, seen),) = given
+    assert all(a is b for a, b in zip(tensors, (q, k, v), strict=True))
+    assert all(seen.pop(name) is value for name, value in options.items())
+    assert seen == {
+        "max_seqlen_q": 2,
+        "max_seqlen_k": 5,
+        "softmax_scale": None,
+        "causal": False,
+        "window_size": (None, None),
+        "return_lse": False,
+    }
+
+
 def test_an_fa4_returning_no_lse_is_refused(
     fake_flash4: _FakeInterface,
     monkeypatch: pytest.MonkeyPatch,
@@ -705,6 +740,50 @@ def test_cuda_unmasked_attention_matches_sdpa() -> None:
         ),
         rounded=_output_and_grads(every_key, inputs, cotangent),
     )
+
+
+@FA4_WARNINGS
+@pytest.mark.gpu_flash_attention
+@pytest.mark.gpu_torch_cuda
+def test_cuda_segments_read_only_the_leading_keys_of_their_own() -> None:
+    _cuda_interface()
+    counts, room, used = (300, 512, 40), (700, 600, 900), (700, 45, 512)
+    torch.manual_seed(42)
+    q = torch.randn(sum(counts), 4, 64, device="cuda", dtype=torch.bfloat16)
+    k, v = (
+        torch.randn(sum(room), 4, 64, device="cuda", dtype=torch.bfloat16)
+        for _ in range(2)
+    )
+    starts_q, starts_k = (
+        torch.tensor([0, *itertools.accumulate(sizes)], dtype=torch.int32).cuda()
+        for sizes in (counts, room)
+    )
+    out = flash.segment_attention(
+        q,
+        k,
+        v,
+        cu_seqlens_q=starts_q,
+        cu_seqlens_k=starts_k,
+        seqused_k=torch.tensor(used, dtype=torch.int32).cuda(),
+        max_seqlen_q=max(counts),
+        max_seqlen_k=max(room),
+    )
+    parts = [
+        functional.scaled_dot_product_attention(
+            ask.transpose(0, 1).float(),
+            key[:count].transpose(0, 1).float(),
+            value[:count].transpose(0, 1).float(),
+        ).transpose(0, 1)
+        for ask, key, value, count in zip(
+            q.split(counts),
+            k.split(room),
+            v.split(room),
+            used,
+            strict=True,
+        )
+    ]
+    expected = torch.cat(parts)
+    assert float((out.float() - expected).abs().max()) < 0.03
 
 
 @FA4_WARNINGS
