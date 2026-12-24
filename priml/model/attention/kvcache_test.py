@@ -135,6 +135,57 @@ def test_kv_cache_evicts_only_positions_it_holds(count: int, start: int) -> None
     assert cache.length == 3
 
 
+def test_kv_cache_gives_the_rows_it_holds() -> None:
+    cache = KVCache.alloc(batch=2, num_heads=4, max_seq=7, channels_head=6)
+    given = _ramp(range(3)), -_ramp(range(3))
+    cache.update(*given)
+    for rows, expected in zip(cache.rows(), given, strict=True):
+        assert torch.equal(rows, expected)
+
+
+def test_kv_cache_keeps_spans_and_moves_each_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = KVCache.alloc(batch=2, num_heads=4, max_seq=12, channels_head=6)
+    cache.update(_ramp(range(12)), -_ramp(range(12)))
+    original_clone = Tensor.clone
+    clones: list[int] = []
+
+    def clone(
+        tensor: Tensor,
+        memory_format: torch.memory_format = torch.preserve_format,
+    ) -> Tensor:
+        clones.append(tensor.shape[-2])
+        return original_clone(tensor, memory_format=memory_format)
+
+    monkeypatch.setattr(Tensor, "clone", clone)
+    # The first stays; the second lands on itself, one step down; the last just clear of it.
+    cache.keep([(0, 2), (3, 6), (6, 6), (7, 9)])
+
+    # Only what a copy would overwrite before it is read goes by way of another.
+    assert clones == [3, 3]
+    assert (cache.length, cache.seen) == (7, 12)
+    expected = torch.tensor([0.0, 1.0, 3.0, 4.0, 5.0, 7.0, 8.0])
+    torch.testing.assert_close(cache.k[0, 0, :7, 0], expected, rtol=0, atol=0)
+    torch.testing.assert_close(cache.v[1, 3, :7, 5], -expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [[(-1, 2)], [(0, 4)], [(2, 1)], [(0, 2), (1, 3)], [(2, 3), (0, 1)]],
+)
+def test_kv_cache_keeps_only_spans_it_holds_in_order(
+    spans: list[tuple[int, int]],
+) -> None:
+    cache = KVCache.alloc(batch=2, num_heads=4, max_seq=7, channels_head=6)
+    cache.update(_ramp(range(3)), _ramp(range(3)))
+    refusal = r"^Cannot keep .*; the cache holds 3 positions, and spans go in order\.$"
+    with pytest.raises(ValueError, match=refusal):
+        cache.keep(spans)
+    assert cache.length == 3
+    torch.testing.assert_close(cache.k[0, 0, :3, 0], torch.arange(3.0))
+
+
 def test_a_frozen_kv_cache_does_not_evict_from_the_storage_it_shares() -> None:
     cache = KVCache.alloc(batch=2, num_heads=4, max_seq=7, channels_head=6)
     cache.update(_ramp(range(3)), _ramp(range(3)))
@@ -432,10 +483,19 @@ def _attention(depth_index: DepthIndex) -> Attention:
 def test_alloc_layer_cache_keys_each_cached_attention_by_its_depth_index() -> None:
     model = nn.Sequential(_attention(((0, 2),)), _attention(((1, 2),)))
 
-    cache = alloc_layer_cache(model, batch=2, max_seq=5)
+    cache = alloc_layer_cache(
+        model,
+        batch=2,
+        max_seq=5,
+        device="meta",
+        dtype=torch.float16,
+    )
 
     assert sorted(cache) == [((0, 2),), ((1, 2),)]
-    assert all(isinstance(state, KVCache) for state in cache.values())
+    for state in cache.values():
+        assert isinstance(state, KVCache)
+        assert state.k.is_meta
+        assert state.k.dtype == torch.float16
 
 
 def test_alloc_layer_cache_gives_a_gated_attention_one_slot_for_its_inner() -> None:

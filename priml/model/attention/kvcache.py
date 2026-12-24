@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, override
 
+import itertools
+
 from torch import Tensor, nn
 
 import torch
@@ -13,7 +15,7 @@ from priml.model.custom_types import DepthIndex, HasDepthIndex, is_cached_attent
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     from priml.model.custom_types import CachedAttention
 
@@ -171,6 +173,10 @@ class KVCache:
         self.seen += s
         return self.k[..., :end, :], self.v[..., :end, :]
 
+    def rows(self) -> tuple[Tensor, Tensor]:
+        """Return the keys and values held, ``[..., H, length, channels]``."""
+        return self.k[..., : self.length, :], self.v[..., : self.length, :]
+
     def evict(self, count: int, *, start: int = 0) -> None:
         """Drop ``count`` positions from ``start`` on, moving later ones down.
 
@@ -191,19 +197,37 @@ class KVCache:
             Sinks": a kept prefix before a sliding window.
 
         """
-        end = start + count
-        if start < 0 or count < 0 or end > self.length:
+        self.keep([(0, start), (start + count, self.length)])
+
+    def keep(self, spans: Sequence[tuple[int, int]]) -> None:
+        """Drop every position outside of ``spans``, moving each down to the one before.
+
+        One call for several gaps moves each span once, where as many calls of ``evict``
+        would move the last span as often.
+
+        Args:
+          spans: First position and the one past the last of each, in order.
+
+        Raises:
+          ValueError: They are out of order, or the cache does not hold them all.
+
+        """
+        ends = [0, *itertools.chain.from_iterable(spans), self.length]
+        if any(a > b for a, b in itertools.pairwise(ends)):
             raise ValueError(
-                f"Cannot evict {count} positions from {start} on; the cache holds "
-                f"{self.length}.",
+                f"Cannot keep {list(spans)}; the cache holds {self.length} positions, "
+                "and spans go in order.",
             )
         for store in (self.k, self.v):
-            store[..., start : self.length - count, :] = store[
-                ...,
-                end : self.length,
-                :,
-            ].clone()
-        self.length -= count
+            place = 0
+            for start, stop in spans:
+                begin, place = place, place + stop - start
+                if begin == start:
+                    continue
+                moved = store[..., start:stop, :]
+                # A copy between parts of a tensor that overlap may read what it wrote.
+                store[..., begin:place, :] = moved.clone() if place > start else moved
+        self.length = sum(stop - start for start, stop in spans)
 
 
 def alloc_layer_cache(
@@ -282,8 +306,8 @@ class _FrozenKVCache(KVCache):
         return self.k[..., : self.length, :], self.v[..., : self.length, :]
 
     @override
-    def evict(self, count: int, *, start: int = 0) -> None:
-        del count, start
+    def keep(self, spans: Sequence[tuple[int, int]]) -> None:
+        del spans
         raise NotImplementedError(
             "A frozen cache cannot evict: it shares its storage with the original.",
         )

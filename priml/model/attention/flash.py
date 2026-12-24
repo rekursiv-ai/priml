@@ -162,6 +162,51 @@ def unmasked_attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
     return out
 
 
+def segment_attention(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    *,
+    cu_seqlens_q: Tensor,
+    cu_seqlens_k: Tensor,
+    seqused_k: Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+) -> Tensor:
+    """Attend packed queries to the leading keys of their own segment, with FA4.
+
+    Args:
+      q: Queries ``[N, H, D]``, one segment's after another's.
+      k: Keys ``[N_kv, H, D]``, in as many segments.
+      v: Values, shaped like ``k``.
+      cu_seqlens_q: Int32 boundaries ``[B + 1]`` of the queries' segments.
+      cu_seqlens_k: Those of the keys'.
+      seqused_k: Int32 ``[B]`` leading keys of each segment to attend to.
+      max_seqlen_q: Most queries one segment has.
+      max_seqlen_k: Most keys.
+
+    Returns:
+      out: ``[N, H, D]``, without gradients.
+
+    """
+    with torch.no_grad():
+        out, _ = _interface().flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_k=seqused_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=None,
+            causal=False,
+            window_size=(None, None),
+            return_lse=False,
+        )
+    return out
+
+
 def paged_attention(
     q: Tensor,
     k: Tensor,
