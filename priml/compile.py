@@ -83,6 +83,26 @@ def lazy_torch_compile(
     return decorator
 
 
+def compile_pieces[FunctionT: Callable[..., object]](
+    function: FunctionT,
+    /,
+) -> FunctionT:
+    """Compile a model's pieces: each size static until a second one arrives there.
+
+    Rows vary from step to step and free themselves at the second size; widths
+    never do, so they stay constants. ``dynamic=True`` made every size symbolic:
+    the 4B's SiLU-mul over 128 prompts of 4,096 tokens took 736 ms, here 290.
+
+    Args:
+      function: The piece to compile.
+
+    Returns:
+      compiled: ``function``, compiled at its first call.
+
+    """
+    return cast(FunctionT, torch.compile(function))
+
+
 def lazy_assume_constant_result[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
     """Lazy ``@torch.compiler.assume_constant_result`` -- defers dynamo imports to first call.
 

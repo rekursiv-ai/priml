@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, field
 from functools import partial
-from typing import TYPE_CHECKING, Protocol, Self, TypeGuard, cast, override
+from typing import TYPE_CHECKING, Final, Protocol, Self, TypeGuard, cast, override
 
 import itertools
 
@@ -25,10 +25,12 @@ from torch.utils.flop_counter import register_flop_formula
 import torch
 
 from priml.math import gated_delta_rule
+from priml.model.attention.paged_delta import PagedDelta
 from priml.model.attention.paged_kvcache import PagedDeltaState, PageSlots
 from priml.model.custom_types import (
     ChannelsIn,
     ChannelsOut,
+    Compiler,
     DenseLinearProjection,
     DepthIndex,
     LayerCache,
@@ -73,6 +75,10 @@ else:
         "fla.ops.gated_delta_rule.chunk_bwd",
         "chunk_gated_delta_rule_bwd",
     )
+
+
+FLA_CHUNK: Final = 64
+"""Tokens fla's chunked delta rule solves at once."""
 
 
 class DeltaRule(Protocol):
@@ -256,6 +262,13 @@ class GatedDeltaNet(nn.Module):
         proj_a: Makeable[DenseLinearProjection] | None = None
         """Optional decay projection; its config owns initialization."""
 
+        proj_qkvz: Makeable[DenseLinearProjection] | None = None
+        """Optional projection to both of ``proj_qkv`` and ``proj_z``, in their place, so
+        a forward multiplies once for them; its config owns initialization."""
+
+        proj_ba: Makeable[DenseLinearProjection] | None = None
+        """``proj_qkvz``'s like, in the place of ``proj_b`` and ``proj_a``."""
+
         proj_out: Makeable[DenseLinearProjection] | None = None
         """Optional output projection; its config owns initialization."""
 
@@ -271,6 +284,14 @@ class GatedDeltaNet(nn.Module):
         delta_rule: DeltaRule = fla_delta_rule
         """Kernel over unpacked rows; packed rows take fla on CUDA, priml's on CPU."""
 
+        paged_delta: PagedDelta.Config = field(default_factory=PagedDelta.Config)
+        """How a state pool's rows launch on CUDA: the convolution of every step and
+        the rule of its one-token rows."""
+
+        compiler: Compiler | None = None
+        """Compiles what runs around the kernels of a state pool's rows, the rates
+        before them and the gated norm after, each into one; None runs it eagerly."""
+
         depth_index: DepthIndex = ()
         """Block depth index for depth-scaled init and this layer's cache entry."""
 
@@ -281,12 +302,11 @@ class GatedDeltaNet(nn.Module):
                 self.norm.channels_in = self.channels_v_head
             # The heads fix every projection's widths; an injected one takes them.
             v_dim = self.num_heads_v * self.channels_v_head
+            conv_dim = 2 * self.num_heads_k * self.channels_k_head + v_dim
             for projection, channels_in, channels_out in (
-                (
-                    self.proj_qkv,
-                    self.channels_in,
-                    2 * self.num_heads_k * self.channels_k_head + v_dim,
-                ),
+                (self.proj_qkv, self.channels_in, conv_dim),
+                (self.proj_qkvz, self.channels_in, conv_dim + v_dim),
+                (self.proj_ba, self.channels_in, 2 * self.num_heads_v),
                 (self.proj_z, self.channels_in, v_dim),
                 (self.proj_b, self.channels_in, self.num_heads_v),
                 (self.proj_a, self.channels_in, self.num_heads_v),
@@ -330,6 +350,14 @@ class GatedDeltaNet(nn.Module):
         self._init_conv_weight = config.init_conv_weight
         self._init_decay = config.init_decay
         self.delta_rule = config.delta_rule
+        self.paged_delta = config.paged_delta.make()
+        self._rates: Callable[
+            [GatedDeltaNet, Tensor, Tensor],
+            tuple[Tensor, Tensor],
+        ] = _rates if config.compiler is None else config.compiler(_rates)
+        self._gated: Callable[[GatedDeltaNet, Tensor, Tensor], Tensor] = (
+            _gated if config.compiler is None else config.compiler(_gated)
+        )
         self.depth_index = config.depth_index
         h = config.channels_in
         self.num_heads_k = config.num_heads_k
@@ -340,18 +368,30 @@ class GatedDeltaNet(nn.Module):
         v_dim = config.num_heads_v * config.channels_v_head
         conv_dim = 2 * k_dim + v_dim
 
-        self.proj_qkv: DenseLinearProjection = (
-            config.proj_qkv or _projection(h, conv_dim, config=config)
-        ).make()
-        self.proj_z: DenseLinearProjection = (
-            config.proj_z or _projection(h, v_dim, config=config)
-        ).make()
-        self.proj_b: DenseLinearProjection = (
-            config.proj_b or _projection(h, config.num_heads_v, config=config)
-        ).make()
-        self.proj_a: DenseLinearProjection = (
-            config.proj_a or _projection(h, config.num_heads_v, config=config)
-        ).make()
+        if config.proj_qkvz and (config.proj_qkv or config.proj_z):
+            raise ValueError("proj_qkvz takes the place of proj_qkv and proj_z.")
+        if config.proj_ba and (config.proj_b or config.proj_a):
+            raise ValueError("proj_ba takes the place of proj_b and proj_a.")
+        self.proj_qkvz: DenseLinearProjection | None = (
+            config.proj_qkvz.make() if config.proj_qkvz else None
+        )
+        self.proj_ba: DenseLinearProjection | None = (
+            config.proj_ba.make() if config.proj_ba else None
+        )
+        if self.proj_qkvz is None:
+            self.proj_qkv: DenseLinearProjection = (
+                config.proj_qkv or _projection(h, conv_dim, config=config)
+            ).make()
+            self.proj_z: DenseLinearProjection = (
+                config.proj_z or _projection(h, v_dim, config=config)
+            ).make()
+        if self.proj_ba is None:
+            self.proj_b: DenseLinearProjection = (
+                config.proj_b or _projection(h, config.num_heads_v, config=config)
+            ).make()
+            self.proj_a: DenseLinearProjection = (
+                config.proj_a or _projection(h, config.num_heads_v, config=config)
+            ).make()
 
         self.conv1d = nn.Conv1d(
             conv_dim,
@@ -389,10 +429,15 @@ class GatedDeltaNet(nn.Module):
         # This module made every child below, so it owns re-initializing them
         # (and its own raw params). dt_bias and A_log carry deliberate
         # Mamba-style inits that meta materialization must reproduce.
-        self.proj_qkv.reset_parameters()
-        self.proj_z.reset_parameters()
-        self.proj_b.reset_parameters()
-        self.proj_a.reset_parameters()
+        for projection in (
+            *(
+                (self.proj_qkv, self.proj_z)
+                if self.proj_qkvz is None
+                else (self.proj_qkvz,)
+            ),
+            *((self.proj_b, self.proj_a) if self.proj_ba is None else (self.proj_ba,)),
+        ):
+            projection.reset_parameters()
         call_init(self._init_conv_weight, self.conv1d.weight)
         self.norm.reset_parameters()
         self.proj_out.reset_parameters()
@@ -479,7 +524,10 @@ class GatedDeltaNet(nn.Module):
             match x. Optional ``cu_seqlens``, int32 boundaries of rows packed
             along the sequence: of one ``[1, sequence, channels]`` input, each
             row from a zero state and convolution history, or of a state pool's
-            rows, whose longest ``max_seqlen_q`` is 1 when every row decodes.
+            rows, whose longest ``max_seqlen_q`` is 1 when every row decodes and
+            whose first ``decode_rows`` hold one token each. The rows after those
+            need ``prompts`` on CUDA: their own int32 boundaries, from 0, and the
+            ``[N, 2]`` row and index in it of each of their ``FLA_CHUNK``-token chunks.
             Other messages from the enclosing block are unused.
 
         Returns:
@@ -511,6 +559,8 @@ class GatedDeltaNet(nn.Module):
                 state=state,
                 cu_seqlens=cu_seqlens,
                 max_seqlen_q=cast(int, kwargs.get("max_seqlen_q", -1)),
+                decode_rows=cast(int, kwargs.get("decode_rows", 0)),
+                prompts=cast("tuple[Tensor, Tensor] | None", kwargs.get("prompts")),
             )
         dense = _validated_cache(state)
         if cu_seqlens is None:
@@ -552,6 +602,19 @@ class GatedDeltaNet(nn.Module):
             dim=1,
         )
 
+    def _inputs(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Project x to its q, k and v, its output gate z, and its rates b and a."""
+        if self.proj_qkvz is None:
+            qkv, z = self.proj_qkv(x), self.proj_z(x)
+        else:
+            qkvz = self.proj_qkvz(x)
+            v_dim = self.num_heads_v * self.channels_v_head
+            qkv, z = qkvz.tensor_split([qkvz.shape[-1] - v_dim], dim=-1)
+        if self.proj_ba is None:
+            return qkv, z, self.proj_b(x), self.proj_a(x)
+        b, a = self.proj_ba(x).chunk(2, dim=-1)
+        return qkv, z, b, a
+
     def _forward_paged(
         self,
         x: Tensor,
@@ -559,38 +622,99 @@ class GatedDeltaNet(nn.Module):
         state: PagedDeltaState,
         cu_seqlens: Tensor,
         max_seqlen_q: int,
+        decode_rows: int,
+        prompts: tuple[Tensor, Tensor] | None,
     ) -> Tensor:
         """Run packed rows on from their state slots; write the slots' new state."""
-        rows = state.slots.states
         tokens = x.shape[0]
-        z = self.proj_z(x)
-        beta = self.proj_b(x).sigmoid()
-        g = -self.A_log.float().exp() * functional.softplus(
-            self.proj_a(x).float() + self.dt_bias,
+        qkv, z, b, a = self._inputs(x)
+        beta, g = self._rates(self, b, a)
+        rows = state.slots.states
+        if not x.is_cuda:
+            decode = max_seqlen_q == 1
+            mixed = self._convolve_rows(
+                qkv,
+                state=state,
+                rows=rows,
+                cu_seqlens=cu_seqlens,
+                decode=decode,
+            )
+            output = self._chunk_rows(
+                mixed,
+                g=g,
+                beta=beta,
+                state=state,
+                rows=rows,
+                cu_seqlens=cu_seqlens,
+                chunks=None,
+            )
+            return self.proj_out(self._gated(self, output, z).reshape(tokens, -1))
+        mixed = self.paged_delta.convolve(
+            qkv,
+            conv=state.conv,
+            weight=self.conv1d.weight,
+            slots=rows,
+            bounds=cu_seqlens,
         )
-        qkv = self._convolve_rows(self.proj_qkv(x), state=state, cu_seqlens=cu_seqlens)
+        # A decoding row has one token, so the rest start at token ``decoded``.
+        decoded = tokens if max_seqlen_q == 1 else decode_rows
+        outputs: list[Tensor] = []
+        if decoded:
+            outputs.append(
+                self.paged_delta.step(
+                    mixed[:decoded],
+                    recurrent=state.recurrent,
+                    g=g[:decoded],
+                    beta=beta[:decoded],
+                    slots=rows[:decoded],
+                ),
+            )
+        if decoded < tokens:
+            if prompts is None:
+                raise TypeError("A state pool needs its prompts' chunks.")
+            bounds, chunks = prompts
+            outputs.append(
+                self._chunk_rows(
+                    mixed[decoded:],
+                    g=g[decoded:],
+                    beta=beta[decoded:],
+                    state=state,
+                    rows=rows[decoded:],
+                    cu_seqlens=bounds,
+                    chunks=chunks,
+                ),
+            )
+        output = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+        return self.proj_out(self._gated(self, output, z).reshape(tokens, -1))
+
+    def _chunk_rows(
+        self,
+        mixed: Tensor,
+        *,
+        g: Tensor,
+        beta: Tensor,
+        state: PagedDeltaState,
+        rows: Tensor,
+        cu_seqlens: Tensor,
+        chunks: Tensor | None,
+    ) -> Tensor:
+        """Run convolved rows on from their slots ``rows``; return ``[T, H_v, D_v]``."""
+        tokens = mixed.shape[0]
         key_width = self.num_heads_k * self.channels_k_head
         value_width = self.num_heads_v * self.channels_v_head
-        query, key, value = qkv.split([key_width, key_width, value_width], dim=1)
-        repeats = self.num_heads_v // self.num_heads_k
+        query, key, value = mixed.split([key_width, key_width, value_width], dim=1)
+        # Not repeated for the value heads each serves: fla shares them itself, which
+        # on an H200 took 1,642 us a layer at 4 prompts of 4,096, against 2,019.
         query, key = (
-            t.reshape(
-                1,
-                tokens,
-                self.num_heads_k,
-                self.channels_k_head,
-            ).repeat_interleave(repeats, dim=2)
+            t.reshape(1, tokens, self.num_heads_k, self.channels_k_head)
             for t in (query, key)
         )
         value = value.reshape(1, tokens, self.num_heads_v, self.channels_v_head)
         initial = state.recurrent[rows]
-        if x.is_cuda:
-            kernel = (
-                fused_recurrent_gated_delta_rule
-                if max_seqlen_q == 1
-                else chunk_gated_delta_rule
-            )
-            output, final = kernel(
+        if mixed.is_cuda:
+            # Fla runs one sequence faster as a batch of one than between bounds.
+            alone = rows.shape[0] == 1
+            output, final = chunk_gated_delta_rule(
                 query,
                 key,
                 value,
@@ -598,11 +722,8 @@ class GatedDeltaNet(nn.Module):
                 beta=beta[None],
                 initial_state=initial,
                 output_final_state=True,
-                # Fla reads varlen bounds back to the host, stalling the GPU; a
-                # batch of one sequence needs none.
-                cu_seqlens=None
-                if rows.shape[0] == 1
-                else cast(torch.LongTensor, cu_seqlens.long()),
+                cu_seqlens=None if alone else cast(torch.LongTensor, cu_seqlens),
+                chunk_indices=None if alone else cast(torch.LongTensor, chunks),
                 use_qk_l2norm_in_kernel=True,
             )
         else:
@@ -614,57 +735,48 @@ class GatedDeltaNet(nn.Module):
                 beta=beta[None],
                 initial=initial,
                 cu_seqlens=cu_seqlens,
-                decode=max_seqlen_q == 1,
+                decode=tokens == rows.shape[0],
             )
         if final is None:
             raise ValueError("Delta kernel returned no cache state.")
         state.recurrent.index_copy_(0, rows, final)
-        output = self._gated(output, z)
-        return self.proj_out(output.reshape(tokens, value_width))
+        return output.reshape(tokens, self.num_heads_v, self.channels_v_head)
 
     def _convolve_rows(
         self,
         qkv: Tensor,
         *,
         state: PagedDeltaState,
+        rows: Tensor,
         cu_seqlens: Tensor,
+        decode: bool,
     ) -> Tensor:
-        """Convolve packed rows ``[T, C]`` after each one's remembered inputs."""
-        rows = state.slots.states
+        """Convolve host rows ``[T, C]`` after their slots' histories, then SiLU."""
         history = state.conv.shape[-1]
-        tokens, count = qkv.shape[0], rows.shape[0]
-        bounds = cu_seqlens.long()
-        index = torch.arange(tokens, device=qkv.device)
-        # Each token sits after the histories of its row and every row before it.
-        placed = index + history * (
-            torch.searchsorted(bounds[1:], index, right=True) + 1
+        # Rows of one token step as one batch: a captured graph may not read bounds.
+        batches = (
+            [(rows, qkv[:, :, None])]
+            if decode
+            else [
+                (rows[row : row + 1], qkv[start:end].T[None])
+                for row, (start, end) in enumerate(
+                    itertools.pairwise(cast(Sequence[int], cu_seqlens.tolist())),
+                )
+            ]
         )
-        offsets = torch.arange(history, device=qkv.device)
-        order = torch.arange(count, device=qkv.device)
-        remembered = (bounds[:-1] + history * order)[:, None] + offsets
-        laid = qkv.new_empty(qkv.shape[1], tokens + count * history)
-        laid[:, placed] = qkv.T
-        laid[:, remembered.flatten()] = (
-            state.conv[rows].to(qkv.dtype).movedim(0, 1).flatten(1)
-        )
-        output = functional.conv1d(
-            laid[None].to(self.conv1d.weight.dtype),
-            weight=self.conv1d.weight,
-            groups=laid.shape[0],
-        )[0]
-        kept = (bounds[1:] + history * order)[:, None] + offsets
-        state.conv.index_copy_(
-            0,
-            rows,
-            laid[:, kept].movedim(0, 1).to(state.conv.dtype),
-        )
-        return functional.silu(output[:, placed - history]).to(qkv.dtype).T
-
-    def _gated(self, output: Tensor, z: Tensor) -> Tensor:
-        """Normalize each value head and apply the output gate ``z``."""
-        output = output.reshape(-1, self.channels_v_head)
-        z = z.reshape(-1, self.channels_v_head)
-        return self.norm(output, gate=z)
+        outputs: list[Tensor] = []
+        for slots, tokens in batches:
+            inputs = torch.cat((state.conv[slots].to(qkv.dtype), tokens), dim=-1)
+            mixed = functional.conv1d(
+                inputs.to(self.conv1d.weight.dtype),
+                weight=self.conv1d.weight,
+                groups=inputs.shape[1],
+            )
+            outputs.append(functional.silu(mixed).movedim(1, -1).flatten(0, 1))
+            state.conv[slots] = inputs[..., inputs.shape[-1] - history :].to(
+                state.conv.dtype,
+            )
+        return torch.cat(outputs).to(qkv.dtype)
 
     def _forward(
         self,
@@ -682,10 +794,8 @@ class GatedDeltaNet(nn.Module):
             mask = attention_mask[..., -sequence:].reshape(*x.shape[:-1], 1)
             x = (x * mask).to(x.dtype)
         batch = x.shape[0]
-        qkv = self.proj_qkv(x).transpose(1, 2)
-        z = self.proj_z(x)
-        beta = self.proj_b(x).sigmoid()
-        a = self.proj_a(x)
+        qkv, z, b, a = self._inputs(x)
+        qkv = qkv.transpose(1, 2)
         warm = cache is not None and "recurrent_state" in cache
         self._validate_cache_state(cache, qkv=qkv)
         if cu_seqlens is None:
@@ -705,7 +815,7 @@ class GatedDeltaNet(nn.Module):
         query = query.reshape(batch, sequence, -1, self.channels_k_head)
         key = key.reshape(batch, sequence, -1, self.channels_k_head)
         value = value.reshape(batch, sequence, -1, self.channels_v_head)
-        g = -self.A_log.float().exp() * functional.softplus(a.float() + self.dt_bias)
+        beta, g = _rates(self, b, a)
         if cu_seqlens is None:
             output, state = self.delta_rule(
                 query,
@@ -733,7 +843,7 @@ class GatedDeltaNet(nn.Module):
                 cu_seqlens=cast(torch.LongTensor, cu_seqlens.long()),
                 use_qk_l2norm_in_kernel=True,
             )
-        output = self._gated(output, z)
+        output = _gated(self, output, z)
         return self.proj_out(output.reshape(batch, sequence, value_width)).reshape(
             shape,
         )
@@ -805,6 +915,20 @@ class GatedDeltaNet(nn.Module):
         return output.to(qkv.dtype)
 
 
+def _rates(net: GatedDeltaNet, b: Tensor, a: Tensor) -> tuple[Tensor, Tensor]:
+    """Return each token's write strengths and float32 log-decays."""
+    return b.sigmoid(), -net.A_log.float().exp() * functional.softplus(
+        a.float() + net.dt_bias,
+    )
+
+
+def _gated(net: GatedDeltaNet, output: Tensor, z: Tensor) -> Tensor:
+    """Normalize each value head and apply the output gate ``z``."""
+    output = output.reshape(-1, net.channels_v_head)
+    z = z.reshape(-1, net.channels_v_head)
+    return net.norm(output, gate=z)
+
+
 def _projection(
     channels_in: int,
     channels_out: int,
@@ -833,6 +957,8 @@ def _delta_rows(
     decode: bool,
 ) -> tuple[Tensor, Tensor | None]:
     """Run each packed row of ``[1, T, ...]`` from its own initial state."""
+    repeats = value.shape[2] // query.shape[2]
+    query, key = (t.repeat_interleave(repeats, dim=2) for t in (query, key))
     if decode:
         return gated_delta_rule.recurrent_gated_delta_rule(
             query=query.movedim(1, 0),
@@ -939,7 +1065,7 @@ def _fla_chunk_fake(
         torch.empty_like(k, memory_format=torch.contiguous_format),
         k.new_empty(k.shape[:-1], dtype=f32),
         g.new_empty(g.shape, dtype=f32),
-        k.new_empty((*v.shape[:-1], 64)),
+        k.new_empty((*v.shape[:-1], FLA_CHUNK)),
     )
 
 
@@ -955,16 +1081,15 @@ def _fla_chunk_flops(
     beta_shape: torch.Size,
     **kwargs: object,
 ) -> int:
-    """Count the eight products of each 64-token chunk, padding included."""
+    """Count the eight products of each chunk, padding included."""
     del k_shape, g_shape, beta_shape, kwargs
-    chunk = 64
     batch, length, heads, width_v = v_shape
     width_k = q_shape[-1]
-    chunks = -(-length // chunk)
+    chunks = -(-length // FLA_CHUNK)
     per_chunk = (
-        3 * chunk * chunk * width_k
-        + 2 * chunk * chunk * width_v
-        + 3 * chunk * width_k * width_v
+        3 * FLA_CHUNK * FLA_CHUNK * width_k
+        + 2 * FLA_CHUNK * FLA_CHUNK * width_v
+        + 3 * FLA_CHUNK * width_k * width_v
     )
     return 2 * batch * heads * chunks * per_chunk
 

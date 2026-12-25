@@ -2,24 +2,48 @@
 
 ``generate`` decodes one fixed batch against a dense cache: every row waits for
 the longest, and the cache holds every row at full length. This sampler keeps a
-queue instead. Each step either prefills the waiting sequences that fit, or
-decodes one token for every running sequence. A sequence that ends returns its
+queue instead. Each step decodes one token for every running sequence and
+prefills the waiting ones that fit beside them. A sequence that ends returns its
 pages at once and a waiting one takes them; when decode runs out of pages, the
 newest running sequence is evicted and recomputed later.
 
 The model is any ``SampledTransformer`` whose cached attentions keep pages with a
 paged kernel (``Sdpa``) or, like Qwen3.5's delta layers, one state slot per
-sequence. A model with state slots reuses no pages: a slot's state sums every
-token before, so a sequence evicted or sharing a prompt prefills whole. Its
-weights are read in place, so an optimizer step between calls needs nothing here;
-replacing a parameter tensor needs a new sampler, since captured graphs keep the
-old one. A model too large for one device may hold its layers on several, in
-order, as llama.cpp and accelerate split one: each run of layers on a device is a
-stage, with its own pool, and the step's tensors follow the activations across.
+sequence. Its weights are read in place, but pages and states computed from them
+outlive a call: after an optimizer step, ``load_weights([])`` drops those before the
+next one. Replacing a parameter tensor needs a new sampler, since captured graphs
+keep the old one. A model too large for one device may hold its layers on
+several, in order, as llama.cpp and accelerate split one: each run of layers on a
+device is a stage, with its own pool, and the step's tensors follow the
+activations across.
 
 Decode steps replay a CUDA graph per size in ``graph_batch_sizes``, on a model
 held on one device. A step computes at most ``max_num_batched_tokens``: a longer
 prompt prefills a chunk a step, as vLLM's do.
+
+A slot's state sums every token before it, so it serves only a prompt that begins
+with exactly those tokens. A model with state slots therefore shares no pages.
+Instead a sequence that ends is parked with its slot and pages: a conversation's
+next turn, whose prompt repeats the last one's and every token drawn, takes them
+over and computes only what it adds. Parked sequences give way, oldest first, to
+any that needs their room. Far more conversations at once than fit leave few
+parked until their next turn: in a simulation of 128 groups of agents talking through
+Qwen3.8-27B on one H200, 5% of turns resumed, and 92% once their caller capped the
+groups by the pages free.
+
+Two defaults are vLLM's, and measured on an H200. Pages hold 64 tokens: at 1,024
+sequences 256-token pages left 17% of Qwen3-8B's pool empty, and it evicted 150-180
+sequences a run to prefill them again, 10% slower than 64-token pages, which evicted
+none. Graph sizes step by 8 rows to 256, then by 16, since padding rows attend no keys
+but still cost their matmuls and launches: against 16 throughout, Qwen3-0.6B generated
+0.3-0.8% more tokens a second at 8-256 sequences and Qwen3-30B-A3B 1.4-3.0% more at 64
+and 256.
+
+``__call__`` samples a batch to its end. Online, a caller binds a model, adds
+requests whenever it likes and steps; each step returns the requests that ended,
+with each drawn token's log-probability. ``load_weights`` copies new weights in
+between steps: requests running keep the keys they hold, and no later request
+reuses a page the old weights computed.
 
 References:
   https://github.com/GeeeekExplorer/nano-vllm
@@ -32,10 +56,12 @@ from __future__ import annotations
 from array import array
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
+import itertools
 import math
 
 from configgle import Fig
@@ -45,7 +71,8 @@ from torch.fx.experimental import _config as fx_config
 import torch
 
 from priml.inference.page_pool import PagePool
-from priml.math.probability import gumbel_max, mask_top_k, mask_top_p
+from priml.math.probability import gumbel_max_log_prob, mask_top_k, mask_top_p
+from priml.model.attention.gated_delta_net import FLA_CHUNK
 from priml.model.attention.paged_kvcache import (
     PagedDeltaState,
     PagedKVCache,
@@ -64,6 +91,10 @@ from priml.model.generate import TransformerLike
 from priml.model.transformer.transformer import rotation
 
 
+if TYPE_CHECKING:
+    from collections.abc import Generator, Iterable, Iterator
+
+
 class SampledTransformer(TransformerLike, Protocol):
     """A ``TransformerLike`` whose blocks may share one rotary."""
 
@@ -72,32 +103,62 @@ class SampledTransformer(TransformerLike, Protocol):
         """The rotary each step computes once; None leaves it to each attention."""
         ...
 
+    def named_parameters(self) -> Iterator[tuple[str, nn.Parameter]]:
+        """Yield each weight ``load_weights`` may write, a shared one once."""
+        ...
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Completion:
+    """One ended request's continuation."""
+
+    request_id: int
+    """What ``add_request`` returned for it."""
+
+    token_ids: list[int]
+    """The drawn tokens; a stop token, when one ended it, is the last."""
+
+    log_probs: list[float]
+    """Each drawn token's log-probability under the distribution it was drawn from:
+    tempered, and renormalized over ``top_k`` and ``top_p``; at temperature 0, the
+    untempered softmax's."""
+
+    finish_reason: Literal["stop", "length"]
+    """``"stop"`` for a stop token, else ``"length"``."""
+
 
 class PagedTransformerSampler:
     """Sample continuations of many prompts at once over one shared page pool.
 
     Attributes:
       num_pages: Pages per layer in the pool, once sized.
+      max_num_seqs: Most sequences decoding at once: the config's, or as many
+        as the device holds the state slots of, once sized.
       num_preemptions: Sequences evicted for pages and recomputed, over this
         sampler's life.
+      num_steps: Steps launched, over this sampler's life.
+      num_sequences: Sequences those steps ran, each counted once a step.
+      num_tokens: Tokens those steps computed, prompts' and drawn ones'.
 
     """
 
     class Config(Fig["PagedTransformerSampler"]):
         """The pool, the scheduler's bounds, and how tokens are drawn."""
 
-        page_size: int = 256
-        """Tokens per page."""
+        page_size: int = 64
+        """Tokens per page; a sequence's last page is half empty on average."""
 
         num_pages: int = -1
         """Pages per layer, the never-used first included; -1 fills
-        ``memory_fraction`` of the device after the model and a warmup."""
+        ``memory_fraction`` of the device after the model and a warmup, beside
+        a state slot per sequence if the model keeps them."""
 
         memory_fraction: float = 0.9
         """Share of the device's memory the pool may bring the total to."""
 
         max_num_seqs: int = 1_024
-        """Most sequences decoding at once."""
+        """Most sequences decoding at once. A model with state slots runs fewer
+        when ``num_pages`` is -1 and this many would crowd out the pages."""
 
         max_num_batched_tokens: int = 16_384
         """Most tokens one step computes; a longer prompt prefills over several."""
@@ -106,12 +167,14 @@ class PagedTransformerSampler:
         """Longest prompt plus continuation."""
 
         graph_batch_sizes: list[int] = field(
-            default_factory=lambda: [1, 2, 4, 8, *range(16, 1_025, 16)],
+            default_factory=lambda: [
+                *(1, 2, 4),
+                *range(8, 256, 8),
+                *range(256, 1_025, 16),
+            ],
         )
         """Decode batch sizes replayed from a CUDA graph; a step pads up to the
-        next one, and a larger one runs without a graph. Padding rows attend no
-        keys but still cost their matmuls and launches, so sizes step by 16
-        rows, as nano-vllm's do. Empty graphs nothing."""
+        next one, and a larger one runs without a graph. Empty graphs nothing."""
 
         temperature: float = 1.0
         """Softmax temperature; 0 picks the likeliest token."""
@@ -145,9 +208,18 @@ class PagedTransformerSampler:
             )
         self.config = config
         self.num_pages = config.num_pages
+        self.max_num_seqs = config.max_num_seqs
         self.num_preemptions = 0
+        self.num_steps = 0
+        self.num_sequences = 0
+        self.num_tokens = 0
         self._bound: _Bound | None = None
         self._width = -(-config.max_model_len // config.page_size)
+        self._waiting = deque[_Sequence]()
+        self._running: list[_Sequence] = []
+        self._pending: _Pending | None = None
+        self._ended: list[Completion] = []
+        self._requests = 0
 
     def __call__(
         self,
@@ -175,7 +247,9 @@ class PagedTransformerSampler:
             order, on the host.
 
         Raises:
-          ValueError: A request exceeds ``max_model_len`` or the whole pool.
+          RuntimeError: Requests added online have not ended.
+          ValueError: A prompt or its budget is empty, or a request exceeds
+            ``max_model_len`` or the whole pool.
 
         """
         budgets = (
@@ -183,35 +257,179 @@ class PagedTransformerSampler:
             if isinstance(max_new_tokens, int)
             else list(max_new_tokens)
         )
+        self._refuse_unfinished()
+        self.bind(model)
         sequences = [
-            _Sequence(
-                tokens=list(cast(Sequence[int], prompt.tolist())),
-                prompt_length=len(prompt),
+            self._sequence(
+                cast(Sequence[int], prompt.tolist()),
                 budget=budget,
                 on_token=partial(on_token, index),
             )
             for index, (prompt, budget) in enumerate(zip(prompts, budgets, strict=True))
         ]
-        # Dynamo ties sizes that are equal when it first traces into one symbol; the
-        # warm-up's buffers make some equal by chance, and every step that parts
-        # them would compile the model's pieces again.
-        with torch.no_grad(), fx_config.patch(use_duck_shape=False):
-            bound = self._bind(model)
-            for sequence in sequences:
-                self._check(sequence)
-            waiting, running = deque(sequences), list[_Sequence]()
-            pending: _Pending | None = None
-            # Stopped or failed: the step in flight copies into a buffer the next
-            # call reuses, and the pool outlives this call.
-            try:
-                while (waiting or running) and not stop():
-                    pending = self._advance(bound, waiting, running, pending)
-            finally:
-                if pending is not None:
-                    pending.ready.synchronize()
-                for sequence in running:
-                    bound.release(sequence)
+        self._waiting.extend(sequences)
+        try:
+            while self.unfinished and not stop():
+                self.step()
+        except BaseException:
+            self._drop_requests()
+            raise
+        # Stopped: what still waits or runs does not outlive the call, but what ended
+        # stays parked for a conversation's next turn.
+        self._drop_requests(drop_parked=False)
         return [torch.tensor(seq.tokens[seq.prompt_length :]) for seq in sequences]
+
+    @property
+    def unfinished(self) -> bool:
+        """Whether a request added has not yet ended."""
+        return bool(self._waiting or self._running)
+
+    @property
+    def num_pages_free(self) -> int:
+        """Pages no request holds, page 0 aside.
+
+        A page holding only keys a later prompt may reuse is free, as vLLM's
+        KV-cache usage counts its cached, unreferenced blocks; so is a parked
+        sequence's.
+
+        Raises:
+          RuntimeError: No model is bound.
+
+        """
+        bound = self._require_bound()
+        return bound.pages.free + sum(len(s.pages) for s in bound.parked)
+
+    @property
+    def num_waiting(self) -> int:
+        """Requests queued for pages, the evicted included."""
+        return len(self._waiting)
+
+    def bind(self, model: SampledTransformer) -> None:
+        """Size the pool for ``model``, then compile and capture its steps.
+
+        Binding the model already bound does nothing; another starts afresh, with
+        a pool of its own.
+
+        Args:
+          model: The transformer to sample from; its mode is left as it is.
+
+        Raises:
+          RuntimeError: Requests of the model bound before have not ended.
+          TypeError: ``model`` has no embedding weights.
+
+        """
+        if self._bound is not None and self._bound.model is model:
+            return
+        self._refuse_unfinished()
+        self._drop_requests()
+        self._bound = None
+        proj_in = model.proj_in
+        if proj_in is None or not has_weight(proj_in):
+            raise TypeError("Sampling requires a proj_in with embedding weights.")
+        device = proj_in.weight.device
+        with _on(device):
+            self._bound = self._built(model, proj_in=proj_in, device=device)
+
+    def add_request(self, prompt: Sequence[int], *, max_new_tokens: int) -> int:
+        """Queue ``prompt`` to continue by at most ``max_new_tokens``; steps run it.
+
+        Args:
+          prompt: Its token ids.
+          max_new_tokens: Tokens its continuation may take.
+
+        Returns:
+          request_id: Names its ``Completion``.
+
+        Raises:
+          RuntimeError: No model is bound.
+          ValueError: The prompt or its budget is empty, or the request exceeds
+            ``max_model_len`` or the whole pool.
+
+        """
+        sequence = self._sequence(prompt, budget=max_new_tokens)
+        self._waiting.append(sequence)
+        return sequence.request_id
+
+    def step(self) -> list[Completion]:
+        """Launch one step over the running requests and the waiting ones that fit.
+
+        The step's tokens are read by the next call, so a request ends one call
+        after its last token is drawn.
+
+        Returns:
+          completions: The requests that ended, in the order they ended.
+
+        Raises:
+          RuntimeError: No model is bound.
+
+        """
+        bound = self._require_bound()
+        with _on(bound.device):
+            self._pending = self._advance(
+                bound,
+                self._waiting,
+                self._running,
+                self._pending,
+            )
+        ended, self._ended = self._ended, list[Completion]()
+        return ended
+
+    def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> None:
+        """Copy named tensors into the bound model's parameters, in place.
+
+        Names are the model's ``named_parameters()``: a tied head is its
+        embedding, named once. Any subset may come; parameters not named keep
+        their values. A parameter whose checkpoint stores it apart may come as
+        its rows, a pair per piece in order, so no one joins them first.
+
+        Loading nothing still forgets what the old weights computed, for a caller that
+        changed them in place.
+
+        Requests running keep the keys they hold, and none of their pages is
+        reused; no later request reuses a page sealed or a sequence parked before.
+        Returns once every copy is done, so the sources may change after.
+
+        Args:
+          weights: ``(name, tensor)`` pairs, each shaped as its parameter, or
+            pieces that fill it along its first axis; any dtype and device.
+
+        Raises:
+          RuntimeError: No model is bound.
+          ValueError: A name is not a parameter's, or a shape is not its.
+
+        """
+        bound = self._require_bound()
+        params = dict(bound.model.named_parameters())
+        named = dict[str, list[Tensor]]()
+        for name, tensor in weights:
+            named.setdefault(name, []).append(tensor)
+        unknown = sorted(name for name in named if name not in params)
+        misshapen = sorted(
+            name
+            for name, pieces in named.items()
+            if name in params and not _fills(params[name], pieces)
+        )
+        if unknown or misshapen:
+            raise ValueError(
+                f"load_weights names no parameter {unknown}, and misshapes {misshapen}.",
+            )
+        with _on(bound.device):
+            for name, pieces in named.items():
+                rows = (
+                    [params[name]]
+                    if len(pieces) == 1
+                    else params[name].split([len(piece) for piece in pieces])
+                )
+                for index, piece in enumerate(pieces):
+                    rows[index].copy_(piece)
+            for stage in bound.stages:
+                _ready(stage.device).synchronize()
+        bound.pages.forget()
+        bound.drop_parked()
+        # pragma: no mutate[truthiness] start -- Only its truth value is read.
+        for sequence in self._running:
+            sequence.cacheable = False
+        # pragma: no mutate end
 
     def draw(self, model: TransformerLike, hidden: Tensor) -> Tensor:
         """Draw a token per ``[B, C]`` hidden state: its likeliest at temperature 0.
@@ -224,40 +442,40 @@ class PagedTransformerSampler:
           tokens: ``[B]`` drawn token ids.
 
         """
-        with _launching_on(hidden.device):
-            return self._drawn(model.project_to_logits(hidden))
+        return self._drawn(model, hidden)[0]
 
-    def _drawn(self, logits: Tensor) -> Tensor:
-        """Draw a token per row of ``[B, V]`` logits."""
+    def _drawn(self, model: TransformerLike, hidden: Tensor) -> tuple[Tensor, Tensor]:
+        """Draw a token per ``[B, C]`` hidden state, with its log-probability."""
         config = self.config
-        if config.temperature == 0:
-            return logits.argmax(dim=-1)  # pragma: no mutate -- Logits are [B, V].
-        if config.top_k == 0 and config.top_p == 1:
-            return gumbel_max(logits, temperature=config.temperature)
-        # Temper in float32 before masking: top-p reads the tempered softmax, and a
-        # bfloat16 quotient ties neighbouring logits. Top-k masks first, as in vLLM.
-        tempered = logits.float() / config.temperature
-        tempered = tempered.masked_fill(~mask_top_k(tempered, config.top_k), -math.inf)
-        tempered = tempered.masked_fill(~mask_top_p(tempered, config.top_p), -math.inf)
-        return gumbel_max(tempered, temperature=1.0)
-
-    def _bind(self, model: SampledTransformer) -> _Bound:
-        """Return the pool and graphs for ``model``, building them on first sight."""
-        if self._bound is not None and self._bound.model is model:
-            return self._bound
-        self._bound = None
-        proj_in = model.proj_in
-        if proj_in is None or not has_weight(proj_in):
-            raise TypeError("Sampling requires a proj_in with embedding weights.")
-        device = proj_in.weight.device
-        stages = [
-            _Stage(
-                device=stage_device,
-                blocks=blocks,
-                slots=PageSlots(
-                    mapping=torch.zeros(0, dtype=torch.long, device=stage_device),
-                ),
+        with _launching_on(hidden.device):
+            logits = model.project_to_logits(hidden)
+            if config.temperature == 0 or (config.top_k == 0 and config.top_p == 1):
+                return gumbel_max_log_prob(logits, temperature=config.temperature)
+            # The nucleus is of the tempered softmax, so the logits are divided first,
+            # in float32: a bfloat16 quotient would round neighbouring logits
+            # together. Top-p takes the nucleus of what top-k left, as Hugging Face
+            # and vLLM do; the draw's log-probability is under what both left.
+            tempered = logits.float() / config.temperature
+            tempered = tempered.masked_fill(
+                ~mask_top_k(tempered, config.top_k),
+                -math.inf,
             )
+            tempered = tempered.masked_fill(
+                ~mask_top_p(tempered, config.top_p),
+                -math.inf,
+            )
+            return gumbel_max_log_prob(tempered, temperature=1.0)
+
+    def _built(
+        self,
+        model: SampledTransformer,
+        *,
+        proj_in: TensorModule,
+        device: torch.device,
+    ) -> _Bound:
+        """Build the pools and graphs for ``model``, its embedding on ``device``."""
+        stages = [
+            _Stage(device=stage_device, blocks=blocks)
             for stage_device, blocks in _stages(model)
         ]
         if len(stages) > 1 and self.config.graph_batch_sizes:
@@ -271,37 +489,23 @@ class PagedTransformerSampler:
             cache=self._pools(stages, num_pages=2),
             stages=stages,
             device=device,
-            pages=PagePool(0, page_size=self.config.page_size),
-            states=deque(range(1, self.config.max_num_seqs + 1)),
-            readback=(
-                torch.empty(
-                    self.config.max_num_seqs,
-                    dtype=torch.long,
-                    pin_memory=device.type == "cuda",
-                ),
-                torch.empty(
-                    self.config.max_num_seqs,
-                    dtype=torch.long,
-                    pin_memory=device.type == "cuda",
-                ),
-            ),
         )
-        if self.config.num_pages < 0:
-            self.num_pages = self._fitting_pages(bound)
-            # Page 0 is padding's; a sequence needs another.
-            if self.num_pages < 2:
-                raise ValueError(
-                    f"No page fits in memory_fraction={self.config.memory_fraction} of "
-                    f"the device beside the model and a max_num_batched_tokens="
-                    f"{self.config.max_num_batched_tokens} step; lower the step or "
-                    "raise the fraction.",
-                )
-        bound.cache = self._pools(stages, num_pages=self.num_pages)
+        if self.config.num_pages == -1:
+            self.num_pages, self.max_num_seqs = self._fitting(bound)
+        bound.cache = self._pools(
+            stages,
+            num_pages=self.num_pages,
+            num_states=self.max_num_seqs + 1,
+        )
         bound.pages = PagePool(self.num_pages, page_size=self.config.page_size)
+        bound.states = deque(range(1, self.max_num_seqs + 1))
+        bound.readback = (
+            _readback(self.max_num_seqs, device=device),
+            _readback(self.max_num_seqs, device=device),
+        )
         if self.config.graph_batch_sizes:
             bound.graphs = self._capture(bound)
         self._warm(bound)
-        self._bound = bound
         return bound
 
     def _pools(
@@ -309,6 +513,7 @@ class PagedTransformerSampler:
         stages: list[_Stage],
         *,
         num_pages: int,
+        num_states: int = 1,
     ) -> dict[DepthIndex, PagedKVCache | PagedDeltaState]:
         """Allocate each stage's pages and state slots on its device."""
         return {
@@ -319,7 +524,7 @@ class PagedTransformerSampler:
                 num_pages=num_pages,
                 page_size=self.config.page_size,
                 slots=stage.slots,
-                num_states=self.config.max_num_seqs + 1,
+                num_states=num_states,
             ).items()
         }
 
@@ -338,7 +543,7 @@ class PagedTransformerSampler:
         graphs = bound.graphs
         if graphs is None:
             decoded = [1, 2]
-        elif graphs.largest < config.max_num_seqs:
+        elif graphs.largest < self.max_num_seqs:
             decoded = [2]
         else:
             decoded = list[int]()
@@ -346,7 +551,7 @@ class PagedTransformerSampler:
             [0] * rows,
             [0],
             *([length - 1] * count for count in decoded),
-            [length - 1] * (config.max_num_seqs - 1) + [0],
+            [length - 1] * (self.max_num_seqs - 1) + [0],
         ]
         for starts in shapes:
             # Token ids and page numbers alike are zeros: the steps write page 0.
@@ -362,39 +567,123 @@ class PagedTransformerSampler:
             )
             self.draw(bound.model, bound.forward(step))
 
-    # ``bound`` holds a two-page probe pool, which the warmup writes.
+    # ``bound`` holds a two-page, one-slot probe pool, which the warmup writes.
     # An eager step holds every intermediate a compiled one may fuse away, so its peak
     # bounds the compiled step's; and compiling against the probe pool would compile
     # again against the real one.
-    def _fitting_pages(self, bound: _Bound) -> int:
-        """Count the pages that fit on the tightest device beside an eager prefill."""
+    # State slots and pages split the memory once, before any request says how long
+    # it is. The pages get as much as the slots, or less if ``max_model_len`` needs
+    # less: whatever one length the requests have, at least half as many run as under
+    # the best split for it. Slots for 1,024 sequences of Qwen3.8-27B, 147 MiB each,
+    # would alone overfill an H200. Each device holds its own layers' share, and the
+    # tightest one bounds both counts.
+    def _fitting(self, bound: _Bound) -> tuple[int, int]:
+        """Count the pages and sequences that fit beside the model and its widest prefill."""
         config = self.config
         page_bytes: dict[torch.device, int] = {}
+        state_bytes: dict[torch.device, int] = {}
         for cache in bound.cache.values():
             if isinstance(cache, PagedKVCache):
-                page_bytes[cache.k.device] = (
-                    page_bytes.get(cache.k.device, 0)
-                    + cache.k[0].nbytes
-                    + cache.v[0].nbytes
-                )
-        for device in page_bytes:
+                size = cache.k[0].nbytes + cache.v[0].nbytes
+                page_bytes[cache.k.device] = page_bytes.get(cache.k.device, 0) + size
+            else:
+                size = cache.conv[0].nbytes + cache.recurrent[0].nbytes
+                device = cache.recurrent.device
+                state_bytes[device] = state_bytes.get(device, 0) + size
+        devices = list(dict.fromkeys([*page_bytes, *state_bytes]))
+        for device in devices:
             torch.cuda.reset_peak_memory_stats(device)
         self.draw(bound.model, bound.forward(_warmup(config, device=bound.device)))
-        fitting: list[int] = []
-        for device, size in page_bytes.items():
+        budgets: dict[torch.device, int] = {}
+        for device in devices:
             free, total = torch.cuda.mem_get_info(device)
             stats = torch.cuda.memory_stats(device)
-            budget = (
-                total * config.memory_fraction
-                - (total - free)
+            # The allocator keeps the warmup's freed blocks reserved, so the device's
+            # used memory already holds the peak: only what lies outside torch's
+            # reserve is charged beside it, as vLLM counts. Charging the peak on top of
+            # all used memory left 1.8 GiB of an H200 unused (Qwen3-30B-A3B).
+            outside = total - free - cast(int, stats["reserved_bytes.all.current"])
+            budgets[device] = (
+                int(total * config.memory_fraction)
+                - outside
                 - cast(int, stats["allocated_bytes.all.peak"])
-                + cast(int, stats["allocated_bytes.all.current"])
             )
-            fitting.append(int(budget // size))
-        return min(fitting)
+        num_seqs = config.max_num_seqs
+        for device, states in state_bytes.items():
+            pages = page_bytes.get(device, 0)
+            # Page 0 and slot 0 are padding's.
+            sequence_bytes = states + min(states, self._width * pages)
+            num_seqs = min(
+                num_seqs,
+                (budgets[device] - states - pages) // sequence_bytes,
+            )
+        num_pages = min(
+            (budgets[device] - (num_seqs + 1) * state_bytes.get(device, 0)) // size
+            for device, size in page_bytes.items()
+        )
+        if num_seqs < 1 or num_pages < 2:
+            raise ValueError(
+                f"No sequence fits in memory_fraction={config.memory_fraction} of "
+                f"the device beside the model and a max_num_batched_tokens="
+                f"{config.max_num_batched_tokens} step; lower the step or "
+                f"max_model_len={config.max_model_len}, or raise the fraction.",
+            )
+        return num_pages, num_seqs
+
+    def _refuse_unfinished(self) -> None:
+        if self.unfinished:
+            raise RuntimeError(
+                "Requests added before have not ended; step until none is unfinished.",
+            )
+
+    # A step that raised may leave sequences holding pages; their keys and tokens are
+    # of no use to anyone after. A step in flight copies into a buffer the next step
+    # reuses, so it lands first.
+    def _drop_requests(self, *, drop_parked: bool = True) -> None:
+        """Forget every request, giving back the pages the running and parked hold."""
+        if self._pending is not None:
+            self._pending.ready.synchronize()
+        if self._bound is not None:
+            for sequence in self._running:
+                self._bound.release(sequence)
+            if drop_parked:
+                self._bound.drop_parked()
+        self._waiting.clear()
+        self._running.clear()
+        self._pending = None
+        self._ended.clear()
+
+    def _require_bound(self) -> _Bound:
+        if self._bound is None:
+            raise RuntimeError("No model is bound; call bind first.")
+        return self._bound
+
+    def _sequence(
+        self,
+        prompt: Sequence[int],
+        *,
+        budget: int,
+        on_token: Callable[[int], object] = int,
+    ) -> _Sequence:
+        """Name a request; refuse one no schedule can finish."""
+        self._require_bound()
+        sequence = _Sequence(
+            request_id=self._requests,
+            tokens=list(prompt),
+            prompt_length=len(prompt),
+            budget=budget,
+            on_token=on_token,
+        )
+        self._check(sequence)
+        self._requests += 1
+        return sequence
 
     def _check(self, sequence: _Sequence) -> None:
         """Refuse a request no schedule can finish."""
+        if sequence.budget < 1:
+            raise ValueError(f"max_new_tokens must be positive; got {sequence.budget}.")
+        if not sequence.prompt_length:
+            raise ValueError("An empty prompt has no token to continue.")
         length = sequence.prompt_length + sequence.budget
         if length > self.config.max_model_len:
             raise ValueError(
@@ -408,6 +697,10 @@ class PagedTransformerSampler:
                 f"{self.num_pages - 1}.",
             )
 
+    # A sequence's leading pages that still hold its keys, from an eviction or a prompt
+    # another shares, are reused, and only the rest is computed; so are the state and
+    # pages of a parked sequence it continues. It holds pages for all its tokens at
+    # once, and computes what of them ``budget`` leaves room for: the end returned.
     def _admit(
         self,
         bound: _Bound,
@@ -418,25 +711,30 @@ class PagedTransformerSampler:
     ) -> list[tuple[_Sequence, int]]:
         """Admit the waiting sequences the pool holds; return each with its end."""
         config = self.config
+        stateful = bound.stateful
         admitted: list[tuple[_Sequence, int]] = []
         while (
-            waiting
-            and budget > 0
-            and len(running) + len(admitted) < config.max_num_seqs
+            waiting and budget > 0 and len(running) + len(admitted) < self.max_num_seqs
         ):
             sequence = waiting[0]
-            held = bound.pages.admit(sequence.tokens)
-            if held is None:
-                break
+            if stateful:
+                if not bound.admit(sequence):
+                    break
+            else:
+                held = bound.pages.admit(sequence.tokens)
+                if held is None:
+                    break
+                sequence.pages, sequence.computed = held
+                sequence.sealed = sequence.computed // config.page_size
+                sequence.state = bound.states.popleft()
             waiting.popleft()
-            sequence.pages, sequence.computed = held
-            sequence.sealed = sequence.computed // config.page_size
-            sequence.state = bound.states.popleft()
+            sequence.cacheable = True
             end = min(len(sequence.tokens), sequence.computed + budget)
             admitted.append((sequence, end))
             budget -= end - sequence.computed
-        if admitted and bound.stateful:
-            bound.reset([sequence.state for sequence, _ in admitted])
+        fresh = [sequence.state for sequence, _ in admitted if not sequence.computed]
+        if fresh and stateful:
+            bound.reset(fresh)
         return admitted
 
     def _reserve(
@@ -453,7 +751,7 @@ class PagedTransformerSampler:
                 sequence.pages,
             ):
                 index += 1
-            elif bound.pages.free:
+            elif bound.pages.free or bound.make_room(pages=1):
                 sequence.pages.append(bound.pages.take())
                 index += 1
             else:
@@ -495,12 +793,17 @@ class PagedTransformerSampler:
             batch = [pending.batch[index] for index in kept]
             prefilling = pending.chunks
             if not self._reserve_ahead(bound, batch):
-                self._land(bound, pending, running)
+                self._land(bound, pending, running, in_flight=False)
                 return None
             if len(kept) == len(pending.batch):
                 drawn = pending.drawn
             elif kept:
-                drawn = pending.drawn[kept]
+                # Pinned and queued like the step's own tensors: an index copied from a
+                # list waits for the step in flight, and the device idles meanwhile.
+                # The draws are on the last stage's device, not the embedding's.
+                drawn = pending.drawn[
+                    _packed([kept], dtype=torch.long, device=pending.drawn.device)[0]
+                ]
         ends = [len(sequence.tokens) for sequence in batch]
         budget = self.config.max_num_batched_tokens - len(batch)
         # A chunk ends only where a step runs out of room, so at most one sequence
@@ -515,7 +818,7 @@ class PagedTransformerSampler:
         ends += [end for _, end in admitted]
         launched = self._launch(bound, batch, ends, drawn=drawn) if batch else None
         if pending is not None:
-            self._land(bound, pending, running)
+            self._land(bound, pending, running, in_flight=True)
         return launched
 
     def _reserve_ahead(self, bound: _Bound, batch: list[_Sequence]) -> bool:
@@ -523,7 +826,7 @@ class PagedTransformerSampler:
         for sequence in batch:
             if len(sequence.tokens) // self.config.page_size < len(sequence.pages):
                 continue
-            if not bound.pages.free:
+            if not bound.pages.free and not bound.make_room(pages=1):
                 return False
             sequence.pages.append(bound.pages.take())
         return True
@@ -581,28 +884,52 @@ class PagedTransformerSampler:
             if end < len(sequence.tokens):
                 sequence.computed = end
                 chunks.append(sequence)
-        tokens = self.draw(bound.model, hidden)
+        tokens, log_probs = self._drawn(bound.model, hidden)
+        self.num_steps += 1
+        self.num_sequences += len(batch)
+        self.num_tokens += len(step.tokens)
         bound.flip = not bound.flip
-        host = bound.readback[bound.flip][: len(batch)]
+        host, host_log_probs = (
+            buffer[: len(batch)] for buffer in bound.readback[bound.flip]
+        )
         host.copy_(tokens, non_blocking=True)
+        host_log_probs.copy_(log_probs, non_blocking=True)
         return _Pending(
             batch=batch,
             chunks=chunks,
             drawn=tokens,
             host=host,
+            host_log_probs=host_log_probs,
             ready=_ready(tokens.device),
         )
 
-    def _land(self, bound: _Bound, pending: _Pending, running: list[_Sequence]) -> None:
+    # With ``in_flight``, a step launched since holds each of ``pending``'s sequences
+    # that has budget left, and feeds it the token read here: one a stop token ends
+    # has that token in its state and pages too.
+    def _land(
+        self,
+        bound: _Bound,
+        pending: _Pending,
+        running: list[_Sequence],
+        *,
+        in_flight: bool,
+    ) -> None:
         """Read a step's tokens, append one to each live sequence, retire the done."""
         pending.ready.synchronize()
         eos = self.config.eos_tokens
         tokens = cast(Sequence[int], pending.host.tolist())
-        for sequence, token in zip(pending.batch, tokens, strict=True):
+        log_probs = cast(Sequence[float], pending.host_log_probs.tolist())
+        stateful = bound.stateful
+        for sequence, token, log_prob in zip(
+            pending.batch,
+            tokens,
+            log_probs,
+            strict=True,
+        ):
             if sequence.finished or sequence in pending.chunks:
                 continue
             sequence.computed = len(sequence.tokens)
-            if not bound.stateful:
+            if sequence.cacheable and not stateful:
                 sequence.sealed = bound.pages.seal(
                     sequence.pages,
                     sequence.tokens,
@@ -610,19 +937,33 @@ class PagedTransformerSampler:
                     computed=sequence.computed,
                 )
             sequence.tokens.append(token)
+            sequence.log_probs.append(log_prob)
             sequence.on_token(token)
-            if len(sequence.tokens) - sequence.prompt_length == sequence.budget or (
-                token in eos
-            ):
-                bound.release(sequence)
+            stopped = token in eos
+            spent = len(sequence.tokens) - sequence.prompt_length == sequence.budget
+            if stopped or spent:
+                if stateful and sequence.cacheable:
+                    if in_flight and not spent:
+                        sequence.computed += 1
+                    bound.parked.append(sequence)
+                else:
+                    bound.release(sequence)
                 sequence.finished = True
                 running.remove(sequence)
+                self._ended.append(
+                    Completion(
+                        request_id=sequence.request_id,
+                        token_ids=sequence.tokens[sequence.prompt_length :],
+                        log_probs=sequence.log_probs,
+                        finish_reason="stop" if stopped else "length",
+                    ),
+                )
 
     def _capture(self, bound: _Bound) -> _Graphs:
         """Capture a decode graph per batch size, largest first, sharing one pool."""
         config = self.config
         sizes = sorted(
-            {min(size, config.max_num_seqs) for size in config.graph_batch_sizes},
+            {min(size, self.max_num_seqs) for size in config.graph_batch_sizes},
             reverse=True,
         )
         # The buffers start as a decode of one-token sequences on the never-used
@@ -713,6 +1054,7 @@ def pack_rows(
 class _Sequence:
     """One request: its tokens so far, its budget, and the pages it holds."""
 
+    request_id: int = 0
     tokens: list[int] = field(default_factory=list[int])
     prompt_length: int = 0
     budget: int = 0
@@ -731,6 +1073,12 @@ class _Sequence:
 
     on_token: Callable[[int], object] = int
     """Told each token drawn for it, as the token lands."""
+
+    log_probs: list[float] = field(default_factory=list[float])
+    """Each drawn token's log-probability."""
+
+    cacheable: bool = True
+    """Others may reuse its pages or state; not once new weights arrived while it ran."""
 
 
 class _Ready(Protocol):
@@ -754,6 +1102,7 @@ class _Pending:
 
     drawn: Tensor = field(default_factory=torch.LongTensor)
     host: Tensor = field(default_factory=torch.LongTensor)
+    host_log_probs: Tensor = field(default_factory=torch.FloatTensor)
     ready: _Ready = field(default_factory=_Done)
 
 
@@ -771,6 +1120,18 @@ class _Step:
     """Each sequence's state slot."""
 
     max_seqlen_q: int = 0
+    decode_rows: int = 0
+    """Leading sequences with one query each, which the kernel decodes as a decode
+    step's even beside a prefill."""
+
+    prompts: tuple[Tensor, Tensor] = field(
+        default_factory=lambda: (torch.IntTensor(), torch.IntTensor()),
+    )
+    """Token bounds ``[P + 1]`` of the rows after ``decode_rows``, from 0, and the
+    ``[N, 2]`` row and index in it of each chunk of ``FLA_CHUNK`` tokens of theirs. Laid
+    out once, on the host: fla's delta rule would read the bounds back in every layer to
+    count its chunks, and the device would drain meanwhile."""
+
     last: Tensor = field(default_factory=torch.LongTensor)
     """Index of each sequence's last token, whose hidden state the step returns."""
 
@@ -856,13 +1217,23 @@ class _Bound:
     device: torch.device
     """Where the embedding is, and each step laid out."""
 
-    pages: PagePool
-    states: deque[int]
+    pages: PagePool = field(default_factory=lambda: PagePool(0, page_size=1))
+    """Which pages of ``cache`` who holds; no page until the pool is sized."""
+
+    states: deque[int] = field(default_factory=deque[int])
     """State slots no sequence holds."""
 
-    readback: tuple[Tensor, Tensor]
-    """Two host buffers for drawn tokens: a step in flight copies into one while
-    the host reads the last step's from the other."""
+    parked: list[_Sequence] = field(default_factory=list[_Sequence])
+    """Ended sequences that keep their state slot and pages, the oldest first."""
+
+    readback: tuple[tuple[Tensor, Tensor], tuple[Tensor, Tensor]] = field(
+        default_factory=lambda: (
+            _readback(0, device=torch.device("cpu")),
+            _readback(0, device=torch.device("cpu")),
+        ),
+    )
+    """Two pairs of host buffers for drawn tokens and their log-probabilities: a step
+    in flight copies into one while the host reads the last step's from the other."""
 
     graphs: _Graphs | None = None
     flip: bool = False
@@ -873,11 +1244,20 @@ class _Bound:
         return any(isinstance(c, PagedDeltaState) for c in self.cache.values())
 
     def reset(self, states: list[int]) -> None:
-        """Zero the slots ``states`` in every layer that keeps one."""
-        rows = torch.tensor(states)
+        """Zero the slots ``states`` in every layer that keeps one.
+
+        Args:
+          states: The slots to zero; their indices reach each device in one
+            non-blocking copy, so no step the device still runs is waited for.
+
+        """
+        rows: dict[torch.device, Tensor] = {}
         for cache in self.cache.values():
             if isinstance(cache, PagedDeltaState):
-                cache.reset(rows.to(cache.conv.device))
+                device = cache.conv.device
+                if device not in rows:
+                    (rows[device],) = _packed([states], dtype=torch.long, device=device)
+                cache.reset(rows[device])
 
     def release(self, sequence: _Sequence) -> None:
         """Let go of the pages and state slot ``sequence`` holds."""
@@ -885,6 +1265,73 @@ class _Bound:
         sequence.pages = []
         self.states.append(sequence.state)
         sequence.state = 0
+
+    def admit(self, sequence: _Sequence) -> bool:
+        """Give ``sequence`` a state slot and pages: a parked sequence's if it continues one.
+
+        Args:
+          sequence: A waiting sequence of a model with state slots.
+
+        Returns:
+          admitted: Whether its pages fit the pool.
+
+        """
+        tokens = sequence.tokens
+        # Its last token is always computed, so the step returns its hidden state. The
+        # one compared first differs in most conversations; their openings do not.
+        turns = [
+            s
+            for s in self.parked
+            if s.computed < len(tokens)
+            and s.tokens[s.computed - 1] == tokens[s.computed - 1]
+            and s.tokens[: s.computed] == tokens[: s.computed]
+        ]
+        last = max(turns, key=lambda s: s.computed, default=None)
+        pages = list[int]() if last is None else last.pages
+        computed = 0 if last is None else last.computed
+        needed = -(-len(tokens) // self.pages.page_size) - len(pages)
+        if not self.make_room(pages=needed, states=int(last is None), keep=last):
+            return False
+        if last is not None:
+            self.parked.remove(last)
+        sequence.state = self.states.popleft() if last is None else last.state
+        sequence.pages = [*pages, *(self.pages.take() for _ in range(needed))]
+        sequence.computed = computed
+        return True
+
+    def make_room(
+        self,
+        *,
+        pages: int,
+        states: int = 0,
+        keep: _Sequence | None = None,
+    ) -> bool:
+        """Drop parked sequences, oldest first, until enough pages and slots are free.
+
+        Args:
+          pages: Pages to have free.
+          states: State slots to have free.
+          keep: A parked sequence not to drop.
+
+        Returns:
+          fits: Whether they are free; none is dropped when dropping all would not do.
+
+        """
+        others = [s for s in self.parked if s is not keep]
+        if self.pages.free + sum(len(s.pages) for s in others) < pages:
+            return False
+        for sequence in others:
+            if self.pages.free >= pages and len(self.states) >= states:
+                break
+            self.parked.remove(sequence)
+            self.release(sequence)
+        return True
+
+    def drop_parked(self) -> None:
+        """Let go of every parked sequence."""
+        for sequence in self.parked:
+            self.release(sequence)
+        self.parked.clear()
 
     def forward(self, step: _Step) -> Tensor:
         """Run the blocks over a step's tokens; the head runs apart, on the result.
@@ -909,6 +1356,8 @@ class _Bound:
             "seqused_k": step.seqused_k,
             "page_table": step.page_table,
             "max_seqlen_q": step.max_seqlen_q,
+            "decode_rows": step.decode_rows,
+            "prompts": step.prompts,
         }
         for stage in self.stages:
             x, bus = _moved((x, bus), stage.device)
@@ -946,6 +1395,36 @@ def _stages(model: SampledTransformer) -> list[tuple[torch.device, list[nn.Modul
 def _launching_on(device: torch.device) -> torch.cuda.device:
     """Make ``device`` the current CUDA device while its work launches."""
     return torch.cuda.device(device if device.type == "cuda" else -1)
+
+
+# Dynamo ties sizes that are equal when it first traces into one symbol; the warm-up's
+# buffers make some equal by chance, and every step that parts them compiled the
+# model's pieces again (Qwen3-0.6B: capture 4.8 s, 2.3 s untied). Gradient mode and
+# the current device are each thread's own, and an online caller steps from a thread
+# of its own.
+@contextmanager
+def _on(device: torch.device) -> Generator[None]:
+    """Run one call's work with no gradients, untied sizes and ``device`` current."""
+    with torch.no_grad(), fx_config.patch(use_duck_shape=False), _launching_on(device):
+        yield
+
+
+def _fills(parameter: Tensor, pieces: list[Tensor]) -> bool:
+    """Whether ``pieces`` make ``parameter``'s shape, stacked along the first axis."""
+    if len(pieces) == 1:
+        return pieces[0].shape == parameter.shape
+    return all(piece.shape[1:] == parameter.shape[1:] for piece in pieces) and sum(
+        len(piece) for piece in pieces
+    ) == len(parameter)
+
+
+def _readback(rows: int, *, device: torch.device) -> tuple[Tensor, Tensor]:
+    """Host buffers, pinned for a GPU, for ``rows`` drawn tokens and log-probabilities."""
+    pinned = device.type == "cuda"
+    return (
+        torch.empty(rows, dtype=torch.long, pin_memory=pinned),
+        torch.empty(rows, dtype=torch.float32, pin_memory=pinned),
+    )
 
 
 # Each copy is queued, not waited for: the host lays out the next step meanwhile.
@@ -1012,7 +1491,7 @@ def _step(
     """Lay out each sequence's tokens from its start on: its keys before are cached."""
     lengths = [len(row) + (index < pending) for index, row in enumerate(tokens)]
     packed = pack_rows(tokens, starts=starts, lengths=lengths)
-    longs = [
+    longs: list[Sequence[int]] = [
         packed.tokens,
         packed.positions,
         [
@@ -1023,11 +1502,30 @@ def _step(
         packed.last,
         states,
     ]
-    ints = [
-        packed.bounds,
-        lengths,
-        [page for row in pages for page in row + [0] * (width - len(row))],
+    # Rows are copied in C: padding each in Python cost 6.8 ms a step at 290 rows 640
+    # wide, a fifth of its time. A row wider than ``width`` makes a negative count,
+    # refused before it spills into the next.
+    table = array("i")
+    for row in pages:
+        table.extend(array("i", row))
+        table.frombytes(bytes(table.itemsize * (width - len(row))))
+    decode_rows = next(
+        (
+            index
+            for index, (first, end) in enumerate(itertools.pairwise(packed.bounds))
+            if end - first != 1
+        ),
+        len(starts),
+    )
+    # The rows before each have one token.
+    bounds = [bound - decode_rows for bound in packed.bounds[decode_rows:]]
+    chunks = [
+        value
+        for row, (first, end) in enumerate(itertools.pairwise(bounds))
+        for chunk in range(-(-(end - first) // FLA_CHUNK))
+        for value in (row, chunk)
     ]
+    ints: list[Sequence[int]] = [packed.bounds, lengths, table, [*bounds, *chunks]]
     (
         tokens_in,
         positions,
@@ -1037,6 +1535,7 @@ def _step(
         cu_seqlens,
         seqused_k,
         page_table,
+        prompts,
     ) = [
         view
         for segments, dtype in ((longs, torch.long), (ints, torch.int32))
@@ -1052,22 +1551,24 @@ def _step(
         page_table=page_table.view(len(pages), width),
         states=state_slots,
         max_seqlen_q=packed.longest,
+        decode_rows=decode_rows,
+        prompts=(prompts[: len(bounds)], prompts[len(bounds) :].view(-1, 2)),
         last=last,
     )
 
 
 # ``torch.tensor`` of a list converts each int alone; an ``array`` converts in C.
 def _packed(
-    segments: list[list[int]],
+    segments: Sequence[Sequence[int]],
     *,
     dtype: torch.dtype,
     device: torch.device,
 ) -> list[Tensor]:
     """Copy ``segments`` to ``device`` in one non-blocking transfer; return views."""
     host = array("q" if dtype == torch.long else "i")
-    offsets = list[int]()
+    cuts = list[slice]()
     for segment in segments:
-        offsets.append(len(host))
+        cuts.append(slice(len(host), len(host) + len(segment)))
         host.extend(segment)
     staged = torch.empty(
         len(host),
@@ -1079,7 +1580,4 @@ def _packed(
         device,
         non_blocking=True,
     )
-    return [
-        packed[offset : offset + len(segment)]
-        for offset, segment in zip(offsets, segments, strict=True)
-    ]
+    return [packed[cut] for cut in cuts]

@@ -93,7 +93,7 @@ def test_the_kernel_finds_a_row_s_best_token_in_any_block() -> None:
     logits[1, 5] = -60.0
     logits[2, 6] = 60.0
     logits[2, :6] = 0.0
-    with triton_interpreter(gumbel_kernel._kernels):
+    with triton_interpreter(gumbel_kernel._kernels, gumbel_kernel._join_kernels):
         tokens = gumbel_kernel._launch(logits, temperature=0.7, keys=(5, 11), block=4)
     assert tokens.tolist() == [9, 2, 6]
     assert tokens.dtype == torch.long
@@ -102,7 +102,7 @@ def test_the_kernel_finds_a_row_s_best_token_in_any_block() -> None:
 def test_the_kernel_s_draws_follow_the_seed() -> None:
     """Uniform rows: the same keys draw the same tokens, either key changed others."""
     logits = torch.zeros(6, 7)
-    with triton_interpreter(gumbel_kernel._kernels):
+    with triton_interpreter(gumbel_kernel._kernels, gumbel_kernel._join_kernels):
         draws = [
             gumbel_kernel._launch(logits, temperature=1.0, keys=keys, block=4).tolist()
             for keys in [(5, 11), (5, 11), (6, 11), (5, 12)]
@@ -110,6 +110,67 @@ def test_the_kernel_s_draws_follow_the_seed() -> None:
     assert draws[0] == draws[1]
     assert draws[2] != draws[0]
     assert draws[3] != draws[0]
+
+
+def test_the_join_scores_the_drawn_token_against_every_block_a_masked_one_too() -> None:
+    """Blocks of 4 over 10 bfloat16 tokens, the second all masked: the same keys draw
+    the same tokens as the plain join, and each scores ``log_softmax(x / T)`` there.
+    """
+    logits = torch.randn(3, 10, generator=torch.Generator().manual_seed(2)).bfloat16()
+    logits[:, 4:8] = -torch.inf
+    with triton_interpreter(gumbel_kernel._kernels, gumbel_kernel._join_kernels):
+        alone = gumbel_kernel._launch(logits, temperature=0.7, keys=(5, 11), block=4)
+        index, log_prob = gumbel_kernel._launch_log_prob(
+            logits,
+            temperature=0.7,
+            keys=(5, 11),
+            block=4,
+        )
+    assert torch.equal(index, alone)
+    expected = (logits.float() / 0.7).log_softmax(-1).gather(-1, alone[:, None])
+    torch.testing.assert_close(log_prob, expected.squeeze(-1))
+
+
+def test_a_draw_s_log_probability_is_the_tempered_log_softmax_at_it() -> None:
+    """The same seed draws the same tokens as ``gumbel_max_triton``; leading axes
+    flatten into rows and come back.
+    """
+    logits = torch.randn(
+        2,
+        3,
+        10,
+        generator=torch.Generator().manual_seed(2),
+    ).bfloat16()
+    with triton_interpreter(gumbel_kernel._kernels, gumbel_kernel._join_kernels):
+        torch.manual_seed(7)
+        drawn = gumbel_kernel.gumbel_max_triton(logits, temperature=0.7)
+        torch.manual_seed(7)
+        index, log_prob = gumbel_kernel.gumbel_max_log_prob_triton(
+            logits,
+            temperature=0.7,
+        )
+    assert torch.equal(index, drawn)
+    expected = (logits.float() / 0.7).log_softmax(-1).gather(-1, drawn[..., None])
+    torch.testing.assert_close(log_prob, expected.squeeze(-1))
+
+
+def test_at_temperature_0_the_kernel_takes_the_likeliest_token_and_no_key() -> None:
+    """Blocks of 4 over 10 tokens: each row's argmax, scored untempered; the default
+    generator stands where it stood.
+    """
+    logits = torch.randn(3, 10, generator=torch.Generator().manual_seed(4)).bfloat16()
+    torch.manual_seed(7)
+    after = torch.randint(0, 2**31, (1,))
+    torch.manual_seed(7)
+    with triton_interpreter(gumbel_kernel._kernels, gumbel_kernel._join_kernels):
+        index, log_prob = gumbel_kernel.gumbel_max_log_prob_triton(
+            logits,
+            temperature=0,
+        )
+    assert torch.equal(torch.randint(0, 2**31, (1,)), after)
+    assert torch.equal(index, logits.argmax(-1))
+    expected = logits.float().log_softmax(-1).gather(-1, index[:, None])
+    torch.testing.assert_close(log_prob, expected.squeeze(-1))
 
 
 @pytest.mark.gpu_triton

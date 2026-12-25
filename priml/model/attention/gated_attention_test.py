@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, cast, override
+from unittest.mock import Mock
 
 from torch import Tensor, nn
 
@@ -26,6 +27,7 @@ from priml.model.attention.paged_kvcache import (
     alloc_paged_layer_cache,
 )
 from priml.model.attention.rope import RoPE, RoPEMixed
+from priml.model.custom_types import Compiler
 from priml.model.linear import Linear
 from priml.model.lora import LoraLinear
 from priml.model.norm import CenteredRMSNorm
@@ -33,6 +35,8 @@ from priml.testing.devices import assert_forward_placed
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from priml.model.custom_types import AttentionKernel, DepthIndex
 
 
@@ -100,6 +104,78 @@ def test_gated_attention_over_pages_matches_a_dense_cache(
     first, second = prefill.split(lengths)
     torch.testing.assert_close(torch.cat([first, decode[:1]]), expected[0][0])
     torch.testing.assert_close(torch.cat([second, decode[1:]]), expected[1][0])
+
+
+@pytest.mark.parametrize("bias", [False, True])
+def test_proj_qkv_holds_the_three_projections_in_one_and_changes_no_output(
+    *,
+    bias: bool,
+) -> None:
+    config = _slotted_attention()
+    config.rope = RoPE.Config(2)
+    config.bias = bias
+    apart = config.make().eval()
+    config.proj_qkv = Linear.Config(bias=bias)
+    fused = config.make().eval()
+    state = apart.state_dict()
+    for leaf in ("weight", "bias") if bias else ("weight",):
+        state[f"proj_qkv.{leaf}"] = torch.cat(
+            [state.pop(f"proj_{name}.{leaf}") for name in ("q", "k", "v")],
+        )
+    fused.load_state_dict(state)
+    x = torch.randn(2, 5, 8)
+    with torch.no_grad():
+        torch.testing.assert_close(fused(x), apart(x))
+    cache = fused.to(torch.float64).alloc_kv_cache(batch=2, max_seq=8)
+    assert cache.k.dtype == torch.float64
+
+
+def test_resetting_draws_proj_qkv_again() -> None:
+    config = _slotted_attention()
+    config.proj_qkv = Linear.Config(init_weight=nn.init.ones_)
+    attention = config.make()
+    assert attention.proj_qkv is not None
+    weight = attention.proj_qkv.weight
+    with torch.no_grad():
+        weight.zero_()
+    attention.reset_parameters()
+    assert torch.equal(weight, torch.ones_like(weight))
+
+
+@pytest.mark.parametrize("slot", ["proj_q", "proj_k", "proj_v"])
+def test_proj_qkv_refuses_a_projection_it_takes_the_place_of(slot: str) -> None:
+    """Its weight would be left out of the forward."""
+    config = _slotted_attention()
+    config.proj_qkv = Linear.Config()
+    setattr(config, slot, Linear.Config())
+    with pytest.raises(
+        ValueError,
+        match="takes the place of proj_q, proj_k and proj_v",
+    ):
+        config.make()
+
+
+def test_the_compiler_runs_all_around_the_kernel_and_changes_no_bit() -> None:
+    """One compiled function runs before the kernel, the cache write in it, one after."""
+    config = _slotted_attention()
+    config.rope = RoPE.Config(2)
+    eager = config.make().eval()
+    compiler = Mock(side_effect=spied)
+    config.compiler = cast(Compiler, compiler)
+    compiled = config.make().eval()
+    compiled.load_state_dict(eager.state_dict())
+    caches = [m.alloc_kv_cache(batch=2, max_seq=8) for m in (eager, compiled)]
+    with torch.no_grad():
+        for length in (5, 3):
+            x = torch.randn(2, length, eager.proj_out.weight.shape[0])
+            want = eager(x, cache={eager.depth_index: caches[0]})
+            got = compiled(x, cache={compiled.depth_index: caches[1]})
+            assert torch.equal(got, want)
+    assert compiler.call_count == 2
+    for piece, arguments in ((compiled._prepare, 4), (compiled._gate, 2)):
+        assert [len(call.args) for call in cast(Mock, piece).call_args_list] == [
+            arguments,
+        ] * 2
 
 
 def test_gated_attention_over_pages_refuses_a_mask() -> None:
@@ -953,6 +1029,11 @@ def _paged_step(
         window=window,
         attn_mask=attn_mask,
     )
+
+
+def spied(function: Callable[..., object]) -> Mock:
+    """Stand in for a compiler: run ``function`` as it is, recording each call."""
+    return Mock(side_effect=function)
 
 
 def _slotted_attention() -> GatedAttention.Config:

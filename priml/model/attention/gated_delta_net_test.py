@@ -23,6 +23,7 @@ import sys
 from configgle import Fig
 from torch import Tensor, nn
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.nn import functional
 from torch.utils.flop_counter import FlopCounterMode
 
 import pytest
@@ -31,9 +32,11 @@ import torch
 from priml.cost import cost
 from priml.math import gated_delta_rule
 from priml.math.probability import weyl_randn
-from priml.model.attention import gated_delta_net
+from priml.model.attention import gated_delta_net, paged_delta
+from priml.model.attention.gated_attention_test import spied
 from priml.model.attention.gated_delta_net import GatedDeltaNet, _fla_chunk
 from priml.model.attention.paged_kvcache import PagedDeltaState, PageSlots
+from priml.model.custom_types import Compiler
 from priml.model.init import log_uniform
 from priml.model.linear import Linear
 from priml.model.lora import LoraLinear
@@ -1006,33 +1009,110 @@ def test_paged_rows_continue_each_slot_as_a_dense_cache_does(family: str) -> Non
     assert not state.recurrent[0].any()
 
 
+@pytest.mark.parametrize("fused", [["qkvz"], ["ba"], ["qkvz", "ba"]])
+def test_a_fused_projection_holds_the_two_it_replaces_and_changes_no_output(
+    fused: list[str],
+) -> None:
+    """Over a dense cache, packed rows, and a state pool on the host."""
+    config = _slotted_delta()
+    config.channels_in = 8
+    apart = config.make().eval()
+    state = apart.state_dict()
+    for name in fused:
+        setattr(config, f"proj_{name}", Linear.Config())
+        # ``qkvz`` is qkv then z; ``ba``, b then a.
+        state[f"proj_{name}.weight"] = torch.cat(
+            [state.pop(f"proj_{part}.weight") for part in (name[:-1], name[-1])],
+        )
+    joined = config.make().eval()
+    joined.load_state_dict(state)
+    xs = (torch.randn(5, 8), torch.randn(7, 8))
+    bounds = torch.tensor([0, 5, 12], dtype=torch.int32)
+    with torch.no_grad():
+        runs = [
+            [
+                _dense_run(net, xs[1], [4, 2, 1])[0],
+                net(torch.cat(xs)[None], cu_seqlens=bounds),
+                *_paged_run(net, xs)[0],
+            ]
+            for net in (joined, apart)
+        ]
+    torch.testing.assert_close(*runs)
+
+
+def test_resetting_draws_each_fused_projection_again() -> None:
+    config = _slotted_delta()
+    config.proj_qkvz = Linear.Config(init_weight=nn.init.ones_)
+    config.proj_ba = Linear.Config(init_weight=nn.init.ones_)
+    config.init_weight = nn.init.ones_
+    net = config.make()
+    with torch.no_grad():
+        for parameter in net.parameters():
+            parameter.zero_()
+    net.reset_parameters()
+    for projection in (net.proj_qkvz, net.proj_ba, net.proj_out):
+        assert projection is not None
+        assert torch.equal(projection.weight, torch.ones_like(projection.weight))
+
+
+@pytest.mark.parametrize(
+    ("fused", "slot"),
+    [
+        ("proj_qkvz", "proj_qkv"),
+        ("proj_qkvz", "proj_z"),
+        ("proj_ba", "proj_b"),
+        ("proj_ba", "proj_a"),
+    ],
+)
+def test_a_fused_projection_refuses_one_it_takes_the_place_of(
+    fused: str,
+    slot: str,
+) -> None:
+    """Its weight would be left out of the forward."""
+    config = _slotted_delta()
+    setattr(config, fused, Linear.Config())
+    setattr(config, slot, Linear.Config())
+    with pytest.raises(ValueError, match=f"{fused} takes the place of proj_"):
+        config.make()
+
+
 def test_paged_cuda_rows_reach_fla_with_each_slot_s_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Prefills and mixed steps chunk; a step of single tokens steps recurrently."""
-    calls: list[tuple[str, Tensor, Tensor]] = []
-    for name, decode in (
-        ("chunk_gated_delta_rule", False),
-        ("fused_recurrent_gated_delta_rule", True),
-    ):
-        monkeypatch.setattr(
-            gated_delta_net,
-            name,
-            partial(_varlen_rows, decode=decode, calls=calls),
-        )
+    """Rows of many tokens chunk; those of one, a mixed step's too, update their slots."""
+    calls: list[tuple[Tensor, Tensor | None]] = []
+    monkeypatch.setattr(
+        gated_delta_net,
+        "chunk_gated_delta_rule",
+        partial(_varlen_rows, calls=calls),
+    )
+    stepped = _decode_on_the_host(monkeypatch)
     torch.manual_seed(0)
     native = _qwen().make().eval()
     xs = (torch.randn(5, 8), torch.randn(7, 8))
     with torch.no_grad():
-        expected, _, _ = _paged_run(native, xs)
-        actual, _, _ = _paged_run(native, (_CudaInput(xs[0]), _CudaInput(xs[1])))
-    assert [name for name, _, _ in calls] == ["chunk", "chunk", "recurrent"]
-    assert [tuple(initial.shape) for _, initial, _ in calls] == [(2, 2, 4, 3)] * 3
-    assert not calls[0][1].any()
-    assert calls[1][1].any()
-    assert all(bounds.dtype == torch.int64 for _, _, bounds in calls)
+        expected, host, _ = _paged_run(native, xs)
+        actual, state, _ = _paged_run(native, (_CudaInput(xs[0]), _CudaInput(xs[1])))
+    # Both rows prefill together; then the second prefills beside a decode, alone.
+    assert [tuple(initial.shape) for initial, _ in calls] == [
+        (2, 2, 4, 3),
+        (1, 2, 4, 3),
+    ]
+    assert not calls[0][0].any()
+    assert calls[1][0].any()
+    assert calls[0][1] is not None
+    assert calls[0][1].tolist() == [0, 3, 7]
+    assert calls[1][1] is None
+    assert [len(cast(Tensor, call.args[0])) for call in stepped.call_args_list] == [
+        1,
+        2,
+    ]
+    # The kernel steps the pool itself, not a copy of the rows' slots.
+    assert stepped.call_args.args[1] is state.recurrent
+    torch.testing.assert_close(state.recurrent, host.recurrent)
+    torch.testing.assert_close(state.conv, host.conv)
     for got, want in zip(actual, expected, strict=True):
-        assert torch.equal(got.as_subclass(Tensor), want)
+        torch.testing.assert_close(got.as_subclass(Tensor), want)
 
 
 def test_one_paged_row_reaches_fla_as_a_batch_of_one_without_bounds(
@@ -1040,12 +1120,12 @@ def test_one_paged_row_reaches_fla_as_a_batch_of_one_without_bounds(
 ) -> None:
     """One sequence takes fla's dense path, which reads no bounds back to the host."""
     bounds: list[object] = []
-    for name in ("chunk_gated_delta_rule", "fused_recurrent_gated_delta_rule"):
-        monkeypatch.setattr(
-            gated_delta_net,
-            name,
-            partial(_unbounded_rows, bounds=bounds),
-        )
+    monkeypatch.setattr(
+        gated_delta_net,
+        "chunk_gated_delta_rule",
+        partial(_unbounded_rows, bounds=bounds),
+    )
+    _decode_on_the_host(monkeypatch)
     torch.manual_seed(0)
     native = _qwen().make().eval()
     x = torch.randn(5, 8)
@@ -1063,10 +1143,11 @@ def test_one_paged_row_reaches_fla_as_a_batch_of_one_without_bounds(
                     cache={native.depth_index: state},
                     cu_seqlens=torch.tensor([0, end - start], dtype=torch.int32),
                     max_seqlen_q=longest,
+                    prompts=_prompts([end - start]),
                 ).as_subclass(Tensor),
             )
         expected, _ = _dense_run(native, x, [4, 1])
-    assert bounds == [None, None]
+    assert bounds == [None]
     torch.testing.assert_close(torch.cat(outputs), expected)
 
 
@@ -1088,6 +1169,62 @@ def test_a_decode_steps_every_row_in_one_call_reading_no_bounds(
     assert stepped.call_count == 1
     query = cast(Tensor, stepped.call_args.kwargs["query"])
     assert query.shape[:2] == (2, 1)
+    slots = PageSlots(
+        mapping=torch.zeros(0, dtype=torch.long),
+        states=torch.tensor([1, 2]),
+    )
+    state = native.alloc_paged_state(num_states=3, slots=slots)
+    with torch.no_grad():
+        # A meta tensor has no values to read.
+        output = native(
+            torch.randn(2, 8),
+            cache={native.depth_index: state},
+            cu_seqlens=torch.empty(3, dtype=torch.int32, device="meta"),
+            max_seqlen_q=1,
+        )
+    assert output.device.type == "cpu"
+
+
+def test_a_cuda_decode_copies_no_lone_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Joining one tensor copies it: a launch more in every layer of every decode."""
+    _decode_on_the_host(monkeypatch)
+    native = _qwen().make().eval()
+    slots = PageSlots(
+        mapping=torch.zeros(0, dtype=torch.long),
+        states=torch.tensor([1, 2]),
+    )
+    state = native.alloc_paged_state(num_states=3, slots=slots)
+    joined = Mock(wraps=torch.cat)
+    monkeypatch.setattr(torch, "cat", joined)
+    with torch.no_grad():
+        native(
+            _CudaInput(torch.randn(2, 8)),
+            cache={native.depth_index: state},
+            cu_seqlens=torch.arange(3, dtype=torch.int32),
+            max_seqlen_q=1,
+        )
+    sizes = [len(cast("Sequence[Tensor]", c.args[0])) for c in joined.call_args_list]
+    assert 1 not in sizes
+
+
+def test_the_compiler_runs_the_rates_and_the_gated_norm_and_changes_no_bit() -> None:
+    """Two compiled functions run beside the kernels of a state pool's rows."""
+    torch.manual_seed(0)
+    config = _qwen()
+    eager = config.make().eval()
+    compiler = Mock(side_effect=spied)
+    config.compiler = cast(Compiler, compiler)
+    compiled = config.make().eval()
+    compiled.load_state_dict(eager.state_dict())
+    xs = (torch.randn(5, 8), torch.randn(7, 8))
+    with torch.no_grad():
+        expected, _, _ = _paged_run(eager, xs)
+        actual, _, _ = _paged_run(compiled, xs)
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got, want)
+    assert compiler.call_count == 2
+    for piece in (compiled._rates, compiled._gated):
+        assert [len(call.args) for call in cast(Mock, piece).call_args_list] == [3] * 3
 
 
 def test_a_state_pool_needs_the_rows_boundaries() -> None:
@@ -1096,6 +1233,26 @@ def test_a_state_pool_needs_the_rows_boundaries() -> None:
     state = native.alloc_paged_state(num_states=2, slots=slots)
     with pytest.raises(TypeError, match="needs cu_seqlens"):
         native(torch.randn(3, 8), cache={native.depth_index: state})
+
+
+def test_a_state_pool_on_cuda_needs_its_prompts_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _decode_on_the_host(monkeypatch)
+    native = _qwen().make()
+    slots = PageSlots(
+        mapping=torch.zeros(0, dtype=torch.long),
+        states=torch.tensor([1]),
+    )
+    state = native.alloc_paged_state(num_states=2, slots=slots)
+    message = r"^A state pool needs its prompts' chunks\.$"
+    with torch.no_grad(), pytest.raises(TypeError, match=message):
+        native(
+            _CudaInput(torch.randn(3, 8)),
+            cache={native.depth_index: state},
+            cu_seqlens=torch.tensor([0, 3], dtype=torch.int32),
+            max_seqlen_q=3,
+        )
 
 
 def test_a_state_pool_requires_the_kernel_to_return_its_final_state(
@@ -1127,11 +1284,14 @@ def test_paged_rows_keep_the_layer_dtype_around_a_float32_convolution() -> None:
     assert state.conv.dtype == torch.float32
 
 
-def test_a_paged_decode_runs_wholly_on_the_pool_s_device(
+@pytest.mark.parametrize("decode", [False, True])
+def test_paged_rows_run_wholly_on_the_pool_s_device(
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    decode: bool,
 ) -> None:
     """Every index the rows' convolution builds lives beside the pool."""
-    monkeypatch.setattr(gated_delta_net, "fused_recurrent_gated_delta_rule", _held)
+    monkeypatch.setattr(gated_delta_net, "chunk_gated_delta_rule", _held)
     native = _qwen().make()
     with fake_accelerator("GatedDeltaNet") as device:
         native = native.to(device)
@@ -1144,7 +1304,8 @@ def test_a_paged_decode_runs_wholly_on_the_pool_s_device(
             torch.randn(2, 8, device=device),
             cache={native.depth_index: state},
             cu_seqlens=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
-            max_seqlen_q=1,
+            max_seqlen_q=1 if decode else 2,
+            prompts=_prompts([1, 1], device=device),
         )
     assert (output.device.type, output.shape) == (device.type, (2, 8))
 
@@ -1243,6 +1404,8 @@ def _paged_run(
             cache={native.depth_index: state},
             cu_seqlens=bounds.to(xs[0].device),
             max_seqlen_q=longest,
+            decode_rows=int(lengths[0] == 1) + int(longest == 1),
+            prompts=_prompts([n for n in lengths if n > 1], device=xs[0].device),
         )
         for row, output in enumerate(packed.split(lengths)):
             outputs[row].append(output)
@@ -1251,6 +1414,20 @@ def _paged_run(
         [torch.cat(row) for row in outputs],
         state,
         [[step[0][row] for step in steps] for row in range(2)],
+    )
+
+
+def _prompts(
+    lengths: Sequence[int],
+    *,
+    device: torch.device | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Return the bounds and the chunks of rows of at most 64 tokens each."""
+    bounds = list(itertools.accumulate(lengths, initial=0))
+    chunks = [[row, 0] for row in range(len(lengths))]
+    return (
+        torch.tensor(bounds, dtype=torch.int32, device=device),
+        torch.tensor(chunks, dtype=torch.int32, device=device),
     )
 
 
@@ -1334,19 +1511,21 @@ def _varlen_rows(
     key: Tensor,
     value: Tensor,
     *,
-    decode: bool,
-    calls: list[tuple[str, Tensor, Tensor]],
+    calls: list[tuple[Tensor, Tensor | None]],
     g: Tensor,
     beta: Tensor,
     initial_state: Tensor,
     output_final_state: bool,
-    cu_seqlens: Tensor,
+    cu_seqlens: Tensor | None,
+    chunk_indices: Tensor | None,
     use_qk_l2norm_in_kernel: bool,
 ) -> tuple[Tensor, Tensor | None]:
-    """Stand in for fla's varlen kernels with the host's per-row path."""
+    """Stand in for fla's varlen chunk with the host's per-row path."""
     assert output_final_state
+    # Fla counts the chunks itself, off the device, unless it is told both.
+    assert (cu_seqlens is None) == (chunk_indices is None)
     assert use_qk_l2norm_in_kernel
-    calls.append(("recurrent" if decode else "chunk", initial_state, cu_seqlens))
+    calls.append((initial_state, cu_seqlens))
     return gated_delta_net._delta_rows(
         query.as_subclass(Tensor),
         key.as_subclass(Tensor),
@@ -1354,9 +1533,73 @@ def _varlen_rows(
         g=g.as_subclass(Tensor),
         beta=beta.as_subclass(Tensor),
         initial=initial_state.as_subclass(Tensor),
-        cu_seqlens=cu_seqlens,
-        decode=decode,
+        cu_seqlens=torch.tensor([0, query.shape[1]])
+        if cu_seqlens is None
+        else cu_seqlens,
+        decode=False,
     )
+
+
+def _decode_on_the_host(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Stand in for the in-place decode kernels; return the delta step's mock."""
+    stepped = Mock(side_effect=_step_slots)
+    monkeypatch.setattr(paged_delta, "_convolve_slots", _convolve_slots)
+    monkeypatch.setattr(paged_delta, "_step_slots", stepped)
+    return stepped
+
+
+def _convolve_slots(
+    x: Tensor,
+    conv: Tensor,
+    weight: Tensor,
+    slots: Tensor,
+    bounds: Tensor,
+    **sizes: int,
+) -> Tensor:
+    del sizes
+    outputs: list[Tensor] = []
+    pieces = x.as_subclass(Tensor).split(cast(Sequence[int], bounds.diff().tolist()))
+    for slot, piece in zip(slots, pieces, strict=True):
+        inputs = torch.cat((conv[slot], piece.T), dim=-1)
+        conv[slot] = inputs[:, len(piece) :]
+        windows = inputs.unfold(-1, size=weight.shape[-1], step=1)
+        outputs.append(functional.silu((windows * weight).sum(-1)).T)
+    # A kernel's output lies where its input does.
+    return _CudaInput(torch.cat(outputs))
+
+
+def _step_slots(
+    qkv: Tensor,
+    recurrent: Tensor,
+    g: Tensor,
+    beta: Tensor,
+    slots: Tensor,
+    **sizes: int,
+) -> Tensor:
+    del sizes
+    heads, width_k, width_v = recurrent.shape[1:]
+    keyed = (qkv.shape[1] - heads * width_v) // 2
+    q, k, v = qkv.split((keyed, keyed, heads * width_v), dim=1)
+    q, k = (
+        t.reshape(len(slots), 1, -1, width_k).repeat_interleave(
+            heads * width_k // keyed,
+            dim=2,
+        )
+        for t in (q, k)
+    )
+    output, state = gated_delta_rule.recurrent_gated_delta_rule(
+        q,
+        k,
+        v.reshape(len(slots), 1, heads, width_v),
+        g=g.as_subclass(Tensor)[:, None],
+        beta=beta.as_subclass(Tensor)[:, None],
+        initial_state=recurrent[slots],
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+    )
+    assert state is not None
+    recurrent[slots] = state
+    return output[:, 0]
 
 
 def _unbounded_rows(
@@ -1370,10 +1613,12 @@ def _unbounded_rows(
     initial_state: Tensor,
     output_final_state: bool,
     cu_seqlens: Tensor | None,
+    chunk_indices: Tensor | None,
     use_qk_l2norm_in_kernel: bool,
 ) -> tuple[Tensor, Tensor | None]:
     """Stand in for fla's kernels on one row, recording the bounds it was given."""
     assert output_final_state
+    assert chunk_indices is None
     assert use_qk_l2norm_in_kernel
     bounds.append(cu_seqlens)
     return gated_delta_net._delta_rows(

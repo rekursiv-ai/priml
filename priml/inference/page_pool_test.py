@@ -165,6 +165,19 @@ def _one_name(prefix: int | None, tokens: tuple[int, ...]) -> int:
     return 1
 
 
+def test_a_forgotten_page_is_not_found_again_while_its_holder_keeps_it() -> None:
+    pool = PagePool(8, page_size=2)
+    tokens = [3, 1, 4, 1, 5]
+    pages, _ = pool.admit(tokens) or ([], 0)
+    pool.seal(pages, tokens, sealed=0, computed=4)
+    assert pool.admit(tokens) == ([pages[0], pages[1], 4], 4)
+    pool.forget()
+    held = pool.admit(tokens)
+    assert held is not None
+    assert held[1] == 0
+    assert not set(held[0]) & set(pages)
+
+
 if __name__ == "__main__":
     from priml.lib.testing.runner import test_main
 

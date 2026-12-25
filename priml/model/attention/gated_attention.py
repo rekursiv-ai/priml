@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import KW_ONLY, field
-from typing import Self, override
+from typing import TYPE_CHECKING, Self, override
 
 import math
 
@@ -20,6 +20,7 @@ from priml.model.custom_types import (
     AttentionKernel,
     ChannelsIn,
     ChannelsOut,
+    Compiler,
     DenseLinearProjection,
     DepthIndex,
     HasResetParameters,
@@ -34,6 +35,10 @@ from priml.model.init import InitFn, kaiming_uniform
 from priml.model.legacy_keys import absorb_legacy_keys
 from priml.model.linear import Linear
 from priml.model.norm import CenteredRMSNorm
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class GatedAttention(nn.Module):
@@ -58,7 +63,7 @@ class GatedAttention(nn.Module):
         """Width of each attention head."""
 
         bias: bool = False
-        """Include bias in the four projections."""
+        """Include bias in the projections an empty slot builds."""
 
         dropout: float = 0.0
         """Attention dropout during training."""
@@ -72,6 +77,11 @@ class GatedAttention(nn.Module):
         attn_kernel: Makeable[AttentionKernel] = field(default_factory=SdpaNaive.Config)
         """Kernel applied before sigmoid gating and the output projection."""
 
+        compiler: Compiler | None = None
+        """Compiles what runs before the kernel (q/k norms, rotation, cache write)
+        and the gate after it, each into one function; None runs them eagerly. A
+        cache that counts in Python, as ``KVCache`` does, recompiles every step."""
+
         proj_q: Makeable[DenseLinearProjection] | None = None
         """Optional query-and-gate projection; its config owns initialization."""
 
@@ -80,6 +90,10 @@ class GatedAttention(nn.Module):
 
         proj_v: Makeable[DenseLinearProjection] | None = None
         """Optional value projection; its config owns initialization."""
+
+        proj_qkv: Makeable[DenseLinearProjection] | None = None
+        """Optional projection to all of ``proj_q``, ``proj_k`` and ``proj_v``, in their
+        place, so a forward multiplies once; its config owns initialization."""
 
         proj_out: Makeable[DenseLinearProjection] | None = None
         """Optional output projection; its config owns initialization."""
@@ -102,6 +116,7 @@ class GatedAttention(nn.Module):
                 (self.proj_q, self.channels_in, 2 * inner),
                 (self.proj_k, self.channels_in, kv),
                 (self.proj_v, self.channels_in, kv),
+                (self.proj_qkv, self.channels_in, 2 * (inner + kv)),
                 (self.proj_out, inner, self.channels_out),
             ):
                 propagate_attr(
@@ -135,24 +150,23 @@ class GatedAttention(nn.Module):
         self.channels_head = config.channels_head
         self.depth_index = config.depth_index
         self.dropout = config.dropout
-        proj_q = Linear.Config()
-        proj_q.channels_in = config.channels_in
-        proj_q.channels_out = 2 * config.num_heads * config.channels_head
-        proj_q.bias = config.bias
-        proj_q.init_weight = config.init_weight
-        self.proj_q: DenseLinearProjection = (config.proj_q or proj_q).make()
-        proj_k = Linear.Config()
-        proj_k.channels_in = config.channels_in
-        proj_k.channels_out = config.num_heads_kv * config.channels_head
-        proj_k.bias = config.bias
-        proj_k.init_weight = config.init_weight
-        self.proj_k: DenseLinearProjection = (config.proj_k or proj_k).make()
-        proj_v = Linear.Config()
-        proj_v.channels_in = config.channels_in
-        proj_v.channels_out = config.num_heads_kv * config.channels_head
-        proj_v.bias = config.bias
-        proj_v.init_weight = config.init_weight
-        self.proj_v: DenseLinearProjection = (config.proj_v or proj_v).make()
+        inner = config.num_heads * config.channels_head
+        kv = config.num_heads_kv * config.channels_head
+        if config.proj_qkv and (config.proj_q or config.proj_k or config.proj_v):
+            raise ValueError("proj_qkv takes the place of proj_q, proj_k and proj_v.")
+        self.proj_qkv: DenseLinearProjection | None = (
+            config.proj_qkv.make() if config.proj_qkv else None
+        )
+        if self.proj_qkv is None:
+            self.proj_q: DenseLinearProjection = (
+                config.proj_q or _projection(2 * inner, config=config)
+            ).make()
+            self.proj_k: DenseLinearProjection = (
+                config.proj_k or _projection(kv, config=config)
+            ).make()
+            self.proj_v: DenseLinearProjection = (
+                config.proj_v or _projection(kv, config=config)
+            ).make()
         proj_out = Linear.Config()
         proj_out.channels_in = config.num_heads * config.channels_head
         proj_out.channels_out = config.channels_out
@@ -173,17 +187,27 @@ class GatedAttention(nn.Module):
             },
         )
         self.attn_kernel = config.attn_kernel.make()
+        self._prepare: Callable[
+            [
+                GatedAttention,
+                tuple[Tensor, Tensor, Tensor],
+                Tensor | None,
+                KeyValueStore | None,
+            ],
+            tuple[Tensor, Tensor, Tensor, Tensor],
+        ] = _prepare if config.compiler is None else config.compiler(_prepare)
+        self._gate: Callable[[Tensor, Tensor], Tensor] = (
+            _gate if config.compiler is None else config.compiler(_gate)
+        )
 
     def reset_parameters(self) -> None:
         """Reset projection and normalization parameters."""
-        for module in (
-            self.proj_q,
-            self.proj_k,
-            self.proj_v,
-            self.proj_out,
-            self.norm_q,
-            self.norm_k,
-        ):
+        inputs = (
+            (self.proj_q, self.proj_k, self.proj_v)
+            if self.proj_qkv is None
+            else (self.proj_qkv,)
+        )
+        for module in (*inputs, self.proj_out, self.norm_q, self.norm_k):
             module.reset_parameters()
         if isinstance(self.rope, HasResetParameters):
             self.rope.reset_parameters()
@@ -201,20 +225,21 @@ class GatedAttention(nn.Module):
         Args:
           batch: Batch size or shape tuple.
           max_seq: Maximum number of cached tokens.
-          device: Cache placement; defaults to the query projection's device.
-          dtype: Cache dtype; defaults to the query projection's dtype.
+          device: Cache placement; defaults to the device of the queries' projection.
+          dtype: Cache dtype; defaults to its dtype.
 
         Returns:
           cache: Empty key/value cache sized for this attention module.
 
         """
+        weight = (self.proj_q if self.proj_qkv is None else self.proj_qkv).weight
         return KVCache.alloc(
             batch=batch,
             num_heads=self.num_heads_kv,
             max_seq=max_seq,
             channels_head=self.channels_head,
-            device=self.proj_q.weight.device if device is None else device,
-            dtype=self.proj_q.weight.dtype if dtype is None else dtype,
+            device=weight.device if device is None else device,
+            dtype=weight.dtype if dtype is None else dtype,
         )
 
     @override
@@ -257,15 +282,6 @@ class GatedAttention(nn.Module):
             if state.seen + x.shape[-2] > state.max_seq:
                 raise ValueError("The full-attention cache capacity would be exceeded.")
         kwargs.pop("is_causal", None)
-        shape = (*x.shape[:-1], -1, self.channels_head)
-        q, gate = (
-            self.proj_q(x)
-            .reshape(*x.shape[:-1], self.num_heads, 2 * self.channels_head)
-            .chunk(2, dim=-1)
-        )
-        q = self.norm_q(q)
-        k = self.norm_k(self.proj_k(x).reshape(shape))
-        v = self.proj_v(x).reshape(shape)
         if self.rope is not None:
             if positions is None:
                 if state is not None and not isinstance(state, KVCache):
@@ -280,11 +296,7 @@ class GatedAttention(nn.Module):
                     "positions must be a text layout of [sequence] or "
                     "[batch..., sequence, 1].",
                 )
-            cos, sin = self.rope(positions)
-            q, k = rotate_activation_dtype(q, k, cos.to(x.dtype), sin.to(x.dtype))
-        if state is not None:
-            k, v = state.update(k.movedim(-3, -2), v.movedim(-3, -2))
-            k, v = k.movedim(-3, -2), v.movedim(-3, -2)
+        q, k, v, gate = self._prepare(self, self._inputs(x), positions, state)
         # A page pool's keys are every sequence's; its kernel reads the page table,
         # groups the heads, masks causally and windows itself, and refuses a mask.
         if state is not None and not isinstance(state, KVCache):
@@ -297,8 +309,8 @@ class GatedAttention(nn.Module):
                 dropout_p=self.dropout if self.training else 0.0,
                 window=window,
                 **kwargs,
-            ).flatten(-2)
-            return self.proj_out(output * gate.flatten(-2).sigmoid())
+            )
+            return self.proj_out(self._gate(output, gate))
         groups = self.num_heads // self.num_heads_kv
         k, v = k.repeat_interleave(groups, dim=-2), v.repeat_interleave(groups, dim=-2)
         if attn_mask is None:
@@ -314,21 +326,65 @@ class GatedAttention(nn.Module):
             # breaking exact Hugging Face parity. Apply its finite causal bias here.
             is_causal = False
             mask = _causal_bias(q, k, dtype=x.dtype, window=window) + attn_mask
-        output = (
-            self.attn_kernel(
-                q,
-                k,
-                v,
-                is_causal=is_causal,
-                attn_mask=mask,
-                dropout_p=self.dropout if self.training else 0.0,
-                window=window,
-                **kwargs,
-            )
-            .flatten(-2)
-            .contiguous()
+        output = self.attn_kernel(
+            q,
+            k,
+            v,
+            is_causal=is_causal,
+            attn_mask=mask,
+            dropout_p=self.dropout if self.training else 0.0,
+            window=window,
+            **kwargs,
         )
-        return self.proj_out(output * gate.flatten(-2).sigmoid())
+        return self.proj_out(self._gate(output.contiguous(), gate))
+
+    def _inputs(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """Project x to its queries with their gate, its keys and its values."""
+        if self.proj_qkv is None:
+            return self.proj_q(x), self.proj_k(x), self.proj_v(x)
+        qkv = self.proj_qkv(x)
+        kv = self.num_heads_kv * self.channels_head
+        width = qkv.shape[-1]
+        q_gate, k, v = qkv.tensor_split([width - 2 * kv, width - kv], dim=-1)
+        return q_gate, k, v
+
+
+def _projection(channels_out: int, *, config: GatedAttention.Config) -> Linear.Config:
+    """Return the default input projection an empty slot builds."""
+    projection = Linear.Config()
+    projection.channels_in = config.channels_in
+    projection.channels_out = channels_out
+    projection.bias = config.bias
+    projection.init_weight = config.init_weight
+    return projection
+
+
+def _prepare(
+    attn: GatedAttention,
+    heads: tuple[Tensor, Tensor, Tensor],
+    positions: Tensor | None,
+    state: KeyValueStore | None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Split off the gate, normalize and rotate q and k, and store k and v."""
+    q_gate, k, v = heads
+    width = attn.channels_head
+    q, gate = q_gate.reshape(*q_gate.shape[:-1], -1, 2 * width).chunk(2, dim=-1)
+    q = attn.norm_q(q)
+    k = attn.norm_k(k.reshape(*k.shape[:-1], -1, width))
+    v = v.reshape(*v.shape[:-1], -1, width)
+    if attn.rope is not None:
+        assert isinstance(positions, Tensor)
+        cos, sin = attn.rope(positions)
+        q, k = rotate_activation_dtype(q, k, cos.to(q.dtype), sin.to(q.dtype))
+    if state is not None:
+        k, v = state.update(k.movedim(-3, -2), v.movedim(-3, -2))
+        k, v = k.movedim(-3, -2), v.movedim(-3, -2)
+    return q, k, v, gate
+
+
+def _gate(output: Tensor, gate: Tensor) -> Tensor:
+    """Scale each channel of the heads' outputs by its gate's sigmoid."""
+    return output.flatten(-2) * gate.flatten(-2).sigmoid()
 
 
 def _validate_cache_geometry(

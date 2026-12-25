@@ -703,13 +703,11 @@ def _local_checkpoint(
     native_state = native.state_dict()
     state: dict[str, torch.Tensor] = {}
     for target, value in native_state.items():
-        sources = _sources(target, prefix="model.", blocks=blocks)
-        if len(sources) == 2:
-            first, second = value.chunk(2, dim=0)
-            state[sources[0]] = first
-            state[sources[1]] = second
-        else:
-            state[sources[0]] = value
+        names, rows = zip(
+            *_sources(target, rows=len(value), prefix="model.", blocks=blocks),
+            strict=True,
+        )
+        state |= dict(zip(names, value.split(rows), strict=True))
     return config, state, native_state
 
 

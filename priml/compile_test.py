@@ -12,6 +12,7 @@ import torch
 
 from priml.compile import (
     _MAX_TRACES_PER_KEY,
+    compile_pieces,
     lazy_assume_constant_result,
     lazy_torch_compile,
     trace_compile,
@@ -21,9 +22,20 @@ from priml.compile import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from torch._dynamo.utils import counters
+else:
+    from wrapt import lazy_import
+
+    # Dynamo loads ~400 torch modules; only the compiling test needs them.
+    counters = lazy_import("torch._dynamo.utils", "counters")
+
 
 def _identity(fn: Callable[..., object]) -> Callable[..., object]:
     return fn
+
+
+def _affine(x: torch.Tensor) -> torch.Tensor:
+    return x * 2 + 1
 
 
 def _identity_compile(*_args: object, **_kwargs: object) -> Callable[..., object]:
@@ -170,6 +182,20 @@ def test_trace_compile_keeps_a_bounded_history_per_key(
     counts = [trace_compile("site") for _ in range(_MAX_TRACES_PER_KEY + 3)]
     assert counts[-1] == _MAX_TRACES_PER_KEY + 3
     assert len(isolated_traces["site"]) == _MAX_TRACES_PER_KEY
+
+
+@pytest.mark.compute_torch_compile
+def test_compile_pieces_keeps_the_first_shape_then_frees_only_the_sizes_that_moved() -> (
+    None
+):
+    """Rows vary, width stays: two compiles serve every row count, width fixed."""
+    torch._dynamo.reset()
+    counters.clear()
+    pieces = compile_pieces(_affine)
+    for rows in (3, 5, 7, 9):
+        x = torch.arange(rows * 4.0).reshape(rows, 4)
+        torch.testing.assert_close(pieces(x), _affine(x))
+    assert counters["stats"]["unique_graphs"] == 2
 
 
 if __name__ == "__main__":

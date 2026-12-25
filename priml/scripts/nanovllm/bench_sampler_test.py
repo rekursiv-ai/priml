@@ -48,13 +48,32 @@ def test_the_first_repeat_is_nano_vllm_bench_s_requests() -> None:
     ]
     budgets = [random.randint(100, 1024) for _ in range(3)]  # noqa: S311 -- As above.
     expected = {"prompts": prompts, "budgets": budgets}
-    assert bench_sampler._workload(3, seed=0) == expected
+    assert _drawn(3, seed=0) == expected
+
+
+@pytest.mark.parametrize(("spread", "low", "high"), [(False, 8, 8), (True, 4, 12)])
+def test_prompt_tokens_fix_or_spread_each_prompt_and_new_tokens_each_budget(
+    *,
+    spread: bool,
+    low: int,
+    high: int,
+) -> None:
+    point = bench_sampler._workload(
+        64,
+        seed=0,
+        prompt_tokens=8,
+        spread=spread,
+        new_tokens=5,
+    )
+    lengths = [len(prompt) for prompt in point["prompts"]]
+    assert (min(lengths), max(lengths)) == (low, high)
+    assert point["budgets"] == [5] * 64
 
 
 def test_each_repeat_draws_prompts_no_earlier_repeat_sent() -> None:
     """A repeated prompt would hit nano-vllm's prefix cache and skip its prefill."""
-    repeats = bench_sampler._repeats(3, repeats=4)
-    assert repeats[0] == bench_sampler._workload(3, seed=0)
+    repeats = _repeated(3, repeats=4)
+    assert repeats[0] == _drawn(3, seed=0)
     prompts = [tuple(prompt) for point in repeats for prompt in point["prompts"]]
     assert len(set(prompts)) == len(prompts) == 4 * 3
 
@@ -71,11 +90,13 @@ def test_nano_vllm_gets_the_spec_and_reports_each_repeat(
         ),
     )
     monkeypatch.setattr(subprocess, "run", run)
-    points = [
-        bench_sampler._repeats(2, repeats=2),
-        bench_sampler._repeats(3, repeats=2),
-    ]
-    seconds = bench_sampler._nanovllm(Path("/nano/python"), "Qwen/x", points)
+    points = [_repeated(2, repeats=2), _repeated(3, repeats=2)]
+    seconds = bench_sampler._nanovllm(
+        Path("/nano/python"),
+        model="Qwen/x",
+        points=points,
+        max_model_len=4_096,
+    )
     assert seconds == {2: [0.5, 0.25], 3: [1.0, 2.0]}
     assert run.call_args.args[0] == ["/nano/python", "-c", bench_sampler.NANOVLLM]
     spec = json_loads(cast(str, run.call_args.kwargs["input"]), dict[str, object])
@@ -99,8 +120,9 @@ def test_qwen3_loads_the_checkpoint_with_the_given_kernel(
     monkeypatch.setattr(torch, "compile", compile_)
     model = bench_sampler._qwen3("Qwen/x", kernel=Sdpa.Config(), device="cpu")
     load.assert_called_once_with("Qwen/x")
-    # One layer: its add-and-norm, attention and feed-forward pieces, once for all sizes.
-    assert [c.kwargs for c in compile_.call_args_list] == [{"dynamic": True}] * 3
+    # One layer: its add-and-norm, attention and feed-forward pieces, their sizes left
+    # to torch: dynamic only once a second one arrives.
+    assert [c.kwargs for c in compile_.call_args_list] == [{}] * 3
     kernels = [m.attn_kernel for m in model.modules() if isinstance(m, Attention)]
     assert kernels
     assert all(isinstance(kernel, Sdpa) for kernel in kernels)
@@ -118,10 +140,7 @@ def test_the_sampler_times_every_repeat_of_every_point_after_one_warm_request(
     monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
     sampler = Mock(spec=PagedTransformerSampler)
     model = Mock(spec=Qwen3)
-    points = [
-        bench_sampler._repeats(2, repeats=3),
-        bench_sampler._repeats(1, repeats=3),
-    ]
+    points = [_repeated(2, repeats=3), _repeated(1, repeats=3)]
     seconds = bench_sampler._priml(model, sampler, points)
     assert [len(seconds[2]), len(seconds[1])] == [3, 3]
     assert all(value >= 0 for values in seconds.values() for value in values)
@@ -167,8 +186,7 @@ def test_main_prints_each_point_s_median_rate_and_writes_every_timing(
     monkeypatch.setattr(torch.cuda, "get_device_name", Mock(return_value="GPU"))
     assert bench_sampler.main() == 0
     tokens = {
-        n: [sum(point["budgets"]) for point in bench_sampler._repeats(n, repeats=3)]
-        for n in (2, 3)
+        n: [sum(point["budgets"]) for point in _repeated(n, repeats=3)] for n in (2, 3)
     }
     rates = {
         engine: {
@@ -205,7 +223,7 @@ def test_main_skips_nano_vllm_without_its_interpreter(
     monkeypatch.setattr(bench_sampler, "_nanovllm", nano)
     monkeypatch.setattr(bench_sampler, "_priml", Mock(return_value={2: [1.0]}))
     assert bench_sampler.main() == 0
-    tokens = sum(bench_sampler._workload(2, seed=0)["budgets"])
+    tokens = sum(_drawn(2, seed=0)["budgets"])
     row = capsys.readouterr().out.splitlines()[1].split()
     assert row == ["2", str(tokens)]
     nano.assert_not_called()
@@ -215,6 +233,28 @@ def _uncompiled(function: object, **kwargs: object) -> object:
     """Stand in for ``torch.compile``: hand the function back as it is."""
     del kwargs
     return function
+
+
+def _drawn(seqs: int, *, seed: int) -> bench_sampler._Point:
+    """Draw nano-vllm bench.py's own requests."""
+    return bench_sampler._workload(
+        seqs,
+        seed=seed,
+        prompt_tokens=0,
+        spread=False,
+        new_tokens=0,
+    )
+
+
+def _repeated(seqs: int, *, repeats: int) -> list[bench_sampler._Point]:
+    """Draw them for seeds 0 up to ``repeats``."""
+    return bench_sampler._repeats(
+        seqs,
+        repeats=repeats,
+        prompt_tokens=0,
+        spread=False,
+        new_tokens=0,
+    )
 
 
 if __name__ == "__main__":

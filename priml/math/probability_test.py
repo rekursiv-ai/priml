@@ -32,6 +32,7 @@ from priml.math.probability import (
     cdf_truncated_normal,
     cdf_uniform,
     gumbel_max,
+    gumbel_max_log_prob,
     lbeta,
     log_cdf_truncated_normal,
     log_gamma_correction,
@@ -1734,6 +1735,46 @@ def test_without_a_generator_an_nvidia_gpu_draws_through_the_kernel(
     monkeypatch.setattr(probability, "_on_nvidia", Mock(return_value=True))
     logits = torch.zeros(2, 3)
     assert gumbel_max(logits, temperature=0.5) is drawn
+    kernel.assert_called_once_with(logits, temperature=0.5)
+
+
+def test_gumbel_max_log_prob_draws_gumbel_max_s_index_and_scores_it_tempered() -> None:
+    """bfloat16 logits at T=0.5: the same generator state draws the same index, and
+    its log-probability is the float32 tempered log-softmax there.
+    """
+    logits = torch.randn(4, 3, 5, generator=torch.Generator().manual_seed(1)).bfloat16()
+    index, log_prob = gumbel_max_log_prob(
+        logits,
+        temperature=0.5,
+        generator=torch.Generator().manual_seed(6),
+    )
+    drawn = gumbel_max(
+        logits,
+        temperature=0.5,
+        generator=torch.Generator().manual_seed(6),
+    )
+    assert torch.equal(index, drawn)
+    expected = (logits.float() / 0.5).log_softmax(-1).gather(-1, drawn[..., None])
+    assert torch.equal(log_prob, expected.squeeze(-1))
+
+
+def test_gumbel_max_log_prob_at_temperature_0_takes_the_likeliest_index() -> None:
+    logits = torch.randn(4, 5, generator=torch.Generator().manual_seed(1)).bfloat16()
+    index, log_prob = gumbel_max_log_prob(logits, temperature=0)
+    assert torch.equal(index, logits.argmax(-1))
+    expected = logits.float().log_softmax(-1).gather(-1, index[:, None]).squeeze(-1)
+    assert torch.equal(log_prob, expected)
+
+
+def test_without_a_generator_an_nvidia_gpu_scores_through_the_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    drawn = (torch.tensor([2, 0]), torch.tensor([-0.5, -1.0]))
+    kernel = Mock(return_value=drawn)
+    monkeypatch.setattr(probability, "gumbel_max_log_prob_triton", kernel)
+    monkeypatch.setattr(probability, "_on_nvidia", Mock(return_value=True))
+    logits = torch.zeros(2, 3)
+    assert gumbel_max_log_prob(logits, temperature=0.5) is drawn
     kernel.assert_called_once_with(logits, temperature=0.5)
 
 

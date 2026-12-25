@@ -711,7 +711,7 @@ def test_cuda_memory_calls_answer_from_the_asked_device(
     memory = cpu_cuda_memory(
         monkeypatch,
         {
-            host: CudaMemory(free=2, total=3, peak=5, current=7),
+            host: CudaMemory(free=2, total=3, peak=5, reserved=7),
             meta: CudaMemory(free=11, total=13),
         },
     )
@@ -719,12 +719,12 @@ def test_cuda_memory_calls_answer_from_the_asked_device(
     assert torch.cuda.mem_get_info(host) == (2, 3)
     assert torch.cuda.memory_stats(host) == {
         "allocated_bytes.all.peak": 5,
-        "allocated_bytes.all.current": 7,
+        "reserved_bytes.all.current": 7,
     }
     torch.cuda.reset_peak_memory_stats(meta)
     torch.cuda.reset_peak_memory_stats(host)
     assert memory.reset == [meta, host]
-    assert CudaMemory() == CudaMemory(free=0, total=0, peak=0, current=0)
+    assert CudaMemory() == CudaMemory(free=0, total=0, peak=0, reserved=0)
 
 
 def test_saved_locations_names_each_storages_device_on_any_host(tmp_path: Path) -> None:

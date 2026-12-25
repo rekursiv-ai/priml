@@ -185,15 +185,42 @@ class Qwen35(Transformer):
         config = cls.Config.from_hf(
             json_loads((directory / "config.json").read_text(), dict[str, object]),
         )
+        model = cls.from_checkpoint(
+            config,
+            hub.load_local_state_dict(directory),
+            non_text=non_text,
+        )
+        if dtype is None:
+            dtype = model.get_parameter("proj_in.weight").dtype
+        return model.to(device=device, dtype=dtype)
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        config: Config,
+        hf_state_dict: Mapping[str, Tensor],
+        *,
+        non_text: Literal["reject", "discard"] = "reject",
+    ) -> Qwen35:
+        """Build ``config`` with a Hugging Face checkpoint's tensors as its weights.
+
+        Args:
+          config: The architecture, as ``Config.from_hf`` parses it and a caller
+            edits it (a kernel, a compiler).
+          hf_state_dict: The checkpoint's tensors, by Hugging Face name.
+          non_text: As :meth:`load` takes it.
+
+        Returns:
+          model: The model, its weights the checkpoint's own, on their device.
+
+        """
         weights = remap_hf_state_dict(
-            state=hub.load_local_state_dict(directory),
+            state=dict(hf_state_dict),
             config=config,
             non_text=non_text,
         )
-        target_dtype = weights["proj_in.weight"].dtype if dtype is None else dtype
         # RoPE's dtype marker is not in the checkpoint.
-        model = checkpoint_model(config, weights, rebuilt=(RoPE,))
-        return model.to(device=device, dtype=target_dtype)
+        return checkpoint_model(config, weights, rebuilt=(RoPE,))
 
     @override
     def reset_parameters(self) -> None:

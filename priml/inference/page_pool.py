@@ -124,6 +124,13 @@ class PagePool:
             self._by_hash[found] = pages[index]
         return max(sealed, full)
 
+    def forget(self) -> None:
+        """Let no page named so far be found again: new weights made its keys stale.
+
+        Pages held stay held; only lookups by tokens stop matching them.
+        """
+        self._by_hash.clear()
+
     def release(self, pages: Sequence[int]) -> None:
         """Let go of ``pages``; one no sequence holds becomes free, keeping its keys."""
         for page in reversed(pages):

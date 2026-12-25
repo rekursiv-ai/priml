@@ -41,7 +41,7 @@ from torch.utils.flop_counter import register_flop_formula
 
 import torch
 
-from priml.model.attention.paged_decode import paged_decode
+from priml.model.attention.paged_decode import PagedDecode
 
 
 _TRAINING_CAPABILITIES: Final = frozenset({(9, 0), (10, 0)})
@@ -52,7 +52,7 @@ _FORWARD_CAPABILITIES: Final = frozenset({(12, 0), (12, 1)})
 and value gradients do not."""
 
 _TRITON_DECODE_CAPABILITIES: Final = frozenset({(9, 0), (12, 0), (12, 1)})
-"""Devices where ``paged_decode`` beat FA4 at every decode batch measured (H200,
+"""Devices where ``PagedDecode`` beat FA4 at every decode batch measured (H200,
 RTX 5090); SM100 is unmeasured."""
 
 
@@ -218,6 +218,8 @@ def paged_attention(
     max_seqlen_q: int,
     window: int,
     scale: float | None,
+    decode: PagedDecode,
+    decode_rows: int = 0,
 ) -> Tensor:
     """Attend each sequence's pages causally, through FA4 or the Triton decode.
 
@@ -232,6 +234,10 @@ def paged_attention(
         FA4 sizes its grid by it, so a decode step passes 1.
       window: Previous keys each query reaches, plus itself; -1 for all.
       scale: Logit scale; None is ``D**-0.5``.
+      decode: The Triton decode.
+      decode_rows: Leading sequences with one query each. Beside sequences with
+        more, they decode in Triton too, and FA4 attends only the rest: FA4
+        splits no sequence's keys, so a step's long decodes held it up.
 
     Returns:
       out: ``[..., S, H, D]``.
@@ -239,19 +245,48 @@ def paged_attention(
     """
     flat = q.reshape(-1, *q.shape[-2:])
     bound = flat.shape[0] if max_seqlen_q == -1 else max_seqlen_q
+    decoded = bound == 1 or decode_rows > 0
     if (
-        bound == 1
+        decoded
         and torch.cuda.get_device_capability(q.device) in _TRITON_DECODE_CAPABILITIES
     ):
-        out = paged_decode(
-            flat,
-            k,
-            v,
-            seqused_k,
-            page_table,
-            window=window,
-            scale=scale,
-        )
+        if bound == 1:
+            out = decode(
+                flat,
+                k,
+                v,
+                seqused_k=seqused_k,
+                page_table=page_table,
+                window=window,
+                scale=scale,
+            )
+        else:
+            # Each decode is one query, so the prefill rows start at query
+            # ``decode_rows``.
+            out = torch.cat(
+                (
+                    decode(
+                        flat[:decode_rows],
+                        k,
+                        v,
+                        seqused_k=seqused_k[:decode_rows],
+                        page_table=page_table[:decode_rows],
+                        window=window,
+                        scale=scale,
+                    ),
+                    _flash4_paged_forward(
+                        flat[decode_rows:],
+                        k,
+                        v,
+                        cu_seqlens[decode_rows:] - decode_rows,
+                        seqused_k[decode_rows:],
+                        page_table[decode_rows:],
+                        bound,
+                        window,
+                        scale,
+                    ),
+                ),
+            )
     else:
         out = _flash4_paged_forward(
             flat,

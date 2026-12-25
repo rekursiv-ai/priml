@@ -11,10 +11,21 @@ GatedDeltaNet.Config(
         proj_z=None,
         proj_b=None,
         proj_a=None,
+        proj_qkvz=None,
+        proj_ba=None,
         proj_out=None,
         init_weight=priml.model.init.kaiming_uniform,
         init_conv_weight=priml.model.init.kaiming_uniform,
         init_decay=functools.partial(priml.model.init.log_uniform, low=0.0, high=16.0),
         delta_rule=priml.model.attention.gated_delta_net.fla_delta_rule,
+        paged_delta=PagedDelta.Config(
+            block=64,
+            num_warps=2,
+            conv_block=256,
+            conv_block_tokens=16,
+            conv_num_warps=1,
+            conv_num_warps_prompt=4
+        ),
+        compiler=None,
         depth_index=()
     )
