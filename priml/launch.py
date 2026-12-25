@@ -63,13 +63,17 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Protocol, cast
 
 import argparse
+import gc
 import importlib
 import inspect
 import logging
 import platform
 import signal
 import socket
+import sys
+import threading
 import time
+import traceback
 
 from configgle import Makeable, apply_overrides
 from configgle.launch import resolve_config
@@ -151,7 +155,15 @@ def main() -> int:
         )
 
     with _graceful_sigterm():
-        job.run(*unparsed)
+        try:
+            job.run(*unparsed)
+        except BaseException as error:
+            # The frames that failed still hold their update, and it its pinned memory.
+            traceback.clear_frames(error.__traceback__)
+            raise
+        finally:
+            del job
+            _release_pinned_memory()
     logging.getLogger(__name__).info(
         "Total program time: %.1fs",
         time.perf_counter() - t0,
@@ -262,24 +274,75 @@ def _log_docstring(config_str: str, docstring: str) -> None:
 # the run's last metrics. Raising ``KeyboardInterrupt`` from the handler instead unwinds
 # through the job's ``finally``, flushing before exit. Only rank-aware code below the
 # job runs; the handler itself is reentrant-safe (it just raises). Restores the prior
-# handler on exit so nested/repeat launches are unaffected.
+# handlers on exit so nested/repeat launches are unaffected.
+#
+# Python drops what is raised in a weakref's callback or a ``__del__``, and the handler
+# runs wherever the signal finds the job: of seven ranks stopped while torch.compile
+# worked, three dropped it so and trained on until SIGKILL. The dropped interrupt is
+# raised again a moment later, outside the callback.
 @contextmanager
 def _graceful_sigterm() -> Generator[None]:
     """Turn SIGTERM into KeyboardInterrupt so the job's cleanup can run."""
+    logger = logging.getLogger(__name__)
+    interrupt = KeyboardInterrupt()
+    again = threading.Timer(0, signal.raise_signal, (signal.SIGTERM,))
 
     def _raise_on_sigterm(signum: int, frame: object) -> None:
         del frame
-        logging.getLogger(__name__).info(
-            "received signal %d; raising to run cleanup before exit",
-            signum,
-        )
-        raise KeyboardInterrupt
+        logger.info("received signal %d; raising to run cleanup before exit", signum)
+        # Slurm signals every process of a job, and torchrun its ranks again: a second
+        # one would cut the cleanup short. SIGKILL ends a cleanup that hangs.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise interrupt
+
+    def _raise_again_if_dropped(dropped: sys.UnraisableHookArgs) -> None:
+        nonlocal again
+        if dropped.exc_value is not interrupt:
+            previous_hook(dropped)
+            return
+        logger.info("the interrupt was dropped by %r; raising again", dropped.object)
+        signal.signal(signal.SIGTERM, _raise_on_sigterm)
+        again = threading.Timer(0.1, signal.raise_signal, (signal.SIGTERM,))
+        again.start()
 
     previous = signal.signal(signal.SIGTERM, _raise_on_sigterm)
+    previous_hook, sys.unraisablehook = sys.unraisablehook, _raise_again_if_dropped
     try:
         yield
     finally:
+        again.cancel()
+        sys.unraisablehook = previous_hook
         signal.signal(signal.SIGTERM, previous)
+
+
+# NVIDIA's driver unpins a dead process's host memory page by page, and one process of the
+# machine at a time: eight ranks with 120 GB each took 69 s to die, their GPUs in use all
+# along, and Slurm drains a machine whose step outlives its ``UnkillableStepTimeout``.
+# Ranks that free it while they live do so side by side.
+def _release_pinned_memory() -> None:
+    """Give the driver back the pinned host memory that torch keeps for reuse."""
+    if not torch.cuda.is_initialized():
+        return
+    start = time.perf_counter()
+    gc.collect()
+    try:
+        # A block is not free before the device has made its last copy.
+        torch.cuda.synchronize()
+        torch._C._host_emptyCache()  # noqa: SLF001 -- ``torch.accelerator.empty_host_cache`` is newer than the oldest torch supported.
+    except RuntimeError:
+        # After a CUDA error every call fails; the job's own error is the one to see.
+        logging.getLogger(__name__).warning(
+            "Pinned memory is left to the driver, which frees it slowly.",
+            exc_info=True,
+        )
+        return
+    held = torch.cuda.host_memory_stats()
+    logging.getLogger(__name__).info(
+        "Released pinned memory in %.1f s: %.1f GB at most, %.1f GB left.",
+        time.perf_counter() - start,
+        held["allocated_bytes.peak"] / 1e9,
+        held["allocated_bytes.current"] / 1e9,
+    )
 
 
 def _log_hardware() -> None:

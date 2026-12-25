@@ -494,11 +494,11 @@ def test_multiprocess_initialize_and_destroy_drive_the_global_mesh(
     [
         (RuntimeError(), "abort_calls"),
         (CheckpointException("load", {}), "abort_calls"),
-        (KeyboardInterrupt(), "destroy_calls"),
+        (KeyboardInterrupt(), "abort_calls"),
         (SystemExit(143), "destroy_calls"),
     ],
 )
-def test_only_an_error_ends_the_process_group_without_its_peers(
+def test_only_an_exit_ends_the_process_group_in_step_with_its_peers(
     monkeypatch: pytest.MonkeyPatch,
     ending: BaseException,
     calls: str,
@@ -831,10 +831,14 @@ def test_mesh_construction_failure_rolls_back_acquired_process_group(
     assert runtime.global_device_mesh() is None
 
 
-@pytest.mark.parametrize("exception_type", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize(
+    ("exception_type", "calls"),
+    [(KeyboardInterrupt, "abort_calls"), (SystemExit, "destroy_calls")],
+)
 def test_mesh_baseexception_rolls_back_acquired_process_group(
     monkeypatch: pytest.MonkeyPatch,
     exception_type: type[BaseException],
+    calls: str,
 ) -> None:
     primary = exception_type("mesh construction interrupted")
     record = _patch_distributed(monkeypatch, world_size=1)
@@ -858,8 +862,7 @@ def test_mesh_baseexception_rolls_back_acquired_process_group(
         )
 
     assert raised.value is primary
-    assert "destroy_calls" in record
-    assert record["destroy_calls"] == 1
+    assert {k: v for k, v in record.items() if k.endswith("_calls")} == {calls: 1}
     assert not torch.distributed.is_initialized()
     assert not runtime.runtime_initialized()
     assert runtime.global_device_mesh() is None
@@ -899,10 +902,14 @@ def test_mesh_baseexception_preserves_borrowed_process_group(
     assert runtime.global_device_mesh() is None
 
 
-@pytest.mark.parametrize("exception_type", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize(
+    ("exception_type", "calls"),
+    [(KeyboardInterrupt, "abort_calls"), (SystemExit, "destroy_calls")],
+)
 def test_mesh_baseexception_and_rollback_failure_preserve_identity_order(
     monkeypatch: pytest.MonkeyPatch,
     exception_type: type[BaseException],
+    calls: str,
 ) -> None:
     primary = exception_type("mesh construction interrupted")
     cleanup = RuntimeError("process group cleanup failed")
@@ -930,8 +937,7 @@ def test_mesh_baseexception_and_rollback_failure_preserve_identity_order(
         )
 
     assert raised.value.exceptions == (primary, cleanup)
-    assert "destroy_calls" in record
-    assert record["destroy_calls"] == 1
+    assert {k: v for k, v in record.items() if k.endswith("_calls")} == {calls: 1}
     assert not runtime.runtime_initialized()
     assert runtime.global_device_mesh() is None
 
