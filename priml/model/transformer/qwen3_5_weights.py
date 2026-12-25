@@ -58,23 +58,21 @@ def remap_hf_state_dict(
     assert isinstance(finalized.block, list)
     mapped: dict[str, Tensor] = {}
     for target, template in expected.items():
-        sources = _sources(target, prefix=prefix, blocks=finalized.block)
-        shape = tuple(template.shape)
-        if len(sources) == 2:
-            part_shape = (shape[0] // 2, *shape[1:])
-            mapped[target] = torch.cat(
-                [
-                    _take(state, remaining=remaining, name=name, shape=part_shape)
-                    for name in sources
-                ],
-            )
-        else:
-            mapped[target] = _take(
+        pieces = [
+            _take(
                 state,
                 remaining=remaining,
-                name=sources[0],
-                shape=shape,
+                name=name,
+                shape=(rows, *template.shape[1:]),
             )
+            for name, rows in _sources(
+                target,
+                rows=template.shape[0],
+                prefix=prefix,
+                blocks=finalized.block,
+            )
+        ]
+        mapped[target] = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
     if (
         isinstance(finalized.proj_out, TiedLinear.Config)
         and "lm_head.weight" in remaining
@@ -109,7 +107,7 @@ def export_hf_state_dict(
     *,
     prefix: str = "model.",
 ) -> dict[str, Tensor]:
-    """Map all native parameters to Hugging Face names, splitting fused gates.
+    """Map all native parameters to Hugging Face names, splitting fused projections.
 
     The exact inverse of :func:`remap_hf_state_dict`. Both directions derive
     their names from :func:`_sources`, so the two maps cannot drift apart. A
@@ -146,7 +144,7 @@ def export_hf_state_dict(
 def export_hf_plan(
     config: DeepModelConfig,
     *,
-    prefix: str = "model.",
+    prefix: str,
 ) -> list[tuple[str, str, slice]]:
     """Return where each exported tensor comes from, in :func:`export_hf_state_dict`'s order.
 
@@ -159,8 +157,8 @@ def export_hf_plan(
 
     Returns:
       plan: ``(hf_name, native_name, rows)``: the Hugging Face tensor is
-        ``state[native_name][rows]``; only the fused gate and up projection is
-        read as two row ranges.
+        ``state[native_name][rows]``; only a fused projection is read as several
+        row ranges, in order.
 
     Raises:
       ValueError: The configuration holds a parameter Hugging Face has no name for.
@@ -171,16 +169,19 @@ def export_hf_plan(
     assert isinstance(finalized.block, list)
     plan: list[tuple[str, str, slice]] = []
     for target, template in expected.items():
-        sources = _sources(target, prefix=prefix, blocks=finalized.block)
-        if len(sources) == 2:
-            # The fused rows are 2x hidden: gate first, then up.
-            half = template.shape[0] // 2
-            plan += [
-                (sources[0], target, slice(0, half)),
-                (sources[1], target, slice(half, 2 * half)),
-            ]
-        else:
-            plan.append((sources[0], target, slice(None)))
+        sources = _sources(
+            target,
+            rows=template.shape[0],
+            prefix=prefix,
+            blocks=finalized.block,
+        )
+        if len(sources) == 1:
+            plan.append((sources[0][0], target, slice(None)))
+            continue
+        start = 0
+        for name, rows in sources:
+            plan.append((name, target, slice(start, start + rows)))
+            start += rows
     return plan
 
 
@@ -216,15 +217,17 @@ def _take(
 def _sources(
     target: str,
     *,
+    rows: int,
     prefix: str,
     blocks: Sequence[ChannelsInOutConfig],
-) -> list[str]:
+) -> list[tuple[str, int]]:
+    """Return the HF tensors a native parameter's ``rows`` stack, each with its rows."""
     if target == "proj_in.weight":
-        return [f"{prefix}embed_tokens.weight"]
+        return [(f"{prefix}embed_tokens.weight", rows)]
     if target == "norm.weight":
-        return [f"{prefix}norm.weight"]
+        return [(f"{prefix}norm.weight", rows)]
     if target == "proj_out.weight":
-        return ["lm_head.weight"]
+        return [("lm_head.weight", rows)]
     parts = target.split(".")
     if len(parts) < 4 or parts[0] != "blocks":
         raise ValueError(f"Unsupported native checkpoint parameter: {target}.")
@@ -239,36 +242,48 @@ def _sources(
         "norm2.weight": "post_attention_layernorm.weight",
     }
     if tail in norms:
-        return [base + norms[tail]]
+        return [(base + norms[tail], rows)]
     if tail == "ffn.up_proj.weight":
-        return [base + "mlp.gate_proj.weight", base + "mlp.up_proj.weight"]
+        return [
+            (f"{base}mlp.{name}.weight", rows // 2) for name in ("gate_proj", "up_proj")
+        ]
     if tail == "ffn.down_proj.weight":
-        return [base + "mlp.down_proj.weight"]
+        return [(base + "mlp.down_proj.weight", rows)]
     if tail.startswith("attn."):
         name = tail.removeprefix("attn.")
+        module, _, leaf = name.partition(".")
         if isinstance(block.attn, GatedDeltaNet.Config):
+            v_dim = block.attn.num_heads_v * block.attn.channels_v_head
             projections = {
-                "proj_qkv.": "in_proj_qkv.",
-                "proj_z.": "in_proj_z.",
-                "proj_b.": "in_proj_b.",
-                "proj_a.": "in_proj_a.",
-                "proj_out.": "out_proj.",
+                "proj_qkvz": [("in_proj_qkv", rows - v_dim), ("in_proj_z", v_dim)],
+                "proj_ba": [("in_proj_b", rows // 2), ("in_proj_a", rows // 2)],
+                "proj_qkv": [("in_proj_qkv", rows)],
+                "proj_z": [("in_proj_z", rows)],
+                "proj_b": [("in_proj_b", rows)],
+                "proj_a": [("in_proj_a", rows)],
+                "proj_out": [("out_proj", rows)],
             }
-            for native, hf in projections.items():
-                if name.startswith(native):
-                    return [base + "linear_attn." + hf + name.removeprefix(native)]
-            return [base + "linear_attn." + name]
+            if module in projections:
+                return [
+                    (f"{base}linear_attn.{hf}.{leaf}", part)
+                    for hf, part in projections[module]
+                ]
+            return [(base + "linear_attn." + name, rows)]
         if isinstance(block.attn, GatedAttention.Config):
+            kv = block.attn.num_heads_kv * block.attn.channels_head
             projections = {
-                "proj_q.": "q_proj.",
-                "proj_k.": "k_proj.",
-                "proj_v.": "v_proj.",
-                "proj_out.": "o_proj.",
-                "norm_q.": "q_norm.",
-                "norm_k.": "k_norm.",
+                "proj_qkv": [("q_proj", rows - 2 * kv), ("k_proj", kv), ("v_proj", kv)],
+                "proj_q": [("q_proj", rows)],
+                "proj_k": [("k_proj", rows)],
+                "proj_v": [("v_proj", rows)],
+                "proj_out": [("o_proj", rows)],
+                "norm_q": [("q_norm", rows)],
+                "norm_k": [("k_norm", rows)],
             }
-            for native, hf in projections.items():
-                if name.startswith(native):
-                    return [base + "self_attn." + hf + name.removeprefix(native)]
-            return [base + "self_attn." + name]
+            if module in projections:
+                return [
+                    (f"{base}self_attn.{hf}.{leaf}", part)
+                    for hf, part in projections[module]
+                ]
+            return [(base + "self_attn." + name, rows)]
     raise ValueError(f"Unsupported native checkpoint parameter: {target}.")

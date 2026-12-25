@@ -11,10 +11,10 @@ nano-vllm's bench.py. Repeat r draws its requests from seed r, so the first
 repeat at N=256 is that benchmark request for request, and no repeat sends a
 prompt an earlier one sent: nano-vllm caches prompt prefixes, and a repeated
 prompt would skip its prefill. Both engines take the same requests and run
-their defaults: 256-token pages, 90% of the device, 16,384 prompt tokens a
-step and 4,096 tokens a sequence for both; nano-vllm decodes at most 512
-sequences at once, with graphs to 512, and the sampler 1,024, with graphs to
-1,024.
+their defaults: 90% of the device, 16,384 prompt tokens a step and 4,096 tokens a
+sequence for both; nano-vllm has 256-token pages and decodes at most 512
+sequences at once, with graphs to 512, and the sampler 64-token pages and 1,024
+sequences, with graphs to 1,024.
 Throughput is generated tokens over wall time; the table reports the median
 repeat's. nano-vllm runs first, in its own interpreter, and exits before the
 sampler loads, so neither holds memory the other needs.
@@ -28,7 +28,6 @@ Examples:
 
 from __future__ import annotations
 
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, TypedDict, cast
 
@@ -44,10 +43,10 @@ from treekle import json_loads
 import torch
 
 from priml import hub
+from priml.compile import compile_pieces
 from priml.inference.paged_transformer_sampler import PagedTransformerSampler
 from priml.model.attention.attention import Attention
 from priml.model.attention.kernel import Sdpa
-from priml.model.custom_types import Compiler
 from priml.model.swiglu import SwiGLU
 from priml.model.transformer.block import TransformerBlock
 from priml.model.transformer.qwen3 import Qwen3
@@ -103,15 +102,37 @@ def main() -> int:
     _add_arguments(parser)
     flags = cast(Flags, parser.parse_args())
     output = None if flags.output is None else validated_output_path(flags.output)
-    points = [_repeats(seqs, repeats=flags.repeats) for seqs in flags.seqs]
+    points = [
+        _repeats(
+            seqs,
+            repeats=flags.repeats,
+            prompt_tokens=flags.prompt_tokens,
+            spread=flags.spread,
+            new_tokens=flags.new_tokens,
+        )
+        for seqs in flags.seqs
+    ]
+    longest = max(
+        len(prompt) + budget
+        for repeats in points
+        for point in repeats
+        for prompt, budget in zip(point["prompts"], point["budgets"], strict=True)
+    )
+    max_model_len = max(MAX_MODEL_LEN, longest)
     nano = (
         {}
         if flags.nano_python is None
-        else _nanovllm(flags.nano_python, flags.model, points)
+        else _nanovllm(
+            flags.nano_python,
+            model=flags.model,
+            points=points,
+            max_model_len=max_model_len,
+        )
     )
     config = PagedTransformerSampler.Config()
     config.temperature = TEMPERATURE
-    config.max_model_len = MAX_MODEL_LEN
+    config.max_model_len = max_model_len
+    config.max_num_batched_tokens = max(config.max_num_batched_tokens, max_model_len)
     ours = _priml(
         _qwen3(flags.model, kernel=Sdpa.Config(), device="cuda"),
         config.make(),
@@ -150,6 +171,9 @@ class Flags(Protocol):
     repeats: int
     nano_python: Path | None
     output: Path | None
+    prompt_tokens: int
+    spread: bool
+    new_tokens: int
 
 
 class _Point(TypedDict):
@@ -185,23 +209,71 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="JSON of every timing, under /opt/scratch/artifacts.",
     )
+    parser.add_argument(
+        "--prompt-tokens",
+        type=int,
+        default=0,
+        help="Tokens of each prompt; 0 draws 100 to 1,024, as nano-vllm's bench does.",
+    )
+    parser.add_argument(
+        "--spread",
+        action="store_true",
+        help="Draw each prompt's length from half to 1.5 times --prompt-tokens.",
+    )
+    parser.add_argument(
+        "--new-tokens",
+        type=int,
+        default=0,
+        help="Tokens of each continuation; 0 draws 100 to 1,024.",
+    )
 
 
-def _repeats(seqs: int, *, repeats: int) -> list[_Point]:
+def _repeats(
+    seqs: int,
+    *,
+    repeats: int,
+    prompt_tokens: int,
+    spread: bool,
+    new_tokens: int,
+) -> list[_Point]:
     """Draw each repeat's requests from its own seed."""
-    return [_workload(seqs, seed=seed) for seed in range(repeats)]
+    return [
+        _workload(
+            seqs,
+            seed=seed,
+            prompt_tokens=prompt_tokens,
+            spread=spread,
+            new_tokens=new_tokens,
+        )
+        for seed in range(repeats)
+    ]
 
 
-def _workload(seqs: int, *, seed: int) -> _Point:
-    """Draw nano-vllm bench.py's requests: prompts first, then their budgets."""
+# Without the flags, nano-vllm bench.py's draws, in its order.
+def _workload(
+    seqs: int,
+    *,
+    seed: int,
+    prompt_tokens: int,
+    spread: bool,
+    new_tokens: int,
+) -> _Point:
+    """Draw the requests: prompts first, then their budgets."""
     draw = random.Random(seed)  # noqa: S311 -- nano-vllm's draws, not a secret.
+    low, high = 100, 1024
+    if prompt_tokens:
+        low, high = (
+            (round(prompt_tokens / 2), round(prompt_tokens * 3 / 2))
+            if spread
+            else (prompt_tokens, prompt_tokens)
+        )
     prompts = [
-        [draw.randint(0, 10_000) for _ in range(draw.randint(100, 1024))]
+        [draw.randint(0, 10_000) for _ in range(draw.randint(low, high))]
         for _ in range(seqs)
     ]
     return {
         "prompts": prompts,
-        "budgets": [draw.randint(100, 1024) for _ in range(seqs)],
+        "budgets": [new_tokens or draw.randint(100, 1024) for _ in range(seqs)],
     }
 
 
@@ -212,13 +284,15 @@ def _median_rate(tokens: list[int], seconds: list[float]) -> float:
 
 def _nanovllm(
     python: Path,
+    *,
     model: str,
     points: list[list[_Point]],
+    max_model_len: int,
 ) -> dict[int, list[float]]:
     """Time nano-vllm in its own interpreter; return each repeat's seconds."""
     spec = {
         "model": model,
-        "max_model_len": MAX_MODEL_LEN,
+        "max_model_len": max_model_len,
         "temperature": TEMPERATURE,
         "points": points,
     }
@@ -262,9 +336,8 @@ def _qwen3(name: str, *, kernel: Makeable[AttentionKernel], device: str) -> Qwen
     assert isinstance(block.attn, Attention.Config)
     block.attn.attn_kernel = kernel
     assert isinstance(block.ffn, SwiGLU.Config)
-    # Compiled once for every size; matmuls stay on cuBLAS, as nano-vllm's do.
-    pieces = cast(Compiler, partial(torch.compile, dynamic=True))
-    block.compiler = block.attn.compiler = block.ffn.compiler = pieces
+    # Matmuls stay on cuBLAS, as nano-vllm's do.
+    block.compiler = block.attn.compiler = block.ffn.compiler = compile_pieces
     model = Qwen3.from_checkpoint(config, hf_sd)
     return model.to(device=device, dtype=torch.bfloat16).eval()
 

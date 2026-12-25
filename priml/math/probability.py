@@ -12,7 +12,7 @@ from torch import Tensor, distributions, nn
 
 import torch
 
-from priml.math.gumbel_kernel import gumbel_max_triton
+from priml.math.gumbel_kernel import gumbel_max_log_prob_triton, gumbel_max_triton
 from priml.math.numeric import log1mexp, logsubexp
 from priml.memory import convert_to_tensor
 
@@ -857,21 +857,50 @@ def gumbel_max(
         Maddison, Tarlow and Minka 2014, "A* Sampling."
 
     """
-    # Float32 noise whatever the logits' dtype: a bfloat16 U stops at 1 - 2**-8,
-    # which caps the noise at 5.5 (16.6 in float32) and biases the samples. Not
-    # the trick's exponential spelling, ``argmax(logits - log E)``: E can be
-    # exactly 0, and -inf - log(0) is NaN, which ``argmax`` picks.
     if generator is None and _on_nvidia(logits.device):
         return gumbel_max_triton(logits, temperature=temperature)
-    noise = random_gumbel(
-        *logits.shape,
+    _, scores = _gumbel_scores(logits, temperature=temperature, generator=generator)
+    return scores.argmax(-1)
+
+
+def gumbel_max_log_prob(
+    logits: Tensor,
+    *,
+    temperature: float = 1.0,
+    generator: torch.Generator | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Draw as :func:`gumbel_max` does, and return each draw's log-probability.
+
+    The same generator state draws the same index as ``gumbel_max``. On an NVIDIA
+    GPU the kernel's one pass over the logits also yields each row's
+    log-normalizer. Temperature 0 takes the likeliest index, drawing no noise.
+
+    Args:
+      logits: Scores ``[..., V]``; ``-inf`` entries are never chosen.
+      temperature: Nonnegative divisor of the logits.
+      generator: Source of the noise, on ``logits``' device; None is torch's
+        default.
+
+    Returns:
+      index: Sampled index into the last axis, long ``[...]``.
+      log_prob: Float32 ``log_softmax(logits / temperature)`` at ``index``, or
+        ``log_softmax(logits)`` at temperature 0.
+
+    """
+    if generator is None and _on_nvidia(logits.device):
+        return gumbel_max_log_prob_triton(logits, temperature=temperature)
+    if temperature == 0:
+        index = logits.argmax(-1)
+        scores = logits.to(torch.promote_types(logits.dtype, torch.float32))
+        return index, scores.log_softmax(-1).gather(-1, index[..., None]).squeeze(-1)
+    tempered, scores = _gumbel_scores(
+        logits,
+        temperature=temperature,
         generator=generator,
-        dtype=torch.float32,
-        device=logits.device,
     )
-    # Divided in float32 at least: a bfloat16 quotient would round the logits.
-    scaled = logits.to(torch.promote_types(logits.dtype, torch.float32))
-    return (scaled / temperature + noise).argmax(-1)
+    index = scores.argmax(-1)
+    log_prob = tempered.log_softmax(-1).gather(-1, index[..., None]).squeeze(-1)
+    return index, log_prob
 
 
 def ndtr(x: Tensorable) -> Tensor:
@@ -1138,6 +1167,28 @@ def _beta_fraction(a: Tensor, *, b: Tensor, v: Tensor) -> Tensor:
         if bool(torch.isclose(value, last, rtol=0, atol=0, equal_nan=True).all()):
             break
     return value
+
+
+# Float32 noise whatever the logits' dtype: a bfloat16 U stops at 1 - 2**-8, which caps
+# the noise at 5.5 (16.6 in float32) and biases the samples. Not the trick's exponential
+# spelling, ``argmax(logits - log E)``: E can be exactly 0, and -inf - log(0) is NaN,
+# which ``argmax`` picks.
+def _gumbel_scores(
+    logits: Tensor,
+    *,
+    temperature: float,
+    generator: torch.Generator | None,
+) -> tuple[Tensor, Tensor]:
+    """Return the tempered logits, in float32 at least, and them plus Gumbel noise."""
+    noise = random_gumbel(
+        *logits.shape,
+        generator=generator,
+        dtype=torch.float32,
+        device=logits.device,
+    )
+    # Divided in float32 at least: a bfloat16 quotient would round the logits.
+    tempered = logits.to(torch.promote_types(logits.dtype, torch.float32)) / temperature
+    return tempered, tempered + noise
 
 
 # ROCm calls its GPUs ``cuda`` too; the kernel's libdevice and PTX are NVIDIA's.

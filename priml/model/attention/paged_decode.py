@@ -8,6 +8,18 @@ step has few sequences: one layer of a Qwen3-0.6B decode, ~850 keys on an RTX
 5090, took 3.6 us at 1 sequence (torch's FA2 14.2, flash-attn 2 12.5) and
 1,087 us at 512 (torch's FA2 1,104).
 
+``PagedDecode`` holds the launch's sizes, which are measured rather than derived: the
+fastest differ from one GPU to another. Its defaults are an H200's:
+
+- 16 programs a processor (Qwen3-0.6B) generated 1-3% more tokens a second than 8 at
+  32-256 sequences of ~850 keys and 4-7% more at 128 sequences of 8,192 and 32,768
+  keys, and as many at 1-8, 512 and 1,024. On an RTX 5090, 8 was the fastest at
+  16-128 of ~850 keys.
+- 128 keys a block took 5-8% less than 64 at 209-360 sequences of ~3,900 keys, with 4
+  or 8 key heads 128 wide; 256-wide heads lost 5-7%, and at 128 sequences and fewer
+  64 was 2-12% faster. Three such blocks in flight lost 0.3-2% to two. A captured
+  graph fixes a step's rows and widths, never its key counts, so those choose.
+
 Triton is imported at first launch, so importing this module needs nothing.
 
 References:
@@ -21,11 +33,12 @@ from __future__ import annotations
 from functools import cache
 from typing import TYPE_CHECKING
 
+from configgle import Fig
 from torch import Tensor
 
 import torch
 
-from priml.triton_jit import jit_kernel
+from priml.triton_jit import jit_kernel, require_power_of_two
 
 
 if TYPE_CHECKING:
@@ -39,8 +52,106 @@ else:
     language = lazy_import("triton.language")
 
 
+class PagedDecode:
+    """Attend each sequence's one query over its pages, launched at a config's sizes."""
+
+    class Config(Fig["PagedDecode"]):
+        """Launch sizes; none changes what is computed, only how fast."""
+
+        programs_per_processor: int = 16
+        """Split each sequence's keys into spans, one GPU program each, until a step
+        would launch more programs than this many per streaming processor. More spans
+        keep the GPU busy when few sequences decode, and keep one long sequence from
+        holding the others up; each span adds a join."""
+
+        max_splits: int = 16
+        """Most spans one sequence's keys split into, however few sequences decode; a
+        power of two, since the join reads them as one vector."""
+
+        block: int = 64
+        """Keys a program reads at once; a power of two."""
+
+        num_stages: int = 3
+        """Blocks a program has in flight at ``block``."""
+
+        block_large: int = 128
+        """Keys read at once by a decode of ``large_min_rows`` sequences or more whose
+        heads are ``large_channels_head`` wide; ``block``'s value turns it off."""
+
+        num_stages_large: int = 2
+        """Blocks a program has in flight at ``block_large``."""
+
+        large_min_rows: int = 129
+        """Fewest sequences that take ``block_large``."""
+
+        large_channels_head: int = 128
+        """The head width that takes ``block_large``."""
+
+    def __init__(self, config: Config) -> None:
+        for name, value in (
+            ("programs_per_processor", config.programs_per_processor),
+            ("num_stages", config.num_stages),
+            ("num_stages_large", config.num_stages_large),
+        ):
+            if value < 1:
+                raise ValueError(f"{name} must be positive; got {value}.")
+        require_power_of_two(
+            max_splits=config.max_splits,
+            block=config.block,
+            block_large=config.block_large,
+        )
+        self.config = config
+
+    def __call__(
+        self,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        *,
+        seqused_k: Tensor,
+        page_table: Tensor,
+        window: int,
+        scale: float | None,
+    ) -> Tensor:
+        """Attend each sequence's one query over the keys its pages hold.
+
+        Args:
+          q: Queries ``[B, H, D]``, one a sequence; ``D`` a power of two of at least
+            16.
+          k: Key pool ``[N, page_size, H_kv, D]``; ``H_kv`` divides ``H``.
+          v: Value pool, shaped like ``k``.
+          seqused_k: Int32 ``[B]`` keys each sequence holds; one with none reads
+            zeros.
+          page_table: Int32 ``[B, P]`` pages of each sequence, in order.
+          window: Previous keys each query reaches, plus itself; -1 for all.
+          scale: Logit scale; None is ``D**-0.5``.
+
+        Returns:
+          out: ``[B, H, D]``.
+
+        """
+        config = self.config
+        return _paged_decode(
+            q,
+            k,
+            v,
+            seqused_k,
+            page_table,
+            window=window,
+            scale=scale,
+            programs_per_processor=config.programs_per_processor,
+            max_splits=config.max_splits,
+            block=config.block,
+            num_stages=config.num_stages,
+            block_large=config.block_large,
+            num_stages_large=config.num_stages_large,
+            large_min_rows=config.large_min_rows,
+            large_channels_head=config.large_channels_head,
+        )
+
+
 @torch.library.custom_op("priml::paged_decode", mutates_args=())
-def paged_decode(
+def _paged_decode(
     q: Tensor,
     k: Tensor,
     v: Tensor,
@@ -49,24 +160,17 @@ def paged_decode(
     *,
     window: int,
     scale: float | None,
+    programs_per_processor: int,
+    max_splits: int,
+    block: int,
+    num_stages: int,
+    block_large: int,
+    num_stages_large: int,
+    large_min_rows: int,
+    large_channels_head: int,
 ) -> Tensor:
-    """Attend each sequence's one query over the keys its pages hold.
-
-    Args:
-      q: Queries ``[B, H, D]``, one a sequence; ``D`` a power of two of at least
-        16.
-      k: Key pool ``[N, page_size, H_kv, D]``; ``H_kv`` divides ``H``.
-      v: Value pool, shaped like ``k``.
-      seqused_k: Int32 ``[B]`` keys each sequence holds; one with none reads
-        zeros.
-      page_table: Int32 ``[B, P]`` pages of each sequence, in order.
-      window: Previous keys each query reaches, plus itself; -1 for all.
-      scale: Logit scale; None is ``D**-0.5``.
-
-    Returns:
-      out: ``[B, H, D]``.
-
-    """
+    """Attend as ``PagedDecode`` does, at the sizes its ``Config`` names."""
+    large = q.shape[0] >= large_min_rows and q.shape[2] == large_channels_head
     return _launch(
         q,
         k,
@@ -75,11 +179,19 @@ def paged_decode(
         page_table=page_table,
         window=window,
         scale=scale,
-        splits=_splits(q.shape[0], k.shape[2], q.device),
+        splits=_splits(
+            q.shape[0],
+            k.shape[2],
+            q.device,
+            programs_per_processor=programs_per_processor,
+            max_splits=max_splits,
+        ),
+        block_n=block_large if large else block,
+        num_stages=num_stages_large if large else num_stages,
     )
 
 
-@paged_decode.register_fake
+@_paged_decode.register_fake
 def _paged_decode_fake(
     q: Tensor,
     k: Tensor,
@@ -89,17 +201,33 @@ def _paged_decode_fake(
     *,
     window: int,
     scale: float | None,
+    programs_per_processor: int,
+    max_splits: int,
+    block: int,
+    num_stages: int,
+    block_large: int,
+    num_stages_large: int,
+    large_min_rows: int,
+    large_channels_head: int,
 ) -> Tensor:
-    del k, v, seqused_k, page_table, window, scale
+    del k, v, seqused_k, page_table, window, scale, programs_per_processor, max_splits
+    del block, num_stages, block_large, num_stages_large
+    del large_min_rows, large_channels_head
     return torch.empty_like(q, memory_format=torch.contiguous_format)
 
 
-# Measured on an RTX 5090 (170 processors, 8 key heads, ~850 keys a sequence): the
-# fastest split count at 16-128 sequences, and within 7% of it at 1-8.
-def _splits(rows: int, heads_kv: int, device: torch.device) -> int:
-    """Split each sequence's keys until the programs fill eight per processor."""
-    programs = 8 * torch.cuda.get_device_properties(device).multi_processor_count
-    splits = 16
+def _splits(
+    rows: int,
+    heads_kv: int,
+    device: torch.device,
+    *,
+    programs_per_processor: int,
+    max_splits: int,
+) -> int:
+    """Halve the splits from ``max_splits`` until the programs fit per processor."""
+    processors = torch.cuda.get_device_properties(device).multi_processor_count
+    programs = programs_per_processor * processors
+    splits = max_splits
     while splits > 1 and rows * heads_kv * splits > programs:
         splits //= 2
     return splits
@@ -115,6 +243,8 @@ def _launch(
     window: int,
     scale: float | None,
     splits: int,
+    block_n: int,
+    num_stages: int,
 ) -> Tensor:
     """Run the split kernel, and the join when the keys were split."""
     rows, heads, dim = q.shape
@@ -143,7 +273,8 @@ def _launch(
         groups_padded=max(16, triton.next_power_of_2(heads // heads_kv)),
         dim=dim,
         splits=splits,
-        block_n=64,
+        block_n=block_n,
+        num_stages=num_stages,
     )
     if splits > 1:
         _kernels()[1][(rows * heads,)](partial, lse, out, dim=dim, splits=splits)

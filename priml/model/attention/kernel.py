@@ -1,5 +1,6 @@
 """Attention kernels: ``Sdpa``, the one to use, and ``SdpaNaive``, the reference.
 
+``SdpaPaged`` sets the launch sizes of ``Sdpa``'s decode over pages, and
 ``SdpaTorch`` is for matching the bits of a model that attends through torch.
 Each takes ``[..., S, num_heads, channels_head]``, the layout every priml
 projection emits, and keys and values may carry fewer heads than the queries,
@@ -8,17 +9,19 @@ a divisor of theirs; query head ``h`` reads key head ``h // groups``.
 
 from __future__ import annotations
 
+from dataclasses import field
 from typing import Literal, cast, override
 
 import math
 
-from configgle import Fig
+from configgle import Fig, Makes
 from torch import Tensor, nn
 from torch.nn import functional
 
 import torch
 
 from priml.model.attention import flash
+from priml.model.attention.paged_decode import PagedDecode
 from priml.model.attention.window import causal_chunk_mask, combined_mask, segment_mask
 
 
@@ -59,6 +62,7 @@ class Sdpa(nn.Module):
         FlashAttention, the largest log-normalizer of a query over its keys, an
         upper bound on that within ``log`` of its key count. Detached float32;
         None otherwise.
+      decode: The Triton decode over pages, at ``PagedDecode``'s default sizes.
 
     """
 
@@ -70,6 +74,7 @@ class Sdpa(nn.Module):
         super().__init__()
         self.backend: Backend = "sdpa"
         self.max_logit: Tensor | None = None
+        self.decode = PagedDecode.Config().make()
 
     @override
     def forward(
@@ -87,6 +92,7 @@ class Sdpa(nn.Module):
         seqused_k: Tensor | None = None,
         page_table: Tensor | None = None,
         max_seqlen_q: int = -1,
+        decode_rows: int = 0,
         record_max_logit: bool = False,
         **kwargs: object,
     ) -> Tensor:
@@ -113,6 +119,8 @@ class Sdpa(nn.Module):
           page_table: Int32 ``[B, P]`` pages of each sequence, in order.
           max_seqlen_q: Most queries one sequence has, beside a ``page_table``;
             -1 bounds it by every query. A decode step passes 1.
+          decode_rows: Beside a ``page_table``, leading sequences with one
+            query each, which decode as a decode step's do.
           record_max_logit: Set ``max_logit``. Not over pages, and under SDPA
             over rows it is not formed.
           **kwargs: The rest of the bus, unread.
@@ -161,6 +169,8 @@ class Sdpa(nn.Module):
                     max_seqlen_q=max_seqlen_q,
                     window=window,
                     scale=scale,
+                    decode=self.decode,
+                    decode_rows=decode_rows,
                 )
             return _gathered(
                 q,
@@ -206,6 +216,18 @@ class Sdpa(nn.Module):
             window=window,
             scale=scale,
         )
+
+
+class SdpaPaged(Sdpa):
+    """``Sdpa`` whose Triton decode over pages launches at a config's sizes."""
+
+    class Config(Makes["SdpaPaged"], Sdpa.Config):
+        decode: PagedDecode.Config = field(default_factory=PagedDecode.Config)
+        """How far a decode splits each sequence's keys, and how many it reads at once."""
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        self.decode = config.decode.make()
 
 
 class SdpaTorch(nn.Module):

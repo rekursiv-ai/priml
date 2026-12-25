@@ -14,6 +14,7 @@ import torch
 
 from priml.model.attention.attention import Attention
 from priml.model.attention.gated_attention import GatedAttention
+from priml.model.attention.gated_delta_net import GatedDeltaNet
 from priml.model.custom_types import has_weight
 from priml.model.linear import Linear
 from priml.model.transformer.block import TransformerBlock
@@ -211,7 +212,7 @@ def test_sources_rejects_an_unknown_namespace_even_for_a_known_weight() -> None:
         ValueError,
         match="Unsupported native checkpoint parameter",
     ) as error:
-        _sources("other.0.ffn.up_proj.weight", prefix="model.", blocks=blocks)
+        _sources("other.0.ffn.up_proj.weight", rows=4, prefix="model.", blocks=blocks)
     assert (
         str(error.value)
         == "Unsupported native checkpoint parameter: other.0.ffn.up_proj.weight."
@@ -385,6 +386,38 @@ def test_export_plan_names_each_hf_tensor_by_its_native_rows(prefix: str) -> Non
         (f"{prefix}layers.0.mlp.gate_proj.weight", slice(0, half)),
         (f"{prefix}layers.0.mlp.up_proj.weight", slice(half, 2 * half)),
     ]
+
+
+def test_fused_projections_load_the_checkpoint_s_and_export_them() -> None:
+    """A model with its input projections fused samples as one with them apart, and
+    writes the same checkpoint.
+    """
+    config = hf_config()
+    checkpoint = Qwen3_5ForCausalLM(Qwen3_5TextConfig(**config)).state_dict()
+    apart = Qwen35.Config.from_hf(config)
+    fused = Qwen35.Config.from_hf(config)
+    assert isinstance(fused.block, list)
+    for block in fused.block:
+        assert isinstance(block, TransformerBlock.Config)
+        if isinstance(block.attn, GatedAttention.Config):
+            block.attn.proj_qkv = Linear.Config()
+        else:
+            assert isinstance(block.attn, GatedDeltaNet.Config)
+            block.attn.proj_qkvz = Linear.Config()
+            block.attn.proj_ba = Linear.Config()
+    models = [native.make().eval() for native in (apart, fused)]
+    for model, native in zip(models, (apart, fused), strict=True):
+        model.load_state_dict(remap_hf_state_dict(checkpoint, native))
+    tokens = torch.tensor([[1, 2, 3]])
+    with torch.no_grad():
+        torch.testing.assert_close(models[1](tokens), models[0](tokens))
+    names = set(models[1].state_dict())
+    assert "blocks.0.attn.proj_qkvz.weight" in names
+    assert "blocks.1.attn.proj_qkv.weight" in names
+    exported = export_hf_state_dict(models[1].state_dict(), fused)
+    assert exported.keys() == checkpoint.keys()
+    for name, tensor in exported.items():
+        assert torch.equal(tensor, checkpoint[name]), name
 
 
 def test_export_omits_the_tied_head() -> None:

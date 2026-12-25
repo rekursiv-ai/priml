@@ -18,7 +18,8 @@ import torch
 from priml.cost import cost
 from priml.math.probability import weyl_randn
 from priml.model.attention import flash, kernel
-from priml.model.attention.kernel import Sdpa, SdpaNaive, SdpaTorch
+from priml.model.attention.kernel import Sdpa, SdpaNaive, SdpaPaged, SdpaTorch
+from priml.model.attention.paged_decode import PagedDecode
 from priml.testing.bfb import assert_bfb_against_golden, bfb_devices
 from priml.testing.devices import assert_forward_placed
 from priml.testing.golden import assert_pprint_golden
@@ -422,6 +423,14 @@ def test_sdpa_segments_over_pages_refuses_what_it_cannot_do(
         )
 
 
+def test_sdpa_paged_launches_its_decode_at_its_config_s_sizes() -> None:
+    config = SdpaPaged.Config()
+    config.decode.block = 32
+    attention = config.make()
+    assert attention.decode.config.block == 32
+    assert Sdpa().decode.config.pformat() == PagedDecode.Config().pformat()
+
+
 @pytest.mark.parametrize(
     ("is_causal", "attn_mask", "dropout_p"),
     [(False, None, 0.0), (True, torch.zeros(2, 3), 0.0), (True, None, 0.1)],
@@ -540,9 +549,13 @@ def test_flash_calls_reach_its_backend_with_their_arguments(
         max_seqlen_q: int,
         window: int,
         scale: float | None,
+        decode: PagedDecode,
+        decode_rows: int,
     ) -> Tensor:
         del k, v, cu_seqlens, seqused_k, page_table
-        calls.append(("pages", max_seqlen_q, window, scale))
+        calls.append(
+            ("pages", max_seqlen_q, window, scale, decode is attn.decode, decode_rows),
+        )
         return q - 1
 
     monkeypatch.setattr(kernel, "_backend", Mock(return_value="flash"))
@@ -568,12 +581,13 @@ def test_flash_calls_reach_its_backend_with_their_arguments(
         seqused_k=torch.tensor(SEQUSED_K, dtype=torch.int32),
         page_table=torch.tensor(PAGE_TABLE, dtype=torch.int32),
         max_seqlen_q=1,
+        decode_rows=2,
     )
     torch.testing.assert_close(out, q[0, :2] - 1)
     assert calls == [
         ("attention", True, 2, 0.5),
         ("attention", False, -1, None),
-        ("pages", 1, -1, None),
+        ("pages", 1, -1, None, True, 2),
     ]
 
 

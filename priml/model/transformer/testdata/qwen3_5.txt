@@ -30,11 +30,22 @@ Qwen35.Config(
         │           proj_z=None,
         │           proj_b=None,
         │           proj_a=None,
+        │           proj_qkvz=None,
+        │           proj_ba=None,
         │           proj_out=None,
         │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │           init_conv_weight=priml.model.init.kaiming_uniform,
         │           init_decay=functools.partial(priml.model.init.log_uniform, low=0.01, high=16.0),
         │           delta_rule=priml.model.attention.gated_delta_net.torch_delta_rule,
+        │           paged_delta=PagedDelta.Config(
+        │               block=64,
+        │               num_warps=2,
+        │               conv_block=256,
+        │               conv_block_tokens=16,
+        │               conv_num_warps=1,
+        │               conv_num_warps_prompt=4
+        │           ),
+        │           compiler=None,
         │           depth_index=((0, 2),)
         │       ),
         │       ffn=SwiGLU.Config(
@@ -95,9 +106,11 @@ Qwen35.Config(
         │               dtype=torch.float32
         │           ),
         │           attn_kernel=SdpaNaive.Config(),
+        │           compiler=None,
         │           proj_q=None,
         │           proj_k=None,
         │           proj_v=None,
+        │           proj_qkv=None,
         │           proj_out=None,
         │           init_weight=functools.partial(torch.nn.init.normal_, std=0.02),
         │           depth_index=((1, 2),)

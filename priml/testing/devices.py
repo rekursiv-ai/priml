@@ -372,8 +372,8 @@ class CudaMemory:
     peak: int = 0
     """``allocated_bytes.all.peak``."""
 
-    current: int = 0
-    """``allocated_bytes.all.current``."""
+    reserved: int = 0
+    """``reserved_bytes.all.current``: what the caching allocator holds, used or not."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -396,11 +396,11 @@ class FakeCudaMemory:
         self.reset.append(device)
 
     def memory_stats(self, device: torch.device) -> dict[str, int]:
-        """Return the device's peak and current allocated bytes."""
+        """Return the device's peak allocated bytes and its reserved bytes."""
         memory = self.memories[device]
         return {
             "allocated_bytes.all.peak": memory.peak,
-            "allocated_bytes.all.current": memory.current,
+            "reserved_bytes.all.current": memory.reserved,
         }
 
 

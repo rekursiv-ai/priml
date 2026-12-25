@@ -259,7 +259,6 @@ def test_a_measured_device_decodes_in_triton_and_the_rest_in_fa4(
     monkeypatch.setattr(torch.cuda, "get_device_capability", found)
     out = torch.randn(3, 16, 4)
     decode = Mock(return_value=out)
-    monkeypatch.setattr(flash, "paged_decode", decode)
     q, pool = torch.randn(3, 16, 4), torch.randn(5, 2, 8, 4)
     seqused_k = torch.tensor([3, 4, 0], dtype=torch.int32)
     page_table = torch.tensor([[1, 2], [3, 4], [0, 0]], dtype=torch.int32)
@@ -273,15 +272,81 @@ def test_a_measured_device_decodes_in_triton_and_the_rest_in_fa4(
         max_seqlen_q=max_seqlen_q,
         window=2,
         scale=0.5,
+        decode=decode,
     )
     assert torch.equal(got, out) == decoded
     assert fake_flash4.paged == ([] if decoded else [3 if max_seqlen_q < 0 else 1])
     if decoded:
         (args,) = [cast(tuple[object, ...], c.args) for c in decode.call_args_list]
         assert torch.equal(cast(Tensor, args[0]), q)
-        assert args[1:] == (pool, pool, seqused_k, page_table)
-        assert decode.call_args.kwargs == {"window": 2, "scale": 0.5}
+        assert args[1:] == (pool, pool)
+        assert decode.call_args.kwargs == {
+            "seqused_k": seqused_k,
+            "page_table": page_table,
+            "window": 2,
+            "scale": 0.5,
+        }
         found.assert_called_once_with(q.device)
+
+
+@pytest.mark.parametrize(
+    ("capability", "decode_rows", "decoded_rows"),
+    [((9, 0), 2, [2]), ((9, 0), 1, [1]), ((9, 0), 0, []), ((10, 0), 2, [])],
+)
+def test_leading_one_query_rows_decode_in_triton_beside_a_prefill(
+    fake_flash4: _FakeInterface,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    capability: tuple[int, int],
+    decode_rows: int,
+    decoded_rows: list[int],
+) -> None:
+    """A mixed step's leading decodes split their keys in Triton, as a decode step's
+    do, and FA4 attends only the rows that prefill: one FA4 call over ~270 decodes of
+    ~2,500 keys and one prefill took 845 us a layer, the split 723 (H200). SM100's
+    decode stays FA4's.
+    """
+    torch.manual_seed(0)
+    k, v = (torch.randn(9, 3, 2, 8) for _ in range(2))
+    q = torch.randn(6, 4, 8)
+    cu_seqlens = torch.tensor([0, 1, 2, 6], dtype=torch.int32)
+    seqused_k = torch.tensor([5, 11, 7], dtype=torch.int32)
+    page_table = torch.tensor(
+        [[4, 0, 7, 2], [5, 1, 6, 3], [8, 2, 1, 0]],
+        dtype=torch.int32,
+    )
+    with _on_sdpa():
+        expected = Sdpa.Config().make()(
+            q,
+            k,
+            v,
+            cu_seqlens=cu_seqlens,
+            seqused_k=seqused_k,
+            page_table=page_table,
+            scale=0.3,
+        )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        Mock(return_value=capability),
+    )
+    attention = Sdpa.Config().make()
+    decode = Mock(side_effect=_gathered_decode)
+    monkeypatch.setattr(attention, "decode", decode)
+    actual = attention(
+        q,
+        k,
+        v,
+        cu_seqlens=cu_seqlens,
+        seqused_k=seqused_k,
+        page_table=page_table,
+        scale=0.3,
+        max_seqlen_q=4,
+        decode_rows=decode_rows,
+    )
+    torch.testing.assert_close(actual, expected)
+    assert [len(cast(Tensor, c.args[0])) for c in decode.call_args_list] == decoded_rows
+    assert fake_flash4.paged == [4]
 
 
 @pytest.mark.parametrize("window", [-1, 0, 1, 5, 16])
@@ -931,6 +996,29 @@ def test_cuda_seq_packing_over_pages_matches_sdpa_seq_packing(
             page_table=page_table,
         )
     _assert_within_flash_attention_error([actual], exact=[exact], rounded=[rounded])
+
+
+def _gathered_decode(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    *,
+    seqused_k: Tensor,
+    page_table: Tensor,
+    window: int,
+    scale: float | None,
+) -> Tensor:
+    """Stand in for the Triton decode: attend each sequence's gathered pages."""
+    return kernel._gathered(
+        q,
+        k,
+        v,
+        cu_seqlens=torch.arange(q.shape[0] + 1, dtype=torch.int32),
+        seqused_k=seqused_k,
+        page_table=page_table,
+        window=window,
+        scale=scale,
+    )
 
 
 def _output_and_grads(

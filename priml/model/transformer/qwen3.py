@@ -483,33 +483,62 @@ def remap_hf_state_dict(
       out: State dict with loop parameter names.
 
     """
+    pieces = dict[str, list[Tensor]]()
+    for name, piece in native_hf_pieces(hf_sd, config):
+        pieces.setdefault(name, []).append(piece)
+    return {
+        name: parts[0] if len(parts) == 1 else torch.cat(parts)
+        for name, parts in pieces.items()
+    }
+
+
+def native_hf_pieces(
+    hf_sd: Mapping[str, Tensor],
+    config: Qwen3.Config,
+) -> list[tuple[str, Tensor]]:
+    """Name an HF Qwen3 ``state_dict``'s tensors as the loop-native model does.
+
+    The checkpoint stores queries, keys and values apart, and the feed-forward's gate
+    and up projections, where the model stacks each along its first axis: such a
+    parameter comes as its pieces, in order, each a view of the checkpoint's tensor.
+
+    Args:
+      hf_sd: HuggingFace state_dict from HF Qwen3 checkpoint.
+      config: Loop Qwen3 config with channel/layer dimensions.
+
+    Returns:
+      pieces: ``(native_name, tensor)`` pairs, one per checkpoint tensor.
+
+    """
     h = config.channels_in
     # Every layer's geometry is resolved before any weight is read, so a config
     # the remap cannot serve fails as a config error, not as a missing key.
     attns = [_layer_attention(config, i) for i in range(config.num_layers)]
     # A causal LM nests its body under ``model.``; a bare ``Qwen3Model`` does not.
     body = "model." if "model.embed_tokens.weight" in hf_sd else ""
-    out: dict[str, Tensor] = {"proj_in.weight": hf_sd[f"{body}embed_tokens.weight"]}
+    out: list[tuple[str, Tensor]] = [
+        ("proj_in.weight", hf_sd[f"{body}embed_tokens.weight"]),
+    ]
     if config.proj_out is not None:
-        out["proj_out.0.weight"] = hf_sd[f"{body}norm.weight"]
+        out.append(("proj_out.0.weight", hf_sd[f"{body}norm.weight"]))
         if body and not head_is_tied(config):
-            out["proj_out.1.weight"] = hf_sd["lm_head.weight"]
+            out.append(("proj_out.1.weight", hf_sd["lm_head.weight"]))
     for i, attn in enumerate(attns):
         n_q = attn.num_heads
         n_kv = attn.num_heads_kv
         d = attn.channels_head
         p, b = f"{body}layers.{i}", f"blocks.{i}"
-        out[f"{b}.norm1.weight"] = hf_sd[f"{p}.input_layernorm.weight"]
-        out[f"{b}.norm2.weight"] = hf_sd[f"{p}.post_attention_layernorm.weight"]
+        out.append((f"{b}.norm1.weight", hf_sd[f"{p}.input_layernorm.weight"]))
+        out.append((f"{b}.norm2.weight", hf_sd[f"{p}.post_attention_layernorm.weight"]))
         # QKV: HF [q_heads*d, h], [kv*d, h], [kv*d, h] → loop
-        # EnsembleLinear [q+2kv, d, h]. View+cat preserves row order.
+        # EnsembleLinear [q+2kv, d, h], its pieces in row order.
         q = hf_sd[f"{p}.self_attn.q_proj.weight"].view(n_q, d, h)
         k = hf_sd[f"{p}.self_attn.k_proj.weight"].view(n_kv, d, h)
         v = hf_sd[f"{p}.self_attn.v_proj.weight"].view(n_kv, d, h)
-        out[f"{b}.attn.proj_qkv.weight"] = torch.cat([q, k, v])
-        out[f"{b}.attn.proj_out.weight"] = hf_sd[f"{p}.self_attn.o_proj.weight"]
-        out[f"{b}.attn.norm_q.weight"] = hf_sd[f"{p}.self_attn.q_norm.weight"]
-        out[f"{b}.attn.norm_k.weight"] = hf_sd[f"{p}.self_attn.k_norm.weight"]
+        out += [(f"{b}.attn.proj_qkv.weight", piece) for piece in (q, k, v)]
+        out.append((f"{b}.attn.proj_out.weight", hf_sd[f"{p}.self_attn.o_proj.weight"]))
+        out.append((f"{b}.attn.norm_q.weight", hf_sd[f"{p}.self_attn.q_norm.weight"]))
+        out.append((f"{b}.attn.norm_k.weight", hf_sd[f"{p}.self_attn.k_norm.weight"]))
         ffn = _layer_block(config, i).ffn
         experts = (
             {
@@ -520,12 +549,14 @@ def remap_hf_state_dict(
             else {f"{p}.mlp": f"{b}.ffn"}
         )
         if isinstance(ffn, MoE.Config):
-            out[f"{b}.ffn.router.gate.weight"] = hf_sd[f"{p}.mlp.gate.weight"]
+            out.append((f"{b}.ffn.router.gate.weight", hf_sd[f"{p}.mlp.gate.weight"]))
         for theirs, ours in experts.items():
             # SwiGLU: HF split (gate, up) → loop fused up_proj [2*inter, h].
             # ``x.chunk(2, dim=-1)`` inside loop.SwiGLU yields (gate, x).
             gate = hf_sd[f"{theirs}.gate_proj.weight"]
             up = hf_sd[f"{theirs}.up_proj.weight"]
-            out[f"{ours}.up_proj.weight"] = torch.cat([gate, up])
-            out[f"{ours}.down_proj.weight"] = hf_sd[f"{theirs}.down_proj.weight"]
+            out += [(f"{ours}.up_proj.weight", piece) for piece in (gate, up)]
+            out.append(
+                (f"{ours}.down_proj.weight", hf_sd[f"{theirs}.down_proj.weight"]),
+            )
     return out
