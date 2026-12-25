@@ -1419,8 +1419,11 @@ class TrainLoop:
 # for the others, until the launcher kills it with nothing printed.
 def _log_error_of_rank() -> None:
     """Log the error now propagating, if this process is one rank of several."""
-    if dist.is_initialized() and error_propagating():
-        logger.error("This rank failed.", exc_info=sys.exception())
+    error = sys.exception()
+    # An interrupt was asked for, and is no error of the run's.
+    asked = isinstance(error, KeyboardInterrupt)
+    if dist.is_initialized() and error_propagating() and not asked:
+        logger.error("This rank failed.", exc_info=error)
 
 
 def _finish_resources(actions: Iterable[Callable[[], object]]) -> None:

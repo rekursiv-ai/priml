@@ -407,17 +407,17 @@ def error_propagating() -> bool:
     """Return whether the caller runs because of an error, in its cleanup or handler.
 
     The other ranks know nothing of it, and may never reach a collective this rank would
-    now enter: it must wait for none. An interrupt or an exit is asked of every rank, so
-    neither counts.
+    now enter: it must wait for none. An interrupt is asked of every rank, but finds each
+    at its own point of an update, so one may stand in a collective that another never
+    enters. An exit alone is each rank's own doing, in step with the others.
 
     Returns:
-      failing: Whether an exception but ``KeyboardInterrupt`` or ``SystemExit`` is
-        being handled.
+      failing: Whether an exception but ``SystemExit`` is being handled.
 
     """
     error = sys.exception()
     # Not ``isinstance(error, Exception)``: torch's ``CheckpointException`` is none.
-    return error is not None and not isinstance(error, (KeyboardInterrupt, SystemExit))
+    return error is not None and not isinstance(error, SystemExit)
 
 
 def mesh_rank_and_size(name: str) -> tuple[int, int]:

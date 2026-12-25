@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import field
 from pathlib import Path
-from typing import Self, override
+from typing import ClassVar, Self, override
 
+import itertools
+import logging
 import os
+import signal
 import sys
+import threading
+import time
+import weakref
 
 from configgle import Fig, InlineConfig, Makeable
 
@@ -448,6 +455,199 @@ def test_log_hardware_names_the_device_it_finds(
     assert f"| {expected} |" in caplog.text
 
 
+class _Held:
+    """What an update keeps alive: here only a cycle, which only a collection frees."""
+
+    def __init__(self) -> None:
+        self.cycle: _Held | None = self
+
+
+class _HoldingJob:
+    """Job that ends while its frame and itself hold what pins host memory."""
+
+    held: ClassVar[list[weakref.ref[_Held]]] = []
+    """The objects made, seen from outside."""
+
+    class Config(Fig["_HoldingJob"]):
+        ending: str = "normal"
+
+    def __init__(self, config: Config) -> None:
+        self.ending = config.ending
+        self.own = _Held()
+        self.held[:] = [weakref.ref(self.own)]
+
+    def run(self, *args: str) -> None:
+        del args
+        update = _Held()
+        self.held.append(weakref.ref(update))
+        if self.ending == "error":
+            raise ValueError("The update failed.")
+        if self.ending == "sigterm":
+            signal.raise_signal(signal.SIGTERM)
+
+
+def holding_experiment() -> Makeable[_HoldingJob]:
+    """Experiment whose job holds memory as it ends."""
+    return _HoldingJob.Config()
+
+
+@pytest.fixture
+def card_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Stand in for a card; record each call, and how much of a job still lives."""
+    calls: list[str] = []
+
+    def empty() -> None:
+        alive = sum(ref() is not None for ref in _HoldingJob.held)
+        calls.append(f"empty with {alive} held")
+
+    # Each look at the clock is 2.5 s after the last.
+    monkeypatch.setattr(time, "perf_counter", itertools.count(100, 2.5).__next__)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: calls.append("synchronize"))
+    # A build without CUDA lacks it.
+    monkeypatch.setattr(torch._C, "_host_emptyCache", empty, raising=False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "host_memory_stats",
+        lambda: {"allocated_bytes.peak": 1.75e9, "allocated_bytes.current": 0.75e9},
+    )
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("ending", "raised"),
+    [("normal", None), ("error", ValueError), ("sigterm", KeyboardInterrupt)],
+)
+def test_main_releases_pinned_memory_however_the_job_ends(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    card_calls: list[str],
+    ending: str,
+    raised: type[BaseException] | None,
+) -> None:
+    """Nothing of the job lives once the cache is emptied: it would keep its blocks."""
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "prog",
+            "priml.launch_test.holding_experiment",
+            "--override",
+            f"ending={ending}",
+        ],
+    )
+
+    with (
+        caplog.at_level("INFO", logger="priml.launch"),
+        nullcontext() if raised is None else pytest.raises(raised),
+    ):
+        main()
+
+    assert len(_HoldingJob.held) == 2
+    # A block whose copy the card has yet to make isn't free: first wait, then empty.
+    assert card_calls == ["synchronize", "empty with 0 held"]
+    said = "Released pinned memory in 2.5 s: 1.8 GB at most, 0.8 GB left."
+    assert ("priml.launch", logging.INFO, said) in caplog.record_tuples
+
+
+def test_main_reports_the_job_s_error_when_the_card_fails_too(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    card_calls: list[str],
+) -> None:
+    def fail() -> None:
+        raise RuntimeError("CUDA error: device-side assert triggered")
+
+    monkeypatch.setattr(torch.cuda, "synchronize", fail)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["prog", "priml.launch_test.holding_experiment", "--override", "ending=error"],
+    )
+
+    with (
+        caplog.at_level("WARNING", logger="priml.launch"),
+        pytest.raises(ValueError, match="The update failed"),
+    ):
+        main()
+
+    said = "Pinned memory is left to the driver, which frees it slowly."
+    assert ("priml.launch", logging.WARNING, said) in caplog.record_tuples
+    assert "device-side assert" in caplog.text
+    assert not card_calls
+
+
+def test_main_leaves_a_process_without_cuda_alone(
+    monkeypatch: pytest.MonkeyPatch,
+    card_calls: list[str],
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(sys, "argv", ["prog", "priml.launch_test.holding_experiment"])
+
+    main()
+
+    assert not card_calls
+
+
+def _signal_as_an_object_dies() -> None:
+    """Get SIGTERM in a weakref's callback, then go on working."""
+    dying = _Held()
+    dying.cycle = None
+    ref = weakref.ref(dying, lambda _: signal.raise_signal(signal.SIGTERM))
+    del dying
+    assert ref() is None
+    threading.Event().wait(5)
+
+
+def test_graceful_sigterm_raises_again_where_python_dropped_the_first() -> None:
+    """A weakref's callback can't raise, and torch.compile runs many of them."""
+    with pytest.raises(KeyboardInterrupt), _graceful_sigterm():
+        _signal_as_an_object_dies()
+
+
+def test_graceful_sigterm_leaves_other_dropped_errors_to_python(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(ref: object) -> None:
+        del ref
+        raise ValueError("The callback failed.")
+
+    dropped: list[BaseException | None] = []
+
+    def hook(unraisable: sys.UnraisableHookArgs) -> None:
+        dropped.append(unraisable.exc_value)
+
+    monkeypatch.setattr(sys, "unraisablehook", hook)
+    dying = _Held()
+    dying.cycle = None
+    ref = weakref.ref(dying, fail)
+
+    with _graceful_sigterm():
+        del dying
+
+    assert ref() is None
+    assert [str(error) for error in dropped] == ["The callback failed."]
+
+
+def _signal_twice(cleaned_up: list[bool]) -> None:
+    """Get a second SIGTERM while cleaning up after the first."""
+    try:
+        signal.raise_signal(signal.SIGTERM)
+    finally:
+        signal.raise_signal(signal.SIGTERM)
+        cleaned_up.append(True)
+
+
+def test_graceful_sigterm_ignores_the_second_signal() -> None:
+    """Slurm signals each process, and torchrun its ranks once more."""
+    cleaned_up: list[bool] = []
+
+    with pytest.raises(KeyboardInterrupt), _graceful_sigterm():
+        _signal_twice(cleaned_up)
+
+    assert cleaned_up
+
+
 def test_graceful_sigterm_raises_keyboardinterrupt_then_restores() -> None:
     """SIGTERM inside the context raises so the job's cleanup ``finally`` runs.
 
@@ -455,8 +655,6 @@ def test_graceful_sigterm_raises_keyboardinterrupt_then_restores() -> None:
     context converts it to ``KeyboardInterrupt``. The prior handler is restored
     on exit so repeated launches are unaffected.
     """
-    import signal  # noqa: PLC0415 -- The import is local to this signal-specific isolated test.
-
     previous = signal.getsignal(signal.SIGTERM)
     try:
         with pytest.raises(KeyboardInterrupt), _graceful_sigterm():
